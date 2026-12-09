@@ -548,7 +548,7 @@ pub struct RerankResult {
 pub type PromptAction<'a> = (&'a str, &'a str, Option<&'a str>, bool);
 
 /// Says why a typed client name is refused, or `None` to accept it.
-pub type NameCheck<'a> = &'a dyn Fn(&str) -> Option<String>;
+pub type NameCheck<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
 
 /// The human chose to go back and pick another client name rather than
 /// reuse a vault secret the name already maps to.
@@ -1399,6 +1399,7 @@ async fn set_client_models_config_with(
     prompter: &dyn Prompter,
     fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
 ) -> Result<String> {
+    const MODELS_HELP: &str = "Separated by commas, e.g. llama3.3,qwen2.5";
     if let Some(provider) = ALL_PROVIDER_MODELS
         .iter()
         .find(|v| v.provider == provider_key)
@@ -1413,6 +1414,9 @@ async fn set_client_models_config_with(
         return Ok(format!("{name}:{model_name}"));
     }
     let mut model_names = vec![];
+    // The fetch failure goes into the next question's help rather than to
+    // stderr, so whichever prompter asks shows the reason beside it.
+    let mut models_help = MODELS_HELP.to_string();
     if let (Some(true), Some(api_base), api_key) = (
         client_config["type"]
             .as_str()
@@ -1436,27 +1440,22 @@ async fn set_client_models_config_with(
                     prompt::checkbox(prompter, "LLMs to include (required):", fetched_models)?;
             }
             Err(err) => {
-                eprintln!("✗ Fetch models failed: {err}");
+                models_help = format!("Fetch models failed: {err}. {MODELS_HELP}");
             }
         }
     }
     if model_names.is_empty() {
-        model_names = prompt_input_string(
-            prompter,
-            "LLMs to add",
-            true,
-            Some("Separated by commas, e.g. llama3.3,qwen2.5"),
-        )?
-        .split(',')
-        .filter_map(|v| {
-            let v = v.trim();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        })
-        .collect::<Vec<_>>();
+        model_names = prompt_input_string(prompter, "LLMs to add", true, Some(&models_help))?
+            .split(',')
+            .filter_map(|v| {
+                let v = v.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            })
+            .collect::<Vec<_>>();
     }
     if model_names.is_empty() {
         bail!("No models");
@@ -4003,9 +4002,11 @@ mod tests {
             Some("e.g. http(s)://{API_ADDR}/v1")
         );
         assert!(requests[2].sensitive);
-        assert_eq!(
-            requests[3].help.as_deref(),
-            Some("Separated by commas, e.g. llama3.3,qwen2.5")
+        let models_help = requests[3].help.as_deref().unwrap();
+        assert!(
+            models_help.starts_with("Fetch models failed: ")
+                && models_help.ends_with(". Separated by commas, e.g. llama3.3,qwen2.5"),
+            "{models_help}"
         );
         assert_eq!(requests[4].options, ["llama3.3", "qwen2.5-vision"]);
         assert_eq!(model_id, "my-local:qwen2.5-vision");
@@ -4253,6 +4254,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(*seen.lock().unwrap(), Some(Some("sk-local".to_string())));
+        assert_eq!(
+            prompter.requests()[3].help.as_deref(),
+            Some("Fetch models failed: offline. Separated by commas, e.g. llama3.3,qwen2.5")
+        );
         assert_eq!(model_id, "my-local:llama3.3");
         assert_eq!(
             clients,

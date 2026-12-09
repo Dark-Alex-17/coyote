@@ -19,6 +19,7 @@ use crate::client::{
     Client, Message, MessageRole, Model, call_chat_completions, call_chat_completions_streaming,
     call_chat_completions_streaming_quiet, init_client, oauth,
 };
+use crate::config::add_client::{add_client_interactive, added_client_message};
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, Input, LastMessage, MacroState,
     RequestContext, SessionScope, StateFlags, flatten_prompt_messages, macro_execute,
@@ -178,7 +179,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 67]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 68]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -233,6 +234,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 67]> = LazyLock::new(|| {
             AssertState::False(StateFlags::AGENT),
         ),
         ReplCommand::new(".model", "Switch LLM model", AssertState::pass()),
+        ReplCommand::new(
+            ".client",
+            "Manage model provider clients",
+            AssertState::pass(),
+        ),
         ReplCommand::new(
             ".prompt",
             "Invoke an MCP prompt and submit the result as chat input",
@@ -889,7 +895,10 @@ async fn dispatch_repl_line(
                     let app = Arc::clone(&ctx.app.config);
                     ctx.set_model_on_role_like(app.as_ref(), name)?;
                 }
-                None => println!("{}", ctx.render_hints("Usage: .model <name>")),
+                None => println!(
+                    "{}",
+                    ctx.render_hints("Usage: .model <name> (add a provider with .client add)")
+                ),
             },
             ".authenticate" => {
                 let current_model = ctx.current_model().clone();
@@ -1807,6 +1816,10 @@ async fn dispatch_repl_line(
                     )
                 }
             },
+            ".client" => match split_first_arg(args) {
+                Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
+                _ => println!("{}", ctx.render_hints("Usage: .client add")),
+            },
             _ => {
                 let name = cmd.strip_prefix('.').unwrap_or(&cmd);
                 let policy = ctx.macro_policy();
@@ -2391,6 +2404,37 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
         eprintln!("[exit {status}]");
     }
 
+    Ok(())
+}
+
+/// `.client add`. The session keeps the clients it loaded; the new one is
+/// picked up on the next start.
+async fn add_client(ctx: &RequestContext, notice: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
+    let config_path = paths::config_file();
+    // Creating the file is the first-run wizard, which draws straight on
+    // the terminal, so it is left to the CLI.
+    if !config_path.exists() {
+        bail!(
+            "There is no config file at {}; run `coyote --add-client` to create one",
+            config_path.display()
+        );
+    }
+    let fallback_names: Vec<String> = ctx
+        .app
+        .config
+        .clients
+        .iter()
+        .map(|client| oauth::client_config_info(client).0.to_string())
+        .collect();
+    let added = add_client_interactive(
+        &config_path,
+        &ctx.app.vault,
+        ctx.prompter.as_ref(),
+        &fallback_names,
+        notice,
+    )
+    .await?;
+    notice(&ctx.render_hints(&added_client_message(&added, &config_path)));
     Ok(())
 }
 
@@ -9043,8 +9087,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_67_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 67);
+    fn repl_commands_has_68_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 68);
     }
 
     #[test]
@@ -9251,6 +9295,136 @@ local_hello() {\n\
             "The input prompt needs a human and none is attached to this run; \
              run it without --headless or --acp-server"
         );
+    }
+
+    fn client_add_ctx(
+        vault: &crate::vault::Vault,
+        prompter: Arc<ScriptedPrompter>,
+    ) -> RequestContext {
+        let mut app = AppState::test_default();
+        app.vault = Arc::new(vault.clone());
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        ctx.prompter = prompter;
+        ctx
+    }
+
+    /// The answers that add a generic OpenAI-compatible client on a server
+    /// nobody listens on, keeping the default model. Each of `names` is
+    /// typed in turn at the name question.
+    fn generic_client_answers(names: &[&str]) -> Vec<PromptAnswer> {
+        let mut answers = vec![PromptAnswer::Selected("openai-compatible".to_string())];
+        answers.extend(
+            names
+                .iter()
+                .map(|name| PromptAnswer::Text(name.to_string())),
+        );
+        answers.extend([
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-lab".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+            PromptAnswer::Confirmed(false),
+        ]);
+        answers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_appends_to_the_config_and_leaves_the_session_alone() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add");
+        let store = crate::testing::TempLocalVault::new("repl-client-add");
+        let path = guard.path.join("config.yaml");
+        assert_eq!(paths::config_file(), path);
+        std::fs::write(&path, "clients:\n- type: openai\n").unwrap();
+        let prompter = Arc::new(ScriptedPrompter::new(generic_client_answers(&["lab box"])));
+        let ctx = client_add_ctx(&store.vault, prompter.clone());
+        let model_before = ctx.current_model().id();
+        let mut notices = Vec::new();
+
+        add_client(&ctx, &mut |line| notices.push(line.to_string()))
+            .await
+            .unwrap();
+
+        assert_eq!(prompter.requests().len(), 6);
+        assert!(
+            prompter.requests()[4]
+                .help
+                .as_deref()
+                .unwrap()
+                .starts_with("Fetch models failed: ")
+        );
+        assert_eq!(
+            notices,
+            [format!(
+                "Added client 'lab-box' to {}.\nRestart coyote for the change to take effect.",
+                path.display()
+            )]
+        );
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("  name: lab-box\n"), "{edited}");
+        assert_eq!(ctx.current_model().id(), model_before);
+        assert!(ctx.app.config.clients.is_empty());
+    }
+
+    /// The names already taken are read from the file on every run, so a
+    /// client added earlier in the session is a clash for the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_twice_in_a_session_asks_again_for_a_taken_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-twice");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-twice");
+        std::fs::write(guard.path.join("config.yaml"), "clients:\n- type: openai\n").unwrap();
+        let first = Arc::new(ScriptedPrompter::new(generic_client_answers(&["lab box"])));
+        let mut ctx = client_add_ctx(&store.vault, first);
+        add_client(&ctx, &mut |_| {}).await.unwrap();
+        let second = Arc::new(ScriptedPrompter::new(generic_client_answers(&[
+            "lab box", "lab-2",
+        ])));
+        ctx.prompter = second.clone();
+
+        add_client(&ctx, &mut |_| {}).await.unwrap();
+
+        let questions: Vec<String> = second
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(
+            questions[1..3],
+            [
+                "Provider Name (required):".to_string(),
+                crate::prompt::reask(
+                    "The name clashes with the existing client 'lab-box'.",
+                    "Provider Name (required):"
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_without_a_config_file_points_to_the_cli() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-missing");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-missing");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client add").await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "There is no config file at {}; run `coyote --add-client` to create one",
+                guard.path.join("config.yaml").display()
+            )
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(!guard.path.join("config.yaml").exists());
     }
 
     #[test]

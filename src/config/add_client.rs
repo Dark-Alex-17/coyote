@@ -51,7 +51,7 @@ fn add_client_dispatch(config_path: &Path) -> AddClientDispatch {
 pub(crate) async fn add_client_cli(
     config_path: &Path,
     prompter: &dyn Prompter,
-    notice: &mut dyn FnMut(&str),
+    notice: &mut (dyn FnMut(&str) + Send),
 ) -> Result<()> {
     match add_client_dispatch(config_path) {
         AddClientDispatch::Refuse => bail!(SANDBOX_REFUSAL),
@@ -98,7 +98,7 @@ pub(crate) async fn add_client_interactive(
     vault: &Vault,
     prompter: &dyn Prompter,
     fallback_names: &[String],
-    notice: &mut dyn FnMut(&str),
+    notice: &mut (dyn FnMut(&str) + Send),
 ) -> Result<AddedClient> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         bail!(SANDBOX_REFUSAL);
