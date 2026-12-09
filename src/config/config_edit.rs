@@ -151,8 +151,8 @@ pub(crate) fn client_names_from_str(src: &str) -> Result<Vec<String>> {
 pub(crate) fn entry_name(entry: &serde_yaml::Value) -> Option<&str> {
     entry
         .get("name")
-        .or_else(|| entry.get("type"))
         .and_then(serde_yaml::Value::as_str)
+        .or_else(|| entry.get("type").and_then(serde_yaml::Value::as_str))
 }
 
 /// Writes `content` over the file `path` resolves to, keeping `original`, the
@@ -528,6 +528,17 @@ mod tests {
             )
             .unwrap(),
             ["openai", "groq"]
+        );
+    }
+
+    #[test]
+    fn a_null_or_non_string_name_falls_back_to_the_type() {
+        assert_eq!(
+            client_names_from_str(
+                "clients:\n- type: openai\n  name: null\n- type: claude\n  name: 7\n"
+            )
+            .unwrap(),
+            ["openai", "claude"]
         );
     }
 

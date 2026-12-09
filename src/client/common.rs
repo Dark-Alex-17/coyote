@@ -743,7 +743,7 @@ async fn openai_compatible_client_config_with(
     if use_oauth {
         config["auth"] = "oauth".into();
     } else {
-        let key_name = openai_compatible_key_name(&name);
+        let key_name = api_key_name(&name);
         let placeholder = format!("{{{{{key_name}}}}}");
         // The key is optional, so a vault that cannot list (sandbox, remote
         // backend down) must not stop setup of a keyless server. A typed key
@@ -793,9 +793,9 @@ async fn openai_compatible_client_config_with(
     Ok(Some((model, clients)))
 }
 
-/// The name an OpenAI-compatible client's API key goes by, both as the
-/// vault secret and as the environment variable read in its place.
-fn openai_compatible_key_name(name: &str) -> String {
+/// The name a client's API key goes by, both as the vault secret and as the
+/// environment variable read in its place.
+pub(crate) fn api_key_name(name: &str) -> String {
     format!("{name}_API_KEY")
         .to_ascii_uppercase()
         .replace('-', "_")
@@ -1443,7 +1443,7 @@ async fn set_client_models_config_with(
         client_config["api_base"].as_str(),
         api_key
             .map(str::to_string)
-            .or_else(|| std::env::var(openai_compatible_key_name(name)).ok()),
+            .or_else(|| std::env::var(api_key_name(name)).ok()),
     ) {
         match abortable_run_with_spinner(
             fetcher(api_base, api_key.as_deref()),

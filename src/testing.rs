@@ -393,6 +393,10 @@ impl TempLocalVault {
         }
     }
 
+    pub(crate) fn password_file(&self) -> PathBuf {
+        self.dir.join("password")
+    }
+
     /// Whether the provider has written its secrets file, which it keeps
     /// at `<XDG_CONFIG_HOME>/<app>/vault.yml`.
     pub(crate) fn has_secrets_file(&self) -> bool {

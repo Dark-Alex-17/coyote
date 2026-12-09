@@ -300,9 +300,7 @@ macro_rules! create_oauth_supported_client_config {
         )?;
 
         if auth_method == "API Key" {
-            let env_name = format!("{name}_API_KEY")
-                .to_ascii_uppercase()
-                .replace('-', "_");
+            let env_name = $crate::client::api_key_name(name);
             let reused = $crate::client::reuse_existing_secrets(
                 vault,
                 std::slice::from_ref(&env_name),

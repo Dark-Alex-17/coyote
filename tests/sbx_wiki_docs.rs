@@ -1078,13 +1078,18 @@ fn usage_probe_base_kit_sentinel_vars_name_their_real_reader() {
     let (dockerfile, env) = base_kit_env();
     let bound = base_kit_credential_vars();
     let macros = src(&["client", "macros.rs"]);
+    let common = src(&["client", "common.rs"]);
     let unspaced = |text: &str| text.split_whitespace().collect::<String>();
     assert!(
         macros.contains("let name = name.unwrap_or(Self::NAME);")
             && unspaced(&macros).contains(&unspaced(
-                "format!(\"{name}_API_KEY\").to_ascii_uppercase()"
+                "let env_name = $crate::client::api_key_name(name);"
+            ))
+            && unspaced(&common).contains(&unspaced(
+                "fn api_key_name(name: &str) -> String { \
+                 format!(\"{name}_API_KEY\").to_ascii_uppercase().replace('-', \"_\")"
             )),
-        "a client's API key env var is <NAME>_API_KEY"
+        "a client's API key env var is <NAME>_API_KEY with '-' as '_'"
     );
     let clients = src(&["client", "mod.rs"]);
     let is_client = |provider: &str| clients.contains(&format!(", \"{provider}\", "));

@@ -1,7 +1,7 @@
 //! The interactive flow that adds one client to an existing `config.yaml`,
 //! shared by `coyote --add-client` and the REPL.
 
-use super::{AppConfig, Config, config_edit, create_config_file};
+use super::{AppConfig, CLIENTS_FIELD, Config, config_edit, create_config_file};
 use crate::client::{
     ALL_PROVIDER_MODELS, ChooseAnotherName, ClientConfig, NameCheck, OPENAI_COMPATIBLE_PROVIDERS,
     OpenAICompatibleClient, create_client_config, list_client_types, oauth, validate_client_name,
@@ -58,8 +58,7 @@ pub(crate) async fn add_client_cli(
         AddClientDispatch::FirstRun => create_config_file(config_path).await,
         AddClientDispatch::AddClient => {
             require_human(prompter, "add a client", ".")?;
-            let cfg = Config::load_with_interpolation(true, false).await?;
-            let app_config = AppConfig::from_config_lenient(cfg)?;
+            let app_config = load_app_config(config_path)?;
             let vault = Vault::init(&app_config)?;
             let added =
                 add_client_interactive(config_path, &vault, prompter, &app_config.clients, notice)
@@ -68,6 +67,31 @@ pub(crate) async fn add_client_cli(
             Ok(())
         }
     }
+}
+
+/// The config `--add-client` starts from. A file that cannot be edited in
+/// place, such as one with an unquoted `{{X}}` in a client, can also fail to
+/// load before interpolation; its clients are then dropped so the vault can
+/// still be built and the flow reaches its paste-in fallback.
+fn load_app_config(config_path: &Path) -> Result<AppConfig> {
+    let cfg = match Config::load_from_file(config_path) {
+        Ok((cfg, _)) => cfg,
+        Err(err) => match fs::read_to_string(config_path) {
+            Ok(content) if config_edit::parse_check(&content).is_err() => {
+                config_without_clients(&content).map_err(|_| err)?
+            }
+            _ => return Err(err),
+        },
+    };
+    AppConfig::from_config_lenient(cfg)
+}
+
+fn config_without_clients(content: &str) -> Result<Config> {
+    let mut raw: serde_yaml::Value = serde_yaml::from_str(content)?;
+    if let Some(map) = raw.as_mapping_mut() {
+        map.remove(CLIENTS_FIELD);
+    }
+    Config::load_from_str(&serde_yaml::to_string(&raw)?)
 }
 
 pub(crate) fn added_client_message(added: &AddedClient, config_path: &Path) -> String {
@@ -647,6 +671,47 @@ mod tests {
         assert_eq!(notices.len(), 2);
         assert!(notices[0].contains("cannot be edited automatically"));
         assert!(notices[1].starts_with("Add this entry to the `clients:` list"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_cli_reaches_the_snippet_for_a_config_that_only_loads_after_interpolation() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("add-client-cli-unquoted");
+        let store = TempLocalVault::new("add-client-cli-unquoted");
+        let original = format!(
+            "vault_password_file: {}\nclients:\n- type: openai\n  api_key: {{{{OPENAI_API_KEY}}}}\n",
+            store.password_file().display()
+        );
+        let path = write_config(&guard, &original);
+        let prompter = ScriptedPrompter::new(vec![
+            selected("openai-compatible"),
+            text("lab-2"),
+            text(OFFLINE_API_BASE),
+            text("sk-lab"),
+            text("llama3.3"),
+            PromptAnswer::Confirmed(true),
+        ]);
+        let mut notices = Vec::new();
+
+        let err = add_client_cli(&path, &prompter, &mut |line| notices.push(line.to_string()))
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!("{} was not changed", path.display())
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(notices.len(), 2);
+        assert!(notices[0].contains("cannot be edited automatically"));
+        assert!(notices[1].starts_with("Add this entry to the `clients:` list"));
+        assert!(load_app_config(&path).unwrap().clients.is_empty());
+        assert_eq!(
+            store.vault.get_secret("LAB_2_API_KEY", false).unwrap(),
+            "sk-lab"
+        );
     }
 
     #[test]
