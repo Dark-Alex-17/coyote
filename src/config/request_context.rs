@@ -6815,6 +6815,23 @@ impl RequestContext {
         enabled_mcp_servers: Option<Vec<String>>,
         abort_signal: AbortSignal,
     ) -> Result<()> {
+        let warnings = self
+            .rebuild_tool_scope_collecting_warnings(app, enabled_mcp_servers, abort_signal)
+            .await?;
+        for line in warnings {
+            eprintln!("{line}");
+        }
+        Ok(())
+    }
+
+    /// Does the work of `rebuild_tool_scope`, returning the blocked-server
+    /// warning lines instead of printing them.
+    async fn rebuild_tool_scope_collecting_warnings(
+        &mut self,
+        app: &AppConfig,
+        enabled_mcp_servers: Option<Vec<String>>,
+        abort_signal: AbortSignal,
+    ) -> Result<Vec<String>> {
         let policy = SkillPolicy::effective(
             app,
             self.role.as_ref(),
@@ -6847,6 +6864,7 @@ impl RequestContext {
         };
 
         let mut mcp_runtime = McpRuntime::new();
+        let mut warnings = Vec::new();
 
         if app.mcp_server_support
             && let Some(mcp_config) = &self.app.mcp_config
@@ -6902,9 +6920,7 @@ impl RequestContext {
             }
 
             if let Some(servers) = &enabled_mcp_servers {
-                for line in self.blocked_server_warning_lines(app, mcp_config, servers) {
-                    eprintln!("{line}");
-                }
+                warnings = self.blocked_server_warning_lines(app, mcp_config, servers);
             }
         }
 
@@ -6944,7 +6960,7 @@ impl RequestContext {
             tool_tracker,
         };
         self.refresh_mcp_tool_filters();
-        Ok(())
+        Ok(warnings)
     }
 
     /// In-place full recompute of `tool_scope.mcp_runtime.tool_filters` from
@@ -38424,19 +38440,16 @@ mod tests {
         );
         let app = ctx.app.config.clone();
         assert!(app.mcp_server_support);
-        let requested = strings(&["lacks", "all"]);
-        assert_eq!(
-            ctx.blocked_server_warning_lines(
-                &app,
-                ctx.app.mcp_config.as_ref().unwrap(),
-                &requested
-            ),
-            vec![format!("Warning: {}", lacks_message(&ctx))]
-        );
+        let requested = strings(&["lacks", "nope", "all"]);
 
-        run_async(ctx.rebuild_tool_scope(&app, Some(requested), utils::create_abort_signal()))
-            .unwrap();
+        let warnings = run_async(ctx.rebuild_tool_scope_collecting_warnings(
+            &app,
+            Some(requested),
+            utils::create_abort_signal(),
+        ))
+        .unwrap();
 
+        assert_eq!(warnings, vec![format!("Warning: {}", lacks_message(&ctx))]);
         assert!(ctx.tool_scope.mcp_runtime.is_empty());
         let meta: Vec<&str> = ctx
             .tool_scope
