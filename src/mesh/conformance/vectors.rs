@@ -22,9 +22,9 @@ use crate::mesh::announce::{
 };
 use crate::mesh::card::{
     ABOUT_MAX_CHARS, BRANCH_MAX_CHARS, CardRepo, CardSource, CardState, CardTodo,
-    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, REPO_NAME_MAX_CHARS, STATE_IDLE,
-    STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard, StatusError,
-    TODO_GOAL_MAX_CHARS,
+    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, PLAN_TITLE_MAX_CHARS,
+    REPO_NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard,
+    StatusError, TODO_GOAL_MAX_CHARS,
 };
 use crate::mesh::events::AccessDecision;
 use crate::mesh::grants::GRANT_RECORD_VERSION;
@@ -3535,19 +3535,19 @@ fn ext_vectors() -> Vec<Vector> {
             },
         ),
         row(
-            "card-string-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-string-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from("Ship")),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
-            "card-integer-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-integer-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from(1)),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
@@ -5896,6 +5896,54 @@ fn status_vectors() -> Vec<Vector> {
                 ],
             ),
             malformed("`branch` is not a string"),
+        ),
+        card(
+            "card-empty-plan-map-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-nil-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::Nil)]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-whitespace-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("  "))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-integer-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from(7))]),
+            malformed("`title` is not a string"),
+        ),
+        card(
+            "card-plan-title-at-120-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-title-of-121-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS + 1))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-with-an-unknown-sub-key-is-accepted-without-it",
+            Kind::Valid,
+            card_sub(
+                "plan",
+                vec![
+                    ("title", Value::from("Ship")),
+                    ("owner", Value::from("ada")),
+                ],
+            ),
+            accepted(minimal_card()),
         ),
         card(
             "card-nil-repo-branch-is-treated-as-absent",

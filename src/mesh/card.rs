@@ -45,6 +45,7 @@ pub(crate) fn state_label(code: u64) -> Option<&'static str> {
 pub(crate) const DISPLAY_NAME_MAX_CHARS: usize = 64;
 pub(crate) const OBJECTIVE_MAX_CHARS: usize = 280;
 pub(crate) const REPO_NAME_MAX_CHARS: usize = 64;
+pub(crate) const PLAN_TITLE_MAX_CHARS: usize = 120;
 pub(crate) const BRANCH_MAX_CHARS: usize = 64;
 pub(crate) const TODO_GOAL_MAX_CHARS: usize = 280;
 pub(crate) const ABOUT_MAX_CHARS: usize = 200;
@@ -162,7 +163,7 @@ impl StatusCard {
     /// Validates the version first, so a card from a newer Coyote is named as such rather
     /// than failing on whatever the newer layout changed. Every string is sanitised and
     /// capped as if this node had served it; a required string that comes out blank is
-    /// malformed.
+    /// malformed. A `plan` map is checked the same way and then dropped.
     pub(crate) fn from_value(value: &Value) -> Result<Self, StatusError> {
         let card = Fields::of(value).ok_or_else(|| malformed("the reply is not a map"))?;
         let version = card.u64("v")?.ok_or_else(|| malformed("`v` is missing"))?;
@@ -190,6 +191,10 @@ impl StatusCard {
             }),
             None => None,
         };
+        if let Some(plan) = card.map("plan")? {
+            plan.text("title", PLAN_TITLE_MAX_CHARS)?
+                .ok_or_else(|| malformed("`plan.title` is missing or blank"))?;
+        }
         let todo = match card.map("todo")? {
             Some(todo) => Some(CardTodo {
                 goal: todo.text("goal", TODO_GOAL_MAX_CHARS)?,
@@ -1471,7 +1476,7 @@ mod tests {
     }
 
     #[test]
-    fn a_card_from_a_build_that_still_sends_plan_parses_with_every_other_field_intact() {
+    fn a_valid_plan_is_dropped_with_every_other_field_intact() {
         let mut entries = vec![
             (Value::from("v"), Value::from(1u64)),
             (
@@ -1511,7 +1516,10 @@ mod tests {
 
         entries.push((
             Value::from("plan"),
-            Value::Map(vec![(Value::from("title"), Value::from("Ship"))]),
+            Value::Map(vec![
+                (Value::from("title"), Value::from("Ship")),
+                (Value::from("owner"), Value::from("ada")),
+            ]),
         ));
         let with_plan = StatusCard::from_value(&Value::Map(entries)).unwrap();
         assert_eq!(with_plan, without_plan);
@@ -1530,14 +1538,34 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_that_is_not_a_map_or_has_no_title_is_ignored() {
-        let without_plan = StatusCard::from_value(&card_with("about", Value::Nil)).unwrap();
-        for plan in [Value::from("Ship"), Value::from(1), Value::Map(vec![])] {
+    fn a_plan_that_is_not_a_map_is_malformed() {
+        for plan in [Value::from("Ship"), Value::from(1)] {
             assert_eq!(
-                StatusCard::from_value(&card_with("plan", plan)).unwrap(),
-                without_plan
+                StatusCard::from_value(&card_with("plan", plan)).unwrap_err(),
+                StatusError::Malformed("`plan` is not a map".into())
             );
         }
+    }
+
+    #[test]
+    fn a_plan_without_a_usable_title_is_malformed() {
+        for title in [None, Some(Value::Nil), Some(Value::from(" \u{200B} "))] {
+            let plan = Value::Map(
+                title
+                    .map(|title| (Value::from("title"), title))
+                    .into_iter()
+                    .collect(),
+            );
+            assert_eq!(
+                StatusCard::from_value(&card_with("plan", plan)).unwrap_err(),
+                StatusError::Malformed("`plan.title` is missing or blank".into())
+            );
+        }
+        let plan = Value::Map(vec![(Value::from("title"), Value::from(7))]);
+        assert_eq!(
+            StatusCard::from_value(&card_with("plan", plan)).unwrap_err(),
+            StatusError::Malformed("`title` is not a string".into())
+        );
     }
 
     fn card_with_state(state: Vec<(Value, Value)>) -> Value {
