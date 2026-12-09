@@ -1,6 +1,6 @@
 use super::agents::{self, AGENT_FUNCTION_PREFIX};
 use super::memory::MEMORY_FUNCTION_PREFIX;
-use super::mesh::MESH_FUNCTION_PREFIX;
+use super::mesh::is_mesh_tool;
 use super::prompt_channel::{Attachment, LineAssembler, Routed, Router, ToolPrompter};
 use super::rag_query::RAG_FUNCTION_PREFIX;
 use super::skill::SKILL_FUNCTION_PREFIX;
@@ -448,7 +448,7 @@ fn whitelist_rejection(tool: &str) -> Option<Value> {
     ];
     let reason = if tool.starts_with(AGENT_FUNCTION_PREFIX)
         || tool.starts_with(JOB_FUNCTION_PREFIX)
-        || tool.starts_with(MESH_FUNCTION_PREFIX)
+        || is_mesh_tool(tool)
     {
         Some(format!(
             "'{tool}' is already asynchronous; call it directly. Agents may start jobs, but jobs never start agents or other jobs."
@@ -2165,6 +2165,25 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(message.contains("interactive"));
+    }
+
+    #[test]
+    fn whitelist_rejects_any_mesh_prefixed_tool_as_already_asynchronous() {
+        let rejection = whitelist_rejection("mesh__other").unwrap();
+        let message = rejection["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("'mesh__other' is already asynchronous; call it directly."),
+            "{message}"
+        );
+        for tool in ["meshy__x", "Mesh__x"] {
+            let message = whitelist_rejection(tool)
+                .map(|rejection| rejection["message"].to_string())
+                .unwrap_or_default();
+            assert!(
+                !message.contains("already asynchronous"),
+                "{tool}: {message}"
+            );
+        }
     }
 
     /// The three file tools are kept off `job__start` by the same prefix refusal as the

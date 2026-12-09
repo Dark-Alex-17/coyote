@@ -47,7 +47,7 @@ use indexmap::IndexMap;
 use indoc::formatdoc;
 use jobs::JOB_FUNCTION_PREFIX;
 use memory::MEMORY_FUNCTION_PREFIX;
-use mesh::MESH_FUNCTION_PREFIX;
+use mesh::{MeshTool, is_mesh_tool};
 use rag_query::RAG_FUNCTION_PREFIX;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -1378,14 +1378,11 @@ impl Functions {
     }
 
     pub fn remove_mesh_functions(&mut self) {
-        self.declarations
-            .retain(|f| !f.name.starts_with(MESH_FUNCTION_PREFIX));
+        self.declarations.retain(|f| !is_mesh_tool(&f.name));
     }
 
     pub fn has_mesh_functions(&self) -> bool {
-        self.declarations
-            .iter()
-            .any(|f| f.name.starts_with(MESH_FUNCTION_PREFIX))
+        self.declarations.iter().any(|f| is_mesh_tool(&f.name))
     }
 
     #[cfg(test)]
@@ -2602,7 +2599,7 @@ impl ToolCall {
                         json!({"tool_call_error": error_msg})
                     })
             }
-            _ if cmd_name.starts_with(MESH_FUNCTION_PREFIX) => {
+            _ if is_mesh_tool(&cmd_name) => {
                 // Boxed so the mesh handlers' futures do not deepen this async body's
                 // layout past rustc's query depth limit.
                 Box::pin(mesh::handle_mesh_tool(ctx, &cmd_name, &json_data))
@@ -3995,17 +3992,10 @@ fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
 // by design; recording them would also break up detection of a real loop in the
 // calls they interleave with. The mesh polling tools (inbox checks, collect,
 // peer and session list views) repeat the same way.
-const MESH_LOOP_TRACKER_EXEMPT_TOOLS: [&str; 4] = [
-    "mesh__check_inbox",
-    "mesh__collect",
-    "mesh__peers",
-    "mesh__list",
-];
-
 fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX)
         || name.starts_with(JOB_FUNCTION_PREFIX)
-        || MESH_LOOP_TRACKER_EXEMPT_TOOLS.contains(&name)
+        || MeshTool::from_name(name).is_some_and(MeshTool::loop_exempt)
 }
 
 #[derive(Debug, Clone)]
@@ -5378,6 +5368,21 @@ mod tests {
                 polling.contains(name),
                 "{name} exemption"
             );
+        }
+    }
+
+    #[test]
+    fn loop_tracker_exempts_no_bare_or_undeclared_mesh_name() {
+        for name in [
+            "peers",
+            "check_inbox",
+            "collect",
+            "list",
+            "mesh__other",
+            "Mesh__peers",
+            "meshy__peers",
+        ] {
+            assert!(!is_loop_tracker_exempt(name), "{name} must not be exempt");
         }
     }
 
@@ -9542,6 +9547,52 @@ mod tests {
         let err = out["tool_call_error"].as_str().unwrap();
         assert!(err.starts_with("Todo tool failed"), "{err}");
         assert!(err.contains("Auto-continue is not enabled"), "{err}");
+    }
+
+    fn undescribed_declaration(name: &str) -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: name.to_string(),
+            description: String::new(),
+            parameters: JsonSchema::default(),
+            agent: false,
+        }
+    }
+
+    /// A user-declared `mesh__` name is swept with the built-in mesh tools; names that
+    /// only look like one are not.
+    #[test]
+    fn mesh_function_sweeps_take_any_mesh_prefixed_declaration() {
+        let mut f = Functions::default();
+        f.append_declaration(undescribed_declaration("meshy__x"));
+        f.append_declaration(undescribed_declaration("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+
+        f.append_declaration(undescribed_declaration("mesh__other"));
+        assert!(f.has_mesh_functions());
+
+        f.remove_mesh_functions();
+        assert!(!f.contains("mesh__other"));
+        assert!(f.contains("meshy__x"));
+        assert!(f.contains("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+    }
+
+    #[test]
+    fn eval_routes_a_user_declared_mesh_prefixed_tool_to_the_mesh_handler() {
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.tool_scope
+            .functions
+            .append_declaration(undescribed_declaration("mesh__other"));
+
+        let out = run_async(call_with_args("mesh__other", json!({})).eval(&mut ctx)).unwrap();
+
+        assert_eq!(
+            out,
+            json!({
+                "status": "error",
+                "message": "The mesh is not on in this session. Run `.mesh on` in the REPL (it is session-scoped; config.yaml is not changed).",
+            })
+        );
     }
 
     #[test]
