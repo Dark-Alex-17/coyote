@@ -5,6 +5,8 @@ pub(crate) mod builtin_manifest;
 mod bundles;
 pub(crate) mod child_sessions;
 mod command_prefix;
+#[cfg_attr(not(test), expect(dead_code, reason = "no caller until --add-client"))] // TASK-1078
+mod config_edit;
 pub(crate) mod conflict;
 mod input;
 mod install_remote;
