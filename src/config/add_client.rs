@@ -149,13 +149,21 @@ pub(crate) async fn add_client_interactive(
         {
             Ok((model_id, clients)) => break (model_id, single_client(clients)?),
             Err(err) if err.downcast_ref::<ChooseAnotherName>().is_some() => continue,
-            Err(err) => return Err(err),
+            Err(err) => {
+                return Err(err.context(
+                    "No client added. The vault may already hold this client's secret; \
+                     running the add again will offer to reuse it",
+                ));
+            }
         }
     };
     let name = client_name(&client)?;
 
     let question = format!("Set `{model_id}` as the default model in config.yaml?");
-    let default_model_id = prompt::confirm(prompter, question, false)?.then_some(model_id);
+    // Closing the question keeps the client; only the default stays as it was.
+    let default_model_id = prompt::confirm_or_cancel(prompter, question, false)?
+        .unwrap_or(false)
+        .then_some(model_id);
 
     let written = match preflight_error {
         Some(err) => Err(err),
@@ -830,6 +838,122 @@ mod tests {
         );
         assert_eq!(added.name, "lab-2");
         assert_eq!(store.vault.list_secrets(false).unwrap(), ["LAB_2_API_KEY"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_generic_name_clashing_with_a_vault_secret_can_go_back_to_the_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("add-client-generic-secret");
+        let store = TempLocalVault::new("add-client-generic-secret");
+        store
+            .vault
+            .set_secret_value("LAB_BOX_API_KEY", "old-lab")
+            .unwrap();
+        let path = write_config(&guard, &rendered_template());
+        let prompter = ScriptedPrompter::new(vec![
+            selected("openai-compatible"),
+            text("lab box"),
+            text(OFFLINE_API_BASE),
+            selected("Choose a different client name"),
+            text("lab-2"),
+            text(OFFLINE_API_BASE),
+            text("sk-2"),
+            text("llama3.3"),
+            PromptAnswer::Confirmed(false),
+        ]);
+
+        let added = add_client_interactive(&path, &store.vault, &prompter, &[], &mut no_notice)
+            .await
+            .unwrap();
+
+        assert_eq!(added.name, "lab-2");
+        assert_eq!(
+            questions(&prompter)[3..5],
+            [
+                "The vault already holds a secret named LAB_BOX_API_KEY:".to_string(),
+                "Provider Name (required):".to_string(),
+            ]
+        );
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "old-lab"
+        );
+        assert_eq!(
+            store.vault.get_secret("LAB_2_API_KEY", false).unwrap(),
+            "sk-2"
+        );
+        assert_eq!(
+            config_edit::client_names_from_str(&fs::read_to_string(&path).unwrap()).unwrap(),
+            ["openai", "lab-2"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn cancelling_the_default_model_question_keeps_the_client() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("add-client-model-cancel");
+        let store = TempLocalVault::new("add-client-model-cancel");
+        let path = write_config(&guard, &rendered_template());
+        let prompter = ScriptedPrompter::new(vec![
+            selected("openai-compatible"),
+            text("lab-box"),
+            text(OFFLINE_API_BASE),
+            text(""),
+            text("llama3.3"),
+            PromptAnswer::Cancelled,
+        ]);
+
+        let added = add_client_interactive(&path, &store.vault, &prompter, &[], &mut no_notice)
+            .await
+            .unwrap();
+
+        assert_eq!(added.default_model_id, None);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            config_edit::client_names_from_str(&edited).unwrap(),
+            ["openai", "lab-box"]
+        );
+        assert_eq!(
+            Config::load_from_str(&edited).unwrap().model_id,
+            "openai:gpt-4o"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_wizard_failure_after_the_secret_says_a_rerun_can_reuse_it() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("add-client-wizard-fails");
+        let store = TempLocalVault::new("add-client-wizard-fails");
+        let original = rendered_template();
+        let path = write_config(&guard, &original);
+        let prompter = ScriptedPrompter::new(vec![
+            selected("openai-compatible"),
+            text("lab-box"),
+            text(OFFLINE_API_BASE),
+            text("sk-lab"),
+            PromptAnswer::Cancelled,
+        ]);
+
+        let err = add_client_interactive(&path, &store.vault, &prompter, &[], &mut no_notice)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "No client added. The vault may already hold this client's secret; \
+             running the add again will offer to reuse it"
+        );
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "sk-lab"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 
     /// Rewrites the config file when the default-model question comes up,

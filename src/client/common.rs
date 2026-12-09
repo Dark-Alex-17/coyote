@@ -695,7 +695,8 @@ async fn openai_compatible_client_config_with(
         .map(|(_, api_base)| api_base)
         .unwrap_or("http(s)://{API_ADDR}/v1");
 
-    let name_asked = name.is_some();
+    // A caller that vets the typed name is one that can ask for it again.
+    let name_asked = name.is_some() || name_check.is_some();
     let name = match name {
         Some(name) => name.to_string(),
         None if client == OpenAICompatibleClient::NAME => {
