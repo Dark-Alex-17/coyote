@@ -1,3 +1,4 @@
+pub(crate) mod add_client;
 mod agent;
 mod app_config;
 mod app_state;
@@ -5,7 +6,6 @@ pub(crate) mod builtin_manifest;
 mod bundles;
 pub(crate) mod child_sessions;
 mod command_prefix;
-#[cfg_attr(not(test), expect(dead_code, reason = "no caller until --add-client"))] // TASK-1078
 mod config_edit;
 pub(crate) mod conflict;
 mod input;
@@ -1116,7 +1116,8 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
 
     let client = Select::new("API Provider (required):", list_client_types()).prompt()?;
 
-    let (model, clients_config) = create_client_config(client, None, &vault, &prompter).await?;
+    let (model, clients_config) =
+        create_client_config(client, None, None, &vault, &prompter).await?;
     let secrets = match &provider_choice {
         None => json!({
             "vault_password_file": vault.local_password_file()?.display().to_string()

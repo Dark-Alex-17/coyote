@@ -31,6 +31,7 @@ use crate::client::{
     Client, ModelType, call_chat_completions, call_chat_completions_streaming, catalog,
     list_models, oauth,
 };
+use crate::config::add_client::add_client_cli;
 use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
     Agent, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input, MemoryScope,
@@ -138,7 +139,7 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let text = if cli.acp_server || cli.memory_migrate.is_some() {
+    let text = if cli.acp_server || cli.memory_migrate.is_some() || cli.add_client {
         None
     } else {
         cli.text()?
@@ -311,6 +312,16 @@ async fn run_cli_flag(
         let report = memory_migrate::run(scope, cli.apply, round_chains)?;
         print!("{report}");
         report.into_result()?;
+        return Ok(true);
+    }
+
+    // Ahead of install_builtins, so a refused run writes nothing.
+    if cli.add_client {
+        let prompter = InquirePrompter::new(Arc::default());
+        add_client_cli(&paths::config_file(), &prompter, &mut |line| {
+            println!("{line}")
+        })
+        .await?;
         return Ok(true);
     }
 

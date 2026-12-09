@@ -117,8 +117,9 @@ macro_rules! register_client {
         /// `client` is the provider key from [`list_client_types`]. `name` is
         /// the client name the caller asked for, or `None` to name the client
         /// after the provider; with a name, a clash with an existing vault
-        /// secret can come back as `ChooseAnotherName`.
-        pub async fn create_client_config(client: &str, name: Option<&str>, vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
+        /// secret can come back as `ChooseAnotherName`. `name_check` vets the
+        /// name the generic openai-compatible provider asks for itself.
+        pub async fn create_client_config(client: &str, name: Option<&str>, name_check: Option<$crate::client::NameCheck<'_>>, vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
             if let Some(name) = name {
                 $crate::client::validate_client_name(name)?;
             }
@@ -127,7 +128,7 @@ macro_rules! register_client {
                     return $client::create_client_config(name, vault, prompter).await
                 }
             )+
-            if let Some(ret) = create_openai_compatible_client_config(client, name, vault, prompter).await? {
+            if let Some(ret) = create_openai_compatible_client_config(client, name, name_check, vault, prompter).await? {
                 return Ok(ret);
             }
             anyhow::bail!("Unknown client '{}'", client)

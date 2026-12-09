@@ -547,6 +547,9 @@ pub struct RerankResult {
 
 pub type PromptAction<'a> = (&'a str, &'a str, Option<&'a str>, bool);
 
+/// Says why a typed client name is refused, or `None` to accept it.
+pub type NameCheck<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 /// The human chose to go back and pick another client name rather than
 /// reuse a vault secret the name already maps to.
 #[derive(Debug)]
@@ -665,18 +668,23 @@ pub async fn create_config(
 
 /// `client` is the provider key picked from the client list. `name`, when
 /// the caller asked for it, replaces the generic provider's name question.
+/// `name_check` returns why the generic provider's typed name is refused,
+/// so it is asked again before anything reaches the vault.
 pub async fn create_openai_compatible_client_config(
     client: &str,
     name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
     vault: &Vault,
     prompter: &dyn Prompter,
 ) -> Result<Option<(String, Value)>> {
-    openai_compatible_client_config_with(client, name, vault, prompter, fetch_models).await
+    openai_compatible_client_config_with(client, name, name_check, vault, prompter, fetch_models)
+        .await
 }
 
 async fn openai_compatible_client_config_with(
     client: &str,
     name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
     vault: &Vault,
     prompter: &dyn Prompter,
     fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
@@ -690,7 +698,9 @@ async fn openai_compatible_client_config_with(
     let name_asked = name.is_some();
     let name = match name {
         Some(name) => name.to_string(),
-        None if client == OpenAICompatibleClient::NAME => prompt_provider_name(prompter)?,
+        None if client == OpenAICompatibleClient::NAME => {
+            prompt_provider_name(prompter, name_check)?
+        }
         None => client.to_string(),
     };
 
@@ -775,15 +785,22 @@ async fn openai_compatible_client_config_with(
 }
 
 /// The generic provider's name: spaces become '-', and anything else
-/// outside `[A-Za-z0-9_-]` is asked again.
-fn prompt_provider_name(prompter: &dyn Prompter) -> Result<String> {
+/// outside `[A-Za-z0-9_-]`, or refused by `name_check`, is asked again.
+fn prompt_provider_name(
+    prompter: &dyn Prompter,
+    name_check: Option<NameCheck<'_>>,
+) -> Result<String> {
     let label = "Provider Name (required):";
     let mut question = label.to_string();
     loop {
         let name = prompt::required_input(prompter, &question, None, None)?.replace(' ', "-");
-        match validate_client_name(&name) {
-            Ok(()) => return Ok(name),
-            Err(err) => question = prompt::reask(&format!("{err}."), label),
+        let refusal = match validate_client_name(&name) {
+            Ok(()) => name_check.and_then(|check| check(&name)),
+            Err(err) => Some(err.to_string()),
+        };
+        match refusal {
+            None => return Ok(name),
+            Some(reason) => question = prompt::reask(&format!("{reason}."), label),
         }
     }
 }
@@ -3887,9 +3904,10 @@ mod tests {
             PromptAnswer::Selected(model.clone()),
         ]);
 
-        let (model_id, clients) = create_client_config("cohere", None, &store.vault, &prompter)
-            .await
-            .unwrap();
+        let (model_id, clients) =
+            create_client_config("cohere", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
 
         assert_eq!(
             questions(&prompter),
@@ -3921,9 +3939,10 @@ mod tests {
             PromptAnswer::Selected(model.clone()),
         ]);
 
-        let (model_id, clients) = create_client_config("claude", None, &store.vault, &prompter)
-            .await
-            .unwrap();
+        let (model_id, clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
 
         assert_eq!(
             questions(&prompter),
@@ -3963,7 +3982,7 @@ mod tests {
         ]);
 
         let (model_id, clients) =
-            create_client_config("openai-compatible", None, &store.vault, &prompter)
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
                 .await
                 .unwrap();
 
@@ -4019,11 +4038,11 @@ mod tests {
         ]);
 
         let (cohere_id, cohere_clients) =
-            create_client_config("cohere", Some("cohere_work"), &store.vault, &prompter)
+            create_client_config("cohere", Some("cohere_work"), None, &store.vault, &prompter)
                 .await
                 .unwrap();
         let (claude_id, claude_clients) =
-            create_client_config("claude", Some("claude-work"), &store.vault, &prompter)
+            create_client_config("claude", Some("claude-work"), None, &store.vault, &prompter)
                 .await
                 .unwrap();
 
@@ -4085,12 +4104,13 @@ mod tests {
         ]);
 
         let (_, cohere_clients) =
-            create_client_config("cohere", Some("cohere-work"), &store.vault, &prompter)
+            create_client_config("cohere", Some("cohere-work"), None, &store.vault, &prompter)
                 .await
                 .unwrap();
-        let (_, claude_clients) = create_client_config("claude", None, &store.vault, &prompter)
-            .await
-            .unwrap();
+        let (_, claude_clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
 
         let reuse_question = |key: &str| {
             (
@@ -4151,9 +4171,15 @@ mod tests {
             "Choose a different client name".to_string(),
         )]);
 
-        let err = create_client_config("bedrock", Some("bedrock-work"), &store.vault, &prompter)
-            .await
-            .unwrap_err();
+        let err = create_client_config(
+            "bedrock",
+            Some("bedrock-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap_err();
 
         assert!(err.downcast_ref::<ChooseAnotherName>().is_some(), "{err:#}");
         assert_eq!(prompter.requests().len(), 1);
@@ -4188,7 +4214,7 @@ mod tests {
         let store = TempLocalVault::new("wizard-invalid-name");
         let prompter = ScriptedPrompter::refusing();
 
-        let err = create_client_config("cohere", Some("my/box"), &store.vault, &prompter)
+        let err = create_client_config("cohere", Some("my/box"), None, &store.vault, &prompter)
             .await
             .unwrap_err();
 
@@ -4215,6 +4241,7 @@ mod tests {
 
         let (model_id, clients) = openai_compatible_client_config_with(
             "openai-compatible",
+            None,
             None,
             &store.vault,
             &prompter,
@@ -4262,6 +4289,7 @@ mod tests {
         let (model_id, clients) = openai_compatible_client_config_with(
             "openai-compatible",
             Some("lab-box"),
+            None,
             &store.vault,
             &prompter,
             offline_fetcher(&seen),
@@ -4308,6 +4336,7 @@ mod tests {
         let err = openai_compatible_client_config_with(
             "openai-compatible",
             Some("lab-box"),
+            None,
             &store.vault,
             &prompter,
             offline_fetcher(&seen),
@@ -4356,6 +4385,7 @@ mod tests {
         let (model_id, clients) = openai_compatible_client_config_with(
             "openai-compatible",
             Some("lab-box"),
+            None,
             &vault,
             &prompter,
             offline_fetcher(&seen),
@@ -4389,10 +4419,15 @@ mod tests {
             PromptAnswer::Selected(model.clone()),
         ]);
 
-        let (model_id, clients) =
-            create_client_config("deepseek", Some("deepseek-work"), &store.vault, &prompter)
-                .await
-                .unwrap();
+        let (model_id, clients) = create_client_config(
+            "deepseek",
+            Some("deepseek-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap();
 
         assert_eq!(model_id, format!("deepseek-work:{model}"));
         assert_eq!(
@@ -4426,7 +4461,7 @@ mod tests {
         ]);
 
         let (model_id, _) =
-            create_client_config("openai-compatible", None, &store.vault, &prompter)
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
                 .await
                 .unwrap();
 

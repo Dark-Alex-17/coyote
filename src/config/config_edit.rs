@@ -135,12 +135,10 @@ pub(crate) fn verify_edit(
     Ok(())
 }
 
-/// Names of the clients already configured in the file at `path`: each
+/// Names of the clients already configured in the config text `src`: each
 /// entry's `name`, or its `type` when it has none.
-pub(crate) fn existing_client_names(path: &Path) -> Result<Vec<String>> {
-    let src =
-        fs::read_to_string(path).with_context(|| format!("Failed to read '{}'", path.display()))?;
-    let view = ConfigView::parse(&src)?;
+pub(crate) fn client_names_from_str(src: &str) -> Result<Vec<String>> {
+    let view = ConfigView::parse(src)?;
     Ok(view
         .clients()
         .iter()
@@ -494,19 +492,14 @@ mod tests {
     }
 
     #[test]
-    fn existing_client_names_prefers_name_over_type() {
-        let dir = temp_file("-config-edit-", "");
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("config.yaml");
-        fs::write(
-            &path,
-            "clients:\n- type: openai\n- type: openai-compatible\n  name: groq\n",
-        )
-        .unwrap();
-
-        assert_eq!(existing_client_names(&path).unwrap(), ["openai", "groq"]);
-
-        fs::remove_dir_all(&dir).unwrap();
+    fn client_names_prefer_name_over_type() {
+        assert_eq!(
+            client_names_from_str(
+                "clients:\n- type: openai\n- type: openai-compatible\n  name: groq\n"
+            )
+            .unwrap(),
+            ["openai", "groq"]
+        );
     }
 
     #[test]

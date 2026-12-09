@@ -1079,7 +1079,9 @@ fn usage_probe_base_kit_sentinel_vars_name_their_real_reader() {
     let bound = base_kit_credential_vars();
     let macros = src(&["client", "macros.rs"]);
     assert!(
-        macros.contains("format!(\"{}_API_KEY\", Self::NAME).to_ascii_uppercase()"),
+        macros.contains("let name = name.unwrap_or(Self::NAME);")
+            && macros
+                .contains("format!(\"{name}_API_KEY\")\n                .to_ascii_uppercase()"),
         "a client's API key env var is <NAME>_API_KEY"
     );
     let clients = src(&["client", "mod.rs"]);
