@@ -45,8 +45,8 @@ use crate::function::{
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpServerFeatures, McpServersConfig, McpTransportType, is_auth_required_error,
-    is_mcp_meta_function, mcp_meta_function_names,
+    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType, english_list,
+    is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
 };
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
@@ -122,6 +122,55 @@ pub(crate) fn expand_enabled_mcp_server_ids(
     }
 
     ids
+}
+
+/// The blocked servers `enabled_mcp_servers` asks for, each once with its
+/// missing secrets. Names, aliases and `all` resolve as in
+/// `expand_enabled_mcp_server_ids`, but against `mcp_config.blocked`.
+fn blocked_requested_ids(
+    app: &AppConfig,
+    mcp_config: &McpServersConfig,
+    enabled_mcp_servers: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let requested: Vec<String> = if enabled_mcp_servers.iter().any(|s| s.trim() == "all") {
+        mcp_config.blocked.keys().cloned().collect()
+    } else {
+        enabled_mcp_servers
+            .iter()
+            .map(|s| s.trim())
+            .flat_map(|item| {
+                if is_configured_mcp_server(mcp_config, item) {
+                    vec![item.to_string()]
+                } else {
+                    expand_mcp_server_alias(&app.mapping_mcp_servers, item)
+                }
+            })
+            .collect()
+    };
+
+    let mut seen = HashSet::new();
+    requested
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .filter_map(|id| {
+            let secrets = mcp_config.blocked.get(&id)?.clone();
+            Some((id, secrets))
+        })
+        .collect()
+}
+
+/// Configured server ids, including the ones blocked by missing secrets.
+fn configured_mcp_server_ids(mcp_config: &McpServersConfig) -> Vec<String> {
+    mcp_config
+        .mcp_servers
+        .keys()
+        .chain(mcp_config.blocked.keys())
+        .cloned()
+        .collect()
+}
+
+fn is_configured_mcp_server(mcp_config: &McpServersConfig, id: &str) -> bool {
+    mcp_config.mcp_servers.contains_key(id) || mcp_config.blocked.contains_key(id)
 }
 
 /// The agent's declared servers followed by `additions`, each once; just
@@ -1563,6 +1612,14 @@ impl RequestContext {
     }
 
     pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
+        if let Some(secrets) = self
+            .app
+            .mcp_config
+            .as_ref()
+            .and_then(|config| config.blocked.get(name))
+        {
+            bail!("{}", self.mcp_missing_secrets_message(name, secrets));
+        }
         let Some(spec) = self
             .app
             .mcp_config
@@ -3230,11 +3287,12 @@ impl RequestContext {
         }
 
         let configured_keys: Vec<String> = match &self.app.mcp_config {
-            Some(mcp_config) if !mcp_config.mcp_servers.is_empty() => {
-                mcp_config.mcp_servers.keys().cloned().collect()
-            }
-            _ => bail!("No MCP servers are configured. Please configure MCP servers first."),
+            Some(mcp_config) => configured_mcp_server_ids(mcp_config),
+            None => vec![],
         };
+        if configured_keys.is_empty() {
+            bail!("No MCP servers are configured. Please configure MCP servers first.");
+        }
         let is_alias = self.app.config.mapping_mcp_servers.contains_key(name);
         // 'all' is never an addition, so disabling it under an agent goes on
         // to the usual nothing-to-do answer.
@@ -3244,6 +3302,19 @@ impl RequestContext {
                 "MCP server '{name}' is not configured. Run `{}` to see what's available",
                 self.render_hints(".list mcp-servers")
             );
+        }
+        if enable
+            && name != "all"
+            && let Some(mcp_config) = &self.app.mcp_config
+        {
+            let blocked = blocked_requested_ids(&self.app.config, mcp_config, &[name.to_string()]);
+            if !blocked.is_empty() {
+                let messages: Vec<String> = blocked
+                    .iter()
+                    .map(|(id, secrets)| self.mcp_missing_secrets_message(id, secrets))
+                    .collect();
+                bail!("{}", messages.join("\n"));
+            }
         }
 
         if self.agent_accepting_mcp_additions().is_some() {
@@ -5158,10 +5229,15 @@ impl RequestContext {
                 .any(|id| has_layers(id))
     }
 
+    fn mcp_missing_secrets_message(&self, server: &str, secrets: &[String]) -> String {
+        self.render_hints(&McpMissingSecrets::new(server, secrets).to_string())
+            .into_owned()
+    }
+
     pub fn mcp_servers_listing(&self) -> Option<String> {
         let mut names: Vec<String> = vec![];
         if let Some(mcp_config) = &self.app.mcp_config {
-            names.extend(mcp_config.mcp_servers.keys().map(|v| v.to_string()));
+            names.extend(configured_mcp_server_ids(mcp_config));
         }
         names.extend(
             self.app
@@ -5197,11 +5273,25 @@ impl RequestContext {
             } else {
                 "✗".red().bold().to_string()
             };
-            let tag = if self.mcp_server_is_filtered(name) {
+            let mut tag = if self.mcp_server_is_filtered(name) {
                 " [filtered]"
             } else {
                 ""
-            };
+            }
+            .to_string();
+            if let Some(secrets) = self
+                .app
+                .mcp_config
+                .as_ref()
+                .and_then(|config| config.blocked.get(name))
+            {
+                let noun = if secrets.len() == 1 {
+                    "secret"
+                } else {
+                    "secrets"
+                };
+                tag.push_str(&format!(" (missing {noun}: {})", english_list(secrets)));
+            }
             out.push_str(&format!("  {marker} {name}{tag}\n"));
         }
 
@@ -5739,7 +5829,7 @@ impl RequestContext {
                             "No MCP servers are configured. Please configure MCP servers first before setting 'enabled_mcp_servers'."
                         );
                     };
-                    if mcp_config.mcp_servers.is_empty() {
+                    if configured_mcp_server_ids(mcp_config).is_empty() {
                         bail!(
                             "No MCP servers are configured. Please configure MCP servers first before setting 'enabled_mcp_servers'."
                         );
@@ -5747,7 +5837,7 @@ impl RequestContext {
 
                     if !servers.iter().all(|s| {
                         let server = s.trim();
-                        server == "all" || mcp_config.mcp_servers.contains_key(server)
+                        server == "all" || is_configured_mcp_server(mcp_config, server)
                     }) {
                         bail!(
                             "Some of the specified MCP servers in 'enabled_mcp_servers' are not fully configured. Please check your MCP server configuration."
@@ -5777,7 +5867,7 @@ impl RequestContext {
                     .app
                     .mcp_config
                     .as_ref()
-                    .is_some_and(|c| c.mcp_servers.contains_key(server));
+                    .is_some_and(|c| is_configured_mcp_server(c, server));
                 let is_alias = self.app.config.mapping_mcp_servers.contains_key(server);
                 if !is_configured && !is_alias {
                     bail!(
@@ -6356,7 +6446,7 @@ impl RequestContext {
                 } else {
                     let mut candidates: Vec<String> = vec![];
                     if let Some(mcp_config) = &self.app.mcp_config {
-                        candidates.extend(mcp_config.mcp_servers.keys().cloned());
+                        candidates.extend(configured_mcp_server_ids(mcp_config));
                     }
                     candidates.extend(self.app.config.mapping_mcp_servers.keys().cloned());
                     candidates.sort_unstable();
@@ -6369,7 +6459,7 @@ impl RequestContext {
                 self.app
                     .mcp_config
                     .as_ref()
-                    .map(|c| c.mcp_servers.keys().cloned().collect())
+                    .map(configured_mcp_server_ids)
                     .unwrap_or_default()
             } else {
                 current
@@ -6561,7 +6651,7 @@ impl RequestContext {
                     }
 
                     if let Some(mcp_config) = &self.app.mcp_config {
-                        values.extend(mcp_config.mcp_servers.keys().map(|v| v.to_string()));
+                        values.extend(configured_mcp_server_ids(mcp_config));
                     }
                     values.extend(app.mapping_mcp_servers.keys().map(|v| v.to_string()));
                     values.sort();
@@ -6790,6 +6880,15 @@ impl RequestContext {
                     eprintln!(
                         "Warning: {}",
                         self.render_hints(&McpAuthRequired { server: id, reason }.to_string())
+                    );
+                }
+            }
+
+            if let Some(servers) = &enabled_mcp_servers {
+                for (id, secrets) in blocked_requested_ids(app, mcp_config, servers) {
+                    eprintln!(
+                        "Warning: {}",
+                        self.mcp_missing_secrets_message(&id, &secrets)
                     );
                 }
             }
@@ -37744,6 +37843,12 @@ mod tests {
     }
 
     fn mcp_app_state(servers: &[&str]) -> Arc<AppState> {
+        mcp_app_state_with_blocked(servers, &[])
+    }
+
+    /// `servers` start normally; each `blocked` entry is a server left out
+    /// for the listed missing secrets.
+    fn mcp_app_state_with_blocked(servers: &[&str], blocked: &[(&str, &[&str])]) -> Arc<AppState> {
         let mcp_servers = servers
             .iter()
             .map(|name| {
@@ -37771,7 +37876,10 @@ mod tests {
             rag_cache: Arc::new(RagCache::default()),
             mcp_config: Some(McpServersConfig {
                 mcp_servers,
-                ..Default::default()
+                blocked: blocked
+                    .iter()
+                    .map(|(name, secrets)| (name.to_string(), strings(secrets)))
+                    .collect(),
             }),
             mcp_log_path: None,
             mcp_registry: None,
@@ -38224,6 +38332,228 @@ mod tests {
 
         let hub_line = listing.lines().find(|line| line.contains("hub")).unwrap();
         assert!(hub_line.contains("[filtered]"), "got:\n{listing}");
+    }
+
+    /// `gh` starts; `lacks` and `twice` are blocked; the alias `hub` maps
+    /// to `gh` and `lacks`. MCP support is off so no toggle spawns `gh`.
+    fn blocked_mcp_ctx() -> RequestContext {
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(
+                &["gh"],
+                &[("lacks", &["LACKS_TOKEN"]), ("twice", &["KEY_A", "KEY_B"])],
+            ),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| {
+            app.mcp_server_support = false;
+            app.mapping_mcp_servers
+                .insert("hub".to_string(), "gh,lacks".to_string());
+        });
+        ctx
+    }
+
+    fn lacks_message(ctx: &RequestContext) -> String {
+        ctx.mcp_missing_secrets_message("lacks", &strings(&["LACKS_TOKEN"]))
+    }
+
+    #[test]
+    fn blocked_requested_ids_resolves_names_aliases_and_all_once() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let lacks = ("lacks".to_string(), strings(&["LACKS_TOKEN"]));
+        let twice = ("twice".to_string(), strings(&["KEY_A", "KEY_B"]));
+
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &strings(&["lacks", "hub", " lacks "])),
+            vec![lacks.clone()]
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &strings(&["lacks", "all"])),
+            vec![lacks, twice]
+        );
+        assert!(blocked_requested_ids(app, mcp_config, &strings(&["gh", "nope"])).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn rebuild_tool_scope_with_blocked_servers_succeeds_and_offers_them_no_functions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(&[], &[("lacks", &["LACKS_TOKEN"])]),
+            WorkingMode::Cmd,
+        );
+        let app = ctx.app.config.clone();
+        assert!(app.mcp_server_support);
+
+        run_async(ctx.rebuild_tool_scope(
+            &app,
+            Some(strings(&["lacks", "all"])),
+            utils::create_abort_signal(),
+        ))
+        .unwrap();
+
+        assert!(ctx.tool_scope.mcp_runtime.is_empty());
+        let meta: Vec<&str> = ctx
+            .tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| is_mcp_meta_function(name))
+            .collect();
+        assert!(meta.is_empty(), "got: {meta:?}");
+    }
+
+    #[test]
+    fn info_mcp_server_reports_missing_secrets_for_a_blocked_server() {
+        let ctx = blocked_mcp_ctx();
+
+        let err = run_async(ctx.mcp_server_info("lacks")).unwrap_err();
+
+        assert_eq!(err.to_string(), lacks_message(&ctx));
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_enable_of_a_blocked_server_or_its_alias_reports_missing_secrets() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+
+        for name in ["lacks", "hub"] {
+            let err =
+                run_async(ctx.toggle_mcp_server("enable", name, utils::create_abort_signal()))
+                    .unwrap_err();
+
+            assert_eq!(err.to_string(), lacks_message(&ctx), "enabling {name}");
+            assert_eq!(ctx.app.config.enabled_mcp_servers, None, "enabling {name}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_of_a_blocked_server_removes_it() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["gh", "lacks"])));
+
+        run_async(ctx.toggle_mcp_server("disable", "lacks", utils::create_abort_signal())).unwrap();
+
+        assert_eq!(ctx.app.config.enabled_mcp_servers, Some(strings(&["gh"])));
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_under_all_keeps_the_blocked_servers() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["all"])));
+
+        run_async(ctx.toggle_mcp_server("disable", "gh", utils::create_abort_signal())).unwrap();
+
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["lacks", "twice"]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn every_server_blocked_still_counts_as_configured() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(&[], &[("lacks", &["LACKS_TOKEN"])]),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| app.mcp_server_support = false);
+
+        let err = run_async(ctx.toggle_mcp_server("enable", "lacks", utils::create_abort_signal()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), lacks_message(&ctx));
+
+        run_async(ctx.update("enabled_mcp_servers lacks", utils::create_abort_signal())).unwrap();
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["lacks"]))
+        );
+
+        run_async(ctx.toggle_mcp_server("disable", "lacks", utils::create_abort_signal())).unwrap();
+        assert_eq!(ctx.app.config.enabled_mcp_servers, Some(vec![]));
+
+        let listing = ctx.mcp_servers_listing().unwrap();
+        assert!(listing.contains("lacks"), "got:\n{listing}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_enabled_mcp_servers_accepts_a_blocked_server() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+
+        run_async(ctx.update("enabled_mcp_servers gh,lacks", utils::create_abort_signal()))
+            .unwrap();
+
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["gh", "lacks"]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn set_mcp_tools_accepts_a_blocked_server() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["lacks"])));
+
+        run_async(ctx.update("mcp_tools.lacks get_*", utils::create_abort_signal())).unwrap();
+
+        let map = ctx.app.config.mcp_tools.as_ref().unwrap();
+        assert_eq!(map.get("lacks"), Some(&strings(&["get_*"])));
+    }
+
+    #[test]
+    fn mcp_servers_listing_tags_blocked_servers_with_their_missing_secrets() {
+        let ctx = blocked_mcp_ctx();
+
+        let listing = ctx.mcp_servers_listing().unwrap();
+
+        let line = |name: &str| {
+            listing
+                .lines()
+                .find(|line| line.contains(&format!(" {name}")))
+                .unwrap_or_else(|| panic!("no {name} line in:\n{listing}"))
+                .to_string()
+        };
+        assert!(line("gh").ends_with(" gh"), "got:\n{listing}");
+        assert!(
+            line("lacks").ends_with(" lacks (missing secret: LACKS_TOKEN)"),
+            "got:\n{listing}"
+        );
+        assert!(
+            line("twice").ends_with(" twice (missing secrets: KEY_A and KEY_B)"),
+            "got:\n{listing}"
+        );
+    }
+
+    #[test]
+    fn mcp_completion_offers_blocked_servers() {
+        let mut ctx = blocked_mcp_ctx();
+        let offered = |ctx: &RequestContext, cmd: &str, args: &[&str]| -> Vec<String> {
+            ctx.repl_complete(cmd, args, "")
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect()
+        };
+
+        let enable = offered(&ctx, ".mcp", &["enable", ""]);
+        assert!(enable.contains(&"lacks".to_string()), "got: {enable:?}");
+        let set = offered(&ctx, ".set", &["enabled_mcp_servers", ""]);
+        assert!(set.contains(&"lacks".to_string()), "got: {set:?}");
+
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["all"])));
+        let disable = offered(&ctx, ".mcp", &["disable", ""]);
+        assert!(disable.contains(&"lacks".to_string()), "got: {disable:?}");
     }
 
     #[test]

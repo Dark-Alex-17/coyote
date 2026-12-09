@@ -781,7 +781,7 @@ impl McpMissingSecrets {
 }
 
 /// `items` as an English list: "A", "A and B", "A, B and C".
-fn english_list(items: &[String]) -> String {
+pub(crate) fn english_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [only] => only.clone(),
