@@ -923,22 +923,13 @@ async fn dispatch_repl_line(
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
                                 let server_name = rest;
-                                let server_spec = ctx
-                                    .app
-                                    .mcp_config
-                                    .as_ref()
-                                    .and_then(|c| c.mcp_servers.get(server_name))
-                                    .cloned();
-                                match server_spec {
-                                    None => {
-                                        bail!("MCP server '{}' not found in mcp.json.", server_name)
-                                    }
-                                    Some(spec) if !spec.is_remote() => bail!(
+                                match mcp_auth_server_spec(ctx, server_name)? {
+                                    spec if !spec.is_remote() => bail!(
                                         "MCP server '{}' uses stdio transport; \
                                          OAuth is only supported for http/sse servers.",
                                         server_name
                                     ),
-                                    Some(spec) => {
+                                    spec => {
                                         let url = spec
                                             .url
                                             .as_deref()
@@ -1848,6 +1839,17 @@ async fn dispatch_repl_line(
     }
 
     Ok(false)
+}
+
+fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::McpServer> {
+    let mcp_config = ctx.app.mcp_config.as_ref();
+    if let Some(spec) = mcp_config.and_then(|c| c.mcp_servers.get(server_name)) {
+        return Ok(spec.clone());
+    }
+    if let Some(secrets) = mcp_config.and_then(|c| c.blocked.get(server_name)) {
+        bail!("{}", mcp::McpMissingSecrets::new(server_name, secrets));
+    }
+    bail!("MCP server '{}' not found in mcp.json.", server_name)
 }
 
 enum Transport {
@@ -4021,6 +4023,32 @@ local_hello() {\n\
     /// state machine is far larger than a test thread's stack.
     async fn repl_command(ctx: &mut RequestContext, line: &str) -> Result<bool> {
         Box::pin(run_repl_command(ctx, create_abort_signal(), line)).await
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_reports_missing_secrets_for_a_blocked_server() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            blocked: [("github".to_string(), secrets.clone())].into(),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        let err = repl_command(&mut ctx, ".mcp auth github")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            mcp::McpMissingSecrets::new("github", &secrets).to_string()
+        );
+
+        let err = repl_command(&mut ctx, ".mcp auth ghost")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "MCP server 'ghost' not found in mcp.json.");
     }
 
     fn write_config_agent(name: &str) {

@@ -41,13 +41,13 @@ use crate::config::{
 use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
 use crate::graph::llm::CompletionFuture;
-use crate::mcp::McpServersConfig;
+use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
 use crate::repl::{EXIT_HOOK_DRAIN_TIMEOUT, Repl, TurnBracket, sweep_stale_pasted_images};
 use crate::turn::{SilentSink, TurnDriver, TurnMode};
 use crate::utils::*;
-use crate::vault::{Vault, interpolate_secrets};
+use crate::vault::Vault;
 use anyhow::{Context, Result, anyhow, bail};
 use clap::{CommandFactory, Parser};
 use clap_complete::CompleteEnv;
@@ -380,20 +380,7 @@ async fn run_cli_flag(
             .await
             .with_context(|| format!("Failed to read MCP config at '{}'", mcp_path.display()))?;
 
-        let (content, missing) = interpolate_secrets(&raw, &vault)?;
-        if !missing.is_empty() {
-            bail!(
-                "MCP config references vault secrets that are missing: {:?}",
-                missing
-            );
-        }
-
-        let mcp_config: McpServersConfig =
-            serde_json::from_str(&content).context("Failed to parse MCP config file")?;
-        let spec = mcp_config
-            .mcp_servers
-            .get(server_name.as_str())
-            .ok_or_else(|| anyhow!("MCP server '{server_name}' not found in mcp.json"))?;
+        let spec = auth_mcp_server_spec(&raw, &vault, server_name)?;
         if !spec.is_remote() {
             bail!(
                 "MCP server '{server_name}' is a stdio server; OAuth is only supported for http/sse servers"
@@ -1151,6 +1138,20 @@ fn resolve_oauth_client(
     Ok((name, provider))
 }
 
+/// The entry `--auth-mcp` authenticates. Only the target's own secrets
+/// matter: another server with a missing secret does not stop it.
+fn auth_mcp_server_spec(content: &str, vault: &Vault, server_name: &str) -> Result<McpServer> {
+    let mut mcp_config =
+        load_mcp_servers(content, vault).context("Failed to load MCP config file")?;
+    if let Some(spec) = mcp_config.mcp_servers.swap_remove(server_name) {
+        return Ok(spec);
+    }
+    match mcp_config.blocked.get(server_name) {
+        Some(secrets) => bail!("{}", McpMissingSecrets::new(server_name, secrets)),
+        None => bail!("MCP server '{server_name}' not found in mcp.json"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1287,5 +1288,40 @@ mod tests {
             .unwrap();
 
         assert_eq!(input.text(), "ab");
+    }
+
+    const AUTH_MCP_CONFIG: &str = r#"{"mcpServers": {
+  "docs": {"type": "http", "url": "https://docs.example/mcp"},
+  "github": {"type": "http", "url": "https://github.example/mcp",
+             "headers": {"Authorization": "Bearer {{AUTH_MCP_ABSENT}}"}}
+}}"#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn auth_mcp_server_spec_reports_missing_secrets_for_a_blocked_target() {
+        let _config = crate::testing::TestConfigDirGuard::new("auth-mcp-blocked");
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        let store = crate::testing::TempLocalVault::new("auth-mcp-blocked");
+
+        let err = auth_mcp_server_spec(AUTH_MCP_CONFIG, &store.vault, "github").unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            McpMissingSecrets::new("github", &["AUTH_MCP_ABSENT".to_string()]).to_string()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn auth_mcp_server_spec_ignores_another_blocked_server() {
+        let _config = crate::testing::TestConfigDirGuard::new("auth-mcp-other");
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        let store = crate::testing::TempLocalVault::new("auth-mcp-other");
+
+        let spec = auth_mcp_server_spec(AUTH_MCP_CONFIG, &store.vault, "docs").unwrap();
+        assert_eq!(spec.url.as_deref(), Some("https://docs.example/mcp"));
+
+        let err = auth_mcp_server_spec(AUTH_MCP_CONFIG, &store.vault, "ghost").unwrap_err();
+        assert_eq!(err.to_string(), "MCP server 'ghost' not found in mcp.json");
     }
 }

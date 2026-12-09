@@ -13,7 +13,7 @@ use crate::config::{
 };
 use crate::events::{AgentOutcome, Event, Origin};
 use crate::hooks::{self, HookEvent, ResolvedHook};
-use crate::mcp::is_auth_required_error;
+use crate::mcp::{McpMissingSecrets, is_auth_required_error};
 use crate::supervisor::mailbox::{Envelope, EnvelopePayload, Inbox, PeerRegistry, graph_agent_id};
 use crate::supervisor::notification::{
     MID_TURN_REPLY_RULE, SystemNotification, agent_notification,
@@ -1337,22 +1337,19 @@ async fn populate_agent_mcp_runtime(ctx: &mut RequestContext, server_ids: &[Stri
     }
 
     let app = Arc::clone(&ctx.app);
-    let server_specs = app
-        .mcp_config
-        .as_ref()
-        .map(|mcp_config| {
-            server_ids
-                .iter()
-                .filter_map(|id| {
-                    mcp_config
-                        .mcp_servers
-                        .get(id)
-                        .cloned()
-                        .map(|spec| (id.clone(), spec))
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let mut server_specs = Vec::new();
+    if let Some(mcp_config) = app.mcp_config.as_ref() {
+        for id in server_ids {
+            if let Some(spec) = mcp_config.mcp_servers.get(id) {
+                server_specs.push((id.clone(), spec.clone()));
+            } else if let Some(secrets) = mcp_config.blocked.get(id) {
+                warn!(
+                    "spawned agent skipped MCP server '{id}': {}",
+                    McpMissingSecrets::new(id, secrets)
+                );
+            }
+        }
+    }
 
     let mcp_hooks = McpServerHooks::resolve(ctx);
     for (id, spec) in server_specs {
@@ -15027,6 +15024,38 @@ mod tests {
 
         assert!(format!("{err:#}").contains("boom"), "{err:#}");
         assert!(ctx.tool_scope.mcp_runtime.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn populate_agent_mcp_runtime_skips_and_reports_blocked_servers() {
+        use crate::testing::{install_log_collector, warn_snapshot};
+
+        install_log_collector();
+        let mut state = AppState::test_default();
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        state.mcp_config = Some(McpServersConfig {
+            blocked: [("github".to_string(), secrets.clone())].into(),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(state), WorkingMode::Cmd);
+        let warned_before = warn_snapshot().len();
+
+        populate_agent_mcp_runtime(&mut ctx, &["github".into()])
+            .await
+            .expect("a blocked server must not fail the spawn");
+
+        assert!(ctx.tool_scope.mcp_runtime.is_empty());
+        let expected = format!(
+            "spawned agent skipped MCP server 'github': {}",
+            McpMissingSecrets::new("github", &secrets)
+        );
+        let warns: Vec<String> = warn_snapshot()
+            .into_iter()
+            .skip(warned_before)
+            .filter(|m| m.contains("skipped MCP server"))
+            .collect();
+        assert_eq!(warns, vec![expected]);
     }
 
     /// Two declared servers; the spawn path tries them in declaration order
