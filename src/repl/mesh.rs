@@ -23551,6 +23551,397 @@ mod tests {
             Ok(stdout_lines()[before..].join("\n"))
         }
 
+        /// The words typed after `.mesh`, with the sha256 of what the line prints, or of
+        /// `error: ` and the error it fails with. Typed out rather than built from COMMANDS
+        /// and GROUPS, so a reordered, reworded or dropped row in either shows up here. The
+        /// `.mesh` is added when the line runs, so the literal-path hygiene pin does not
+        /// read `--help` or the unknown words as hints naming undispatched commands.
+        const PINNED_HELP: &[(&str, &str)] = &[
+            (
+                "",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "--help",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "help",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "people",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "people help",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "people --help",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "help people",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "access",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "access help",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "access --help",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "help access",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "messaging",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "messaging help",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "messaging --help",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "help messaging",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "envoy",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "envoy help",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "envoy --help",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "help envoy",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "files",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "files help",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "files --help",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "help files",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "config",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "config help",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "config --help",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "help config",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "on --help",
+                "314c406155ab0479a7505dbaf8e109b19c7f670d431c480436c20257e5b29d47",
+            ),
+            (
+                "off --help",
+                "a12f7ba555305c4867f41208ccea767f0669ea4835bdaa6c9a5b2056129d4eea",
+            ),
+            (
+                "status --help",
+                "8f627a2a6e61f23a25b6de5125395cf7a239de665d56b81420622fcf24155cee",
+            ),
+            (
+                "session --help",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "help --help",
+                "a98ba3ecdc79e9624e97df4cda178e090eccea39462704758b6c513976cdfcde",
+            ),
+            (
+                "people list --help",
+                "1d0bd24c488c975199bd5042049eb52053c057018e88c8bdd83c94753ea1ad17",
+            ),
+            (
+                "people name --help",
+                "5f22da7de6bb7ca0c2d9fb727b389f0e00e50464aacfd9678d6235902049ff12",
+            ),
+            (
+                "people info --help",
+                "9090c120dc258d64cfeedfcc6e4df2aabf5aac1c1aac87bd342676e86fc42419",
+            ),
+            (
+                "people status --help",
+                "97a027bff218a1255c4066de2e7f96a7f9e149f043005a59a2d1ed58d2a50fe9",
+            ),
+            (
+                "access trust --help",
+                "5acc87526f012e8170a48a8eefed970d5bae69240dd8fd03d854a7b1b6da0496",
+            ),
+            (
+                "access revoke --help",
+                "bb654b26de445bbf6cf6bc17e3e2c22da3b7249190dedcd5cbc77763735d7781",
+            ),
+            (
+                "access block --help",
+                "e94ffc55ec677c1f1b9a5bbddd2f27cfa65406e57a221589a58646f0e76ee0d5",
+            ),
+            (
+                "access unblock --help",
+                "48603f80a82a872acc8612d8c2ac32821b44a6c28ee0e74e9a80c29c1a9ff3a1",
+            ),
+            (
+                "access forget --help",
+                "08cd15802a02af073cf4e4ff2c8a4ee2aa9949789fa9964a0be574f406819c0e",
+            ),
+            (
+                "access requests --help",
+                "3e79b45d6f22dd7f3d9f27d0d732f09e2753ad1c2758e69c3b78f42a9f541d55",
+            ),
+            (
+                "access ask --help",
+                "9314918f853154bddd1f73c036bea897e6d29dc0d067d152e982d7ee45772876",
+            ),
+            (
+                "messaging send --help",
+                "2337cfb922c46265defe08bded0cd7e405cd8d7ada42d7298d6040061081fa40",
+            ),
+            (
+                "messaging broadcast --help",
+                "9517180bf8870483d5cabdae94e576f0196c3dbc7b0485c71e0fc55850a238e1",
+            ),
+            (
+                "messaging inbox --help",
+                "0843c62fd67f00f1ed8da2c6175c7183de1e940692311803345753f4866fe97d",
+            ),
+            (
+                "messaging sync --help",
+                "8f8f097fa3c4a5486271fb4b5c302280e461aa34639a73fcac0eb7a32bc5d334",
+            ),
+            (
+                "messaging sent --help",
+                "28e35f2715a6047f82a1479278fd0338ec53a2e2ac8b500bf33dd99a25f43b3c",
+            ),
+            (
+                "messaging follow-up --help",
+                "c40bc27d6e35dd7d4620f39c19f6a7e87a8039e65508650468ffad74748aa3bf",
+            ),
+            (
+                "envoy brief --help",
+                "1965ceb1a8bd10a450cc7d4017704d4dfe43522fc6ab63db02d91aaee76e8f33",
+            ),
+            (
+                "envoy memory --help",
+                "3928cb4a1f267f40d615a5cccc6ea823dd85de2dd39376ec12d64d1241362a4e",
+            ),
+            (
+                "envoy questions --help",
+                "474c4798417c1bca6c5b127992575004284f45d9393f2885abc289c6d623f0bc",
+            ),
+            (
+                "envoy answer --help",
+                "ae573f6ae478539abf30468d25b1070b6e3e89e654106b6aca3b61c6189376c0",
+            ),
+            (
+                "envoy dismiss --help",
+                "cacb6bfa432e7fa1a8daa4b9fda87aaebc6d89cedfe95464461ab2069fef631b",
+            ),
+            (
+                "files list --help",
+                "906e99e2c4d7648164b42cfbbcbe29fa6aa1b9d6083720fc1370b30d119536de",
+            ),
+            (
+                "files allow --help",
+                "5b14812086d36818363b6d2ea414c8681cc419b9da95d4c31e6c357c2bea81bc",
+            ),
+            (
+                "files deny --help",
+                "7293ab01782c8ad3a0fc4a3b6599da82fa65c4231c8024186d9108f1d5d760fe",
+            ),
+            (
+                "files unshare --help",
+                "51bd9bc62d0602ada23615c8fff35be367c7a5f62780367e53078fdead1f4215",
+            ),
+            (
+                "files requests --help",
+                "009090bcc7fe21bd08dce1791978803c0e3757fa3c39bd21073c264f40b5eaff",
+            ),
+            (
+                "files grant --help",
+                "f4cc88774b8ace0d3f33455caf51177823700fad131822d8bcbcafdf54243066",
+            ),
+            (
+                "files refuse --help",
+                "7ae39e6f072ef2eeec14603e7745741172857d94595019e3293587c27117696a",
+            ),
+            (
+                "files request --help",
+                "6f39dc0ffe2c091585209689f5e9a39d1c02e1070787732121c56b661e5b0c42",
+            ),
+            (
+                "files fetch --help",
+                "731ab7f9a2a9c1b7a4bace521dd87d5ca7089d7db89d8b89ef0cda972c5f2286",
+            ),
+            (
+                "config show --help",
+                "6143adfee056d9a1d4586f05fb1ba4bd10c1d978facae1351b1e2ff07fe1f708",
+            ),
+            (
+                "config rotate-identity --help",
+                "311989c7759da47c0a6a6040e0ad304f97899410682c9927b549e5cbaece2622",
+            ),
+            (
+                "session",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "session name --help",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "bogus",
+                "cbd42ae9e98457d897532b7ec960c6ebac801a16f48cf531f2b960688f11250f",
+            ),
+            (
+                "people bogus",
+                "8a9fcdf81d1b36a9dac13218339883c65f7e1d31eb17c051533791130872c107",
+            ),
+            (
+                "bogus --help",
+                "cbd42ae9e98457d897532b7ec960c6ebac801a16f48cf531f2b960688f11250f",
+            ),
+            (
+                "people bogus --help",
+                "8a9fcdf81d1b36a9dac13218339883c65f7e1d31eb17c051533791130872c107",
+            ),
+            (
+                "session bogus",
+                "05bc884e624134f0117853f23583d8959064f669abeeda4401ad7a726ea44261",
+            ),
+        ];
+
+        #[test]
+        #[serial]
+        fn every_mesh_help_surface_and_unknown_command_prints_its_pinned_text() {
+            let _capture = capture::install();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+
+            for (words, digest) in PINNED_HELP {
+                let line = format!(".mesh {words}");
+                let line = line.trim_end();
+                let text = match run_async(out_of(&mut ctx, line)) {
+                    Ok(out) => out,
+                    Err(err) => format!("error: {err}"),
+                };
+                assert_eq!(
+                    hex_lower(&Sha256::digest(text.as_bytes())),
+                    *digest,
+                    "`{line}` printed:\n{text}"
+                );
+            }
+
+            let pinned = |words: String| PINNED_HELP.iter().any(|(pinned, _)| *pinned == words);
+            let verb_rows = COMMANDS
+                .iter()
+                .filter(|(group, verb, _, _)| match *group {
+                    "" => pinned(format!("{verb} --help")),
+                    group => pinned(format!("{group} {verb} --help")),
+                })
+                .count();
+            assert_eq!(
+                verb_rows,
+                COMMANDS.len(),
+                "every command's --help is pinned"
+            );
+            let group_rows = GROUPS
+                .iter()
+                .filter(|(group, _)| {
+                    [
+                        group.to_string(),
+                        format!("{group} help"),
+                        format!("{group} --help"),
+                        format!("help {group}"),
+                    ]
+                    .into_iter()
+                    .all(pinned)
+                })
+                .count();
+            assert_eq!(group_rows, GROUPS.len(), "every group's help is pinned");
+
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh access trust --help")).unwrap(),
+                [
+                    "Usage: .mesh access trust user <who> [--yes] | session <who> [--yes]",
+                    "  Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
+                    "  `user <who>` covers every session of theirs, now and later; `session <who>` that one session. `.mesh access help` shows which access command fits.",
+                ]
+                .join("\n")
+            );
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
+                [
+                    "config: Show your mesh settings and replace your mesh key",
+                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ command                      ┆ what it does                                                                               │",
+                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                                │",
+                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ .mesh config rotate-identity ┆ Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one │",
+                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────┘",
+                    "`.mesh config <command> --help` shows a command's usage.",
+                    "",
+                    "What the words mean:",
+                    "┌──────────┬──────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ word     ┆ meaning                                                                              │",
+                    "╞══════════╪══════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                   │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.           │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ key      ┆ What every user who trusts you knows you by; rotating it means they trust you again. │",
+                    "└──────────┴──────────────────────────────────────────────────────────────────────────────────────┘",
+                    "",
+                    "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination.",
+                ]
+                .join("\n")
+            );
+            assert_eq!(
+                err_of(&mut ctx, ".mesh bogus"),
+                "Unknown .mesh command 'bogus'. Type `.mesh help` for the list."
+            );
+            assert_eq!(
+                err_of(&mut ctx, &[".mesh", "people bogus"].join(" ")),
+                "Unknown .mesh command 'people bogus'. Type `.mesh help` for the list."
+            );
+        }
+
         /// The three open-id listings one after another, typed under `sigil`.
         #[cfg(unix)]
         async fn pending_out(ctx: &mut RequestContext, sigil: &str) -> Result<String> {
