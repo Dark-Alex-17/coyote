@@ -1185,9 +1185,9 @@ fn word_len(text: &str) -> usize {
 fn mesh_sub_verb(verb: &str) -> Option<&'static str> {
     COMMANDS
         .iter()
-        .find(|row| row.0.is_empty() && row.1 == verb)
+        .find(|row| row.group.is_empty() && row.verb == verb)
         .and_then(|row| {
-            row.2
+            row.usage
                 .strip_prefix(".mesh ")?
                 .strip_prefix(verb)?
                 .strip_prefix(' ')
@@ -1222,8 +1222,11 @@ fn mesh_path(rest: &str) -> Option<(String, usize)> {
 /// top-level verb, a top-level verb and the word its usage starts with, a group, a group
 /// and one of its verbs or `help`, or `help` and a group.
 fn mesh_dispatches(path: &str) -> bool {
-    let has_row =
-        |group: &str, verb: &str| COMMANDS.iter().any(|row| row.0 == group && row.1 == verb);
+    let has_row = |group: &str, verb: &str| {
+        COMMANDS
+            .iter()
+            .any(|row| row.group == group && row.verb == verb)
+    };
     match path.split_once(' ') {
         Some((group, verb)) if is_group(group) => verb == "help" || has_row(group, verb),
         Some(("help", group)) => is_group(group),
@@ -1241,8 +1244,8 @@ fn mesh_usage(path: &str) -> Option<&'static str> {
     };
     COMMANDS
         .iter()
-        .find(|row| row.0 == group && row.1 == verb)
-        .map(|row| row.2)
+        .find(|row| row.group == group && row.verb == verb)
+        .map(|row| row.usage)
 }
 
 /// Every `.mesh` command a page shows in its code, as (line, path, rest). The sigil
@@ -1398,20 +1401,20 @@ fn source_wiki_links(root: &Path) -> Vec<(String, usize, String, String, String)
 fn expected_command_rows() -> Vec<(String, String, &'static str, &'static str)> {
     COMMANDS
         .iter()
-        .map(|(group, verb, usage, summary)| {
-            if group.is_empty() {
+        .map(|row| {
+            if row.group.is_empty() {
                 (
                     "### Top level".to_string(),
-                    verb.to_string(),
-                    *usage,
-                    *summary,
+                    row.verb.to_string(),
+                    row.usage,
+                    row.summary,
                 )
             } else {
                 (
-                    format!("### `{group}`"),
-                    format!("{group} {verb}"),
-                    *usage,
-                    *summary,
+                    format!("### `{}`", row.group),
+                    format!("{} {}", row.group, row.verb),
+                    row.usage,
+                    row.summary,
                 )
             }
         })
@@ -1505,7 +1508,7 @@ fn command_table_hits(label: &str, page: &str) -> Vec<String> {
         .filter(|(line, heading)| in_section(*line) && heading_level(heading) == Some(3))
         .filter_map(|(_, heading)| heading.strip_prefix("### `")?.strip_suffix('`'))
         .collect();
-    let groups: BTreeSet<&str> = GROUPS.iter().map(|(group, _)| *group).collect();
+    let groups: BTreeSet<&str> = GROUPS.iter().map(|group| group.name).collect();
     if documented_groups != groups {
         hits.push(format!(
             "{label}: the group headings are {documented_groups:?}, GROUPS has {groups:?}"
