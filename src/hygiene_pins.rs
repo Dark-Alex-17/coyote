@@ -1556,7 +1556,7 @@ const MESH_NAME_IN_PROSE: &[&str] = &["command"];
 fn is_mesh_group(word: &str) -> bool {
     crate::repl::mesh::GROUPS
         .iter()
-        .any(|(group, _)| *group == word)
+        .any(|group| group.name == word)
 }
 
 /// The word a top-level `.mesh` verb takes before its arguments, read off its usage line:
@@ -1565,9 +1565,9 @@ fn is_mesh_group(word: &str) -> bool {
 fn mesh_sub_verb(verb: &str) -> Option<&'static str> {
     crate::repl::mesh::COMMANDS
         .iter()
-        .find(|row| row.0.is_empty() && row.1 == verb)
+        .find(|row| row.group.is_empty() && row.verb == verb)
         .and_then(|row| {
-            row.2
+            row.usage
                 .strip_prefix(".mesh ")?
                 .strip_prefix(verb)?
                 .strip_prefix(' ')
@@ -1635,7 +1635,7 @@ fn mesh_table_dispatches(path: &str) -> bool {
     let has_row = |group: &str, verb: &str| {
         crate::repl::mesh::COMMANDS
             .iter()
-            .any(|row| row.0 == group && row.1 == verb)
+            .any(|row| row.group == group && row.verb == verb)
     };
     match path.split_once(' ') {
         Some((group, verb)) if is_mesh_group(group) => verb == "help" || has_row(group, verb),

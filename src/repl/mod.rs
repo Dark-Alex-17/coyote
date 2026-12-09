@@ -9728,16 +9728,16 @@ local_hello() {\n\
             .collect();
         let tree: Vec<(&str, &str)> = mesh::COMMANDS
             .iter()
-            .filter(|(group, ..)| group.is_empty())
-            .map(|(_, verb, _, summary)| (*verb, *summary))
-            .chain(mesh::GROUPS.iter().copied())
+            .filter(|spec| spec.group.is_empty())
+            .map(|spec| (spec.verb, spec.summary))
+            .chain(mesh::GROUPS.iter().map(|g| (g.name, g.summary)))
             .collect();
         assert_eq!(commands.len(), 11);
         assert_eq!(commands, tree);
         let help = mesh::COMMANDS
             .iter()
-            .find(|(group, verb, ..)| group.is_empty() && *verb == "help")
-            .map(|(.., summary)| *summary);
+            .find(|spec| spec.group.is_empty() && spec.verb == "help")
+            .map(|spec| spec.summary);
         let bare = REPL_COMMANDS
             .iter()
             .find(|cmd| cmd.name == ".mesh")

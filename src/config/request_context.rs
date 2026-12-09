@@ -8050,8 +8050,8 @@ impl RequestContext {
             [group, _] if crate::repl::mesh::is_group(group) => {
                 return crate::repl::mesh::COMMANDS
                     .iter()
-                    .filter(|(name, ..)| name == group)
-                    .map(|(_, verb, _, summary)| (format!("{verb} "), Some(summary.to_string())))
+                    .filter(|spec| spec.group == *group)
+                    .map(|spec| (format!("{} ", spec.verb), Some(spec.summary.to_string())))
                     .collect();
             }
             [group, verb, rest @ ..] if crate::repl::mesh::is_group(group) => {
@@ -42712,7 +42712,7 @@ mod tests {
             assert!(
                 crate::repl::mesh::COMMANDS
                     .iter()
-                    .any(|(g, v, ..)| *g == group && *v == verb),
+                    .any(|spec| spec.group == group && spec.verb == verb),
                 "`{group} {verb}` completes but is no row of the command table"
             );
         }

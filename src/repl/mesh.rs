@@ -84,261 +84,477 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// (group, one-line summary), in `.mesh help` order.
-pub(crate) const GROUPS: &[(&str, &str)] = &[
-    (
-        "people",
-        "See the users and sessions you have heard from, and what one session is doing",
-    ),
-    (
-        "access",
-        "Decide whom you trust, block or forget, and answer requests to be trusted",
-    ),
-    (
-        "messaging",
-        "Send to people's sessions, read your inbox and follow up on what you asked",
-    ),
-    (
-        "envoy",
-        "Shape what your envoy tells other sessions and handle what it escalates to you",
-    ),
-    (
-        "files",
-        "Share files, decide requests for them and fetch other sessions' files",
-    ),
-    (
-        "config",
-        "Show your mesh settings and replace your mesh key",
-    ),
+/// A `.mesh` group and its one-line summary.
+pub(crate) struct GroupSpec {
+    pub(crate) name: &'static str,
+    pub(crate) summary: &'static str,
+}
+
+/// One `.mesh` command; `group` "" is the top level.
+pub(crate) struct VerbSpec {
+    pub(crate) group: &'static str,
+    pub(crate) verb: &'static str,
+    id: Verb,
+    pub(crate) usage: &'static str,
+    pub(crate) summary: &'static str,
+    /// What its `--help` says after the summary: one or two plain sentences on what it
+    /// does for you and what comes next.
+    pub(crate) note: Option<&'static str>,
+}
+
+/// The handler `run_verb` sends a command to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verb {
+    On,
+    Off,
+    Status,
+    Session,
+    Help,
+    PeopleList,
+    PeopleName,
+    PeopleInfo,
+    PeopleStatus,
+    AccessTrust,
+    AccessRevoke,
+    AccessBlock,
+    AccessUnblock,
+    AccessForget,
+    AccessRequests,
+    AccessAsk,
+    MessagingSend,
+    MessagingBroadcast,
+    MessagingInbox,
+    MessagingSync,
+    MessagingSent,
+    MessagingFollowUp,
+    EnvoyBrief,
+    EnvoyMemory,
+    EnvoyQuestions,
+    EnvoyAnswer,
+    EnvoyDismiss,
+    FilesList,
+    FilesAllow,
+    FilesDeny,
+    FilesUnshare,
+    FilesRequests,
+    FilesGrant,
+    FilesRefuse,
+    FilesRequest,
+    FilesFetch,
+    ConfigShow,
+    ConfigRotateIdentity,
+}
+
+/// The groups, in `.mesh help` order.
+pub(crate) const GROUPS: &[GroupSpec] = &[
+    GroupSpec {
+        name: "people",
+        summary: "See the users and sessions you have heard from, and what one session is doing",
+    },
+    GroupSpec {
+        name: "access",
+        summary: "Decide whom you trust, block or forget, and answer requests to be trusted",
+    },
+    GroupSpec {
+        name: "messaging",
+        summary: "Send to people's sessions, read your inbox and follow up on what you asked",
+    },
+    GroupSpec {
+        name: "envoy",
+        summary: "Shape what your envoy tells other sessions and handle what it escalates to you",
+    },
+    GroupSpec {
+        name: "files",
+        summary: "Share files, decide requests for them and fetch other sessions' files",
+    },
+    GroupSpec {
+        name: "config",
+        summary: "Show your mesh settings and replace your mesh key",
+    },
 ];
 
-/// (group, verb, usage, one-line summary), in `.mesh help` order; group "" is the top
-/// level. Dispatch, completion, the listings and every usage line read this table.
-pub(crate) const COMMANDS: &[(&str, &str, &str, &str)] = &[
-    (
-        "",
-        "on",
-        ".mesh on [--yes] [--fresh]",
-        "Join the mesh for this session only; config.yaml is not changed",
-    ),
-    (
-        "",
-        "off",
-        ".mesh off [--yes]",
-        "Leave the mesh and drop the mesh__* tools",
-    ),
-    (
-        "",
-        "status",
-        ".mesh status [\"objective\"|clear]",
-        "Show your session's status card or set its objective",
-    ),
-    (
-        "",
-        "session",
-        ".mesh session name <user>/<session> \"label\" | <user>/<session> --clear",
-        "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
-    ),
-    ("", "help", ".mesh help", "List the mesh commands by group"),
-    (
-        "people",
-        "list",
-        ".mesh people list",
-        "List the users and sessions you have heard, you first",
-    ),
-    (
-        "people",
-        "name",
-        ".mesh people name <user> \"name\" | <user> --clear",
-        "Give a user the name you call them, or clear it; `.mesh session name` labels one session",
-    ),
-    (
-        "people",
-        "info",
-        ".mesh people info <who>",
-        "Show what you know of one user or session, with its hashes",
-    ),
-    (
-        "people",
-        "status",
-        ".mesh people status <session>",
-        "Fetch a trusted session's status card",
-    ),
-    (
-        "access",
-        "trust",
-        ".mesh access trust user <who> [--yes] | session <who> [--yes]",
-        "Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
-    ),
-    (
-        "access",
-        "revoke",
-        ".mesh access revoke user <who> [--dry-run|--confirm revoke-<user-short>] | session <who> [--yes|--dry-run] | --stale [--older-than 30d] [--dry-run|--confirm prune-<N>]",
-        "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
-    ),
-    (
-        "access",
-        "block",
-        ".mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]",
-        "Refuse them and ignore their requests to be trusted; works before you have heard from them",
-    ),
-    (
-        "access",
-        "unblock",
-        ".mesh access unblock user <who> [--yes] | session <who> [--yes]",
-        "Lift a block; it grants nothing",
-    ),
-    (
-        "access",
-        "forget",
-        ".mesh access forget user <who> [--dry-run|--confirm forget-<user-short>]",
-        "Erase everything you know about them, blocks included; they become a stranger",
-    ),
-    (
-        "access",
-        "requests",
-        ".mesh access requests",
-        "People asking you to trust them",
-    ),
-    (
-        "access",
-        "ask",
-        ".mesh access ask <session> [--yes] [--intro \"text\"]",
-        "Ask a session to trust you, with an optional intro",
-    ),
-    (
-        "messaging",
-        "send",
-        ".mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]",
-        "Send your own text to one session, bypassing the model",
-    ),
-    (
-        "messaging",
-        "broadcast",
-        ".mesh messaging broadcast [--yes] \"text\"",
-        "Send a bulletin to every trusted session with a known path",
-    ),
-    (
-        "messaging",
-        "inbox",
-        ".mesh messaging inbox [clear [--yes] | --purge-files [--yes|--dry-run]]",
-        "Show the messages other sessions sent this one, the new ones marked; `clear` empties the list",
-    ),
-    (
-        "messaging",
-        "sync",
-        ".mesh messaging sync",
-        "Fetch now the messages a propagation node holds for this session",
-    ),
-    (
-        "messaging",
-        "sent",
-        ".mesh messaging sent",
-        "List what your sessions sent and asked: open messages and questions, open or answered",
-    ),
-    (
-        "messaging",
-        "follow-up",
-        ".mesh messaging follow-up <id> [\"text\"] [--attach <path> [--force]]",
-        "Follow up on a message you sent or a question you asked",
-    ),
-    (
-        "envoy",
-        "brief",
-        ".mesh envoy brief [note \"text\"|note clear|auto|manual|off]",
-        "Show the brief your envoy answers other sessions with, or set its note or mode",
-    ),
-    (
-        "envoy",
-        "memory",
-        ".mesh envoy memory forget <user|all> [thread] [--yes|--dry-run]",
-        "Forget what the envoy remembers of a user's threads: one user, one of their threads, or everything",
-    ),
-    (
-        "envoy",
-        "questions",
-        ".mesh envoy questions",
-        "List the questions other sessions escalated to you",
-    ),
-    (
-        "envoy",
-        "answer",
-        ".mesh envoy answer <id> [\"text\"] [--attach <path> [--force]]",
-        "Answer a question another session escalated to you",
-    ),
-    (
-        "envoy",
-        "dismiss",
-        ".mesh envoy dismiss <id> [--silent] | --all [--silent] [--yes|--dry-run]",
-        "Dismiss an escalated question: the asker hears that you declined, or nothing with --silent",
-    ),
-    (
-        "files",
-        "list",
-        ".mesh files list [<session> [--prefix <path>] [--next <cursor>]] [--peer <who>] [--effective [--all]]",
-        "List your share rules and the file each came from, the files a user or session may fetch from you, or the files a session shares with you",
-    ),
-    (
-        "files",
-        "allow",
-        ".mesh files allow docs/** [--peer <who>] [--force] [--global|--workspace] [--yes|--dry-run]",
-        "Share files matching a pattern with every trusted session, or with one user or session",
-    ),
-    (
-        "files",
-        "deny",
-        ".mesh files deny \"src/vault/*\" [--global|--workspace] [--yes|--dry-run]",
-        "Never share files matching a pattern, whatever `files allow` says; a share rule, not a refusal of a session (that is `access block`)",
-    ),
-    (
-        "files",
-        "unshare",
-        ".mesh files unshare docs/** [--global|--workspace] [--yes|--dry-run]",
-        "Remove the allow or deny share rule that holds a pattern",
-    ),
-    (
-        "files",
-        "requests",
-        ".mesh files requests",
-        "List the access requests other sessions sent",
-    ),
-    (
-        "files",
-        "grant",
-        ".mesh files grant <id> [--standing [--global|--workspace]] [--for 30m|2h|1d]",
-        "Grant a session's access request: once for a while, or standing in the share list",
-    ),
-    (
-        "files",
-        "refuse",
-        ".mesh files refuse <id>",
-        "Refuse a session's access request",
-    ),
-    (
-        "files",
-        "request",
-        ".mesh files request <session> <path>... [--reason \"text\"] [--yes]",
-        "Ask a trusted session's user for access to files it does not share yet",
-    ),
-    (
-        "files",
-        "fetch",
-        ".mesh files fetch <session> <path> [--if-sha256 <hex>]",
-        "Fetch one file a trusted session shares into your session's staging inbox",
-    ),
-    (
-        "config",
-        "show",
-        ".mesh config show",
-        "Show the mesh settings and this session's place on the mesh",
-    ),
-    (
-        "config",
-        "rotate-identity",
-        ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
-        "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
-    ),
+/// The commands, in `.mesh help` order. Dispatch, completion, the listings and every
+/// usage line read this table.
+pub(crate) const COMMANDS: &[VerbSpec] = &[
+    VerbSpec {
+        group: "",
+        verb: "on",
+        id: Verb::On,
+        usage: ".mesh on [--yes] [--fresh]",
+        summary: "Join the mesh for this session only; config.yaml is not changed",
+        note: Some(
+            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "off",
+        id: Verb::Off,
+        usage: ".mesh off [--yes]",
+        summary: "Leave the mesh and drop the mesh__* tools",
+        note: Some(
+            "Other sessions stop hearing this one until you join again; nothing you trusted or shared is forgotten.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "status",
+        id: Verb::Status,
+        usage: ".mesh status [\"objective\"|clear]",
+        summary: "Show your session's status card or set its objective",
+        note: Some(
+            "Bare, it shows the card trusted sessions get when they ask what you are doing. A quoted objective replaces the card's for this session; `clear` goes back to the session's own.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "session",
+        id: Verb::Session,
+        usage: ".mesh session name <user>/<session> \"label\" | <user>/<session> --clear",
+        summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
+        note: Some(
+            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "help",
+        id: Verb::Help,
+        usage: ".mesh help",
+        summary: "List the mesh commands by group",
+        note: Some(
+            "`.mesh <group>` lists one group's commands and what its words mean; `--help` after any command shows its usage.",
+        ),
+    },
+    VerbSpec {
+        group: "people",
+        verb: "list",
+        id: Verb::PeopleList,
+        usage: ".mesh people list",
+        summary: "List the users and sessions you have heard, you first",
+        note: Some(
+            "Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means.",
+        ),
+    },
+    VerbSpec {
+        group: "people",
+        verb: "name",
+        id: Verb::PeopleName,
+        usage: ".mesh people name <user> \"name\" | <user> --clear",
+        summary: "Give a user the name you call them, or clear it; `.mesh session name` labels one session",
+        note: Some(
+            "The name is yours alone: it is never sent, and it replaces the name they advertised in every line you see. Naming someone grants them nothing.",
+        ),
+    },
+    VerbSpec {
+        group: "people",
+        verb: "info",
+        id: Verb::PeopleInfo,
+        usage: ".mesh people info <who>",
+        summary: "Show what you know of one user or session, with its hashes",
+        note: Some(
+            "It works for anyone you have heard of, trusted or not, and shows the whole hashes you can type in place of a name.",
+        ),
+    },
+    VerbSpec {
+        group: "people",
+        verb: "status",
+        id: Verb::PeopleStatus,
+        usage: ".mesh people status <session>",
+        summary: "Fetch a trusted session's status card",
+        note: Some(
+            "The card says what that session is doing: its objective, state, repo and todo. Only a session you trust is asked, and it answers only if it trusts you too.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "trust",
+        id: Verb::AccessTrust,
+        usage: ".mesh access trust user <who> [--yes] | session <who> [--yes]",
+        summary: "Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
+        note: Some(
+            "`user <who>` covers every session of theirs, now and later; `session <who>` that one session. `.mesh access help` shows which access command fits.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "revoke",
+        id: Verb::AccessRevoke,
+        usage: ".mesh access revoke user <who> [--dry-run|--confirm revoke-<user-short>] | session <who> [--yes|--dry-run] | --stale [--older-than 30d] [--dry-run|--confirm prune-<N>]",
+        summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
+        note: Some(
+            "They are refused from then on, and a request they send shows in `.mesh access requests`; revoking a user prints a token first, which you pass back with --confirm.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "block",
+        id: Verb::AccessBlock,
+        usage: ".mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]",
+        summary: "Refuse them and ignore their requests to be trusted; works before you have heard from them",
+        note: Some(
+            "Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "unblock",
+        id: Verb::AccessUnblock,
+        usage: ".mesh access unblock user <who> [--yes] | session <who> [--yes]",
+        summary: "Lift a block; it grants nothing",
+        note: Some("They can ask to be trusted again; to let them in, trust them as well."),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "forget",
+        id: Verb::AccessForget,
+        usage: ".mesh access forget user <who> [--dry-run|--confirm forget-<user-short>]",
+        summary: "Erase everything you know about them, blocks included; they become a stranger",
+        note: Some(
+            "Their names, trust records, blocks, requests and your envoy's memory of them go. It prints a token first, which you pass back with --confirm.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "requests",
+        id: Verb::AccessRequests,
+        usage: ".mesh access requests",
+        summary: "People asking you to trust them",
+        note: Some(
+            "Each row shows who asked, when, and their intro; `.mesh access trust session <who>` lets one in.",
+        ),
+    },
+    VerbSpec {
+        group: "access",
+        verb: "ask",
+        id: Verb::AccessAsk,
+        usage: ".mesh access ask <session> [--yes] [--intro \"text\"]",
+        summary: "Ask a session to trust you, with an optional intro",
+        note: Some(
+            "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides.",
+        ),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "send",
+        id: Verb::MessagingSend,
+        usage: ".mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]",
+        summary: "Send your own text to one session, bypassing the model",
+        note: Some(REPLY_LANDS_NOTE),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "broadcast",
+        id: Verb::MessagingBroadcast,
+        usage: ".mesh messaging broadcast [--yes] \"text\"",
+        summary: "Send a bulletin to every trusted session with a known path",
+        note: Some(
+            "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox.",
+        ),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "inbox",
+        id: Verb::MessagingInbox,
+        usage: ".mesh messaging inbox [clear [--yes] | --purge-files [--yes|--dry-run]]",
+        summary: "Show the messages other sessions sent this one, the new ones marked; `clear` empties the list",
+        note: Some(
+            "Reading takes nothing away: the model reads the same messages with mesh__check_inbox and keeps its own place. `clear` removes what you and the model have both read and hides the rest from you; the model still gets them, and the inbox lasts for this session only.",
+        ),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "sync",
+        id: Verb::MessagingSync,
+        usage: ".mesh messaging sync",
+        summary: "Fetch now the messages a propagation node holds for this session",
+        note: Some(
+            "Messages sent while this session was away wait on a propagation node until it is asked. Joining asks once and a timer asks again; this asks now.",
+        ),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "sent",
+        id: Verb::MessagingSent,
+        usage: ".mesh messaging sent",
+        summary: "List what your sessions sent and asked: open messages and questions, open or answered",
+        note: Some(
+            "Each entry shows whom you asked and whether an answer came back; the model collects answers with mesh__collect, and `.mesh messaging follow-up <id>` continues one.",
+        ),
+    },
+    VerbSpec {
+        group: "messaging",
+        verb: "follow-up",
+        id: Verb::MessagingFollowUp,
+        usage: ".mesh messaging follow-up <id> [\"text\"] [--attach <path> [--force]]",
+        summary: "Follow up on a message you sent or a question you asked",
+        note: Some(
+            "The text goes to the session you asked, in the same thread; without text you are asked for it.",
+        ),
+    },
+    VerbSpec {
+        group: "envoy",
+        verb: "brief",
+        id: Verb::EnvoyBrief,
+        usage: ".mesh envoy brief [note \"text\"|note clear|auto|manual|off]",
+        summary: "Show the brief your envoy answers other sessions with, or set its note or mode",
+        note: Some(
+            "The brief is what your envoy may tell other sessions about this one: the objective, the status card and your note. Sessions asking \"what are you working on?\" get answers from it without interrupting you; set it to share more or less.",
+        ),
+    },
+    VerbSpec {
+        group: "envoy",
+        verb: "memory",
+        id: Verb::EnvoyMemory,
+        usage: ".mesh envoy memory forget <user|all> [thread] [--yes|--dry-run]",
+        summary: "Forget what the envoy remembers of a user's threads: one user, one of their threads, or everything",
+        note: Some(
+            "Your envoy remembers its threads with each user so a follow-up makes sense; this erases that memory and nothing else.",
+        ),
+    },
+    VerbSpec {
+        group: "envoy",
+        verb: "questions",
+        id: Verb::EnvoyQuestions,
+        usage: ".mesh envoy questions",
+        summary: "List the questions other sessions escalated to you",
+        note: Some(
+            "Your envoy passes you a question it cannot answer from the brief; answer it with `.mesh envoy answer <id>` or turn it down with `.mesh envoy dismiss <id>`.",
+        ),
+    },
+    VerbSpec {
+        group: "envoy",
+        verb: "answer",
+        id: Verb::EnvoyAnswer,
+        usage: ".mesh envoy answer <id> [\"text\"] [--attach <path> [--force]]",
+        summary: "Answer a question another session escalated to you",
+        note: Some(
+            "Your answer goes back to the session that asked; without text you are asked for it.",
+        ),
+    },
+    VerbSpec {
+        group: "envoy",
+        verb: "dismiss",
+        id: Verb::EnvoyDismiss,
+        usage: ".mesh envoy dismiss <id> [--silent] | --all [--silent] [--yes|--dry-run]",
+        summary: "Dismiss an escalated question: the asker hears that you declined, or nothing with --silent",
+        note: Some("`--all` dismisses every open question at once, after asking."),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "list",
+        id: Verb::FilesList,
+        usage: ".mesh files list [<session> [--prefix <path>] [--next <cursor>]] [--peer <who>] [--effective [--all]]",
+        summary: "List your share rules and the file each came from, the files a user or session may fetch from you, or the files a session shares with you",
+        note: Some(
+            "Bare, it lists your allow and deny rules; `--effective` lists the files they share, and `--peer <who>` narrows that to one user or session.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "allow",
+        id: Verb::FilesAllow,
+        usage: ".mesh files allow docs/** [--peer <who>] [--force] [--global|--workspace] [--yes|--dry-run]",
+        summary: "Share files matching a pattern with every trusted session, or with one user or session",
+        note: Some(
+            "Only trusted sessions can fetch what you share, and a deny rule or the built-in deny list still wins. A pattern that matches many files is confirmed first.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "deny",
+        id: Verb::FilesDeny,
+        usage: ".mesh files deny \"src/vault/*\" [--global|--workspace] [--yes|--dry-run]",
+        summary: "Never share files matching a pattern, whatever `files allow` says; a share rule, not a refusal of a session (that is `access block`)",
+        note: Some(
+            "Use it to hold secrets back under a broad allow; `.mesh files unshare` removes the rule.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "unshare",
+        id: Verb::FilesUnshare,
+        usage: ".mesh files unshare docs/** [--global|--workspace] [--yes|--dry-run]",
+        summary: "Remove the allow or deny share rule that holds a pattern",
+        note: Some(
+            "Files an allow rule shared stop being fetchable; files a deny rule held back may be shared again.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "requests",
+        id: Verb::FilesRequests,
+        usage: ".mesh files requests",
+        summary: "List the access requests other sessions sent",
+        note: Some(
+            "Each request lists the paths a trusted session asked for; `.mesh files grant <id>` or `.mesh files refuse <id>` decides it.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "grant",
+        id: Verb::FilesGrant,
+        usage: ".mesh files grant <id> [--standing [--global|--workspace]] [--for 30m|2h|1d]",
+        summary: "Grant a session's access request: once for a while, or standing in the share list",
+        note: Some(
+            "`--for` lets them fetch the paths for a while; `--standing` adds an allow rule that lasts until you unshare it.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "refuse",
+        id: Verb::FilesRefuse,
+        usage: ".mesh files refuse <id>",
+        summary: "Refuse a session's access request",
+        note: Some("The asker hears that you refused, and nothing is shared."),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "request",
+        id: Verb::FilesRequest,
+        usage: ".mesh files request <session> <path>... [--reason \"text\"] [--yes]",
+        summary: "Ask a trusted session's user for access to files it does not share yet",
+        note: Some(
+            "Their user sees the paths and your reason and decides; once granted, `.mesh files fetch` gets them.",
+        ),
+    },
+    VerbSpec {
+        group: "files",
+        verb: "fetch",
+        id: Verb::FilesFetch,
+        usage: ".mesh files fetch <session> <path> [--if-sha256 <hex>]",
+        summary: "Fetch one file a trusted session shares into your session's staging inbox",
+        note: Some(
+            "The file lands in this session's staging inbox, never in your project; `--if-sha256` refuses a file whose content changed.",
+        ),
+    },
+    VerbSpec {
+        group: "config",
+        verb: "show",
+        id: Verb::ConfigShow,
+        usage: ".mesh config show",
+        summary: "Show the mesh settings and this session's place on the mesh",
+        note: Some(
+            "It lists every mesh setting, your interfaces and how far you are visible; config.yaml is where they change.",
+        ),
+    },
+    VerbSpec {
+        group: "config",
+        verb: "rotate-identity",
+        id: Verb::ConfigRotateIdentity,
+        usage: ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
+        summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+        note: Some(
+            "Everyone who trusted you must trust the new key, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
+        ),
+    },
 ];
+
+fn verb_spec(group: &str, verb: &str) -> Option<&'static VerbSpec> {
+    COMMANDS
+        .iter()
+        .find(|spec| spec.group == group && spec.verb == verb)
+}
 
 pub(crate) const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
@@ -403,21 +619,18 @@ async fn run_verb(
     } else {
         ("", first, rest)
     };
-    if !COMMANDS
-        .iter()
-        .any(|(g, v, _, _)| *g == group && *v == verb)
-    {
+    let Some(spec) = verb_spec(group, verb) else {
         bail!("{}", unknown_command_error(group, verb));
-    }
+    };
     if rest == Some("--help") {
         out_text(&render_verb_help(group, verb));
         return Ok(());
     }
-    match (group, verb) {
-        ("", "on") => turn_on(ctx, rest).await,
-        ("", "off") => turn_off(ctx, rest).await,
-        ("", "status") => status(ctx, rest).await,
-        ("", "session") => match split_verb(rest) {
+    match spec.id {
+        Verb::On => turn_on(ctx, rest).await,
+        Verb::Off => turn_off(ctx, rest).await,
+        Verb::Status => status(ctx, rest).await,
+        Verb::Session => match split_verb(rest) {
             None | Some(("name", Some("--help"))) => {
                 out_text(&render_verb_help("", "session"));
                 Ok(())
@@ -427,7 +640,7 @@ async fn run_verb(
                 "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
-        ("", "help") => match rest {
+        Verb::Help => match rest {
             Some(group) if is_group(group) => {
                 out_text(&render_group_help(group));
                 Ok(())
@@ -438,49 +651,48 @@ async fn run_verb(
                 Ok(())
             }
         },
-        ("people", "list") => peers(ctx).await,
-        ("people", "name") => people_name(ctx, rest),
-        ("people", "info") => info(ctx, &abort_signal, rest).await,
-        ("people", "status") => peer_status(ctx, &abort_signal, rest).await,
-        ("access", "trust") => trust(ctx, &abort_signal, rest).await,
-        ("access", "revoke") => untrust(ctx, rest),
-        ("access", "block") => block(ctx, rest),
-        ("access", "unblock") => unblock(ctx, rest),
-        ("access", "forget") => forget(ctx, rest),
-        ("access", "requests") => knocks(ctx),
-        ("access", "ask") => knock(ctx, &abort_signal, rest).await,
-        ("messaging", "send") => message(ctx, &abort_signal, rest).await,
-        ("messaging", "broadcast") => broadcast(ctx, rest).await,
-        ("messaging", "inbox") => inbox(ctx, rest),
-        ("messaging", "sync") => sync(ctx, &abort_signal, rest).await,
-        ("messaging", "sent") => pending(ctx, PendingList::Asked),
-        ("messaging", "follow-up") => answer(ctx, AnswerRoute::Outbound, rest).await,
-        ("envoy", "brief") => brief(ctx, rest),
-        ("envoy", "memory") => memory(ctx, rest),
-        ("envoy", "questions") => pending(ctx, PendingList::Escalated),
-        ("envoy", "answer") => answer(ctx, AnswerRoute::Inbound, rest).await,
-        ("envoy", "dismiss") => dismiss(ctx, rest).await,
-        ("files", "list") => files_list(ctx, &abort_signal, rest).await,
-        ("files", "allow") => allow(ctx, rest),
-        ("files", "deny") => deny(ctx, rest),
-        ("files", "unshare") => unshare(ctx, rest),
-        ("files", "requests") => pending(ctx, PendingList::Access),
-        ("files", "grant") => grant(ctx, rest).await,
-        ("files", "refuse") => refuse(ctx, rest).await,
-        ("files", "request") => request(ctx, &abort_signal, rest).await,
-        ("files", "fetch") => fetch(ctx, &abort_signal, rest).await,
-        ("config", "show") => {
+        Verb::PeopleList => peers(ctx).await,
+        Verb::PeopleName => people_name(ctx, rest),
+        Verb::PeopleInfo => info(ctx, &abort_signal, rest).await,
+        Verb::PeopleStatus => peer_status(ctx, &abort_signal, rest).await,
+        Verb::AccessTrust => trust(ctx, &abort_signal, rest).await,
+        Verb::AccessRevoke => untrust(ctx, rest),
+        Verb::AccessBlock => block(ctx, rest),
+        Verb::AccessUnblock => unblock(ctx, rest),
+        Verb::AccessForget => forget(ctx, rest),
+        Verb::AccessRequests => knocks(ctx),
+        Verb::AccessAsk => knock(ctx, &abort_signal, rest).await,
+        Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
+        Verb::MessagingBroadcast => broadcast(ctx, rest).await,
+        Verb::MessagingInbox => inbox(ctx, rest),
+        Verb::MessagingSync => sync(ctx, &abort_signal, rest).await,
+        Verb::MessagingSent => pending(ctx, PendingList::Asked),
+        Verb::MessagingFollowUp => answer(ctx, AnswerRoute::Outbound, rest).await,
+        Verb::EnvoyBrief => brief(ctx, rest),
+        Verb::EnvoyMemory => memory(ctx, rest),
+        Verb::EnvoyQuestions => pending(ctx, PendingList::Escalated),
+        Verb::EnvoyAnswer => answer(ctx, AnswerRoute::Inbound, rest).await,
+        Verb::EnvoyDismiss => dismiss(ctx, rest).await,
+        Verb::FilesList => files_list(ctx, &abort_signal, rest).await,
+        Verb::FilesAllow => allow(ctx, rest),
+        Verb::FilesDeny => deny(ctx, rest),
+        Verb::FilesUnshare => unshare(ctx, rest),
+        Verb::FilesRequests => pending(ctx, PendingList::Access),
+        Verb::FilesGrant => grant(ctx, rest).await,
+        Verb::FilesRefuse => refuse(ctx, rest).await,
+        Verb::FilesRequest => request(ctx, &abort_signal, rest).await,
+        Verb::FilesFetch => fetch(ctx, &abort_signal, rest).await,
+        Verb::ConfigShow => {
             parse_args(rest, &[], "config", "show")?;
             show_config(ctx);
             Ok(())
         }
-        ("config", "rotate-identity") => rotate(ctx, rest),
-        _ => bail!("{}", unknown_command_error(group, verb)),
+        Verb::ConfigRotateIdentity => rotate(ctx, rest),
     }
 }
 
 pub(crate) fn is_group(word: &str) -> bool {
-    GROUPS.iter().any(|(group, _)| *group == word)
+    GROUPS.iter().any(|group| group.name == word)
 }
 
 fn unknown_command_error(group: &str, verb: &str) -> String {
@@ -11612,11 +11824,11 @@ mod verb_error_text {
 /// every group uses.
 fn render_help() -> String {
     let mut table = mesh_table(&["command", "what it does"]);
-    for (_, verb, _, summary) in COMMANDS.iter().filter(|(group, ..)| group.is_empty()) {
-        table.add_row([format!(".mesh {verb}"), summary.to_string()]);
+    for spec in COMMANDS.iter().filter(|spec| spec.group.is_empty()) {
+        table.add_row([format!(".mesh {}", spec.verb), spec.summary.to_string()]);
     }
-    for (group, summary) in GROUPS {
-        table.add_row([format!(".mesh {group}"), summary.to_string()]);
+    for group in GROUPS {
+        table.add_row([format!(".mesh {}", group.name), group.summary.to_string()]);
     }
     format!(
         "Mesh commands. `.mesh <group>` lists a group's commands and what its words mean; `--help` after a command shows its usage.\n{table}\n\nWhat the words mean:\n{}",
@@ -12092,7 +12304,7 @@ mod help_output_tests {
         let help = render_help();
         assert_eq!(help.matches("\n\n").count(), 1, "{help}");
         assert!(help.contains("┘\n\nWhat the words mean:\n┌"), "{help}");
-        for (group, _) in GROUPS {
+        for GroupSpec { name: group, .. } in GROUPS {
             let text = render_group_help(group);
             let breaks = if *group == "access" { 5 } else { 2 };
             assert_eq!(text.matches("\n\n").count(), breaks, "{group}: {text}");
@@ -12133,9 +12345,15 @@ mod help_output_tests {
             render_verb_help("people", "name"),
             "Usage: .mesh people name <user> \"name\" | <user> --clear\n  Give a user the name you call them, or clear it; `.mesh session name` labels one session\n  The name is yours alone: it is never sent, and it replaces the name they advertised in every line you see. Naming someone grants them nothing."
         );
-        for (group, verb, _, summary) in COMMANDS {
-            let note = verb_help_note(group, verb)
-                .unwrap_or_else(|| panic!("{group} {verb} has no --help sentences"));
+        for VerbSpec {
+            group,
+            verb,
+            summary,
+            note,
+            ..
+        } in COMMANDS
+        {
+            let note = note.unwrap_or_else(|| panic!("{group} {verb} has no --help sentences"));
             // A sentence ends at a `.` or `?` before a space, or at the very end; the dots
             // inside `.mesh` or `config.yaml` end nothing.
             let text = format!("{summary}. {note}");
@@ -12148,12 +12366,46 @@ mod help_output_tests {
         }
     }
 
+    /// Each row routes to its own handler: the id is unique and named after the row's words.
+    #[test]
+    fn every_command_row_carries_the_verb_id_named_after_its_words() {
+        for (i, spec) in COMMANDS.iter().enumerate() {
+            for other in &COMMANDS[i + 1..] {
+                assert_ne!(
+                    spec.id, other.id,
+                    "{} {} and {} {} share {:?}",
+                    spec.group, spec.verb, other.group, other.verb, spec.id
+                );
+            }
+            let expected: String = spec
+                .group
+                .split('-')
+                .chain(spec.verb.split('-'))
+                .flat_map(|word| {
+                    let mut chars = word.chars();
+                    chars
+                        .next()
+                        .map(|first| first.to_ascii_uppercase())
+                        .into_iter()
+                        .chain(chars)
+                })
+                .collect();
+            assert_eq!(
+                format!("{:?}", spec.id),
+                expected,
+                "{} {}",
+                spec.group,
+                spec.verb
+            );
+        }
+    }
+
     /// The help lines speak of users, sessions and envoys; the protocol words appear only
     /// in each group's one under-the-hood paragraph, and the one verb named after the key.
     #[test]
     fn no_help_line_says_this_node_identity_destination_instance_or_knock() {
         let mut texts = vec![render_help()];
-        for (group, _) in GROUPS {
+        for GroupSpec { name: group, .. } in GROUPS {
             let help = render_group_help(group);
             let (before, hood) = help
                 .split_once("\n\nUnder the hood: ")
@@ -12164,7 +12416,7 @@ mod help_output_tests {
             );
             texts.push(before.to_string());
         }
-        for (group, verb, _, _) in COMMANDS {
+        for VerbSpec { group, verb, .. } in COMMANDS {
             texts.push(render_verb_help(group, verb));
         }
         texts.push(joined_line("review", &"ab".repeat(16), true));
@@ -12793,8 +13045,8 @@ Under the hood: a user is an identity (one key; its hash is the user hash) and a
 fn group_heading(group: &str) -> String {
     let summary = GROUPS
         .iter()
-        .find(|(name, _)| *name == group)
-        .map(|(_, summary)| *summary)
+        .find(|spec| spec.name == group)
+        .map(|spec| spec.summary)
         .unwrap_or_default();
     format!("{group}: {summary}")
 }
@@ -12803,8 +13055,11 @@ fn group_heading(group: &str) -> String {
 /// the line naming `--help` for the usage.
 fn render_group_listing(group: &str) -> String {
     let mut table = mesh_table(&["command", "what it does"]);
-    for (_, verb, _, summary) in COMMANDS.iter().filter(|(name, ..)| *name == group) {
-        table.add_row([format!(".mesh {group} {verb}"), summary.to_string()]);
+    for spec in COMMANDS.iter().filter(|spec| spec.group == group) {
+        table.add_row([
+            format!(".mesh {group} {}", spec.verb),
+            spec.summary.to_string(),
+        ]);
     }
     format!(
         "{}\n{table}\n`.mesh {group} <command> --help` shows a command's usage.",
@@ -12813,134 +13068,20 @@ fn render_group_listing(group: &str) -> String {
 }
 
 /// A command's `--help`, also printed when it is typed without what it needs: the usage,
-/// then its summary and what `verb_help_note` adds.
+/// then its summary and its note.
 fn render_verb_help(group: &str, verb: &str) -> String {
-    match COMMANDS
-        .iter()
-        .find(|(g, v, _, _)| *g == group && *v == verb)
-    {
-        Some((_, _, usage, summary)) => match verb_help_note(group, verb) {
+    match verb_spec(group, verb) {
+        Some(VerbSpec {
+            usage,
+            summary,
+            note,
+            ..
+        }) => match note {
             Some(note) => format!("Usage: {usage}\n  {summary}\n  {note}"),
             None => format!("Usage: {usage}\n  {summary}"),
         },
         None => render_help(),
     }
-}
-
-/// What a command's `--help` says after its one-line summary: one or two plain
-/// sentences on what it does for you and what comes next.
-fn verb_help_note(group: &str, verb: &str) -> Option<&'static str> {
-    Some(match (group, verb) {
-        ("", "on") => {
-            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again."
-        }
-        ("", "off") => {
-            "Other sessions stop hearing this one until you join again; nothing you trusted or shared is forgotten."
-        }
-        ("", "status") => {
-            "Bare, it shows the card trusted sessions get when they ask what you are doing. A quoted objective replaces the card's for this session; `clear` goes back to the session's own."
-        }
-        ("", "help") => {
-            "`.mesh <group>` lists one group's commands and what its words mean; `--help` after any command shows its usage."
-        }
-        ("", "session") => {
-            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name."
-        }
-        ("people", "list") => {
-            "Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means."
-        }
-        ("people", "name") => {
-            "The name is yours alone: it is never sent, and it replaces the name they advertised in every line you see. Naming someone grants them nothing."
-        }
-        ("people", "info") => {
-            "It works for anyone you have heard of, trusted or not, and shows the whole hashes you can type in place of a name."
-        }
-        ("people", "status") => {
-            "The card says what that session is doing: its objective, state, repo and todo. Only a session you trust is asked, and it answers only if it trusts you too."
-        }
-        ("access", "trust") => {
-            "`user <who>` covers every session of theirs, now and later; `session <who>` that one session. `.mesh access help` shows which access command fits."
-        }
-        ("access", "revoke") => {
-            "They are refused from then on, and a request they send shows in `.mesh access requests`; revoking a user prints a token first, which you pass back with --confirm."
-        }
-        ("access", "block") => {
-            "Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing."
-        }
-        ("access", "unblock") => {
-            "They can ask to be trusted again; to let them in, trust them as well."
-        }
-        ("access", "forget") => {
-            "Their names, trust records, blocks, requests and your envoy's memory of them go. It prints a token first, which you pass back with --confirm."
-        }
-        ("access", "requests") => {
-            "Each row shows who asked, when, and their intro; `.mesh access trust session <who>` lets one in."
-        }
-        ("access", "ask") => {
-            "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides."
-        }
-        ("messaging", "send") => REPLY_LANDS_NOTE,
-        ("messaging", "broadcast") => {
-            "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox."
-        }
-        ("messaging", "inbox") => {
-            "Reading takes nothing away: the model reads the same messages with mesh__check_inbox and keeps its own place. `clear` removes what you and the model have both read and hides the rest from you; the model still gets them, and the inbox lasts for this session only."
-        }
-        ("messaging", "sync") => {
-            "Messages sent while this session was away wait on a propagation node until it is asked. Joining asks once and a timer asks again; this asks now."
-        }
-        ("messaging", "sent") => {
-            "Each entry shows whom you asked and whether an answer came back; the model collects answers with mesh__collect, and `.mesh messaging follow-up <id>` continues one."
-        }
-        ("messaging", "follow-up") => {
-            "The text goes to the session you asked, in the same thread; without text you are asked for it."
-        }
-        ("envoy", "brief") => {
-            "The brief is what your envoy may tell other sessions about this one: the objective, the status card and your note. Sessions asking \"what are you working on?\" get answers from it without interrupting you; set it to share more or less."
-        }
-        ("envoy", "memory") => {
-            "Your envoy remembers its threads with each user so a follow-up makes sense; this erases that memory and nothing else."
-        }
-        ("envoy", "questions") => {
-            "Your envoy passes you a question it cannot answer from the brief; answer it with `.mesh envoy answer <id>` or turn it down with `.mesh envoy dismiss <id>`."
-        }
-        ("envoy", "answer") => {
-            "Your answer goes back to the session that asked; without text you are asked for it."
-        }
-        ("envoy", "dismiss") => "`--all` dismisses every open question at once, after asking.",
-        ("files", "list") => {
-            "Bare, it lists your allow and deny rules; `--effective` lists the files they share, and `--peer <who>` narrows that to one user or session."
-        }
-        ("files", "allow") => {
-            "Only trusted sessions can fetch what you share, and a deny rule or the built-in deny list still wins. A pattern that matches many files is confirmed first."
-        }
-        ("files", "deny") => {
-            "Use it to hold secrets back under a broad allow; `.mesh files unshare` removes the rule."
-        }
-        ("files", "unshare") => {
-            "Files an allow rule shared stop being fetchable; files a deny rule held back may be shared again."
-        }
-        ("files", "requests") => {
-            "Each request lists the paths a trusted session asked for; `.mesh files grant <id>` or `.mesh files refuse <id>` decides it."
-        }
-        ("files", "grant") => {
-            "`--for` lets them fetch the paths for a while; `--standing` adds an allow rule that lasts until you unshare it."
-        }
-        ("files", "refuse") => "The asker hears that you refused, and nothing is shared.",
-        ("files", "request") => {
-            "Their user sees the paths and your reason and decides; once granted, `.mesh files fetch` gets them."
-        }
-        ("files", "fetch") => {
-            "The file lands in this session's staging inbox, never in your project; `--if-sha256` refuses a file whose content changed."
-        }
-        ("config", "show") => {
-            "It lists every mesh setting, your interfaces and how far you are visible; config.yaml is where they change."
-        }
-        ("config", "rotate-identity") => {
-            "Everyone who trusted you must trust the new key, and your sessions get new addresses. It prints a token first, which you pass back with --confirm."
-        }
-        _ => return None,
-    })
 }
 
 pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
@@ -16383,7 +16524,14 @@ mod tests {
     #[test]
     fn help_lists_every_verb_with_an_example() {
         let help = render_help();
-        for (group, verb, usage, summary) in COMMANDS {
+        for VerbSpec {
+            group,
+            verb,
+            usage,
+            summary,
+            ..
+        } in COMMANDS
+        {
             let verb_help = render_verb_help(group, verb);
             assert!(
                 verb_help.starts_with(&format!("Usage: {usage}\n  {summary}\n  ")),
@@ -16405,7 +16553,11 @@ mod tests {
                 "the top help lists groups, not their commands: {help}"
             );
         }
-        for (group, summary) in GROUPS {
+        for GroupSpec {
+            name: group,
+            summary,
+        } in GROUPS
+        {
             assert!(help.contains(&format!("│ .mesh {group} ")), "{help}");
             assert!(help.contains(summary), "{help}");
             assert!(
@@ -16434,7 +16586,14 @@ mod tests {
     /// and inbox help say where a reply lands and that reading takes nothing away.
     #[test]
     fn help_lines_never_say_this_node_and_send_says_where_the_reply_lands() {
-        for (group, verb, usage, summary) in COMMANDS {
+        for VerbSpec {
+            group,
+            verb,
+            usage,
+            summary,
+            ..
+        } in COMMANDS
+        {
             let help = render_verb_help(group, verb);
             for text in [*usage, *summary, help.as_str()] {
                 assert!(
@@ -16474,7 +16633,7 @@ mod tests {
             assert!(
                 COMMANDS
                     .iter()
-                    .any(|(group, name, _, _)| *group == "access" && *name == verb),
+                    .any(|spec| spec.group == "access" && spec.verb == verb),
                 "{verb}"
             );
         }
@@ -16506,8 +16665,8 @@ mod tests {
         let verb_description = |group: &str, verb: &str| -> &str {
             COMMANDS
                 .iter()
-                .find(|(g, name, _, _)| *g == group && *name == verb)
-                .map(|(_, _, _, summary)| *summary)
+                .find(|spec| spec.group == group && spec.verb == verb)
+                .map(|spec| spec.summary)
                 .unwrap_or_else(|| panic!("no COMMANDS row for {group} {verb}"))
         };
         let listed = |name: &str| -> bool {
@@ -22127,7 +22286,7 @@ mod tests {
         fn every_mesh_verb_is_refused_inside_a_macro() {
             let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.macro_flag = true;
-            for (group, verb, _, _) in COMMANDS {
+            for VerbSpec { group, verb, .. } in COMMANDS {
                 let line = format!(".mesh {group} {verb}");
                 let err = err_of(&mut ctx, &line);
                 assert_eq!(
@@ -23551,6 +23710,397 @@ mod tests {
             Ok(stdout_lines()[before..].join("\n"))
         }
 
+        /// The words typed after `.mesh`, with the sha256 of what the line prints, or of
+        /// `error: ` and the error it fails with. Typed out rather than built from COMMANDS
+        /// and GROUPS, so a reordered, reworded or dropped row in either shows up here. The
+        /// `.mesh` is added when the line runs, so the literal-path hygiene pin does not
+        /// read `--help` or the unknown words as hints naming undispatched commands.
+        const PINNED_HELP: &[(&str, &str)] = &[
+            (
+                "",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "--help",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "help",
+                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+            ),
+            (
+                "people",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "people help",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "people --help",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "help people",
+                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+            ),
+            (
+                "access",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "access help",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "access --help",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "help access",
+                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "messaging",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "messaging help",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "messaging --help",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "help messaging",
+                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+            ),
+            (
+                "envoy",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "envoy help",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "envoy --help",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "help envoy",
+                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+            ),
+            (
+                "files",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "files help",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "files --help",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "help files",
+                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "config",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "config help",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "config --help",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "help config",
+                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+            ),
+            (
+                "on --help",
+                "314c406155ab0479a7505dbaf8e109b19c7f670d431c480436c20257e5b29d47",
+            ),
+            (
+                "off --help",
+                "a12f7ba555305c4867f41208ccea767f0669ea4835bdaa6c9a5b2056129d4eea",
+            ),
+            (
+                "status --help",
+                "8f627a2a6e61f23a25b6de5125395cf7a239de665d56b81420622fcf24155cee",
+            ),
+            (
+                "session --help",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "help --help",
+                "a98ba3ecdc79e9624e97df4cda178e090eccea39462704758b6c513976cdfcde",
+            ),
+            (
+                "people list --help",
+                "1d0bd24c488c975199bd5042049eb52053c057018e88c8bdd83c94753ea1ad17",
+            ),
+            (
+                "people name --help",
+                "5f22da7de6bb7ca0c2d9fb727b389f0e00e50464aacfd9678d6235902049ff12",
+            ),
+            (
+                "people info --help",
+                "9090c120dc258d64cfeedfcc6e4df2aabf5aac1c1aac87bd342676e86fc42419",
+            ),
+            (
+                "people status --help",
+                "97a027bff218a1255c4066de2e7f96a7f9e149f043005a59a2d1ed58d2a50fe9",
+            ),
+            (
+                "access trust --help",
+                "5acc87526f012e8170a48a8eefed970d5bae69240dd8fd03d854a7b1b6da0496",
+            ),
+            (
+                "access revoke --help",
+                "bb654b26de445bbf6cf6bc17e3e2c22da3b7249190dedcd5cbc77763735d7781",
+            ),
+            (
+                "access block --help",
+                "e94ffc55ec677c1f1b9a5bbddd2f27cfa65406e57a221589a58646f0e76ee0d5",
+            ),
+            (
+                "access unblock --help",
+                "48603f80a82a872acc8612d8c2ac32821b44a6c28ee0e74e9a80c29c1a9ff3a1",
+            ),
+            (
+                "access forget --help",
+                "08cd15802a02af073cf4e4ff2c8a4ee2aa9949789fa9964a0be574f406819c0e",
+            ),
+            (
+                "access requests --help",
+                "3e79b45d6f22dd7f3d9f27d0d732f09e2753ad1c2758e69c3b78f42a9f541d55",
+            ),
+            (
+                "access ask --help",
+                "9314918f853154bddd1f73c036bea897e6d29dc0d067d152e982d7ee45772876",
+            ),
+            (
+                "messaging send --help",
+                "2337cfb922c46265defe08bded0cd7e405cd8d7ada42d7298d6040061081fa40",
+            ),
+            (
+                "messaging broadcast --help",
+                "9517180bf8870483d5cabdae94e576f0196c3dbc7b0485c71e0fc55850a238e1",
+            ),
+            (
+                "messaging inbox --help",
+                "0843c62fd67f00f1ed8da2c6175c7183de1e940692311803345753f4866fe97d",
+            ),
+            (
+                "messaging sync --help",
+                "8f8f097fa3c4a5486271fb4b5c302280e461aa34639a73fcac0eb7a32bc5d334",
+            ),
+            (
+                "messaging sent --help",
+                "28e35f2715a6047f82a1479278fd0338ec53a2e2ac8b500bf33dd99a25f43b3c",
+            ),
+            (
+                "messaging follow-up --help",
+                "c40bc27d6e35dd7d4620f39c19f6a7e87a8039e65508650468ffad74748aa3bf",
+            ),
+            (
+                "envoy brief --help",
+                "1965ceb1a8bd10a450cc7d4017704d4dfe43522fc6ab63db02d91aaee76e8f33",
+            ),
+            (
+                "envoy memory --help",
+                "3928cb4a1f267f40d615a5cccc6ea823dd85de2dd39376ec12d64d1241362a4e",
+            ),
+            (
+                "envoy questions --help",
+                "474c4798417c1bca6c5b127992575004284f45d9393f2885abc289c6d623f0bc",
+            ),
+            (
+                "envoy answer --help",
+                "ae573f6ae478539abf30468d25b1070b6e3e89e654106b6aca3b61c6189376c0",
+            ),
+            (
+                "envoy dismiss --help",
+                "cacb6bfa432e7fa1a8daa4b9fda87aaebc6d89cedfe95464461ab2069fef631b",
+            ),
+            (
+                "files list --help",
+                "906e99e2c4d7648164b42cfbbcbe29fa6aa1b9d6083720fc1370b30d119536de",
+            ),
+            (
+                "files allow --help",
+                "5b14812086d36818363b6d2ea414c8681cc419b9da95d4c31e6c357c2bea81bc",
+            ),
+            (
+                "files deny --help",
+                "7293ab01782c8ad3a0fc4a3b6599da82fa65c4231c8024186d9108f1d5d760fe",
+            ),
+            (
+                "files unshare --help",
+                "51bd9bc62d0602ada23615c8fff35be367c7a5f62780367e53078fdead1f4215",
+            ),
+            (
+                "files requests --help",
+                "009090bcc7fe21bd08dce1791978803c0e3757fa3c39bd21073c264f40b5eaff",
+            ),
+            (
+                "files grant --help",
+                "f4cc88774b8ace0d3f33455caf51177823700fad131822d8bcbcafdf54243066",
+            ),
+            (
+                "files refuse --help",
+                "7ae39e6f072ef2eeec14603e7745741172857d94595019e3293587c27117696a",
+            ),
+            (
+                "files request --help",
+                "6f39dc0ffe2c091585209689f5e9a39d1c02e1070787732121c56b661e5b0c42",
+            ),
+            (
+                "files fetch --help",
+                "731ab7f9a2a9c1b7a4bace521dd87d5ca7089d7db89d8b89ef0cda972c5f2286",
+            ),
+            (
+                "config show --help",
+                "6143adfee056d9a1d4586f05fb1ba4bd10c1d978facae1351b1e2ff07fe1f708",
+            ),
+            (
+                "config rotate-identity --help",
+                "311989c7759da47c0a6a6040e0ad304f97899410682c9927b549e5cbaece2622",
+            ),
+            (
+                "session",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "session name --help",
+                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+            ),
+            (
+                "bogus",
+                "cbd42ae9e98457d897532b7ec960c6ebac801a16f48cf531f2b960688f11250f",
+            ),
+            (
+                "people bogus",
+                "8a9fcdf81d1b36a9dac13218339883c65f7e1d31eb17c051533791130872c107",
+            ),
+            (
+                "bogus --help",
+                "cbd42ae9e98457d897532b7ec960c6ebac801a16f48cf531f2b960688f11250f",
+            ),
+            (
+                "people bogus --help",
+                "8a9fcdf81d1b36a9dac13218339883c65f7e1d31eb17c051533791130872c107",
+            ),
+            (
+                "session bogus",
+                "05bc884e624134f0117853f23583d8959064f669abeeda4401ad7a726ea44261",
+            ),
+        ];
+
+        #[test]
+        #[serial]
+        fn every_mesh_help_surface_and_unknown_command_prints_its_pinned_text() {
+            let _capture = capture::install();
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+
+            for (words, digest) in PINNED_HELP {
+                let line = format!(".mesh {words}");
+                let line = line.trim_end();
+                let text = match run_async(out_of(&mut ctx, line)) {
+                    Ok(out) => out,
+                    Err(err) => format!("error: {err}"),
+                };
+                assert_eq!(
+                    hex_lower(&Sha256::digest(text.as_bytes())),
+                    *digest,
+                    "`{line}` printed:\n{text}"
+                );
+            }
+
+            let pinned = |words: String| PINNED_HELP.iter().any(|(pinned, _)| *pinned == words);
+            let verb_rows = COMMANDS
+                .iter()
+                .filter(|spec| match spec.group {
+                    "" => pinned(format!("{} --help", spec.verb)),
+                    group => pinned(format!("{group} {} --help", spec.verb)),
+                })
+                .count();
+            assert_eq!(
+                verb_rows,
+                COMMANDS.len(),
+                "every command's --help is pinned"
+            );
+            let group_rows = GROUPS
+                .iter()
+                .filter(|GroupSpec { name: group, .. }| {
+                    [
+                        group.to_string(),
+                        format!("{group} help"),
+                        format!("{group} --help"),
+                        format!("help {group}"),
+                    ]
+                    .into_iter()
+                    .all(pinned)
+                })
+                .count();
+            assert_eq!(group_rows, GROUPS.len(), "every group's help is pinned");
+
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh access trust --help")).unwrap(),
+                [
+                    "Usage: .mesh access trust user <who> [--yes] | session <who> [--yes]",
+                    "  Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
+                    "  `user <who>` covers every session of theirs, now and later; `session <who>` that one session. `.mesh access help` shows which access command fits.",
+                ]
+                .join("\n")
+            );
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
+                [
+                    "config: Show your mesh settings and replace your mesh key",
+                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ command                      ┆ what it does                                                                               │",
+                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                                │",
+                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ .mesh config rotate-identity ┆ Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one │",
+                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────┘",
+                    "`.mesh config <command> --help` shows a command's usage.",
+                    "",
+                    "What the words mean:",
+                    "┌──────────┬──────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ word     ┆ meaning                                                                              │",
+                    "╞══════════╪══════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                   │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.           │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ key      ┆ What every user who trusts you knows you by; rotating it means they trust you again. │",
+                    "└──────────┴──────────────────────────────────────────────────────────────────────────────────────┘",
+                    "",
+                    "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination.",
+                ]
+                .join("\n")
+            );
+            assert_eq!(
+                err_of(&mut ctx, ".mesh bogus"),
+                "Unknown .mesh command 'bogus'. Type `.mesh help` for the list."
+            );
+            assert_eq!(
+                err_of(&mut ctx, &[".mesh", "people bogus"].join(" ")),
+                "Unknown .mesh command 'people bogus'. Type `.mesh help` for the list."
+            );
+        }
+
         /// The three open-id listings one after another, typed under `sigil`.
         #[cfg(unix)]
         async fn pending_out(ctx: &mut RequestContext, sigil: &str) -> Result<String> {
@@ -23991,7 +24541,7 @@ mod tests {
             }
 
             let mut list = run_async(out_of(&mut ctx, ".mesh")).unwrap();
-            for (group, _) in GROUPS {
+            for GroupSpec { name: group, .. } in GROUPS {
                 list.push('\n');
                 list.push_str(&run_async(out_of(&mut ctx, &format!(".mesh {group}"))).unwrap());
             }
@@ -43233,7 +43783,7 @@ mod tests {
 
                     let out = out_of(&mut ctx, ".mesh").await.unwrap();
                     let mut listing = out.clone();
-                    for (group, _) in GROUPS {
+                    for GroupSpec { name: group, .. } in GROUPS {
                         listing.push('\n');
                         listing
                             .push_str(&out_of(&mut ctx, &format!(".mesh {group}")).await.unwrap());
@@ -43247,14 +43797,14 @@ mod tests {
                         .filter(|cell| {
                             !GROUPS
                                 .iter()
-                                .any(|(group, _)| *cell == format!(".mesh {group}"))
+                                .any(|group| *cell == format!(".mesh {}", group.name))
                         })
                         .map(str::to_string)
                         .collect();
                     let expected: Vec<String> = COMMANDS
                         .iter()
-                        .map(|(group, verb, _, _)| {
-                            format!(".mesh {group} {verb}").replace("  ", " ")
+                        .map(|spec| {
+                            format!(".mesh {} {}", spec.group, spec.verb).replace("  ", " ")
                         })
                         .collect();
                     assert_eq!(
@@ -43263,8 +43813,10 @@ mod tests {
                     );
                     let listed: Vec<String> = COMMANDS
                         .iter()
-                        .map(|(group, verb, _, _)| {
-                            format!("{group} {verb}").trim_start().to_string()
+                        .map(|spec| {
+                            format!("{} {}", spec.group, spec.verb)
+                                .trim_start()
+                                .to_string()
                         })
                         .collect();
                     for present in [
