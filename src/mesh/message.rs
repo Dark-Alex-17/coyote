@@ -9944,6 +9944,23 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_after_on_a_reply_without_a_disposition_is_kept_on_both_routes() {
+        let with_retry = |entries: &mut Vec<(Value, Value)>| {
+            set_entry(entries, "in_reply_to", Value::from("q-1"));
+            set_entry(entries, "retry_after", Value::from(30u64));
+        };
+        let decoded = from_request_body(&body_entries(PeerKind::Reply, with_retry)).unwrap();
+        assert_eq!(decoded.disposition, Some(Disposition::Answered));
+        assert_eq!(decoded.retry_after, Some(30));
+
+        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Reply, with_retry)) else {
+            panic!("a peer message");
+        };
+        assert_eq!(peer.disposition, Some(Disposition::Answered));
+        assert_eq!(peer.retry_after, Some(30));
+    }
+
+    #[test]
     fn a_retry_after_past_u32_reads_as_none() {
         let body = body_entries(PeerKind::Reply, |entries| {
             set_entry(entries, "in_reply_to", Value::from("q-1"));

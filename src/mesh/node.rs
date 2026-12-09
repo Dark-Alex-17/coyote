@@ -14408,6 +14408,106 @@ mod tests {
         );
     }
 
+    /// On both routes the wait rides right after the disposition it belongs to, and the
+    /// receiver keeps it.
+    #[test]
+    fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
+        use rmpv::Value;
+
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        for (reason, disposition) in [
+            (RefusalReason::RateLimited, Disposition::BudgetExhausted),
+            (RefusalReason::LoopGuard, Disposition::Refused),
+        ] {
+            let name = reason.as_str();
+            let refusal = PeerRefusal {
+                reason,
+                retry_after: Duration::from_secs(90),
+            };
+            let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
+
+            let body = to_request_body(&reply, 1_700_000_000.0);
+            let Value::Map(entries) = &body else {
+                unreachable!()
+            };
+            let keys: Vec<_> = entries.iter().filter_map(|(k, _)| k.as_str()).collect();
+            assert_eq!(
+                keys,
+                [
+                    "v",
+                    "kind",
+                    "id",
+                    "in_reply_to",
+                    "thread",
+                    "content",
+                    "fields",
+                    "disposition",
+                    "retry_after",
+                    "ts",
+                ],
+                "{name}"
+            );
+            let value = |key: &str| entries.iter().find(|(k, _)| k.as_str() == Some(key));
+            assert_eq!(
+                value("disposition").map(|(_, v)| v),
+                Some(&Value::from(disposition.wire_name())),
+                "{name}"
+            );
+            assert_eq!(
+                value("retry_after").map(|(_, v)| v),
+                Some(&Value::from(90u32)),
+                "{name}"
+            );
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.disposition, Some(disposition), "{name}");
+            assert_eq!(decoded.retry_after, Some(90), "{name}");
+
+            let Some(Value::Map(fields)) = peer_lxmf_message(&reply, &origin).fields else {
+                panic!("a peer message carries custom data")
+            };
+            let custom = fields
+                .iter()
+                .find_map(|(key, value)| match value {
+                    Value::Map(custom)
+                        if key.as_u64()
+                            == Some(u64::from(lxmf_core::constants::FIELD_CUSTOM_DATA)) =>
+                    {
+                        Some(custom)
+                    }
+                    _ => None,
+                })
+                .expect("the custom data map");
+            assert_eq!(
+                custom
+                    .iter()
+                    .filter_map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "kind",
+                    "id",
+                    "in_reply_to",
+                    "thread",
+                    "name_hash",
+                    "fields",
+                    "disposition",
+                    "retry_after",
+                ],
+                "{name}"
+            );
+            assert!(
+                custom.contains(&(
+                    Value::from("disposition"),
+                    Value::from(disposition.wire_name())
+                )),
+                "{name}"
+            );
+            assert!(
+                custom.contains(&(Value::from("retry_after"), Value::from(90u32))),
+                "{name}"
+            );
+        }
+    }
+
     /// Every reason a peer can be told goes out `budget_exhausted`, with `retry_after`
     /// the rounded-up window remainder for a window ceiling and the capacity wait for the
     /// rest; `fields` keeps the typed reason and the same wait. The loop guard, which is
