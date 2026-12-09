@@ -9718,31 +9718,25 @@ local_hello() {\n\
 
     #[test]
     fn mesh_verbs_and_repl_commands_never_drift() {
-        let commands: Vec<(&str, &str)> = REPL_COMMANDS
-            .iter()
-            .filter_map(|cmd| {
-                cmd.name
-                    .strip_prefix(".mesh ")
-                    .map(|verb| (verb, cmd.description))
-            })
+        let top_level = || mesh::COMMANDS.iter().filter(|spec| spec.group.is_empty());
+        let help = top_level()
+            .find(|spec| spec.verb == "help")
+            .expect("`.mesh help` is a top-level verb");
+        let expected: Vec<(String, &str)> = std::iter::once((".mesh".to_string(), help.summary))
+            .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
+            .chain(
+                mesh::GROUPS
+                    .iter()
+                    .map(|group| (format!(".mesh {}", group.name), group.summary)),
+            )
             .collect();
-        let tree: Vec<(&str, &str)> = mesh::COMMANDS
+        let rows: Vec<(String, &str)> = REPL_COMMANDS
             .iter()
-            .filter(|spec| spec.group.is_empty())
-            .map(|spec| (spec.verb, spec.summary))
-            .chain(mesh::GROUPS.iter().map(|g| (g.name, g.summary)))
+            .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
+            .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(commands.len(), 11);
-        assert_eq!(commands, tree);
-        let help = mesh::COMMANDS
-            .iter()
-            .find(|spec| spec.group.is_empty() && spec.verb == "help")
-            .map(|spec| spec.summary);
-        let bare = REPL_COMMANDS
-            .iter()
-            .find(|cmd| cmd.name == ".mesh")
-            .map(|cmd| cmd.description);
-        assert_eq!(bare, help);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows, expected);
     }
 
     /// The production code of this file as one string, for the scans that pin the order

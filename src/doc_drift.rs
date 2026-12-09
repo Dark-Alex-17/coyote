@@ -12485,7 +12485,7 @@ mod mesh_docs {
         let trust = "src/mesh/trust";
         let mut repl_source = production_source(repl);
         repl_source.push('\n');
-        let emitters: [(&str, &[&str]); 13] = [
+        let emitters: [(&str, &[&str]); 14] = [
             ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
             ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
             ("untrust_identity", &[]),
@@ -12497,9 +12497,14 @@ mod mesh_docs {
             ("unblock", &["NOTHING_CHANGED"]),
             ("unblocked_standing", &[]),
             ("classify_untrust", &[]),
+            ("refuse_yes_with_dry_run", &[]),
             ("classify_forget", &[]),
             ("confirmed_user_arg", &[]),
         ];
+        assert!(
+            fn_body(repl, "classify_untrust").contains("refuse_yes_with_dry_run("),
+            "refuse_yes_with_dry_run's literals are pooled with the trust verbs' because classify_untrust calls it; it no longer does, so drop the helper from the emitters"
+        );
         let compared_only: [(&str, &str, &str); 0] = [];
         let mut fragments = Vec::new();
         let mut unlisted = Vec::new();
