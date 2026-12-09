@@ -9974,6 +9974,18 @@ fn reply_body() -> PeerBody {
     }
 }
 
+/// A refused reply, the base for the `retry_after` rows.
+fn refused_reply_value() -> Value {
+    set(reply_value(), "disposition", Value::from("refused"))
+}
+
+fn refused_reply_body() -> PeerBody {
+    PeerBody {
+        disposition: Some(Disposition::Refused),
+        ..reply_body()
+    }
+}
+
 /// What `peer(PeerKind::Message, "m-1", None)` wraps, for struct-update rows.
 fn lxmf_body() -> LxmfPeer {
     LxmfPeer {
@@ -10005,12 +10017,23 @@ fn lxmf(peer: LxmfPeer) -> PeerLxmf {
     PeerLxmf::Peer(Box::new(peer))
 }
 
+fn lxmf_refused_reply() -> LxmfPeer {
+    LxmfPeer {
+        disposition: Some(Disposition::Refused),
+        ..lxmf_reply()
+    }
+}
+
 fn peer_reply_data() -> Value {
     set(
         set(peer_data(), "kind", Value::from("reply")),
         "in_reply_to",
         Value::from("q-1"),
     )
+}
+
+fn peer_refused_reply_data() -> Value {
+    set(peer_reply_data(), "disposition", Value::from("refused"))
 }
 
 /// A reply with every optional key set, for the key-order and sender-contract rows.
@@ -10289,65 +10312,151 @@ fn disp_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             set(reply_value(), "retry_after", Value::from(60u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-at-u32-max-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-0-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(refused_reply_value(), "retry_after", Value::from(60u32)),
             accepted_body(PeerBody {
+                retry_after: Some(60),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-at-u32-max-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(PeerBody {
+                retry_after: Some(u32::MAX),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-0-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(PeerBody {
+                retry_after: Some(0),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(
+                set(
+                    reply_value(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                disposition: Some(Disposition::BudgetExhausted),
                 retry_after: Some(60),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-at-u32-max-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            "answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ),
             accepted_body(PeerBody {
-                retry_after: Some(u32::MAX),
+                disposition: Some(Disposition::Escalated),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-0-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(0u32)),
-            accepted_body(PeerBody {
-                retry_after: Some(0),
-                ..reply_body()
-            }),
+            "unknown-disposition-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("shrugged")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
         ),
         message(
             "reply-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             set(
-                reply_value(),
+                refused_reply_value(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ),
-            accepted_body(reply_body()),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from("60")),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from("60")),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-negative-1-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from(-1)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from(-1)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-float-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::F64(60.0)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::F64(60.0)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "retry-after-on-a-message-is-dropped",
             Kind::Invalid,
             set(body_value(), "retry_after", Value::from(60u32)),
             accepted_body(body()),
+        ),
+        message(
+            "retry-after-on-a-refused-ask-is-dropped",
+            Kind::Invalid,
+            set(
+                set(
+                    set(body_value(), "kind", Value::from("ask")),
+                    "disposition",
+                    Value::from("refused"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                kind: PeerKind::Ask,
+                ..body()
+            }),
         ),
         lxmf_peer(
             "lxmf-peer-thread-with-a-space-is-dropped",
@@ -10434,15 +10543,66 @@ fn disp_vectors() -> Vec<Vector> {
             lxmf(lxmf_body()),
         ),
         lxmf_peer(
-            "lxmf-peer-reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "lxmf-peer-reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             peer_inbound(peer_fields(set(
                 peer_reply_data(),
                 "retry_after",
                 Value::from(60u32),
             ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                peer_refused_reply_data(),
+                "retry_after",
+                Value::from(60u32),
+            ))),
             lxmf(LxmfPeer {
                 retry_after: Some(60),
+                ..lxmf_refused_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                set(
+                    peer_reply_data(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::BudgetExhausted),
+                retry_after: Some(60),
+                ..lxmf_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::Escalated),
                 ..lxmf_reply()
             }),
         ),
@@ -10450,21 +10610,21 @@ fn disp_vectors() -> Vec<Vector> {
             "lxmf-peer-reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from("60"),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-on-a-message-is-dropped",
