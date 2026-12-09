@@ -3436,9 +3436,10 @@ impl PartsGen {
 
 /// What a decoded body promises of its optional keys on either route: a `thread` is an id
 /// or absent, a disposition is carried by a reply and only a reply, `retry_after` only by
-/// a reply, and `parts` keeps at most what was listed, counting a non-list as one dropped
-/// and otherwise every element of a known `type` either read or dropped, an unknown one
-/// neither. Nothing in these keys refuses a body; that is the reason lists' job to check.
+/// a reply whose disposition is `Refused` or `BudgetExhausted`, and `parts` keeps at most
+/// what was listed, counting a non-list as one dropped and otherwise every element of a
+/// known `type` either read or dropped, an unknown one neither. Nothing in these keys
+/// refuses a body; that is the reason lists' job to check.
 struct DecodedExtras<'a> {
     kind: PeerKind,
     thread: Option<&'a str>,
@@ -3498,10 +3499,14 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
             extras.disposition, extras.kind
         )
     })?;
-    ensure(extras.retry_after.is_none() || is_reply, || {
+    let may_wait = matches!(
+        extras.disposition,
+        Some(Disposition::Refused | Disposition::BudgetExhausted)
+    );
+    ensure(extras.retry_after.is_none() || may_wait, || {
         format!(
-            "message body: only a reply carries retry_after, got {:?} on {:?}",
-            extras.retry_after, extras.kind
+            "message body: only a refused or budget_exhausted reply carries retry_after, got {:?} on {:?} {:?}",
+            extras.retry_after, extras.kind, extras.disposition
         )
     })?;
     let parts = first(entries, "parts");

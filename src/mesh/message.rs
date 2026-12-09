@@ -1370,8 +1370,9 @@ struct BodyExtras {
 /// Every key here is optional under `v: 1` and never refuses the body. A `thread` that is
 /// not an id reads as absent, so the message is its own thread. A reply always has a
 /// disposition, `Answered` when it names none or one this build does not know; nothing
-/// else carries one, nor a `retry_after`. A `parts` that is not a list reads as no parts
-/// with one dropped.
+/// else carries one. A `retry_after` is kept only on a reply whose disposition is
+/// `Refused` or `BudgetExhausted`. A `parts` that is not a list reads as no parts with one
+/// dropped.
 fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
     let thread = body
         .text_lossy("thread")
@@ -1384,10 +1385,13 @@ fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
             .and_then(|name| Disposition::from_wire_name(&name))
             .unwrap_or_default()
     });
-    let retry_after = is_reply
-        .then(|| body.u64("retry_after").and_then(Result::ok))
-        .flatten()
-        .and_then(|secs| u32::try_from(secs).ok());
+    let retry_after = matches!(
+        disposition,
+        Some(Disposition::Refused | Disposition::BudgetExhausted)
+    )
+    .then(|| body.u64("retry_after").and_then(Result::ok))
+    .flatten()
+    .and_then(|secs| u32::try_from(secs).ok());
     let (parts, dropped_parts) = match body.get("parts") {
         None => (Vec::new(), 0),
         Some(value) => decode_parts(value),
@@ -9944,20 +9948,37 @@ mod tests {
     }
 
     #[test]
-    fn a_retry_after_on_a_reply_without_a_disposition_is_kept_on_both_routes() {
-        let with_retry = |entries: &mut Vec<(Value, Value)>| {
-            set_entry(entries, "in_reply_to", Value::from("q-1"));
-            set_entry(entries, "retry_after", Value::from(30u64));
-        };
-        let decoded = from_request_body(&body_entries(PeerKind::Reply, with_retry)).unwrap();
-        assert_eq!(decoded.disposition, Some(Disposition::Answered));
-        assert_eq!(decoded.retry_after, Some(30));
+    fn a_retry_after_is_kept_only_beside_a_refused_or_budget_exhausted_disposition() {
+        for (sent, read, kept) in [
+            (None, Disposition::Answered, None),
+            (Some("answered"), Disposition::Answered, None),
+            (Some("shrugged"), Disposition::Answered, None),
+            (Some("escalated"), Disposition::Escalated, None),
+            (Some("refused"), Disposition::Refused, Some(30)),
+            (
+                Some("budget_exhausted"),
+                Disposition::BudgetExhausted,
+                Some(30),
+            ),
+        ] {
+            let with_retry = |entries: &mut Vec<(Value, Value)>| {
+                set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "retry_after", Value::from(30u64));
+                if let Some(name) = sent {
+                    set_entry(entries, "disposition", Value::from(name));
+                }
+            };
+            let decoded = from_request_body(&body_entries(PeerKind::Reply, with_retry)).unwrap();
+            assert_eq!(decoded.disposition, Some(read), "{sent:?}");
+            assert_eq!(decoded.retry_after, kept, "{sent:?}");
 
-        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Reply, with_retry)) else {
-            panic!("a peer message");
-        };
-        assert_eq!(peer.disposition, Some(Disposition::Answered));
-        assert_eq!(peer.retry_after, Some(30));
+            let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Reply, with_retry))
+            else {
+                panic!("a peer message");
+            };
+            assert_eq!(peer.disposition, Some(read), "{sent:?}");
+            assert_eq!(peer.retry_after, kept, "{sent:?}");
+        }
     }
 
     #[test]
@@ -9985,6 +10006,7 @@ mod tests {
         ] {
             let body = body_entries(PeerKind::Reply, |entries| {
                 set_entry(entries, "in_reply_to", Value::from("q-1"));
+                set_entry(entries, "disposition", Value::from("refused"));
                 set_entry(entries, "retry_after", sent.clone());
             });
             let decoded = from_request_body(&body).unwrap();
