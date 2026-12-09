@@ -1,11 +1,16 @@
 use super::*;
 use crate::config::CommandPrefix;
+use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
+#[cfg(unix)]
+use crate::mesh::test_support::{closed_port, private_config};
+use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
+use crate::repl::mesh::{self, COMMANDS, capture};
 use crate::repl::{repl_command_names, repl_help_text};
 use crate::tui::command_timing::{COMMAND_TIMINGS, Timing, lookup};
 use crate::tui::run_now::{CommandOutput, replay_deferred, run_now};
 use std::collections::BTreeSet;
 
-/// The forms only the dispatcher knows by their second word.
+/// The forms only the dispatcher knows by a word after the first.
 const DISPATCHER_ONLY: &[&str] = &[
     ".list roles",
     ".list sessions",
@@ -25,6 +30,10 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".clear messages",
     ".macro enable",
     ".macro disable",
+    ".mesh envoy brief auto",
+    ".mesh envoy brief manual",
+    ".mesh envoy brief off",
+    ".mesh config rotate-identity",
 ];
 
 /// The `.set` keys whose update writes files, starts processes, prints or
@@ -217,6 +226,154 @@ fn a_prefix_change_waits_so_the_held_lines_read_as_typed() {
     }
 }
 
+/// A `.mesh` line runs beside the turn unless it switches the node on or
+/// off, the brief mode the session's context holds, or the mesh identity.
+#[test]
+fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity() {
+    for line in [
+        ".mesh",
+        ".mesh help",
+        ".mesh help people",
+        ".mesh status",
+        ".mesh status \"ship the release\"",
+        ".mesh status clear",
+        ".mesh session name ab12cd34 \"laptop\"",
+        ".mesh people",
+        ".mesh people list",
+        ".mesh people info ab12cd34",
+        ".mesh people status ab12cd34",
+        ".mesh people name ab12cd34 \"Sam\"",
+        ".mesh access trust session ab12cd34",
+        ".mesh access revoke ab12cd34",
+        ".mesh access block session ab12cd34",
+        ".mesh access unblock session ab12cd34",
+        ".mesh access forget ab12cd34",
+        ".mesh access requests",
+        ".mesh access ask ab12cd34",
+        ".mesh messaging send ab12cd34 \"hi\"",
+        ".mesh messaging broadcast \"hi\"",
+        ".mesh messaging inbox",
+        ".mesh messaging inbox clear",
+        ".mesh messaging sync",
+        ".mesh messaging sent",
+        ".mesh messaging follow-up p1 \"yes\"",
+        ".mesh envoy brief",
+        ".mesh envoy brief note \"off until noon\"",
+        ".mesh envoy brief note clear",
+        ".mesh envoy memory",
+        ".mesh envoy questions",
+        ".mesh envoy answer p1 \"yes\"",
+        ".mesh envoy dismiss p1",
+        ".mesh files list",
+        ".mesh files allow docs/*.md",
+        ".mesh files deny secrets/*",
+        ".mesh files unshare docs/*.md",
+        ".mesh files requests",
+        ".mesh files grant r1",
+        ".mesh files refuse r1",
+        ".mesh files request ab12cd34 docs/a.md",
+        ".mesh files fetch ab12cd34 docs/a.md",
+        ".mesh config",
+        ".mesh config show",
+    ] {
+        assert_eq!(timing(line), Some(Timing::Now), "{line}");
+    }
+    for (line, reason) in [
+        (".mesh on", "changes the tools the model is offered"),
+        (".mesh on --fresh", "changes the tools the model is offered"),
+        (
+            ".mesh on --yes --fresh",
+            "changes the tools the model is offered",
+        ),
+        (".mesh off", "changes the tools the model is offered"),
+        (".mesh envoy brief auto", "changes the brief mode"),
+        (".mesh envoy brief manual", "changes the brief mode"),
+        (".mesh envoy brief off", "changes the brief mode"),
+        (
+            ".mesh config rotate-identity",
+            "changes this session's mesh identity",
+        ),
+        (
+            ".mesh config rotate-identity --confirm rotate-ab12cd34",
+            "changes this session's mesh identity",
+        ),
+    ] {
+        assert_eq!(timing(line), Some(Timing::Queue(reason)), "{line}");
+    }
+    assert_eq!(
+        lookup("/mesh off", CommandPrefix::Slash).map(|(_, timing)| *timing),
+        Some(Timing::Queue("changes the tools the model is offered"))
+    );
+}
+
+/// The `.mesh` commands that run beside a turn, by (group, verb).
+const MESH_NOW: &[(&str, &str)] = &[
+    ("", "status"),
+    ("", "session"),
+    ("", "help"),
+    ("people", "list"),
+    ("people", "name"),
+    ("people", "info"),
+    ("people", "status"),
+    ("access", "trust"),
+    ("access", "revoke"),
+    ("access", "block"),
+    ("access", "unblock"),
+    ("access", "forget"),
+    ("access", "requests"),
+    ("access", "ask"),
+    ("messaging", "send"),
+    ("messaging", "broadcast"),
+    ("messaging", "inbox"),
+    ("messaging", "sync"),
+    ("messaging", "sent"),
+    ("messaging", "follow-up"),
+    ("envoy", "brief"),
+    ("envoy", "memory"),
+    ("envoy", "questions"),
+    ("envoy", "answer"),
+    ("envoy", "dismiss"),
+    ("files", "list"),
+    ("files", "allow"),
+    ("files", "deny"),
+    ("files", "unshare"),
+    ("files", "requests"),
+    ("files", "grant"),
+    ("files", "refuse"),
+    ("files", "request"),
+    ("files", "fetch"),
+    ("config", "show"),
+];
+
+/// The `.mesh` commands that wait for the turn, by (group, verb).
+const MESH_QUEUED: &[(&str, &str)] = &[("", "on"), ("", "off"), ("config", "rotate-identity")];
+
+/// Every `.mesh` command is classified here on purpose, so one added to the
+/// mesh dispatch fails until someone decides whether it may run beside a turn.
+#[test]
+fn every_mesh_command_has_the_timing_it_was_classified_with() {
+    for (group, verb, _, _) in COMMANDS {
+        let line = if group.is_empty() {
+            format!(".mesh {verb}")
+        } else {
+            format!(".mesh {group} {verb}")
+        };
+        let now = MESH_NOW.contains(&(*group, *verb));
+        let queued = MESH_QUEUED.contains(&(*group, *verb));
+        match timing(&line) {
+            Some(Timing::Now) => assert!(now && !queued, "{line} runs now unclassified"),
+            Some(Timing::Queue(_)) => assert!(queued && !now, "{line} queues unclassified"),
+            other => panic!("{line} has no expected timing: {other:?}"),
+        }
+    }
+    for (group, verb) in MESH_NOW.iter().chain(MESH_QUEUED) {
+        assert!(
+            COMMANDS.iter().any(|(g, v, _, _)| g == group && v == verb),
+            "{group} {verb} is not a .mesh command"
+        );
+    }
+}
+
 #[test]
 #[serial]
 fn run_now_gives_what_the_repl_prints() {
@@ -261,6 +418,167 @@ fn run_now_refuses_an_editor_inside_a_macro() {
             err,
             "Cannot perform this operation because you are in a macro"
         );
+    });
+}
+
+/// A `.mesh` line beside a turn returns what the REPL prints for it, and
+/// its error, and prints none of it.
+#[test]
+#[serial]
+fn run_now_returns_what_a_mesh_line_prints_without_printing_it() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-run-now-mesh");
+        let _capture = capture::install();
+        let mut ctx = chat_ctx();
+        mesh::run(&mut ctx, create_abort_signal(), Some("help"))
+            .await
+            .unwrap();
+        let printed: String = capture::lines()
+            .into_iter()
+            .map(|(_, text)| format!("{text}\n"))
+            .collect();
+        assert!(printed.contains("mesh"), "{printed}");
+        let before = capture::lines().len();
+        assert_eq!(
+            run_now(&mut ctx, ".mesh help", create_abort_signal())
+                .await
+                .unwrap(),
+            CommandOutput::Text(printed)
+        );
+        let err = run_now(&mut ctx, ".mesh status", create_abort_signal())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Mesh is off"), "{err}");
+        assert_eq!(capture::lines().len(), before, "{:?}", capture::lines());
+    });
+}
+
+/// Inside a macro a `.mesh` line is refused before it runs, and nothing it
+/// would print is captured or printed.
+#[test]
+#[serial]
+fn run_now_refuses_a_mesh_line_inside_a_macro() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-run-now-macro-mesh");
+        let _capture = capture::install();
+        let mut ctx = chat_ctx();
+        ctx.macro_flag = true;
+        let err = run_now(&mut ctx, ".mesh help", create_abort_signal())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Cannot perform this operation because you are in a macro"
+        );
+        assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+    });
+}
+
+/// A `.mesh` line that prints and then fails keeps what it printed, shown
+/// before the error as the REPL shows it: a join prints its preview before
+/// the start is refused by a relay nobody listens on.
+#[test]
+#[serial]
+#[cfg(unix)]
+fn run_now_keeps_what_a_failing_mesh_line_printed() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-run-now-mesh-failed");
+        let _capture = capture::install();
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            mesh: private_config(closed_port().await),
+            function_calling_support: true,
+            ..AppConfig::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        ctx.session = Some(serde_yaml::from_str("model: provider:test\nmessages: []").unwrap());
+        let output = run_now(&mut ctx, ".mesh on --yes", create_abort_signal())
+            .await
+            .unwrap();
+        let CommandOutput::Failed { text, error } = output else {
+            panic!("the refused join did not fail with its text: {output:?}");
+        };
+        assert!(text.contains("What leaves this machine"), "{text}");
+        assert!(!text.contains("Joined the mesh as "), "{text}");
+        assert!(!error.trim().is_empty());
+        assert!(ctx.app.mesh.get().is_none());
+        assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+    });
+}
+
+/// A `.mesh` verb that confirms asks through the prompter, the dialog
+/// the turn's own questions use: a no changes nothing and a yes applies.
+#[test]
+#[serial]
+fn run_now_asks_a_mesh_confirmation_through_the_prompter() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-run-now-mesh-confirm");
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _capture = capture::install();
+        let mut ctx = chat_ctx();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![
+            PromptAnswer::Confirmed(false),
+            PromptAnswer::Confirmed(true),
+        ]));
+        ctx.prompter = prompter.clone();
+        ctx.app
+            .mesh
+            .peer_inbox()
+            .deliver(PeerMessage::new(RawPeerMessage {
+                source_identity: "cd".repeat(16),
+                source_destination: "ab".repeat(16),
+                destination: "01".repeat(16),
+                title: None,
+                content: "hello".to_string(),
+                fields: None,
+                timestamp: 0.0,
+                message_id: "m1".repeat(16),
+                in_reply_to: None,
+                kind: PeerKind::Message,
+                via: PeerVia::Direct,
+                thread: None,
+                disposition: None,
+                retry_after: None,
+                parts: Vec::new(),
+                dropped_parts: 0,
+            }));
+        assert_eq!(
+            run_now(
+                &mut ctx,
+                ".mesh messaging inbox clear",
+                create_abort_signal()
+            )
+            .await
+            .unwrap(),
+            CommandOutput::Text("Nothing was changed.\n".to_string())
+        );
+        let [req] = prompter.requests().try_into().unwrap();
+        assert_eq!(req.action, PromptAction::Confirm);
+        assert!(
+            req.question.starts_with("Clear 1 message from your inbox?"),
+            "{}",
+            req.question
+        );
+        assert_eq!(ctx.app.mesh.peer_inbox().human_view().shown, 1);
+
+        let CommandOutput::Text(cleared) = run_now(
+            &mut ctx,
+            ".mesh messaging inbox clear",
+            create_abort_signal(),
+        )
+        .await
+        .unwrap() else {
+            panic!("the confirmed clear failed");
+        };
+        assert!(
+            cleared.starts_with("Cleared 1 message from your inbox."),
+            "{cleared}"
+        );
+        assert_eq!(prompter.requests().len(), 2);
+        assert_eq!(ctx.app.mesh.peer_inbox().human_view().shown, 0);
+        assert!(capture::lines().is_empty(), "{:?}", capture::lines());
     });
 }
 
