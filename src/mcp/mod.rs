@@ -6,9 +6,9 @@ mod sse_transport;
 
 use crate::config::AppConfig;
 use crate::config::paths;
+use crate::sandbox::SANDBOX_ENV_FLAG;
 use crate::utils::{AbortSignal, UserInterrupt, abortable_run_with_spinner, dimmed_text};
-use crate::vault::Vault;
-use crate::vault::interpolate_secrets;
+use crate::vault::{MissingSecretSentinels, Vault, interpolate_secrets_marking_missing};
 use anyhow::Error;
 use anyhow::{Context, Result, anyhow, bail};
 use auth_client::McpOAuthClient;
@@ -24,8 +24,10 @@ use rmcp::transport::TokioChildProcess;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::{RoleClient, ServiceExt};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sse_transport::LegacySseTransport;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
 use std::fmt;
 use std::fmt::Display;
 use std::fs::OpenOptions;
@@ -133,10 +135,14 @@ pub struct CatalogItem {
     pub audience: Option<Vec<String>>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub(crate) struct McpServersConfig {
     #[serde(rename = "mcpServers")]
     pub mcp_servers: IndexMap<String, McpServer>,
+    /// Servers left out of `mcp_servers` because their entries reference
+    /// secrets the vault does not have, with those secret names.
+    #[serde(skip, default)]
+    pub blocked: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
@@ -284,13 +290,14 @@ impl McpRegistry {
             );
             return Ok(registry);
         }
+        let config_file = paths::mcp_config_file();
         let err = || {
             format!(
                 "Failed to load MCP config file at {}",
-                paths::mcp_config_file().display()
+                config_file.display()
             )
         };
-        let content = tokio::fs::read_to_string(paths::mcp_config_file())
+        let content = tokio::fs::read_to_string(&config_file)
             .await
             .with_context(err)?;
 
@@ -299,19 +306,7 @@ impl McpRegistry {
             return Ok(registry);
         }
 
-        let (parsed_content, missing_secrets) = interpolate_secrets(&content, vault)?;
-
-        if !missing_secrets.is_empty() {
-            return Err(anyhow!(formatdoc!(
-                "
-								MCP config file references secrets that are missing from the vault: {:?}
-								Please add these secrets to the vault and try again.",
-                missing_secrets
-            )));
-        }
-
-        let mcp_servers_config: McpServersConfig =
-            serde_json::from_str(&parsed_content).with_context(err)?;
+        let mcp_servers_config = load_mcp_servers_from(&content, vault, Some(&config_file))?;
 
         for (name, spec) in &mcp_servers_config.mcp_servers {
             spec.validate(name)?;
@@ -323,44 +318,39 @@ impl McpRegistry {
         {
             match tokio::fs::read_to_string(&ws_path).await {
                 Ok(ws_content) if !ws_content.trim().is_empty() => {
-                    match interpolate_secrets(&ws_content, vault) {
-                        Ok((parsed, missing)) if missing.is_empty() => {
-                            match serde_json::from_str::<McpServersConfig>(&parsed) {
-                                Ok(ws_config) => {
-                                    let mut loaded = Vec::new();
-                                    for (name, spec) in ws_config.mcp_servers {
-                                        match spec.validate(&name) {
-                                            Ok(_) => {
-                                                loaded.push(name.clone());
-                                                merged.mcp_servers.insert(name, spec);
-                                            }
-                                            Err(e) => warn!(
-                                                "Invalid workspace MCP server '{name}': {e}. Skipping."
-                                            ),
-                                        }
+                    match load_mcp_servers(&ws_content, vault) {
+                        Ok(ws_config) => {
+                            let mut loaded = Vec::new();
+                            for (name, spec) in ws_config.mcp_servers {
+                                match spec.validate(&name) {
+                                    Ok(_) => {
+                                        loaded.push(name.clone());
+                                        merged.blocked.remove(&name);
+                                        merged.mcp_servers.insert(name, spec);
                                     }
-                                    if !loaded.is_empty() {
-                                        eprintln!(
-                                            "Loading workspace MCP servers: {}",
-                                            loaded.join(", ")
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    warn!("Failed to parse workspace MCP config: {e}. Skipping.")
+                                    Err(e) => warn!(
+                                        "Invalid workspace MCP server '{name}': {e}. Skipping."
+                                    ),
                                 }
                             }
+                            for (name, missing) in ws_config.blocked {
+                                merged.mcp_servers.shift_remove(&name);
+                                merged.blocked.insert(name, missing);
+                            }
+                            if !loaded.is_empty() {
+                                eprintln!("Loading workspace MCP servers: {}", loaded.join(", "));
+                            }
                         }
-                        Ok((_, missing)) => warn!(
-                            "Workspace MCP config references missing vault secrets: {missing:?}. Skipping."
-                        ),
                         Err(e) => {
-                            warn!("Failed to process workspace MCP config: {e}. Skipping.")
+                            warn!("Failed to process workspace MCP config: {e:#}. Skipping.")
                         }
                     }
                 }
                 _ => {}
             }
+        }
+        for (server, secrets) in &merged.blocked {
+            warn!("{}", McpMissingSecrets::new(server, secrets));
         }
         registry.config = Some(merged);
 
@@ -497,6 +487,115 @@ impl McpRegistry {
 
     pub fn log_path(&self) -> Option<&PathBuf> {
         self.log_path.as_ref()
+    }
+}
+
+/// Parses MCP config text, blocking each server whose entry references a
+/// secret the vault does not have instead of failing the whole file. The
+/// caller still validates the loaded servers.
+pub(crate) fn load_mcp_servers(content: &str, vault: &Vault) -> Result<McpServersConfig> {
+    load_mcp_servers_from(content, vault, None)
+}
+
+/// `load_mcp_servers`, adding the path of `source` as context to JSON parse
+/// and typed-deserialize errors only; missing-secret and vault errors are
+/// returned as they are.
+fn load_mcp_servers_from(
+    content: &str,
+    vault: &Vault,
+    source: Option<&Path>,
+) -> Result<McpServersConfig> {
+    let with_source = |e: serde_json::Error| -> Error {
+        match source {
+            Some(path) => anyhow!(e).context(format!(
+                "Failed to load MCP config file at {}",
+                path.display()
+            )),
+            None => e.into(),
+        }
+    };
+    let mut sentinels = MissingSecretSentinels::default();
+    let (parsed, missing) =
+        interpolate_secrets_marking_missing(content, vault, |name, line, start| {
+            sentinels.mark(name, line, start)
+        })?;
+    let missing_secrets_error = || {
+        anyhow!(formatdoc!(
+            "
+            MCP config file references secrets that are missing from the vault: {:?}
+            Please add these secrets to the vault and try again.",
+            missing
+        ))
+    };
+
+    if sentinels.is_empty() {
+        return serde_json::from_str(&parsed).map_err(with_source);
+    }
+
+    let mut root: Value = match serde_json::from_str(&parsed) {
+        Ok(root) => root,
+        Err(_) => return Err(missing_secrets_error()),
+    };
+
+    let mut blocked = BTreeMap::new();
+    if let Some(Value::Object(servers)) = root.get_mut("mcpServers") {
+        // A sentinel in a server's name stays in the document and fails
+        // the check below, since the entry cannot be attributed safely.
+        servers.retain(|name, server| {
+            if sentinels.names_in(name).next().is_some() {
+                return true;
+            }
+            let mut names = Vec::new();
+            collect_missing_secret_names(server, &sentinels, &mut names);
+            if names.is_empty() {
+                return true;
+            }
+            blocked.insert(name.clone(), names);
+            false
+        });
+    }
+    let mut stray = Vec::new();
+    collect_missing_secret_names(&root, &sentinels, &mut stray);
+    if !stray.is_empty() {
+        return Err(missing_secrets_error());
+    }
+
+    let mut config: McpServersConfig = serde_json::from_value(root).map_err(with_source)?;
+    config.blocked = blocked;
+    Ok(config)
+}
+
+fn collect_missing_secret_names(
+    value: &Value,
+    sentinels: &MissingSecretSentinels,
+    names: &mut Vec<String>,
+) {
+    match value {
+        Value::String(text) => push_missing_secret_names(text, sentinels, names),
+        Value::Array(items) => {
+            for item in items {
+                collect_missing_secret_names(item, sentinels, names);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                push_missing_secret_names(key, sentinels, names);
+                collect_missing_secret_names(item, sentinels, names);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+fn push_missing_secret_names(
+    text: &str,
+    sentinels: &MissingSecretSentinels,
+    names: &mut Vec<String>,
+) {
+    for name in sentinels.names_in(text) {
+        if !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
     }
 }
 
@@ -660,6 +759,70 @@ pub(crate) fn is_auth_required_error(e: &Error) -> bool {
     e.downcast_ref::<McpAuthRequired>().is_some()
         || e.chain()
             .any(|cause| cause.to_string().contains("Auth required"))
+}
+
+#[derive(Debug)]
+pub(crate) struct McpMissingSecrets {
+    pub server: String,
+    pub secrets: Vec<String>,
+    /// Inside a sandbox the vault cannot be changed; secrets are added on
+    /// the host and reach the sandbox when it is re-created.
+    pub sandbox: bool,
+}
+
+impl McpMissingSecrets {
+    pub(crate) fn new(server: &str, secrets: &[String]) -> Self {
+        Self {
+            server: server.to_string(),
+            secrets: secrets.to_vec(),
+            sandbox: env::var_os(SANDBOX_ENV_FLAG).is_some(),
+        }
+    }
+}
+
+/// `items` as an English list: "A", "A and B", "A, B and C".
+fn english_list(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+impl Display for McpMissingSecrets {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let server = &self.server;
+        let (secret_noun, pronoun) = if self.secrets.len() == 1 {
+            ("secret", "it")
+        } else {
+            ("secrets", "them")
+        };
+        let names = english_list(&self.secrets);
+        let commands = |prefix: &str| {
+            let commands: Vec<String> = self
+                .secrets
+                .iter()
+                .map(|name| format!("`{prefix} {name}`"))
+                .collect();
+            english_list(&commands)
+        };
+        if self.sandbox {
+            write!(
+                f,
+                "MCP server '{server}' was not started: the sandbox has no {secret_noun} named \
+                 {names}. Add {pronoun} on the host with {} and re-create the sandbox.",
+                commands("coyote --add-secret")
+            )
+        } else {
+            write!(
+                f,
+                "MCP server '{server}' was not started: the vault has no {secret_noun} named \
+                 {names}. Add {pronoun} with {} (or {}) and restart coyote.",
+                commands(".vault add"),
+                commands("coyote --add-secret")
+            )
+        }
+    }
 }
 
 async fn serve_bounded<T, E, A>(
@@ -888,7 +1051,10 @@ mod tests {
             mcp_servers.insert(name.to_string(), stdio_server("echo"));
         }
         McpRegistry {
-            config: Some(McpServersConfig { mcp_servers }),
+            config: Some(McpServersConfig {
+                mcp_servers,
+                ..Default::default()
+            }),
             ..Default::default()
         }
     }
@@ -1661,6 +1827,420 @@ mod tests {
         assert!(
             message.starts_with("Failed to initialize MCP server: true"),
             "{message}"
+        );
+    }
+
+    /// An isolated config dir, workspace dir and local vault, with the
+    /// sandbox flag cleared so secrets come from the vault even when the
+    /// suite itself runs inside a sandbox.
+    struct RegistryFixture {
+        store: crate::testing::TempLocalVault,
+        _sandbox: crate::testing::EnvVarGuard,
+        _config: crate::testing::TestConfigDirGuard,
+    }
+
+    impl RegistryFixture {
+        fn new(label: &str) -> Self {
+            Self {
+                _config: crate::testing::TestConfigDirGuard::new(label),
+                _sandbox: crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG),
+                store: crate::testing::TempLocalVault::new(label),
+            }
+        }
+
+        fn add_secret(&self, name: &str, value: &str) {
+            let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+            let prompter =
+                crate::prompt::ScriptedPrompter::new(vec![crate::prompt::PromptAnswer::Text(
+                    value.to_string(),
+                )]);
+            self.store.vault.add_secret(name, &prompter).unwrap();
+        }
+
+        fn write_global(&self, content: &str) {
+            std::fs::write(paths::mcp_config_file(), content).unwrap();
+        }
+
+        fn write_workspace(&self, content: &str) {
+            std::fs::write(paths::workspace_config_dir().join("mcp.json"), content).unwrap();
+        }
+
+        async fn init(&self, use_workspace: bool) -> Result<McpRegistry> {
+            let app_config = AppConfig {
+                no_workspace_mcp: !use_workspace,
+                ..AppConfig::default()
+            };
+            McpRegistry::init(
+                None,
+                false,
+                None,
+                crate::utils::create_abort_signal(),
+                &app_config,
+                &self.store.vault,
+            )
+            .await
+        }
+    }
+
+    fn server_names(config: &McpServersConfig) -> Vec<&str> {
+        config.mcp_servers.keys().map(String::as_str).collect()
+    }
+
+    fn blocked(entries: &[(&str, &[&str])]) -> BTreeMap<String, Vec<String>> {
+        entries
+            .iter()
+            .map(|(server, secrets)| {
+                (
+                    server.to_string(),
+                    secrets.iter().map(|s| s.to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn missing_secret_in_a_string_blocks_only_its_server() {
+        crate::testing::install_log_collector();
+        let fixture = RegistryFixture::new("mcp-block-string");
+        fixture.add_secret("PRESENT_KEY", "present");
+        fixture.write_global(
+            r#"{
+  "mcpServers": {
+    "needs-key": {"type": "stdio", "command": "echo", "env": {"K": "{{MISSING_STRING_KEY}}"}},
+    "fine": {"type": "stdio", "command": "echo", "env": {"K": "{{PRESENT_KEY}}"}}
+  }
+}"#,
+        );
+
+        let registry = fixture.init(false).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["fine"]);
+        assert_eq!(
+            config.mcp_servers["fine"].env.as_ref().unwrap()["K"],
+            JsonField::Str("present".to_string())
+        );
+        assert_eq!(
+            config.blocked,
+            blocked(&[("needs-key", &["MISSING_STRING_KEY"])])
+        );
+        assert!(
+            crate::testing::warn_snapshot().iter().any(|w| w.contains(
+                "MCP server 'needs-key' was not started: the vault has no secret named MISSING_STRING_KEY"
+            )),
+            "{:?}",
+            crate::testing::warn_snapshot()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn several_missing_secrets_in_one_header_are_all_named() {
+        let fixture = RegistryFixture::new("mcp-block-bearer");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "remote": {"type": "http", "url": "https://example.test", "headers": {"Authorization": "Bearer {{TOKEN_A}} {{TOKEN_B}} {{TOKEN_A}}"}}
+}}"#,
+        );
+
+        let registry = fixture.init(false).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert!(config.mcp_servers.is_empty());
+        assert_eq!(
+            config.blocked,
+            blocked(&[("remote", &["TOKEN_A", "TOKEN_B"])])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn missing_secret_in_a_number_position_blocks_only_its_server() {
+        let fixture = RegistryFixture::new("mcp-block-number");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "slow": {"type": "stdio", "command": "echo", "initializeTimeout": {{MISSING_TIMEOUT}}},
+  "fine": {"type": "stdio", "command": "echo"}
+}}"#,
+        );
+
+        let registry = fixture.init(false).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["fine"]);
+        assert_eq!(config.blocked, blocked(&[("slow", &["MISSING_TIMEOUT"])]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn present_secret_in_a_number_position_still_interpolates() {
+        let fixture = RegistryFixture::new("mcp-present-number");
+        fixture.add_secret("INIT_TIMEOUT", "30");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "slow": {"type": "stdio", "command": "echo", "initializeTimeout": {{INIT_TIMEOUT}}}
+}}"#,
+        );
+
+        let registry = fixture.init(false).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(config.mcp_servers["slow"].initialize_timeout, Some(30));
+        assert!(config.blocked.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn glued_placeholder_with_a_missing_secret_is_the_missing_secrets_error() {
+        let fixture = RegistryFixture::new("mcp-glued");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "slow": {"type": "stdio", "command": "echo", "initializeTimeout": {{GLUED_TIMEOUT}}000}
+}}"#,
+        );
+
+        let err = fixture.init(false).await.unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message.contains(
+                "references secrets that are missing from the vault: [\"GLUED_TIMEOUT\"]"
+            ),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn missing_secret_outside_every_server_is_the_missing_secrets_error() {
+        let fixture = RegistryFixture::new("mcp-stray");
+        fixture.write_global(
+            r#"{
+  "note": "{{STRAY_SECRET}}",
+  "mcpServers": {"fine": {"type": "stdio", "command": "echo"}}
+}"#,
+        );
+
+        let err = fixture.init(false).await.unwrap_err();
+
+        let message = format!("{err:#}");
+        assert!(
+            message
+                .contains("references secrets that are missing from the vault: [\"STRAY_SECRET\"]"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn missing_secret_in_a_server_name_is_the_missing_secrets_error() {
+        let fixture = RegistryFixture::new("mcp-name-secret");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "{{NAME_SECRET}}": {"type": "stdio", "command": "echo"},
+  "fine": {"type": "stdio", "command": "echo"}
+}}"#,
+        );
+
+        let err = fixture.init(false).await.unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message
+                .contains("references secrets that are missing from the vault: [\"NAME_SECRET\"]"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn missing_secret_when_mcp_servers_is_not_an_object_is_the_missing_secrets_error() {
+        let fixture = RegistryFixture::new("mcp-servers-not-object");
+        fixture.write_global(r#"{"mcpServers": "{{WHOLE_SECRET}}"}"#);
+
+        let err = fixture.init(false).await.unwrap_err();
+
+        let message = err.to_string();
+        assert!(
+            message
+                .contains("references secrets that are missing from the vault: [\"WHOLE_SECRET\"]"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn global_parse_error_names_the_file_and_position() {
+        let fixture = RegistryFixture::new("mcp-parse-error");
+        fixture.write_global("{\"mcpServers\": {\n  \"broken\": {\"type\": \"stdio\",}\n}}");
+
+        let err = fixture.init(false).await.unwrap_err();
+
+        assert!(
+            err.to_string()
+                .starts_with("Failed to load MCP config file at "),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("line 2"), "{err:#}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn blocked_workspace_entry_replaces_a_loaded_global_one() {
+        let fixture = RegistryFixture::new("mcp-ws-blocks");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "shared": {"type": "stdio", "command": "echo"},
+  "other": {"type": "stdio", "command": "echo"}
+}}"#,
+        );
+        fixture.write_workspace(
+            r#"{"mcpServers": {
+  "shared": {"type": "stdio", "command": "echo", "env": {"K": "{{WS_MISSING}}"}}
+}}"#,
+        );
+
+        let registry = fixture.init(true).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["other"]);
+        assert_eq!(config.blocked, blocked(&[("shared", &["WS_MISSING"])]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn loaded_workspace_entry_replaces_a_blocked_global_one() {
+        let fixture = RegistryFixture::new("mcp-ws-unblocks");
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "shared": {"type": "stdio", "command": "echo", "env": {"K": "{{GLOBAL_MISSING}}"}}
+}}"#,
+        );
+        fixture.write_workspace(
+            r#"{"mcpServers": {
+  "shared": {"type": "stdio", "command": "workspace-echo"}
+}}"#,
+        );
+
+        let registry = fixture.init(true).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["shared"]);
+        assert_eq!(
+            config.mcp_servers["shared"].command.as_deref(),
+            Some("workspace-echo")
+        );
+        assert!(config.blocked.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn workspace_file_that_cannot_be_attributed_is_skipped() {
+        crate::testing::install_log_collector();
+        let fixture = RegistryFixture::new("mcp-ws-skip");
+        fixture.write_global(r#"{"mcpServers": {"global": {"type": "stdio", "command": "echo"}}}"#);
+        fixture.write_workspace(
+            r#"{"mcpServers": {
+  "local": {"type": "stdio", "command": "echo", "initializeTimeout": {{WS_GLUED}}000}
+}}"#,
+        );
+
+        let registry = fixture.init(true).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["global"]);
+        assert!(config.blocked.is_empty());
+        assert!(
+            crate::testing::warn_snapshot().iter().any(|w| {
+                w.starts_with("Failed to process workspace MCP config:") && w.contains("WS_GLUED")
+            }),
+            "{:?}",
+            crate::testing::warn_snapshot()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial_test::serial]
+    async fn inside_a_sandbox_secrets_come_from_env_vars() {
+        let fixture = RegistryFixture::new("mcp-sandbox");
+        let _flag = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _present = crate::testing::EnvVarGuard::set(
+            crate::sandbox::sandbox_secret_env_var("SANDBOX_PRESENT"),
+            "from-env",
+        );
+        let _absent = crate::testing::EnvVarGuard::unset(crate::sandbox::sandbox_secret_env_var(
+            "SANDBOX_ABSENT",
+        ));
+        fixture.write_global(
+            r#"{"mcpServers": {
+  "has-env": {"type": "stdio", "command": "echo", "env": {"K": "{{SANDBOX_PRESENT}}"}},
+  "lacks-env": {"type": "stdio", "command": "echo", "env": {"K": "{{SANDBOX_ABSENT}}"}}
+}}"#,
+        );
+
+        let registry = fixture.init(false).await.unwrap();
+
+        let config = registry.mcp_config().unwrap();
+        assert_eq!(server_names(config), ["has-env"]);
+        assert_eq!(
+            config.mcp_servers["has-env"].env.as_ref().unwrap()["K"],
+            JsonField::Str("from-env".to_string())
+        );
+        assert_eq!(
+            config.blocked,
+            blocked(&[("lacks-env", &["SANDBOX_ABSENT"])])
+        );
+        let message = McpMissingSecrets::new("lacks-env", &config.blocked["lacks-env"]);
+        assert!(message.sandbox);
+    }
+
+    #[test]
+    fn missing_secrets_message_names_the_secret_and_how_to_add_it() {
+        let message = McpMissingSecrets {
+            server: "github".to_string(),
+            secrets: vec!["GITHUB_TOKEN".to_string()],
+            sandbox: false,
+        };
+
+        assert_eq!(
+            message.to_string(),
+            "MCP server 'github' was not started: the vault has no secret named GITHUB_TOKEN. \
+             Add it with `.vault add GITHUB_TOKEN` (or `coyote --add-secret GITHUB_TOKEN`) and \
+             restart coyote."
+        );
+    }
+
+    #[test]
+    fn missing_secrets_message_lists_several_secrets() {
+        let message = McpMissingSecrets {
+            server: "api".to_string(),
+            secrets: vec!["A".to_string(), "B".to_string(), "C".to_string()],
+            sandbox: false,
+        };
+
+        assert_eq!(
+            message.to_string(),
+            "MCP server 'api' was not started: the vault has no secrets named A, B and C. \
+             Add them with `.vault add A`, `.vault add B` and `.vault add C` (or \
+             `coyote --add-secret A`, `coyote --add-secret B` and `coyote --add-secret C`) \
+             and restart coyote."
+        );
+    }
+
+    #[test]
+    fn missing_secrets_message_in_a_sandbox_points_at_the_host() {
+        let message = McpMissingSecrets {
+            server: "github".to_string(),
+            secrets: vec!["GITHUB_TOKEN".to_string()],
+            sandbox: true,
+        };
+
+        assert_eq!(
+            message.to_string(),
+            "MCP server 'github' was not started: the sandbox has no secret named GITHUB_TOKEN. \
+             Add it on the host with `coyote --add-secret GITHUB_TOKEN` and re-create the \
+             sandbox."
         );
     }
 }

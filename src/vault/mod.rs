@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use crate::config::paths;
 use crate::sandbox::SANDBOX_ENV_FLAG;
+pub(crate) use utils::MissingSecretSentinels;
 pub use utils::create_vault_password_file;
 pub use utils::interpolate_secrets;
+pub use utils::interpolate_secrets_marking_missing;
 pub use utils::prompt_provider_choice;
 
 use crate::cli::Cli;

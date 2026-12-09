@@ -1027,6 +1027,7 @@ impl Functions {
         } else {
             McpServersConfig {
                 mcp_servers: IndexMap::new(),
+                ..Default::default()
             }
         };
 

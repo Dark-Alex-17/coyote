@@ -14958,6 +14958,7 @@ mod tests {
             )]
             .into_iter()
             .collect(),
+            ..Default::default()
         });
         Arc::new(state)
     }
@@ -15047,6 +15048,7 @@ mod tests {
             ]
             .into_iter()
             .collect(),
+            ..Default::default()
         });
         Arc::new(state)
     }

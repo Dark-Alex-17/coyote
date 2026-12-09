@@ -16427,6 +16427,7 @@ mod tests {
             }
             Some(McpServersConfig {
                 mcp_servers: servers,
+                ..Default::default()
             })
         };
 
@@ -37768,7 +37769,10 @@ mod tests {
             vault: Arc::new(Vault::default()),
             mcp_factory: Arc::new(McpFactory::default()),
             rag_cache: Arc::new(RagCache::default()),
-            mcp_config: Some(McpServersConfig { mcp_servers }),
+            mcp_config: Some(McpServersConfig {
+                mcp_servers,
+                ..Default::default()
+            }),
             mcp_log_path: None,
             mcp_registry: None,
             functions: Functions::default(),
