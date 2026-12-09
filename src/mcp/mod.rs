@@ -2254,4 +2254,21 @@ mod tests {
              sandbox."
         );
     }
+
+    #[test]
+    fn missing_tag_lists_one_two_and_three_secrets() {
+        let tag = |secrets: &[&str]| {
+            let secrets: Vec<String> = secrets.iter().map(|s| s.to_string()).collect();
+            McpMissingSecrets {
+                server: "api".to_string(),
+                secrets,
+                sandbox: false,
+            }
+            .missing_tag()
+        };
+
+        assert_eq!(tag(&["A"]), "missing secret: A");
+        assert_eq!(tag(&["A", "B"]), "missing secrets: A and B");
+        assert_eq!(tag(&["A", "B", "C"]), "missing secrets: A, B and C");
+    }
 }

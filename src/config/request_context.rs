@@ -129,9 +129,10 @@ fn blocked_requested_ids(
 }
 
 /// The ids `requested` names, in request order and possibly repeated. `all`
-/// anywhere means every configured server, loaded first, and a configured
-/// server name wins over an alias of the same name. Alias members are not
-/// checked against the configuration; callers filter.
+/// anywhere means every configured server, loaded first. A configured server
+/// name, loaded or blocked, wins over an alias of the same name, so a blocked
+/// name never expands to that alias's members. Alias members are not checked
+/// against the configuration; callers filter.
 fn requested_mcp_ids(
     app: &AppConfig,
     mcp_config: &McpServersConfig,
@@ -38407,6 +38408,74 @@ mod tests {
             expand_enabled_mcp_server_ids(app, mcp_config, &requested),
             strings(&["gh"])
         );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![("lacks".to_string(), strings(&["LACKS_TOKEN"]))]
+        );
+    }
+
+    /// `blocked_mcp_ctx` with `jira` also loaded and `mapping_mcp_servers`
+    /// replaced by `aliases`.
+    fn blocked_mcp_ctx_with_aliases(aliases: &[(&str, &str)]) -> RequestContext {
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(
+                &["gh", "jira"],
+                &[("lacks", &["LACKS_TOKEN"]), ("twice", &["KEY_A", "KEY_B"])],
+            ),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| {
+            app.mcp_server_support = false;
+            app.mapping_mcp_servers = aliases
+                .iter()
+                .map(|(alias, members)| (alias.to_string(), members.to_string()))
+                .collect();
+        });
+        ctx
+    }
+
+    #[test]
+    fn mixed_request_keeps_request_order_in_both_resolvers() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("hub", "gh,lacks")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["twice", "jira", "hub", "lacks", "gh", "jira"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["jira", "gh", "gh", "jira"])
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![
+                ("twice".to_string(), strings(&["KEY_A", "KEY_B"])),
+                ("lacks".to_string(), strings(&["LACKS_TOKEN"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn loaded_server_name_wins_over_an_alias_of_the_same_name() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("gh", "jira,lacks")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["gh"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["gh"])
+        );
+        assert!(blocked_requested_ids(app, mcp_config, &requested).is_empty());
+    }
+
+    #[test]
+    fn blocked_server_name_wins_over_an_alias_of_the_same_name() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("lacks", "gh,jira")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["lacks"]);
+
+        assert!(expand_enabled_mcp_server_ids(app, mcp_config, &requested).is_empty());
         assert_eq!(
             blocked_requested_ids(app, mcp_config, &requested),
             vec![("lacks".to_string(), strings(&["LACKS_TOKEN"]))]
