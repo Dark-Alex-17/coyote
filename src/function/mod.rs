@@ -47,7 +47,7 @@ use indexmap::IndexMap;
 use indoc::formatdoc;
 use jobs::JOB_FUNCTION_PREFIX;
 use memory::MEMORY_FUNCTION_PREFIX;
-use mesh::MESH_FUNCTION_PREFIX;
+use mesh::{MeshTool, is_mesh_tool};
 use rag_query::RAG_FUNCTION_PREFIX;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -1378,14 +1378,11 @@ impl Functions {
     }
 
     pub fn remove_mesh_functions(&mut self) {
-        self.declarations
-            .retain(|f| !f.name.starts_with(MESH_FUNCTION_PREFIX));
+        self.declarations.retain(|f| !is_mesh_tool(&f.name));
     }
 
     pub fn has_mesh_functions(&self) -> bool {
-        self.declarations
-            .iter()
-            .any(|f| f.name.starts_with(MESH_FUNCTION_PREFIX))
+        self.declarations.iter().any(|f| is_mesh_tool(&f.name))
     }
 
     #[cfg(test)]
@@ -2602,7 +2599,7 @@ impl ToolCall {
                         json!({"tool_call_error": error_msg})
                     })
             }
-            _ if cmd_name.starts_with(MESH_FUNCTION_PREFIX) => {
+            _ if is_mesh_tool(&cmd_name) => {
                 // Boxed so the mesh handlers' futures do not deepen this async body's
                 // layout past rustc's query depth limit.
                 Box::pin(mesh::handle_mesh_tool(ctx, &cmd_name, &json_data))
@@ -3995,17 +3992,10 @@ fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
 // by design; recording them would also break up detection of a real loop in the
 // calls they interleave with. The mesh polling tools (inbox checks, collect,
 // peer and session list views) repeat the same way.
-const MESH_LOOP_TRACKER_EXEMPT_TOOLS: [&str; 4] = [
-    "mesh__check_inbox",
-    "mesh__collect",
-    "mesh__peers",
-    "mesh__list",
-];
-
 fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX)
         || name.starts_with(JOB_FUNCTION_PREFIX)
-        || MESH_LOOP_TRACKER_EXEMPT_TOOLS.contains(&name)
+        || MeshTool::from_name(name).is_some_and(MeshTool::loop_exempt)
 }
 
 #[derive(Debug, Clone)]

@@ -1,6 +1,6 @@
 use super::agents::{self, AGENT_FUNCTION_PREFIX};
 use super::memory::MEMORY_FUNCTION_PREFIX;
-use super::mesh::MESH_FUNCTION_PREFIX;
+use super::mesh::is_mesh_tool;
 use super::prompt_channel::{Attachment, LineAssembler, Routed, Router, ToolPrompter};
 use super::rag_query::RAG_FUNCTION_PREFIX;
 use super::skill::SKILL_FUNCTION_PREFIX;
@@ -448,7 +448,7 @@ fn whitelist_rejection(tool: &str) -> Option<Value> {
     ];
     let reason = if tool.starts_with(AGENT_FUNCTION_PREFIX)
         || tool.starts_with(JOB_FUNCTION_PREFIX)
-        || tool.starts_with(MESH_FUNCTION_PREFIX)
+        || is_mesh_tool(tool)
     {
         Some(format!(
             "'{tool}' is already asynchronous; call it directly. Agents may start jobs, but jobs never start agents or other jobs."
