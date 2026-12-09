@@ -114,13 +114,20 @@ macro_rules! register_client {
             client_types
         }
 
-        pub async fn create_client_config(client: &str, vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
+        /// `client` is the provider key from [`list_client_types`]. `name` is
+        /// the client name the caller asked for, or `None` to name the client
+        /// after the provider; with a name, a clash with an existing vault
+        /// secret can come back as `ChooseAnotherName`.
+        pub async fn create_client_config(client: &str, name: Option<&str>, vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
+            if let Some(name) = name {
+                $crate::client::validate_client_name(name)?;
+            }
             $(
                 if client == $client::NAME && client != $crate::client::OpenAICompatibleClient::NAME {
-                    return $client::create_client_config(vault, prompter).await
+                    return $client::create_client_config(name, vault, prompter).await
                 }
             )+
-            if let Some(ret) = create_openai_compatible_client_config(prompter, client).await? {
+            if let Some(ret) = create_openai_compatible_client_config(client, name, vault, prompter).await? {
                 return Ok(ret);
             }
             anyhow::bail!("Unknown client '{}'", client)
@@ -265,10 +272,11 @@ macro_rules! impl_client_trait {
 macro_rules! create_client_config {
     ($prompts:expr) => {
         pub async fn create_client_config(
+            name: Option<&str>,
             vault: &$crate::vault::Vault,
             prompter: &dyn $crate::prompt::Prompter,
         ) -> anyhow::Result<(String, serde_json::Value)> {
-            $crate::client::create_config(&$prompts, Self::NAME, vault, prompter).await
+            $crate::client::create_config(&$prompts, Self::NAME, name, vault, prompter).await
         }
     };
 }
@@ -276,8 +284,13 @@ macro_rules! create_client_config {
 #[macro_export]
 macro_rules! create_oauth_supported_client_config {
     () => {
-        pub async fn create_client_config(vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
+        pub async fn create_client_config(name: Option<&str>, vault: &$crate::vault::Vault, prompter: &dyn $crate::prompt::Prompter) -> anyhow::Result<(String, serde_json::Value)> {
+        let name_asked = name.is_some();
+        let name = name.unwrap_or(Self::NAME);
         let mut config = serde_json::json!({ "type": Self::NAME });
+        if name != Self::NAME {
+            config["name"] = name.into();
+        }
 
         let auth_method = $crate::prompt::select_closed(
             prompter,
@@ -286,14 +299,24 @@ macro_rules! create_oauth_supported_client_config {
         )?;
 
         if auth_method == "API Key" {
-            let env_name = format!("{}_API_KEY", Self::NAME).to_ascii_uppercase();
-            vault.add_secret(&env_name, prompter)?;
+            let env_name = format!("{name}_API_KEY")
+                .to_ascii_uppercase()
+                .replace('-', "_");
+            let reused = $crate::client::reuse_existing_secrets(
+                vault,
+                std::slice::from_ref(&env_name),
+                name_asked,
+                prompter,
+            )?;
+            if !reused.contains(&env_name) {
+                vault.add_secret(&env_name, prompter)?;
+            }
             config["api_key"] = format!("{{{{{env_name}}}}}").into();
         } else {
             config["auth"] = "oauth".into();
         }
 
-        let model = $crate::client::set_client_models_config(prompter, &mut config, Self::NAME).await?;
+        let model = $crate::client::set_client_models_config(&mut config, Self::NAME, name, None, prompter).await?;
         let clients = json!(vec![config]);
         Ok((model, clients))
       }

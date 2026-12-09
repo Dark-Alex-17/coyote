@@ -1114,7 +1114,7 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
 
     let client = Select::new("API Provider (required):", list_client_types()).prompt()?;
 
-    let (model, clients_config) = create_client_config(client, &vault, &prompter).await?;
+    let (model, clients_config) = create_client_config(client, None, &vault, &prompter).await?;
     let secrets = match &provider_choice {
         None => json!({
             "vault_password_file": vault.local_password_file()?.display().to_string()
@@ -1176,7 +1176,8 @@ async fn create_config_file_sandbox(config_path: &Path) -> Result<()> {
     }
 
     let prompter = crate::prompt::InquirePrompter::new(Arc::default());
-    let model = set_client_models_config(&prompter, &mut client_config, client).await?;
+    let model =
+        set_client_models_config(&mut client_config, client, client, None, &prompter).await?;
 
     let command_prefix = prompt_command_prefix()?;
 

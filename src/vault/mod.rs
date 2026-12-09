@@ -178,12 +178,24 @@ impl Vault {
         }
         require_human(prompter, format_args!("add secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
+        self.set_secret_value(secret_name, &secret_value)?;
+        println!("✓ Secret '{secret_name}' added to the vault.");
 
+        Ok(())
+    }
+
+    /// [`Self::add_secret`] with a value the caller already holds, for a
+    /// wizard that asked for it itself.
+    pub(crate) fn set_secret_value(&self, secret_name: &str, secret_value: &str) -> Result<()> {
+        if self.sandbox_mode {
+            bail!(
+                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
+            );
+        }
         let h = Handle::current();
         tokio::task::block_in_place(|| {
-            h.block_on(self.provider_ref().set_secret(secret_name, &secret_value))
+            h.block_on(self.provider_ref().set_secret(secret_name, secret_value))
         })?;
-        println!("✓ Secret '{secret_name}' added to the vault.");
 
         Ok(())
     }
@@ -542,6 +554,32 @@ mod tests {
     fn vault_default_creates_instance() {
         let vault = Vault::default();
         assert!(vault.local_password_file().is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_value_set_directly_reads_back() {
+        let store = TempLocalVault::new("set-value");
+
+        store.vault.set_secret_value("direct", "s3cret").unwrap();
+
+        assert_eq!(store.vault.get_secret("direct", false).unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn setting_a_value_is_refused_in_sandbox() {
+        let vault = Vault {
+            sandbox_mode: true,
+            ..Vault::default()
+        };
+
+        let err = vault.set_secret_value("direct", "s3cret").unwrap_err();
+
+        assert!(
+            err.to_string()
+                .contains("Vault management is disabled in sandbox mode"),
+            "{err}"
+        );
     }
 
     #[test]
