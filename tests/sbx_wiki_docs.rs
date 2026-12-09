@@ -1069,7 +1069,8 @@ fn base_kit_credential_vars() -> Vec<String> {
 /// The base kit sets `GOOGLE_API_KEY=proxy-managed` for sandbox tools that read
 /// Google's conventional variable; Coyote's own Gemini client reads
 /// `GEMINI_API_KEY`, the variable the kit's `gemini` credential binds
-/// (`{NAME}_API_KEY` per `src/client/macros.rs`). The base kit section must
+/// (`api_key_name` in `src/client/common.rs`, which `src/client/macros.rs`
+/// uses, gives `{NAME}_API_KEY` with '-' as '_'). The base kit section must
 /// attribute each sentinel variable to its real reader: a sentinel variable
 /// that no credential binds may not be presented as the Coyote client's own,
 /// and the sentence that quotes it names the credential variable instead.

@@ -147,6 +147,23 @@ pub(crate) fn client_names_from_str(src: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Like [`client_names_from_str`], but for text that may not be a valid
+/// config before interpolation: whatever entries the YAML yields are named,
+/// and text that is not YAML at all yields none.
+pub(crate) fn client_names_lenient(src: &str) -> Vec<String> {
+    let Ok(value) = serde_yaml::from_str::<serde_yaml::Value>(src) else {
+        return Vec::new();
+    };
+    value
+        .get(CLIENTS_FIELD)
+        .and_then(serde_yaml::Value::as_sequence)
+        .into_iter()
+        .flatten()
+        .filter_map(entry_name)
+        .map(str::to_string)
+        .collect()
+}
+
 /// A client entry's name: its `name`, or its `type` when it has none.
 pub(crate) fn entry_name(entry: &serde_yaml::Value) -> Option<&str> {
     entry
@@ -540,6 +557,15 @@ mod tests {
             .unwrap(),
             ["openai", "claude"]
         );
+    }
+
+    #[test]
+    fn lenient_names_are_read_from_a_config_that_only_loads_after_interpolation() {
+        let src = "model: [a]\nclients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\n\
+                   - type: openai-compatible\n  name: groq\n";
+        assert!(client_names_from_str(src).is_err());
+        assert_eq!(client_names_lenient(src), ["openai", "groq"]);
+        assert!(client_names_lenient("clients: [\n").is_empty());
     }
 
     #[test]

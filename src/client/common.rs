@@ -1441,9 +1441,13 @@ async fn set_client_models_config_with(
             .as_str()
             .map(|v| v == OpenAICompatibleClient::NAME),
         client_config["api_base"].as_str(),
-        api_key
-            .map(str::to_string)
-            .or_else(|| std::env::var(api_key_name(name)).ok()),
+        api_key.map(str::to_string).or_else(|| {
+            // At runtime `config_get_fn` reads `{NAME}_API_KEY` with '-' kept.
+            let runtime_name = format!("{name}_API_KEY").to_ascii_uppercase();
+            [api_key_name(name), runtime_name]
+                .into_iter()
+                .find_map(|var| std::env::var(var).ok())
+        }),
     ) {
         match abortable_run_with_spinner(
             fetcher(api_base, api_key.as_deref()),
@@ -4544,11 +4548,8 @@ mod tests {
         assert_eq!(prompt_provider_name(&prompter, None).unwrap(), "my-lab");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[serial]
-    async fn an_untyped_key_falls_back_to_the_env_var_named_like_the_vault_key() {
+    async fn key_fetched_with_for_lab_box() -> Option<Option<String>> {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-        let _key = crate::testing::EnvVarGuard::set("LAB_BOX_API_KEY", "sk-env");
         let store = TempLocalVault::new("wizard-env-key");
         let seen = std::sync::Mutex::new(None);
         let prompter = ScriptedPrompter::new(vec![
@@ -4569,6 +4570,30 @@ mod tests {
         .unwrap()
         .unwrap();
 
-        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-env".to_string())));
+        seen.into_inner().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_falls_back_to_the_env_var_named_like_the_vault_key() {
+        let _key = crate::testing::EnvVarGuard::set("LAB_BOX_API_KEY", "sk-env");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-env".to_string()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_then_falls_back_to_the_env_var_the_client_reads() {
+        let _key = crate::testing::EnvVarGuard::unset("LAB_BOX_API_KEY");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-runtime".to_string()))
+        );
     }
 }

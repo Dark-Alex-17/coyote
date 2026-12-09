@@ -109,9 +109,9 @@ pub(crate) fn added_client_message(added: &AddedClient, config_path: &Path) -> S
 
 /// Asks for a provider, a client name and the provider's settings, then
 /// appends the client to `config_path`. `loaded` are the clients already
-/// loaded in memory; their names stand in for the names on disk only when
-/// the file cannot be parsed, in which case nothing is written and the
-/// entry goes to `notice` for the user to paste in.
+/// loaded in memory; their names join the names read leniently from disk
+/// only when the file cannot be edited, in which case nothing is written
+/// and the entry goes to `notice` for the user to paste in.
 pub(crate) async fn add_client_interactive(
     config_path: &Path,
     vault: &Vault,
@@ -135,7 +135,7 @@ pub(crate) async fn add_client_interactive(
                  The new client entry will be printed for you to paste in.",
                 config_path.display()
             ));
-            (loaded_client_names(loaded), Some(err))
+            (fallback_names(&original, loaded), Some(err))
         }
     };
 
@@ -199,11 +199,14 @@ pub(crate) async fn add_client_interactive(
     })
 }
 
-fn loaded_client_names(clients: &[ClientConfig]) -> Vec<String> {
-    clients
-        .iter()
-        .map(|client| oauth::client_config_info(client).0.to_string())
-        .collect()
+fn fallback_names(original: &str, loaded: &[ClientConfig]) -> Vec<String> {
+    let mut names = config_edit::client_names_lenient(original);
+    names.extend(
+        loaded
+            .iter()
+            .map(|client| oauth::client_config_info(client).0.to_string()),
+    );
+    names
 }
 
 /// An empty answer names the client after the provider. That name is still
@@ -675,7 +678,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
-    async fn the_cli_reaches_the_snippet_for_a_config_that_only_loads_after_interpolation() {
+    async fn the_cli_checks_disk_names_and_reaches_the_snippet_for_an_unquoted_placeholder() {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
         let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         let guard = TestConfigDirGuard::new("add-client-cli-unquoted");
@@ -687,6 +690,7 @@ mod tests {
         let path = write_config(&guard, &original);
         let prompter = ScriptedPrompter::new(vec![
             selected("openai-compatible"),
+            text("OPENAI"),
             text("lab-2"),
             text(OFFLINE_API_BASE),
             text("sk-lab"),
@@ -702,6 +706,13 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!("{} was not changed", path.display())
+        );
+        assert_eq!(
+            questions(&prompter)[1..3],
+            [
+                "Provider Name (required):".to_string(),
+                provider_name_reask("The name clashes with the existing client 'openai'."),
+            ]
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(notices.len(), 2);
