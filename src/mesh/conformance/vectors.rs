@@ -5334,6 +5334,12 @@ fn status_vectors() -> Vec<Vector> {
             accepted(minimal_card()),
         ),
         card(
+            "card-nil-plan-is-treated-as-absent",
+            Kind::Valid,
+            set(card_value(), "plan", Value::Nil),
+            accepted(minimal_card()),
+        ),
+        card(
             "card-repo-with-name-and-branch-is-kept",
             Kind::Valid,
             card_sub(
@@ -5913,6 +5919,12 @@ fn status_vectors() -> Vec<Vector> {
             "card-whitespace-plan-title-is-malformed",
             Kind::Invalid,
             card_sub("plan", vec![("title", Value::from("  "))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-plan-title-of-only-invisible-characters-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("\u{200B}\u{1b}[2J"))]),
             malformed("`plan.title` is missing or blank"),
         ),
         card(
