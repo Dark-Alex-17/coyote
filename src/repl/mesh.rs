@@ -22007,6 +22007,310 @@ mod tests {
             run_async(run(ctx, line)).unwrap_err().to_string()
         }
 
+        /// Every mutation verb's flags are parsed before anything touches the node or the
+        /// stores, so an off context checks them all.
+        mod mutation_flags {
+            use super::*;
+
+            /// Every flag `parse_mutation_args` knows how to read.
+            const KNOWN_FLAGS: [&str; 19] = [
+                "--yes",
+                "--dry-run",
+                "--stale",
+                "--note",
+                "--intro",
+                "--older-than",
+                "--confirm",
+                "--peer",
+                "--force",
+                "--global",
+                "--workspace",
+                "--effective",
+                "--standing",
+                "--for",
+                "--purge-files",
+                "--all",
+                "--silent",
+                "--prefix",
+                "--next",
+            ];
+
+            /// The verbs read through `parse_mutation_args` and every flag each accepts,
+            /// refused-with-teaching ones included.
+            const ACCEPTED: [(&str, &str, &[&str]); 14] = [
+                (
+                    "messaging",
+                    "inbox",
+                    &["--purge-files", "--yes", "--dry-run"],
+                ),
+                (
+                    "envoy",
+                    "dismiss",
+                    &["--silent", "--all", "--yes", "--dry-run"],
+                ),
+                ("access", "ask", &["--yes", "--intro"]),
+                (
+                    "access",
+                    "trust",
+                    &["--yes", "--older-than", "--dry-run", "--confirm"],
+                ),
+                (
+                    "access",
+                    "revoke",
+                    &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
+                ),
+                ("access", "forget", &["--yes", "--dry-run", "--confirm"]),
+                ("access", "block", &["--yes", "--note"]),
+                ("access", "unblock", &["--yes"]),
+                (
+                    "config",
+                    "rotate-identity",
+                    &["--dry-run", "--confirm", "--yes"],
+                ),
+                (
+                    "files",
+                    "allow",
+                    &[
+                        "--peer",
+                        "--force",
+                        "--global",
+                        "--workspace",
+                        "--yes",
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "files",
+                    "deny",
+                    &["--global", "--workspace", "--yes", "--dry-run"],
+                ),
+                (
+                    "files",
+                    "unshare",
+                    &["--global", "--workspace", "--yes", "--dry-run"],
+                ),
+                (
+                    "files",
+                    "list",
+                    &["--peer", "--effective", "--all", "--prefix", "--next"],
+                ),
+                (
+                    "files",
+                    "grant",
+                    &["--standing", "--for", "--global", "--workspace"],
+                ),
+            ];
+
+            /// `files grant` reads its flags after the request id.
+            fn line(group: &str, verb: &str, tail: &str) -> String {
+                if (group, verb) == ("files", "grant") {
+                    format!(".mesh files grant req-1 {tail}")
+                } else {
+                    format!(".mesh {group} {verb} {tail}")
+                }
+            }
+
+            fn with_value(flag: &str) -> String {
+                match flag {
+                    "--older-than" | "--for" => format!("{flag} 30m"),
+                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next" => {
+                        format!("{flag} x")
+                    }
+                    _ => flag.to_string(),
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn every_flag_a_verb_does_not_take_is_unexpected() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for (group, verb, accepted) in ACCEPTED {
+                    let refused = KNOWN_FLAGS
+                        .into_iter()
+                        .filter(|flag| !accepted.contains(flag))
+                        .chain(["--bogus"]);
+                    for flag in refused {
+                        let line = line(group, verb, flag);
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            unexpected(flag, group, verb).to_string(),
+                            "{line}"
+                        );
+                    }
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            /// A trailing `--bogus` is reached only when the flag before it, and its value,
+            /// were read.
+            #[test]
+            #[serial]
+            fn every_flag_a_verb_takes_is_read_with_its_value() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for (group, verb, accepted) in ACCEPTED {
+                    for flag in accepted {
+                        let line = line(group, verb, &format!("{} --bogus", with_value(flag)));
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            unexpected("--bogus", group, verb).to_string(),
+                            "{line}"
+                        );
+                    }
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn flags_a_verb_reads_only_to_refuse_teach_in_a_fixed_order() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let trust_usage = render_verb_help("access", "trust");
+                for (line, flag) in [
+                    (
+                        ".mesh access trust user abc --older-than 30d",
+                        "--older-than",
+                    ),
+                    (".mesh access trust session abc --dry-run", "--dry-run"),
+                    (".mesh access trust user abc --confirm x", "--confirm"),
+                    (
+                        ".mesh access trust user abc --confirm x --dry-run --older-than 30d",
+                        "--older-than",
+                    ),
+                    (
+                        ".mesh access trust user abc --confirm x --dry-run",
+                        "--dry-run",
+                    ),
+                    (".mesh access trust --dry-run", "--dry-run"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{flag}'. {trust_usage}"),
+                        "{line}"
+                    );
+                }
+                for line in [
+                    ".mesh access forget user abc --yes",
+                    ".mesh access forget user abc --yes --dry-run --confirm x",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        "`.mesh access forget user` takes `--confirm forget-<user-short>` from a dry run, not `--yes`.",
+                        "{line}"
+                    );
+                }
+                for line in [
+                    ".mesh config rotate-identity --yes",
+                    ".mesh config rotate-identity --yes --dry-run --confirm x",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`.",
+                        "{line}"
+                    );
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            /// Each verb that takes both `--yes` and `--dry-run` refuses the pair, after
+            /// the checks that come before it and ahead of the ones after it.
+            #[test]
+            #[serial]
+            fn yes_with_dry_run_is_refused_at_its_place_in_each_verb() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh messaging inbox --yes --dry-run"),
+                    format!(
+                        "`--yes` goes with `clear` or `--purge-files`, and `--dry-run` with `--purge-files`; pass one or drop them. {}",
+                        render_verb_help("messaging", "inbox")
+                    )
+                );
+
+                let dismiss_usage = render_verb_help("envoy", "dismiss");
+                for (line, token) in [
+                    (".mesh envoy dismiss --all p1 --yes --dry-run", "p1"),
+                    (".mesh envoy dismiss --all --yes --dry-run", "--yes"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{token}'. {dismiss_usage}"),
+                        "{line}"
+                    );
+                }
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh envoy dismiss p1 --yes --dry-run"),
+                    format!(
+                        "`--yes` and `--dry-run` go with `--all`; pass it or drop them. {dismiss_usage}"
+                    )
+                );
+
+                let memory_usage = render_verb_help("envoy", "memory");
+                for line in [
+                    ".mesh envoy memory forget all some-thread --yes --dry-run",
+                    ".mesh envoy memory forget --yes --dry-run",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '--yes'. {memory_usage}"),
+                        "{line}"
+                    );
+                }
+
+                for verb in ["allow", "deny", "unshare"] {
+                    let usage = render_verb_help("files", verb);
+                    for line in [
+                        format!(".mesh files {verb} docs/** --global --workspace --yes --dry-run"),
+                        format!(".mesh files {verb} --yes --dry-run"),
+                    ] {
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            format!("Unexpected '--yes'. {usage}"),
+                            "{line}"
+                        );
+                    }
+                }
+
+                let revoke_usage = render_verb_help("access", "revoke");
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh access revoke abc --yes --dry-run"),
+                    "Say whom this acts on: `.mesh access revoke user abc` covers every session of that user, now and later; `.mesh access revoke session abc` that one session."
+                );
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh access revoke user abc --yes --dry-run"),
+                    "`.mesh access revoke user` takes `--confirm revoke-<user-short>` from a dry run, not `--yes`."
+                );
+                for (line, token) in [
+                    (
+                        ".mesh access revoke session abc --older-than 30d --yes --dry-run",
+                        "--older-than",
+                    ),
+                    (
+                        ".mesh access revoke session abc --yes --dry-run --confirm x",
+                        "--yes",
+                    ),
+                    (".mesh access revoke session abc --confirm x", "--confirm"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{token}'. {revoke_usage}"),
+                        "{line}"
+                    );
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+                run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
+                    .expect("with no target the usage is printed instead");
+                assert!(!stdout_lines().is_empty());
+            }
+        }
+
         mod command_prefix_sinks {
             use super::*;
             use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
