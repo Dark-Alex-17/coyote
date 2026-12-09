@@ -778,10 +778,21 @@ impl McpMissingSecrets {
             sandbox: env::var_os(SANDBOX_ENV_FLAG).is_some(),
         }
     }
+
+    /// The short form used beside a server name: "missing secret: A" or
+    /// "missing secrets: A and B".
+    pub(crate) fn missing_tag(&self) -> String {
+        let noun = if self.secrets.len() == 1 {
+            "secret"
+        } else {
+            "secrets"
+        };
+        format!("missing {noun}: {}", english_list(&self.secrets))
+    }
 }
 
 /// `items` as an English list: "A", "A and B", "A, B and C".
-pub(crate) fn english_list(items: &[String]) -> String {
+fn english_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [only] => only.clone(),

@@ -45,7 +45,7 @@ use crate::function::{
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType, english_list,
+    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType,
     is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
 };
 use crate::prompt::{
@@ -104,57 +104,52 @@ pub(crate) fn expand_enabled_mcp_server_ids(
     mcp_config: &McpServersConfig,
     enabled_mcp_servers: &[String],
 ) -> Vec<String> {
-    if enabled_mcp_servers.iter().any(|s| s.trim() == "all") {
-        return mcp_config.mcp_servers.keys().cloned().collect();
-    }
-
-    let mut ids = Vec::new();
-    for item in enabled_mcp_servers.iter().map(|s| s.trim()) {
-        if mcp_config.mcp_servers.contains_key(item) {
-            ids.push(item.to_string());
-        } else {
-            for mapped_id in expand_mcp_server_alias(&app.mapping_mcp_servers, item) {
-                if mcp_config.mcp_servers.contains_key(&mapped_id) {
-                    ids.push(mapped_id);
-                }
-            }
-        }
-    }
-
-    ids
+    requested_mcp_ids(app, mcp_config, enabled_mcp_servers)
+        .into_iter()
+        .filter(|id| mcp_config.mcp_servers.contains_key(id))
+        .collect()
 }
 
 /// The blocked servers `enabled_mcp_servers` asks for, each once with its
-/// missing secrets. Names, aliases and `all` resolve as in
-/// `expand_enabled_mcp_server_ids`, but against `mcp_config.blocked`.
+/// missing secrets.
 fn blocked_requested_ids(
     app: &AppConfig,
     mcp_config: &McpServersConfig,
     enabled_mcp_servers: &[String],
 ) -> Vec<(String, Vec<String>)> {
-    let requested: Vec<String> = if enabled_mcp_servers.iter().any(|s| s.trim() == "all") {
-        mcp_config.blocked.keys().cloned().collect()
-    } else {
-        enabled_mcp_servers
-            .iter()
-            .map(|s| s.trim())
-            .flat_map(|item| {
-                if is_configured_mcp_server(mcp_config, item) {
-                    vec![item.to_string()]
-                } else {
-                    expand_mcp_server_alias(&app.mapping_mcp_servers, item)
-                }
-            })
-            .collect()
-    };
-
     let mut seen = HashSet::new();
-    requested
+    requested_mcp_ids(app, mcp_config, enabled_mcp_servers)
         .into_iter()
         .filter(|id| seen.insert(id.clone()))
         .filter_map(|id| {
             let secrets = mcp_config.blocked.get(&id)?.clone();
             Some((id, secrets))
+        })
+        .collect()
+}
+
+/// The ids `requested` names, in request order and possibly repeated. `all`
+/// anywhere means every configured server, loaded first, and a configured
+/// server name wins over an alias of the same name. Alias members are not
+/// checked against the configuration; callers filter.
+fn requested_mcp_ids(
+    app: &AppConfig,
+    mcp_config: &McpServersConfig,
+    requested: &[String],
+) -> Vec<String> {
+    if requested.iter().any(|s| s.trim() == "all") {
+        return configured_mcp_server_ids(mcp_config);
+    }
+
+    requested
+        .iter()
+        .map(|s| s.trim())
+        .flat_map(|item| {
+            if is_configured_mcp_server(mcp_config, item) {
+                vec![item.to_string()]
+            } else {
+                expand_mcp_server_alias(&app.mapping_mcp_servers, item)
+            }
         })
         .collect()
 }
@@ -5302,12 +5297,8 @@ impl RequestContext {
                 .as_ref()
                 .and_then(|config| config.blocked.get(name))
             {
-                let noun = if secrets.len() == 1 {
-                    "secret"
-                } else {
-                    "secrets"
-                };
-                tag.push_str(&format!(" (missing {noun}: {})", english_list(secrets)));
+                let missing = McpMissingSecrets::new(name, secrets);
+                tag.push_str(&format!(" ({})", missing.missing_tag()));
             }
             out.push_str(&format!("  {marker} {name}{tag}\n"));
         }
@@ -38403,6 +38394,23 @@ mod tests {
             vec![lacks, twice]
         );
         assert!(blocked_requested_ids(app, mcp_config, &strings(&["gh", "nope"])).is_empty());
+    }
+
+    #[test]
+    fn mixed_alias_splits_between_loaded_and_blocked_ids() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["hub"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["gh"])
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![("lacks".to_string(), strings(&["LACKS_TOKEN"]))]
+        );
     }
 
     #[test]
