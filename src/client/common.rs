@@ -5,6 +5,7 @@ use super::structured_output::{SchemaDialect, StructuredOutputSpec};
 use crate::config::{RenderMode, RunCallOutcome, paths};
 use crate::events::{Event, NoticeKind, Origin, bus};
 use crate::hooks::{self, HookEvent};
+use crate::prompt::{self, Prompter};
 use crate::turn::{BusyGuard, emit_assistant_text, emit_notice};
 use crate::{
     config::{AppConfig, Input, RequestContext},
@@ -17,12 +18,10 @@ use crate::vault::Vault;
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use indexmap::IndexMap;
-use inquire::{
-    MultiSelect, Select, Text, list_option::ListOption, required, validator::Validation,
-};
 use reqwest::{Client as ReqwestClient, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -548,41 +547,147 @@ pub struct RerankResult {
 
 pub type PromptAction<'a> = (&'a str, &'a str, Option<&'a str>, bool);
 
+/// Says why a typed client name is refused, or `None` to accept it.
+pub type NameCheck<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
+
+/// The human chose to go back and pick another client name rather than
+/// reuse a vault secret the name already maps to.
+#[derive(Debug)]
+pub(crate) struct ChooseAnotherName;
+
+impl std::fmt::Display for ChooseAnotherName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Choose a different client name")
+    }
+}
+
+impl std::error::Error for ChooseAnotherName {}
+
+/// The keys among `keys` that already exist in the vault and that the human
+/// agreed to reuse. Checked before any value is asked or written, since
+/// backends disagree on duplicates: some error, others overwrite silently.
+/// Reuse is the only offer unless the caller asked for the client name, in
+/// which case going back to that question surfaces as [`ChooseAnotherName`].
+pub(crate) fn reuse_existing_secrets(
+    vault: &Vault,
+    keys: &[String],
+    name_asked: bool,
+    prompter: &dyn Prompter,
+) -> Result<HashSet<String>> {
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let existing: HashSet<String> = vault.list_secrets(false)?.into_iter().collect();
+    reuse_listed_secrets(&existing, keys, name_asked, prompter)
+}
+
+fn reuse_listed_secrets(
+    existing: &HashSet<String>,
+    keys: &[String],
+    name_asked: bool,
+    prompter: &dyn Prompter,
+) -> Result<HashSet<String>> {
+    let mut reused = HashSet::new();
+    for key in keys.iter().filter(|key| existing.contains(*key)) {
+        let reuse = format!("Reuse the existing secret {key}");
+        let mut options = vec![reuse.clone()];
+        if name_asked {
+            options.push(ChooseAnotherName.to_string());
+        }
+        let question = format!("The vault already holds a secret named {key}:");
+        if prompt::select_closed(prompter, &question, options)? != reuse {
+            return Err(ChooseAnotherName.into());
+        }
+        reused.insert(key.clone());
+    }
+    Ok(reused)
+}
+
+pub(crate) fn validate_client_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("Client name cannot be empty");
+    }
+
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("Invalid client name '{name}': only letters, digits, '-', and '_' are allowed");
+    }
+
+    Ok(())
+}
+
+/// `name` is the client name the caller asked for; `None` names the client
+/// after its type and offers no way back to a name question.
 pub async fn create_config(
     prompts: &[PromptAction<'static>],
     client: &str,
+    name: Option<&str>,
     vault: &Vault,
-    prompter: &dyn crate::prompt::Prompter,
+    prompter: &dyn Prompter,
 ) -> Result<(String, Value)> {
+    let name_asked = name.is_some();
+    let name = name.unwrap_or(client);
     let mut config = json!({
         "type": client,
     });
-    for (key, desc, help_message, is_secret) in prompts {
-        let env_name = format!("{client}-{key}")
+    if name != client {
+        config["name"] = name.into();
+    }
+    let env_name = |key: &str| {
+        format!("{name}-{key}")
             .to_ascii_uppercase()
-            .replace("_", "-");
+            .replace("_", "-")
+    };
+    let secret_keys: Vec<String> = prompts
+        .iter()
+        .filter(|(_, _, _, is_secret)| *is_secret)
+        .map(|(key, ..)| env_name(key))
+        .collect();
+    let reused = reuse_existing_secrets(vault, &secret_keys, name_asked, prompter)?;
+    for (key, desc, help_message, is_secret) in prompts {
+        let env_name = env_name(key);
         let required = std::env::var(&env_name).is_err();
         let value = if !is_secret {
-            prompt_input_string(desc, required, *help_message)?
+            prompt_input_string(prompter, desc, required, *help_message)?
         } else {
-            vault.add_secret(&env_name, prompter)?;
+            if !reused.contains(&env_name) {
+                vault.add_secret(&env_name, prompter)?;
+            }
             format!("{{{{{}}}}}", env_name)
         };
         if !value.is_empty() {
             config[key] = value.into();
         }
     }
-    let model = set_client_models_config(&mut config, client).await?;
+    let model = set_client_models_config(&mut config, client, name, None, prompter).await?;
     let clients = json!(vec![config]);
     Ok((model, clients))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
+/// `client` is the provider key picked from the client list. `name`, when
+/// the caller asked for it, replaces the generic provider's name question.
+/// `name_check` returns why the generic provider's typed name is refused,
+/// so it is asked again before anything reaches the vault.
 pub async fn create_openai_compatible_client_config(
     client: &str,
+    name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+) -> Result<Option<(String, Value)>> {
+    openai_compatible_client_config_with(client, name, name_check, vault, prompter, fetch_models)
+        .await
+}
+
+async fn openai_compatible_client_config_with(
+    client: &str,
+    name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+    fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
 ) -> Result<Option<(String, Value)>> {
     let api_base = OPENAI_COMPATIBLE_PROVIDERS
         .into_iter()
@@ -590,20 +695,30 @@ pub async fn create_openai_compatible_client_config(
         .map(|(_, api_base)| api_base)
         .unwrap_or("http(s)://{API_ADDR}/v1");
 
-    let name = if client == OpenAICompatibleClient::NAME {
-        let value = prompt_input_string("Provider Name", true, None)?;
-        value.replace(' ', "-")
-    } else {
-        client.to_string()
+    // A caller that vets the typed name is one that can ask for it again.
+    let name_asked = name.is_some() || name_check.is_some();
+    let name = match name {
+        Some(name) => name.to_string(),
+        None if client == OpenAICompatibleClient::NAME => {
+            prompt_provider_name(prompter, name_check)?
+        }
+        None => client.to_string(),
     };
 
     let mut config = json!({
         "type": OpenAICompatibleClient::NAME,
-        "name": &name,
     });
+    if name != OpenAICompatibleClient::NAME {
+        config["name"] = name.as_str().into();
+    }
 
     let api_base = if api_base.contains('{') {
-        prompt_input_string("API Base", true, Some(&format!("e.g. {api_base}")))?
+        prompt_input_string(
+            prompter,
+            "API Base",
+            true,
+            Some(&format!("e.g. {api_base}")),
+        )?
     } else {
         api_base.to_string()
     };
@@ -614,24 +729,100 @@ pub async fn create_openai_compatible_client_config(
         .any(|p| p.provider == client && p.oauth.is_some());
 
     let use_oauth = if has_bundled_oauth {
-        let choice = Select::new("Authentication method:", vec!["API Key", "OAuth"]).prompt()?;
+        let choice = prompt::select_closed(
+            prompter,
+            "Authentication method:",
+            vec!["API Key".to_string(), "OAuth".to_string()],
+        )?;
         choice == "OAuth"
     } else {
         false
     };
 
+    let mut api_key = None;
     if use_oauth {
         config["auth"] = "oauth".into();
     } else {
-        let api_key = prompt_input_string("API Key", false, None)?;
-        if !api_key.is_empty() {
-            config["api_key"] = api_key.into();
+        let key_name = api_key_name(&name);
+        let placeholder = format!("{{{{{key_name}}}}}");
+        // The key is optional, so a vault that cannot list (sandbox, remote
+        // backend down) must not stop setup of a keyless server. A typed key
+        // is refused instead, since storing it could overwrite a secret the
+        // listing would have offered for reuse.
+        let listing = vault.list_secrets(false);
+        let reused = match &listing {
+            Ok(names) => {
+                let existing: HashSet<String> = names.iter().cloned().collect();
+                reuse_listed_secrets(
+                    &existing,
+                    std::slice::from_ref(&key_name),
+                    name_asked,
+                    prompter,
+                )?
+            }
+            Err(_) => HashSet::new(),
+        };
+        if reused.contains(&key_name) {
+            api_key = Some(vault.get_secret(&key_name, false)?);
+            config["api_key"] = placeholder.into();
+        } else {
+            let value = prompt::password(prompter, "API Key (optional):")?;
+            if !value.is_empty() {
+                listing.with_context(|| {
+                    format!(
+                        "{key_name} was not stored: the vault could not be checked for an existing secret"
+                    )
+                })?;
+                vault.set_secret_value(&key_name, &value)?;
+                config["api_key"] = placeholder.into();
+                api_key = Some(value);
+            }
         }
     }
 
-    let model = set_client_models_config(&mut config, &name).await?;
+    let model = set_client_models_config_with(
+        &mut config,
+        client,
+        &name,
+        api_key.as_deref(),
+        prompter,
+        fetcher,
+    )
+    .await?;
     let clients = json!(vec![config]);
     Ok(Some((model, clients)))
+}
+
+/// The name a client's API key goes by, both as the vault secret and as the
+/// environment variable read in its place.
+pub(crate) fn api_key_name(name: &str) -> String {
+    format!("{name}_API_KEY")
+        .to_ascii_uppercase()
+        .replace('-', "_")
+}
+
+/// The generic provider's name: spaces become '-', and anything else
+/// outside `[A-Za-z0-9_-]`, or refused by `name_check`, is asked again.
+/// Surrounding whitespace is dropped first.
+fn prompt_provider_name(
+    prompter: &dyn Prompter,
+    name_check: Option<NameCheck<'_>>,
+) -> Result<String> {
+    let label = "Provider Name (required):";
+    let mut question = label.to_string();
+    loop {
+        let name = prompt::required_input(prompter, &question, None, None)?
+            .trim()
+            .replace(' ', "-");
+        let refusal = match validate_client_name(&name) {
+            Ok(()) => name_check.and_then(|check| check(&name)),
+            Err(err) => Some(err.to_string()),
+        };
+        match refusal {
+            None => return Ok(name),
+            Some(reason) => question = prompt::reask(&format!("{reason}."), label),
+        }
+    }
 }
 
 fn llm_request_extras(client: &dyn Client) -> Vec<(&'static str, String)> {
@@ -1197,37 +1388,69 @@ pub fn json_str_from_map<'a>(
     map.get(field_name).and_then(|v| v.as_str())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-pub async fn set_client_models_config(client_config: &mut Value, client: &str) -> Result<String> {
-    if let Some(provider) = ALL_PROVIDER_MODELS.iter().find(|v| v.provider == client) {
+/// Picks the client's models and returns the default model id. The catalog
+/// is looked up by `provider_key`, while ids are prefixed with `name`.
+/// `api_key` is the real key for listing an OpenAI-compatible server's
+/// models; the config only ever holds its vault placeholder.
+pub async fn set_client_models_config(
+    client_config: &mut Value,
+    provider_key: &str,
+    name: &str,
+    api_key: Option<&str>,
+    prompter: &dyn Prompter,
+) -> Result<String> {
+    set_client_models_config_with(
+        client_config,
+        provider_key,
+        name,
+        api_key,
+        prompter,
+        fetch_models,
+    )
+    .await
+}
+
+async fn set_client_models_config_with(
+    client_config: &mut Value,
+    provider_key: &str,
+    name: &str,
+    api_key: Option<&str>,
+    prompter: &dyn Prompter,
+    fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
+) -> Result<String> {
+    const MODELS_HELP: &str = "Separated by commas, e.g. llama3.3,qwen2.5";
+    if let Some(provider) = ALL_PROVIDER_MODELS
+        .iter()
+        .find(|v| v.provider == provider_key)
+    {
         let models: Vec<String> = provider
             .models
             .iter()
             .filter(|v| v.model_type == "chat")
             .map(|v| v.name.clone())
             .collect();
-        let model_name = select_model(models)?;
-        return Ok(format!("{client}:{model_name}"));
+        let model_name = select_model(prompter, models)?;
+        return Ok(format!("{name}:{model_name}"));
     }
     let mut model_names = vec![];
+    // The fetch failure goes into the next question's help rather than to
+    // stderr, so whichever prompter asks shows the reason beside it.
+    let mut models_help = MODELS_HELP.to_string();
     if let (Some(true), Some(api_base), api_key) = (
         client_config["type"]
             .as_str()
             .map(|v| v == OpenAICompatibleClient::NAME),
         client_config["api_base"].as_str(),
-        client_config["api_key"]
-            .as_str()
-            .map(|v| v.to_string())
-            .or_else(|| {
-                let env_name = format!("{client}_api_key").to_ascii_uppercase();
-                std::env::var(&env_name).ok()
-            }),
+        api_key.map(str::to_string).or_else(|| {
+            // At runtime `config_get_fn` reads `{NAME}_API_KEY` with '-' kept.
+            let runtime_name = format!("{name}_API_KEY").to_ascii_uppercase();
+            [api_key_name(name), runtime_name]
+                .into_iter()
+                .find_map(|var| std::env::var(var).ok())
+        }),
     ) {
         match abortable_run_with_spinner(
-            fetch_models(api_base, api_key.as_deref()),
+            fetcher(api_base, api_key.as_deref()),
             "Fetching models",
             create_abort_signal(),
             UserInterrupt::Owned,
@@ -1235,39 +1458,26 @@ pub async fn set_client_models_config(client_config: &mut Value, client: &str) -
         .await
         {
             Ok(fetched_models) => {
-                model_names = MultiSelect::new("LLMs to include (required):", fetched_models)
-                    .with_validator(|list: &[ListOption<&String>]| {
-                        if list.is_empty() {
-                            Ok(Validation::Invalid(
-                                "At least one item must be selected".into(),
-                            ))
-                        } else {
-                            Ok(Validation::Valid)
-                        }
-                    })
-                    .prompt()?;
+                model_names =
+                    prompt::checkbox(prompter, "LLMs to include (required):", fetched_models)?;
             }
             Err(err) => {
-                eprintln!("✗ Fetch models failed: {err}");
+                models_help = format!("Fetch models failed: {err}. {MODELS_HELP}");
             }
         }
     }
     if model_names.is_empty() {
-        model_names = prompt_input_string(
-            "LLMs to add",
-            true,
-            Some("Separated by commas, e.g. llama3.3,qwen2.5"),
-        )?
-        .split(',')
-        .filter_map(|v| {
-            let v = v.trim();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        })
-        .collect::<Vec<_>>();
+        model_names = prompt_input_string(prompter, "LLMs to add", true, Some(&models_help))?
+            .split(',')
+            .filter_map(|v| {
+                let v = v.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            })
+            .collect::<Vec<_>>();
     }
     if model_names.is_empty() {
         bail!("No models");
@@ -1301,45 +1511,33 @@ pub async fn set_client_models_config(client_config: &mut Value, client: &str) -
         })
         .collect();
     client_config["models"] = models.into();
-    let model_name = select_model(model_names)?;
-    Ok(format!("{client}:{model_name}"))
+    let model_name = select_model(prompter, model_names)?;
+    Ok(format!("{name}:{model_name}"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-fn select_model(model_names: Vec<String>) -> Result<String> {
+fn select_model(prompter: &dyn Prompter, model_names: Vec<String>) -> Result<String> {
     if model_names.is_empty() {
         bail!("No models");
     }
     let model = if model_names.len() == 1 {
         model_names[0].clone()
     } else {
-        Select::new("Default Model (required):", model_names).prompt()?
+        prompt::select_closed(prompter, "Default Model (required):", model_names)?
     };
     Ok(model)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-fn prompt_input_string(desc: &str, required: bool, help_message: Option<&str>) -> Result<String> {
-    let desc = if required {
-        format!("{desc} (required):")
-    } else {
-        format!("{desc} (optional):")
-    };
-    let mut text = Text::new(&desc);
+fn prompt_input_string(
+    prompter: &dyn Prompter,
+    desc: &str,
+    required: bool,
+    help_message: Option<&str>,
+) -> Result<String> {
     if required {
-        text = text.with_validator(required!("This field is required"))
+        prompt::required_input(prompter, &format!("{desc} (required):"), None, help_message)
+    } else {
+        prompt::input(prompter, &format!("{desc} (optional):"), None, help_message)
     }
-    if let Some(help_message) = help_message {
-        text = text.with_help_message(help_message);
-    }
-    let text = text.prompt()?;
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -1491,7 +1689,10 @@ mod tests {
     use crate::config::{AppState, WorkingMode};
     use crate::config::{RunStats, RunStatsSnapshot};
     use crate::events::RecordingSink;
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
+    use crate::testing::TempLocalVault;
     use anyhow::Error;
+    use serial_test::serial;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::time::Instant;
@@ -2513,7 +2714,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-plain-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2550,7 +2751,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn silent_streaming_transport_publishes_no_text_delta() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -2574,7 +2775,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_fires_llm_request_failed_with_api_error_kind() {
         let marker = "llm-hooks-plain-api-err-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2619,7 +2820,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-stream-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2639,7 +2840,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_abort_fires_llm_request_failed_aborted() {
         let marker = "llm-hooks-stream-abort-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2670,7 +2871,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-quiet-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2697,7 +2898,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_abort_fires_llm_request_failed_aborted() {
         let marker = "llm-hooks-quiet-abort-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2731,7 +2932,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_fires_llm_request_failed_with_api_error_kind() {
         let marker = "llm-hooks-quiet-api-err-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2766,7 +2967,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_publishes_each_text_delta() {
         let mut ctx = bus_probe_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -2818,7 +3019,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_stamps_the_turns_origin_on_the_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-streamed".into());
@@ -2837,7 +3038,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_a_thinking_pair_for_a_reply_that_carried_thinking() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-plain".into());
@@ -2864,7 +3065,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn a_silent_plain_transport_publishes_no_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -2907,7 +3108,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_one_thinking_pair_ahead_of_an_openai_think_span() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-think-span".into());
@@ -2947,7 +3148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_no_thinking_pair_for_a_reply_without_thinking() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-none".into());
@@ -2970,7 +3171,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_the_printed_reply_as_assistant_text() {
         let mut ctx = bus_probe_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -3695,5 +3896,789 @@ mod tests {
                 "{label}: format pointers, body {body}"
             );
         }
+    }
+
+    fn questions(prompter: &ScriptedPrompter) -> Vec<(&'static str, String)> {
+        prompter
+            .requests()
+            .into_iter()
+            .map(|req| (req.action.name(), req.question))
+            .collect()
+    }
+
+    fn first_chat_model(provider: &str) -> String {
+        ALL_PROVIDER_MODELS
+            .iter()
+            .find(|v| v.provider == provider)
+            .and_then(|v| v.models.iter().find(|m| m.model_type == "chat"))
+            .map(|m| m.name.clone())
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn cohere_wizard_asks_the_key_then_the_default_model() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-cohere");
+        let model = first_chat_model("cohere");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("co-secret".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("cohere", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("password", "Enter the secret value:".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(model_id, format!("cohere:{model}"));
+        assert_eq!(
+            clients,
+            json!([{ "type": "cohere", "api_key": "{{COHERE-API-KEY}}" }])
+        );
+        assert_eq!(
+            store.vault.get_secret("COHERE-API-KEY", false).unwrap(),
+            "co-secret"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn claude_wizard_with_an_api_key_asks_auth_key_then_the_default_model() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-claude");
+        let model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-ant-secret".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("select", "Authentication method:".to_string()),
+                ("password", "Enter the secret value:".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let auth = &prompter.requests()[0];
+        assert!(auth.closed);
+        assert_eq!(auth.options, ["API Key", "OAuth"]);
+        assert_eq!(model_id, format!("claude:{model}"));
+        assert_eq!(
+            clients,
+            json!([{ "type": "claude", "api_key": "{{CLAUDE_API_KEY}}" }])
+        );
+        assert_eq!(
+            store.vault.get_secret("CLAUDE_API_KEY", false).unwrap(),
+            "sk-ant-secret"
+        );
+    }
+
+    /// Nothing listens on port 1, so fetching the model list fails and the
+    /// wizard falls back to asking for the model names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn generic_openai_compatible_wizard_falls_back_to_typed_models_offline() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my local".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3, qwen2.5-vision".to_string()),
+            PromptAnswer::Selected("qwen2.5-vision".to_string()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "Provider Name (required):".to_string()),
+                ("input", "API Base (required):".to_string()),
+                ("password", "API Key (optional):".to_string()),
+                ("input", "LLMs to add (required):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let requests = prompter.requests();
+        assert_eq!(
+            requests[1].help.as_deref(),
+            Some("e.g. http(s)://{API_ADDR}/v1")
+        );
+        let models_help = requests[3].help.as_deref().unwrap();
+        assert!(
+            models_help.starts_with("Fetch models failed: ")
+                && models_help.ends_with(". Separated by commas, e.g. llama3.3,qwen2.5"),
+            "{models_help}"
+        );
+        assert_eq!(requests[4].options, ["llama3.3", "qwen2.5-vision"]);
+        assert_eq!(model_id, "my-local:qwen2.5-vision");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "my-local",
+                "api_base": "http://127.0.0.1:1/v1",
+                "models": [
+                    { "name": "llama3.3" },
+                    { "name": "qwen2.5-vision", "supports_vision": true },
+                ],
+            }])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn named_native_clients_derive_vault_keys_and_model_ids_from_the_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-named-native");
+        let cohere_model = first_chat_model("cohere");
+        let claude_model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("co-secret".to_string()),
+            PromptAnswer::Selected(cohere_model.clone()),
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-ant-secret".to_string()),
+            PromptAnswer::Selected(claude_model.clone()),
+        ]);
+
+        let (cohere_id, cohere_clients) =
+            create_client_config("cohere", Some("cohere_work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+        let (claude_id, claude_clients) =
+            create_client_config("claude", Some("claude-work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(cohere_id, format!("cohere_work:{cohere_model}"));
+        assert_eq!(
+            cohere_clients,
+            json!([{
+                "type": "cohere",
+                "name": "cohere_work",
+                "api_key": "{{COHERE-WORK-API-KEY}}",
+            }])
+        );
+        assert_eq!(claude_id, format!("claude-work:{claude_model}"));
+        assert_eq!(
+            claude_clients,
+            json!([{
+                "type": "claude",
+                "name": "claude-work",
+                "api_key": "{{CLAUDE_WORK_API_KEY}}",
+            }])
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("COHERE-WORK-API-KEY", false)
+                .unwrap(),
+            "co-secret"
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("CLAUDE_WORK_API_KEY", false)
+                .unwrap(),
+            "sk-ant-secret"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_existing_key_is_reused_without_asking_for_its_value() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-reuse");
+        store
+            .vault
+            .set_secret_value("COHERE-WORK-API-KEY", "old-cohere")
+            .unwrap();
+        store
+            .vault
+            .set_secret_value("CLAUDE_API_KEY", "old-claude")
+            .unwrap();
+        let cohere_model = first_chat_model("cohere");
+        let claude_model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("Reuse the existing secret COHERE-WORK-API-KEY".to_string()),
+            PromptAnswer::Selected(cohere_model.clone()),
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Selected("Reuse the existing secret CLAUDE_API_KEY".to_string()),
+            PromptAnswer::Selected(claude_model.clone()),
+        ]);
+
+        let (_, cohere_clients) =
+            create_client_config("cohere", Some("cohere-work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+        let (_, claude_clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        let reuse_question = |key: &str| {
+            (
+                "select",
+                format!("The vault already holds a secret named {key}:"),
+            )
+        };
+        assert_eq!(
+            questions(&prompter),
+            [
+                reuse_question("COHERE-WORK-API-KEY"),
+                ("select", "Default Model (required):".to_string()),
+                ("select", "Authentication method:".to_string()),
+                reuse_question("CLAUDE_API_KEY"),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let requests = prompter.requests();
+        assert_eq!(
+            requests[0].options,
+            [
+                "Reuse the existing secret COHERE-WORK-API-KEY",
+                "Choose a different client name",
+            ]
+        );
+        assert_eq!(
+            requests[3].options,
+            ["Reuse the existing secret CLAUDE_API_KEY"]
+        );
+        assert_eq!(
+            cohere_clients[0]["api_key"],
+            json!("{{COHERE-WORK-API-KEY}}")
+        );
+        assert_eq!(claude_clients[0]["api_key"], json!("{{CLAUDE_API_KEY}}"));
+        assert_eq!(
+            store
+                .vault
+                .get_secret("COHERE-WORK-API-KEY", false)
+                .unwrap(),
+            "old-cohere"
+        );
+        assert_eq!(
+            store.vault.get_secret("CLAUDE_API_KEY", false).unwrap(),
+            "old-claude"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn choosing_another_name_returns_the_signal_before_any_write() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-choose-another");
+        store
+            .vault
+            .set_secret_value("BEDROCK-WORK-SECRET-ACCESS-KEY", "old-secret")
+            .unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Selected(
+            "Choose a different client name".to_string(),
+        )]);
+
+        let err = create_client_config(
+            "bedrock",
+            Some("bedrock-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<ChooseAnotherName>().is_some(), "{err:#}");
+        assert_eq!(prompter.requests().len(), 1);
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["BEDROCK-WORK-SECRET-ACCESS-KEY"]
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("BEDROCK-WORK-SECRET-ACCESS-KEY", false)
+                .unwrap(),
+            "old-secret"
+        );
+    }
+
+    /// The fetch fails like an unreachable server would, after recording
+    /// the key it was handed.
+    fn offline_fetcher(
+        seen: &std::sync::Mutex<Option<Option<String>>>,
+    ) -> impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>> {
+        async move |_api_base: &str, api_key: Option<&str>| -> Result<Vec<String>> {
+            *seen.lock().unwrap() = Some(api_key.map(str::to_string));
+            bail!("offline")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_invalid_client_name_is_refused_before_any_question() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-invalid-name");
+        let prompter = ScriptedPrompter::refusing();
+
+        let err = create_client_config("cohere", Some("my/box"), None, &store.vault, &prompter)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Invalid client name 'my/box': only letters, digits, '-', and '_' are allowed"
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(!store.has_secrets_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_key_goes_to_the_vault_and_the_real_key_to_the_fetch() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-key");
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my local".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-local".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            None,
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-local".to_string())));
+        assert_eq!(
+            prompter.requests()[3].help.as_deref(),
+            Some("Fetch models failed: offline. Separated by commas, e.g. llama3.3,qwen2.5")
+        );
+        assert_eq!(model_id, "my-local:llama3.3");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "my-local",
+                "api_base": "http://127.0.0.1:1/v1",
+                "api_key": "{{MY_LOCAL_API_KEY}}",
+                "models": [{ "name": "llama3.3" }],
+            }])
+        );
+        assert!(!clients.to_string().contains("sk-local"));
+        assert_eq!(
+            store.vault.get_secret("MY_LOCAL_API_KEY", false).unwrap(),
+            "sk-local"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_reuse_fetches_with_the_stored_key_and_asks_no_key() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-reuse");
+        store
+            .vault
+            .set_secret_value("LAB_BOX_API_KEY", "sk-stored")
+            .unwrap();
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Selected("Reuse the existing secret LAB_BOX_API_KEY".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "API Base (required):".to_string()),
+                (
+                    "select",
+                    "The vault already holds a secret named LAB_BOX_API_KEY:".to_string()
+                ),
+                ("input", "LLMs to add (required):".to_string()),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-stored".to_string())));
+        assert_eq!(model_id, "lab-box:llama3.3");
+        assert_eq!(clients[0]["api_key"], json!("{{LAB_BOX_API_KEY}}"));
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "sk-stored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_choose_another_name_returns_the_signal_before_any_write() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-choose-another");
+        store
+            .vault
+            .set_secret_value("LAB_BOX_API_KEY", "sk-stored")
+            .unwrap();
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Selected("Choose a different client name".to_string()),
+        ]);
+
+        let err = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<ChooseAnotherName>().is_some(), "{err:#}");
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "API Base (required):".to_string()),
+                (
+                    "select",
+                    "The vault already holds a secret named LAB_BOX_API_KEY:".to_string()
+                ),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["LAB_BOX_API_KEY"]
+        );
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "sk-stored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_keyless_openai_compatible_client_needs_no_working_vault() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let vault = {
+            let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+            Vault::init_lenient(&crate::config::AppConfig::default())
+        };
+        assert!(vault.list_secrets(false).is_err());
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(questions(&prompter)[1].1, "API Key (optional):");
+        assert_eq!(*seen.lock().unwrap(), Some(None));
+        assert_eq!(model_id, "lab-box:llama3.3");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "lab-box",
+                "api_base": "http://127.0.0.1:1/v1",
+                "models": [{ "name": "llama3.3" }],
+            }])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_typed_key_is_refused_when_the_vault_cannot_list() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let vault = {
+            let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+            Vault::init_lenient(&crate::config::AppConfig::default())
+        };
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-typed".to_string()),
+        ]);
+
+        let err = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "LAB_BOX_API_KEY was not stored: the vault could not be checked for an existing secret"
+        );
+        assert_eq!(questions(&prompter).len(), 2);
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert!(vault.get_secret("LAB_BOX_API_KEY", false).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_named_catalog_openai_compatible_client_keeps_its_catalog_models() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-deepseek-work");
+        let model = first_chat_model("deepseek");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) = create_client_config(
+            "deepseek",
+            Some("deepseek-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(model_id, format!("deepseek-work:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "deepseek-work",
+                "api_base": "https://api.deepseek.com",
+            }])
+        );
+        let config: openai_compatible::OpenAICompatibleConfig =
+            serde_json::from_value(clients[0].clone()).unwrap();
+        let ids: Vec<String> = OpenAICompatibleClient::list_models(&config)
+            .iter()
+            .map(Model::id)
+            .collect();
+        assert!(ids.contains(&model_id), "{ids:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_unnamed_catalog_openai_compatible_client_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-deepseek");
+        let model = first_chat_model("deepseek");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("sk-deepseek".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("deepseek", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(model_id, format!("deepseek:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "deepseek",
+                "api_base": "https://api.deepseek.com",
+                "api_key": "{{DEEPSEEK_API_KEY}}",
+            }])
+        );
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["DEEPSEEK_API_KEY"]
+        );
+        assert_eq!(
+            store.vault.get_secret("DEEPSEEK_API_KEY", false).unwrap(),
+            "sk-deepseek"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_unnamed_catalog_client_with_bundled_oauth_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-xai");
+        let model = first_chat_model("xai");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-xai".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) = create_client_config("xai", None, None, &store.vault, &prompter)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("select", "Authentication method:".to_string()),
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(prompter.requests()[0].options, ["API Key", "OAuth"]);
+        assert_eq!(model_id, format!("xai:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "xai",
+                "api_base": "https://api.x.ai/v1",
+                "api_key": "{{XAI_API_KEY}}",
+            }])
+        );
+        assert_eq!(store.vault.list_secrets(false).unwrap(), ["XAI_API_KEY"]);
+        assert_eq!(
+            store.vault.get_secret("XAI_API_KEY", false).unwrap(),
+            "sk-xai"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_generic_provider_name_is_asked_again_until_it_is_valid() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-provider-name");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my/box".to_string()),
+            PromptAnswer::Text("my box".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, _) =
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter)[..2],
+            [
+                ("input", "Provider Name (required):".to_string()),
+                (
+                    "input",
+                    "Invalid client name 'my/box': only letters, digits, '-', and '_' are \
+                     allowed. Provider Name (required):"
+                        .to_string()
+                ),
+            ]
+        );
+        assert_eq!(model_id, "my-box:llama3.3");
+    }
+
+    #[test]
+    fn the_generic_provider_name_is_trimmed_before_spaces_become_dashes() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text("  my lab ".to_string())]);
+
+        assert_eq!(prompt_provider_name(&prompter, None).unwrap(), "my-lab");
+    }
+
+    async fn key_fetched_with_for_lab_box() -> Option<Option<String>> {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-env-key");
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        seen.into_inner().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_falls_back_to_the_env_var_named_like_the_vault_key() {
+        let _key = crate::testing::EnvVarGuard::set("LAB_BOX_API_KEY", "sk-env");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-env".to_string()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_then_falls_back_to_the_env_var_the_client_reads() {
+        let _key = crate::testing::EnvVarGuard::unset("LAB_BOX_API_KEY");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-runtime".to_string()))
+        );
     }
 }

@@ -6381,6 +6381,7 @@ impl RequestContext {
                         .map(|v| (format!("{v} "), None))
                         .collect()
                 }
+                ".client" => super::map_completion_values(vec!["add"]),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -14819,6 +14820,16 @@ mod tests {
                 "missing '{expected}'; got: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn repl_complete_client_offers_add() {
+        let ctx = create_test_ctx();
+
+        let values = ctx.repl_complete(".client", &[""], "");
+
+        let names: Vec<&str> = values.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["add"]);
     }
 
     #[test]

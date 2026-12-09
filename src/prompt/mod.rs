@@ -508,6 +508,35 @@ pub(crate) fn select_closed_or_cancel(
     Ok(Some(choice))
 }
 
+/// A checkbox that must come back with at least one of `options` ticked;
+/// an empty answer is asked again. A cancel is an error, as with
+/// [`select_closed`].
+pub(crate) fn checkbox(
+    prompter: &dyn Prompter,
+    question: &str,
+    options: Vec<String>,
+) -> Result<Vec<String>> {
+    if options.is_empty() {
+        bail!("'{question}' has no options to choose from");
+    }
+    let mut asked = question.to_string();
+    loop {
+        let req = PromptRequest {
+            options: options.clone(),
+            ..PromptRequest::new(PromptAction::Checkbox, &asked, Origin::detached())
+        };
+        let picked = ask(prompter, req)?.into_checked()?;
+        if picked.is_empty() {
+            asked = reask("At least one item must be selected.", question);
+            continue;
+        }
+        if let Some(choice) = picked.iter().find(|choice| !options.contains(choice)) {
+            bail!("'{choice}' is not one of the offered options");
+        }
+        return Ok(picked);
+    }
+}
+
 pub(crate) fn input(
     prompter: &dyn Prompter,
     question: &str,
@@ -515,6 +544,15 @@ pub(crate) fn input(
     help: Option<&str>,
 ) -> Result<String> {
     text_input(prompter, question, default, help, false)
+}
+
+/// A secret typed behind a mask, which may be left empty.
+pub(crate) fn password(prompter: &dyn Prompter, question: &str) -> Result<String> {
+    ask(
+        prompter,
+        PromptRequest::new(PromptAction::Password, question, Origin::detached()),
+    )?
+    .into_text()
 }
 
 fn text_input(
@@ -1831,6 +1869,100 @@ mod tests {
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
         let err = confirm_or_cancel(&prompter, "go? pm-si3", false).unwrap_err();
         assert!(PromptCancelled::interrupted(&err), "{err:#}");
+    }
+
+    #[test]
+    #[serial]
+    fn checkbox_asks_again_until_something_is_ticked() {
+        let options = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Checked(Vec::new()),
+            PromptAnswer::Checked(vec!["a".to_string(), "c".to_string()]),
+        ]);
+        assert_eq!(
+            checkbox(&prompter, "pick some pm-cb1", options.clone()).unwrap(),
+            vec!["a".to_string(), "c".to_string()]
+        );
+        let questions: Vec<_> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| {
+                assert_eq!(req.action, PromptAction::Checkbox);
+                assert_eq!(req.options, options);
+                req.question
+            })
+            .collect();
+        assert_eq!(
+            questions,
+            [
+                "pick some pm-cb1",
+                "At least one item must be selected. pick some pm-cb1"
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_cancelled_checkbox_is_an_error() {
+        let options = vec!["a".to_string(), "b".to_string()];
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+        let err = checkbox(&prompter, "pick some pm-cb2", options.clone()).unwrap_err();
+        assert!(PromptCancelled::caused(&err), "{err:#}");
+        assert!(!PromptCancelled::interrupted(&err), "{err:#}");
+
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
+        let err = checkbox(&prompter, "pick some pm-cb3", options).unwrap_err();
+        assert!(PromptCancelled::interrupted(&err), "{err:#}");
+    }
+
+    #[test]
+    #[serial]
+    fn password_asks_masked_and_accepts_an_empty_answer() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text(String::new())]);
+        assert_eq!(password(&prompter, "key? pm-pw1").unwrap(), "");
+        let recorded = prompter.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].action, PromptAction::Password);
+        assert_eq!(recorded[0].question, "key? pm-pw1");
+    }
+
+    #[test]
+    #[serial]
+    fn a_cancelled_password_is_an_error() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+        let err = password(&prompter, "key? pm-pw2").unwrap_err();
+        assert!(PromptCancelled::caused(&err), "{err:#}");
+        assert!(!PromptCancelled::interrupted(&err), "{err:#}");
+    }
+
+    #[test]
+    #[serial]
+    fn checkbox_rejects_an_answer_outside_the_options() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "a".to_string(),
+            "not-offered".to_string(),
+        ])]);
+        let err = checkbox(
+            &prompter,
+            "pick some pm-cb4",
+            vec!["a".to_string(), "b".to_string()],
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "'not-offered' is not one of the offered options"
+        );
+    }
+
+    #[test]
+    fn checkbox_with_no_options_is_refused_before_asking() {
+        let prompter = ScriptedPrompter::refusing();
+        let err = checkbox(&prompter, "pick some pm-cb5", Vec::new()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "'pick some pm-cb5' has no options to choose from"
+        );
+        assert!(prompter.requests().is_empty());
     }
 
     #[test]
