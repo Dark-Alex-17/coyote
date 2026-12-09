@@ -96,6 +96,12 @@ pub(crate) struct VerbSpec {
     pub(crate) verb: &'static str,
     id: Verb,
     pub(crate) usage: &'static str,
+    /// The flags `parse_mutation_args` reads for it, each named in `usage`. A command whose
+    /// handler reads its own arguments has none.
+    pub(crate) flags: &'static [&'static str],
+    /// The flags `parse_mutation_args` reads for it only to refuse them with what to pass
+    /// instead, so `usage` does not name them.
+    pub(crate) refused_flags: &'static [&'static str],
     pub(crate) summary: &'static str,
     /// What its `--help` says after the summary: one or two plain sentences on what it
     /// does for you and what comes next.
@@ -181,6 +187,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "on",
         id: Verb::On,
         usage: ".mesh on [--yes] [--fresh]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Join the mesh for this session only; config.yaml is not changed",
         note: Some(
             "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again.",
@@ -191,6 +199,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "off",
         id: Verb::Off,
         usage: ".mesh off [--yes]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Leave the mesh and drop the mesh__* tools",
         note: Some(
             "Other sessions stop hearing this one until you join again; nothing you trusted or shared is forgotten.",
@@ -201,6 +211,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "status",
         id: Verb::Status,
         usage: ".mesh status [\"objective\"|clear]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Show your session's status card or set its objective",
         note: Some(
             "Bare, it shows the card trusted sessions get when they ask what you are doing. A quoted objective replaces the card's for this session; `clear` goes back to the session's own.",
@@ -211,6 +223,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "session",
         id: Verb::Session,
         usage: ".mesh session name <user>/<session> \"label\" | <user>/<session> --clear",
+        flags: &[],
+        refused_flags: &[],
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
             "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
@@ -221,6 +235,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "help",
         id: Verb::Help,
         usage: ".mesh help",
+        flags: &[],
+        refused_flags: &[],
         summary: "List the mesh commands by group",
         note: Some(
             "`.mesh <group>` lists one group's commands and what its words mean; `--help` after any command shows its usage.",
@@ -231,6 +247,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "list",
         id: Verb::PeopleList,
         usage: ".mesh people list",
+        flags: &[],
+        refused_flags: &[],
         summary: "List the users and sessions you have heard, you first",
         note: Some(
             "Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means.",
@@ -241,6 +259,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "name",
         id: Verb::PeopleName,
         usage: ".mesh people name <user> \"name\" | <user> --clear",
+        flags: &[],
+        refused_flags: &[],
         summary: "Give a user the name you call them, or clear it; `.mesh session name` labels one session",
         note: Some(
             "The name is yours alone: it is never sent, and it replaces the name they advertised in every line you see. Naming someone grants them nothing.",
@@ -251,6 +271,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "info",
         id: Verb::PeopleInfo,
         usage: ".mesh people info <who>",
+        flags: &[],
+        refused_flags: &[],
         summary: "Show what you know of one user or session, with its hashes",
         note: Some(
             "It works for anyone you have heard of, trusted or not, and shows the whole hashes you can type in place of a name.",
@@ -261,6 +283,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "status",
         id: Verb::PeopleStatus,
         usage: ".mesh people status <session>",
+        flags: &[],
+        refused_flags: &[],
         summary: "Fetch a trusted session's status card",
         note: Some(
             "The card says what that session is doing: its objective, state, repo and todo. Only a session you trust is asked, and it answers only if it trusts you too.",
@@ -271,6 +295,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "trust",
         id: Verb::AccessTrust,
         usage: ".mesh access trust user <who> [--yes] | session <who> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &["--older-than", "--dry-run", "--confirm"],
         summary: "Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
         note: Some(
             "`user <who>` covers every session of theirs, now and later; `session <who>` that one session. `.mesh access help` shows which access command fits.",
@@ -281,6 +307,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "revoke",
         id: Verb::AccessRevoke,
         usage: ".mesh access revoke user <who> [--dry-run|--confirm revoke-<user-short>] | session <who> [--yes|--dry-run] | --stale [--older-than 30d] [--dry-run|--confirm prune-<N>]",
+        flags: &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
+        refused_flags: &[],
         summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
         note: Some(
             "They are refused from then on, and a request they send shows in `.mesh access requests`; revoking a user prints a token first, which you pass back with --confirm.",
@@ -291,6 +319,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "block",
         id: Verb::AccessBlock,
         usage: ".mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]",
+        flags: &["--yes", "--note"],
+        refused_flags: &[],
         summary: "Refuse them and ignore their requests to be trusted; works before you have heard from them",
         note: Some(
             "Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing.",
@@ -301,6 +331,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "unblock",
         id: Verb::AccessUnblock,
         usage: ".mesh access unblock user <who> [--yes] | session <who> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
         summary: "Lift a block; it grants nothing",
         note: Some("They can ask to be trusted again; to let them in, trust them as well."),
     },
@@ -309,6 +341,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "forget",
         id: Verb::AccessForget,
         usage: ".mesh access forget user <who> [--dry-run|--confirm forget-<user-short>]",
+        flags: &["--dry-run", "--confirm"],
+        refused_flags: &["--yes"],
         summary: "Erase everything you know about them, blocks included; they become a stranger",
         note: Some(
             "Their names, trust records, blocks, requests and your envoy's memory of them go. It prints a token first, which you pass back with --confirm.",
@@ -319,6 +353,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "requests",
         id: Verb::AccessRequests,
         usage: ".mesh access requests",
+        flags: &[],
+        refused_flags: &[],
         summary: "People asking you to trust them",
         note: Some(
             "Each row shows who asked, when, and their intro; `.mesh access trust session <who>` lets one in.",
@@ -329,6 +365,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "ask",
         id: Verb::AccessAsk,
         usage: ".mesh access ask <session> [--yes] [--intro \"text\"]",
+        flags: &["--yes", "--intro"],
+        refused_flags: &[],
         summary: "Ask a session to trust you, with an optional intro",
         note: Some(
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides.",
@@ -339,6 +377,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "send",
         id: Verb::MessagingSend,
         usage: ".mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Send your own text to one session, bypassing the model",
         note: Some(REPLY_LANDS_NOTE),
     },
@@ -347,6 +387,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "broadcast",
         id: Verb::MessagingBroadcast,
         usage: ".mesh messaging broadcast [--yes] \"text\"",
+        flags: &[],
+        refused_flags: &[],
         summary: "Send a bulletin to every trusted session with a known path",
         note: Some(
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox.",
@@ -357,6 +399,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "inbox",
         id: Verb::MessagingInbox,
         usage: ".mesh messaging inbox [clear [--yes] | --purge-files [--yes|--dry-run]]",
+        flags: &["--purge-files", "--yes", "--dry-run"],
+        refused_flags: &[],
         summary: "Show the messages other sessions sent this one, the new ones marked; `clear` empties the list",
         note: Some(
             "Reading takes nothing away: the model reads the same messages with mesh__check_inbox and keeps its own place. `clear` removes what you and the model have both read and hides the rest from you; the model still gets them, and the inbox lasts for this session only.",
@@ -367,6 +411,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "sync",
         id: Verb::MessagingSync,
         usage: ".mesh messaging sync",
+        flags: &[],
+        refused_flags: &[],
         summary: "Fetch now the messages a propagation node holds for this session",
         note: Some(
             "Messages sent while this session was away wait on a propagation node until it is asked. Joining asks once and a timer asks again; this asks now.",
@@ -377,6 +423,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "sent",
         id: Verb::MessagingSent,
         usage: ".mesh messaging sent",
+        flags: &[],
+        refused_flags: &[],
         summary: "List what your sessions sent and asked: open messages and questions, open or answered",
         note: Some(
             "Each entry shows whom you asked and whether an answer came back; the model collects answers with mesh__collect, and `.mesh messaging follow-up <id>` continues one.",
@@ -387,6 +435,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "follow-up",
         id: Verb::MessagingFollowUp,
         usage: ".mesh messaging follow-up <id> [\"text\"] [--attach <path> [--force]]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Follow up on a message you sent or a question you asked",
         note: Some(
             "The text goes to the session you asked, in the same thread; without text you are asked for it.",
@@ -397,6 +447,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "brief",
         id: Verb::EnvoyBrief,
         usage: ".mesh envoy brief [note \"text\"|note clear|auto|manual|off]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Show the brief your envoy answers other sessions with, or set its note or mode",
         note: Some(
             "The brief is what your envoy may tell other sessions about this one: the objective, the status card and your note. Sessions asking \"what are you working on?\" get answers from it without interrupting you; set it to share more or less.",
@@ -407,6 +459,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "memory",
         id: Verb::EnvoyMemory,
         usage: ".mesh envoy memory forget <user|all> [thread] [--yes|--dry-run]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Forget what the envoy remembers of a user's threads: one user, one of their threads, or everything",
         note: Some(
             "Your envoy remembers its threads with each user so a follow-up makes sense; this erases that memory and nothing else.",
@@ -417,6 +471,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "questions",
         id: Verb::EnvoyQuestions,
         usage: ".mesh envoy questions",
+        flags: &[],
+        refused_flags: &[],
         summary: "List the questions other sessions escalated to you",
         note: Some(
             "Your envoy passes you a question it cannot answer from the brief; answer it with `.mesh envoy answer <id>` or turn it down with `.mesh envoy dismiss <id>`.",
@@ -427,6 +483,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "answer",
         id: Verb::EnvoyAnswer,
         usage: ".mesh envoy answer <id> [\"text\"] [--attach <path> [--force]]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Answer a question another session escalated to you",
         note: Some(
             "Your answer goes back to the session that asked; without text you are asked for it.",
@@ -437,6 +495,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "dismiss",
         id: Verb::EnvoyDismiss,
         usage: ".mesh envoy dismiss <id> [--silent] | --all [--silent] [--yes|--dry-run]",
+        flags: &["--silent", "--all", "--yes", "--dry-run"],
+        refused_flags: &[],
         summary: "Dismiss an escalated question: the asker hears that you declined, or nothing with --silent",
         note: Some("`--all` dismisses every open question at once, after asking."),
     },
@@ -445,6 +505,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "list",
         id: Verb::FilesList,
         usage: ".mesh files list [<session> [--prefix <path>] [--next <cursor>]] [--peer <who>] [--effective [--all]]",
+        flags: &["--peer", "--effective", "--all", "--prefix", "--next"],
+        refused_flags: &[],
         summary: "List your share rules and the file each came from, the files a user or session may fetch from you, or the files a session shares with you",
         note: Some(
             "Bare, it lists your allow and deny rules; `--effective` lists the files they share, and `--peer <who>` narrows that to one user or session.",
@@ -455,6 +517,15 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "allow",
         id: Verb::FilesAllow,
         usage: ".mesh files allow docs/** [--peer <who>] [--force] [--global|--workspace] [--yes|--dry-run]",
+        flags: &[
+            "--peer",
+            "--force",
+            "--global",
+            "--workspace",
+            "--yes",
+            "--dry-run",
+        ],
+        refused_flags: &[],
         summary: "Share files matching a pattern with every trusted session, or with one user or session",
         note: Some(
             "Only trusted sessions can fetch what you share, and a deny rule or the built-in deny list still wins. A pattern that matches many files is confirmed first.",
@@ -465,6 +536,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "deny",
         id: Verb::FilesDeny,
         usage: ".mesh files deny \"src/vault/*\" [--global|--workspace] [--yes|--dry-run]",
+        flags: &["--global", "--workspace", "--yes", "--dry-run"],
+        refused_flags: &[],
         summary: "Never share files matching a pattern, whatever `files allow` says; a share rule, not a refusal of a session (that is `access block`)",
         note: Some(
             "Use it to hold secrets back under a broad allow; `.mesh files unshare` removes the rule.",
@@ -475,6 +548,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "unshare",
         id: Verb::FilesUnshare,
         usage: ".mesh files unshare docs/** [--global|--workspace] [--yes|--dry-run]",
+        flags: &["--global", "--workspace", "--yes", "--dry-run"],
+        refused_flags: &[],
         summary: "Remove the allow or deny share rule that holds a pattern",
         note: Some(
             "Files an allow rule shared stop being fetchable; files a deny rule held back may be shared again.",
@@ -485,6 +560,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "requests",
         id: Verb::FilesRequests,
         usage: ".mesh files requests",
+        flags: &[],
+        refused_flags: &[],
         summary: "List the access requests other sessions sent",
         note: Some(
             "Each request lists the paths a trusted session asked for; `.mesh files grant <id>` or `.mesh files refuse <id>` decides it.",
@@ -495,6 +572,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "grant",
         id: Verb::FilesGrant,
         usage: ".mesh files grant <id> [--standing [--global|--workspace]] [--for 30m|2h|1d]",
+        flags: &["--standing", "--for", "--global", "--workspace"],
+        refused_flags: &[],
         summary: "Grant a session's access request: once for a while, or standing in the share list",
         note: Some(
             "`--for` lets them fetch the paths for a while; `--standing` adds an allow rule that lasts until you unshare it.",
@@ -505,6 +584,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "refuse",
         id: Verb::FilesRefuse,
         usage: ".mesh files refuse <id>",
+        flags: &[],
+        refused_flags: &[],
         summary: "Refuse a session's access request",
         note: Some("The asker hears that you refused, and nothing is shared."),
     },
@@ -513,6 +594,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "request",
         id: Verb::FilesRequest,
         usage: ".mesh files request <session> <path>... [--reason \"text\"] [--yes]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Ask a trusted session's user for access to files it does not share yet",
         note: Some(
             "Their user sees the paths and your reason and decides; once granted, `.mesh files fetch` gets them.",
@@ -523,6 +606,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "fetch",
         id: Verb::FilesFetch,
         usage: ".mesh files fetch <session> <path> [--if-sha256 <hex>]",
+        flags: &[],
+        refused_flags: &[],
         summary: "Fetch one file a trusted session shares into your session's staging inbox",
         note: Some(
             "The file lands in this session's staging inbox, never in your project; `--if-sha256` refuses a file whose content changed.",
@@ -533,6 +618,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "show",
         id: Verb::ConfigShow,
         usage: ".mesh config show",
+        flags: &[],
+        refused_flags: &[],
         summary: "Show the mesh settings and this session's place on the mesh",
         note: Some(
             "It lists every mesh setting, your interfaces and how far you are visible; config.yaml is where they change.",
@@ -543,6 +630,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "rotate-identity",
         id: Verb::ConfigRotateIdentity,
         usage: ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
+        flags: &["--dry-run", "--confirm"],
+        refused_flags: &["--yes"],
         summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
         note: Some(
             "Everyone who trusted you must trust the new key, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
@@ -1678,12 +1767,7 @@ fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
         return show_inbox(ctx);
     };
-    let args = parse_mutation_args(
-        rest,
-        "messaging",
-        "inbox",
-        &["--purge-files", "--yes", "--dry-run"],
-    )?;
+    let args = parse_mutation_args(rest, "messaging", "inbox")?;
     match args.positional.first().map(String::as_str) {
         Some("clear") if args.purge_files => {
             return Err(unexpected("--purge-files", "messaging", "inbox"));
@@ -1701,9 +1785,7 @@ fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             render_verb_help("messaging", "inbox")
         );
     }
-    if args.dry_run && args.yes {
-        return Err(unexpected("--yes", "messaging", "inbox"));
-    }
+    refuse_yes_with_dry_run(args.yes, args.dry_run, "messaging", "inbox")?;
     purge_inbox_files(ctx, args.yes, args.dry_run)
 }
 
@@ -2470,19 +2552,12 @@ async fn dismiss(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(&render_verb_help("envoy", "dismiss"));
         return Ok(());
     };
-    let args = parse_mutation_args(
-        rest,
-        "envoy",
-        "dismiss",
-        &["--silent", "--all", "--yes", "--dry-run"],
-    )?;
+    let args = parse_mutation_args(rest, "envoy", "dismiss")?;
     if args.all {
         if let Some(token) = args.positional.first() {
             return Err(unexpected(token, "envoy", "dismiss"));
         }
-        if args.dry_run && args.yes {
-            return Err(unexpected("--yes", "envoy", "dismiss"));
-        }
+        refuse_yes_with_dry_run(args.yes, args.dry_run, "envoy", "dismiss")?;
         return dismiss_all(ctx, args.silent, args.yes, args.dry_run).await;
     }
     if args.yes || args.dry_run {
@@ -4410,7 +4485,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         out_path_text(&NoticeText::from(render_verb_help("access", "ask")).render(live_prefix()));
         return Ok(());
     };
-    let args = parse_mutation_args(rest, "access", "ask", &["--yes", "--intro"])?;
+    let args = parse_mutation_args(rest, "access", "ask")?;
     let Some(target) = args.positional.first() else {
         out_path_text(&NoticeText::from(render_verb_help("access", "ask")).render(live_prefix()));
         return Ok(());
@@ -5445,9 +5520,7 @@ fn parse_memory_forget_args(
             _ => positional.push(token),
         }
     }
-    if yes && dry_run {
-        return Err(unexpected("--yes", "envoy", "memory"));
-    }
+    refuse_yes_with_dry_run(yes, dry_run, "envoy", "memory")?;
     let mut positional = positional.into_iter();
     let Some(target) = positional.next() else {
         return Ok(None);
@@ -5752,12 +5825,7 @@ async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(
-        rest,
-        "access",
-        "trust",
-        &["--yes", "--older-than", "--dry-run", "--confirm"],
-    )?;
+    let args = parse_mutation_args(rest, "access", "trust")?;
     let Some(arg) = classify_trust(reach, args)? else {
         out_text(&render_verb_help("access", "trust"));
         return Ok(());
@@ -5993,12 +6061,7 @@ fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(
-        rest,
-        "access",
-        "revoke",
-        &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
-    )?;
+    let args = parse_mutation_args(rest, "access", "revoke")?;
     let Some(arg) = classify_untrust(reach, args)? else {
         out_text(&render_verb_help("access", "revoke"));
         return Ok(());
@@ -6287,12 +6350,7 @@ fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(
-        rest,
-        "access",
-        "forget",
-        &["--yes", "--dry-run", "--confirm"],
-    )?;
+    let args = parse_mutation_args(rest, "access", "forget")?;
     let Some(ForgetArg { target, confirm }) = classify_forget(reach, args)? else {
         out_text(&render_verb_help("access", "forget"));
         return Ok(());
@@ -6454,7 +6512,7 @@ fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "block", &["--yes", "--note"])?;
+    let args = parse_mutation_args(rest, "access", "block")?;
     let Some(arg) = classify_block(reach, args, "block")? else {
         out_text(&render_verb_help("access", "block"));
         return Ok(());
@@ -6618,7 +6676,7 @@ fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "unblock", &["--yes"])?;
+    let args = parse_mutation_args(rest, "access", "unblock")?;
     let Some(arg) = classify_block(reach, args, "unblock")? else {
         out_text(&render_verb_help("access", "unblock"));
         return Ok(());
@@ -6709,12 +6767,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
 /// after the key is named so a config dir without one is left untouched; `rotate_identity`
 /// re-reads the key under its own lock, so the guard is released before the confirm.
 fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let args = parse_mutation_args(
-        rest.unwrap_or(""),
-        "config",
-        "rotate-identity",
-        &["--dry-run", "--confirm", "--yes"],
-    )?;
+    let args = parse_mutation_args(rest.unwrap_or(""), "config", "rotate-identity")?;
     if args.yes {
         bail!(
             "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`."
@@ -6907,19 +6960,7 @@ fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(&render_verb_help("files", "allow"));
         return Ok(());
     };
-    let args = parse_mutation_args(
-        rest,
-        "files",
-        "allow",
-        &[
-            "--peer",
-            "--force",
-            "--global",
-            "--workspace",
-            "--yes",
-            "--dry-run",
-        ],
-    )?;
+    let args = parse_mutation_args(rest, "files", "allow")?;
     let Some(args) = classify_share(args, "allow")? else {
         out_text(&render_verb_help("files", "allow"));
         return Ok(());
@@ -7114,12 +7155,7 @@ fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(&render_verb_help("files", "deny"));
         return Ok(());
     };
-    let args = parse_mutation_args(
-        rest,
-        "files",
-        "deny",
-        &["--global", "--workspace", "--yes", "--dry-run"],
-    )?;
+    let args = parse_mutation_args(rest, "files", "deny")?;
     let Some(args) = classify_share(args, "deny")? else {
         out_text(&render_verb_help("files", "deny"));
         return Ok(());
@@ -7219,12 +7255,7 @@ fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(&render_verb_help("files", "unshare"));
         return Ok(());
     };
-    let args = parse_mutation_args(
-        rest,
-        "files",
-        "unshare",
-        &["--global", "--workspace", "--yes", "--dry-run"],
-    )?;
+    let args = parse_mutation_args(rest, "files", "unshare")?;
     let Some(args) = classify_share(args, "unshare")? else {
         out_text(&render_verb_help("files", "unshare"));
         return Ok(());
@@ -7405,12 +7436,7 @@ async fn files_list(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let args = parse_mutation_args(
-        rest.unwrap_or(""),
-        "files",
-        "list",
-        &["--peer", "--effective", "--all", "--prefix", "--next"],
-    )?;
+    let args = parse_mutation_args(rest.unwrap_or(""), "files", "list")?;
     let Some(token) = args.positional.first() else {
         if args.prefix.is_some() || args.next.is_some() {
             bail!(
@@ -7681,12 +7707,7 @@ async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         return Ok(());
     };
     let (id, flags) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let args = parse_mutation_args(
-        flags,
-        "files",
-        "grant",
-        &["--standing", "--for", "--global", "--workspace"],
-    )?;
+    let args = parse_mutation_args(flags, "files", "grant")?;
     if let Some(token) = args.positional.first() {
         return Err(unexpected(token, "files", "grant"));
     }
@@ -8367,9 +8388,7 @@ struct ShareArgs {
 
 /// `None` when the pattern is missing, which the verb answers with its usage.
 fn classify_share(args: MutationArgs, verb: &str) -> Result<Option<ShareArgs>> {
-    if args.dry_run && args.yes {
-        return Err(unexpected("--yes", "files", verb));
-    }
+    refuse_yes_with_dry_run(args.yes, args.dry_run, "files", verb)?;
     let scope = scope_flag(&args, verb)?;
     Ok(args.positional.into_iter().next().map(|pattern| ShareArgs {
         pattern,
@@ -10815,9 +10834,7 @@ fn classify_untrust(reach: Option<Reach>, args: MutationArgs) -> Result<Option<U
         Some(Reach::Session) => {}
         None => return Err(reach_needed("revoke", &target)),
     }
-    if args.dry_run && args.yes {
-        return Err(unexpected("--yes", "access", "revoke"));
-    }
+    refuse_yes_with_dry_run(args.yes, args.dry_run, "access", "revoke")?;
     if args.confirm.is_some() {
         return Err(unexpected("--confirm", "access", "revoke"));
     }
@@ -10906,6 +10923,13 @@ fn unexpected(token: &str, group: &str, verb: &str) -> anyhow::Error {
     anyhow!("Unexpected '{token}'. {}", render_verb_help(group, verb))
 }
 
+fn refuse_yes_with_dry_run(yes: bool, dry_run: bool, group: &str, verb: &str) -> Result<()> {
+    if yes && dry_run {
+        return Err(unexpected("--yes", group, verb));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 struct MutationArgs {
     positional: Vec<String>,
@@ -10932,13 +10956,12 @@ struct MutationArgs {
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
 /// sit anywhere; `messaging send` differs, honouring `--yes` as the leading word only, because the
-/// rest of its line is free text.
-fn parse_mutation_args(
-    rest: &str,
-    group: &str,
-    verb: &str,
-    allowed: &[&str],
-) -> Result<MutationArgs> {
+/// rest of its line is free text. The flags read are the verb's `flags` and `refused_flags`.
+fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result<MutationArgs> {
+    let spec = verb_spec(group, verb);
+    let allowed = |token: &str| {
+        spec.is_some_and(|spec| spec.flags.contains(&token) || spec.refused_flags.contains(&token))
+    };
     let mut args = MutationArgs::default();
     let mut tokens = split_tokens(rest).into_iter();
     while let Some(token) = tokens.next() {
@@ -10949,7 +10972,7 @@ fn parse_mutation_args(
             args.positional.push(token);
             continue;
         }
-        if !allowed.contains(&token.as_str()) {
+        if !allowed(&token) {
             return Err(unexpected(&token, group, verb));
         }
         let mut value = || match tokens.next() {
@@ -16817,32 +16840,29 @@ mod tests {
         }
     }
 
-    const TRUST_FLAGS: &[&str] = &["--yes", "--older-than", "--dry-run", "--confirm"];
-
     #[test]
     fn parse_mutation_args_reads_flags_anywhere_and_refuses_the_rest() {
         let hash = "ab".repeat(16);
-        let args =
-            parse_mutation_args(&format!("{hash} --yes"), "access", "trust", TRUST_FLAGS).unwrap();
+        let args = parse_mutation_args(&format!("{hash} --yes"), "access", "trust").unwrap();
         assert!(args.yes);
         assert_eq!(args.positional, vec![hash.clone()]);
 
-        let err = parse_mutation_args(&format!("{hash} --bogus"), "access", "trust", TRUST_FLAGS)
+        let err = parse_mutation_args(&format!("{hash} --bogus"), "access", "trust")
             .unwrap_err()
             .to_string();
         assert!(err.contains("Unexpected '--bogus'"), "{err}");
         assert!(err.contains(&render_verb_help("access", "trust")), "{err}");
 
-        let err = parse_mutation_args(&format!("{hash} --confirm"), "access", "trust", TRUST_FLAGS)
+        let err = parse_mutation_args(&format!("{hash} --confirm"), "access", "trust")
             .unwrap_err()
             .to_string();
         assert!(err.contains("'--confirm' needs a value"), "{err}");
-        let err = parse_mutation_args("--confirm --yes", "access", "trust", TRUST_FLAGS)
+        let err = parse_mutation_args("--confirm --yes", "access", "trust")
             .unwrap_err()
             .to_string();
         assert!(err.contains("'--confirm' needs a value"), "{err}");
 
-        let err = parse_mutation_args(&format!("{hash} {hash}"), "access", "trust", TRUST_FLAGS)
+        let err = parse_mutation_args(&format!("{hash} {hash}"), "access", "trust")
             .unwrap_err()
             .to_string();
         assert!(err.contains(&format!("Unexpected '{hash}'")), "{err}");
@@ -16875,18 +16895,13 @@ mod tests {
         let hash = "ab".repeat(16);
         let trust_arg = |rest: &str| {
             let (reach, rest) = split_reach(rest);
-            parse_mutation_args(rest, "access", "trust", TRUST_FLAGS)
+            parse_mutation_args(rest, "access", "trust")
                 .and_then(|args| classify_trust(reach, args))
         };
         let untrust_arg = |rest: &str| {
             let (reach, rest) = split_reach(rest);
-            parse_mutation_args(
-                rest,
-                "access",
-                "revoke",
-                &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
-            )
-            .and_then(|args| classify_untrust(reach, args))
+            parse_mutation_args(rest, "access", "revoke")
+                .and_then(|args| classify_untrust(reach, args))
         };
 
         let err = untrust_arg("--stale --yes").unwrap_err().to_string();
@@ -22005,6 +22020,349 @@ mod tests {
 
         fn err_of(ctx: &mut RequestContext, line: &str) -> String {
             run_async(run(ctx, line)).unwrap_err().to_string()
+        }
+
+        /// Every mutation verb's flags are parsed before anything touches the node or the
+        /// stores, so an off context checks them all.
+        mod mutation_flags {
+            use super::*;
+
+            /// Every flag `parse_mutation_args` knows how to read.
+            const KNOWN_FLAGS: [&str; 19] = [
+                "--yes",
+                "--dry-run",
+                "--stale",
+                "--note",
+                "--intro",
+                "--older-than",
+                "--confirm",
+                "--peer",
+                "--force",
+                "--global",
+                "--workspace",
+                "--effective",
+                "--standing",
+                "--for",
+                "--purge-files",
+                "--all",
+                "--silent",
+                "--prefix",
+                "--next",
+            ];
+
+            /// The verbs read through `parse_mutation_args` and every flag each accepts,
+            /// refused-with-teaching ones included.
+            const ACCEPTED: [(&str, &str, &[&str]); 14] = [
+                (
+                    "messaging",
+                    "inbox",
+                    &["--purge-files", "--yes", "--dry-run"],
+                ),
+                (
+                    "envoy",
+                    "dismiss",
+                    &["--silent", "--all", "--yes", "--dry-run"],
+                ),
+                ("access", "ask", &["--yes", "--intro"]),
+                (
+                    "access",
+                    "trust",
+                    &["--yes", "--older-than", "--dry-run", "--confirm"],
+                ),
+                (
+                    "access",
+                    "revoke",
+                    &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
+                ),
+                ("access", "forget", &["--yes", "--dry-run", "--confirm"]),
+                ("access", "block", &["--yes", "--note"]),
+                ("access", "unblock", &["--yes"]),
+                (
+                    "config",
+                    "rotate-identity",
+                    &["--dry-run", "--confirm", "--yes"],
+                ),
+                (
+                    "files",
+                    "allow",
+                    &[
+                        "--peer",
+                        "--force",
+                        "--global",
+                        "--workspace",
+                        "--yes",
+                        "--dry-run",
+                    ],
+                ),
+                (
+                    "files",
+                    "deny",
+                    &["--global", "--workspace", "--yes", "--dry-run"],
+                ),
+                (
+                    "files",
+                    "unshare",
+                    &["--global", "--workspace", "--yes", "--dry-run"],
+                ),
+                (
+                    "files",
+                    "list",
+                    &["--peer", "--effective", "--all", "--prefix", "--next"],
+                ),
+                (
+                    "files",
+                    "grant",
+                    &["--standing", "--for", "--global", "--workspace"],
+                ),
+            ];
+
+            /// `files grant` reads its flags after the request id.
+            fn line(group: &str, verb: &str, tail: &str) -> String {
+                if (group, verb) == ("files", "grant") {
+                    format!(".mesh files grant req-1 {tail}")
+                } else {
+                    format!(".mesh {group} {verb} {tail}")
+                }
+            }
+
+            fn with_value(flag: &str) -> String {
+                match flag {
+                    "--older-than" | "--for" => format!("{flag} 30m"),
+                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next" => {
+                        format!("{flag} x")
+                    }
+                    _ => flag.to_string(),
+                }
+            }
+
+            fn usage_words(usage: &str) -> Vec<&str> {
+                usage
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .collect()
+            }
+
+            #[test]
+            fn a_spec_names_every_flag_it_reads_in_its_usage_and_no_refused_one() {
+                for spec in COMMANDS {
+                    let words = usage_words(spec.usage);
+                    for flag in spec.flags {
+                        assert!(words.contains(flag), "{}: {flag}", spec.usage);
+                    }
+                    for flag in spec.refused_flags {
+                        assert!(!words.contains(flag), "{}: {flag}", spec.usage);
+                        assert!(!spec.flags.contains(flag), "{}: {flag}", spec.usage);
+                    }
+                }
+            }
+
+            #[test]
+            fn the_specs_read_exactly_the_flags_each_verb_takes() {
+                use std::collections::BTreeSet;
+                for spec in COMMANDS {
+                    let read: BTreeSet<&str> = spec
+                        .flags
+                        .iter()
+                        .chain(spec.refused_flags)
+                        .copied()
+                        .collect();
+                    let expected: BTreeSet<&str> = ACCEPTED
+                        .iter()
+                        .find(|(group, verb, _)| (*group, *verb) == (spec.group, spec.verb))
+                        .map(|(_, _, accepted)| accepted.iter().copied().collect())
+                        .unwrap_or_default();
+                    assert_eq!(read, expected, "{} {}", spec.group, spec.verb);
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn every_flag_a_verb_does_not_take_is_unexpected() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for (group, verb, accepted) in ACCEPTED {
+                    let refused = KNOWN_FLAGS
+                        .into_iter()
+                        .filter(|flag| !accepted.contains(flag))
+                        .chain(["--bogus"]);
+                    for flag in refused {
+                        let line = line(group, verb, flag);
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            unexpected(flag, group, verb).to_string(),
+                            "{line}"
+                        );
+                    }
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            /// A trailing `--bogus` is reached only when the flag before it, and its value,
+            /// were read.
+            #[test]
+            #[serial]
+            fn every_flag_a_verb_takes_is_read_with_its_value() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for (group, verb, accepted) in ACCEPTED {
+                    for flag in accepted {
+                        let line = line(group, verb, &format!("{} --bogus", with_value(flag)));
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            unexpected("--bogus", group, verb).to_string(),
+                            "{line}"
+                        );
+                    }
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn flags_a_verb_reads_only_to_refuse_teach_in_a_fixed_order() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let trust_usage = render_verb_help("access", "trust");
+                for (line, flag) in [
+                    (
+                        ".mesh access trust user abc --older-than 30d",
+                        "--older-than",
+                    ),
+                    (".mesh access trust session abc --dry-run", "--dry-run"),
+                    (".mesh access trust user abc --confirm x", "--confirm"),
+                    (
+                        ".mesh access trust user abc --confirm x --dry-run --older-than 30d",
+                        "--older-than",
+                    ),
+                    (
+                        ".mesh access trust user abc --confirm x --dry-run",
+                        "--dry-run",
+                    ),
+                    (".mesh access trust --dry-run", "--dry-run"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{flag}'. {trust_usage}"),
+                        "{line}"
+                    );
+                }
+                for line in [
+                    ".mesh access forget user abc --yes",
+                    ".mesh access forget user abc --yes --dry-run --confirm x",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        "`.mesh access forget user` takes `--confirm forget-<user-short>` from a dry run, not `--yes`.",
+                        "{line}"
+                    );
+                }
+                for line in [
+                    ".mesh config rotate-identity --yes",
+                    ".mesh config rotate-identity --yes --dry-run --confirm x",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`.",
+                        "{line}"
+                    );
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            /// Each verb that takes both `--yes` and `--dry-run` refuses the pair, after
+            /// the checks that come before it and ahead of the ones after it.
+            #[test]
+            #[serial]
+            fn yes_with_dry_run_is_refused_at_its_place_in_each_verb() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh messaging inbox --yes --dry-run"),
+                    format!(
+                        "`--yes` goes with `clear` or `--purge-files`, and `--dry-run` with `--purge-files`; pass one or drop them. {}",
+                        render_verb_help("messaging", "inbox")
+                    )
+                );
+
+                let dismiss_usage = render_verb_help("envoy", "dismiss");
+                for (line, token) in [
+                    (".mesh envoy dismiss --all p1 --yes --dry-run", "p1"),
+                    (".mesh envoy dismiss --all --yes --dry-run", "--yes"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{token}'. {dismiss_usage}"),
+                        "{line}"
+                    );
+                }
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh envoy dismiss p1 --yes --dry-run"),
+                    format!(
+                        "`--yes` and `--dry-run` go with `--all`; pass it or drop them. {dismiss_usage}"
+                    )
+                );
+
+                let memory_usage = render_verb_help("envoy", "memory");
+                for line in [
+                    ".mesh envoy memory forget all some-thread --yes --dry-run",
+                    ".mesh envoy memory forget --yes --dry-run",
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '--yes'. {memory_usage}"),
+                        "{line}"
+                    );
+                }
+
+                for verb in ["allow", "deny", "unshare"] {
+                    let usage = render_verb_help("files", verb);
+                    for line in [
+                        format!(".mesh files {verb} docs/** --global --workspace --yes --dry-run"),
+                        format!(".mesh files {verb} --yes --dry-run"),
+                    ] {
+                        assert_eq!(
+                            err_of(&mut ctx, &line),
+                            format!("Unexpected '--yes'. {usage}"),
+                            "{line}"
+                        );
+                    }
+                }
+
+                let revoke_usage = render_verb_help("access", "revoke");
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh access revoke abc --yes --dry-run"),
+                    "Say whom this acts on: `.mesh access revoke user abc` covers every session of that user, now and later; `.mesh access revoke session abc` that one session."
+                );
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh access revoke user abc --yes --dry-run"),
+                    "`.mesh access revoke user` takes `--confirm revoke-<user-short>` from a dry run, not `--yes`."
+                );
+                for (line, token) in [
+                    (
+                        ".mesh access revoke session abc --older-than 30d --yes --dry-run",
+                        "--older-than",
+                    ),
+                    (
+                        ".mesh access revoke session abc --yes --dry-run --confirm x",
+                        "--yes",
+                    ),
+                    (".mesh access revoke session abc --confirm x", "--confirm"),
+                ] {
+                    assert_eq!(
+                        err_of(&mut ctx, line),
+                        format!("Unexpected '{token}'. {revoke_usage}"),
+                        "{line}"
+                    );
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+                run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
+                    .expect("with no target the usage is printed instead");
+                assert!(!stdout_lines().is_empty());
+            }
         }
 
         mod command_prefix_sinks {
