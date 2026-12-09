@@ -249,6 +249,9 @@ impl SseHandler {
         if update.cache_read_input_tokens.is_some() {
             usage.cache_read_input_tokens = update.cache_read_input_tokens;
         }
+        if update.cache_creation_1h_input_tokens.is_some() {
+            usage.cache_creation_1h_input_tokens = update.cache_creation_1h_input_tokens;
+        }
     }
 
     /// Whether any output (text, tool calls, or thinking blocks) has been
@@ -778,6 +781,7 @@ mod tests {
             output_tokens: Some(1),
             cache_creation_input_tokens: Some(200),
             cache_read_input_tokens: Some(300),
+            cache_creation_1h_input_tokens: Some(150),
         });
         handler.usage(TokenUsage {
             output_tokens: Some(42),
@@ -790,6 +794,7 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(42));
         assert_eq!(usage.cache_creation_input_tokens, Some(200));
         assert_eq!(usage.cache_read_input_tokens, Some(300));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(150));
     }
 
     /// A silent handler is the quiet transport's whole output gate: text,

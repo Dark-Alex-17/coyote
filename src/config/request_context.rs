@@ -1047,6 +1047,38 @@ fn chat_agent_engage_failure(delegate_name: &str, graph_agent: &str) -> String {
     format!("Failed to engage chat agent '{delegate_name}' for graph agent '{graph_agent}'")
 }
 
+/// The smallest prompt Anthropic caches on most models; a shorter prompt
+/// writes nothing, so it is never flagged as a cache miss.
+const CACHE_MISS_MIN_PROMPT_TOKENS: u64 = 1024;
+
+/// One greppable line per request. The trailing `cache_miss` marks a prompt
+/// that wrote more to the cache than it read back.
+fn token_usage_log_line(
+    agent: &str,
+    model_id: &str,
+    usage: &TokenUsage,
+    cost: Option<f64>,
+) -> String {
+    let prompt = usage.total_prompt_tokens();
+    let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    let write_5m = usage.cache_creation_5m_input_tokens();
+    let write_1h = usage.cache_creation_1h_input_tokens.unwrap_or(0);
+    let cache_hit = match prompt {
+        0 => 0.0,
+        prompt => cache_read as f64 * 100.0 / prompt as f64,
+    };
+    let cost = cost.map_or_else(|| "unpriced".to_string(), |cost| format!("${cost:.4}"));
+    let mut line = format!(
+        "token-usage: agent={agent} model={model_id} prompt={prompt} input={} cache_read={cache_read} cache_write_5m={write_5m} cache_write_1h={write_1h} output={} cache_hit={cache_hit:.1}% cost={cost}",
+        usage.input_tokens.unwrap_or(0),
+        usage.output_tokens.unwrap_or(0),
+    );
+    if write_5m.saturating_add(write_1h) > cache_read && prompt >= CACHE_MISS_MIN_PROMPT_TOKENS {
+        line.push_str(" cache_miss");
+    }
+    line
+}
+
 /// Seeds a delegate's shared variables from the session block's
 /// `chat.variables`, prompting for whatever the block and the declared
 /// defaults leave unset. A no-op when the delegate declares no variables or
@@ -2136,10 +2168,11 @@ impl RequestContext {
         }
     }
 
-    /// Reading and dismissing are the user's own doing, so a read or dismiss
-    /// that changed the store dirties the session and is kept by the exit
-    /// save or auto-save; a notice that only arrived rides along with
-    /// whatever saves the session next.
+    /// A read or dismiss that changed the store marks the session
+    /// incidentally dirty: it reaches a file the session already has on the
+    /// next flush or exit, but never asks to save or creates a file on its
+    /// own. A notice that only arrived rides along with whatever saves the
+    /// session next.
     pub(crate) fn apply_notice_changes(&mut self, changes: impl IntoIterator<Item = NoticeChange>) {
         let mut changed = false;
         let mut user_changed = false;
@@ -2156,7 +2189,7 @@ impl RequestContext {
         if let Some(session) = self.session.as_mut() {
             session.sync_notices(&self.notices);
             if user_changed {
-                session.mark_dirty();
+                session.mark_incidental_dirty();
             }
         }
     }
@@ -2710,6 +2743,7 @@ impl RequestContext {
             let sessions_dir = self.sessions_dir_for(session.scope());
             session.exit(
                 &sessions_dir,
+                self.app.config.save_session,
                 self.working_mode.is_repl(),
                 self.prompter.as_ref(),
                 Origin::from(&*self),
@@ -2742,7 +2776,7 @@ impl RequestContext {
         // succeeded and even with no session attached: a sessionless process
         // root still has a directory to drop.
         if let Some(root) = self.child_session_root.as_ref() {
-            child_sessions::settle_parent_exit(root, taken.as_ref());
+            child_sessions::settle_parent_exit(root, taken.as_ref(), self.app.config.save_session);
         }
         // The next session engaged in this context resolves its own root;
         // keeping this one would file its children under the exited uid.
@@ -2916,7 +2950,7 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.child_session_root = None;
         ForkedSession {
@@ -3119,10 +3153,11 @@ impl RequestContext {
             return Ok(());
         }
         let is_child = self.self_agent_id.is_some();
+        let save_default = self.app.config.save_session;
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        if session.effective_save_session() != Some(true) {
+        if session.resolved_save_session(save_default) != Some(true) {
             return Ok(());
         }
         match session.flush() {
@@ -4939,8 +4974,17 @@ impl RequestContext {
 
     pub fn record_token_usage(&mut self, usage: Option<TokenUsage>, model: &Model) {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
+        let billed = usage.as_ref().and_then(|u| u.billed_cost_usd(model));
         if let Some(usage) = &usage {
-            debug!("token-usage: {usage:?}");
+            debug!(
+                "{}",
+                token_usage_log_line(
+                    self.self_agent_id.as_deref().unwrap_or("root"),
+                    &model.id(),
+                    usage,
+                    billed,
+                )
+            );
             if let Some(session) = self.session.as_mut() {
                 session.accumulate_token_usage(usage);
                 if let Some(cost) = cost {
@@ -7068,6 +7112,9 @@ impl RequestContext {
                     }
                 }
                 ".rag" => super::map_completion_values(paths::list_rags()),
+                ".authenticate" => super::map_completion_values(
+                    crate::client::oauth::list_oauth_capable_clients(&app.clients),
+                ),
                 ".agent" => list_agents_for_humans()
                     .into_iter()
                     .map(|listing| {
@@ -7498,7 +7545,7 @@ impl RequestContext {
                 }
                 "save_session" => {
                     let save_session = if let Some(session) = &self.session {
-                        session.save_session()
+                        session.resolved_save_session(app.save_session)
                     } else {
                         app.save_session
                     };
@@ -9008,7 +9055,7 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.graph_chat_fc_warned = false;
         // Adopt the session's todo state wholesale: a session without any todo
@@ -9729,7 +9776,9 @@ impl RequestContext {
     }
 
     pub fn maybe_autoname_session(&mut self) -> bool {
+        let save_default = self.app.config.save_session;
         if let Some(session) = self.session.as_mut()
+            && session.resolved_save_session(save_default) == Some(true)
             && session.need_autoname()
         {
             session.set_autonaming(true);
@@ -11369,6 +11418,46 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_log_line_reports_every_bucket_and_the_cache_hit_rate() {
+        let usage = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cache_creation_input_tokens: Some(300),
+            cache_read_input_tokens: Some(1_600),
+            cache_creation_1h_input_tokens: Some(200),
+        };
+        assert_eq!(
+            token_usage_log_line("root", "claude:sonnet", &usage, Some(0.012_34)),
+            "token-usage: agent=root model=claude:sonnet prompt=2000 input=100 cache_read=1600 cache_write_5m=100 cache_write_1h=200 output=50 cache_hit=80.0% cost=$0.0123"
+        );
+    }
+
+    #[test]
+    fn token_usage_log_line_flags_a_cache_miss_on_a_cacheable_prompt() {
+        let usage = TokenUsage {
+            input_tokens: Some(4),
+            output_tokens: Some(1),
+            cache_creation_input_tokens: Some(1_020),
+            cache_creation_1h_input_tokens: Some(1_020),
+            ..Default::default()
+        };
+        assert_eq!(
+            token_usage_log_line("agent_1", "m", &usage, None),
+            "token-usage: agent=agent_1 model=m prompt=1024 input=4 cache_read=0 cache_write_5m=0 cache_write_1h=1020 output=1 cache_hit=0.0% cost=unpriced cache_miss"
+        );
+
+        let short = TokenUsage {
+            cache_creation_input_tokens: Some(1_023),
+            ..Default::default()
+        };
+        assert!(!token_usage_log_line("root", "m", &short, None).ends_with("cache_miss"));
+        assert_eq!(
+            token_usage_log_line("root", "m", &TokenUsage::default(), Some(0.0)),
+            "token-usage: agent=root model=m prompt=0 input=0 cache_read=0 cache_write_5m=0 cache_write_1h=0 output=0 cache_hit=0.0% cost=$0.0000"
+        );
+    }
+
+    #[test]
     fn generate_prompt_context_emits_token_usage_vars() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
@@ -11378,6 +11467,7 @@ mod tests {
                 output_tokens: Some(8),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11387,6 +11477,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11457,6 +11548,7 @@ mod tests {
                 output_tokens: Some(5),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: Some(60),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11481,6 +11573,7 @@ mod tests {
                 output_tokens: Some(8),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11490,6 +11583,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -11503,6 +11597,7 @@ mod tests {
                 output_tokens: Some(10),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }
         );
         assert_eq!(snapshot.total_tokens(), 300);
@@ -16790,6 +16885,30 @@ mod tests {
             help.as_deref().is_some_and(|h| h.contains("(built-in)")),
             "got: {help:?}"
         );
+    }
+
+    #[test]
+    fn repl_complete_authenticate_offers_only_the_oauth_clients() {
+        let mut ctx = create_test_ctx();
+        let clients = ["work", "keyed", "home"].map(|name| {
+            let auth = if name == "keyed" { "" } else { "auth: oauth\n" };
+            serde_yaml::from_str(&format!("type: claude\nname: {name}\n{auth}")).unwrap()
+        });
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                clients: clients.to_vec(),
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+
+        let names: Vec<String> = ctx
+            .repl_complete(".authenticate", &[""], "")
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+
+        assert_eq!(names, ["work", "home"]);
     }
 
     #[test]
@@ -22190,7 +22309,7 @@ mod tests {
         assert!(ctx.child_session_root.is_none());
 
         remove_file(&old_path).unwrap();
-        child_sessions::settle_parent_exit(&root, None);
+        child_sessions::settle_parent_exit(&root, None, None);
         assert!(
             !root.dir().exists(),
             "with both copies gone the root has no parent left"
@@ -26335,7 +26454,7 @@ mod tests {
     }
 
     #[test]
-    fn a_read_or_dismiss_dirties_the_session_and_its_yaml_keeps_it() {
+    fn a_read_or_dismiss_marks_the_session_incidentally_and_its_yaml_keeps_it() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
         ctx.apply_notice_changes([knock_filed(), knock_filed()]);
@@ -26343,14 +26462,16 @@ mod tests {
 
         ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
         let session = ctx.session.as_ref().unwrap();
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
         assert!(yaml.contains("read: true"), "{yaml}");
 
         ctx.session = Some(Session::default());
         ctx.apply_notice_changes([NoticeChange::dismissed(ids[1].clone())]);
         let session = ctx.session.as_ref().unwrap();
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
         let yaml = serde_yaml::to_string(session).unwrap();
         assert!(!yaml.contains(&ids[1]), "{yaml}");
         assert!(yaml.contains(&ids[0]), "{yaml}");
@@ -26372,7 +26493,226 @@ mod tests {
             NoticeChange::Dismissed(vec!["no-such-id".to_string()]),
         ]);
 
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(!session.incidental_dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn an_unset_session_whose_only_change_is_a_notice_read_exits_without_asking() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        assert_eq!(ctx.exited_session, None);
+        assert!(!ctx.sessions_dir().exists());
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_notice_read_reaches_its_file_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let session_path = ctx.session_file("read-kept");
+        let mut session = Session::default();
+        session.save("read-kept", &session_path, false).unwrap();
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn exit_session_follows_the_configs_save_session_for_a_session_without_its_own() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("follows-config");
+        let mut session = Session::default();
+        session
+            .save("follows-config", &session_path, false)
+            .unwrap();
+        session.set_skills_enabled(Some(false));
+        ctx.session = Some(session);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("skills_enabled: false"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn a_new_session_under_the_configs_save_session_saves_on_exit_without_taking_it() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("new-follows"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        complete_turn(&mut ctx, "hello", "reply");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(ctx.session_file("new-follows")).unwrap();
+        assert!(saved.contains("reply"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_every_turn_when_the_config_says_true_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows");
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        ctx.update_app_config(|app| app.save_session = Some(true));
+
+        complete_turn(&mut ctx, "first", "reply one");
+        assert!(read_to_string(&path).unwrap().contains("reply one"));
+        complete_turn(&mut ctx, "second", "reply two");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("reply two"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
         assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_leaves_the_file_alone_when_the_config_says_false_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows-off");
+        let before = read_to_string(&path).unwrap();
+        ctx.update_app_config(|app| app.save_session = Some(false));
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        assert_eq!(read_to_string(&path).unwrap(), before);
+        assert!(ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_an_autosaving_sessions_incidental_change_to_its_file() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-incidental");
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(ctx.persists_session);
+
+        ctx.checkpoint_session_to_disk(false).unwrap();
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert!(!ctx.session.as_ref().unwrap().incidental_dirty());
+    }
+
+    fn temp_session_after_one_exchange(ctx: &RequestContext) -> Session {
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        let input = Input::from_str(ctx, "hello", None).unwrap();
+        session.add_message(&input, "reply").unwrap();
+        session
+    }
+
+    #[test]
+    #[serial]
+    fn maybe_autoname_session_follows_the_config_for_a_temp_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        for (save_default, autonames) in [(Some(true), true), (None, false), (Some(false), false)] {
+            let mut ctx = create_test_ctx();
+            ctx.update_app_config(|app| app.save_session = save_default);
+            ctx.session = Some(temp_session_after_one_exchange(&ctx));
+
+            assert_eq!(
+                ctx.maybe_autoname_session(),
+                autonames,
+                "config save_session {save_default:?}"
+            );
+            let session = ctx.session.as_ref().unwrap();
+            assert!(session.chat_history_for_autonaming().is_some());
+            assert_eq!(session.need_autoname(), !autonames);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_null_makes_a_session_follow_the_config_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("set-null");
+        let mut session = Session::default();
+        session.set_save_session(Some(false));
+        session.save("set-null", &session_path, false).unwrap();
+        assert!(
+            read_to_string(&session_path)
+                .unwrap()
+                .contains("save_session: false")
+        );
+        ctx.session = Some(session);
+        run_async(ctx.update("save_session null", utils::create_abort_signal())).unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        assert_eq!(ctx.app.config.save_session, Some(true));
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&session_path).unwrap();
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_completion_offers_against_the_resolved_value() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.session = Some(Session::default());
+
+        let values = ctx.repl_complete(".set", &["save_session", ""], "save_session ");
+
+        let names: Vec<&str> = values.iter().map(|(v, _, _)| v.as_str()).collect();
+        assert_eq!(names, ["false", "null"]);
     }
 
     #[test]

@@ -2380,6 +2380,58 @@ mod editor_status_history_reset_and_bare_agent {
         );
     }
 
+    /// A one-line prompt, then a two-line one sent with Ctrl+J between
+    /// its lines. Up recalls the two-line entry, Up again only climbs to
+    /// its top line, a third Up steps to the older entry; Down comes back
+    /// on its top line, Down again descends, a third Down leaves it for
+    /// the empty draft.
+    #[test]
+    fn up_and_down_walk_through_a_recalled_multi_line_entry() {
+        const CTRL_J: &[u8] = b"\n";
+        let dir = fresh_config_dir("history-multi-line");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(40, 100).unwrap();
+        pty.read_for(Duration::from_millis(400));
+        dry_run_exchange(&mut pty, "old-m3l");
+        key(&mut pty, b"top-m3l");
+        key(&mut pty, CTRL_J);
+        key(&mut pty, b"bottom-m3l");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        let cell = squeezed("\u{258E} top-m3l");
+        assert!(
+            pty.read_until(at, PTY_DEADLINE, |raw| squeezed(&stripped(raw))
+                .contains(&cell)),
+            "the two-line prompt was not sent:\n{}",
+            squeezed(&since(&pty, at))
+        );
+        wait_until_no_turn_runs(&mut pty, "the two-line exchange");
+        let footer = "dryrun:dry-model";
+        let mut toggle = false;
+        let mut walk = Vec::new();
+        for arrow in [UP, UP, UP, DOWN, DOWN, DOWN] {
+            key(&mut pty, arrow);
+            let frame = next_frame(&mut pty, &mut toggle);
+            let draft = if shows_placeholder(&squeezed(&frame)) {
+                String::new()
+            } else {
+                composer_row_with_footer(&frame, footer)
+            };
+            walk.push(draft);
+        }
+        clear_any_draft(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let both = "top-m3l bottom-m3l";
+        assert_eq!(
+            walk,
+            [both, both, "old-m3l", both, both, ""],
+            "Up x3, Down x3"
+        );
+    }
+
     /// Three dry-run prompts `h1`, `h2`, `h3`. Up x3 reaches `h1` (a fourth
     /// Up stays there). Ctrl+C clears the composer; the next Up is `h3`,
     /// not `h1`. Back at `h1` again, Ctrl+R `h2` Enter recalls `h2` with no

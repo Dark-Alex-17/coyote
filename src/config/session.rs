@@ -516,6 +516,11 @@ pub struct Session {
     scope: SessionScope,
     #[serde(skip)]
     dirty: bool,
+    /// Changes worth keeping in a file the session already has, but not
+    /// worth a save prompt or a new file: notice reads and dismissals and
+    /// the mesh instance id.
+    #[serde(skip)]
+    incidental_dirty: bool,
     #[serde(skip)]
     save_session_this_time: bool,
     #[serde(skip)]
@@ -571,7 +576,6 @@ impl Session {
         let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
-            save_session: app.save_session,
             todo_list: ctx.todo_list.clone(),
             auto_continue_paused: ctx.auto_continue_paused.clone(),
             notifications: ctx.notices.clone(),
@@ -715,9 +719,9 @@ impl Session {
         &self.notifications
     }
 
-    /// Leaves the session's dirty flag alone; the caller dirties it for a
-    /// read or dismiss, the user's own doing, and not for a notice that
-    /// only arrived.
+    /// Leaves the session's dirty flags alone; the caller marks it
+    /// incidentally dirty for a read or dismiss, and not at all for a
+    /// notice that only arrived.
     pub fn sync_notices(&mut self, notices: &NoticeStore) {
         self.notifications = notices.clone();
     }
@@ -770,7 +774,7 @@ impl Session {
     /// never join the mesh and were never forked carry none; `fork` is the other minting path.
     pub fn ensure_mesh_instance_id(&mut self) -> &str {
         if self.mesh_instance_id.is_none() {
-            self.dirty = true;
+            self.incidental_dirty = true;
         }
         self.mesh_instance_id
             .get_or_insert_with(mint_mesh_instance_id)
@@ -781,7 +785,7 @@ impl Session {
     /// trial clone and copies only the id back, relying on `MeshRuntime::start` touching
     /// nothing but `mesh_instance_id` on that clone.
     pub fn remint_mesh_instance_id(&mut self) -> &str {
-        self.dirty = true;
+        self.incidental_dirty = true;
         self.mesh_instance_id.insert(mint_mesh_instance_id())
     }
 
@@ -793,7 +797,7 @@ impl Session {
         if self.mesh_instance_id.as_deref() == Some(id.as_str()) {
             return;
         }
-        self.dirty = true;
+        self.incidental_dirty = true;
         self.mesh_instance_id = Some(id);
     }
 
@@ -844,6 +848,15 @@ impl Session {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn incidental_dirty(&self) -> bool {
+        self.incidental_dirty
+    }
+
+    pub fn mark_incidental_dirty(&mut self) {
+        self.incidental_dirty = true;
+    }
+
     pub fn save_session(&self) -> Option<bool> {
         self.save_session
     }
@@ -854,6 +867,13 @@ impl Session {
         } else {
             self.save_session()
         }
+    }
+
+    /// The setting that governs this session: its own, or `app_default`
+    /// (the config's `save_session`) when it has none. The fallback is never
+    /// written back, so a file without the key keeps following the config.
+    pub fn resolved_save_session(&self, app_default: Option<bool>) -> Option<bool> {
+        self.effective_save_session().or(app_default)
     }
 
     pub fn tokens(&self) -> usize {
@@ -1328,6 +1348,7 @@ impl Session {
         &self.chat_agent_instructions
     }
 
+    /// `None` makes the session follow the config's `save_session`.
     pub fn set_save_session(&mut self, value: Option<bool>) {
         if self.save_session != value {
             self.save_session = value;
@@ -1629,14 +1650,19 @@ impl Session {
     /// Saves the session the way the user or `save_session` decides and
     /// returns the name `coyote -s` resumes it by, when it ends up on disk.
     /// `None` when the save was declined, never written, or skipped.
+    /// `save_default` is the config's `save_session`, followed when the
+    /// session has no setting of its own. Incidental changes alone never
+    /// prompt and never create a file: they only reach a file the session
+    /// already has.
     pub fn exit(
         &mut self,
         session_dir: &Path,
+        save_default: Option<bool>,
         is_repl: bool,
         prompter: &dyn Prompter,
         origin: Origin,
     ) -> Result<Option<String>> {
-        let save_session = self.effective_save_session();
+        let save_session = self.resolved_save_session(save_default);
         // Unsaved changes under `save_session: false` mean the file on disk,
         // if any, is not what this exit leaves behind.
         if self.dirty && save_session == Some(false) {
@@ -1674,6 +1700,16 @@ impl Session {
             }
             let session_path = save_dir.join(format!("{session_name}.yaml"));
             self.save(&session_name, &session_path, is_repl)?;
+        } else if self.incidental_dirty
+            && save_session != Some(false)
+            && let Some(path) = self.path.clone()
+        {
+            let name = self.name.clone();
+            self.save(
+                &name,
+                Path::new(&path),
+                is_repl && save_session == Some(true),
+            )?;
         } else if is_repl
             && save_session == Some(true)
             && let Some(path) = &self.path
@@ -1793,12 +1829,13 @@ impl Session {
         }
 
         self.dirty = false;
+        self.incidental_dirty = false;
 
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.dirty && !self.incidental_dirty {
             return Ok(());
         }
 
@@ -1835,7 +1872,10 @@ impl Session {
             }
         } else {
             if self.messages.is_empty() {
-                if self.name == TEMP_SESSION_NAME && self.save_session == Some(true) {
+                // Recorded for every temp session:
+                // `RequestContext::maybe_autoname_session` names it only when
+                // the setting resolved against the config is true.
+                if self.name == TEMP_SESSION_NAME {
                     let raw_input = input.raw_without_image_slots();
                     let chat_history = format!("USER: {raw_input}\nASSISTANT: {output}\n");
                     self.autoname = Some(AutoName::new_from_chat_history(chat_history));
@@ -2778,47 +2818,53 @@ mod tests {
         assert_eq!(minted.len(), 32);
         assert!(minted.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(session.mesh_instance_id(), Some(minted.as_str()));
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
 
-        session.dirty = false;
+        session.incidental_dirty = false;
         assert_eq!(
             session.ensure_mesh_instance_id(),
             minted,
             "a second call must return the same id"
         );
-        assert!(!session.dirty(), "returning an existing id must not dirty");
+        assert!(
+            !session.incidental_dirty(),
+            "returning an existing id must not dirty"
+        );
     }
 
     #[test]
-    fn remint_mesh_instance_id_changes_the_id_and_dirties() {
+    fn remint_mesh_instance_id_changes_the_id_and_dirties_incidentally() {
         let mut session = Session::default();
         let first = session.ensure_mesh_instance_id().to_string();
-        session.dirty = false;
+        session.incidental_dirty = false;
 
         let second = session.remint_mesh_instance_id().to_string();
 
         assert_ne!(first, second);
         assert!(Session::is_valid_mesh_instance_id(&second));
         assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
     }
 
     #[test]
     fn set_mesh_instance_id_adopts_a_new_id_and_dirties_only_on_change() {
         let mut session = Session::default();
         let first = session.ensure_mesh_instance_id().to_string();
-        session.dirty = false;
+        session.incidental_dirty = false;
 
         session.set_mesh_instance_id(first.clone());
         assert_eq!(session.mesh_instance_id(), Some(first.as_str()));
-        assert!(!session.dirty());
+        assert!(!session.incidental_dirty());
 
         let mut trial = session.clone();
         let second = trial.remint_mesh_instance_id().to_string();
         session.set_mesh_instance_id(second.clone());
         assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
         assert_ne!(first, second);
-        assert!(session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
     }
 
     #[test]
@@ -2919,12 +2965,14 @@ mod tests {
             output_tokens: Some(10),
             cache_creation_input_tokens: Some(50),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: Some(20),
         });
         session.accumulate_token_usage(&TokenUsage {
             input_tokens: Some(1),
             output_tokens: None,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(90),
+            cache_creation_1h_input_tokens: None,
         });
         assert!(session.dirty());
         assert_eq!(session.token_usage().input_tokens, Some(101));
@@ -2936,6 +2984,10 @@ mod tests {
         let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reloaded.token_usage().input_tokens, Some(101));
         assert_eq!(reloaded.token_usage().cache_read_input_tokens, Some(90));
+        assert_eq!(
+            reloaded.token_usage().cache_creation_1h_input_tokens,
+            Some(20)
+        );
     }
 
     #[test]
@@ -4002,6 +4054,7 @@ last_run:
             output_tokens: Some(7),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(3),
+            cache_creation_1h_input_tokens: None,
         });
         let exported = session.export(None).unwrap();
         assert!(exported.contains("scope: workspace"));
@@ -4520,6 +4573,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4569,6 +4623,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 false,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4588,7 +4643,7 @@ last_run:
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
 
         let name = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap();
 
         assert_eq!(name, None);
@@ -4620,7 +4675,7 @@ last_run:
             node: None,
         };
         let name = session
-            .exit(&sessions_dir, true, &prompter, origin.clone())
+            .exit(&sessions_dir, None, true, &prompter, origin.clone())
             .unwrap();
 
         assert_eq!(name.as_deref(), Some("my-sess-9z"));
@@ -4651,6 +4706,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4668,6 +4724,7 @@ last_run:
         let again = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4688,6 +4745,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4710,6 +4768,7 @@ last_run:
         let saved = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4722,6 +4781,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4741,12 +4801,267 @@ last_run:
             ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true), PromptAnswer::Cancelled]);
 
         let err = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap_err();
 
         assert_eq!(err.to_string(), "Operation was canceled by the user");
         assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session saved to `notes.yaml` without a `save_session` of its own,
+    /// then given a message the exit has to decide about.
+    fn changed_session_saved_without_a_setting(sessions_dir: &Path) -> (Session, PathBuf) {
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+        session.messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Text("since the save".to_string()),
+        ));
+        session.mark_dirty();
+        assert_eq!(session.effective_save_session(), None);
+        (session, destination)
+    }
+
+    #[test]
+    #[serial]
+    fn exit_without_a_setting_of_its_own_follows_the_config() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-config-default");
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains("since the save"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert_eq!(session.save_session(), None);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(false),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name, None);
+        assert!(prompter.requests().is_empty());
+        assert_eq!(read_to_string(&destination).unwrap(), before);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+        assert_eq!(name, None);
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(questions, vec!["Save session?"]);
+        assert_eq!(read_to_string(&destination).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_a_new_mesh_id_never_prompts() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-only");
+        for adopt in [false, true] {
+            let mut session = Session::default();
+            session.set_name(TEMP_SESSION_NAME.to_string());
+            if adopt {
+                let id = session.clone().remint_mesh_instance_id().to_string();
+                session.set_mesh_instance_id(id);
+            } else {
+                session.ensure_mesh_instance_id();
+            }
+            let prompter = ScriptedPrompter::refusing();
+
+            let name = session
+                .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+                .unwrap();
+
+            assert_eq!(name, None);
+            assert!(prompter.requests().is_empty());
+            assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn an_autosaving_temp_session_with_only_a_minted_mesh_id_writes_no_file() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-temp");
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        session.ensure_mesh_instance_id();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert!(!sessions_dir.join(AUTONAME_PLACEHOLDER).exists());
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_mesh_id_reaches_its_file_on_flush_and_exit() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-saved");
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+
+        let minted = session.ensure_mesh_instance_id().to_string();
+        session.flush().unwrap();
+        assert!(read_to_string(&destination).unwrap().contains(&minted));
+
+        let replaced = session.clone().remint_mesh_instance_id().to_string();
+        session.set_mesh_instance_id(replaced.clone());
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains(&replaced), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_real_change_beside_a_new_mesh_id_still_asks() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-and-change");
+        let mut session = dirty_unsaved_session();
+        session.ensure_mesh_instance_id();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert_eq!(prompter.requests().len(), 1);
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_incidental_changes_under_save_session_false_leaves_the_file_alone() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-incidental-off");
+        for own_setting in [true, false] {
+            let destination = sessions_dir.join("notes.yaml");
+            let mut session = Session::default();
+            if own_setting {
+                session.set_save_session(Some(false));
+            }
+            session.save("notes", &destination, false).unwrap();
+            let before = std::fs::read(&destination).unwrap();
+            session.ensure_mesh_instance_id();
+            assert!(session.incidental_dirty());
+            assert!(!session.dirty());
+            let save_default = (!own_setting).then_some(false);
+            let prompter = ScriptedPrompter::refusing();
+
+            session
+                .exit(
+                    &sessions_dir,
+                    save_default,
+                    true,
+                    &prompter,
+                    Origin::detached(),
+                )
+                .unwrap();
+
+            assert!(prompter.requests().is_empty(), "own setting {own_setting}");
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                before,
+                "own setting {own_setting}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn saving_clears_both_dirty_flags_so_a_second_flush_writes_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("save-clears-flags");
+        let destination = sessions_dir.join("notes.yaml");
+        for via_flush in [false, true] {
+            let mut session = Session::default();
+            session.save("notes", &destination, false).unwrap();
+            session.mark_dirty();
+            let minted = session.ensure_mesh_instance_id().to_string();
+            assert!(session.dirty());
+            assert!(session.incidental_dirty());
+
+            if via_flush {
+                session.flush().unwrap();
+            } else {
+                session.save("notes", &destination, false).unwrap();
+            }
+
+            assert!(!session.dirty(), "via flush {via_flush}");
+            assert!(!session.incidental_dirty(), "via flush {via_flush}");
+            assert!(read_to_string(&destination).unwrap().contains(&minted));
+            let saves_before = Session::save_temp_seq();
+            session.flush().unwrap();
+            assert_eq!(
+                Session::save_temp_seq(),
+                saves_before,
+                "a clean flush must not write (via flush {via_flush})"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn flush_with_only_incidental_changes_and_no_file_writes_nothing() {
+        let mut session = Session::default();
+        session.ensure_mesh_instance_id();
+        assert!(session.path().is_none());
+        let saves_before = Session::save_temp_seq();
+
+        session.flush().unwrap();
+
+        assert_eq!(Session::save_temp_seq(), saves_before);
+        assert!(session.path().is_none());
+        assert!(
+            session.incidental_dirty(),
+            "the change waits for a file to be given"
+        );
     }
 
     #[test]
@@ -5091,8 +5406,11 @@ last_run:
     }
 
     #[test]
-    fn session_new_from_ctx_captures_save_session() {
-        let app_config = Arc::new(AppConfig::default());
+    fn session_new_from_ctx_leaves_save_session_to_the_config() {
+        let app_config = Arc::new(AppConfig {
+            save_session: Some(true),
+            ..AppConfig::default()
+        });
         let app_state = Arc::new(AppState {
             config: app_config.clone(),
             vault: Arc::new(Vault::default()),
@@ -5109,7 +5427,11 @@ last_run:
         let session = Session::new_from_ctx(&ctx, &app_config, "test-session").unwrap();
 
         assert_eq!(session.name(), "test-session");
-        assert_eq!(session.save_session(), app_config.save_session);
+        assert_eq!(session.save_session(), None);
+        assert_eq!(
+            session.resolved_save_session(app_config.save_session),
+            Some(true)
+        );
         assert!(session.is_empty());
         assert!(!session.dirty());
     }

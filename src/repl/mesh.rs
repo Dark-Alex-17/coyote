@@ -685,6 +685,50 @@ pub(crate) async fn run(
     crate::mesh::with_progress(Arc::new(out_path_text), run_verb(ctx, abort_signal, args)).await
 }
 
+tokio::task_local! {
+    /// Where `.mesh` output goes instead of fds 1 and 2 while a command runs beside a
+    /// turn, whose capture those fds feed.
+    static OUTPUT: Arc<parking_lot::Mutex<String>>;
+}
+
+/// `run` with everything it prints, its progress lines among them, collected and
+/// returned instead of printed. The text comes back whether or not the command
+/// failed, so what it printed before an error is kept.
+pub(crate) async fn run_captured(
+    ctx: &mut RequestContext,
+    abort_signal: AbortSignal,
+    args: Option<&str>,
+) -> (String, Result<()>) {
+    let output = Arc::new(parking_lot::Mutex::new(String::new()));
+    let result = OUTPUT
+        .scope(Arc::clone(&output), run(ctx, abort_signal, args))
+        .await;
+    (std::mem::take(&mut *output.lock()), result)
+}
+
+/// Runs `work` with the output sink the caller's task has, if any: a spawned task does
+/// not inherit it.
+async fn with_output_of_caller<F: Future>(
+    output: Option<Arc<parking_lot::Mutex<String>>>,
+    work: F,
+) -> F::Output {
+    match output {
+        Some(output) => OUTPUT.scope(output, work).await,
+        None => work.await,
+    }
+}
+
+/// Appends `text` as a line to the output sink and returns true, when one is set.
+fn collected(text: &str) -> bool {
+    OUTPUT
+        .try_with(|output| {
+            let mut output = output.lock();
+            output.push_str(text);
+            output.push('\n');
+        })
+        .is_ok()
+}
+
 async fn run_verb(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
@@ -4771,13 +4815,14 @@ async fn send_request(
         reason.to_string(),
     );
     // The request runs on its own task, which does not inherit the command's progress
-    // sink, so it is given one.
-    let mut handle = tokio::spawn(crate::mesh::with_progress(
-        Arc::new(out_path_text),
-        async move {
+    // or output sink, so it is given both.
+    let output = OUTPUT.try_with(Arc::clone).ok();
+    let mut handle = tokio::spawn(with_output_of_caller(
+        output,
+        crate::mesh::with_progress(Arc::new(out_path_text), async move {
             mesh.request_access(&to, &paths, &why, Some((trusted, route)))
                 .await
-        },
+        }),
     ));
     let joined = tokio::select! {
         joined = &mut handle => joined,
@@ -11548,6 +11593,9 @@ pub(crate) fn err_text(text: &str) {
 /// rewrite would turn the file `.vault/key` into `/vault/key`, since `.vault` is also a
 /// command.
 pub(crate) fn out_path_text(text: &str) {
+    if collected(text) {
+        return;
+    }
     #[cfg(test)]
     capture::push(capture::Stream::Out, text);
     println!("{text}");
@@ -11555,6 +11603,9 @@ pub(crate) fn out_path_text(text: &str) {
 
 /// The stderr twin of `out_path_text`.
 pub(crate) fn err_path_text(text: &str) {
+    if collected(text) {
+        return;
+    }
     #[cfg(test)]
     capture::push(capture::Stream::Err, text);
     if err_text_coloured() {
@@ -23462,6 +23513,7 @@ mod tests {
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.mesh_instance_id(), Some(id.as_str()));
             assert!(!session.dirty());
+            assert!(!session.incidental_dirty());
             assert!(ctx.app.mesh.get().is_none());
         }
 
@@ -32065,6 +32117,10 @@ mod tests {
                     let session = ctx.session.as_ref().unwrap();
                     assert_eq!(session.mesh_instance_id(), Some(id.as_str()));
                     assert!(!session.dirty(), "a refused start leaves the session clean");
+                    assert!(
+                        !session.incidental_dirty(),
+                        "a refused start leaves the session clean"
+                    );
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(!ctx.app.config.mesh.enabled);
                     assert!(mesh_tool_names(&ctx).is_empty());

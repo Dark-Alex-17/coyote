@@ -1054,6 +1054,8 @@ impl App {
             command_running: self.command_running,
             composer_empty: self.composer.is_empty(),
             single_line: self.composer.lines().len() <= 1,
+            cursor_on_first_line: self.composer.cursor_on_first_line(),
+            cursor_on_last_line: self.composer.cursor_on_last_line(),
             modal: self.prompts.front().map(PendingPrompt::kind),
             idle_ok,
             field_settled,
@@ -1222,7 +1224,9 @@ impl App {
 
     /// Puts a history entry in the composer. Walking the history is not
     /// an edit: the palette stays closed so the next Up or Down keeps
-    /// walking, and it reopens with the first real edit.
+    /// walking, and it reopens with the first real edit. The cursor ends
+    /// after the text, so Up climbs a multi-line entry before it steps
+    /// to an older one.
     fn recall_history_entry(&mut self, text: &str) {
         self.composer.set_text(text);
         self.pasted_images.clear();
@@ -2110,6 +2114,10 @@ impl App {
                     self.recall_history_entry(&text);
                     if !self.history.is_walking() {
                         self.pasted_images = std::mem::take(&mut self.stashed_pasted_images);
+                    } else if self.composer.lines().len() > 1 {
+                        // Mirrors Up: Down descends the newer entry from its
+                        // top line before it steps newer again.
+                        self.composer.move_cursor_to_start();
                     }
                 }
                 None

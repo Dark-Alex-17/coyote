@@ -716,22 +716,21 @@ fn is_anthropic_model(model: &Model) -> bool {
 /// Converse counterpart of the claude client's cache_control breakpoints:
 /// a cachePoint after the tools, the system prompt, and the last two user
 /// messages. See `apply_prompt_cache_breakpoints` in claude.rs for why the
-/// last two, and why `ttl` goes on the tools and system points only.
+/// last two, and why `ttl` goes on every point.
 fn apply_prompt_cache_points(body: &mut Value, ttl: Option<&str>) {
-    let cache_point = || json!({ "cachePoint": { "type": "default" } });
-    let prefix_cache_point = match ttl {
+    let cache_point = match ttl {
         Some(ttl) => json!({ "cachePoint": { "type": "default", "ttl": ttl } }),
-        None => cache_point(),
+        None => json!({ "cachePoint": { "type": "default" } }),
     };
     if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
-        system.push(prefix_cache_point.clone());
+        system.push(cache_point.clone());
     }
     if let Some(tools) = body
         .get_mut("toolConfig")
         .and_then(|v| v.get_mut("tools"))
         .and_then(|v| v.as_array_mut())
     {
-        tools.push(prefix_cache_point);
+        tools.push(cache_point.clone());
     }
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -750,7 +749,7 @@ fn apply_prompt_cache_points(body: &mut Value, ttl: Option<&str>) {
         if let Some(content) = message["content"].as_array_mut()
             && !content.is_empty()
         {
-            content.push(cache_point());
+            content.push(cache_point.clone());
             remaining -= 1;
         }
     }
@@ -765,7 +764,27 @@ fn bedrock_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["outputTokens"].as_u64(),
         cache_creation_input_tokens: usage["cacheWriteInputTokens"].as_u64(),
         cache_read_input_tokens: usage["cacheReadInputTokens"].as_u64(),
+        cache_creation_1h_input_tokens: bedrock_cache_write_1h_tokens(usage),
     })
+}
+
+/// The 1h rows of `cacheDetails`, trusted only when every row has a known TTL
+/// and the rows add up to `cacheWriteInputTokens`; otherwise None, which
+/// prices every write at 5m.
+fn bedrock_cache_write_1h_tokens(usage: &Value) -> Option<u64> {
+    let total = usage["cacheWriteInputTokens"].as_u64()?;
+    let rows = usage["cacheDetails"].as_array().filter(|rows| !rows.is_empty())?;
+    let (mut sum, mut one_hour) = (0u64, 0u64);
+    for row in rows {
+        let tokens = row["inputTokens"].as_u64()?;
+        match row["ttl"].as_str()? {
+            "1h" => one_hour = one_hour.checked_add(tokens)?,
+            "5m" => {}
+            _ => return None,
+        }
+        sum = sum.checked_add(tokens)?;
+    }
+    (sum == total).then_some(one_hour)
 }
 
 fn bedrock_tool_result_content(output: &Value) -> Value {
@@ -1002,6 +1021,58 @@ mod tests {
     use super::*;
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
 
+    fn usage_with_cache_details(details: Value) -> Value {
+        json!({
+            "inputTokens": 0,
+            "cacheReadInputTokens": 0,
+            "cacheWriteInputTokens": 1_000_000,
+            "cacheDetails": details,
+            "outputTokens": 0,
+        })
+    }
+
+    #[test]
+    fn parse_usage_sums_the_1h_rows_of_cache_details_in_any_order() {
+        let usage = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 500_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+        ])))
+        .unwrap();
+        assert_eq!(usage.cache_creation_input_tokens, Some(1_000_000));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(500_000));
+
+        let only_5m = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 1_000_000},
+        ])))
+        .unwrap();
+        assert_eq!(only_5m.cache_creation_1h_input_tokens, Some(0));
+    }
+
+    #[test]
+    fn parse_usage_ignores_a_cache_details_split_it_cannot_trust() {
+        let untrusted = [
+            Value::Null,
+            json!([]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "24h", "inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m", "inputTokens": 700_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m"}]),
+        ];
+        for details in untrusted {
+            let usage = bedrock_parse_usage(&usage_with_cache_details(details.clone())).unwrap();
+            assert_eq!(usage.cache_creation_1h_input_tokens, None, "{details}");
+        }
+
+        let no_total = json!({"cacheDetails": [{"ttl": "1h", "inputTokens": 1}]});
+        assert_eq!(
+            bedrock_parse_usage(&no_total)
+                .unwrap()
+                .cache_creation_1h_input_tokens,
+            None
+        );
+    }
+
     #[test]
     fn native_structured_output_dialect_is_anthropic() {
         let client = BedrockClient {
@@ -1205,25 +1276,23 @@ mod tests {
         }
     }
 
-    /// The system and tools cache points carry `prefix_cache_point`; the two
-    /// message cache points are always the bare default.
-    fn assert_cache_points(body: &Value, prefix_cache_point: &Value) {
-        let cache_point = json!({ "cachePoint": { "type": "default" } });
+    /// The system, tools and two message cache points all carry `cache_point`.
+    fn assert_cache_points(body: &Value, cache_point: &Value) {
         assert_eq!(
             body["system"].as_array().unwrap().last(),
-            Some(prefix_cache_point),
+            Some(cache_point),
             "body: {body}"
         );
         assert_eq!(
             body["toolConfig"]["tools"].as_array().unwrap().last(),
-            Some(prefix_cache_point),
+            Some(cache_point),
             "body: {body}"
         );
         let messages = body["messages"].as_array().unwrap();
         for idx in [0, 2] {
             assert_eq!(
                 messages[idx]["content"].as_array().unwrap().last(),
-                Some(&cache_point),
+                Some(cache_point),
                 "body: {body}"
             );
         }
@@ -1251,7 +1320,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bedrock_prompt_cache_ttl_marks_system_and_tools_points_only() {
+    fn test_bedrock_prompt_cache_ttl_marks_every_cache_point() {
         let body = build_chat_completions_body(
             cache_fixture(Some("1h")),
             &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
@@ -1263,7 +1332,7 @@ mod tests {
             &body,
             &json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
         );
-        assert_eq!(body.to_string().matches("\"ttl\"").count(), 2, "body: {body}");
+        assert_eq!(body.to_string().matches("\"ttl\"").count(), 4, "body: {body}");
     }
 
     fn cache_point_fixture() -> Value {
@@ -1306,9 +1375,9 @@ mod tests {
                 "system": [{ "text": "sys" }, { "cachePoint": { "type": "default", "ttl": "1h" } }],
                 "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                 "messages": [
-                    { "role": "user", "content": [{ "text": "hello" }, { "cachePoint": { "type": "default" } }] },
+                    { "role": "user", "content": [{ "text": "hello" }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                     { "role": "assistant", "content": [{ "text": "hi" }] },
-                    { "role": "user", "content": [{ "text": "again" }, { "cachePoint": { "type": "default" } }] },
+                    { "role": "user", "content": [{ "text": "again" }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                 ],
             })
         );
@@ -1342,7 +1411,7 @@ mod tests {
         });
         apply_prompt_cache_points(&mut body, Some("1h"));
 
-        let cache_point = json!({ "cachePoint": { "type": "default" } });
+        let cache_point = json!({ "cachePoint": { "type": "default", "ttl": "1h" } });
         let messages = body["messages"].as_array().unwrap();
         assert!(
             messages[4]["content"].as_array().unwrap().is_empty(),

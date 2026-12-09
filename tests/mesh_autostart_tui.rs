@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::fake_llm::{FakeLlm, Reply};
+use common::fake_llm::{Chunk, FakeLlm, Reply};
 use common::pty::{Pty, strip_ansi};
 use common::tui_harness::*;
 
@@ -614,6 +614,159 @@ fn under_slash_the_tui_spells_mesh_hints_with_the_slash_sigil() {
     assert_eq!(exit_code(&transcript), 0, "{transcript}");
     assert_tty_restored(&transcript);
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
+}
+
+/// While a turn is held, a typed `/mesh status` runs at once and its card is
+/// drawn before the turn ends, while `/mesh off --yes` waits behind the turn
+/// and stops the node only once the turn has ended.
+#[test]
+fn during_a_turn_mesh_status_runs_at_once_and_mesh_off_waits_for_the_turn() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-mid-turn");
+    let _guard = TempDirGuard(dir.clone());
+    let release = dir.join("release");
+    let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+        Chunk::Text("part one mt5 ".to_string()),
+        Chunk::WaitFor(release.clone()),
+        Chunk::Text("reply one mt5".to_string()),
+    ])]);
+    let mesh = format!(
+        "command_prefix: slash\n{}",
+        mesh_config(&dir, relay.port).replacen("save_session: false\n", "", 1)
+    );
+    write_fake_llm_config_with(&dir, &fake, &mesh);
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    let turn_at = pty.raw().len();
+    pty.send(b"first prompt mt5\r").unwrap();
+    wait_for_squeezed_after(&mut pty, "part one mt5", turn_at, "the held stream");
+    pty.read_for(Duration::from_millis(300));
+
+    let status_at = pty.raw().len();
+    pty.send(b"/mesh status\r").unwrap();
+    wait_for_mesh_text(
+        &mut pty,
+        "envoy memory:",
+        status_at,
+        "the output of `/mesh status`",
+    );
+    let at = repaint_until(&mut pty, 40, 101, |f| f.contains("Esc to interrupt"));
+    assert!(
+        since(&pty, at).contains("Esc to interrupt"),
+        "the turn was no longer running when `/mesh status` showed:\n{}",
+        pty.transcript()
+    );
+
+    let off_at = pty.raw().len();
+    pty.send(b"/mesh off --yes\r").unwrap();
+    let at = repaint_showing(&mut pty, 40, 101, &["pending: 1"]);
+    assert!(
+        squeezed(&since(&pty, at)).contains("pending:1"),
+        "`/mesh off` typed during the turn was not queued:\n{}",
+        pty.transcript()
+    );
+    // Fixed: room for a stop that must not come while the turn runs.
+    pty.read_for(Duration::from_millis(800));
+    assert_eq!(
+        marker_count(&dir, "MESH_STOPPED"),
+        0,
+        "`/mesh off` ran before the turn ended"
+    );
+
+    fs::write(&release, b"").unwrap();
+    wait_for_squeezed_after(&mut pty, "reply one mt5", off_at, "the end of the turn");
+    wait_for_marker(&mut pty, &dir, "MESH_STOPPED");
+    wait_for_mesh_text(
+        &mut pty,
+        "Mesh is off for this session",
+        off_at,
+        "the line `/mesh off` prints",
+    );
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    assert_eq!(fake.served(), 1);
+}
+
+/// While a turn is held, a typed bulletin asks in its dialog over the running
+/// turn and the answer is carried out before the turn ends: a no sends
+/// nothing, a yes goes on to the empty report of a mesh with no trusted
+/// session.
+#[test]
+fn during_a_turn_a_bulletin_asks_over_the_turn_and_answers_before_it_ends() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-tui-mid-turn-confirm");
+    let _guard = TempDirGuard(dir.clone());
+    let release = dir.join("release");
+    let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+        Chunk::Text("part one mt6 ".to_string()),
+        Chunk::WaitFor(release.clone()),
+        Chunk::Text("reply one mt6".to_string()),
+    ])]);
+    let mesh = format!(
+        "command_prefix: slash\n{}",
+        mesh_config(&dir, relay.port).replacen("save_session: false\n", "", 1)
+    );
+    write_fake_llm_config_with(&dir, &fake, &mesh);
+    let mut pty = spawn_mesh_tui(&dir, &["--session", "probe"]);
+
+    wait_for_mesh_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    wait_for_marker(&mut pty, &dir, "MESH_STARTED");
+    pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
+
+    let turn_at = pty.raw().len();
+    pty.send(b"first prompt mt6\r").unwrap();
+    wait_for_squeezed_after(&mut pty, "part one mt6", turn_at, "the held stream");
+    pty.read_for(Duration::from_millis(300));
+
+    let command = "/mesh messaging broadcast \"hi\"";
+    let dialog = [
+        "Send the bulletin?",
+        "every session you trust that has a known path",
+        "y = yes",
+    ];
+    let assert_turn_runs = |pty: &mut Pty, what: &str| {
+        let at = repaint_until(pty, 40, 101, |f| f.contains("Esc to interrupt"));
+        assert!(
+            since(pty, at).contains("Esc to interrupt"),
+            "the turn was no longer running when {what} showed:\n{}",
+            pty.transcript()
+        );
+    };
+
+    for (answer, outcome, what) in [
+        (b"n", "Nothing was sent.", "the declined bulletin"),
+        (
+            b"y",
+            "No trusted session has a known path right now",
+            "the confirmed bulletin",
+        ),
+    ] {
+        let typed_at = pty.raw().len();
+        pty.send(format!("{command}\r").as_bytes()).unwrap();
+        wait_for_the_modal(&mut pty, typed_at, command, &dialog);
+        pty.read_for(HOTKEY_GAP);
+        pty.send(answer).unwrap();
+        wait_for_mesh_text(&mut pty, outcome, typed_at, what);
+        assert_turn_runs(&mut pty, what);
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
+    }
+
+    let end_at = pty.raw().len();
+    fs::write(&release, b"").unwrap();
+    wait_for_squeezed_after(&mut pty, "reply one mt6", end_at, "the end of the turn");
+
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    assert_eq!(fake.served(), 1);
 }
 
 /// The join the full-screen UI makes at start-up does what a REPL join does

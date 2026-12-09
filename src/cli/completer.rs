@@ -1,3 +1,4 @@
+use crate::client::oauth::list_oauth_capable_clients;
 use crate::client::{ModelType, list_models};
 use crate::config::paths;
 use crate::config::{
@@ -188,6 +189,18 @@ pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> 
         .collect()
 }
 
+pub(super) fn oauth_client_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    match load_app_config_for_completion() {
+        Ok(app_config) => list_oauth_capable_clients(&app_config.clients)
+            .into_iter()
+            .filter(|name| name.starts_with(&*cur))
+            .map(CompletionCandidate::new)
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
 pub(super) fn secrets_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
     match load_app_config_for_completion() {
@@ -270,6 +283,26 @@ mod tests {
             vec!["envoy".to_string()]
         );
         assert!(agent_completer(OsStr::new("zzz")).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn oauth_client_completer_offers_only_the_oauth_clients() {
+        let _guard = TestConfigDirGuard::new("completer-oauth");
+        fs::write(
+            paths::config_file(),
+            "model: keyed:test-chat\nclients:\n  - type: claude\n    name: work\n    auth: oauth\n  - type: claude\n    name: keyed\n    api_key: sk-test\n    models:\n      - name: test-chat\n  - type: claude\n    name: home\n    auth: oauth\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new(""))),
+            ["work", "home"]
+        );
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new("h"))),
+            ["home"]
+        );
     }
 
     #[test]

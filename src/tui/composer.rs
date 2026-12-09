@@ -139,6 +139,23 @@ impl Composer {
         self.textarea.lines()
     }
 
+    /// Lines here are the draft's own: a long line soft-wrapped over
+    /// several rows counts as one, as it does for the key map's one-line
+    /// test.
+    pub(super) fn cursor_on_first_line(&self) -> bool {
+        self.textarea.cursor().0 == 0
+    }
+
+    pub(super) fn cursor_on_last_line(&self) -> bool {
+        self.textarea.cursor().0 + 1 >= self.textarea.lines().len()
+    }
+
+    /// Puts the cursor before the draft's first character.
+    pub(super) fn move_cursor_to_start(&mut self) {
+        self.textarea.move_cursor(CursorMove::Top);
+        self.textarea.move_cursor(CursorMove::Head);
+    }
+
     pub(super) fn input(&mut self, key: KeyEvent) {
         self.textarea.input(key);
     }

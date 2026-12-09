@@ -1011,6 +1011,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_palette_offers_the_oauth_clients_after_authenticate() {
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            clients: serde_yaml::from_str(
+                "- type: claude\n  name: work\n  auth: oauth\n- type: claude\n  name: keyed\n",
+            )
+            .unwrap(),
+            ..Default::default()
+        });
+        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        let palette = palette_for(&ctx, ".authenticate ").expect("the clients are rows");
+
+        let values: Vec<&str> = palette.rows.iter().map(|row| row.value.as_str()).collect();
+        assert_eq!(values, ["work"]);
+        assert_eq!(palette.token_range, 14..14);
+    }
+
     /// `.keys` is the TUI's own command, not the REPL's, so the palette
     /// built from the REPL's table does not offer it, while a prefix of a
     /// REPL command still finds that command. A macro named `keys` takes

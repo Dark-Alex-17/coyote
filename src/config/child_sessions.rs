@@ -433,8 +433,13 @@ pub(crate) fn note_parent_saved_at(
 /// A session whose uid is not the root's says nothing about the root. A
 /// root whose identity file cannot be read is kept whole. The decision is
 /// made under the root lock and the lock is let go before the directory
-/// is removed, since the lock file lives inside it.
-pub(crate) fn settle_parent_exit(root: &ChildSessionRoot, session: Option<&Session>) {
+/// is removed, since the lock file lives inside it. `save_default` is the
+/// config's `save_session`, which a session without its own follows.
+pub(crate) fn settle_parent_exit(
+    root: &ChildSessionRoot,
+    session: Option<&Session>,
+    save_default: Option<bool>,
+) {
     let dir = root.dir();
     let uid = match root {
         ChildSessionRoot::Proc { .. } => {
@@ -447,7 +452,7 @@ pub(crate) fn settle_parent_exit(root: &ChildSessionRoot, session: Option<&Sessi
         return;
     }
     let owner = session.filter(|session| session.uid() == Some(uid));
-    if owner.map(Session::effective_save_session) == Some(Some(false)) {
+    if owner.map(|session| session.resolved_save_session(save_default)) == Some(Some(false)) {
         remove_dir(&dir, "session is not saved");
         return;
     }
@@ -2529,7 +2534,7 @@ updated_at: 2026-01-02T03:04:05Z
                 .count()
         };
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert!(
             logged("sess_new_0123456789ab")
                 && logged("created after the last save")
@@ -2539,13 +2544,13 @@ updated_at: 2026-01-02T03:04:05Z
         );
 
         let before_second = own_lines();
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert_eq!(own_lines(), before_second);
 
         let mut declined = Session::default();
         declined.set_uid(Some(uid));
         declined.set_save_session(Some(false));
-        settle_parent_exit(&root, Some(&declined));
+        settle_parent_exit(&root, Some(&declined), None);
         assert!(!root.dir().exists());
         assert!(
             logged("Removed child session directory") && logged("session is not saved"),
@@ -2650,7 +2655,7 @@ updated_at: 2026-01-02T03:04:05Z
             fixture_stamp().start
         );
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(!root.dir().exists());
         assert!(
@@ -2674,7 +2679,7 @@ updated_at: 2026-01-02T03:04:05Z
         fs::create_dir_all(root.dir().parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, root.dir()).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(
             fs::symlink_metadata(root.dir())
@@ -2696,7 +2701,7 @@ updated_at: 2026-01-02T03:04:05Z
         let target = symlinked_uid_root(&cache, &root, &parent);
         let root_bytes = fs::read(target.join("root.yaml")).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert_symlinked_uid_root_untouched(&root, &target, &root_bytes);
     }
@@ -2749,7 +2754,7 @@ updated_at: 2026-01-02T03:04:05Z
             planted.extend([sidecar, planted_session, planted_meta]);
         }
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         for path in &planted {
             assert!(path.is_file(), "{}", path.display());
@@ -2766,7 +2771,7 @@ updated_at: 2026-01-02T03:04:05Z
         root.ensure_dir(&record).unwrap();
         write_child(&root, "sess_a_0123456789ab", -10);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(!root.dir().exists());
     }
@@ -2788,7 +2793,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_newer_0123456789ab", 20);
         let root_bytes = fs::read(root.root_file()).unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(child_present(&root, "sess_old_0123456789ab"));
         assert!(child_present(&root, "sess_same_0123456789ab"));
@@ -2809,7 +2814,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_old_0123456789ab", -10);
         write_child(&root, "sess_new_0123456789ab", 10);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(root.dir().is_dir());
         assert!(root.root_file().is_file());
@@ -2826,7 +2831,7 @@ updated_at: 2026-01-02T03:04:05Z
         write_child(&root, "sess_new_0123456789ab", 10);
         fs::write(root.root_file(), "not: [valid").unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert!(root.dir().is_dir());
         assert!(child_present(&root, "sess_new_0123456789ab"));
@@ -2846,8 +2851,29 @@ updated_at: 2026-01-02T03:04:05Z
         session.set_uid(Some(uid));
         session.set_save_session(Some(false));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
+        assert!(!root.dir().exists());
+    }
+
+    #[test]
+    #[serial]
+    fn settle_parent_exit_follows_the_config_for_a_session_without_its_own_setting() {
+        let cache = CacheDirGuard::new("child-sessions-settle-config-declined");
+        let uid = Uuid::new_v4();
+        let root = ChildSessionRoot::Uid(uid);
+        let mut record = fixture_root();
+        record.parent_paths = vec![fs::canonicalize(parent_file(&cache, "kept.yaml")).unwrap()];
+        root.ensure_dir(&record).unwrap();
+        write_child(&root, "sess_old_0123456789ab", -10);
+        let mut session = Session::default();
+        session.set_uid(Some(uid));
+        assert_eq!(session.save_session(), None);
+
+        settle_parent_exit(&root, Some(&session), None);
+        assert!(root.dir().is_dir());
+
+        settle_parent_exit(&root, Some(&session), Some(false));
         assert!(!root.dir().exists());
     }
 
@@ -2864,7 +2890,7 @@ updated_at: 2026-01-02T03:04:05Z
         session.set_uid(Some(Uuid::new_v4()));
         session.set_save_session(Some(false));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
         assert!(root.dir().is_dir());
         assert!(child_present(&root, "sess_old_0123456789ab"));
@@ -2883,7 +2909,7 @@ updated_at: 2026-01-02T03:04:05Z
         let mut session = Session::default();
         session.set_save_session(Some(true));
 
-        settle_parent_exit(&root, Some(&session));
+        settle_parent_exit(&root, Some(&session), None);
 
         assert!(child_present(&root, "sess_old_0123456789ab"));
         assert!(!child_present(&root, "sess_new_0123456789ab"));
@@ -3801,7 +3827,7 @@ updated_at: 2026-01-02T03:04:05Z
         fs::create_dir_all(sessions_root()).unwrap();
         fs::write(root.dir(), "in the way\n").unwrap();
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
 
         assert_eq!(fs::read_to_string(root.dir()).unwrap(), "in the way\n");
         let dir_text = root.dir().display().to_string();
@@ -3994,7 +4020,7 @@ updated_at: 2026-01-02T03:04:05Z
         root.ensure_dir(&record).unwrap();
         let held = hold_root_lock(&root);
 
-        with_short_root_lock_wait(|| settle_parent_exit(&root, None));
+        with_short_root_lock_wait(|| settle_parent_exit(&root, None, None));
 
         assert!(root.dir().is_dir());
         assert!(
@@ -4007,7 +4033,7 @@ updated_at: 2026-01-02T03:04:05Z
             warn_snapshot()
         );
         drop(held);
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         assert!(!root.dir().exists());
     }
 
@@ -4022,7 +4048,7 @@ updated_at: 2026-01-02T03:04:05Z
         let root = ChildSessionRoot::Uid(uid);
         let parent = uid_yaml(&cache, "parent.yaml", uid);
 
-        settle_parent_exit(&root, None);
+        settle_parent_exit(&root, None, None);
         unlink_parent_yaml(&parent).unwrap();
 
         assert!(!parent.exists());
@@ -4060,7 +4086,7 @@ updated_at: 2026-01-02T03:04:05Z
         let proc_dir = ChildSessionRoot::from_stamp(dead).dir();
         fs::create_dir_all(&proc_dir).unwrap();
 
-        settle_parent_exit(&settled, None);
+        settle_parent_exit(&settled, None, None);
         unlink_parent_yaml(&parent).unwrap();
         sweep_orphans();
 

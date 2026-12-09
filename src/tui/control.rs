@@ -483,19 +483,15 @@ impl App {
         result: Result<CommandOutput, String>,
     ) {
         let mut cell = Cell::command(line);
-        let error = match result {
-            Ok(output) => {
-                let text = match output {
-                    CommandOutput::Text(text) => text,
-                    CommandOutput::Deferred => format!("{line} applies from the next turn\n"),
-                };
-                if let Cell::Command { output, .. } = &mut cell {
-                    *output = text;
-                }
-                None
-            }
-            Err(error) => Some(error),
+        let (text, error) = match result {
+            Ok(CommandOutput::Text(text)) => (text, None),
+            Ok(CommandOutput::Deferred) => (format!("{line} applies from the next turn\n"), None),
+            Ok(CommandOutput::Failed { text, error }) => (text, Some(error)),
+            Err(error) => (String::new(), Some(error)),
         };
+        if let Cell::Command { output, .. } = &mut cell {
+            *output = text;
+        }
         self.transcript.cut_stream();
         self.transcript.push(cell);
         if let Some(error) = error {

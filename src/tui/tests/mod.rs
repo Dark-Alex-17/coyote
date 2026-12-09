@@ -5292,6 +5292,39 @@ fn up_and_down_on_a_single_line_walk_the_history_around_the_draft() {
     assert_eq!(harness.app.composer_text(), "second");
 }
 
+/// A recalled multi-line entry is walked through a line at a time: Up
+/// from its end climbs to its top line before stepping older, and Down
+/// back into it lands on that top line and descends before stepping
+/// newer, to the draft.
+#[test]
+fn up_and_down_walk_through_a_multi_line_entry_before_leaving_it() {
+    let mut harness = Harness::standalone(80, 24);
+    for line in ["first", "two\nlines"] {
+        harness.app.history.push(line);
+    }
+    harness.type_text("draft");
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "two\nlines", "Up moved a line");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "first");
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.press(KeyCode::Down);
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Down moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.composer_text(), "draft");
+}
+
 /// A recalled command line is not an edit: the palette stays shut so
 /// Up keeps walking instead of moving a highlight, and the first real
 /// edit brings the palette back.

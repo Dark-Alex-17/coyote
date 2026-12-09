@@ -60,6 +60,10 @@ pub struct Input {
     /// role branch (`with_session` false), and callers keep it to user and assistant
     /// turns.
     history: Vec<Message>,
+    /// Requests the extended prompt-cache TTL. True for any input seated on a
+    /// session, root or spawned child, whose turns can sit more than five
+    /// minutes apart waiting on a human, tools or other agents; `long_lived()`
+    /// sets it for other multi-turn callers. One-shots keep the default TTL.
     long_lived: bool,
     chart_hint: bool,
 }
@@ -71,7 +75,6 @@ impl Input {
         let text = strip_image_slots(text);
         let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
-        let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
         Ok(Self {
             app_config: Arc::clone(&ctx.app.config),
@@ -94,7 +97,7 @@ impl Input {
             with_session,
             with_agent,
             history: Vec::new(),
-            long_lived,
+            long_lived: with_session,
             chart_hint,
         })
     }
@@ -110,6 +113,13 @@ impl Input {
         let mut input = Self::from_str(ctx, text, Some(role))?;
         input.history = history;
         Ok(input)
+    }
+
+    /// Requests the extended prompt-cache TTL for a multi-turn conversation
+    /// kept outside a session, such as a graph llm node's tool loop.
+    pub fn long_lived(mut self) -> Self {
+        self.long_lived = true;
+        self
     }
 
     /// Like `from_str` with an explicit role, except the input stays attached
@@ -145,7 +155,7 @@ impl Input {
             with_session,
             with_agent: ctx.agent.is_some(),
             history: Vec::new(),
-            long_lived: is_long_lived(ctx, with_session),
+            long_lived: with_session,
             chart_hint: chart_hint(ctx),
         })
     }
@@ -263,7 +273,6 @@ impl Input {
         }
         let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
-        let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
         Ok(Self {
             app_config: Arc::clone(&ctx.app.config),
@@ -286,7 +295,7 @@ impl Input {
             with_session,
             with_agent,
             history: Vec::new(),
-            long_lived,
+            long_lived: with_session,
             chart_hint,
         })
     }
@@ -789,13 +798,6 @@ fn resolve_role(ctx: &RequestContext, role: Option<Role>) -> Result<(Role, bool,
             ctx.agent.is_some(),
         )),
     }
-}
-
-/// A root context seated on a session is paced by a human, so its turns are
-/// often more than five minutes apart. Spawned children and detached
-/// one-shots run back to back and keep the provider's default cache TTL.
-fn is_long_lived(ctx: &RequestContext, with_session: bool) -> bool {
-    ctx.self_agent_id.is_none() && with_session
 }
 
 /// Only the root conversation, whose replies the transcript draws, gets the
@@ -1698,20 +1700,45 @@ mod tests {
         assert_eq!(prompt_cache_ttl_of(&detached), None);
     }
 
-    #[test]
-    fn spawned_child_turn_keeps_the_default_prompt_cache_ttl() {
-        let parent = create_test_ctx();
+    fn session_seated_child_of(parent: &RequestContext) -> RequestContext {
         let mut child = RequestContext::new_for_child(
             Arc::clone(&parent.app),
-            &parent,
+            parent,
             1,
             Arc::new(crate::supervisor::mailbox::Inbox::new()),
             "agent_test_1".to_string(),
         );
         child.session = Some(Session::default());
+        child
+    }
+
+    #[test]
+    fn spawned_child_session_turn_requests_the_extended_prompt_cache_ttl() {
+        let child = session_seated_child_of(&create_test_ctx());
         let input = Input::from_str(&child, "test", None).unwrap();
         assert!(input.with_session());
-        assert_eq!(prompt_cache_ttl_of(&input), None);
+        assert_eq!(prompt_cache_ttl_of(&input).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn explicit_role_input_requests_the_extended_ttl_only_when_marked_long_lived() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let one_shot = Input::from_str(&ctx, "test", Some(Role::new("r", "p"))).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&one_shot), None);
+
+        let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
+            .unwrap()
+            .long_lived();
+        assert_eq!(prompt_cache_ttl_of(&marked).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn detached_text_keeps_the_default_prompt_cache_ttl() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let detached = Input::detached_text(&ctx, "test");
+        assert_eq!(prompt_cache_ttl_of(&detached), None);
     }
 
     #[test]
@@ -1725,6 +1752,15 @@ mod tests {
         ctx.session = Some(Session::default());
         let input = Input::from_str(&ctx, "test", None).unwrap();
         assert_eq!(prompt_cache_ttl_of(&input), None);
+
+        let child = session_seated_child_of(&ctx);
+        let child_input = Input::from_str(&child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&child_input), None);
+
+        let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
+            .unwrap()
+            .long_lived();
+        assert_eq!(prompt_cache_ttl_of(&marked), None);
     }
 
     fn structured_spec() -> StructuredOutputSpec {
