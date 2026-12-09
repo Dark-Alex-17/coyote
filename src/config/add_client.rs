@@ -151,7 +151,7 @@ pub(crate) async fn add_client_interactive(
             Err(err) if err.downcast_ref::<ChooseAnotherName>().is_some() => continue,
             Err(err) => {
                 return Err(err.context(
-                    "No client added. The vault may already hold this client's secret; \
+                    "No client added. If a secret was already saved to the vault, \
                      running the add again will offer to reuse it",
                 ));
             }
@@ -946,7 +946,7 @@ mod tests {
 
         assert_eq!(
             err.to_string(),
-            "No client added. The vault may already hold this client's secret; \
+            "No client added. If a secret was already saved to the vault, \
              running the add again will offer to reuse it"
         );
         assert_eq!(

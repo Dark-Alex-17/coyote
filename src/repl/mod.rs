@@ -9427,6 +9427,28 @@ local_hello() {\n\
         assert!(!guard.path.join("config.yaml").exists());
     }
 
+    /// The usage line goes through `println!`, which the test harness
+    /// captures before it reaches fd 1, so only its side effects are checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_without_exactly_add_only_prints_the_usage() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-usage");
+        let store = crate::testing::TempLocalVault::new("repl-client-usage");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        for line in [".client", ".client foo", ".client add extra"] {
+            repl_command(&mut ctx, line).await.unwrap();
+        }
+        assert!(prompter.requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
     #[test]
     fn parse_repl_install_routes_categories_to_builtins() {
         assert_eq!(

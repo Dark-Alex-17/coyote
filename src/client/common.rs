@@ -748,23 +748,33 @@ async fn openai_compatible_client_config_with(
             .replace('-', "_");
         let placeholder = format!("{{{{{key_name}}}}}");
         // The key is optional, so a vault that cannot list (sandbox, remote
-        // backend down) must not stop setup of a keyless server.
-        let existing: HashSet<String> = vault
-            .list_secrets(false)
-            .map(|names| names.into_iter().collect())
-            .unwrap_or_default();
-        let reused = reuse_listed_secrets(
-            &existing,
-            std::slice::from_ref(&key_name),
-            name_asked,
-            prompter,
-        )?;
+        // backend down) must not stop setup of a keyless server. A typed key
+        // is refused instead, since storing it could overwrite a secret the
+        // listing would have offered for reuse.
+        let listing = vault.list_secrets(false);
+        let reused = match &listing {
+            Ok(names) => {
+                let existing: HashSet<String> = names.iter().cloned().collect();
+                reuse_listed_secrets(
+                    &existing,
+                    std::slice::from_ref(&key_name),
+                    name_asked,
+                    prompter,
+                )?
+            }
+            Err(_) => HashSet::new(),
+        };
         if reused.contains(&key_name) {
             api_key = Some(vault.get_secret(&key_name, false)?);
             config["api_key"] = placeholder.into();
         } else {
             let value = prompt::sensitive_input(prompter, "API Key (optional):")?;
             if !value.is_empty() {
+                listing.with_context(|| {
+                    format!(
+                        "{key_name} was not stored: the vault could not be checked for an existing secret"
+                    )
+                })?;
                 vault.set_secret_value(&key_name, &value)?;
                 config["api_key"] = placeholder.into();
                 api_key = Some(value);
@@ -4412,6 +4422,40 @@ mod tests {
                 "models": [{ "name": "llama3.3" }],
             }])
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_typed_key_is_refused_when_the_vault_cannot_list() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let vault = {
+            let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+            Vault::init_lenient(&crate::config::AppConfig::default())
+        };
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-typed".to_string()),
+        ]);
+
+        let err = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "LAB_BOX_API_KEY was not stored: the vault could not be checked for an existing secret"
+        );
+        assert_eq!(questions(&prompter).len(), 2);
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert!(vault.get_secret("LAB_BOX_API_KEY", false).is_err());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

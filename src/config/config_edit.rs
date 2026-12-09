@@ -439,6 +439,32 @@ mod tests {
     }
 
     #[test]
+    fn add_to_rendered_template_changes_only_the_model_value_and_the_new_item() {
+        let src = rendered_template();
+        let client = new_client();
+        let edited = append_client(&src, &client).unwrap();
+        let edited = set_default_model(&edited, "groq:mixtral-8x7b").unwrap();
+
+        let old_line = "\nmodel: openai:gpt-4o\n";
+        assert_eq!(src.matches(old_line).count(), 1);
+        let mut expected = src.replacen(old_line, "\nmodel: groq:mixtral-8x7b\n", 1);
+        expected.push_str(
+            "\
+- type: openai-compatible
+  name: groq
+  api_base: https://api.groq.com/openai/v1
+  api_key: '{{GROQ_API_KEY}}'
+  models:
+  - name: llama-3.3-70b
+    max_input_tokens: 128000
+  - name: mixtral-8x7b
+",
+        );
+        assert_eq!(edited, expected);
+        verify_edit(&src, &edited, Some(&client), Some("groq:mixtral-8x7b")).unwrap();
+    }
+
+    #[test]
     fn verify_edit_accepts_a_model_only_edit() {
         let src = rendered_template();
         let edited = set_default_model(&src, "groq:mixtral-8x7b").unwrap();
