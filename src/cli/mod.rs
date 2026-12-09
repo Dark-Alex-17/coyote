@@ -3,7 +3,8 @@ pub mod json_output;
 
 use crate::cli::completer::{
     ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
-    model_completer, rag_completer, role_completer, secrets_completer, session_completer,
+    model_completer, oauth_client_completer, rag_completer, role_completer, secrets_completer,
+    session_completer,
 };
 use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
@@ -336,7 +337,8 @@ pub struct Cli {
         long,
         exclusive = true,
         value_name = "CLIENT_NAME",
-        help_heading = "Authentication"
+        help_heading = "Authentication",
+        add = ArgValueCompleter::new(oauth_client_completer)
     )]
     pub authenticate: Option<Option<String>>,
     /// Authenticate with an OAuth-protected remote MCP server (e.g., --auth-mcp server_name)

@@ -7116,6 +7116,9 @@ impl RequestContext {
                     }
                 }
                 ".rag" => super::map_completion_values(paths::list_rags()),
+                ".authenticate" => super::map_completion_values(
+                    crate::client::oauth::list_oauth_capable_clients(&app.clients),
+                ),
                 ".agent" => list_agents_for_humans()
                     .into_iter()
                     .map(|listing| {
@@ -16915,6 +16918,30 @@ mod tests {
             help.as_deref().is_some_and(|h| h.contains("(built-in)")),
             "got: {help:?}"
         );
+    }
+
+    #[test]
+    fn repl_complete_authenticate_offers_only_the_oauth_clients() {
+        let mut ctx = create_test_ctx();
+        let clients = ["work", "keyed", "home"].map(|name| {
+            let auth = if name == "keyed" { "" } else { "auth: oauth\n" };
+            serde_yaml::from_str(&format!("type: claude\nname: {name}\n{auth}")).unwrap()
+        });
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                clients: clients.to_vec(),
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+
+        let names: Vec<String> = ctx
+            .repl_complete(".authenticate", &[""], "")
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+
+        assert_eq!(names, ["work", "home"]);
     }
 
     #[test]

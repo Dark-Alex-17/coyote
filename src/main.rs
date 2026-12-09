@@ -1111,8 +1111,8 @@ fn init_console_logger(
 /// OAuth-capable one, or a pick between several. The pick, and the
 /// no-terminal refusal naming `--authenticate <CLIENT_NAME>` as its
 /// remedy, is reached from the CLI alone: the REPL's `.authenticate`
-/// always names the current model's client, so under it `explicit` is
-/// never `None`.
+/// names either the client it was given or the current model's, so under
+/// it `explicit` is never `None`.
 fn resolve_oauth_client(
     explicit: Option<&str>,
     clients: &[ClientConfig],

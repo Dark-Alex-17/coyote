@@ -123,6 +123,7 @@ pub(crate) const SET_USAGE: &str = "Usage: .set <key> <value>...";
 /// already shows the session's history.
 pub(crate) const TUI_REDRAW_SESSION_NOTE: &str = "The transcript already shows this session's history: scroll up, or press Ctrl+T for the transcript view.";
 pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
+const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
 
 /// Brackets one user-visible turn at an outer boundary (`ask`,
 /// `start_directive`, `shell_execute`): `enter` fires `turn.started`, and
@@ -210,7 +211,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 79]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".authenticate",
-            "Authenticate the current model client via OAuth (if configured)",
+            "Authenticate a client via OAuth: the current model's, or the one named",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -1087,18 +1088,27 @@ async fn dispatch_repl_line(
                 None => println!("{}", ctx.render_hints("Usage: .model <name>")),
             },
             ".authenticate" => {
-                let current_model = ctx.current_model().clone();
-                let app = Arc::clone(&ctx.app.config);
-                let client = init_client(&app, current_model)?;
-                if !client.supports_oauth() {
-                    bail!(
-                        "Client '{}' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)",
-                        client.name()
-                    );
+                let mut words = args.unwrap_or_default().split_whitespace();
+                let named = words.next();
+                if words.next().is_some() {
+                    bail!("{}", ctx.render_hints(AUTHENTICATE_USAGE));
                 }
                 let clients = ctx.app.config.clients.clone();
-                let (client_name, provider) =
-                    resolve_oauth_client(Some(client.name()), &clients, ctx.prompter.as_ref())?;
+                let (client_name, provider) = match named {
+                    Some(name) => resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?,
+                    None => {
+                        let current_model = ctx.current_model().clone();
+                        let app = Arc::clone(&ctx.app.config);
+                        let client = init_client(&app, current_model)?;
+                        if !client.supports_oauth() {
+                            bail!(
+                                "Client '{}' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)",
+                                client.name()
+                            );
+                        }
+                        resolve_oauth_client(Some(client.name()), &clients, ctx.prompter.as_ref())?
+                    }
+                };
                 oauth::run_oauth_flow(
                     &*provider,
                     &client_name,
@@ -10438,6 +10448,79 @@ local_hello() {\n\
             err.to_string(),
             "The input prompt needs a human and none is attached to this run; \
              run it without --headless or --acp-server"
+        );
+    }
+
+    fn ctx_with_claude_clients(clients: &str) -> RequestContext {
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| {
+            config.clients = serde_yaml::from_str(clients).unwrap();
+        });
+        ctx
+    }
+
+    /// A named client is signed in even when the current model belongs to
+    /// another one. The paste flow's terminal check names the client it
+    /// was started for, and stops before any URL or browser.
+    #[test]
+    #[serial]
+    fn authenticate_with_a_name_runs_the_flow_for_that_client() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _no_tty = crate::config::conflict::prompt_script::install_non_interactive();
+        let mut ctx = ctx_with_claude_clients(
+            "- type: claude\n  name: work\n  auth: oauth\n- type: claude\n  name: home\n  auth: oauth\n",
+        );
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+        assert_ne!(ctx.current_model().client_name(), "home");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate  home ")).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to sign in to 'home' with OAuth non-interactively. Re-run in a terminal."
+        );
+        assert!(prompter.requests().is_empty());
+    }
+
+    #[test]
+    fn authenticate_rejects_a_client_without_oauth_or_unknown() {
+        let mut ctx = ctx_with_claude_clients("- type: claude\n  name: keyed\n");
+
+        for name in ["keyed", "nosuch"] {
+            let err =
+                run_async(repl_command(&mut ctx, &format!(".authenticate {name}"))).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("Client '{name}' not found or doesn't support OAuth")
+            );
+        }
+    }
+
+    #[test]
+    fn authenticate_with_a_second_word_is_refused_with_the_usage() {
+        let mut ctx = ctx_with_claude_clients("- type: claude\n  name: work\n  auth: oauth\n");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate work extra")).unwrap_err();
+
+        assert_eq!(err.to_string(), ctx.render_hints(AUTHENTICATE_USAGE));
+        assert!(err.to_string().starts_with("Usage: "), "{err}");
+    }
+
+    #[test]
+    fn authenticate_without_a_name_still_checks_the_current_models_client() {
+        let mut ctx = ctx_with_claude_clients(
+            "- type: claude\n  name: work\n  auth: oauth\n- type: claude\n  name: keyed\n  api_key: sk-test\n",
+        );
+        ctx.model = Model::new("keyed", "claude-test");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate")).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Client 'keyed' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)"
         );
     }
 
