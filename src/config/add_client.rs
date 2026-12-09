@@ -3,7 +3,7 @@
 
 use super::{AppConfig, Config, config_edit, create_config_file};
 use crate::client::{
-    ALL_PROVIDER_MODELS, ChooseAnotherName, NameCheck, OPENAI_COMPATIBLE_PROVIDERS,
+    ALL_PROVIDER_MODELS, ChooseAnotherName, ClientConfig, NameCheck, OPENAI_COMPATIBLE_PROVIDERS,
     OpenAICompatibleClient, create_client_config, list_client_types, oauth, validate_client_name,
 };
 use crate::prompt::{self, Prompter, require_human};
@@ -16,7 +16,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-const SANDBOX_REFUSAL: &str = "Adding a client is not supported inside a sandbox; \
+pub(crate) const SANDBOX_REFUSAL: &str = "Adding a client is not supported inside a sandbox; \
      add it on the host, then re-create the sandbox";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,16 +26,16 @@ pub(crate) struct AddedClient {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AddClientDispatch {
+pub(crate) enum AddClientDispatch {
     Refuse,
     FirstRun,
     AddClient,
 }
 
-/// What `--add-client` does, decided before any config is loaded: loading
-/// a missing config runs the first-run wizard, and inside a sandbox that is
-/// the sandbox wizard, which must never be reached from here.
-fn add_client_dispatch(config_path: &Path) -> AddClientDispatch {
+/// What `--add-client` and `.client add` do, decided before any config is
+/// loaded: loading a missing config runs the first-run wizard, and inside a
+/// sandbox that is the sandbox wizard, which must never be reached from here.
+pub(crate) fn add_client_dispatch(config_path: &Path) -> AddClientDispatch {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         AddClientDispatch::Refuse
     } else if !config_path.exists() {
@@ -61,13 +61,8 @@ pub(crate) async fn add_client_cli(
             let cfg = Config::load_with_interpolation(true, false).await?;
             let app_config = AppConfig::from_config_lenient(cfg)?;
             let vault = Vault::init(&app_config)?;
-            let fallback_names: Vec<String> = app_config
-                .clients
-                .iter()
-                .map(|client| oauth::client_config_info(client).0.to_string())
-                .collect();
             let added =
-                add_client_interactive(config_path, &vault, prompter, &fallback_names, notice)
+                add_client_interactive(config_path, &vault, prompter, &app_config.clients, notice)
                     .await?;
             notice(&added_client_message(&added, config_path));
             Ok(())
@@ -89,15 +84,15 @@ pub(crate) fn added_client_message(added: &AddedClient, config_path: &Path) -> S
 }
 
 /// Asks for a provider, a client name and the provider's settings, then
-/// appends the client to `config_path`. `fallback_names` are the clients
-/// already loaded in memory; they stand in for the names on disk only when
+/// appends the client to `config_path`. `loaded` are the clients already
+/// loaded in memory; their names stand in for the names on disk only when
 /// the file cannot be parsed, in which case nothing is written and the
 /// entry goes to `notice` for the user to paste in.
 pub(crate) async fn add_client_interactive(
     config_path: &Path,
     vault: &Vault,
     prompter: &dyn Prompter,
-    fallback_names: &[String],
+    loaded: &[ClientConfig],
     notice: &mut (dyn FnMut(&str) + Send),
 ) -> Result<AddedClient> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
@@ -116,7 +111,7 @@ pub(crate) async fn add_client_interactive(
                  The new client entry will be printed for you to paste in.",
                 config_path.display()
             ));
-            (fallback_names.to_vec(), Some(err))
+            (loaded_client_names(loaded), Some(err))
         }
     };
 
@@ -178,6 +173,13 @@ pub(crate) async fn add_client_interactive(
         name,
         default_model_id,
     })
+}
+
+fn loaded_client_names(clients: &[ClientConfig]) -> Vec<String> {
+    clients
+        .iter()
+        .map(|client| oauth::client_config_info(client).0.to_string())
+        .collect()
 }
 
 /// An empty answer names the client after the provider. That name is still
@@ -245,10 +247,8 @@ fn single_client(clients: Value) -> Result<Value> {
 }
 
 fn client_name(client: &Value) -> Result<String> {
-    client
-        .get("name")
-        .or_else(|| client.get("type"))
-        .and_then(Value::as_str)
+    let entry = serde_yaml::to_value(client)?;
+    config_edit::entry_name(&entry)
         .map(str::to_string)
         .ok_or_else(|| anyhow!("the new client has neither a name nor a type"))
 }
@@ -617,14 +617,13 @@ mod tests {
             PromptAnswer::Confirmed(true),
         ]);
         let mut notices = Vec::new();
+        let loaded: ClientConfig =
+            serde_json::from_value(json!({ "type": "openai-compatible", "name": "lab_box" }))
+                .unwrap();
 
-        let err = add_client_interactive(
-            &path,
-            &store.vault,
-            &prompter,
-            &["lab_box".to_string()],
-            &mut |line| notices.push(line.to_string()),
-        )
+        let err = add_client_interactive(&path, &store.vault, &prompter, &[loaded], &mut |line| {
+            notices.push(line.to_string())
+        })
         .await
         .unwrap_err();
 

@@ -546,10 +546,13 @@ pub(crate) fn input(
     text_input(prompter, question, default, help, false)
 }
 
-/// [`input`] for a value that must not be published, such as a secret
-/// the human types in the clear.
-pub(crate) fn sensitive_input(prompter: &dyn Prompter, question: &str) -> Result<String> {
-    text_input(prompter, question, None, None, true)
+/// A secret typed behind a mask, which may be left empty.
+pub(crate) fn password(prompter: &dyn Prompter, question: &str) -> Result<String> {
+    ask(
+        prompter,
+        PromptRequest::new(PromptAction::Password, question, Origin::detached()),
+    )?
+    .into_text()
 }
 
 fn text_input(

@@ -176,6 +176,16 @@ fn staging_path(path: &Path, file_name: &str, counter: u64) -> PathBuf {
 }
 
 pub(crate) fn write_file_atomic(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
+    write_file_atomic_with(path, content, mode, &TMP_COUNTER)
+}
+
+/// [`write_file_atomic`] taking its staging names from `counter`.
+fn write_file_atomic_with(
+    path: &Path,
+    content: &str,
+    mode: Option<u32>,
+    counter: &AtomicU64,
+) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
@@ -194,7 +204,7 @@ pub(crate) fn write_file_atomic(path: &Path, content: &str, mode: Option<u32>) -
         .ok_or_else(|| anyhow!("Unable to extract file name from path: {}", path.display()))?;
     let mut attempt = 1;
     let (tmp, file) = loop {
-        let tmp = staging_path(path, file_name, TMP_COUNTER.fetch_add(1, Ordering::Relaxed));
+        let tmp = staging_path(path, file_name, counter.fetch_add(1, Ordering::Relaxed));
         match create_staging_file(&tmp, mode) {
             Ok(file) => break (tmp, file),
             Err(err)
@@ -6568,18 +6578,17 @@ mod tests {
         let dir = temp_file("-atomic-stale-staging-", "");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.yaml");
-        // Other tests advance the shared counter concurrently, so cover several
-        // upcoming names; any that stay unused still leave the write valid.
-        let next = TMP_COUNTER.load(Ordering::Relaxed);
-        let stale: Vec<PathBuf> = (next..next + 4)
+        let stale: Vec<PathBuf> = (0..STAGING_ATTEMPTS as u64 - 1)
             .map(|counter| staging_path(&path, "config.yaml", counter))
             .collect();
         for name in &stale {
             fs::write(name, "stale").unwrap();
         }
+        let counter = AtomicU64::new(0);
 
-        write_file_atomic(&path, "model: x\n", Some(0o600)).unwrap();
+        write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "model: x\n");
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
         for name in &stale {
             assert_eq!(fs::read_to_string(name).unwrap(), "stale");
             fs::remove_file(name).unwrap();
@@ -6589,6 +6598,28 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(entries, vec![OsStr::new("config.yaml").to_os_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_fails_when_every_staging_name_is_taken() {
+        let dir = temp_file("-atomic-staging-exhausted-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        for counter in 0..STAGING_ATTEMPTS as u64 {
+            fs::write(staging_path(&path, "config.yaml", counter), "stale").unwrap();
+        }
+        let counter = AtomicU64::new(0);
+
+        let err = write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
+        assert!(!path.exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }

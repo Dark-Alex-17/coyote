@@ -135,21 +135,24 @@ pub(crate) fn verify_edit(
     Ok(())
 }
 
-/// Names of the clients already configured in the config text `src`: each
-/// entry's `name`, or its `type` when it has none.
+/// Names of the clients already configured in the config text `src`, as
+/// [`entry_name`] gives them.
 pub(crate) fn client_names_from_str(src: &str) -> Result<Vec<String>> {
     let view = ConfigView::parse(src)?;
     Ok(view
         .clients()
         .iter()
-        .filter_map(|client| {
-            client
-                .get("name")
-                .or_else(|| client.get("type"))
-                .and_then(serde_yaml::Value::as_str)
-                .map(str::to_string)
-        })
+        .filter_map(entry_name)
+        .map(str::to_string)
         .collect())
+}
+
+/// A client entry's name: its `name`, or its `type` when it has none.
+pub(crate) fn entry_name(entry: &serde_yaml::Value) -> Option<&str> {
+    entry
+        .get("name")
+        .or_else(|| entry.get("type"))
+        .and_then(serde_yaml::Value::as_str)
 }
 
 /// Writes `content` over the file `path` resolves to, keeping `original`, the

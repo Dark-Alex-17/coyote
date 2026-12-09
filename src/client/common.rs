@@ -743,9 +743,7 @@ async fn openai_compatible_client_config_with(
     if use_oauth {
         config["auth"] = "oauth".into();
     } else {
-        let key_name = format!("{name}_API_KEY")
-            .to_ascii_uppercase()
-            .replace('-', "_");
+        let key_name = openai_compatible_key_name(&name);
         let placeholder = format!("{{{{{key_name}}}}}");
         // The key is optional, so a vault that cannot list (sandbox, remote
         // backend down) must not stop setup of a keyless server. A typed key
@@ -768,7 +766,7 @@ async fn openai_compatible_client_config_with(
             api_key = Some(vault.get_secret(&key_name, false)?);
             config["api_key"] = placeholder.into();
         } else {
-            let value = prompt::sensitive_input(prompter, "API Key (optional):")?;
+            let value = prompt::password(prompter, "API Key (optional):")?;
             if !value.is_empty() {
                 listing.with_context(|| {
                     format!(
@@ -795,8 +793,17 @@ async fn openai_compatible_client_config_with(
     Ok(Some((model, clients)))
 }
 
+/// The name an OpenAI-compatible client's API key goes by, both as the
+/// vault secret and as the environment variable read in its place.
+fn openai_compatible_key_name(name: &str) -> String {
+    format!("{name}_API_KEY")
+        .to_ascii_uppercase()
+        .replace('-', "_")
+}
+
 /// The generic provider's name: spaces become '-', and anything else
 /// outside `[A-Za-z0-9_-]`, or refused by `name_check`, is asked again.
+/// Surrounding whitespace is dropped first.
 fn prompt_provider_name(
     prompter: &dyn Prompter,
     name_check: Option<NameCheck<'_>>,
@@ -804,7 +811,9 @@ fn prompt_provider_name(
     let label = "Provider Name (required):";
     let mut question = label.to_string();
     loop {
-        let name = prompt::required_input(prompter, &question, None, None)?.replace(' ', "-");
+        let name = prompt::required_input(prompter, &question, None, None)?
+            .trim()
+            .replace(' ', "-");
         let refusal = match validate_client_name(&name) {
             Ok(()) => name_check.and_then(|check| check(&name)),
             Err(err) => Some(err.to_string()),
@@ -1432,10 +1441,9 @@ async fn set_client_models_config_with(
             .as_str()
             .map(|v| v == OpenAICompatibleClient::NAME),
         client_config["api_base"].as_str(),
-        api_key.map(str::to_string).or_else(|| {
-            let env_name = format!("{name}_api_key").to_ascii_uppercase();
-            std::env::var(&env_name).ok()
-        }),
+        api_key
+            .map(str::to_string)
+            .or_else(|| std::env::var(openai_compatible_key_name(name)).ok()),
     ) {
         match abortable_run_with_spinner(
             fetcher(api_base, api_key.as_deref()),
@@ -4001,7 +4009,7 @@ mod tests {
             [
                 ("input", "Provider Name (required):".to_string()),
                 ("input", "API Base (required):".to_string()),
-                ("input", "API Key (optional):".to_string()),
+                ("password", "API Key (optional):".to_string()),
                 ("input", "LLMs to add (required):".to_string()),
                 ("select", "Default Model (required):".to_string()),
             ]
@@ -4011,7 +4019,6 @@ mod tests {
             requests[1].help.as_deref(),
             Some("e.g. http(s)://{API_ADDR}/v1")
         );
-        assert!(requests[2].sensitive);
         let models_help = requests[3].help.as_deref().unwrap();
         assert!(
             models_help.starts_with("Fetch models failed: ")
@@ -4528,5 +4535,40 @@ mod tests {
             ]
         );
         assert_eq!(model_id, "my-box:llama3.3");
+    }
+
+    #[test]
+    fn the_generic_provider_name_is_trimmed_before_spaces_become_dashes() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text("  my lab ".to_string())]);
+
+        assert_eq!(prompt_provider_name(&prompter, None).unwrap(), "my-lab");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_falls_back_to_the_env_var_named_like_the_vault_key() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _key = crate::testing::EnvVarGuard::set("LAB_BOX_API_KEY", "sk-env");
+        let store = TempLocalVault::new("wizard-env-key");
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-env".to_string())));
     }
 }

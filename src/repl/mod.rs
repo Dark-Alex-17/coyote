@@ -19,7 +19,10 @@ use crate::client::{
     Client, Message, MessageRole, Model, call_chat_completions, call_chat_completions_streaming,
     call_chat_completions_streaming_quiet, init_client, oauth,
 };
-use crate::config::add_client::{add_client_interactive, added_client_message};
+use crate::config::add_client::{
+    AddClientDispatch, SANDBOX_REFUSAL, add_client_dispatch, add_client_interactive,
+    added_client_message,
+};
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, Input, LastMessage, MacroState,
     RequestContext, SessionScope, StateFlags, flatten_prompt_messages, macro_execute,
@@ -2411,26 +2414,21 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
 /// picked up on the next start.
 async fn add_client(ctx: &RequestContext, notice: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
     let config_path = paths::config_file();
-    // Creating the file is the first-run wizard, which draws straight on
-    // the terminal, so it is left to the CLI.
-    if !config_path.exists() {
-        bail!(
+    match add_client_dispatch(&config_path) {
+        AddClientDispatch::Refuse => bail!(SANDBOX_REFUSAL),
+        // Creating the file is the first-run wizard, which draws straight on
+        // the terminal, so it is left to the CLI.
+        AddClientDispatch::FirstRun => bail!(
             "There is no config file at {}; run `coyote --add-client` to create one",
             config_path.display()
-        );
+        ),
+        AddClientDispatch::AddClient => {}
     }
-    let fallback_names: Vec<String> = ctx
-        .app
-        .config
-        .clients
-        .iter()
-        .map(|client| oauth::client_config_info(client).0.to_string())
-        .collect();
     let added = add_client_interactive(
         &config_path,
         &ctx.app.vault,
         ctx.prompter.as_ref(),
-        &fallback_names,
+        &ctx.app.config.clients,
         notice,
     )
     .await?;
@@ -9423,6 +9421,24 @@ local_hello() {\n\
                 guard.path.join("config.yaml").display()
             )
         );
+        assert!(prompter.requests().is_empty());
+        assert!(!guard.path.join("config.yaml").exists());
+    }
+
+    /// Inside a sandbox the refusal comes first, even with no config file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_in_a_sandbox_refuses_before_checking_for_the_file() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-sandbox");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-sandbox");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client add").await.unwrap_err();
+
+        assert_eq!(err.to_string(), SANDBOX_REFUSAL);
         assert!(prompter.requests().is_empty());
         assert!(!guard.path.join("config.yaml").exists());
     }

@@ -312,7 +312,7 @@ pub struct Cli {
     #[arg(long, requires = "update", help_heading = "Installation & Updates")]
     pub force: bool,
     /// Add a model provider client to config.yaml interactively (`.client add` in the REPL does the same); a config.yaml that fails to load must be fixed first
-    #[arg(long, exclusive = true, help_heading = "Vault & Secrets")]
+    #[arg(long, exclusive = true, help_heading = "Configuration")]
     pub add_client: bool,
 
     /// Add a secret to the Coyote vault
@@ -878,7 +878,7 @@ mod tests {
     }
 
     #[test]
-    fn add_client_help_points_at_the_repl_command() {
+    fn add_client_help_points_at_the_repl_command_under_configuration() {
         use clap::CommandFactory;
 
         let command = Cli::command();
@@ -887,6 +887,7 @@ mod tests {
             .find(|arg| arg.get_id() == "add_client")
             .unwrap();
         assert!(arg.get_help().unwrap().to_string().contains(".client add"));
+        assert_eq!(arg.get_help_heading(), Some("Configuration"));
     }
 
     #[test]
