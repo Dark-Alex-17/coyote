@@ -1529,6 +1529,17 @@ mod tests {
         ])
     }
 
+    #[test]
+    fn a_plan_that_is_not_a_map_or_has_no_title_is_ignored() {
+        let without_plan = StatusCard::from_value(&card_with("about", Value::Nil)).unwrap();
+        for plan in [Value::from("Ship"), Value::from(1), Value::Map(vec![])] {
+            assert_eq!(
+                StatusCard::from_value(&card_with("plan", plan)).unwrap(),
+                without_plan
+            );
+        }
+    }
+
     fn card_with_state(state: Vec<(Value, Value)>) -> Value {
         Value::Map(vec![
             (Value::from("v"), Value::from(1u64)),
