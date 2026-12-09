@@ -5229,9 +5229,26 @@ impl RequestContext {
                 .any(|id| has_layers(id))
     }
 
-    fn mcp_missing_secrets_message(&self, server: &str, secrets: &[String]) -> String {
+    pub(crate) fn mcp_missing_secrets_message(&self, server: &str, secrets: &[String]) -> String {
         self.render_hints(&McpMissingSecrets::new(server, secrets).to_string())
             .into_owned()
+    }
+
+    fn blocked_server_warning_lines(
+        &self,
+        app: &AppConfig,
+        mcp_config: &McpServersConfig,
+        enabled_mcp_servers: &[String],
+    ) -> Vec<String> {
+        blocked_requested_ids(app, mcp_config, enabled_mcp_servers)
+            .into_iter()
+            .map(|(id, secrets)| {
+                format!(
+                    "Warning: {}",
+                    self.mcp_missing_secrets_message(&id, &secrets)
+                )
+            })
+            .collect()
     }
 
     pub fn mcp_servers_listing(&self) -> Option<String> {
@@ -6885,11 +6902,8 @@ impl RequestContext {
             }
 
             if let Some(servers) = &enabled_mcp_servers {
-                for (id, secrets) in blocked_requested_ids(app, mcp_config, servers) {
-                    eprintln!(
-                        "Warning: {}",
-                        self.mcp_missing_secrets_message(&id, &secrets)
-                    );
+                for line in self.blocked_server_warning_lines(app, mcp_config, servers) {
+                    eprintln!("{line}");
                 }
             }
         }
@@ -38376,6 +38390,31 @@ mod tests {
     }
 
     #[test]
+    fn blocked_server_warning_lines_warn_once_per_requested_blocked_server() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let lacks = format!("Warning: {}", lacks_message(&ctx));
+        let twice = format!(
+            "Warning: {}",
+            ctx.mcp_missing_secrets_message("twice", &strings(&["KEY_A", "KEY_B"]))
+        );
+
+        assert_eq!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["gh", "lacks", "all"])),
+            vec![lacks.clone(), twice.clone()]
+        );
+        assert_eq!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["twice"])),
+            vec![twice]
+        );
+        assert!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["gh", "nope"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
     #[serial]
     fn rebuild_tool_scope_with_blocked_servers_succeeds_and_offers_them_no_functions() {
         let _guard = HelperConfigDirGuard::new();
@@ -38385,13 +38424,18 @@ mod tests {
         );
         let app = ctx.app.config.clone();
         assert!(app.mcp_server_support);
+        let requested = strings(&["lacks", "all"]);
+        assert_eq!(
+            ctx.blocked_server_warning_lines(
+                &app,
+                ctx.app.mcp_config.as_ref().unwrap(),
+                &requested
+            ),
+            vec![format!("Warning: {}", lacks_message(&ctx))]
+        );
 
-        run_async(ctx.rebuild_tool_scope(
-            &app,
-            Some(strings(&["lacks", "all"])),
-            utils::create_abort_signal(),
-        ))
-        .unwrap();
+        run_async(ctx.rebuild_tool_scope(&app, Some(requested), utils::create_abort_signal()))
+            .unwrap();
 
         assert!(ctx.tool_scope.mcp_runtime.is_empty());
         let meta: Vec<&str> = ctx

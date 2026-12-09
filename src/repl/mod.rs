@@ -923,59 +923,49 @@ async fn dispatch_repl_line(
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
                                 let server_name = rest;
-                                match mcp_auth_server_spec(ctx, server_name)? {
-                                    spec if !spec.is_remote() => bail!(
+                                let spec = mcp_auth_server_spec(ctx, server_name)?;
+                                if !spec.is_remote() {
+                                    bail!(
                                         "MCP server '{}' uses stdio transport; \
                                          OAuth is only supported for http/sse servers.",
                                         server_name
-                                    ),
-                                    spec => {
-                                        let url = spec
-                                            .url
-                                            .as_deref()
-                                            .expect("validated: remote spec has url");
-                                        let client_id = spec
-                                            .oauth
-                                            .as_ref()
-                                            .and_then(|o| o.client_id.as_deref());
-                                        let callback_port =
-                                            spec.oauth.as_ref().and_then(|o| o.callback_port);
-                                        let redirect_host = spec
-                                            .oauth
-                                            .as_ref()
-                                            .and_then(|o| o.redirect_host.as_deref());
-                                        mcp::oauth::run_mcp_oauth_flow(
-                                            server_name,
-                                            url,
-                                            client_id,
-                                            callback_port,
-                                            redirect_host,
-                                            ctx.prompter.as_ref(),
-                                            &Origin::from(&*ctx),
-                                        )
+                                    );
+                                }
+                                let url = spec
+                                    .url
+                                    .as_deref()
+                                    .expect("validated: remote spec has url");
+                                let client_id =
+                                    spec.oauth.as_ref().and_then(|o| o.client_id.as_deref());
+                                let callback_port =
+                                    spec.oauth.as_ref().and_then(|o| o.callback_port);
+                                let redirect_host =
+                                    spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref());
+                                mcp::oauth::run_mcp_oauth_flow(
+                                    server_name,
+                                    url,
+                                    client_id,
+                                    callback_port,
+                                    redirect_host,
+                                    ctx.prompter.as_ref(),
+                                    &Origin::from(&*ctx),
+                                )
+                                .await?;
+                                println!("Authentication saved.");
+                                if ctx.app.config.mcp_server_support {
+                                    let app = Arc::clone(&ctx.app.config);
+                                    ctx.bootstrap_tools(app.as_ref(), true, abort_signal.clone())
                                         .await?;
-                                        println!("Authentication saved.");
-                                        if ctx.app.config.mcp_server_support {
-                                            let app = Arc::clone(&ctx.app.config);
-                                            ctx.bootstrap_tools(
-                                                app.as_ref(),
-                                                true,
-                                                abort_signal.clone(),
-                                            )
-                                            .await?;
-                                            if ctx.tool_scope.mcp_runtime.get(server_name).is_some()
-                                            {
-                                                println!(
-                                                    "✓ MCP server '{server_name}' started and attached to the current context."
-                                                );
-                                            } else {
-                                                println!(
-                                                    "MCP server '{server_name}' is not enabled in the current context. \
-                                                     Run `{} {server_name}` to attach it.",
-                                                    ctx.render_hints(".mcp enable")
-                                                );
-                                            }
-                                        }
+                                    if ctx.tool_scope.mcp_runtime.get(server_name).is_some() {
+                                        println!(
+                                            "✓ MCP server '{server_name}' started and attached to the current context."
+                                        );
+                                    } else {
+                                        println!(
+                                            "MCP server '{server_name}' is not enabled in the current context. \
+                                             Run `{} {server_name}` to attach it.",
+                                            ctx.render_hints(".mcp enable")
+                                        );
                                     }
                                 }
                             }
@@ -1847,7 +1837,7 @@ fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::
         return Ok(spec.clone());
     }
     if let Some(secrets) = mcp_config.and_then(|c| c.blocked.get(server_name)) {
-        bail!("{}", mcp::McpMissingSecrets::new(server_name, secrets));
+        bail!("{}", ctx.mcp_missing_secrets_message(server_name, secrets));
     }
     bail!("MCP server '{}' not found in mcp.json.", server_name)
 }
@@ -4049,6 +4039,28 @@ local_hello() {\n\
             .unwrap_err()
             .to_string();
         assert_eq!(err, "MCP server 'ghost' not found in mcp.json.");
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_missing_secrets_hint_follows_command_prefix() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            blocked: [("github".to_string(), secrets.clone())].into(),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        with_app_config(&mut ctx, |config| {
+            config.command_prefix = CommandPrefix::Slash
+        });
+
+        let err = repl_command(&mut ctx, "/mcp auth github")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`/vault add GITHUB_TOKEN`"), "got: {err}");
+        assert!(!err.contains(".vault add"), "got: {err}");
     }
 
     fn write_config_agent(name: &str) {
