@@ -7674,6 +7674,158 @@ mod tests {
         assert_eq!(surface.delivered.lock().len(), 1);
     }
 
+    /// The farewell with `fields` in place of its own, sent as it is: the sender's caps
+    /// are not applied.
+    fn farewell_with_fields(fields: serde_json::Value) -> OutboundPeer {
+        OutboundPeer {
+            fields: Some(fields),
+            ..farewell_message().unwrap()
+        }
+    }
+
+    /// `presence: leaving` padded so the fields serialise to exactly `len` bytes.
+    fn padded_farewell_fields(len: usize) -> serde_json::Value {
+        let overhead =
+            serde_json::to_vec(&serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "" }))
+                .unwrap()
+                .len();
+        let fields =
+            serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "x".repeat(len - overhead) });
+        assert_eq!(serde_json::to_vec(&fields).unwrap().len(), len);
+        fields
+    }
+
+    /// `presence: leaving` at the top level beside a sibling whose leaf sits `depth`
+    /// levels deep, the fields map itself being the first level.
+    fn deep_farewell_fields(depth: usize) -> serde_json::Value {
+        let deep = (0..depth - 2).fold(
+            serde_json::json!("leaf"),
+            |inner, _| serde_json::json!({ "n": inner }),
+        );
+        serde_json::json!({ "presence": PRESENCE_LEAVING, "deep": deep })
+    }
+
+    fn farewell_fields_over_the_caps() -> [(&'static str, serde_json::Value); 2] {
+        [
+            (
+                "too large",
+                padded_farewell_fields(PEER_FIELDS_MAX_BYTES + 1),
+            ),
+            ("too deep", deep_farewell_fields(PEER_FIELDS_MAX_DEPTH + 1)),
+        ]
+    }
+
+    fn farewell_fields_at_the_caps() -> [(&'static str, serde_json::Value); 3] {
+        [
+            ("small", serde_json::json!({ "presence": PRESENCE_LEAVING })),
+            (
+                "at the size cap",
+                padded_farewell_fields(PEER_FIELDS_MAX_BYTES),
+            ),
+            (
+                "at the depth cap",
+                deep_farewell_fields(PEER_FIELDS_MAX_DEPTH),
+            ),
+        ]
+    }
+
+    /// A trusted instance's routing for the farewell cap tests, with the destination it
+    /// recomputes for `origin`.
+    fn farewell_cap_trust(
+        tag: &str,
+        identity: &str,
+        origin: &OriginName,
+    ) -> (Arc<TrustStore>, String, TempDir) {
+        let destination = destination_address(
+            &origin.0,
+            &AddressHash::new_from_hex_string(identity).unwrap(),
+        )
+        .to_hex_string();
+        let (trust, tmp) = TrustList::default()
+            .destination(&destination, identity)
+            .open(tag);
+        (trust, destination, tmp)
+    }
+
+    /// A stored bulletin saying `presence: leaving` in fields that break a cap loses
+    /// those fields on receipt, so it is an ordinary bulletin: offered for admission and
+    /// delivered without fields, and no departure is noted.
+    #[test]
+    fn a_stored_farewell_whose_fields_break_a_cap_lands_as_an_ordinary_bulletin() {
+        let identity = hash_of("id-stored-farewell-over");
+        let origin = OriginName([5u8; NAME_HASH_LEN]);
+        let (trust, destination, _tmp) =
+            farewell_cap_trust("peer-routing-farewell-over", &identity, &origin);
+        let inner = CountingSink::default();
+        for (case, fields) in farewell_fields_over_the_caps() {
+            let surface = Arc::new(RecordingSurface::default());
+            let routing = PeerRouting {
+                trust: &trust,
+                surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+                inner: &inner,
+            };
+            let out = farewell_with_fields(fields);
+            let stored = peer_lxmf_message(&out, &origin);
+
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                &identity,
+            ));
+
+            assert_eq!(delivery, Delivery::Delivered, "{case}");
+            assert!(surface.farewells.lock().is_empty(), "{case}");
+            assert_eq!(surface.offered(), 1, "{case}: admitted and counted");
+            let delivered = surface.delivered.lock();
+            assert_eq!(delivered.len(), 1, "{case}");
+            assert_eq!(delivered[0].kind, PeerKind::Bulletin, "{case}");
+            assert_eq!(delivered[0].message_id, out.id, "{case}");
+            assert_eq!(delivered[0].source_destination, destination, "{case}");
+            assert_eq!(delivered[0].fields, None, "{case}: the fields are dropped");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
+        assert!(inner.messages.lock().is_empty());
+    }
+
+    /// A stored farewell whose fields stay within both caps, right up to the edge, is
+    /// still presence: noted, never offered, delivered or filed.
+    #[test]
+    fn a_stored_farewell_within_the_field_caps_is_still_presence() {
+        let identity = hash_of("id-stored-farewell-at");
+        let origin = OriginName([5u8; NAME_HASH_LEN]);
+        let (trust, destination, _tmp) =
+            farewell_cap_trust("peer-routing-farewell-at", &identity, &origin);
+        let inner = CountingSink::default();
+        for (case, fields) in farewell_fields_at_the_caps() {
+            let surface = Arc::new(RecordingSurface::default());
+            let routing = PeerRouting {
+                trust: &trust,
+                surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+                inner: &inner,
+            };
+            let out = farewell_with_fields(fields);
+            let stored = peer_lxmf_message(&out, &origin);
+
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                &identity,
+            ));
+
+            assert_eq!(delivery, Delivery::Presence, "{case}");
+            let farewells = surface.farewells.lock();
+            assert_eq!(farewells.len(), 1, "{case}: {farewells:?}");
+            assert_eq!(farewells[0].message_id, out.id, "{case}");
+            assert_eq!(farewells[0].source_destination, destination, "{case}");
+            assert_eq!(surface.offered(), 0, "{case}: not admitted or counted");
+            assert!(surface.delivered.lock().is_empty(), "{case}");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
+        assert!(inner.messages.lock().is_empty());
+    }
+
     /// Only a bulletin whose `fields.presence` is `leaving` is a farewell; the farewell
     /// this node sends is one, with its fixed words.
     #[test]
@@ -8664,6 +8816,77 @@ mod tests {
         );
         assert!(surface.delivered.lock().is_empty());
         assert!(surface.filed.lock().is_empty());
+    }
+
+    /// `out` as a `/message` request from a fresh identity's instance under `origin`.
+    fn link_request(out: &OutboundPeer, origin: &OriginName) -> AdmittedRequest {
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let destination = destination_address(&origin.0, identity.address_hash());
+        AdmittedRequest {
+            link_id: LinkId::new_from_rand(OsRng),
+            identity: *identity.as_identity(),
+            destination_hash: destination,
+            request_id: RequestId::from([1u8; 16]),
+            path_hash: PathHash::of(MESSAGE_PATH),
+            body: to_request_body(out, 1_700_000_000.0),
+        }
+    }
+
+    /// A link bulletin saying `presence: leaving` in fields that break a cap loses those
+    /// fields on receipt, so it is an ordinary bulletin: admitted and counted, delivered
+    /// without fields and acknowledged, and no departure is noted.
+    #[tokio::test]
+    async fn a_link_farewell_whose_fields_break_a_cap_lands_as_an_ordinary_bulletin() {
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        for (case, fields) in farewell_fields_over_the_caps() {
+            let surface = Arc::new(RecordingSurface::default());
+            let handler =
+                PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+            let out = farewell_with_fields(fields);
+
+            match handler.handle(link_request(&out, &origin)).await {
+                Reply::Value(value) | Reply::Settled { value, .. } => {
+                    assert!(is_received_reply(&value, &out.id), "{case}: {value}")
+                }
+                Reply::Code(code) => panic!("{case}: refused with {code:?}"),
+                Reply::Silent => panic!("{case}: not acknowledged"),
+            }
+            assert!(surface.farewells.lock().is_empty(), "{case}");
+            assert_eq!(surface.offered(), 1, "{case}: admitted and counted");
+            let delivered = surface.delivered.lock();
+            assert_eq!(delivered.len(), 1, "{case}");
+            assert_eq!(delivered[0].kind, PeerKind::Bulletin, "{case}");
+            assert_eq!(delivered[0].message_id, out.id, "{case}");
+            assert_eq!(delivered[0].fields, None, "{case}: the fields are dropped");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
+    }
+
+    /// A link farewell whose fields stay within both caps, right up to the edge, is still
+    /// presence: acknowledged and noted, never admitted, delivered or filed.
+    #[tokio::test]
+    async fn a_link_farewell_within_the_field_caps_is_still_presence() {
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        for (case, fields) in farewell_fields_at_the_caps() {
+            let surface = Arc::new(RecordingSurface::default());
+            let handler =
+                PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+            let out = farewell_with_fields(fields);
+
+            match handler.handle(link_request(&out, &origin)).await {
+                Reply::Value(value) | Reply::Settled { value, .. } => {
+                    assert!(is_received_reply(&value, &out.id), "{case}: {value}")
+                }
+                Reply::Code(code) => panic!("{case}: refused with {code:?}"),
+                Reply::Silent => panic!("{case}: not acknowledged"),
+            }
+            let farewells = surface.farewells.lock();
+            assert_eq!(farewells.len(), 1, "{case}: {farewells:?}");
+            assert_eq!(farewells[0].message_id, out.id, "{case}");
+            assert_eq!(surface.offered(), 0, "{case}: not admitted or counted");
+            assert!(surface.delivered.lock().is_empty(), "{case}");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
     }
 
     /// A link reply that names no `in_reply_to` is refused with `InvalidData` before the
