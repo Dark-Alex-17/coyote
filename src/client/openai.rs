@@ -358,36 +358,95 @@ pub async fn openai_chat_completions_streaming(
     sse_stream(builder, handle).await
 }
 
-/// What a chat-completions stream carries between chunks: the tool call
-/// being assembled from its deltas and whether a `<think>` span is open.
+/// What a chat-completions stream carries between chunks: the tool calls
+/// being assembled from their deltas and whether a `<think>` span is open.
 #[derive(Default)]
 struct OpenAiChatStreamState {
-    call_id: String,
-    function_name: String,
-    function_arguments: String,
-    function_id: String,
+    tool_calls: Vec<PartialToolCall>,
     reasoning_open: bool,
 }
 
-impl OpenAiChatStreamState {
-    fn flush_tool_call(&mut self, handler: &mut SseHandler) -> Result<()> {
-        if self.function_name.is_empty() {
+#[derive(Default)]
+struct PartialToolCall {
+    index: Option<u64>,
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl PartialToolCall {
+    fn append(&mut self, delta: &Value) {
+        if let Some(id) = delta["id"].as_str().filter(|v| !v.is_empty()) {
+            self.id = id.to_string();
+        }
+        // Some providers repeat the full name on every fragment instead of
+        // sending it once.
+        if let Some(name) = delta["function"]["name"].as_str() {
+            if name.starts_with(&self.name) {
+                self.name = name.to_string();
+            } else {
+                self.name.push_str(name);
+            }
+        }
+        if let Some(arguments) = delta["function"]["arguments"].as_str() {
+            self.arguments.push_str(arguments);
+        }
+    }
+
+    fn emit(mut self, handler: &mut SseHandler) -> Result<()> {
+        if self.name.is_empty() {
             return Ok(());
         }
-        if self.function_arguments.is_empty() {
-            self.function_arguments = String::from("{}");
+        if self.arguments.is_empty() {
+            self.arguments = String::from("{}");
         }
-        let arguments: Value = self.function_arguments.parse().with_context(|| {
+        let arguments: Value = self.arguments.parse().with_context(|| {
             format!(
                 "Tool call '{}' has non-JSON arguments '{}'",
-                self.function_name, self.function_arguments
+                self.name, self.arguments
             )
         })?;
         handler.tool_call(ToolCall::new(
-            self.function_name.clone(),
+            self.name,
             arguments,
-            normalize_function_id(&self.function_id),
+            normalize_function_id(&self.id),
         ))
+    }
+}
+
+impl OpenAiChatStreamState {
+    /// Picks the call a `delta.tool_calls` entry belongs to. Calls are keyed
+    /// by `index`, or continue the last call when there is none; either way a
+    /// new non-empty id that differs from the selected call's id starts a new
+    /// call.
+    fn tool_call_for(&mut self, delta: &Value) -> &mut PartialToolCall {
+        let index = delta["index"].as_u64();
+        let id = delta["id"].as_str().filter(|v| !v.is_empty());
+        let candidate = match index {
+            Some(_) => self.tool_calls.iter().rposition(|call| call.index == index),
+            None => self.tool_calls.len().checked_sub(1),
+        };
+        let position = candidate.filter(|&position| {
+            let current = &self.tool_calls[position].id;
+            id.is_none_or(|id| current.is_empty() || id == current)
+        });
+        let position = position.unwrap_or_else(|| {
+            self.tool_calls.push(PartialToolCall {
+                index,
+                ..Default::default()
+            });
+            self.tool_calls.len() - 1
+        });
+        &mut self.tool_calls[position]
+    }
+
+    fn flush_tool_calls(&mut self, handler: &mut SseHandler) -> Result<()> {
+        let mut calls = std::mem::take(&mut self.tool_calls);
+        calls.sort_by_key(|call| call.index);
+        for call in calls {
+            call.emit(handler)?;
+        }
+        Ok(())
     }
 
     fn close_reasoning(&mut self, handler: &mut SseHandler) -> Result<()> {
@@ -409,7 +468,7 @@ fn openai_chat_handle_chunk(
 ) -> Result<bool> {
     if payload == "[DONE]" {
         state.close_reasoning(handler)?;
-        state.flush_tool_call(handler)?;
+        state.flush_tool_calls(handler)?;
         return Ok(true);
     }
     let data: Value = serde_json::from_str(payload)?;
@@ -439,35 +498,19 @@ fn openai_chat_handle_chunk(
         }
         handler.text(text)?;
     }
-    if let (Some(function), index, id) = (
-        data["choices"][0]["delta"]["tool_calls"][0]["function"].as_object(),
-        data["choices"][0]["delta"]["tool_calls"][0]["index"].as_u64(),
-        data["choices"][0]["delta"]["tool_calls"][0]["id"]
-            .as_str()
-            .filter(|v| !v.is_empty()),
-    ) {
+    if let Some(deltas) = data["choices"][0]["delta"]["tool_calls"].as_array()
+        && !deltas.is_empty()
+    {
         state.close_reasoning(handler)?;
-        let maybe_call_id = format!("{}/{}", id.unwrap_or_default(), index.unwrap_or_default());
-        if maybe_call_id != state.call_id && maybe_call_id.len() >= state.call_id.len() {
-            state.flush_tool_call(handler)?;
-            state.function_name.clear();
-            state.function_arguments.clear();
-            state.function_id.clear();
-            state.call_id = maybe_call_id;
+        for delta in deltas {
+            state.tool_call_for(delta).append(delta);
         }
-        if let Some(name) = function.get("name").and_then(|v| v.as_str()) {
-            if name.starts_with(&state.function_name) {
-                state.function_name = name.to_string();
-            } else {
-                state.function_name.push_str(name);
-            }
-        }
-        if let Some(arguments) = function.get("arguments").and_then(|v| v.as_str()) {
-            state.function_arguments.push_str(arguments);
-        }
-        if let Some(id) = id {
-            state.function_id = id.to_string();
-        }
+    }
+    if data["choices"][0]["finish_reason"]
+        .as_str()
+        .is_some_and(|reason| !reason.is_empty())
+    {
+        state.flush_tool_calls(handler)?;
     }
     Ok(false)
 }
@@ -3303,17 +3346,23 @@ mod tests {
         assert!(openai_extract_chat_completions(&data).unwrap().usage.is_none());
     }
 
-    async fn stream_chat(events: &[&str]) -> SseHandler {
+    async fn try_stream_chat(events: &[&str]) -> (Result<()>, SseHandler) {
         let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
         let url = super::test_server::serve_once("text/event-stream", body).await;
         let builder = super::test_server::client().post(url);
         let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
         let mut handler = SseHandler::new(sender, crate::utils::create_abort_signal());
 
-        openai_chat_completions_streaming(builder, &mut handler, &Model::new("openai", "gpt-test"))
-            .await
-            .unwrap();
+        let result =
+            openai_chat_completions_streaming(builder, &mut handler, &Model::new("openai", "gpt-test"))
+                .await;
 
+        (result, handler)
+    }
+
+    async fn stream_chat(events: &[&str]) -> SseHandler {
+        let (result, handler) = try_stream_chat(events).await;
+        result.unwrap();
         handler
     }
 
@@ -3368,6 +3417,242 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(7));
         assert_eq!(usage.cache_read_input_tokens, None);
         assert_eq!(usage.cache_creation_input_tokens, None);
+    }
+
+    fn streamed_calls(handler: SseHandler) -> Vec<(String, Value, Option<String>)> {
+        let (_, calls, _, _) = handler.take();
+        calls
+            .into_iter()
+            .map(|call| (call.name, call.arguments, call.id))
+            .collect()
+    }
+
+    fn call(name: &str, arg: &str, id: &str) -> (String, Value, Option<String>) {
+        (name.to_string(), json!({ "arg": arg }), Some(id.to_string()))
+    }
+
+    #[tokio::test]
+    async fn chat_stream_parallel_calls_with_repeated_ids_of_varying_length_stay_separate() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"alpha_0_f6676061","type":"function","function":{"name":"alpha","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"alpha_0_f6676061","function":{"arguments":"\"arg\": \"x\""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"alpha_0_f6676061","function":{"arguments":"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"beta_1_99ac8e80","type":"function","function":{"name":"beta","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"beta_1_99ac8e80","function":{"arguments":"\"arg\": \"y\""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"beta_1_99ac8e80","function":{"arguments":"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"gamma_2_24226d27","type":"function","function":{"name":"gamma","arguments":"{"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"gamma_2_24226d27","function":{"arguments":"\"arg\": \"z\""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"gamma_2_24226d27","function":{"arguments":"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![
+                call("alpha", "x", "alpha_0_f6676061"),
+                call("beta", "y", "beta_1_99ac8e80"),
+                call("gamma", "z", "gamma_2_24226d27"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_parallel_calls_with_id_only_on_first_fragment_stay_separate() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"chatcmpl-tool-00000000000000000000000000000001","type":"function","function":{"name":"alpha","arguments":"{\"arg\": "}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"chatcmpl-tool-00000000000000000000000000000002","type":"function","function":{"name":"beta","arguments":"{\"arg\": "}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":null,"function":{"arguments":"\"y\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":"chatcmpl-tool-00000000000000000000000000000003","type":"function","function":{"name":"gamma","arguments":"{\"arg\": "}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":2,"id":null,"function":{"arguments":"\"z\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![
+                call("alpha", "x", "chatcmpl-tool-00000000000000000000000000000001"),
+                call("beta", "y", "chatcmpl-tool-00000000000000000000000000000002"),
+                call("gamma", "z", "chatcmpl-tool-00000000000000000000000000000003"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_chunk_with_several_tool_call_entries_keeps_each_call() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":\"x\"}"}},{"index":1,"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"arg\":\"y\"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![call("alpha", "x", "call_a"), call("beta", "y", "call_b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_single_call_split_over_many_fragments_is_joined() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fs_","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"read"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"ar"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"g\": \"x"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(streamed_calls(handler), vec![call("fs_read", "x", "call_1")]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_calls_without_index_are_split_by_id() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_long_first_id","type":"function","function":{"name":"alpha","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_b","function":{"arguments":"\"y\"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![
+                call("alpha", "x", "call_long_first_id"),
+                call("beta", "y", "call_b"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_calls_sharing_an_index_are_split_by_id() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_b","function":{"arguments":"\"y\"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![call("alpha", "x", "call_a"), call("beta", "y", "call_b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_name_repeated_in_full_on_every_fragment_is_not_doubled() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"fs_read","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"fs_read","arguments":"\"x\""}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"fs_read","arguments":"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(streamed_calls(handler), vec![call("fs_read", "x", "call_1")]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_prefix_related_names_on_different_indexes_stay_separate() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"fs_read","arguments":"{\"arg\":\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"type":"function","function":{"name":"fs_read_file","arguments":"{\"arg\":\"y\"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        let (_, calls, _, _) = handler.take();
+        let calls: Vec<_> = calls
+            .into_iter()
+            .map(|call| (call.name, call.arguments))
+            .collect();
+        assert_eq!(
+            calls,
+            vec![
+                ("fs_read".to_string(), json!({ "arg": "x" })),
+                ("fs_read_file".to_string(), json!({ "arg": "y" })),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_calls_arriving_out_of_index_order_are_emitted_in_index_order() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"arg\":"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"y\"}"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![call("alpha", "x", "call_a"), call("beta", "y", "call_b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_finish_reason_without_done_emits_the_calls() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":\"x\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_b","type":"function","function":{"name":"beta","arguments":"{\"arg\":\"y\"}"}}]}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![call("alpha", "x", "call_a"), call("beta", "y", "call_b")]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_empty_finish_reason_does_not_flush_a_partial_call() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":"}}]},"finish_reason":""}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"x\"}"}}]},"finish_reason":""}]}"#,
+            r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(streamed_calls(handler), vec![call("alpha", "x", "call_a")]);
+    }
+
+    #[tokio::test]
+    async fn chat_stream_name_only_call_gets_empty_object_arguments() {
+        let handler = stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"list_tools"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        assert_eq!(
+            streamed_calls(handler),
+            vec![("list_tools".to_string(), json!({}), Some("call_a".to_string()))]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_stream_truncated_arguments_are_a_non_json_error() {
+        let (result, _) = try_stream_chat(&[
+            r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_a","type":"function","function":{"name":"alpha","arguments":"{\"arg\":"}}]}}]}"#,
+            "[DONE]",
+        ])
+        .await;
+
+        let error = format!("{:#}", result.unwrap_err());
+        assert!(error.contains("non-JSON arguments"), "error: {error}");
     }
 
     fn stock_chat_client(name: &str) -> OpenAIClient {
