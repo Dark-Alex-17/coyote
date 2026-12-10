@@ -9689,6 +9689,98 @@ mod tests {
         }
     }
 
+    /// Usage probe (SCOPE.md 16.3, MSG-010/011): the received-array cap counts every
+    /// element past the eighth whatever its shape, composes with a known part dropped
+    /// inside the first eight and with the unchanged `MAX_PARTS_BYTES` tail drop, and never
+    /// refuses the message, on both routes.
+    #[test]
+    fn received_part_cap_edges_on_both_routes() {
+        let text = |s: String| {
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::from(s)),
+            ])
+        };
+        let unknown = || Value::Map(vec![(Value::from("type"), Value::from("zz"))]);
+        let wide = "\u{1F600}".repeat(4000);
+        let cases: Vec<(&str, Vec<Value>, usize, u32)> = vec![
+            ("empty list", vec![], 0, 0),
+            (
+                "exactly eight texts",
+                (0..8).map(|n| text(format!("t{n}"))).collect(),
+                8,
+                0,
+            ),
+            (
+                "eight texts then a non-map, a typeless map and a string",
+                (0..8)
+                    .map(|n| text(format!("t{n}")))
+                    .chain([
+                        Value::from(7),
+                        Value::Map(vec![(Value::from("text"), Value::from("no type"))]),
+                        Value::from("loose"),
+                    ])
+                    .collect(),
+                8,
+                3,
+            ),
+            (
+                "a text without text, seven unknown types, then a text",
+                [Value::Map(vec![
+                    (Value::from("type"), Value::from("text")),
+                    (Value::from("text"), Value::from(7)),
+                ])]
+                .into_iter()
+                .chain(std::iter::repeat_with(unknown).take(7))
+                .chain([text("ninth".into())])
+                .collect(),
+                0,
+                2,
+            ),
+            (
+                "a thousand texts",
+                (0..1000).map(|n| text(format!("t{n}"))).collect(),
+                8,
+                992,
+            ),
+            (
+                "nine 16 000-byte texts: one past the cap, then the byte cap drops two from the tail",
+                (0..9).map(|_| text(wide.clone())).collect(),
+                6,
+                3,
+            ),
+        ];
+        for (what, items, kept, dropped) in cases {
+            let link = from_request_body(&body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, "parts", Value::Array(items.clone()));
+            }))
+            .unwrap_or_else(|err| panic!("link route refused {what}: {err:?}"));
+            let PeerLxmf::Peer(lxmf) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "parts", Value::Array(items));
+            })) else {
+                panic!("LXMF route refused {what}");
+            };
+            assert_eq!(link.parts, lxmf.parts, "routes agree: {what}");
+            assert_eq!(
+                link.dropped_parts, lxmf.dropped_parts,
+                "routes agree: {what}"
+            );
+            assert!(
+                link.parts.len() <= MAX_PARTS,
+                "decoded at most eight: {what}"
+            );
+
+            let message = PeerMessage::new(RawPeerMessage {
+                parts: lxmf.parts,
+                dropped_parts: lxmf.dropped_parts,
+                ..raw("hi")
+            });
+            assert_eq!(message.content, "hi", "content stands alone: {what}");
+            assert_eq!(message.parts.len(), kept, "kept: {what}");
+            assert_eq!(message.dropped_parts, dropped, "dropped: {what}");
+        }
+    }
+
     #[test]
     fn a_text_part_over_the_content_cap_is_dropped() {
         let message = PeerMessage::new(with_parts(vec![
