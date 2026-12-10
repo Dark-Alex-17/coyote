@@ -6309,10 +6309,13 @@ pub(crate) struct TrackedSend<'a> {
 /// back by store-and-forward after a lost link acknowledgement is filed and not run again.
 ///
 /// `held` parks store-and-forward messages the envoy refused only because their sender
-/// already has `peer_max_concurrent` runs in flight, at most `ENVOY_QUEUE_MAX` per sender
-/// in the order they were fetched, so several held messages from one sender that arrive
-/// in one sync run one after another instead of all but the first being throttled.
-/// `held_count` is how many are parked across every sender, and `held_turn` lets one
+/// already has `peer_max_concurrent` runs in flight, in the order they were fetched, so
+/// several held messages from one sender that arrive in one sync run one after another
+/// instead of all but the first being throttled. `held_count` is how many are parked
+/// across every sender; with the jobs waiting in the envoy's queue it may never pass
+/// `ENVOY_QUEUE_MAX` node-wide. `envoy_admission` is taken by every change that could
+/// raise that total, so the check and the change are one step; the lock order is
+/// `held_turn`, then `envoy_admission`, then `held` or the limits. `held_turn` lets one
 /// dispatch or filing of them run at a time. `this` is the slot's own handle, set the
 /// first time it is asked to watch releases: a sender's run giving its place back
 /// schedules the next of its parked messages through it.
@@ -6352,6 +6355,7 @@ pub(crate) struct MeshSlot {
     held: parking_lot::Mutex<HashMap<String, VecDeque<HeldMessage>>>,
     held_count: AtomicUsize,
     held_turn: parking_lot::Mutex<()>,
+    envoy_admission: parking_lot::Mutex<()>,
     this: OnceLock<Weak<MeshSlot>>,
     own_entries: parking_lot::Mutex<OwnEntryMarks>,
     hooks: MeshHooks,
@@ -7416,12 +7420,12 @@ impl MeshSlot {
     /// `peer_max_concurrent` (any run in flight counts, direct or held) is parked behind
     /// that sender's earlier parked messages instead of being refused, and so is one
     /// arriving while any are parked, so they run in the order they were fetched; past
-    /// `ENVOY_QUEUE_MAX` parked it is refused as before. A message sent directly is
-    /// offered once and refused when there is no room, since its sender is waiting on
-    /// the answer. Parks only once the slot watches releases, since nothing else would
-    /// ever run a parked message. Nothing is offered while `held` is locked: a refused
-    /// offer gives its reservation back, and the release hook that runs then must find
-    /// the slot's locks free.
+    /// `ENVOY_QUEUE_MAX` parked and waiting in the envoy's queue, across every sender,
+    /// it is refused as before. A message sent directly is offered once and refused
+    /// when there is no room, since its sender is waiting on the answer. Parks only once
+    /// the slot watches releases, since nothing else would ever run a parked message.
+    /// Nothing is offered while `held` is locked: a refused offer gives its reservation
+    /// back, and the release hook that runs then must find the slot's locks free.
     fn hand_to_envoy(
         &self,
         sink: &dyn EnvoySink,
@@ -7455,20 +7459,23 @@ impl MeshSlot {
                 Err(refusal) => return HandOff::Refused(Box::new(message), refusal),
             }
         }
-        let mut held = self.held.lock();
-        let queue = held.entry(identity.clone()).or_default();
-        if queue.len() >= ENVOY_QUEUE_MAX {
+        let admission = self.envoy_admission.lock();
+        if self.envoy_bound_full(sink.waiting()) {
             return HandOff::Refused(
                 Box::new(message),
                 PeerRefusal::capacity(RefusalReason::PeerConcurrency),
             );
         }
-        queue.push_back(HeldMessage {
-            message,
-            received: received.clone(),
-        });
+        let mut held = self.held.lock();
+        held.entry(identity.clone())
+            .or_default()
+            .push_back(HeldMessage {
+                message,
+                received: received.clone(),
+            });
         self.held_count.fetch_add(1, Ordering::SeqCst);
         drop(held);
+        drop(admission);
         // A run that ended between the refusal and the count above found nothing parked
         // and scheduled nothing, so the room it left is looked at here.
         if self.limits.concurrency_room(&identity) != Some(false) {
@@ -7477,9 +7484,31 @@ impl MeshSlot {
         HandOff::Parked
     }
 
+    /// Whether the parked messages and the `waiting` jobs in the envoy's queue leave no
+    /// place under the node-wide `ENVOY_QUEUE_MAX`.
+    pub(crate) fn envoy_bound_full(&self, waiting: usize) -> bool {
+        self.held_count.load(Ordering::SeqCst) + waiting >= ENVOY_QUEUE_MAX
+    }
+
+    /// Runs `send`, which must add one job to the envoy's queue, only if the node-wide
+    /// bound has a place for it, judged and taken under `envoy_admission` so no park or
+    /// other admission can claim the same place.
+    pub(crate) fn admit_to_envoy(
+        &self,
+        waiting: impl FnOnce() -> usize,
+        send: impl FnOnce() -> Result<(), PeerRefusal>,
+    ) -> Result<(), PeerRefusal> {
+        let _admission = self.envoy_admission.lock();
+        if self.envoy_bound_full(waiting()) {
+            return Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy));
+        }
+        send()
+    }
+
     /// Lets this slot run parked messages: a sender's run that gives its place back
     /// schedules the next of that sender's parked messages. Once per slot; until then
-    /// nothing is parked.
+    /// nothing is parked. The hook may run while `envoy_admission` is held, when a
+    /// refused job drops its reservation, so it must never take that gate.
     pub(crate) fn watch_releases(self: &Arc<Self>) {
         if self.this.set(Arc::downgrade(self)).is_err() {
             return;
@@ -7533,8 +7562,9 @@ impl MeshSlot {
             else {
                 return;
             };
+            let admission = self.envoy_admission.lock();
             let offered = match self.envoy.load_full() {
-                Some(sink) => sink.accept(EnvoyJob {
+                Some(sink) => sink.accept_parked(EnvoyJob {
                     message,
                     reservation: None,
                 }),
@@ -7561,6 +7591,7 @@ impl MeshSlot {
                 return;
             };
             self.held_count.fetch_sub(1, Ordering::SeqCst);
+            drop(admission);
             match offered {
                 Ok(()) => {
                     debug!(

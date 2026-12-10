@@ -24,10 +24,22 @@ pub(crate) struct EnvoyJob {
 /// behind the slot's hook so a runner can come and go while the node stays on.
 pub(crate) trait EnvoySink: Send + Sync {
     /// Takes ownership of an inbound message or question. `Err` means not taken, with
-    /// the reason: the queue is full, the sender is over one of its ceilings, or the
-    /// job carries `in_reply_to` and is refused as a loop guard. The caller files it
-    /// in the inbox and tells the peer and the person at the keyboard.
+    /// the reason: the node's bound on queued and parked work is full, the sender is
+    /// over one of its ceilings, or the job carries `in_reply_to` and is refused as a
+    /// loop guard. The caller files it in the inbox and tells the peer and the person
+    /// at the keyboard.
     fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal>;
+    /// `accept` for a message the slot parked. It already holds one of the node-wide
+    /// places, so moving it into the queue takes no new one. Only the slot's dispatch
+    /// of a parked message calls it, holding the slot's admission gate.
+    fn accept_parked(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        self.accept(job)
+    }
+    /// How many accepted jobs wait for the worker; the run in flight is not one. The
+    /// slot adds its parked messages to this for the node-wide bound.
+    fn waiting(&self) -> usize {
+        0
+    }
     /// Whether `accept` has a place for one more job right now, read without taking it,
     /// so a link can refuse before it acknowledges. A sink that never says no here still
     /// has `accept` to refuse with.

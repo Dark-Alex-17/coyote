@@ -59,8 +59,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
-/// Jobs waiting for the worker; past this the slot delivers to the inbox instead, so a
-/// burst of peer traffic cannot queue unbounded model work.
+/// Jobs waiting for the worker plus messages the slot parked, across every sender; past
+/// this the slot delivers to the inbox instead, so a burst of peer traffic cannot queue
+/// unbounded model work.
 pub(crate) const ENVOY_QUEUE_MAX: usize = 8;
 /// Ceiling on one envoy run, escalation hold included.
 pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
@@ -1337,12 +1338,10 @@ impl EnvoyRunner {
             );
         }
     }
-}
 
-impl EnvoySink for EnvoyRunner {
     /// The reservation rides in the job from here on: a refused enqueue hands the job
     /// back and dropping it releases the slot.
-    fn accept(&self, mut job: EnvoyJob) -> Result<(), PeerRefusal> {
+    fn reserve(&self, mut job: EnvoyJob) -> Result<EnvoyJob, PeerRefusal> {
         if job.message.in_reply_to.is_some() {
             return Err(PeerRefusal::capacity(RefusalReason::LoopGuard));
         }
@@ -1353,13 +1352,37 @@ impl EnvoySink for EnvoyRunner {
                 .limits()
                 .try_reserve(&job.message.source_identity, Instant::now())?,
         );
+        Ok(job)
+    }
+
+    fn enqueue(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
         self.jobs
             .try_send(job)
             .map_err(|_| PeerRefusal::capacity(RefusalReason::EnvoyBusy))
     }
+}
+
+impl EnvoySink for EnvoyRunner {
+    /// The loop guard and the sender's own limits are judged before the node-wide bound.
+    fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        let job = self.reserve(job)?;
+        self.app
+            .load()
+            .mesh
+            .admit_to_envoy(|| self.waiting(), || self.enqueue(job))
+    }
+
+    fn accept_parked(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        let job = self.reserve(job)?;
+        self.enqueue(job)
+    }
+
+    fn waiting(&self) -> usize {
+        ENVOY_QUEUE_MAX.saturating_sub(self.jobs.capacity())
+    }
 
     fn has_room(&self) -> bool {
-        self.jobs.capacity() > 0
+        !self.app.load().mesh.envoy_bound_full(self.waiting())
     }
 
     fn answer(&self, id: &str, text: &str) -> bool {
