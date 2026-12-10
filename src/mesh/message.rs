@@ -7764,6 +7764,21 @@ mod tests {
         ]
     }
 
+    /// Fields that only say `presence: leaving` once receipt strips the zero-width
+    /// space out of their text.
+    fn farewell_fields_cleaned_into_a_farewell() -> [(&'static str, serde_json::Value); 2] {
+        [
+            (
+                "zero-width in the value",
+                serde_json::json!({ "presence": "leav\u{200B}ing" }),
+            ),
+            (
+                "zero-width in the key",
+                serde_json::json!({ "pre\u{200B}sence": PRESENCE_LEAVING }),
+            ),
+        ]
+    }
+
     /// A trusted instance's routing for the farewell cap tests, with the destination it
     /// recomputes for `origin`.
     fn farewell_cap_trust(
@@ -7818,6 +7833,48 @@ mod tests {
             assert_eq!(delivered[0].message_id, out.id, "{case}");
             assert_eq!(delivered[0].source_destination, destination, "{case}");
             assert_eq!(delivered[0].fields, None, "{case}: the fields are dropped");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
+        assert!(inner.messages.lock().is_empty());
+    }
+
+    /// A stored bulletin whose fields say `presence: leaving` only once cleaned is an
+    /// ordinary bulletin: offered for admission and delivered with its cleaned fields,
+    /// and no departure is noted.
+    #[test]
+    fn a_stored_bulletin_cleaned_into_a_farewell_lands_as_an_ordinary_bulletin() {
+        let identity = hash_of("id-stored-farewell-cleaned");
+        let origin = OriginName([5u8; NAME_HASH_LEN]);
+        let (trust, destination, _tmp) =
+            farewell_cap_trust("peer-routing-farewell-cleaned", &identity, &origin);
+        let inner = CountingSink::default();
+        for (case, fields) in farewell_fields_cleaned_into_a_farewell() {
+            let surface = Arc::new(RecordingSurface::default());
+            let routing = PeerRouting {
+                trust: &trust,
+                surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+                inner: &inner,
+            };
+            let kept = sanitize_fields(fields.clone()).unwrap();
+            let out = farewell_with_fields(fields);
+            let stored = peer_lxmf_message(&out, &origin);
+
+            let delivery = routing.deliver(inbound(
+                stored.fields.clone(),
+                None,
+                Some(stored.content.clone()),
+                &identity,
+            ));
+
+            assert_eq!(delivery, Delivery::Delivered, "{case}");
+            assert!(surface.farewells.lock().is_empty(), "{case}");
+            assert_eq!(surface.offered(), 1, "{case}: admitted and counted");
+            let delivered = surface.delivered.lock();
+            assert_eq!(delivered.len(), 1, "{case}");
+            assert_eq!(delivered[0].kind, PeerKind::Bulletin, "{case}");
+            assert_eq!(delivered[0].message_id, out.id, "{case}");
+            assert_eq!(delivered[0].source_destination, destination, "{case}");
+            assert_eq!(delivered[0].fields, Some(kept), "{case}");
             assert!(surface.filed.lock().is_empty(), "{case}");
         }
         assert!(inner.messages.lock().is_empty());
@@ -8893,6 +8950,37 @@ mod tests {
             assert_eq!(delivered[0].kind, PeerKind::Bulletin, "{case}");
             assert_eq!(delivered[0].message_id, out.id, "{case}");
             assert_eq!(delivered[0].fields, None, "{case}: the fields are dropped");
+            assert!(surface.filed.lock().is_empty(), "{case}");
+        }
+    }
+
+    /// A link bulletin whose fields say `presence: leaving` only once cleaned is an
+    /// ordinary bulletin: admitted and counted, delivered with its cleaned fields and
+    /// acknowledged, and no departure is noted.
+    #[tokio::test]
+    async fn a_link_bulletin_cleaned_into_a_farewell_lands_as_an_ordinary_bulletin() {
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        for (case, fields) in farewell_fields_cleaned_into_a_farewell() {
+            let surface = Arc::new(RecordingSurface::default());
+            let handler =
+                PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+            let kept = sanitize_fields(fields.clone()).unwrap();
+            let out = farewell_with_fields(fields);
+
+            match handler.handle(link_request(&out, &origin)).await {
+                Reply::Value(value) | Reply::Settled { value, .. } => {
+                    assert!(is_received_reply(&value, &out.id), "{case}: {value}")
+                }
+                Reply::Code(code) => panic!("{case}: refused with {code:?}"),
+                Reply::Silent => panic!("{case}: not acknowledged"),
+            }
+            assert!(surface.farewells.lock().is_empty(), "{case}");
+            assert_eq!(surface.offered(), 1, "{case}: admitted and counted");
+            let delivered = surface.delivered.lock();
+            assert_eq!(delivered.len(), 1, "{case}");
+            assert_eq!(delivered[0].kind, PeerKind::Bulletin, "{case}");
+            assert_eq!(delivered[0].message_id, out.id, "{case}");
+            assert_eq!(delivered[0].fields, Some(kept), "{case}");
             assert!(surface.filed.lock().is_empty(), "{case}");
         }
     }
