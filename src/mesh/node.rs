@@ -11333,6 +11333,102 @@ mod tests {
         assert!(slot.held.lock().is_empty());
     }
 
+    /// `held_count` is what the node-wide bound reads for the parked messages, so it
+    /// must equal the parked queues after every park, every hand-over and every filing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
+        struct Reserving(
+            Arc<PeerLimits>,
+            parking_lot::Mutex<Vec<crate::mesh::limits::Reservation>>,
+        );
+
+        impl EnvoySink for Reserving {
+            fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+                let reservation = self
+                    .0
+                    .try_reserve(&job.message.source_identity, Instant::now())?;
+                self.1.lock().push(reservation);
+                Ok(())
+            }
+
+            fn answer(&self, _: &str, _: &str) -> bool {
+                false
+            }
+
+            fn holds(&self, _: &str) -> bool {
+                false
+            }
+
+            fn interrupt(&self) {}
+        }
+
+        fn assert_held_count_exact(slot: &MeshSlot, parked: usize) {
+            let _turn = slot.held_turn.lock();
+            let queued: usize = slot.held.lock().values().map(VecDeque::len).sum();
+            assert_eq!(slot.held_count.load(Ordering::SeqCst), queued);
+            assert_eq!(queued, parked);
+        }
+
+        async fn wait_for_held_count(slot: &MeshSlot, parked: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while slot.held_count.load(Ordering::SeqCst) != parked {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the parked count never reached {parked}"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let sink = Arc::new(Reserving(Arc::clone(slot.limits()), Default::default()));
+        slot.set_envoy(Arc::clone(&sink) as Arc<dyn EnvoySink>);
+        slot.watch_releases();
+        let (a, b) = (hex_lower(&[0x3a; 16]), hex_lower(&[0x3b; 16]));
+        let stored = |identity: &str, id: String| {
+            let mut message = peer_message(PeerKind::Message, &id, None);
+            message.source_identity = identity.to_string();
+            message.via = PeerVia::StoreAndForward;
+            message
+        };
+        let a_in_flight = slot.limits().try_reserve(&a, Instant::now()).unwrap();
+        let b_in_flight = slot.limits().try_reserve(&b, Instant::now()).unwrap();
+
+        for n in 0..3 {
+            slot.deliver_peer(stored(&a, format!("count-a-{n}")));
+            assert_held_count_exact(&slot, n + 1);
+        }
+        for n in 0..2 {
+            slot.deliver_peer(stored(&b, format!("count-b-{n}")));
+            assert_held_count_exact(&slot, 4 + n);
+        }
+
+        drop(a_in_flight);
+        wait_for_held_count(&slot, 4).await;
+        assert_held_count_exact(&slot, 4);
+        drop(b_in_flight);
+        wait_for_held_count(&slot, 3).await;
+        assert_held_count_exact(&slot, 3);
+        assert_eq!(
+            sink.1.lock().len(),
+            2,
+            "one of each sender's was handed over"
+        );
+
+        slot.file_held(HeldEnd::EnvoyStopping);
+        assert_held_count_exact(&slot, 0);
+        assert_eq!(
+            slot.peer_inbox().len(),
+            3,
+            "the three still parked were filed"
+        );
+    }
+
     /// The store-and-forward path owes a refused sender one typed reply per identity,
     /// per reason, per hour; the link path owes none, since its code is the refusal.
     /// A refused reply is owed none either, since answering it would answer a reply,
