@@ -511,6 +511,7 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
         prompt_cache_ttl: _,
         structured_output,
         cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let messages_len = messages.len();
@@ -852,6 +853,7 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         prompt_cache_ttl: _,
         structured_output,
         cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let messages_len = messages.len();
@@ -1275,6 +1277,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_chat_completions_body(data, &Model::new("openai", "gpt-test"))
     }
@@ -1339,6 +1342,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_chat_completions_body(data, model)
     }
@@ -1725,6 +1729,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_responses_body(data, model)
     }
@@ -1928,6 +1933,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = openai_build_responses_body(data, &Model::new("openai", "gpt-test"));

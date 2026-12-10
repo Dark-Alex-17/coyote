@@ -403,8 +403,13 @@ pub struct LlmNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 
+    /// This and the other `Option<Box<str>>` fields are boxed to keep
+    /// `LlmNode` within clippy's large_enum_variant margin inside `NodeType`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_ttl: Option<String>,
+    pub prompt_cache_ttl: Option<Box<str>>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_history_ttl: Option<Box<str>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_enabled: Option<bool>,
@@ -416,7 +421,7 @@ pub struct LlmNode {
     pub inject_skill_instructions: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skill_instructions: Option<String>,
+    pub skill_instructions: Option<Box<str>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_spawn_agents: Option<bool>,
@@ -449,6 +454,7 @@ pub const LLM_NODE_KEYS: &[&str] = &[
     "output_schema",
     "timeout",
     "prompt_cache_ttl",
+    "prompt_cache_history_ttl",
     "skills_enabled",
     "enabled_skills",
     "inject_skill_instructions",
@@ -1881,6 +1887,7 @@ output_schema:
   type: object
 timeout: 30
 prompt_cache_ttl: 1h
+prompt_cache_history_ttl: 5m
 skills_enabled: true
 enabled_skills: [notes]
 inject_skill_instructions: true
@@ -1901,6 +1908,7 @@ next: done
         assert_eq!(llm.temperature, Some(0.2));
         assert_eq!(llm.max_attempts, 2);
         assert_eq!(llm.can_spawn_agents, Some(false));
+        assert_eq!(llm.prompt_cache_history_ttl.as_deref(), Some("5m"));
         let unknown: Vec<&str> = llm.unknown_keys.keys().map(String::as_str).collect();
         assert_eq!(unknown, ["bogus", "can_spawn_agent"]);
     }
@@ -1962,6 +1970,7 @@ next: done
             output_schema: Some(json!({"type": "object"})),
             timeout: Some(30),
             prompt_cache_ttl: Some("1h".into()),
+            prompt_cache_history_ttl: Some("5m".into()),
             skills_enabled: Some(true),
             enabled_skills: Some(vec!["notes".into()]),
             inject_skill_instructions: Some(true),

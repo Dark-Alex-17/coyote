@@ -404,6 +404,7 @@ pub fn claude_build_chat_completions_body(
         prompt_cache_ttl,
         structured_output,
         cache_leading_user_block,
+        history_uses_default_ttl,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -683,6 +684,7 @@ pub fn claude_build_chat_completions_body(
             &mut body,
             prompt_cache_ttl.as_deref(),
             cache_leading_user_block,
+            history_uses_default_ttl,
         );
     }
     Ok(body)
@@ -724,19 +726,29 @@ fn claude_tool_result_content(tool_result: &ToolResult) -> Value {
 /// valid. The history is most of the prompt, and a 5-minute entry on it
 /// expires whenever a turn waits longer (a slow tool, a blocking collect),
 /// which forces a full rewrite at the write price on the next request.
+/// `history_uses_default_ttl` opts out of that for the two moving
+/// breakpoints, which then omit `ttl`; the stable ones keep it, and coming
+/// first they keep the TTLs non-increasing.
 ///
 /// With `cache_leading_user_block`, the first block of the first user
 /// message (a prefix shared by sibling calls) takes a breakpoint. When the
 /// system prompt is marked, the tools mark is the one given up for it: tools
 /// come before the system prompt, so the system breakpoint caches them too.
+/// A moving breakpoint landing on that same block leaves its mark in place.
 fn apply_prompt_cache_breakpoints(
     body: &mut Value,
     ttl: Option<&str>,
     cache_leading_user_block: bool,
+    history_uses_default_ttl: bool,
 ) {
     let cache_control = match ttl {
         Some(ttl) => json!({ "type": "ephemeral", "ttl": ttl }),
         None => json!({ "type": "ephemeral" }),
+    };
+    let history_cache_control = if history_uses_default_ttl {
+        json!({ "type": "ephemeral" })
+    } else {
+        cache_control.clone()
     };
     let system_marked = if let Some(text) = body["system"].as_str().map(str::to_string) {
         body["system"] = json!([{
@@ -780,7 +792,9 @@ fn apply_prompt_cache_breakpoints(
             message["content"] = json!([{ "type": "text", "text": text }]);
         }
         if let Some(block) = message["content"].as_array_mut().and_then(|v| v.last_mut()) {
-            block["cache_control"] = cache_control.clone();
+            if block.get("cache_control").is_none() {
+                block["cache_control"] = history_cache_control.clone();
+            }
             remaining -= 1;
         }
     }
@@ -1045,6 +1059,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         claude_build_chat_completions_body(data, model, prompt_cache).unwrap()
     }
@@ -1079,6 +1094,7 @@ mod tests {
             prompt_cache_ttl: prompt_cache_ttl.map(str::to_string),
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         }
     }
 
@@ -1369,7 +1385,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_without_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, None, false);
+        apply_prompt_cache_breakpoints(&mut body, None, false, false);
         assert_eq!(
             body,
             json!({
@@ -1387,7 +1403,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_with_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false);
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, false);
         assert_eq!(
             body,
             json!({
@@ -1400,6 +1416,72 @@ mod tests {
                 ],
             })
         );
+    }
+
+    #[test]
+    fn prompt_cache_breakpoints_exact_shape_with_default_ttl_history() {
+        let mut body = breakpoint_fixture();
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, true);
+        assert_eq!(
+            body,
+            json!({
+                "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
+                "tools": [{ "name": "a" }, { "name": "b", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
+                "messages": [
+                    { "role": "user", "content": [{ "type": "text", "text": "first", "cache_control": { "type": "ephemeral" } }] },
+                    { "role": "assistant", "content": "reply" },
+                    { "role": "user", "content": [{ "type": "text", "text": "second", "cache_control": { "type": "ephemeral" } }] },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn prompt_cache_breakpoints_keep_the_leading_block_ttl_with_default_ttl_history() {
+        let mut body = json!({
+            "system": "sys",
+            "tools": [{ "name": "a" }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "shared" }, { "type": "text", "text": "item" }] },
+                { "role": "assistant", "content": "reply" },
+                { "role": "user", "content": "more" },
+            ],
+        });
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true);
+        assert_eq!(
+            body,
+            json!({
+                "system": [{ "type": "text", "text": "sys", "cache_control": { "type": "ephemeral", "ttl": "1h" } }],
+                "tools": [{ "name": "a" }],
+                "messages": [
+                    { "role": "user", "content": [
+                        { "type": "text", "text": "shared", "cache_control": { "type": "ephemeral", "ttl": "1h" } },
+                        { "type": "text", "text": "item", "cache_control": { "type": "ephemeral" } },
+                    ] },
+                    { "role": "assistant", "content": "reply" },
+                    { "role": "user", "content": [{ "type": "text", "text": "more", "cache_control": { "type": "ephemeral" } }] },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn moving_breakpoint_on_the_leading_block_keeps_its_ttl() {
+        let mut body = json!({
+            "system": "sys",
+            "tools": [{ "name": "a" }],
+            "messages": [
+                { "role": "user", "content": [{ "type": "text", "text": "shared" }] },
+            ],
+        });
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true);
+
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" }),
+            "body: {body}"
+        );
+        assert!(body.to_string().matches("cache_control").count() <= 4);
     }
 
     /// A first user message of [shared prefix, item text], then `later_turns`
@@ -1443,6 +1525,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: true,
+            history_uses_default_ttl: false,
         }
     }
 
@@ -1509,44 +1592,48 @@ mod tests {
 
     #[test]
     fn cache_breakpoints_never_exceed_four_in_any_combination() {
-        for system in [false, true] {
-            for leading in [false, true] {
-                for user_turns in 1..=3usize {
-                    for first_as_string in [false, true] {
-                        let mut data = leading_block_data(system, user_turns - 1);
-                        data.cache_leading_user_block = leading;
-                        if first_as_string {
-                            let first = data
-                                .messages
-                                .iter_mut()
-                                .find(|m| m.role == MessageRole::User)
-                                .unwrap();
-                            first.content = MessageContent::Text("shared item".to_string());
-                        }
-                        let body = claude_build_chat_completions_body(
-                            data,
-                            &Model::new("claude", "claude-test"),
-                            true,
-                        )
-                        .unwrap();
+        for history_default in [false, true] {
+            for system in [false, true] {
+                for leading in [false, true] {
+                    for user_turns in 1..=3usize {
+                        for first_as_string in [false, true] {
+                            let mut data = leading_block_data(system, user_turns - 1);
+                            data.cache_leading_user_block = leading;
+                            data.prompt_cache_ttl = history_default.then(|| "1h".to_string());
+                            data.history_uses_default_ttl = history_default;
+                            if first_as_string {
+                                let first = data
+                                    .messages
+                                    .iter_mut()
+                                    .find(|m| m.role == MessageRole::User)
+                                    .unwrap();
+                                first.content = MessageContent::Text("shared item".to_string());
+                            }
+                            let body = claude_build_chat_completions_body(
+                                data,
+                                &Model::new("claude", "claude-test"),
+                                true,
+                            )
+                            .unwrap();
 
-                        // A string first message has no separate leading
-                        // block to mark, so the tools keep their mark.
-                        let prefix_marked = leading && !first_as_string;
-                        let expected = usize::from(!(system && prefix_marked))
-                            + usize::from(system)
-                            + usize::from(prefix_marked)
-                            + user_turns.min(2);
-                        let count = body.to_string().matches("cache_control").count();
-                        assert_eq!(count, expected, "body: {body}");
-                        assert!(count <= 4, "body: {body}");
-                        assert_eq!(
-                            body["messages"][0]["content"][0]
-                                .get("cache_control")
-                                .is_some(),
-                            prefix_marked || (first_as_string && user_turns <= 2),
-                            "body: {body}"
-                        );
+                            // A string first message has no separate leading
+                            // block to mark, so the tools keep their mark.
+                            let prefix_marked = leading && !first_as_string;
+                            let expected = usize::from(!(system && prefix_marked))
+                                + usize::from(system)
+                                + usize::from(prefix_marked)
+                                + user_turns.min(2);
+                            let count = body.to_string().matches("cache_control").count();
+                            assert_eq!(count, expected, "body: {body}");
+                            assert!(count <= 4, "body: {body}");
+                            assert_eq!(
+                                body["messages"][0]["content"][0]
+                                    .get("cache_control")
+                                    .is_some(),
+                                prefix_marked || (first_as_string && user_turns <= 2),
+                                "body: {body}"
+                            );
+                        }
                     }
                 }
             }

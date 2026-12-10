@@ -420,6 +420,10 @@ pub struct ChatCompletionsData {
     /// Asks the Anthropic clients for a cache breakpoint on the first block of
     /// the first user message, which then holds a prefix shared across calls.
     pub cache_leading_user_block: bool,
+    /// The two moving history breakpoints omit `ttl` (provider default 5m)
+    /// while the stable ones keep `prompt_cache_ttl`. Only the Anthropic
+    /// format clients read it.
+    pub history_uses_default_ttl: bool,
 }
 
 #[derive(Debug, Clone, Default)]

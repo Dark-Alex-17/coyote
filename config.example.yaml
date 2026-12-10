@@ -263,6 +263,8 @@ prompt_cache_ttl: null           # Cache TTL for the system prompt + tool declar
                                  # "1h" = every long-lived turn uses 1h unless an agent or node sets "5m". 1h writes cost 2x and pay off
                                  # when turns are more than 5 min apart.
                                  # "5m" = always 5m, overriding every agent and node setting (any other value counts as 5m).
+                                 # A graph llm node with prompt_cache_ttl: 1h may set prompt_cache_history_ttl: 5m to keep 1h on tools,
+                                 # system and prompt_prefix while its moving history breakpoints use 5m.
                                  # Long-lived turns are root and spawned-agent session turns and graph llm node conversations.
                                  # One-shot calls (titles, summaries, structured-output extraction) always use 5m.
 log_token_usage: false           # Log each request's token-usage line (tokens per bucket, cache hit rate, cost) at info instead of debug

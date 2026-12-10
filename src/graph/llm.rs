@@ -245,7 +245,8 @@ async fn run(
         if inject {
             let instructions = node
                 .skill_instructions
-                .clone()
+                .as_deref()
+                .map(str::to_string)
                 .or_else(|| agent.and_then(|a| a.skill_instructions_value()))
                 .or_else(|| app.skill_instructions.clone());
             let separator = if role.is_empty_prompt() { "" } else { "\n\n" };
@@ -723,8 +724,9 @@ fn node_input(
     text: &str,
 ) -> Result<Input> {
     let role = ctx.role.clone();
-    let mut input =
-        Input::from_str(ctx, text, role)?.long_lived_with_ttl(node.prompt_cache_ttl.clone());
+    let mut input = Input::from_str(ctx, text, role)?
+        .long_lived_with_ttl(node.prompt_cache_ttl.as_deref().map(str::to_string))
+        .with_history_cache_ttl(node.prompt_cache_history_ttl.as_deref().map(str::to_string));
     // An empty cached text block is a non-retryable 400 at Anthropic.
     if let Some(prefix) = prefix.filter(|p| !p.trim().is_empty()) {
         input.set_cached_prefix(prefix);
@@ -931,6 +933,7 @@ mod tests {
             output_schema: None,
             timeout: None,
             prompt_cache_ttl: None,
+            prompt_cache_history_ttl: None,
             skills_enabled: None,
             enabled_skills: None,
             inject_skill_instructions: None,
@@ -2079,16 +2082,17 @@ mod tests {
         assert!(*waiters.borrow(), "the successful retry opens the gate");
     }
 
-    /// The TTL every request of a node's conversation asks for: its opening
-    /// input, its tool-result follow-ups and its guardrail reminders.
-    async fn prompt_cache_ttls_of_every_turn(node: &LlmNode) -> Vec<Option<String>> {
+    /// The TTL and history flag every request of a node's conversation asks
+    /// for: its opening input, its tool-result follow-ups and its guardrail
+    /// reminders.
+    async fn prompt_cache_ttls_of_every_turn(node: &LlmNode) -> Vec<(Option<String>, bool)> {
         use crate::function::ToolCall;
 
         let mut ctx = plain_ctx();
         ctx.in_graph_llm_node = true;
         let _job_abort = register_sleeping_job(&mut ctx, "job_1");
         let abort = create_abort_signal();
-        let mut ttls: Vec<Option<String>> = Vec::new();
+        let mut ttls: Vec<(Option<String>, bool)> = Vec::new();
 
         run_chat_turns(
             "node",
@@ -2097,12 +2101,10 @@ mod tests {
             &mut ctx,
             &abort,
             &mut completion_runner(|input, _ctx, _abort| {
-                ttls.push(
-                    input
-                        .prepare_completion_data(input.role().model(), false)
-                        .unwrap()
-                        .prompt_cache_ttl,
-                );
+                let data = input
+                    .prepare_completion_data(input.role().model(), false)
+                    .unwrap();
+                ttls.push((data.prompt_cache_ttl, data.history_uses_default_ttl));
                 if ttls.len() == 1 {
                     boxed_completion(async {
                         let call = ToolCall::new("t".into(), json!({}), Some("id-0".into()));
@@ -2127,7 +2129,7 @@ mod tests {
     #[tokio::test]
     async fn run_chat_turns_requests_the_default_prompt_cache_ttl_on_every_turn() {
         let ttls = prompt_cache_ttls_of_every_turn(&node_with(None)).await;
-        assert!(ttls.iter().all(Option::is_none), "{ttls:?}");
+        assert!(ttls.iter().all(|ttl| *ttl == (None, false)), "{ttls:?}");
     }
 
     #[tokio::test]
@@ -2136,7 +2138,21 @@ mod tests {
         node.prompt_cache_ttl = Some("1h".into());
         let ttls = prompt_cache_ttls_of_every_turn(&node).await;
         assert!(
-            ttls.iter().all(|ttl| ttl.as_deref() == Some("1h")),
+            ttls.iter()
+                .all(|ttl| *ttl == (Some("1h".to_string()), false)),
+            "{ttls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_keeps_history_breakpoints_at_the_default_ttl_on_every_turn() {
+        let mut node = node_with(None);
+        node.prompt_cache_ttl = Some("1h".into());
+        node.prompt_cache_history_ttl = Some("5m".into());
+        let ttls = prompt_cache_ttls_of_every_turn(&node).await;
+        assert!(
+            ttls.iter()
+                .all(|ttl| *ttl == (Some("1h".to_string()), true)),
             "{ttls:?}"
         );
     }
