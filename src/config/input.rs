@@ -70,6 +70,7 @@ pub struct Input {
     long_lived: bool,
     agent_prompt_cache_ttl: Option<String>,
     node_prompt_cache_ttl: Option<String>,
+    node_prompt_cache_history_ttl: Option<String>,
     /// A spawned child or a graph llm node, which defaults to the 5m TTL.
     is_subordinate: bool,
     chart_hint: bool,
@@ -107,6 +108,7 @@ impl Input {
             long_lived: with_session,
             agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
             node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
             is_subordinate: captured.is_subordinate,
             chart_hint,
         })
@@ -118,6 +120,12 @@ impl Input {
     pub fn long_lived_with_ttl(mut self, node_prompt_cache_ttl: Option<String>) -> Self {
         self.long_lived = true;
         self.node_prompt_cache_ttl = node_prompt_cache_ttl;
+        self
+    }
+
+    /// A graph llm node's `prompt_cache_history_ttl`; see `history_uses_default_ttl`.
+    pub fn with_history_cache_ttl(mut self, ttl: Option<String>) -> Self {
+        self.node_prompt_cache_history_ttl = ttl;
         self
     }
 
@@ -157,6 +165,7 @@ impl Input {
             long_lived: with_session,
             agent_prompt_cache_ttl: agent_prompt_cache_ttl(ctx),
             node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
             is_subordinate: is_subordinate(ctx),
             chart_hint: chart_hint(ctx),
         })
@@ -201,6 +210,7 @@ impl Input {
             long_lived: false,
             agent_prompt_cache_ttl: None,
             node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
             is_subordinate: false,
             chart_hint: false,
         }
@@ -303,6 +313,7 @@ impl Input {
             long_lived: with_session,
             agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
             node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
             is_subordinate: captured.is_subordinate,
             chart_hint,
         })
@@ -581,6 +592,10 @@ impl Input {
             self.node_prompt_cache_ttl.as_deref(),
             self.is_subordinate,
         );
+        let history_uses_default_ttl = history_uses_default_ttl(
+            prompt_cache_ttl.as_deref(),
+            self.node_prompt_cache_history_ttl.as_deref(),
+        );
         Ok(ChatCompletionsData {
             messages,
             temperature,
@@ -591,6 +606,7 @@ impl Input {
             prompt_cache_ttl,
             structured_output,
             cache_leading_user_block: self.cached_prefix.is_some(),
+            history_uses_default_ttl,
         })
     }
 
@@ -907,6 +923,14 @@ fn resolve_prompt_cache_ttl(
         None => global.is_some() || !is_subordinate,
     };
     extended.then(|| EXTENDED_PROMPT_CACHE_TTL.to_string())
+}
+
+/// Whether the moving history breakpoints drop to the default TTL while the
+/// stable ones keep `resolved`. It only ever shortens: with no extended TTL
+/// resolved there is nothing to drop, and any value other than "1h" counts
+/// as 5m.
+fn history_uses_default_ttl(resolved: Option<&str>, history: Option<&str>) -> bool {
+    resolved.is_some() && history.is_some_and(|ttl| ttl != EXTENDED_PROMPT_CACHE_TTL)
 }
 
 type ResolvePathsOutput = (
@@ -1774,6 +1798,54 @@ mod tests {
             .unwrap()
             .long_lived_with_ttl(Some("1h".to_string()));
         assert_eq!(prompt_cache_ttl_of(&extended).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn history_uses_default_ttl_only_shortens_an_extended_ttl() {
+        let cases: &[(Option<&str>, Option<&str>, bool)] = &[
+            (None, Some("5m"), false),
+            (Some("1h"), None, false),
+            (Some("1h"), Some("5m"), true),
+            (Some("1h"), Some("1h"), false),
+            (Some("1h"), Some("bogus"), true),
+        ];
+        for &(resolved, history, expected) in cases {
+            assert_eq!(
+                history_uses_default_ttl(resolved, history),
+                expected,
+                "resolved={resolved:?} history={history:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_prompt_cache_history_ttl_reaches_the_completion_data() {
+        let graph_node_ctx = |global: Option<&str>| {
+            let mut app = AppState::test_default();
+            app.config = Arc::new(AppConfig {
+                prompt_cache_ttl: global.map(str::to_string),
+                ..AppConfig::default()
+            });
+            let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+            ctx.in_graph_llm_node = true;
+            ctx
+        };
+        let data_of = |ctx: &RequestContext| {
+            let input = Input::from_str(ctx, "test", Some(Role::new("r", "p")))
+                .unwrap()
+                .long_lived_with_ttl(Some("1h".to_string()))
+                .with_history_cache_ttl(Some("5m".to_string()));
+            let data = input
+                .prepare_completion_data(input.role().model(), false)
+                .unwrap();
+            (data.prompt_cache_ttl, data.history_uses_default_ttl)
+        };
+
+        assert_eq!(
+            data_of(&graph_node_ctx(None)),
+            (Some("1h".to_string()), true)
+        );
+        assert_eq!(data_of(&graph_node_ctx(Some("5m"))), (None, false));
     }
 
     #[test]

@@ -421,6 +421,7 @@ pub fn gemini_build_chat_completions_body(
         prompt_cache_ttl: _,
         structured_output,
         cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -752,6 +753,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = gemini_build_chat_completions_body(data, &Model::new("vertexai", "gemini-test"))
@@ -890,6 +892,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         gemini_build_chat_completions_body(data, model).unwrap()
     }
@@ -1173,6 +1176,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = claude_build_chat_completions_body(
@@ -1482,6 +1486,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: true,
+            history_uses_default_ttl: false,
         };
 
         let body = prepare_chat_completions(&client, data, &ModelCategory::Claude)

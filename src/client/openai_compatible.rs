@@ -335,6 +335,7 @@ mod tests {
             prompt_cache_ttl: None,
             structured_output: None,
             cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

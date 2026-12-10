@@ -792,6 +792,23 @@ impl GraphValidator {
                     ),
                 ));
             }
+            if let Some(ttl) = llm.prompt_cache_history_ttl.as_deref() {
+                if !PROMPT_CACHE_TTLS.contains(&ttl) {
+                    result.warning(ValidationError::with_node(
+                        node_id,
+                        format!(
+                            "llm node has unknown prompt_cache_history_ttl '{ttl}' (treated as 5m); expected one of {}",
+                            PROMPT_CACHE_TTLS.join(", ")
+                        ),
+                    ));
+                }
+                if llm.prompt_cache_ttl.as_deref() != Some("1h") {
+                    result.warning(ValidationError::with_node(
+                        node_id,
+                        "llm node prompt_cache_history_ttl has no effect unless prompt_cache_ttl is 1h",
+                    ));
+                }
+            }
             if llm
                 .prompt_prefix
                 .as_deref()
@@ -1913,6 +1930,7 @@ mod tests {
                 output_schema: None,
                 timeout: None,
                 prompt_cache_ttl: None,
+                prompt_cache_history_ttl: None,
                 skills_enabled: None,
                 enabled_skills: None,
                 inject_skill_instructions: None,
@@ -1962,6 +1980,36 @@ mod tests {
         assert_eq!(ttl_warnings("10m"), 1);
         assert_eq!(ttl_warnings("1h"), 0);
         assert_eq!(ttl_warnings("5m"), 0);
+    }
+
+    #[test]
+    fn warns_on_unknown_or_ineffective_llm_node_prompt_cache_history_ttl() {
+        let history_warnings = |ttl: Option<&str>, history: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_cache_ttl = ttl.map(Into::into);
+                llm.prompt_cache_history_ttl = Some(history.into());
+            }
+            let graph = graph_with(vec![("l", node), ("end", end_node("end"))], "l");
+            validator()
+                .validate(&graph)
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("prompt_cache_history_ttl"))
+                .map(|w| w.message)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(history_warnings(Some("1h"), "5m").is_empty());
+        assert!(history_warnings(Some("1h"), "1h").is_empty());
+        let unknown = history_warnings(Some("1h"), "10m");
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("unknown prompt_cache_history_ttl '10m'"));
+        for ttl in [None, Some("5m")] {
+            let ineffective = history_warnings(ttl, "5m");
+            assert_eq!(ineffective.len(), 1);
+            assert!(ineffective[0].contains("has no effect unless prompt_cache_ttl is 1h"));
+        }
     }
 
     #[test]

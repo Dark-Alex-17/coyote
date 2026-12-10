@@ -455,6 +455,7 @@ pub(crate) fn plain_data(stream: bool) -> super::ChatCompletionsData {
         prompt_cache_ttl: None,
         structured_output: None,
         cache_leading_user_block: false,
+        history_uses_default_ttl: false,
     }
 }
 
