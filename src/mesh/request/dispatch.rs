@@ -209,20 +209,24 @@ enum Route {
     NoProvider(&'static str),
 }
 
-/// The trust gate in front of every handler. Identity comes first: a peer the trust list
-/// does not name gets no reply and the envelope is never read, and `handle` reads the
-/// identity's standing again so a peer untrusted or blocked after `admit` let it through
-/// still gets no reply.
+/// The trust gate in front of every handler. A path with no route is dropped before
+/// anything else, whoever asks and whatever the envelope holds: it is a path the node does
+/// not register, and the transport drops those before any stage runs.
 ///
-/// The protocol version comes next, before the body is read: an envelope naming a version
+/// Identity comes next: a peer the trust list does not name gets no reply and the envelope
+/// is never read, and `handle` reads the identity's standing again so a peer untrusted or
+/// blocked after `admit` let it through still gets no reply.
+///
+/// The protocol version follows, before the body is read: an envelope naming a version
 /// this node does not speak is answered with the version refusal and nothing else is
-/// judged, on every path alike, so a peer on another version learns that and only that.
+/// judged, on every routed path alike, so a peer on another version learns that and only
+/// that.
 ///
-/// Destination comes third, and it is the requester's own: each request names the instance
-/// asking, the destination judged is derived from that name and the identity proven on
-/// the link, so a peer can only claim instances that are its own. A body that names no
-/// instance is refused without a knock. A known identity asking from an instance it is
-/// not trusted on is refused, and knocks when that is only because nobody trusted it
+/// Destination is judged after that, and it is the requester's own: each request names
+/// the instance asking, the destination judged is derived from that name and the identity
+/// proven on the link, so a peer can only claim instances that are its own. A body that
+/// names no instance is refused without a knock. A known identity asking from an instance
+/// it is not trusted on is refused, and knocks when that is only because nobody trusted it
 /// there yet; when the instance it names is one the list binds to another identity, the
 /// store marks that record instead and no knock is filed. Both verdicts are the store's;
 /// nothing here reads the trust file or ranks rules itself. Under
@@ -348,6 +352,24 @@ impl Dispatcher {
                 link_id.to_hex_string()
             );
         };
+        let route = self
+            .routes
+            .read()
+            .get(&request.path_hash)
+            .map(|route| match route {
+                Route::Provided(handler) => Route::Provided(handler.clone()),
+                Route::NoProvider(path) => Route::NoProvider(path),
+            });
+        let Some(route) = route else {
+            let identity_hex = request
+                .identity
+                .map(|identity| identity.address_hash.to_hex_string());
+            log(
+                identity_hex.as_deref().map_or("anonymous", short),
+                "dropped: no route",
+            );
+            return Reply::Silent;
+        };
         let Some(identity) = request.identity else {
             log("anonymous", "dropped: unauthenticated");
             return Reply::Silent;
@@ -409,26 +431,8 @@ impl Dispatcher {
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);
                 }
-                let route = self
-                    .routes
-                    .read()
-                    .get(&request.path_hash)
-                    .map(|route| match route {
-                        Route::Provided(handler) => Route::Provided(handler.clone()),
-                        Route::NoProvider(path) => Route::NoProvider(path),
-                    });
                 match route {
-                    None => {
-                        // The transport only delivers paths registered on the destination,
-                        // and those are the routes seeded here, so this is a path registered
-                        // there without a route; nothing is owed to the requester for it.
-                        log(
-                            short(&identity_hex),
-                            &format!("dropped: no route for a registered path ({rule:?})"),
-                        );
-                        Reply::Silent
-                    }
-                    Some(Route::NoProvider(path)) => {
+                    Route::NoProvider(path) => {
                         log(short(&identity_hex), &format!("no provider: {rule:?}"));
                         Reply::Value(
                             DispatchError::NoProvider {
@@ -437,7 +441,7 @@ impl Dispatcher {
                             .to_value(),
                         )
                     }
-                    Some(Route::Provided(handler)) => {
+                    Route::Provided(handler) => {
                         let over = if judgement.origin.collisions.is_empty() {
                             ""
                         } else {
@@ -907,7 +911,10 @@ mod tests {
             }
         }
         assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
-        assert!(seen.0.lock().unwrap().is_empty(), "nothing is shown to the observer");
+        assert!(
+            seen.0.lock().unwrap().is_empty(),
+            "nothing is shown to the observer"
+        );
         assert!(recorder.0.lock().unwrap().is_none());
     }
 
