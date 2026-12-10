@@ -3439,9 +3439,10 @@ impl PartsGen {
 /// What a decoded body promises of its optional keys on either route: a `thread` is an id
 /// or absent, a disposition is carried by a reply and only a reply, `retry_after` only by
 /// a reply whose disposition is `Refused` or `BudgetExhausted`, and `parts` keeps at most
-/// what was listed, counting a non-list as one dropped and otherwise every element of a
-/// known `type` either read or dropped, an unknown one neither. Nothing in these keys
-/// refuses a body; that is the reason lists' job to check.
+/// what was listed, counting a non-list as one dropped and otherwise every element past
+/// the first `MAX_PARTS` as dropped and, within them, every element of a known `type`
+/// either read or dropped, an unknown one neither. Nothing in these keys refuses a body;
+/// that is the reason lists' job to check.
 struct DecodedExtras<'a> {
     kind: PeerKind,
     thread: Option<&'a str>,
@@ -3512,9 +3513,12 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
         )
     })?;
     let parts = first(entries, "parts");
-    let known_typed = parts.and_then(Value::as_array).map_or(0, |items| {
+    let items = parts.and_then(Value::as_array);
+    let past_the_cap = items.map_or(0, |items| items.len().saturating_sub(MAX_PARTS));
+    let known_typed = items.map_or(0, |items| {
         items
             .iter()
+            .take(MAX_PARTS)
             .filter(|item| {
                 item.as_map()
                     .and_then(|entries| first(entries, "type"))
@@ -3531,18 +3535,18 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
     });
     ensure(extras.parts <= known_typed, || {
         format!(
-            "message body: {} parts decoded from a list naming {known_typed} known types",
+            "message body: {} parts decoded from the first {MAX_PARTS} elements, which name {known_typed} known types",
             extras.parts
         )
     })?;
     let expected_dropped = if parts.is_some_and(|value| !value.is_array()) {
         1
     } else {
-        u32::try_from(known_typed - extras.parts).map_err(|err| err.to_string())?
+        u32::try_from(known_typed - extras.parts + past_the_cap).map_err(|err| err.to_string())?
     };
     ensure(extras.dropped_parts == expected_dropped, || {
         format!(
-            "message body: a parts that is not a list counts one dropped, else every known type not read; got {} for {parts:?}",
+            "message body: a parts that is not a list counts one dropped, else every element past the first {MAX_PARTS} and every known type within them not read; got {} for {parts:?}",
             extras.dropped_parts
         )
     })

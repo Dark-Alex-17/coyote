@@ -827,17 +827,19 @@ pub(crate) fn encode_parts(parts: &[RawPart]) -> Value {
 }
 
 /// Reads `parts`: the parts read, and how many were lost to the shape. A value that is
-/// not a list reads as no parts with one dropped; an element that is not a map or names
-/// no known `type` is skipped, so a part this build does not know never costs the
-/// message its words; one of a known type whose fields do not decode is dropped and
-/// counted, since the sender meant it and the receiver can tell.
+/// not a list reads as no parts with one dropped. The cap counts the list as it arrived:
+/// every element past the first `MAX_PARTS` is dropped and counted, whatever it holds.
+/// Within them, an element that is not a map or names no known `type` is skipped, so a
+/// part this build does not know never costs the message its words; one of a known type
+/// whose fields do not decode is dropped and counted, since the sender meant it and the
+/// receiver can tell.
 fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
     let Some(items) = value.as_array() else {
         return (Vec::new(), 1);
     };
     let mut parts = Vec::new();
-    let mut dropped = 0u32;
-    for item in items {
+    let mut dropped = u32::try_from(items.len().saturating_sub(MAX_PARTS)).unwrap_or(u32::MAX);
+    for item in items.iter().take(MAX_PARTS) {
         let Some(part) = MapReader::of(item, Dupes::FirstWins) else {
             continue;
         };
@@ -846,7 +848,7 @@ fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
         };
         match decode_part(&kind, part) {
             Some(Some(part)) => parts.push(part),
-            Some(None) => dropped += 1,
+            Some(None) => dropped = dropped.saturating_add(1),
             None => {}
         }
     }
