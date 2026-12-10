@@ -467,7 +467,22 @@ impl PeerMessage {
     /// there and kept as its path, dropped and counted when there is no inbox or the write
     /// fails. Runs on a blocking thread on the request path, since it touches the disk.
     pub(crate) fn new_with(
+        mut raw: RawPeerMessage,
+        limits: &PartLimits,
+        staging: Option<&InboxStaging>,
+    ) -> Self {
+        let fields = raw
+            .fields
+            .take()
+            .and_then(|fields| sanitize_fields(fields).ok());
+        Self::new_with_fields(raw, fields, limits, staging)
+    }
+
+    /// `new_with` for a receive path that has already sanitised `fields` to judge a
+    /// farewell on them; `raw.fields` is ignored.
+    fn new_with_fields(
         raw: RawPeerMessage,
+        fields: Option<serde_json::Value>,
         limits: &PartLimits,
         staging: Option<&InboxStaging>,
     ) -> Self {
@@ -489,7 +504,7 @@ impl PeerMessage {
                 .as_deref()
                 .and_then(|title| display_text(title, PEER_TITLE_MAX_CHARS)),
             content: display_text(&raw.content, PEER_CONTENT_MAX_CHARS).unwrap_or_default(),
-            fields: raw.fields.and_then(|fields| sanitize_fields(fields).ok()),
+            fields,
             timestamp: if raw.timestamp.is_finite() {
                 raw.timestamp
             } else {
@@ -4606,7 +4621,7 @@ impl Handler for PeerMessageHandler {
         let destination_hex = request.destination_hash.to_hex_string();
         let (id8, dest8) = (short(&identity_hex), short(&destination_hex));
         let link = request.link_id.to_hex_string();
-        let body = match from_request_body(&request.body) {
+        let mut body = match from_request_body(&request.body) {
             Ok(body) => body,
             Err(why) => {
                 debug!(
@@ -4623,7 +4638,13 @@ impl Handler for PeerMessageHandler {
             );
             return Reply::Silent;
         };
-        if is_farewell(body.kind, body.fields.as_ref()) {
+        // A farewell is judged on the fields as kept, so one whose fields break a cap
+        // loses its presence with them and lands as an ordinary bulletin.
+        let fields = body
+            .fields
+            .take()
+            .and_then(|fields| sanitize_fields(fields).ok());
+        if is_farewell(body.kind, fields.as_ref()) {
             debug!(
                 "Mesh farewell {} from {id8} (instance {dest8}) received on link {link}",
                 body.id
@@ -4677,8 +4698,9 @@ impl Handler for PeerMessageHandler {
         // Staging an inline file writes to disk, so the sanitising runs off the request
         // loop with the delivery.
         let delivered = tokio::task::spawn_blocking(move || {
-            let message = PeerMessage::new_with(
+            let message = PeerMessage::new_with_fields(
                 raw,
+                fields,
                 &surface.part_limits(),
                 surface.inbox_staging().as_ref(),
             );
@@ -4783,7 +4805,12 @@ impl InboundSink for PeerRouting<'_> {
             );
             return Delivery::Dropped;
         };
-        if is_farewell(kind, raw.fields.as_ref()) {
+        // Judged on the fields as kept, as on a link.
+        let fields = raw
+            .fields
+            .take()
+            .and_then(|fields| sanitize_fields(fields).ok());
+        if is_farewell(kind, fields.as_ref()) {
             debug!(
                 "Propagated farewell {} from {id8} (instance {dest8}) taken as presence",
                 raw.message_id
@@ -4814,7 +4841,8 @@ impl InboundSink for PeerRouting<'_> {
             Ok(()) => surface.inbox_staging(),
             Err(_) => None,
         };
-        let peer = PeerMessage::new_with(raw, &surface.part_limits(), staging.as_ref());
+        let peer =
+            PeerMessage::new_with_fields(raw, fields, &surface.part_limits(), staging.as_ref());
         if let Err(refusal) = admitted {
             debug!(
                 "Propagated {kind} {} from {id8} (instance {dest8}) over its limit: {}; filed in the inbox without an envoy run and without staging its inline files, the surface answers the first refusal of the hour",
