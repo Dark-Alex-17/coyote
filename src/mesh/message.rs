@@ -9613,6 +9613,80 @@ mod tests {
         );
     }
 
+    /// The part cap counts the list as it arrived: an element past the eighth is dropped
+    /// and counted whatever it holds, while an unknown, non-map or typeless element inside
+    /// the first eight is still skipped without counting.
+    #[test]
+    fn the_part_cap_counts_received_elements_on_both_routes() {
+        let unknown = || Value::Map(vec![(Value::from("type"), Value::from("zz"))]);
+        let text = |n: usize| {
+            Value::Map(vec![
+                (Value::from("type"), Value::from("text")),
+                (Value::from("text"), Value::from(format!("t{n}"))),
+            ])
+        };
+        let texts = |range: std::ops::Range<usize>| -> Vec<RawPart> {
+            range.map(|n| text_part(&format!("t{n}"))).collect()
+        };
+        let unknowns = |n: usize| std::iter::repeat_with(unknown).take(n);
+        let cases: Vec<(&str, Vec<Value>, Vec<RawPart>, u32)> = vec![
+            (
+                "eight unknown types then a text",
+                unknowns(8).chain([text(8)]).collect(),
+                vec![],
+                1,
+            ),
+            ("nine texts", (0..9).map(text).collect(), texts(0..8), 1),
+            (
+                "three unknown types then six texts",
+                unknowns(3).chain((3..9).map(text)).collect(),
+                texts(3..8),
+                1,
+            ),
+            (
+                "a non-map, a typeless map and six unknown types then a text",
+                [
+                    Value::from(7),
+                    Value::Map(vec![(Value::from("text"), Value::from("no type"))]),
+                ]
+                .into_iter()
+                .chain(unknowns(6))
+                .chain([text(8)])
+                .collect(),
+                vec![],
+                1,
+            ),
+            ("ten unknown types", unknowns(10).collect(), vec![], 2),
+            (
+                "seven unknown types then a text",
+                unknowns(7).chain([text(7)]).collect(),
+                texts(7..8),
+                0,
+            ),
+        ];
+        for (what, items, kept, dropped) in cases {
+            let (parts, dropped_on_link) = decoded_parts(items.clone());
+            assert_eq!(parts, kept, "link route: {what}");
+            assert_eq!(dropped_on_link, dropped, "link route: {what}");
+
+            let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "parts", Value::Array(items));
+            })) else {
+                panic!("a peer message: {what}");
+            };
+            assert_eq!(peer.parts, kept, "LXMF route: {what}");
+            assert_eq!(peer.dropped_parts, dropped, "LXMF route: {what}");
+
+            let message = PeerMessage::new(RawPeerMessage {
+                parts: peer.parts,
+                dropped_parts: peer.dropped_parts,
+                ..raw("hi")
+            });
+            assert_eq!(message.parts.len(), kept.len(), "admitted: {what}");
+            assert_eq!(message.dropped_parts, dropped, "admitted: {what}");
+        }
+    }
+
     #[test]
     fn a_text_part_over_the_content_cap_is_dropped() {
         let message = PeerMessage::new(with_parts(vec![

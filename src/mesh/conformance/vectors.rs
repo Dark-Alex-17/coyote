@@ -8468,6 +8468,13 @@ fn parts_value(parts: Vec<Value>) -> Value {
     set(body_value(), "parts", Value::Array(parts))
 }
 
+/// A parts list whose only known part is its ninth element, past the cap as received.
+fn eight_unknown_types_then_a_text() -> Vec<Value> {
+    let mut parts = vec![map(vec![("type", Value::from("zz"))]); MAX_PARTS];
+    parts.push(text_part_value("ninth"));
+    parts
+}
+
 fn body_with_parts(parts: Vec<RawPart>, dropped_parts: u32) -> PeerBody {
     PeerBody {
         parts,
@@ -8755,7 +8762,7 @@ fn part_vectors() -> Vec<Vector> {
             ),
         ),
         lxmf_peer(
-            "lxmf-peer-skips-non-map-parts-and-counts-unknown-types",
+            "lxmf-peer-skips-unknown-and-non-map-parts-and-counts-a-text-part-without-text",
             Kind::Invalid,
             peer_inbound(peer_fields(peer_parts_value(vec![
                 map(vec![("type", Value::from("sticker"))]),
@@ -8764,6 +8771,14 @@ fn part_vectors() -> Vec<Vector> {
                 text_part_value("kept"),
             ]))),
             peer_with_parts(vec![text_part("kept")], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-drops-and-counts-a-text-part-received-ninth-after-eight-unknown-types",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(
+                eight_unknown_types_then_a_text(),
+            ))),
+            peer_with_parts(vec![], 1),
         ),
         row(
             "link-and-lxmf-routes-read-the-same-parts",
@@ -8828,6 +8843,12 @@ fn part_vectors() -> Vec<Vector> {
                 text_part_value("kept"),
             ]),
             accepted_body(body_with_parts(vec![text_part("kept")], 0)),
+        ),
+        message(
+            "text-part-received-ninth-after-eight-unknown-types-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(eight_unknown_types_then_a_text()),
+            accepted_body(body_with_parts(vec![], 1)),
         ),
         message(
             "part-without-type-is-skipped",
