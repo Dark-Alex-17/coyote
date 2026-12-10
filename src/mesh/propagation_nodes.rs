@@ -9,10 +9,9 @@ use crate::mesh::peers::PeerChange;
 use crate::mesh::propagation::{
     MAX_ACCEPTED_STAMP_COST, PropagationNode, PropagationNodeError, propagation_node_destination,
 };
-use crate::mesh::propagation_fetch::FetchError;
 use crate::mesh::request::{redact_hashes, short};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
-use crate::mesh::write_atomically_owner_only;
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
+use crate::mesh::write_atomically;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
@@ -21,6 +20,7 @@ use rns_transport::identity::Identity;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -38,6 +38,13 @@ pub(crate) const PROPAGATION_NODE_TABLE_MAX_ENTRIES: usize = 32;
 pub(crate) const PROPAGATION_NODE_TTL: Duration = Duration::from_secs(4 * 360 * 60);
 
 pub(crate) const PROPAGATION_NODE_TABLE_VERSION: u64 = 1;
+
+const PROPAGATION_NODE_TABLE_STORE: Store = Store {
+    store: "propagation node table",
+    record: "propagation node table",
+    version: PROPAGATION_NODE_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 pub(crate) const PROPAGATION_NODE_TABLE_FILE: &str = "propagation-nodes.json";
 /// The shortest gap between two rounds of path requests for the configured propagation
@@ -142,6 +149,26 @@ pub(crate) enum PersistTrigger {
     Stop,
 }
 
+/// Returned by both pickers, `select` and `select_for_posting`. The sentence is worded for
+/// the fetch path, so posting callers map it to their own error rather than showing it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NodeSelectionError {
+    NoPropagationNode,
+}
+
+impl fmt::Display for NodeSelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoPropagationNode => write!(
+                f,
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for NodeSelectionError {}
+
 /// Keyed by destination hash and mirrored to `path` as JSON. Writes and `load` take the time
 /// so ordering is testable without a clock; the pickers read the clock, so no caller can
 /// pick a node that has aged out.
@@ -192,14 +219,9 @@ impl PropagationNodeTable {
         let stored = match fs::read(&path) {
             Ok(bytes) => match parse_node_file(&bytes) {
                 Ok(stored) => stored,
-                Err(NodeFileParse::Version(found)) => bail!(version_refusal(
-                    "propagation node table",
-                    &path,
-                    None,
-                    found,
-                    PROPAGATION_NODE_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(NodeFileParse::Version(found)) => {
+                    bail!(PROPAGATION_NODE_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(NodeFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -277,7 +299,7 @@ impl PropagationNodeTable {
         };
         let json = serde_json::to_vec_pretty(&file)
             .context("Failed to serialize the mesh propagation node table")?;
-        write_atomically_owner_only(&self.path, &json)
+        write_atomically(&self.path, &json)
     }
 
     /// Files one received announce when it is a propagation node's. Returns `false` for
@@ -444,7 +466,7 @@ impl PropagationNodeTable {
     /// (`LXMRouter.py:309`), which gates posting only, since `message_get_request` never
     /// reads it (`LXMRouter.py:1427-1429`), and a fetch mines no stamp. Both stay on the
     /// record for the posting picker.
-    pub(crate) fn select(&self) -> Result<PropagationNode, FetchError> {
+    pub(crate) fn select(&self) -> Result<PropagationNode, NodeSelectionError> {
         let now = SystemTime::now();
         let pinned = self.filed_pinned(now);
         if !pinned.is_empty() {
@@ -457,7 +479,7 @@ impl PropagationNodeTable {
             .filter(|record| !record.is_expired(now))
             .min_by_key(|record| (record.hops, Reverse(record.last_seen)))
             .map(|record| record.node.clone())
-            .ok_or(FetchError::NoPropagationNode)
+            .ok_or(NodeSelectionError::NoPropagationNode)
     }
 
     /// The node a post should go to: nearest by hops and most recently heard, as `select`,
@@ -466,7 +488,7 @@ impl PropagationNodeTable {
     /// dear node nearby does not hide an affordable one further off. While any pinned
     /// node is filed only pinned nodes are considered, so held mail never goes to a
     /// stranger's node that the owner's other machines do not fetch from.
-    pub(crate) fn select_for_posting(&self) -> Result<PropagationNode, FetchError> {
+    pub(crate) fn select_for_posting(&self) -> Result<PropagationNode, NodeSelectionError> {
         let now = SystemTime::now();
         let pinned = self.filed_pinned(now);
         let candidates = if pinned.is_empty() {
@@ -483,7 +505,7 @@ impl PropagationNodeTable {
             })
             .min_by_key(|record| (record.hops, Reverse(record.last_seen)))
             .map(|record| record.node.clone())
-            .ok_or(FetchError::NoPropagationNode)
+            .ok_or(NodeSelectionError::NoPropagationNode)
     }
 
     pub(crate) fn snapshot(&self) -> Vec<PropagationNodeRecord> {
@@ -595,23 +617,19 @@ impl ConfiguredPropagationNodes {
     }
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
+/// `Version` for a table the caller refuses; `Corrupt` for one it sets aside.
 fn parse_node_file(bytes: &[u8]) -> Result<Vec<StoredNode>, NodeFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_NODE_TABLE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_NODE_TABLE_VERSION {
-        return Err(NodeFileParse::Version(probe.version));
-    }
-    let file: PropagationNodeFile = serde_json::from_slice(bytes).map_err(|err| {
-        NodeFileParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_NODE_TABLE_VERSION} propagation node table: {err}"
-        ))
-    })?;
+    let file: PropagationNodeFile = PROPAGATION_NODE_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => NodeFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                NodeFileParse::Corrupt(PROPAGATION_NODE_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.nodes)
 }
 
@@ -642,33 +660,9 @@ fn set_aside_corrupt(path: &Path, what_happened: String) -> Vec<StoredNode> {
 
 #[cfg(test)]
 mod persisted_table_tests {
-    use super::super::test_support::TempDir;
+    use super::super::test_support::{TempDir, hex, node, t_recent, warning_naming};
     use super::*;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
-
-    use rns_transport::identity::PrivateIdentity as TransportIdentity;
-    use rns_transport::rand_core::OsRng;
-    use std::sync::LazyLock;
-
-    fn node() -> PropagationNode {
-        PropagationNode {
-            destination: propagation_node_destination(
-                *TransportIdentity::new_from_rand(OsRng).as_identity(),
-            ),
-            stamp_cost: 8,
-            per_transfer_limit_kb: 256,
-            propagation_enabled: true,
-        }
-    }
-
-    /// A fixed instant a few hours back, so every `t(secs)` here is in the past and well
-    /// inside `PROPAGATION_NODE_TTL` of the clock the pickers read.
-    static BASE: LazyLock<SystemTime> =
-        LazyLock::new(|| SystemTime::now() - Duration::from_secs(10_000));
-
-    fn t(secs: u64) -> SystemTime {
-        *BASE + Duration::from_secs(secs)
-    }
 
     fn path_in(tmp: &TempDir) -> PathBuf {
         tmp.path.join("mesh").join(PROPAGATION_NODE_TABLE_FILE)
@@ -678,20 +672,15 @@ mod persisted_table_tests {
         PropagationNodeTable::load(path_in(tmp), SystemTime::now())
     }
 
-    fn hex(node: &PropagationNode) -> String {
-        node.destination.address_hash.to_hex_string()
-    }
-
     #[test]
     fn a_heard_node_round_trips_and_is_selected_after_a_reload() {
         let tmp = TempDir::new("pn-table-round-trip");
         let table = load_now(&tmp).unwrap();
-        let near = node();
-        let mut far = node();
+        let near = node(true);
+        let mut far = node(false);
         far.stamp_cost = 3;
-        far.propagation_enabled = false;
-        table.observe(near.clone(), 1, t(100));
-        table.observe(far.clone(), 4, t(200));
+        table.observe(near.clone(), 1, t_recent(100));
+        table.observe(far.clone(), 4, t_recent(200));
         table.persist_if_dirty().unwrap();
 
         let reloaded = load_now(&tmp).unwrap();
@@ -704,7 +693,7 @@ mod persisted_table_tests {
             .unwrap();
         assert_eq!(
             (far_record.hops, far_record.last_seen),
-            (4, t(200)),
+            (4, t_recent(200)),
             "hops and when it was last heard survive"
         );
         assert_eq!(far_record.node.stamp_cost, 3);
@@ -722,11 +711,10 @@ mod persisted_table_tests {
     fn a_node_loaded_from_disk_is_picked_for_fetch_and_post_as_the_heard_one_is() {
         let tmp = TempDir::new("pn-table-loaded-picks");
         let heard = load_now(&tmp).unwrap();
-        let mut near = node();
-        near.propagation_enabled = false;
-        let far = node();
-        heard.observe(near.clone(), 1, t(100));
-        heard.observe(far.clone(), 3, t(200));
+        let near = node(false);
+        let far = node(true);
+        heard.observe(near.clone(), 1, t_recent(100));
+        heard.observe(far.clone(), 3, t_recent(200));
         heard.persist_if_dirty().unwrap();
 
         let loaded = load_now(&tmp).unwrap();
@@ -740,9 +728,9 @@ mod persisted_table_tests {
                 "{label}"
             );
             assert!(table.holds(&hex(&far), now), "{label}");
-            assert!(!table.holds(&hex(&node()), now), "{label}");
+            assert!(!table.holds(&hex(&node(true)), now), "{label}");
             assert!(
-                !table.holds(&hex(&far), t(200) + PROPAGATION_NODE_TTL),
+                !table.holds(&hex(&far), t_recent(200) + PROPAGATION_NODE_TTL),
                 "{label}"
             );
         }
@@ -756,7 +744,7 @@ mod persisted_table_tests {
         table.persist_if_dirty().unwrap();
         assert!(!tmp.path.join("mesh").exists());
 
-        table.observe(node(), 1, t(1));
+        table.observe(node(true), 1, t_recent(1));
         table.persist_if_dirty().unwrap();
         assert!(path_in(&tmp).exists());
         fs::remove_file(path_in(&tmp)).unwrap();
@@ -773,98 +761,11 @@ mod persisted_table_tests {
         use std::os::unix::fs::PermissionsExt;
         let tmp = TempDir::new("pn-table-mode");
         let table = load_now(&tmp).unwrap();
-        table.observe(node(), 1, t(1));
+        table.observe(node(true), 1, t_recent(1));
         table.persist_if_dirty().unwrap();
 
         let mode = fs::metadata(path_in(&tmp)).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-    }
-
-    #[test]
-    fn another_version_is_refused_and_left_in_place() {
-        let tmp = TempDir::new("pn-table-version");
-        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
-        let bytes = serde_json::to_vec(&serde_json::json!({
-            "version": PROPAGATION_NODE_TABLE_VERSION + 1,
-            "nodes": [],
-        }))
-        .unwrap();
-        fs::write(path_in(&tmp), &bytes).unwrap();
-
-        let err = match load_now(&tmp) {
-            Ok(_) => panic!("a newer table must be refused"),
-            Err(err) => err.to_string(),
-        };
-
-        assert!(err.contains("Mesh propagation node table"), "{err}");
-        assert!(err.contains(&path_in(&tmp).display().to_string()), "{err}");
-        assert!(err.contains("upgrade Coyote"), "{err}");
-        assert!(err.contains("move the file aside"), "{err}");
-        assert_eq!(fs::read(path_in(&tmp)).unwrap(), bytes);
-    }
-
-    #[test]
-    fn an_unreadable_file_is_set_aside_and_the_table_starts_empty() {
-        install_log_collector();
-        let tmp = TempDir::new("pn-table-corrupt");
-        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
-        let aside = path_in(&tmp).with_extension("json.corrupt");
-        for bytes in [
-            b"{not json".to_vec(),
-            serde_json::to_vec(&serde_json::json!({
-                "version": PROPAGATION_NODE_TABLE_VERSION,
-                "nodes": [],
-                "later": true,
-            }))
-            .unwrap(),
-        ] {
-            fs::write(path_in(&tmp), &bytes).unwrap();
-
-            let table = load_now(&tmp).unwrap();
-
-            assert!(table.snapshot().is_empty());
-            assert!(!path_in(&tmp).exists());
-            assert_eq!(fs::read(&aside).unwrap(), bytes);
-        }
-        let start = format!("Mesh propagation node table '{}' ", path_in(&tmp).display());
-        let outcome = format!(
-            ", so it was moved to '{aside}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{aside}' for a bug report or delete it.",
-            aside = aside.display()
-        );
-        let warns = warn_snapshot();
-        assert!(
-            warns
-                .iter()
-                .any(|line| line.starts_with(&start) && line.ends_with(&outcome)),
-            "no warning {start:?}...{outcome:?} in {warns:?}"
-        );
-    }
-
-    #[test]
-    fn a_file_that_cannot_be_moved_aside_says_to_move_or_remove_it_by_hand() {
-        install_log_collector();
-        let tmp = TempDir::new("pn-table-stuck");
-        let aside = path_in(&tmp).with_extension("json.corrupt");
-        // A non-empty directory where the set-aside copy goes makes the rename fail.
-        fs::create_dir_all(aside.join("occupied")).unwrap();
-        fs::write(path_in(&tmp), b"{not json").unwrap();
-
-        let table = load_now(&tmp).unwrap();
-
-        assert!(table.snapshot().is_empty());
-        let start = format!("Mesh propagation node table '{}' ", path_in(&tmp).display());
-        let moving = format!(", and moving it to '{}' failed: ", aside.display());
-        let next = format!(
-            ". The mesh starts with no propagation nodes and the next save overwrites the file. Move '{}' aside by hand to keep it for a bug report, or remove it.",
-            path_in(&tmp).display()
-        );
-        let warns = warn_snapshot();
-        assert!(
-            warns.iter().any(|line| line.starts_with(&start)
-                && line.contains(&moving)
-                && line.ends_with(&next)),
-            "no warning {start:?}...{moving:?}...{next:?} in {warns:?}"
-        );
     }
 
     /// A record whose key does not derive its stored hash is dropped on load; the rest of
@@ -874,10 +775,10 @@ mod persisted_table_tests {
         install_log_collector();
         let tmp = TempDir::new("pn-table-tampered");
         let table = load_now(&tmp).unwrap();
-        let kept = node();
-        let tampered = node();
-        table.observe(kept.clone(), 1, t(1));
-        table.observe(tampered.clone(), 1, t(2));
+        let kept = node(true);
+        let tampered = node(true);
+        table.observe(kept.clone(), 1, t_recent(1));
+        table.observe(tampered.clone(), 1, t_recent(2));
         table.persist_if_dirty().unwrap();
         let mut file: serde_json::Value =
             serde_json::from_slice(&fs::read(path_in(&tmp)).unwrap()).unwrap();
@@ -907,7 +808,7 @@ mod persisted_table_tests {
     fn a_file_over_the_cap_keeps_the_most_recently_heard() {
         let tmp = TempDir::new("pn-table-cap");
         let nodes: Vec<PropagationNode> = (0..=PROPAGATION_NODE_TABLE_MAX_ENTRIES)
-            .map(|_| node())
+            .map(|_| node(true))
             .collect();
         let records: Vec<StoredNode> = nodes
             .iter()
@@ -916,7 +817,7 @@ mod persisted_table_tests {
                 StoredNode::of(&PropagationNodeRecord {
                     node: node.clone(),
                     hops: 1,
-                    last_seen: t(1_000 + i as u64),
+                    last_seen: t_recent(1_000 + i as u64),
                 })
             })
             .collect();
@@ -937,11 +838,185 @@ mod persisted_table_tests {
         );
     }
 
+    fn moved_aside_text(what: &str) -> String {
+        format!(
+            "Mesh propagation node table '{{path}}' {what}, so it was moved to '{{aside}}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{{aside}}' for a bug report or delete it."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        install_log_collector();
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 1";
+        for (tag, bytes, what) in [
+            (
+                "pn-table-full-empty",
+                b"".as_slice(),
+                format!("{unversioned}: EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "pn-table-full-garbage",
+                b"{not json",
+                format!("{unversioned}: key must be a string at line 1 column 2"),
+            ),
+            (
+                "pn-table-full-unknown-field",
+                b"{\"version\": 1, \"nodes\": [], \"later\": true}",
+                "is not a version-1 propagation node table: unknown field `later`, expected `version` or `nodes` at line 1 column 35".to_string(),
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+            fs::write(path_in(&tmp), bytes).unwrap();
+            let aside = path_in(&tmp).with_extension("json.corrupt");
+            fs::write(&aside, "older corrupt copy").unwrap();
+
+            let table = load_now(&tmp).unwrap();
+
+            assert!(table.snapshot().is_empty());
+            assert!(!path_in(&tmp).exists(), "the unusable file is moved aside");
+            assert_eq!(fs::read(&aside).unwrap(), bytes);
+            assert_eq!(
+                warning_naming("Mesh propagation node table", &path_in(&tmp)),
+                moved_aside_text(&what)
+            );
+        }
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-full-unreadable");
+        fs::create_dir_all(path_in(&tmp)).unwrap();
+        let cause = fs::read(path_in(&tmp)).unwrap_err();
+
+        let table = load_now(&tmp).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert!(path_in(&tmp).with_extension("json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming("Mesh propagation node table", &path_in(&tmp)),
+            moved_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-full-stuck");
+        let aside = path_in(&tmp).with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(path_in(&tmp), b"{not json").unwrap();
+
+        let table = load_now(&tmp).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert_eq!(
+            warning_naming("Mesh propagation node table", &path_in(&tmp)),
+            format!(
+                "Mesh propagation node table '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2, and moving it to '{{aside}}' failed: {cause}. The mesh starts with no propagation nodes and the next save overwrites the file. Move '{{path}}' aside by hand to keep it for a bug report, or remove it."
+            )
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (2, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 1.",
+            ),
+        ] {
+            let tmp = TempDir::new("pn-table-full-version");
+            fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+            let bytes = format!("{{\"version\": {found}, \"nodes\": []}}");
+            fs::write(path_in(&tmp), &bytes).unwrap();
+
+            let err = match load_now(&tmp) {
+                Ok(_) => panic!("a version {found} table must be refused"),
+                Err(err) => err.to_string(),
+            };
+
+            assert_eq!(
+                err,
+                format!(
+                    "Mesh propagation node table '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
+                    path_in(&tmp).display()
+                )
+            );
+            assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
+        }
+    }
+
+    /// The version is read before the shape, so a table from a later layout is refused by
+    /// its version, not set aside for the field that layout added.
+    #[test]
+    fn a_foreign_shaped_newer_table_is_refused_by_its_version() {
+        let tmp = TempDir::new("pn-table-full-foreign-shape");
+        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+        let bytes = r#"{"version": 2, "later": true}"#;
+        fs::write(path_in(&tmp), bytes).unwrap();
+
+        let err = match load_now(&tmp) {
+            Ok(_) => panic!("a version 2 table must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh propagation node table '{}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                path_in(&tmp).display()
+            )
+        );
+        assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
+    }
+
+    /// A record whose key is not a key is dropped on load; the rest of the file loads.
+    #[test]
+    fn a_record_whose_key_is_not_a_key_is_dropped() {
+        install_log_collector();
+        let tmp = TempDir::new("pn-table-not-a-key");
+        let table = load_now(&tmp).unwrap();
+        let kept = node(true);
+        let broken = node(true);
+        table.observe(kept.clone(), 1, t_recent(1));
+        table.observe(broken.clone(), 1, t_recent(2));
+        table.persist_if_dirty().unwrap();
+        let mut file: serde_json::Value =
+            serde_json::from_slice(&fs::read(path_in(&tmp)).unwrap()).unwrap();
+        for stored in file["nodes"].as_array_mut().unwrap() {
+            if stored["destination_hash"] == serde_json::json!(hex(&broken)) {
+                stored["public_key"] = serde_json::json!("not hex");
+            }
+        }
+        fs::write(path_in(&tmp), serde_json::to_vec(&file).unwrap()).unwrap();
+
+        let reloaded = load_now(&tmp).unwrap();
+
+        let hashes: Vec<String> = reloaded.snapshot().iter().map(|r| hex(&r.node)).collect();
+        assert_eq!(hashes, vec![hex(&kept)]);
+        assert!(path_in(&tmp).exists(), "the file is not set aside");
+        let dropped = format!(
+            "Dropped stored propagation node {}: its public key is not a key",
+            short(&hex(&broken))
+        );
+        assert!(
+            debug_snapshot().iter().any(|line| line == &dropped),
+            "no debug line {dropped:?}"
+        );
+    }
+
     #[test]
     fn a_stale_nearer_node_loses_to_a_fresh_farther_one() {
         let table = PropagationNodeTable::new();
-        let stale = node();
-        let fresh = node();
+        let stale = node(true);
+        let fresh = node(true);
         table.observe(stale.clone(), 1, SystemTime::now() - PROPAGATION_NODE_TTL);
         table.observe(fresh.clone(), 2, SystemTime::now());
 
@@ -955,8 +1030,8 @@ mod persisted_table_tests {
         let tmp = TempDir::new("pn-table-stale");
         let now = SystemTime::now();
         let table = PropagationNodeTable::load(path_in(&tmp), now).unwrap();
-        let stale = node();
-        let fresh = node();
+        let stale = node(true);
+        let fresh = node(true);
         table.observe(stale.clone(), 1, now - PROPAGATION_NODE_TTL);
         table.observe(
             fresh.clone(),
@@ -986,7 +1061,7 @@ mod persisted_table_tests {
         // A regular file where the mesh directory goes makes every save fail.
         fs::write(tmp.path.join("mesh"), b"").unwrap();
         let table = PropagationNodeTable::empty(path_in(&tmp));
-        table.observe(node(), 1, t(1));
+        table.observe(node(true), 1, t_recent(1));
 
         table.persist_if_dirty_or_warn(PersistTrigger::Timer);
         table.persist_if_dirty_or_warn(PersistTrigger::Stop);
@@ -1020,12 +1095,12 @@ mod tests {
     use super::*;
     use crate::mesh::propagation::pn_announce_app_data;
     use crate::mesh::session_destination_name;
+    use crate::mesh::test_support::{hex, node, t_recent};
     use crate::testing::{debug_snapshot, install_log_collector};
 
     use rns_transport::destination::{DestinationName, SingleOutputDestination};
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
     use rns_transport::rand_core::OsRng;
-    use std::sync::LazyLock;
 
     fn desc(aspect: &str) -> DestinationDesc {
         SingleOutputDestination::new(
@@ -1035,29 +1110,7 @@ mod tests {
         .desc
     }
 
-    fn node(enabled: bool) -> PropagationNode {
-        PropagationNode {
-            destination: desc("propagation"),
-            stamp_cost: 8,
-            per_transfer_limit_kb: 256,
-            propagation_enabled: enabled,
-        }
-    }
-
-    /// A fixed instant a few hours back, so every `t(secs)` here is in the past and well
-    /// inside `PROPAGATION_NODE_TTL` of the clock the pickers read.
-    static BASE: LazyLock<SystemTime> =
-        LazyLock::new(|| SystemTime::now() - Duration::from_secs(10_000));
-
-    fn t(secs: u64) -> SystemTime {
-        *BASE + Duration::from_secs(secs)
-    }
-
-    fn hex(node: &PropagationNode) -> String {
-        node.destination.address_hash.to_hex_string()
-    }
-
-    fn select_error(table: &PropagationNodeTable) -> FetchError {
+    fn select_error(table: &PropagationNodeTable) -> NodeSelectionError {
         match table.select() {
             Ok(node) => panic!("expected no node, got {}", hex(&node)),
             Err(err) => err,
@@ -1068,13 +1121,17 @@ mod tests {
     fn empty_table_selects_nothing_with_the_teaching_error() {
         let table = PropagationNodeTable::new();
         let err = select_error(&table);
-        assert_eq!(err, FetchError::NoPropagationNode);
+        assert_eq!(err, NodeSelectionError::NoPropagationNode);
         let text = err.to_string();
         assert!(
             text.contains("No LXMF propagation node has announced"),
             "{text}"
         );
         assert!(text.contains("interfaces"), "{text}");
+        assert_eq!(
+            text,
+            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+        );
     }
 
     #[test]
@@ -1083,11 +1140,11 @@ mod tests {
         let far = node(true);
         let near = node(true);
         let nearest_but_disabled = node(false);
-        table.observe(far.clone(), 3, t(10));
-        table.observe(near.clone(), 2, t(5));
+        table.observe(far.clone(), 3, t_recent(10));
+        table.observe(near.clone(), 2, t_recent(5));
         assert_eq!(hex(&table.select().unwrap()), hex(&near));
 
-        table.observe(nearest_but_disabled.clone(), 1, t(20));
+        table.observe(nearest_but_disabled.clone(), 1, t_recent(20));
         let selected = table.select().unwrap();
         assert_eq!(hex(&selected), hex(&nearest_but_disabled));
         assert!(!selected.propagation_enabled);
@@ -1104,11 +1161,11 @@ mod tests {
         let table = PropagationNodeTable::new();
         let stale = node(true);
         let fresh = node(true);
-        table.observe(stale.clone(), 2, t(100));
-        table.observe(fresh.clone(), 2, t(200));
+        table.observe(stale.clone(), 2, t_recent(100));
+        table.observe(fresh.clone(), 2, t_recent(200));
         assert_eq!(hex(&table.select().unwrap()), hex(&fresh));
 
-        table.observe(stale.clone(), 2, t(300));
+        table.observe(stale.clone(), 2, t_recent(300));
         assert_eq!(hex(&table.select().unwrap()), hex(&stale));
     }
 
@@ -1117,16 +1174,16 @@ mod tests {
         let table = PropagationNodeTable::new();
         assert!(matches!(
             table.select_for_posting(),
-            Err(FetchError::NoPropagationNode)
+            Err(NodeSelectionError::NoPropagationNode)
         ));
         let disabled_near = node(false);
         let mut dear_near = node(true);
         dear_near.stamp_cost = MAX_ACCEPTED_STAMP_COST + 1;
         let mut affordable_far = node(true);
         affordable_far.stamp_cost = MAX_ACCEPTED_STAMP_COST;
-        table.observe(disabled_near.clone(), 1, t(30));
-        table.observe(dear_near.clone(), 1, t(20));
-        table.observe(affordable_far.clone(), 4, t(10));
+        table.observe(disabled_near.clone(), 1, t_recent(30));
+        table.observe(dear_near.clone(), 1, t_recent(20));
+        table.observe(affordable_far.clone(), 4, t_recent(10));
 
         assert_eq!(
             hex(&table.select_for_posting().unwrap()),
@@ -1139,7 +1196,7 @@ mod tests {
         );
 
         let affordable_near = node(true);
-        table.observe(affordable_near.clone(), 1, t(5));
+        table.observe(affordable_near.clone(), 1, t_recent(5));
         assert_eq!(
             hex(&table.select_for_posting().unwrap()),
             hex(&affordable_near)
@@ -1150,15 +1207,21 @@ mod tests {
     fn observe_refreshes_in_place_and_reports_the_change() {
         let table = PropagationNodeTable::new();
         let first = node(true);
-        assert_eq!(table.observe(first.clone(), 4, t(1)), PeerChange::Added);
+        assert_eq!(
+            table.observe(first.clone(), 4, t_recent(1)),
+            PeerChange::Added
+        );
         let mut updated = first.clone();
         updated.stamp_cost = 12;
-        assert_eq!(table.observe(updated, 1, t(2)), PeerChange::Refreshed);
+        assert_eq!(
+            table.observe(updated, 1, t_recent(2)),
+            PeerChange::Refreshed
+        );
 
         let records = table.snapshot();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].hops, 1);
-        assert_eq!(records[0].last_seen, t(2));
+        assert_eq!(records[0].last_seen, t_recent(2));
         assert_eq!(records[0].node.stamp_cost, 12);
     }
 
@@ -1169,14 +1232,14 @@ mod tests {
         let mut nodes = Vec::new();
         for i in 0..PROPAGATION_NODE_TABLE_MAX_ENTRIES {
             let candidate = node(true);
-            table.observe(candidate.clone(), 1, t(1_000 + i as u64));
+            table.observe(candidate.clone(), 1, t_recent(1_000 + i as u64));
             nodes.push(candidate);
         }
         // The oldest is refreshed so eviction has to follow last_seen, not insertion order.
-        table.observe(nodes[0].clone(), 1, t(5_000));
+        table.observe(nodes[0].clone(), 1, t_recent(5_000));
 
         let newcomer = node(true);
-        table.observe(newcomer.clone(), 1, t(5_001));
+        table.observe(newcomer.clone(), 1, t_recent(5_001));
 
         let kept: Vec<String> = table.snapshot().iter().map(|r| hex(&r.node)).collect();
         assert_eq!(kept.len(), PROPAGATION_NODE_TABLE_MAX_ENTRIES);
@@ -1199,8 +1262,14 @@ mod tests {
         let table = PropagationNodeTable::new();
         let pn = desc("propagation");
         let key = pn.address_hash.to_hex_string();
-        assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 8, 256), 2, false, t(1)));
-        let aged = t(1) + PROPAGATION_NODE_TTL + Duration::from_secs(1);
+        assert!(table.observe_announce(
+            &pn,
+            &pn_announce_app_data(true, 8, 256),
+            2,
+            false,
+            t_recent(1)
+        ));
+        let aged = t_recent(1) + PROPAGATION_NODE_TTL + Duration::from_secs(1);
         assert!(!table.holds(&key, aged));
 
         assert_eq!(
@@ -1262,18 +1331,40 @@ mod tests {
     fn a_path_response_refreshes_a_known_node_without_moving_last_seen() {
         let table = PropagationNodeTable::new();
         let pn = desc("propagation");
-        assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 8, 256), 2, false, t(1)));
+        assert!(table.observe_announce(
+            &pn,
+            &pn_announce_app_data(true, 8, 256),
+            2,
+            false,
+            t_recent(1)
+        ));
 
-        assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 12, 256), 4, true, t(9)));
+        assert!(table.observe_announce(
+            &pn,
+            &pn_announce_app_data(true, 12, 256),
+            4,
+            true,
+            t_recent(9)
+        ));
         let record = table.snapshot().pop().unwrap();
-        assert_eq!(record.last_seen, t(1), "a path response is not a sighting");
+        assert_eq!(
+            record.last_seen,
+            t_recent(1),
+            "a path response is not a sighting"
+        );
         assert_eq!(record.hops, 4, "the route it names is kept");
         assert_eq!(record.node.stamp_cost, 12, "the record it carries is kept");
 
-        assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 12, 256), 4, false, t(10)));
+        assert!(table.observe_announce(
+            &pn,
+            &pn_announce_app_data(true, 12, 256),
+            4,
+            false,
+            t_recent(10)
+        ));
         assert_eq!(
             table.snapshot().pop().unwrap().last_seen,
-            t(10),
+            t_recent(10),
             "an announce is"
         );
 
@@ -1283,14 +1374,14 @@ mod tests {
             &pn_announce_app_data(true, 8, 256),
             1,
             true,
-            t(11)
+            t_recent(11)
         ));
         let filed = table
             .snapshot()
             .into_iter()
             .find(|record| hex(&record.node) == fresh.address_hash.to_hex_string())
             .expect("an unknown node named by a path response is filed");
-        assert_eq!(filed.last_seen, t(11));
+        assert_eq!(filed.last_seen, t_recent(11));
     }
 
     #[test]
@@ -1304,8 +1395,14 @@ mod tests {
         )
         .desc;
 
-        assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 8, 256), 2, false, t(1)));
-        assert!(!table.observe_announce(&coyote, b"not a pn", 1, false, t(1)));
+        assert!(table.observe_announce(
+            &pn,
+            &pn_announce_app_data(true, 8, 256),
+            2,
+            false,
+            t_recent(1)
+        ));
+        assert!(!table.observe_announce(&coyote, b"not a pn", 1, false, t_recent(1)));
         assert_eq!(table.snapshot().len(), 1);
         assert_eq!(table.select().unwrap().stamp_cost, 8);
 
@@ -1316,7 +1413,7 @@ mod tests {
             &pn_announce_app_data(true, 30, 256),
             3,
             false,
-            t(1)
+            t_recent(1)
         ));
         let filed = table
             .snapshot()
@@ -1328,7 +1425,7 @@ mod tests {
 
         // A propagation announce that does not parse is handled (dropped), not passed on.
         let broken = desc("propagation");
-        assert!(table.observe_announce(&broken, b"\x90", 1, false, t(2)));
+        assert!(table.observe_announce(&broken, b"\x90", 1, false, t_recent(2)));
         assert_eq!(table.snapshot().len(), 2);
         let ignored = format!(
             "Ignored propagation node announce from {} (1 hops)",
@@ -1350,10 +1447,10 @@ mod tests {
         let table = PropagationNodeTable::new();
         let pinned = node(true);
         table.pin(&[hex(&pinned)]);
-        table.observe(pinned.clone(), 9, t(1));
+        table.observe(pinned.clone(), 9, t_recent(1));
         let strangers: Vec<PropagationNode> = (0..33).map(|_| node(true)).collect();
         for (index, stranger) in strangers.iter().enumerate() {
-            table.observe(stranger.clone(), 1, t(2 + index as u64));
+            table.observe(stranger.clone(), 1, t_recent(2 + index as u64));
         }
 
         let held: Vec<String> = table
@@ -1395,7 +1492,7 @@ mod tests {
         let table = PropagationNodeTable::new();
         let (pinned, aged, stranger) = (node(true), node(true), node(true));
         table.pin(&[hex(&pinned), hex(&aged)]);
-        table.observe(stranger.clone(), 3, t(1));
+        table.observe(stranger.clone(), 3, t_recent(1));
         table.observe(aged, 1, SystemTime::now() - PROPAGATION_NODE_TTL * 2);
         assert_eq!(hex(&table.select().unwrap()), hex(&stranger));
         assert_eq!(hex(&table.select_for_posting().unwrap()), hex(&stranger));
@@ -1407,8 +1504,8 @@ mod tests {
         let table = PropagationNodeTable::new();
         let pinned = node(false);
         table.pin(&[hex(&pinned)]);
-        table.observe(pinned.clone(), 3, t(1));
-        table.observe(node(true), 1, t(2));
+        table.observe(pinned.clone(), 3, t_recent(1));
+        table.observe(node(true), 1, t_recent(2));
         assert!(table.select_for_posting().is_err());
         assert_eq!(hex(&table.select().unwrap()), hex(&pinned));
     }
@@ -1423,10 +1520,10 @@ mod tests {
         let (first, second) = (node(true), node(true));
         let pinned = [hex(&first), hex(&second)];
         table.pin(&pinned);
-        table.observe(first.clone(), 4, t(1));
-        table.observe(second.clone(), 5, t(2));
+        table.observe(first.clone(), 4, t_recent(1));
+        table.observe(second.clone(), 5, t_recent(2));
         for index in 0..40 {
-            table.observe(node(true), 1, t(3 + index));
+            table.observe(node(true), 1, t_recent(3 + index));
         }
         assert_eq!(table.fetch_rotation(), 2);
         let mut asked = Vec::new();

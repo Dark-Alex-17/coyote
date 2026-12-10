@@ -11,7 +11,6 @@
 use super::{Kind, Listed};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
 use crate::config::{MeshConfig, Session};
-use crate::function::mesh::inherit_reply_thread;
 use crate::mesh::access::{
     ACCESS_TYPE, AccessMessage, AccessOutcome, AccessRefusal, AccessRouting, ValidAccess,
     access_message, decode_access_message, validate_access,
@@ -23,9 +22,9 @@ use crate::mesh::announce::{
 };
 use crate::mesh::card::{
     ABOUT_MAX_CHARS, BRANCH_MAX_CHARS, CardRepo, CardSource, CardState, CardTodo,
-    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, REPO_NAME_MAX_CHARS, STATE_IDLE,
-    STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard, StatusError,
-    TODO_GOAL_MAX_CHARS,
+    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, PLAN_TITLE_MAX_CHARS,
+    REPO_NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard,
+    StatusError, TODO_GOAL_MAX_CHARS,
 };
 use crate::mesh::events::AccessDecision;
 use crate::mesh::grants::GRANT_RECORD_VERSION;
@@ -59,12 +58,12 @@ use crate::mesh::propagation::{
     prepare_envelope,
 };
 use crate::mesh::propagation_fetch::{
-    Delivery, Discard, FetchError, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
+    Delivery, Discard, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
     MIN_FETCHED_MESSAGE_BYTES, PROPAGATION_STORE_VERSION, check_bounds,
 };
 use crate::mesh::propagation_nodes::{
-    PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION, PROPAGATION_NODE_TTL,
-    PropagationNodeFile, PropagationNodeTable, StoredNode,
+    NodeSelectionError, PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION,
+    PROPAGATION_NODE_TTL, PropagationNodeFile, PropagationNodeTable, StoredNode,
 };
 use crate::mesh::protocol::{
     Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION, VersionRefusal,
@@ -310,6 +309,60 @@ pub(super) fn listed() -> Vec<Listed> {
             family: vector.case.family(),
         })
         .collect()
+}
+
+/// The bytes each row with fixed-data input hands its codec, packed where the input is a
+/// `Value`, keyed by row name. An encode row records the bytes it expects instead, and a
+/// fetched message is recorded as its title, content and fields. Rows whose input is a
+/// constructor's arguments, text or a check function have no bytes and are left out.
+pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vectors()
+        .into_iter()
+        .filter_map(|vector| {
+            let bytes = match vector.case {
+                Case::Announce { app_data, .. } | Case::PnAnnounce { app_data, .. } => app_data,
+                Case::AnnounceEncode {
+                    expect: EncodeAction::Bytes(bytes),
+                    ..
+                } => bytes,
+                Case::Card { value, .. }
+                | Case::MessageBody { value, .. }
+                | Case::Ack { value, .. } => packed(&value),
+                Case::CardEncode { expect, .. } => packed(&expect),
+                Case::KnockBody {
+                    body: Some(body), ..
+                } => packed(&body),
+                Case::LxmfKnock { message, .. } | Case::LxmfPeer { message, .. } => {
+                    packed_message(message)
+                }
+                Case::AnnounceEncode {
+                    expect: EncodeAction::Refused,
+                    ..
+                }
+                | Case::KnockBody { body: None, .. }
+                | Case::AnnouncePolicy { .. }
+                | Case::MessageBodyEncode { .. }
+                | Case::Outbound { .. }
+                | Case::KnockIntro { .. }
+                | Case::Text { .. }
+                | Case::HashText { .. }
+                | Case::Trust { .. }
+                | Case::Derivation(_)
+                | Case::Registry(_)
+                | Case::Custom(_) => return None,
+            };
+            Some((vector.name, bytes))
+        })
+        .collect()
+}
+
+fn packed_message(message: InboundMessage) -> Vec<u8> {
+    let bytes = |part: Option<Vec<u8>>| part.map_or(Value::Nil, Value::Binary);
+    packed(&Value::Array(vec![
+        bytes(message.title),
+        bytes(message.content),
+        message.fields.unwrap_or(Value::Nil),
+    ]))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -912,16 +965,9 @@ fn raw(fields: Option<serde_json::Value>, title: Option<&str>, content: &str) ->
         title: title.map(str::to_string),
         content: content.to_string(),
         fields,
-        timestamp: 1_700_000_000.0,
         message_id: "m-1".to_string(),
-        in_reply_to: None,
-        kind: PeerKind::Message,
         via: PeerVia::StoreAndForward,
-        thread: None,
-        disposition: None,
-        retry_after: None,
-        parts: Vec::new(),
-        dropped_parts: 0,
+        ..RawPeerMessage::fixture()
     }
 }
 
@@ -2526,7 +2572,7 @@ fn pn_vectors() -> Vec<Vector> {
                     "skipped once the ttl has run out",
                     aged.select()
                         .map(|node| node.destination.address_hash.to_hex_string()),
-                    Err(FetchError::NoPropagationNode),
+                    Err(NodeSelectionError::NoPropagationNode),
                 )
             }),
         ),
@@ -3489,19 +3535,19 @@ fn ext_vectors() -> Vec<Vector> {
             },
         ),
         row(
-            "card-string-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-string-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from("Ship")),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
-            "card-integer-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-integer-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from(1)),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
@@ -5288,6 +5334,12 @@ fn status_vectors() -> Vec<Vector> {
             accepted(minimal_card()),
         ),
         card(
+            "card-nil-plan-is-treated-as-absent",
+            Kind::Valid,
+            set(card_value(), "plan", Value::Nil),
+            accepted(minimal_card()),
+        ),
+        card(
             "card-repo-with-name-and-branch-is-kept",
             Kind::Valid,
             card_sub(
@@ -5850,6 +5902,60 @@ fn status_vectors() -> Vec<Vector> {
                 ],
             ),
             malformed("`branch` is not a string"),
+        ),
+        card(
+            "card-empty-plan-map-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-nil-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::Nil)]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-whitespace-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("  "))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-plan-title-of-only-invisible-characters-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("\u{200B}\u{1b}[2J"))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-integer-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from(7))]),
+            malformed("`title` is not a string"),
+        ),
+        card(
+            "card-plan-title-at-120-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-title-of-121-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS + 1))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-with-an-unknown-sub-key-is-accepted-without-it",
+            Kind::Valid,
+            card_sub(
+                "plan",
+                vec![
+                    ("title", Value::from("Ship")),
+                    ("owner", Value::from("ada")),
+                ],
+            ),
+            accepted(minimal_card()),
         ),
         card(
             "card-nil-repo-branch-is-treated-as-absent",
@@ -9868,6 +9974,18 @@ fn reply_body() -> PeerBody {
     }
 }
 
+/// A refused reply, the base for the `retry_after` rows.
+fn refused_reply_value() -> Value {
+    set(reply_value(), "disposition", Value::from("refused"))
+}
+
+fn refused_reply_body() -> PeerBody {
+    PeerBody {
+        disposition: Some(Disposition::Refused),
+        ..reply_body()
+    }
+}
+
 /// What `peer(PeerKind::Message, "m-1", None)` wraps, for struct-update rows.
 fn lxmf_body() -> LxmfPeer {
     LxmfPeer {
@@ -9899,12 +10017,23 @@ fn lxmf(peer: LxmfPeer) -> PeerLxmf {
     PeerLxmf::Peer(Box::new(peer))
 }
 
+fn lxmf_refused_reply() -> LxmfPeer {
+    LxmfPeer {
+        disposition: Some(Disposition::Refused),
+        ..lxmf_reply()
+    }
+}
+
 fn peer_reply_data() -> Value {
     set(
         set(peer_data(), "kind", Value::from("reply")),
         "in_reply_to",
         Value::from("q-1"),
     )
+}
+
+fn peer_refused_reply_data() -> Value {
+    set(peer_reply_data(), "disposition", Value::from("refused"))
 }
 
 /// A reply with every optional key set, for the key-order and sender-contract rows.
@@ -10183,65 +10312,151 @@ fn disp_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             set(reply_value(), "retry_after", Value::from(60u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-at-u32-max-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-0-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(refused_reply_value(), "retry_after", Value::from(60u32)),
             accepted_body(PeerBody {
+                retry_after: Some(60),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-at-u32-max-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(PeerBody {
+                retry_after: Some(u32::MAX),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-0-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(PeerBody {
+                retry_after: Some(0),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(
+                set(
+                    reply_value(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                disposition: Some(Disposition::BudgetExhausted),
                 retry_after: Some(60),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-at-u32-max-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            "answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ),
             accepted_body(PeerBody {
-                retry_after: Some(u32::MAX),
+                disposition: Some(Disposition::Escalated),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-0-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(0u32)),
-            accepted_body(PeerBody {
-                retry_after: Some(0),
-                ..reply_body()
-            }),
+            "unknown-disposition-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("shrugged")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
         ),
         message(
             "reply-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             set(
-                reply_value(),
+                refused_reply_value(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ),
-            accepted_body(reply_body()),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from("60")),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from("60")),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-negative-1-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from(-1)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from(-1)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-float-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::F64(60.0)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::F64(60.0)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "retry-after-on-a-message-is-dropped",
             Kind::Invalid,
             set(body_value(), "retry_after", Value::from(60u32)),
             accepted_body(body()),
+        ),
+        message(
+            "retry-after-on-a-refused-ask-is-dropped",
+            Kind::Invalid,
+            set(
+                set(
+                    set(body_value(), "kind", Value::from("ask")),
+                    "disposition",
+                    Value::from("refused"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                kind: PeerKind::Ask,
+                ..body()
+            }),
         ),
         lxmf_peer(
             "lxmf-peer-thread-with-a-space-is-dropped",
@@ -10328,15 +10543,66 @@ fn disp_vectors() -> Vec<Vector> {
             lxmf(lxmf_body()),
         ),
         lxmf_peer(
-            "lxmf-peer-reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "lxmf-peer-reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             peer_inbound(peer_fields(set(
                 peer_reply_data(),
                 "retry_after",
                 Value::from(60u32),
             ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                peer_refused_reply_data(),
+                "retry_after",
+                Value::from(60u32),
+            ))),
             lxmf(LxmfPeer {
                 retry_after: Some(60),
+                ..lxmf_refused_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                set(
+                    peer_reply_data(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::BudgetExhausted),
+                retry_after: Some(60),
+                ..lxmf_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::Escalated),
                 ..lxmf_reply()
             }),
         ),
@@ -10344,21 +10610,21 @@ fn disp_vectors() -> Vec<Vector> {
             "lxmf-peer-reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from("60"),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-on-a-message-is-dropped",
@@ -10760,33 +11026,36 @@ fn disp_vectors() -> Vec<Vector> {
                     OutboundPeer::new(PeerKind::Reply, "a", None, Some(id), None)
                         .map_err(|err| err.to_string())
                 };
-                let inherited =
-                    inherit_reply_thread(&slot, reply_to("q-1")?).map_err(|err| err.to_string())?;
+                let inherited = slot
+                    .inherit_reply_thread(reply_to("q-1")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a reply to a question of ours takes its thread",
                     inherited.thread.as_deref(),
                     Some("t-1"),
                 )?;
-                let unknown =
-                    inherit_reply_thread(&slot, reply_to("q-9")?).map_err(|err| err.to_string())?;
+                let unknown = slot
+                    .inherit_reply_thread(reply_to("q-9")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "to a message we do not know it omits thread",
                     unknown.thread,
                     None,
                 )?;
-                let named = inherit_reply_thread(
-                    &slot,
-                    reply_to("q-1")?
-                        .with_thread(Some("t-own".to_string()))
-                        .map_err(|err| err.to_string())?,
-                )
-                .map_err(|err| err.to_string())?;
+                let named = slot
+                    .inherit_reply_thread(
+                        reply_to("q-1")?
+                            .with_thread(Some("t-own".to_string()))
+                            .map_err(|err| err.to_string())?,
+                    )
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a thread already named is kept",
                     named.thread.as_deref(),
                     Some("t-own"),
                 )?;
-                let root = inherit_reply_thread(&slot, outbound(PeerKind::Message, "hi"))
+                let root = slot
+                    .inherit_reply_thread(outbound(PeerKind::Message, "hi"))
                     .map_err(|err| err.to_string())?;
                 same(
                     "a message that answers nothing keeps none",

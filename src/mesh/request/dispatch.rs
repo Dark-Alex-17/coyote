@@ -7,8 +7,9 @@ use crate::mesh::request::frame::{Envelope, EnvelopeError, PathHash};
 use crate::mesh::request::handler::{Admission, InboundRequest, Reply, RequestHandler};
 use crate::mesh::request::short;
 use crate::mesh::trust::{
-    BindingConflict, Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore,
+    Decision, DropReason, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore,
 };
+use crate::mesh::wire::{Dupes, MapReader};
 
 use async_trait::async_trait;
 use parking_lot::RwLock;
@@ -161,17 +162,12 @@ impl DispatchError {
     /// keys and nothing else with a lowercase 16-byte hex hash; anything else reads as
     /// no dispatch error at all.
     pub(crate) fn from_value(value: &Value) -> Option<Self> {
-        let entries = value.as_map()?;
-        let field = |name: &str| {
-            entries
-                .iter()
-                .find(|(key, _)| key.as_str() == Some(name))
-                .and_then(|(_, value)| value.as_str())
-        };
+        let reader = MapReader::of(value, Dupes::FirstWins)?;
+        let field = |name: &str| reader.str(name).and_then(Result::ok);
         match field("error")? {
             "unknown_path" => {
                 let path_hash = field("path_hash")?;
-                let exact_shape = entries.len() == 2
+                let exact_shape = reader.entries().len() == 2
                     && path_hash.len() == 2 * ADDRESS_HASH_SIZE
                     && path_hash
                         .bytes()
@@ -213,20 +209,24 @@ enum Route {
     NoProvider(&'static str),
 }
 
-/// The trust gate in front of every handler. Identity comes first: a peer the trust list
-/// does not name gets no reply and the envelope is never read, and `handle` reads the
-/// identity's standing again so a peer untrusted or blocked after `admit` let it through
-/// still gets no reply.
+/// The trust gate in front of every handler. A path with no route is dropped before
+/// anything else, whoever asks and whatever the envelope holds: it is a path the node does
+/// not register, and the transport drops those before any stage runs.
 ///
-/// The protocol version comes next, before the body is read: an envelope naming a version
+/// Identity comes next: a peer the trust list does not name gets no reply and the envelope
+/// is never read, and `handle` reads the identity's standing again so a peer untrusted or
+/// blocked after `admit` let it through still gets no reply.
+///
+/// The protocol version follows, before the body is read: an envelope naming a version
 /// this node does not speak is answered with the version refusal and nothing else is
-/// judged, on every path alike, so a peer on another version learns that and only that.
+/// judged, on every routed path alike, so a peer on another version learns that and only
+/// that.
 ///
-/// Destination comes third, and it is the requester's own: each request names the instance
-/// asking, the destination judged is derived from that name and the identity proven on
-/// the link, so a peer can only claim instances that are its own. A body that names no
-/// instance is refused without a knock. A known identity asking from an instance it is
-/// not trusted on is refused, and knocks when that is only because nobody trusted it
+/// Destination is judged after that, and it is the requester's own: each request names
+/// the instance asking, the destination judged is derived from that name and the identity
+/// proven on the link, so a peer can only claim instances that are its own. A body that
+/// names no instance is refused without a knock. A known identity asking from an instance
+/// it is not trusted on is refused, and knocks when that is only because nobody trusted it
 /// there yet; when the instance it names is one the list binds to another identity, the
 /// store marks that record instead and no knock is filed. Both verdicts are the store's;
 /// nothing here reads the trust file or ranks rules itself. Under
@@ -288,26 +288,29 @@ impl Dispatcher {
         Ok(displaced)
     }
 
-    /// Answers a verdict the store refused under `rule`, `collisions` being the records the
-    /// origin re-derives under another identity. A default-closed refusal knocks first,
-    /// since nobody has trusted the instance yet. A blocked identity hears nothing, as it
-    /// would have from `admit`: the block may have landed after `handle` read its standing,
-    /// and the refusal taxonomy promises blocked peers silence either way. An identity
-    /// naming an instance bound to another identity does not knock: the store's key-change
-    /// error to the human replaces the knock. A denied requester over a colliding record is
-    /// refused for the deny and still marks the record: the human is told in every case.
-    /// An identity-changed refusal over no record is a presence collision, told the same
-    /// way with nothing marked; `now` is the instant the verdict was judged at, so the
-    /// peer table rows the line sees expired are the rows the verdict saw expired.
+    /// Answers a verdict the store refused, its rule and the records the origin re-derives
+    /// under another identity both read off `judgement`. A default-closed refusal knocks
+    /// first, since nobody has trusted the instance yet. A blocked identity hears nothing,
+    /// as it would have from `admit`: the block may have landed after `handle` read its
+    /// standing, and the refusal taxonomy promises blocked peers silence either way. An
+    /// identity naming an instance bound to another identity does not knock: the store's
+    /// key-change error to the human replaces the knock, told once the refusal is logged. A
+    /// denied requester over a colliding record is refused for the deny and still marks the
+    /// record: the human is told in every case. An identity-changed refusal over no record
+    /// is a presence collision, told the same way with nothing marked.
     pub(super) fn refusal(
         &self,
-        rule: Rule,
-        collisions: &[BindingConflict],
+        judgement: OriginJudgement<'_>,
         knock: KnockEvent,
-        now: SystemTime,
         log: &dyn Fn(&str, &str),
     ) -> Reply {
+        debug_assert_eq!(
+            judgement.origin.verdict.decision,
+            Decision::Refuse,
+            "only a refused judgement takes the refusal path"
+        );
         let id8 = short(&knock.identity_hash).to_string();
+        let rule = judgement.origin.verdict.rule;
         match rule {
             Rule::IdentityBlocked => {
                 log(&id8, "dropped: blocked identity");
@@ -320,17 +323,10 @@ impl Dispatcher {
             }
             Rule::IdentityChanged | Rule::DestinationDenied => {
                 log(&id8, &format!("refused: {rule:?}"));
-                if !collisions.is_empty() || rule == Rule::IdentityChanged {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Refused,
-                        now,
-                    );
-                }
+                judgement.mark(&knock.identity_hash, &knock.name_hash);
                 self.refuse()
             }
-            _ => {
+            Rule::DestinationTrusted | Rule::IdentityTrusted => {
                 log(&id8, &format!("refused: {rule:?}"));
                 self.refuse()
             }
@@ -356,17 +352,30 @@ impl Dispatcher {
                 link_id.to_hex_string()
             );
         };
+        let route = self
+            .routes
+            .read()
+            .get(&request.path_hash)
+            .map(|route| match route {
+                Route::Provided(handler) => Route::Provided(handler.clone()),
+                Route::NoProvider(path) => Route::NoProvider(path),
+            });
+        let Some(route) = route else {
+            let identity_hex = request
+                .identity
+                .map(|identity| identity.address_hash.to_hex_string());
+            log(
+                identity_hex.as_deref().map_or("anonymous", short),
+                "dropped: no route",
+            );
+            return Reply::Silent;
+        };
         let Some(identity) = request.identity else {
             log("anonymous", "dropped: unauthenticated");
             return Reply::Silent;
         };
         let identity_hex = identity.address_hash.to_hex_string();
-        let dropped = match self.trust.identity_standing(&identity_hex) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("dropped: unknown identity"),
-            IdentityStanding::Blocked => Some("dropped: blocked identity"),
-        };
-        if let Some(outcome) = dropped {
+        if let Some(outcome) = dropped_for(self.trust.identity_standing(&identity_hex)) {
             log(short(&identity_hex), outcome);
             return Reply::Silent;
         }
@@ -387,20 +396,19 @@ impl Dispatcher {
                 return self.refuse();
             }
         };
-        let OriginVerdict {
-            verdict,
-            destination: destination_hash,
-            collisions,
-        } = self
-            .trust
-            .authorize_origin_at(&identity.address_hash, &envelope.origin.0, now);
-        let rule = verdict.rule;
-        match verdict.decision {
+        let judgement = self.trust.judge_origin(
+            &identity.address_hash,
+            &envelope.origin.0,
+            now,
+            Mark::OnKeyChange,
+        );
+        let destination_hash = judgement.origin.destination;
+        let rule = judgement.origin.verdict.rule;
+        match judgement.origin.verdict.decision {
             Decision::Refuse => {
                 let data = (request.path_hash == PathHash::of(KNOCK_PATH)).then_some(envelope.body);
                 self.refusal(
-                    rule,
-                    &collisions,
+                    judgement,
                     KnockEvent {
                         identity_hash: identity_hex,
                         destination_hash: destination_hash.to_hex_string(),
@@ -409,47 +417,22 @@ impl Dispatcher {
                         path_hash: request.path_hash,
                         data,
                     },
-                    now,
                     &log,
                 )
             }
             Decision::Allow => {
                 // Only an identity trusted for all destinations can be admitted over a
                 // colliding record; the human hears of it as a warning, the record is
-                // marked, and the request is served all the same. With no colliding record
-                // `authorize_origin_at` has already paid the memo lookup and, on a miss,
-                // the peer-table scan; a served request pays nothing more here.
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &identity_hex,
-                        &hex_lower(&envelope.origin.0),
-                        KeyChangeOutcome::Served,
-                        now,
-                    );
-                }
+                // marked, and the request is served all the same. With no colliding record,
+                // an identity allow under collision protection has already paid the memo
+                // lookup and, on a miss, the peer-table scan; no other allow reads the
+                // table. A served request pays nothing more here.
+                judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(&destination_hash, request.path_hash, &envelope.body);
                 }
-                let route = self
-                    .routes
-                    .read()
-                    .get(&request.path_hash)
-                    .map(|route| match route {
-                        Route::Provided(handler) => Route::Provided(handler.clone()),
-                        Route::NoProvider(path) => Route::NoProvider(path),
-                    });
                 match route {
-                    None => {
-                        // The transport only delivers paths registered on the destination,
-                        // and those are the routes seeded here, so this is a path registered
-                        // there without a route; nothing is owed to the requester for it.
-                        log(
-                            short(&identity_hex),
-                            &format!("dropped: no route for a registered path ({rule:?})"),
-                        );
-                        Reply::Silent
-                    }
-                    Some(Route::NoProvider(path)) => {
+                    Route::NoProvider(path) => {
                         log(short(&identity_hex), &format!("no provider: {rule:?}"));
                         Reply::Value(
                             DispatchError::NoProvider {
@@ -458,8 +441,8 @@ impl Dispatcher {
                             .to_value(),
                         )
                     }
-                    Some(Route::Provided(handler)) => {
-                        let over = if collisions.is_empty() {
+                    Route::Provided(handler) => {
+                        let over = if judgement.origin.collisions.is_empty() {
                             ""
                         } else {
                             " (over a colliding record)"
@@ -491,10 +474,8 @@ impl RequestHandler for Dispatcher {
             None => ("anonymous".to_string(), "dropped: unauthenticated"),
             Some(identity) => {
                 let identity_hex = identity.address_hash.to_hex_string();
-                let outcome = match self.trust.identity_standing(&identity_hex) {
-                    IdentityStanding::Trusted { .. } => return Admission::Admit,
-                    IdentityStanding::Unknown => "dropped: unknown identity",
-                    IdentityStanding::Blocked => "dropped: blocked identity",
+                let Some(outcome) = dropped_for(self.trust.identity_standing(&identity_hex)) else {
+                    return Admission::Admit;
                 };
                 (short(&identity_hex).to_string(), outcome)
             }
@@ -509,6 +490,15 @@ impl RequestHandler for Dispatcher {
     async fn handle(&self, request: InboundRequest) -> Reply {
         self.handle_at(request, SystemTime::now()).await
     }
+}
+
+/// The whole outcome `admit` and `handle` log for a request dropped on its identity's
+/// standing alone; `None` when the request goes on to be judged.
+fn dropped_for(standing: IdentityStanding) -> Option<&'static str> {
+    standing.drop_reason().map(|reason| match reason {
+        DropReason::Unknown => "dropped: unknown identity",
+        DropReason::Blocked => "dropped: blocked identity",
+    })
 }
 
 pub(crate) fn describe_path(path_hash: PathHash) -> String {
@@ -606,6 +596,59 @@ mod tests {
         }
         .to_value();
         assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn unknown_path_counts_a_non_str_keyed_entry_against_its_exact_shape() {
+        let hash = PathHash::of(STATUS_PATH).to_string();
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path_hash"), Value::from(hash.as_str())),
+            (Value::from(7), Value::from("extra")),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_first_error_key_that_is_not_text_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from(7)),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_nil_first_path_is_not_read_past() {
+        let value = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::Nil),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&value), None);
+    }
+
+    #[test]
+    fn a_repeated_error_key_is_read_as_its_first_occurrence() {
+        let no_provider_first = Value::Map(vec![
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(
+            DispatchError::from_value(&no_provider_first),
+            Some(DispatchError::NoProvider {
+                path: STATUS_PATH.to_string()
+            })
+        );
+
+        let unknown_path_first = Value::Map(vec![
+            (Value::from("error"), Value::from("unknown_path")),
+            (Value::from("error"), Value::from("no_provider")),
+            (Value::from("path"), Value::from(STATUS_PATH)),
+        ]);
+        assert_eq!(DispatchError::from_value(&unknown_path_first), None);
     }
 
     #[test]
@@ -720,8 +763,8 @@ mod tests {
     }
 
     /// Every path the destination registers is seeded as a route, so a request for a path
-    /// with no route can only come from a registration the dispatcher never heard of. It
-    /// is served nothing and logged by hash, with the rule that admitted the peer.
+    /// with no route is one the node does not register. It is served nothing and logged by
+    /// hash before the peer is judged.
     #[tokio::test]
     async fn a_trusted_request_for_a_path_without_a_route_is_dropped_silently() {
         install_log_collector();
@@ -750,7 +793,7 @@ mod tests {
 
         assert!(matches!(reply, Reply::Silent));
         let line = format!(
-            "Mesh request {request_id} for hash {path_hash} from {} on link {}: dropped: no route for a registered path (IdentityTrusted)",
+            "Mesh request {request_id} for hash {path_hash} from {} on link {}: dropped: no route",
             short(&identity_hex),
             link_id.to_hex_string()
         );
@@ -758,6 +801,121 @@ mod tests {
             debug_snapshot().contains(&line),
             "the no-route drop must be logged: {line:?}"
         );
+    }
+
+    #[derive(Default)]
+    struct CountedKnocks(Mutex<usize>);
+
+    impl KnockSink for CountedKnocks {
+        fn knock(&self, _: KnockEvent) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    /// The envelope a fully trusted peer would send at a version this node does not speak.
+    fn envelope_at_version(origin: [u8; NAME_HASH_LEN], version: u64) -> Value {
+        Value::Map(vec![
+            (Value::from("v"), Value::from(version)),
+            (Value::from("name_hash"), Value::Binary(origin.to_vec())),
+            (Value::from("body"), Value::Nil),
+        ])
+    }
+
+    /// A path the node does not register is dropped before the envelope is read, so a
+    /// trusted peer naming a version this node does not speak hears no version refusal on
+    /// it, and nothing knocks.
+    #[tokio::test]
+    async fn a_wrong_version_on_an_unregistered_path_from_a_trusted_identity_is_silent() {
+        const ORIGIN: [u8; NAME_HASH_LEN] = [12; NAME_HASH_LEN];
+        let identity = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let (store, _tmp) = TrustList::default()
+            .identity(&identity.address_hash.to_hex_string(), true)
+            .open("dispatch-unregistered-version");
+        let knocks = Arc::new(CountedKnocks::default());
+        let dispatcher = Dispatcher::new(store, knocks.clone());
+
+        let reply = RequestHandler::handle(
+            &dispatcher,
+            InboundRequest {
+                link_id: LinkId::new_from_rand(OsRng),
+                identity: Some(identity),
+                request_id: RequestId::from([12u8; 16]),
+                path_hash: PathHash::of("/shares"),
+                data: envelope_at_version(ORIGIN, 2),
+            },
+        )
+        .await;
+
+        assert!(matches!(reply, Reply::Silent));
+        assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
+    }
+
+    /// An unregistered path is silent whatever the requester's standing and whatever its
+    /// envelope holds: no refusal of any kind, no knock, no handler and no observer.
+    #[tokio::test]
+    async fn an_unregistered_path_is_silent_for_every_standing_and_envelope() {
+        const ORIGIN: [u8; NAME_HASH_LEN] = [13; NAME_HASH_LEN];
+        let trusted = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let known = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let denied = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let blocked = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let stranger = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let denied_destination = destination_address(&ORIGIN, &denied.address_hash);
+        let (store, _tmp) = TrustList::default()
+            .identity(&trusted.address_hash.to_hex_string(), true)
+            .identity(&known.address_hash.to_hex_string(), false)
+            .identity(&denied.address_hash.to_hex_string(), true)
+            .deny(&denied_destination.to_hex_string())
+            .block(&blocked.address_hash.to_hex_string())
+            .open("dispatch-unregistered-matrix");
+        let knocks = Arc::new(CountedKnocks::default());
+        let dispatcher = Dispatcher::new(store, knocks.clone());
+        let seen = Arc::new(SeenAllowed::default());
+        assert!(dispatcher.set_observer(seen.clone()));
+        let recorder = Arc::new(Recorder::default());
+        dispatcher.register(STATUS_PATH, recorder.clone()).unwrap();
+
+        let standings = [
+            ("trusted", Some(trusted)),
+            ("known", Some(known)),
+            ("denied", Some(denied)),
+            ("blocked", Some(blocked)),
+            ("stranger", Some(stranger)),
+            ("anonymous", None),
+        ];
+        let envelopes = [
+            (
+                "valid",
+                Envelope::new(OriginName(ORIGIN), Value::Nil).into_value(),
+            ),
+            ("wrong version", envelope_at_version(ORIGIN, 2)),
+            ("malformed", Value::from("not a map")),
+        ];
+        for (standing, identity) in standings {
+            for (envelope, data) in &envelopes {
+                let reply = RequestHandler::handle(
+                    &dispatcher,
+                    InboundRequest {
+                        link_id: LinkId::new_from_rand(OsRng),
+                        identity,
+                        request_id: RequestId::from([13u8; 16]),
+                        path_hash: PathHash::of("/shares"),
+                        data: data.clone(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(reply, Reply::Silent),
+                    "{standing} requester, {envelope} envelope"
+                );
+            }
+        }
+        assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
+        assert!(
+            seen.0.lock().unwrap().is_empty(),
+            "nothing is shown to the observer"
+        );
+        assert!(recorder.0.lock().unwrap().is_none());
     }
 
     #[derive(Default)]

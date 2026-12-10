@@ -352,7 +352,8 @@ const MESH_QUEUED: &[(&str, &str)] = &[("", "on"), ("", "off"), ("config", "rota
 /// mesh dispatch fails until someone decides whether it may run beside a turn.
 #[test]
 fn every_mesh_command_has_the_timing_it_was_classified_with() {
-    for (group, verb, _, _) in COMMANDS {
+    for spec in COMMANDS {
+        let (group, verb) = (&spec.group, &spec.verb);
         let line = if group.is_empty() {
             format!(".mesh {verb}")
         } else {
@@ -368,7 +369,9 @@ fn every_mesh_command_has_the_timing_it_was_classified_with() {
     }
     for (group, verb) in MESH_NOW.iter().chain(MESH_QUEUED) {
         assert!(
-            COMMANDS.iter().any(|(g, v, _, _)| g == group && v == verb),
+            COMMANDS
+                .iter()
+                .any(|spec| spec.group == *group && spec.verb == *verb),
             "{group} {verb} is not a .mesh command"
         );
     }

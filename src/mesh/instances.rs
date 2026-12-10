@@ -1,7 +1,7 @@
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::peers::PEER_TTL;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 use crate::utils::process::ProcessStamp;
 
@@ -14,6 +14,13 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub(crate) const INSTANCES_VERSION: u64 = 2;
+
+const INSTANCES_STORE: Store = Store {
+    store: "instance registry",
+    record: "instance registry",
+    version: INSTANCES_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// The whole registry: the version first, then each node by its instance id.
 /// Rejects unknown fields, so any change to the layout bumps `INSTANCES_VERSION`.
@@ -254,18 +261,11 @@ fn rewrite(path: &Path, change: impl FnOnce(&mut BTreeMap<String, InstanceRow>))
     };
     let json =
         serde_json::to_vec(&file).context("Failed to serialize the mesh instance registry")?;
-    write_atomically_owner_only(path, &json)
+    write_atomically(path, &json)
 }
 
 fn refusal(path: &Path, found: u64) -> String {
-    version_refusal(
-        "instance registry",
-        path,
-        None,
-        found,
-        INSTANCES_VERSION,
-        Remedy::Cache,
-    )
+    INSTANCES_STORE.version_refusal(path, None, found)
 }
 
 enum RegistryRead {
@@ -329,24 +329,24 @@ fn read_rows(path: &Path) -> Result<BTreeMap<String, InstanceRow>, RegistryRead>
     Ok(parse_instances(&bytes)?.instances)
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
+/// Judges a file by its version before its shape, so a file from another layout is
+/// refused or set aside by its version rather than as corrupt for whatever field that
+/// layout added or dropped.
 fn parse_instances(bytes: &[u8]) -> Result<InstancesFile, RegistryRead> {
-    let probe: VersionProbe =
-        serde_json::from_slice(bytes).map_err(|err| RegistryRead::Corrupt {
-            cause: unversioned_cause(INSTANCES_VERSION),
-            error: err.to_string(),
-        })?;
-    if probe.version < INSTANCES_VERSION {
-        return Err(RegistryRead::Older(probe.version));
-    }
-    if probe.version != INSTANCES_VERSION {
-        return Err(RegistryRead::Version(probe.version));
-    }
-    serde_json::from_slice(bytes).map_err(|err| RegistryRead::Corrupt {
-        cause: format!("is not a version-{INSTANCES_VERSION} instance registry"),
-        error: err.to_string(),
-    })
+    INSTANCES_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(error) => RegistryRead::Corrupt {
+                cause: INSTANCES_STORE.unversioned_cause(),
+                error,
+            },
+            Undecoded::Version(found) if found < INSTANCES_VERSION => RegistryRead::Older(found),
+            Undecoded::Version(found) => RegistryRead::Version(found),
+            Undecoded::Malformed(error) => RegistryRead::Corrupt {
+                cause: INSTANCES_STORE.malformed_cause(),
+                error,
+            },
+        })
 }
 
 /// Where a registry an older Coyote wrote is moved: `instances.json.v<found>`.
@@ -876,10 +876,288 @@ mod tests {
         let warns = warn_snapshot();
         assert!(
             warns.iter().any(|message| message.contains(&path_text)
-                && message.contains(&unversioned_cause(INSTANCES_VERSION))
+                && message.contains(&INSTANCES_STORE.unversioned_cause())
                 && message.contains("Starting it afresh")),
             "no warning names {path_text}; captured: {warns:#?}"
         );
+    }
+
+    /// When `instances.json.corrupt` cannot be replaced, here by a directory that is not
+    /// empty, the write warns that it replaces the registry in place and still files the row.
+    #[test]
+    fn a_corrupt_registry_that_cannot_be_moved_aside_is_replaced_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("instances-corrupt-stuck");
+        let path = write_raw(&tmp, b"{not json");
+        let aside = path.with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("kept")).unwrap();
+        fs::write(aside.join("kept").join("file"), b"kept").unwrap();
+        let err = redact_hashes(&fs::rename(&path, &aside).unwrap_err().to_string());
+
+        assert!(live(&tmp.path).is_empty());
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        assert_eq!(
+            lines_naming(warn_snapshot(), &path),
+            vec![
+                "Mesh instance registry '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2 (key must be a string at line 1 column 2). `.mesh people list` and `mesh__peers` name none of your sessions until the next `.mesh on` moves the file aside.".to_string(),
+                "Mesh instance registry '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 2 (key must be a string at line 1 column 2). Starting it afresh, so `.mesh people list` and `mesh__peers` name your other running sessions only once each runs `.mesh on` again. Nothing else needs to be done; delete '{path}.corrupt' once you no longer need it.".to_string(),
+                format!(
+                    "Mesh instance registry '{{path}}' could not be moved to '{{path}}.corrupt' ({err}), so it is replaced in place. Remove the file at '{{path}}' if this warning repeats."
+                ),
+            ]
+        );
+        let file = written(&tmp);
+        assert_eq!(file.version, INSTANCES_VERSION);
+        assert_eq!(
+            file.instances.keys().collect::<Vec<_>>(),
+            vec![ID_A],
+            "the registry is replaced in place"
+        );
+        assert_eq!(
+            fs::read(aside.join("kept").join("file")).unwrap(),
+            b"kept",
+            "the directory in the way is left as it was"
+        );
+    }
+
+    /// When `instances.json.v1` cannot be replaced, here by a directory that is not
+    /// empty, the write logs at debug level only that it replaces the registry in place.
+    #[test]
+    fn an_older_registry_that_cannot_be_moved_aside_is_replaced_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("instances-older-stuck");
+        let path = write_raw(&tmp, br#"{"version":1,"instances":{}}"#);
+        let aside = path.with_extension("json.v1");
+        fs::create_dir_all(aside.join("kept")).unwrap();
+        fs::write(aside.join("kept").join("file"), b"kept").unwrap();
+        let err = redact_hashes(&fs::rename(&path, &aside).unwrap_err().to_string());
+
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        assert_eq!(
+            lines_naming(crate::testing::debug_snapshot(), &path),
+            vec![
+                "Mesh instance registry '{path}' is version 1, written by an earlier Coyote; moving it to '{path}.v1' and starting afresh at version 2".to_string(),
+                format!(
+                    "Mesh instance registry '{{path}}' could not be moved to '{{path}}.v1' ({err}), so it is replaced in place"
+                ),
+            ]
+        );
+        assert_eq!(
+            lines_naming(warn_snapshot(), &path),
+            Vec::<String>::new(),
+            "an older registry is replaced quietly"
+        );
+        let file = written(&tmp);
+        assert_eq!(file.version, INSTANCES_VERSION);
+        assert_eq!(
+            file.instances.keys().collect::<Vec<_>>(),
+            vec![ID_A],
+            "only the new row is filed"
+        );
+        assert_eq!(
+            fs::read(aside.join("kept").join("file")).unwrap(),
+            b"kept",
+            "the directory in the way is left as it was"
+        );
+    }
+
+    /// Every line logged about the registry at `path`, `{path}` standing for it.
+    fn lines_naming(lines: Vec<String>, path: &Path) -> Vec<String> {
+        let path_text = path.display().to_string();
+        let start = format!("Mesh instance registry '{path_text}' ");
+        lines
+            .into_iter()
+            .filter(|line| line.starts_with(&start))
+            .map(|line| line.replace(&path_text, "{path}"))
+            .collect()
+    }
+
+    /// What each reader of a registry holding `bytes` says of it, `{path}` standing for
+    /// the registry: the error `try_sessions_by_instance` gives, then what
+    /// `by_destination` warns or logs at debug level, then what the next write warns or
+    /// logs, then the files the registry's directory holds after that write.
+    fn what_is_said(tag: &str, bytes: &[u8]) -> Vec<String> {
+        install_log_collector();
+        let tmp = TempDir::new(tag);
+        let path = write_raw(&tmp, bytes);
+
+        let read = try_sessions_by_instance(&tmp.path).unwrap_err();
+        let mut said = vec![format!(
+            "read: {}",
+            read.replace(&path.display().to_string(), "{path}")
+        )];
+        assert!(live(&tmp.path).is_empty());
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "a read does not move the file"
+        );
+        let warns_before = lines_naming(warn_snapshot(), &path);
+        let debugs_before = lines_naming(crate::testing::debug_snapshot(), &path);
+        said.extend(
+            warns_before
+                .iter()
+                .map(|line| format!("listing warns: {line}")),
+        );
+        said.extend(
+            debugs_before
+                .iter()
+                .map(|line| format!("listing debug: {line}")),
+        );
+
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        let warns = lines_naming(warn_snapshot(), &path);
+        let debugs = lines_naming(crate::testing::debug_snapshot(), &path);
+        said.extend(
+            warns[warns_before.len()..]
+                .iter()
+                .map(|line| format!("write warns: {line}")),
+        );
+        said.extend(
+            debugs[debugs_before.len()..]
+                .iter()
+                .map(|line| format!("write debug: {line}")),
+        );
+        let mut files: Vec<String> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        said.push(format!("files: {}", files.join(" ")));
+        said
+    }
+
+    /// What `what_is_said` reports of a registry the next write sets aside as corrupt,
+    /// for `what` (the cause and the parser's error in brackets).
+    fn set_aside_as_corrupt(what: &str) -> Vec<String> {
+        vec![
+            format!("read: Mesh instance registry '{{path}}' {what}, so no session is named"),
+            format!(
+                "listing warns: Mesh instance registry '{{path}}' {what}. `.mesh people list` and `mesh__peers` name none of your sessions until the next `.mesh on` moves the file aside."
+            ),
+            format!(
+                "write warns: Mesh instance registry '{{path}}' {what}. Starting it afresh, so `.mesh people list` and `mesh__peers` name your other running sessions only once each runs `.mesh on` again. Nothing else needs to be done; delete '{{path}}.corrupt' once you no longer need it."
+            ),
+            "files: instances.json instances.json.corrupt instances.json.lock".to_string(),
+        ]
+    }
+
+    #[test]
+    fn what_each_reader_says_of_an_unusable_registry_reads_in_full() {
+        let unversioned = |err: &str| {
+            set_aside_as_corrupt(&format!(
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2 ({err})"
+            ))
+        };
+        let not_a_registry = |err: &str| {
+            set_aside_as_corrupt(&format!("is not a version-2 instance registry ({err})"))
+        };
+        let newer = "Mesh instance registry '{path}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.";
+        let older = "Mesh instance registry '{path}' is version 1, written by an earlier Coyote; this one writes version 2, so it names no session until the next write (such as `.mesh on`) sets the file aside as '{path}.v1' and starts afresh";
+        for (tag, bytes, expected) in [
+            (
+                "instances-full-empty",
+                b"".as_slice(),
+                unversioned("EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "instances-full-unversioned",
+                br#"{"instances":{}}"#,
+                unversioned("missing field `version` at line 1 column 16"),
+            ),
+            (
+                "instances-full-garbage",
+                b"{not json",
+                unversioned("key must be a string at line 1 column 2"),
+            ),
+            (
+                "instances-full-older",
+                br#"{"version":1,"instances":{}}"#,
+                vec![
+                    format!("read: {older}"),
+                    format!("listing debug: {older}"),
+                    "write debug: Mesh instance registry '{path}' is version 1, written by an earlier Coyote; moving it to '{path}.v1' and starting afresh at version 2".to_string(),
+                    "files: instances.json instances.json.lock instances.json.v1".to_string(),
+                ],
+            ),
+            (
+                "instances-full-newer",
+                br#"{"version":3,"instances":{}}"#,
+                vec![
+                    format!("read: {newer}"),
+                    format!(
+                        "listing warns: {newer} Until then `.mesh people list` and `mesh__peers` name none of your sessions."
+                    ),
+                    format!(
+                        "write warns: Mesh instance registry '{{path}}' was not updated ({newer}). `.mesh people list` and `mesh__peers` may not name your sessions on this computer until each one runs `.mesh on` again; nothing else reads this file."
+                    ),
+                    "files: instances.json instances.json.lock".to_string(),
+                ],
+            ),
+            (
+                "instances-full-wrong-type",
+                br#"{"version":2,"instances":[]}"#,
+                not_a_registry("invalid type: sequence, expected a map at line 1 column 25"),
+            ),
+            (
+                "instances-full-unknown-field",
+                br#"{"version":2,"instances":{},"later":true}"#,
+                not_a_registry(
+                    "unknown field `later`, expected `version` or `instances` at line 1 column 35",
+                ),
+            ),
+            (
+                "instances-full-bad-row",
+                br#"{"version":2,"instances":{"0123456789abcdef0123456789abcdef":{"destination":"aa"}}}"#,
+                not_a_registry("missing field `session` at line 1 column 81"),
+            ),
+        ] {
+            assert_eq!(what_is_said(tag, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_registry_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("instances-full-unreadable");
+        let path = registry_path(&tmp.path);
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        assert_eq!(
+            try_sessions_by_instance(&tmp.path).unwrap_err(),
+            format!(
+                "Mesh instance registry '{}' could not be read ({cause}), so no session is named",
+                path.display()
+            )
+        );
+        assert!(live(&tmp.path).is_empty());
+        register(&tmp.path, ID_A, row(&"aa".repeat(16), "temp"));
+
+        assert!(path.with_extension("json.corrupt").is_dir());
+        assert_eq!(
+            lines_naming(warn_snapshot(), &path),
+            [
+                format!(
+                    "Mesh instance registry '{{path}}' could not be read ({cause}). `.mesh people list` and `mesh__peers` name none of your sessions until the next `.mesh on` moves the file aside."
+                ),
+                format!(
+                    "Mesh instance registry '{{path}}' could not be read ({cause}). Starting it afresh, so `.mesh people list` and `mesh__peers` name your other running sessions only once each runs `.mesh on` again. Nothing else needs to be done; delete '{{path}}.corrupt' once you no longer need it."
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_missing_registry_names_no_session_and_a_read_creates_nothing() {
+        let tmp = TempDir::new("instances-full-missing");
+
+        assert!(try_sessions_by_instance(&tmp.path).unwrap().is_empty());
+        assert!(live(&tmp.path).is_empty());
+        assert!(!mesh_cache_dir(&tmp.path).exists());
     }
 
     #[cfg(unix)]

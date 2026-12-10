@@ -15,7 +15,9 @@ use crate::mesh::announce::{
     ANNOUNCE_MAGIC, AnnounceAppData, MAX_DISPLAY_NAME_BYTES, is_control_or_invisible,
 };
 use crate::mesh::card::{STATUS_CARD_VERSION, StatusCard, StatusError};
-use crate::mesh::fetch::{CURSOR_MAX_BYTES, FetchError, FetchReply, SharesPage, read_fetch_reply};
+use crate::mesh::file_share::{
+    CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
+};
 use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_from_request_body};
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 use crate::mesh::message::{
@@ -922,6 +924,23 @@ fn check_tier(
         .block_on(RequestHandler::handle(&fx.dispatcher, request));
     let handled = fx.handler.0.load(Ordering::SeqCst) - handled_before;
     let knocks = std::mem::take(&mut *fx.knocks.0.lock().unwrap());
+    let Some(path) = KNOWN_PATHS
+        .into_iter()
+        .find(|path| PathHash::of(path) == path_hash)
+    else {
+        ensure(matches!(reply, Reply::Silent), || {
+            format!(
+                "an unregistered path is dropped in silence before anything else is judged, got {}",
+                describe_reply(&reply)
+            )
+        })?;
+        ensure(handled == 0, || {
+            "an unregistered path never reaches a handler".to_string()
+        })?;
+        return ensure(knocks.is_empty(), || {
+            "an unregistered path files no knock".to_string()
+        });
+    };
     let (Some(identity), false) = (tier.identity, tier.gate == Gate::Silent) else {
         ensure(matches!(reply, Reply::Silent), || {
             format!(
@@ -1043,21 +1062,6 @@ fn check_tier(
                     ensure(knocks.is_empty(), || {
                         "an allowed request files no knock".to_string()
                     })?;
-                    let Some(path) = KNOWN_PATHS
-                        .into_iter()
-                        .find(|path| PathHash::of(path) == path_hash)
-                    else {
-                        ensure(handled == 0, || {
-                            "(c) only /status has a provider here; no other path may run it"
-                                .to_string()
-                        })?;
-                        return ensure(matches!(reply, Reply::Silent), || {
-                            format!(
-                                "a path the dispatcher has no route for is dropped in silence, got {}",
-                                describe_reply(&reply)
-                            )
-                        });
-                    };
                     let Reply::Value(value) = &reply else {
                         return Err(format!(
                             "an allowed request is answered with a value, got {}",
@@ -2562,9 +2566,11 @@ fn bin32_of(value: Option<&Value>) -> Option<[u8; 32]> {
 fn check_list_page(value: &Value) -> Result<(), String> {
     let observed = SharesPage::from_value(value, "fuzz");
     match (expect_list_page(value), &observed) {
-        (ListClass::Malformed(key), Err(FetchError::Malformed(got))) => ensure(*got == key, || {
-            format!("list page: the refusal names `{key}`, the decoder said `{got}`")
-        }),
+        (ListClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
+            ensure(*got == key, || {
+                format!("list page: the refusal names `{key}`, the decoder said `{got}`")
+            })
+        }
         (ListClass::Readable { kept, next }, Ok(page)) => {
             ensure(page.entries.len() == kept, || {
                 format!(
@@ -2725,19 +2731,19 @@ fn expect_fetch_reply(value: &Value) -> FetchClass {
 fn check_fetch_reply(value: &Value) -> Result<(), String> {
     let observed = read_fetch_reply(value);
     match (expect_fetch_reply(value), &observed) {
-        (FetchClass::NotServed, Err(FetchError::NotServed)) => Ok(()),
-        (FetchClass::Malformed(key), Err(FetchError::Malformed(got))) => {
+        (FetchClass::NotServed, Err(FileShareError::NotServed)) => Ok(()),
+        (FetchClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
             ensure(*got == key, || {
                 format!("fetch reply: the refusal names `{key}`, the decoder said `{got}`")
             })
         }
-        (FetchClass::Oversize(len), Err(FetchError::Oversize { len: got })) => {
+        (FetchClass::Oversize(len), Err(FileShareError::Oversize { len: got })) => {
             ensure(*got == len, || {
                 format!("fetch reply: the oversize refusal names {len} bytes, got {got}")
             })
         }
-        (FetchClass::Corrupt, Err(FetchError::Corrupt)) => Ok(()),
-        (FetchClass::UnknownStatus, Err(FetchError::UnknownStatus)) => Ok(()),
+        (FetchClass::Corrupt, Err(FileShareError::Corrupt)) => Ok(()),
+        (FetchClass::UnknownStatus, Err(FileShareError::UnknownStatus)) => Ok(()),
         (FetchClass::Readable(expected), Ok(reply)) => ensure(*reply == expected, || {
             format!("fetch reply: the reply reads as {expected:?}, the decoder gave {reply:?}")
         }),
@@ -3432,9 +3438,10 @@ impl PartsGen {
 
 /// What a decoded body promises of its optional keys on either route: a `thread` is an id
 /// or absent, a disposition is carried by a reply and only a reply, `retry_after` only by
-/// a reply, and `parts` keeps at most what was listed, counting a non-list as one dropped
-/// and otherwise every element of a known `type` either read or dropped, an unknown one
-/// neither. Nothing in these keys refuses a body; that is the reason lists' job to check.
+/// a reply whose disposition is `Refused` or `BudgetExhausted`, and `parts` keeps at most
+/// what was listed, counting a non-list as one dropped and otherwise every element of a
+/// known `type` either read or dropped, an unknown one neither. Nothing in these keys
+/// refuses a body; that is the reason lists' job to check.
 struct DecodedExtras<'a> {
     kind: PeerKind,
     thread: Option<&'a str>,
@@ -3494,10 +3501,14 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
             extras.disposition, extras.kind
         )
     })?;
-    ensure(extras.retry_after.is_none() || is_reply, || {
+    let may_wait = matches!(
+        extras.disposition,
+        Some(Disposition::Refused | Disposition::BudgetExhausted)
+    );
+    ensure(extras.retry_after.is_none() || may_wait, || {
         format!(
-            "message body: only a reply carries retry_after, got {:?} on {:?}",
-            extras.retry_after, extras.kind
+            "message body: only a refused or budget_exhausted reply carries retry_after, got {:?} on {:?} {:?}",
+            extras.retry_after, extras.kind, extras.disposition
         )
     })?;
     let parts = first(entries, "parts");
@@ -4405,23 +4416,15 @@ impl RecordGen {
         let age = u64::from(self.age_secs) % (2 * PENDING_TTL.as_secs());
         let sent_at = UNIX_EPOCH + Duration::from_secs(FIXED_NOW_SECS - age);
         let id = format!("q{:08x}", self.id);
-        let reply = self.with_reply.then(|| PeerMessage {
-            source_identity: "0a".repeat(ADDRESS_HASH_SIZE),
-            source_destination: "0b".repeat(ADDRESS_HASH_SIZE),
-            destination: "0c".repeat(ADDRESS_HASH_SIZE),
-            title: None,
-            content: "answer".to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: format!("r{:08x}", self.id),
-            in_reply_to: Some(id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+        let reply = self.with_reply.then(|| {
+            PeerMessage::fixture()
+                .with_source_identity("0a".repeat(ADDRESS_HASH_SIZE))
+                .with_source_destination("0b".repeat(ADDRESS_HASH_SIZE))
+                .with_destination("0c".repeat(ADDRESS_HASH_SIZE))
+                .with_content("answer")
+                .with_message_id(format!("r{:08x}", self.id))
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply)
         });
         PendingRecord {
             version: PENDING_RECORD_VERSION,
@@ -4507,7 +4510,7 @@ impl JsonlGen {
     }
 }
 
-/// The file rule of `read_jsonl`: every non-blank line is a current-version pending record
+/// The file rule of `JsonlStore::list`: every non-blank line is a current-version pending record
 /// with an RFC 3339 `sent_at`, or the whole file is refused naming the first line that is not.
 fn expect_pending(text: &str) -> Result<Vec<PendingRecord>, usize> {
     text.lines()

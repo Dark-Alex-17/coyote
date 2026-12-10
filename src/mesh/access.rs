@@ -12,21 +12,21 @@
 //! to the inbound record and the human line and nowhere else, never to the envoy, a
 //! model note or a log line.
 
-use crate::mesh::canonical_hash;
+use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
 use crate::mesh::events::{AccessDecision, MeshEvent};
-use crate::mesh::fetch::{
-    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, field, grant_expires_at,
-    versioned_map,
+use crate::mesh::file_share::{
+    FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
     Departure, Disposition, FirstContactMiss, NO_LINK_TRIED_TO_A_LEFT_PEER, OutboundPeer,
     PEER_WIRE_VERSION, PartLimits, PeerKind, PeerVia, RawPart, Route, SendError, SendOutcome,
-    is_wire_id, left_mesh_hint_when, propagation_remedy, unreachable_cause,
+    is_wire_id, left_mesh_hint_when, own_session_refusal, propagation_remedy, unreachable_cause,
 };
-use crate::mesh::node::{MeshRuntime, MeshSlot};
+use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, TrustedContact};
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
@@ -39,14 +39,12 @@ use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
 use crate::mesh::protocol::describe_version;
 use crate::mesh::request::{
     ACCESS_PATH, AdmittedRequest, DEFAULT_LINK_TIMEOUT, DispatchError, Handler, NAME_HASH_LEN,
-    NoAnswer, OriginName, RefusalCode, RemoteRefusal, Reply, RequestError, RequestOptions,
-    refusal_remedy, request_remedy,
+    OriginName, RefusalCode, Reply, RequestError, RequestOptions, refusal_remedy, request_remedy,
 };
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};
-use crate::mesh::trust::{
-    Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore, same_hash,
-};
+use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
+use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
@@ -56,10 +54,8 @@ use crate::render::{QuotingError, error_notice};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
-use rns_transport::hash::AddressHash;
 use serde_json::json;
 use std::collections::BTreeSet;
 use std::fmt;
@@ -108,11 +104,42 @@ pub(crate) enum AccessOutcome {
 
 impl AccessOutcome {
     pub(crate) fn status(&self) -> &'static str {
+        let status = match self {
+            Self::Pending => AccessStatus::Pending,
+            Self::Granted { .. } => AccessStatus::Granted,
+            Self::Refused(_) => AccessStatus::Refused,
+        };
+        status.wire_name()
+    }
+}
+
+/// The `status` an access reply carries, one per `AccessOutcome` variant.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessStatus {
+    Pending,
+    Granted,
+    Refused,
+}
+
+impl AccessStatus {
+    const ALL: [AccessStatus; 3] = [
+        AccessStatus::Pending,
+        AccessStatus::Granted,
+        AccessStatus::Refused,
+    ];
+
+    fn wire_name(self) -> &'static str {
         match self {
             Self::Pending => "pending",
-            Self::Granted { .. } => "granted",
-            Self::Refused(_) => "refused",
+            Self::Granted => "granted",
+            Self::Refused => "refused",
         }
+    }
+
+    fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|status| status.wire_name() == name)
     }
 }
 
@@ -123,11 +150,19 @@ pub(crate) enum AccessRefusal {
 }
 
 impl AccessRefusal {
+    const ALL: [AccessRefusal; 2] = [AccessRefusal::Duplicate, AccessRefusal::TooManyPending];
+
     pub(crate) fn wire_name(self) -> &'static str {
         match self {
             Self::Duplicate => "duplicate",
             Self::TooManyPending => "too_many_pending",
         }
+    }
+
+    fn from_wire_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|refusal| refusal.wire_name() == name)
     }
 }
 
@@ -236,12 +271,14 @@ pub(crate) fn access_reply(id: &str, outcome: &AccessOutcome) -> Value {
 }
 
 pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
-    let entries = versioned_map(body)?;
-    let id = field(entries, "id")
-        .and_then(Value::as_str)
+    let body = versioned_reader(body)?;
+    let id = body
+        .str("id")
+        .and_then(Result::ok)
         .ok_or("id is missing or not text")?;
-    let paths = field(entries, "paths")
-        .and_then(Value::as_array)
+    let paths = body
+        .array("paths")
+        .and_then(Result::ok)
         .ok_or("paths is missing or not a list")?
         .iter()
         .map(|path| {
@@ -250,11 +287,67 @@ pub(crate) fn decode_access(body: &Value) -> Result<ValidAccess, &'static str> {
                 .ok_or("a path is not text")
         })
         .collect::<Result<Vec<String>, _>>()?;
-    let reason = match field(entries, "reason") {
+    let reason = match body.str("reason") {
         None => "",
-        Some(value) => value.as_str().ok_or("reason is not text")?,
+        Some(reason) => reason.ok().ok_or("reason is not text")?,
     };
     validate_access(id, paths, reason)
+}
+
+/// The rules `validate_access` holds a request to, each stated by its own text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccessRule {
+    IdNotWire,
+    TooManyPaths,
+    PathNotWire,
+    NoPaths,
+    ReasonTooLong,
+}
+
+impl AccessRule {
+    const ALL: [AccessRule; 5] = [
+        AccessRule::IdNotWire,
+        AccessRule::TooManyPaths,
+        AccessRule::PathNotWire,
+        AccessRule::NoPaths,
+        AccessRule::ReasonTooLong,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::IdNotWire => "id is not a wire id",
+            Self::TooManyPaths => "paths names more than the cap allows",
+            Self::PathNotWire => "a path is not a wire path",
+            Self::NoPaths => "paths is empty",
+            Self::ReasonTooLong => "reason is longer than the cap allows",
+        }
+    }
+
+    /// The caps and the empty list each have a remedy of their own, and anything about
+    /// the paths themselves is a spelling the lists show. The id is minted here, never
+    /// typed, so a bad one is this build's fault.
+    fn remedy(self) -> String {
+        match self {
+            Self::ReasonTooLong => {
+                format!("Shorten the reason to at most {ACCESS_REASON_MAX_CHARS} characters.")
+            }
+            Self::TooManyPaths => format!("Ask for at most {ACCESS_MAX_PATHS} paths per request."),
+            Self::NoPaths => "Name at least one path.".to_string(),
+            Self::PathNotWire => {
+                "Pass paths exactly as `.mesh files list --peer <dest>` or mesh__list shows them."
+                    .to_string()
+            }
+            Self::IdNotWire => {
+                "This Coyote minted a request id it would refuse itself; report it.".to_string()
+            }
+        }
+    }
+}
+
+impl fmt::Display for AccessRule {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The rules a request is held to on every route it can arrive by. The path cap is
@@ -266,27 +359,27 @@ pub(crate) fn validate_access(
     reason: &str,
 ) -> Result<ValidAccess, &'static str> {
     if !is_wire_id(id) {
-        return Err("id is not a wire id");
+        return Err(AccessRule::IdNotWire.as_str());
     }
     if paths.len() > ACCESS_MAX_PATHS {
-        return Err("paths names more than the cap allows");
+        return Err(AccessRule::TooManyPaths.as_str());
     }
     let mut kept: Vec<String> = Vec::with_capacity(paths.len());
     for path in paths {
         if WirePath::parse(&path).is_err() {
-            return Err("a path is not a wire path");
+            return Err(AccessRule::PathNotWire.as_str());
         }
         if !kept.contains(&path) {
             kept.push(path);
         }
     }
     if kept.is_empty() {
-        return Err("paths is empty");
+        return Err(AccessRule::NoPaths.as_str());
     }
     let reason = match display_text(reason, usize::MAX) {
         None => String::new(),
         Some(cleaned) if cleaned.chars().count() > ACCESS_REASON_MAX_CHARS => {
-            return Err("reason is longer than the cap allows");
+            return Err(AccessRule::ReasonTooLong.as_str());
         }
         Some(cleaned) => cleaned,
     };
@@ -358,9 +451,11 @@ pub(crate) enum AccessError {
     Throttled {
         destination: String,
     },
-    /// The peer answered `NoAccess`: this node trusts it, but it has not trusted this
-    /// instance. Nothing is stored; the remedy is on the peer's side.
-    NotTrustedByPeer(RemoteRefusal),
+    /// The peer refused (it answered `NoAccess`: this node trusts it, but it has not
+    /// trusted this instance) or the link came up and it did not answer while no
+    /// propagation node is known to hold the request. Nothing is stored or queued; the
+    /// remedy is on the peer's side.
+    Declined(PeerDecline),
     /// The peer let the request through but nothing there serves `/access`.
     NotServed(DispatchError),
     /// The peer answered with a status or a refusal reason this Coyote does not know.
@@ -377,10 +472,11 @@ pub(crate) enum AccessError {
         max: u16,
     },
     NoPropagationNode,
-    /// The link came up but the peer did not answer, and no propagation node is known to
-    /// hold the request, so nothing was queued.
-    NoAnswer(NoAnswer),
     Propagation(PropagationError),
+    /// The destination is this session's own, `own`, so nothing was sent.
+    OwnSession {
+        own: String,
+    },
 }
 
 impl fmt::Display for AccessError {
@@ -420,7 +516,13 @@ impl fmt::Display for AccessError {
                 "{} refused it: it is busy with a request from you (one at a time per user). Try again in a minute.",
                 short(destination)
             ),
-            Self::NotTrustedByPeer(refusal) => write!(f, "{refusal}"),
+            Self::Declined(d) => match d.kind() {
+                DeclineKind::Refused => write!(f, "{d}"),
+                DeclineKind::Silent => write!(
+                    f,
+                    "{d} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                ),
+            },
             Self::NotServed(_) => write!(
                 f,
                 "That session does not take access requests; it may be running an older Coyote without an access provider"
@@ -452,55 +554,95 @@ impl fmt::Display for AccessError {
                 f,
                 "That session is unreachable and no propagation node is known yet to hold the access request for it. Run `.mesh people list` to see the sessions you have heard."
             ),
-            Self::NoAnswer(no_answer) => write!(
-                f,
-                "{no_answer} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
-            ),
             Self::Propagation(err) => write!(
                 f,
                 "That session is unreachable and the access request could not be stored: {err}. {}",
                 propagation_remedy(err)
             ),
+            Self::OwnSession { own } => write!(f, "{}", own_session_refusal(own)),
         }
     }
 }
 
 impl AccessError {
-    /// The sentence as a log line carries it, as `SendError::log_text` writes it: a
-    /// refusal or a silence names the session by its short hash alone.
+    /// The sentence as a log line carries it, as `SendError::log_text` writes it.
     pub(crate) fn log_text(&self) -> String {
+        self.decline_log_text()
+    }
+
+    /// The words a not trusted, unreachable or busy failure opens on that stand for the
+    /// session. Every other failure gives `None`, an incompatible version included.
+    pub(crate) fn session_lead(&self) -> Option<String> {
         match self {
-            Self::NotTrustedByPeer(refusal) => {
-                Self::NotTrustedByPeer(refusal.clone().named(None)).to_string()
-            }
-            Self::NoAnswer(no_answer) => Self::NoAnswer(no_answer.clone().named(None)).to_string(),
-            other => other.to_string(),
+            Self::Untrusted | Self::UnknownDestination { .. } => Some("The session".to_string()),
+            Self::Throttled { destination } => Some(short(destination).to_string()),
+            Self::OwnSession { .. } => None,
+            _ => None,
         }
     }
 }
 
-/// The next step for a `validate_access` rule, keyed on the rule's own text: the caps
-/// and the empty list each have a remedy of their own, and anything about the paths
-/// themselves is a spelling the lists show. The id is minted here, never typed, so a
-/// bad one is this build's fault; a rule this table does not know gets a plain retry.
-fn remedy(rule: &str) -> String {
-    match rule {
-        "reason is longer than the cap allows" => {
-            format!("Shorten the reason to at most {ACCESS_REASON_MAX_CHARS} characters.")
+impl DeclineLog for AccessError {
+    fn declined(&self) -> Option<&PeerDecline> {
+        match self {
+            Self::Declined(d) => Some(d),
+            _ => None,
         }
-        "paths names more than the cap allows" => {
-            format!("Ask for at most {ACCESS_MAX_PATHS} paths per request.")
-        }
-        "paths is empty" => "Name at least one path.".to_string(),
-        "a path is not a wire path" => {
-            "Pass paths exactly as `.mesh files list --peer <dest>` or mesh__list shows them."
-                .to_string()
-        }
-        "id is not a wire id" => {
-            "This Coyote minted a request id it would refuse itself; report it.".to_string()
-        }
-        _ => "Fix the request and send it again.".to_string(),
     }
+
+    fn with_decline(&self, decline: PeerDecline) -> Self {
+        Self::Declined(decline)
+    }
+}
+
+#[cfg(test)]
+mod session_lead_tests {
+    use super::*;
+
+    /// A not trusted, unreachable or busy request leads with the session. An incompatible
+    /// version has no lead, though its text opens on the session, and neither has this
+    /// session's own hash, whose text opens on that hash.
+    #[test]
+    fn an_access_failure_that_opens_on_the_session_has_a_lead() {
+        let throttled = AccessError::Throttled {
+            destination: "ab".repeat(16),
+        };
+        let unknown = AccessError::UnknownDestination {
+            recently_seen: false,
+        };
+        let incompatible = AccessError::IncompatibleVersion {
+            destination: "ab".repeat(16),
+            found: None,
+            min: 1,
+            max: 2,
+        };
+        let own = AccessError::OwnSession {
+            own: "ab".repeat(16),
+        };
+        let cases = [
+            (&AccessError::Untrusted, Some("The session")),
+            (&unknown, Some("The session")),
+            (&throttled, Some("abababab")),
+            (&incompatible, None),
+            (&own, None),
+            (&AccessError::NotRunning, None),
+        ];
+        for (err, lead) in cases {
+            assert_eq!(err.session_lead().as_deref(), lead, "{err:?}");
+        }
+    }
+}
+
+/// The next step for a `validate_access` rule, keyed on the rule's own text; a rule
+/// `AccessRule` does not state gets a plain retry.
+fn remedy(rule: &str) -> String {
+    AccessRule::ALL
+        .into_iter()
+        .find(|known| known.as_str() == rule)
+        .map_or_else(
+            || "Fix the request and send it again.".to_string(),
+            AccessRule::remedy,
+        )
 }
 
 impl std::error::Error for AccessError {}
@@ -512,52 +654,51 @@ impl MeshSlot {
     /// settles, and closed again unless the peer left the request pending: a grant or
     /// refusal on the wire is the whole answer, and a failed send asked nothing. The
     /// paths stay with the caller; the pending record keeps only the first words of
-    /// what was asked. `route` is the one the caller already resolved for the peer, if
-    /// any, so the destination is not resolved (and asked for) a second time. Its
-    /// first-contact flag is kept as the caller set it: only a command that asked for
-    /// the peer marks a first contact, so an ask made here does not.
+    /// what was asked. `judged` is a caller's own pass through the contact gate with the
+    /// route it resolved for the peer, so the trust list is not consulted and the
+    /// destination not resolved (and asked for) a second time. The route's first-contact
+    /// flag is kept as the caller set it: only a command that asked for the peer marks a
+    /// first contact, so an ask made here does not. A judgement for another destination,
+    /// or for this session's own, covers nothing: its route is dropped and the request
+    /// goes through the gate as without one.
     pub(crate) async fn request_access(
         &self,
         peer_destination: &str,
         paths: &[String],
         reason: &str,
-        route: Option<Route>,
+        judged: Option<(TrustedContact, Route)>,
     ) -> Result<AccessRequestOutcome, AccessError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let request = validate_access(&id, paths.to_vec(), reason).map_err(AccessError::Invalid)?;
         let Some(runtime) = self.get() else {
             return Err(AccessError::NotRunning);
         };
-        let Some(destination) = canonical_hash(peer_destination) else {
-            return Err(AccessError::Untrusted);
-        };
-        let peer = match runtime.peers().get(&destination) {
-            Some(peer) => peer,
-            None if runtime.trust().may_be_asked_for(&destination) => runtime
-                .peer_asking_if_unheard(&destination)
-                .await
-                .map(|(peer, _)| peer)
-                .map_err(|miss| AccessError::Unheard {
-                    destination: destination.clone(),
-                    miss,
-                })?,
-            None => return Err(AccessError::Untrusted),
-        };
-        if runtime
-            .trust()
-            .authorize(&peer.identity_hash, &destination)
-            .decision
-            != Decision::Allow
-        {
-            return Err(AccessError::Untrusted);
-        }
-        let route = match route {
-            Some(route) => route,
-            None => runtime.resolve_route(&destination).await.ok_or_else(|| {
-                AccessError::UnknownDestination {
-                    recently_seen: !peer.is_stale(SystemTime::now()),
-                }
-            })?,
+        let (destination, peer, route) = match judged {
+            Some((trusted, route))
+                if same_hash(trusted.destination(), peer_destination)
+                    && !runtime.is_own_destination(peer_destination) =>
+            {
+                let (destination, peer) = trusted.into_parts();
+                (destination, peer, route)
+            }
+            _ => {
+                let (destination, peer, _) = runtime
+                    .contact(peer_destination, AskPolicy::ModelCalled)
+                    .await
+                    .map_err(|refused| match refused {
+                        ContactRefusal::NotTrusted => AccessError::Untrusted,
+                        ContactRefusal::Unheard { destination, miss } => {
+                            AccessError::Unheard { destination, miss }
+                        }
+                        ContactRefusal::OwnSession { own } => AccessError::OwnSession { own },
+                    })?;
+                let route = runtime.resolve_route(&destination).await.ok_or_else(|| {
+                    AccessError::UnknownDestination {
+                        recently_seen: !peer.is_stale(SystemTime::now()),
+                    }
+                })?;
+                (destination, peer, route)
+            }
         };
         let now = SystemTime::now();
         self.correlations()
@@ -681,8 +822,8 @@ impl MeshRuntime {
                     debug!(
                         "Mesh access request {id} to {dest8} was refused: the peer has not trusted this instance"
                     );
-                    return Err(AccessError::NotTrustedByPeer(
-                        self.remote_refusal(&dest_hex),
+                    return Err(AccessError::Declined(
+                        self.decline(DeclineKind::Refused, &dest_hex),
                     ));
                 }
                 Err(RequestError::Refused(code @ RefusalCode::Throttled)) => {
@@ -721,7 +862,9 @@ impl MeshRuntime {
             .propagation_node_for(crate::mesh::propagation_nodes::NodePurpose::Posting)
             .await;
         let node = selected.map_err(|_| match unreachable {
-            Some(RequestError::Timeout { .. }) => AccessError::NoAnswer(self.no_answer(&dest_hex)),
+            Some(RequestError::Timeout { .. }) => {
+                AccessError::Declined(self.decline(DeclineKind::Silent, &dest_hex))
+            }
             _ => AccessError::NoPropagationNode,
         })?;
         let node_hex = node.destination.address_hash.to_hex_string();
@@ -795,27 +938,30 @@ pub(crate) fn decode_access_response(
     value: &Value,
     sent_id: &str,
 ) -> Result<AccessOutcome, AccessError> {
-    let entries = versioned_map(value).map_err(AccessError::Malformed)?;
-    if field(entries, "id").and_then(Value::as_str) != Some(sent_id) {
+    let reply = versioned_reader(value).map_err(AccessError::Malformed)?;
+    if reply.str("id").and_then(Result::ok) != Some(sent_id) {
         return Err(AccessError::Malformed("id is missing or not the one sent"));
     }
-    let status = field(entries, "status")
-        .and_then(Value::as_str)
+    let status = reply
+        .str("status")
+        .and_then(Result::ok)
         .ok_or(AccessError::Malformed("status is missing or not text"))?;
-    match status {
-        "pending" => Ok(AccessOutcome::Pending),
-        "granted" => {
-            let expires = field(entries, "expires")
-                .and_then(Value::as_f64)
+    match AccessStatus::from_wire_name(status) {
+        Some(AccessStatus::Pending) => Ok(AccessOutcome::Pending),
+        Some(AccessStatus::Granted) => {
+            let expires = reply
+                .f64("expires")
+                .and_then(Result::ok)
                 .ok_or(AccessError::Malformed("expires is missing or not a number"))?;
             Ok(AccessOutcome::Granted { expires })
         }
-        "refused" => match field(entries, "reason").and_then(Value::as_str) {
-            Some("duplicate") => Ok(AccessOutcome::Refused(AccessRefusal::Duplicate)),
-            Some("too_many_pending") => Ok(AccessOutcome::Refused(AccessRefusal::TooManyPending)),
-            _ => Err(AccessError::UnknownStatus),
-        },
-        _ => Err(AccessError::UnknownStatus),
+        Some(AccessStatus::Refused) => reply
+            .str("reason")
+            .and_then(Result::ok)
+            .and_then(AccessRefusal::from_wire_name)
+            .map(AccessOutcome::Refused)
+            .ok_or(AccessError::UnknownStatus),
+        None => Err(AccessError::UnknownStatus),
     }
 }
 
@@ -1019,21 +1165,16 @@ pub(crate) const ACCESS_TYPE: &str = "scope.access/1";
 /// signer's identity, as the dispatcher does for a link request, so a stored request
 /// can only ever name one of the requester's own instances.
 pub(crate) fn access_message(request: &ValidAccess, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: request.reason.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(ACCESS_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![
-                    (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
-                    (Value::from("id"), Value::from(request.id.as_str())),
-                    (Value::from("paths"), wire_paths(&request.paths)),
-                ]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        request.reason.as_bytes().to_vec(),
+        ACCESS_TYPE,
+        vec![
+            (Value::from("name_hash"), Value::Binary(origin.0.to_vec())),
+            (Value::from("id"), Value::from(request.id.as_str())),
+            (Value::from("paths"), wire_paths(&request.paths)),
+        ],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1049,42 +1190,18 @@ pub(crate) enum AccessMessage {
 }
 
 /// Reads a fetched message as an access request, held to the same rules as one off a
-/// link. The custom type is accepted as a string or as its UTF-8 bytes, since msgpack
-/// encoders differ on which they emit.
+/// link.
 pub(crate) fn decode_access_message(message: &InboundMessage) -> AccessMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return AccessMessage::NotAnAccess;
+    let (name_hash, data) = match decode_typed(message, ACCESS_TYPE) {
+        Typed::NotThisType => return AccessMessage::NotAnAccess,
+        Typed::Malformed(why) => return AccessMessage::Malformed(why),
+        Typed::Payload { name_hash, data } => (name_hash, data),
     };
-    let custom = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = custom(FIELD_CUSTOM_TYPE) else {
-        return AccessMessage::NotAnAccess;
-    };
-    let is_access = match kind {
-        Value::String(text) => text.as_str() == Some(ACCESS_TYPE),
-        Value::Binary(bytes) => bytes == ACCESS_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_access {
-        return AccessMessage::NotAnAccess;
-    }
-    let Some(Value::Map(data)) = custom(FIELD_CUSTOM_DATA) else {
-        return AccessMessage::Malformed("custom data is missing or not a map");
-    };
-    let Some(Value::Binary(bytes)) = field(data, "name_hash") else {
-        return AccessMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return AccessMessage::Malformed("name_hash is not 10 bytes");
-    };
-    let Some(id) = field(data, "id").and_then(Value::as_str) else {
+    let data = MapReader::new(data, Dupes::FirstWins);
+    let Some(id) = data.str("id").and_then(Result::ok) else {
         return AccessMessage::Malformed("id is missing or not text");
     };
-    let Some(paths) = field(data, "paths").and_then(Value::as_array) else {
+    let Some(paths) = data.array("paths").and_then(Result::ok) else {
         return AccessMessage::Malformed("paths is missing or not a list");
     };
     let Ok(paths) = paths
@@ -1131,40 +1248,30 @@ impl InboundSink for AccessRouting<'_> {
             }
             AccessMessage::Access { name_hash, request } => (name_hash, request),
         };
-        let Ok(identity) = AddressHash::new_from_hex_string(&message.source_identity_hash) else {
-            debug!("Propagated access request from {id8} dropped: the signer's hash is malformed");
-            return Delivery::Dropped;
+        let judgement = match self.trust.admit_stored_origin(
+            &message.source_identity_hash,
+            &name_hash,
+            SystemTime::now,
+        ) {
+            StoredOrigin::Malformed => {
+                debug!(
+                    "Propagated access request from {id8} dropped: the signer's hash is malformed"
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Dropped(reason) => {
+                debug!(
+                    "Propagated access request from {id8} dropped: {} identity",
+                    reason.as_str()
+                );
+                return Delivery::Dropped;
+            }
+            StoredOrigin::Judged(judgement) => judgement,
         };
-        let standing = match self.trust.identity_standing(&message.source_identity_hash) {
-            IdentityStanding::Trusted { .. } => None,
-            IdentityStanding::Unknown => Some("unknown"),
-            IdentityStanding::Blocked => Some("blocked"),
-        };
-        if let Some(standing) = standing {
-            debug!("Propagated access request from {id8} dropped: {standing} identity");
-            return Delivery::Dropped;
-        }
-        let now = SystemTime::now();
-        let OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        } = self.trust.authorize_origin_at(&identity, &name_hash, now);
-        let source_destination = destination.to_hex_string();
+        let source_destination = judgement.origin.destination.to_hex_string();
         let dest8 = short(&source_destination).to_string();
-        if !collisions.is_empty() || verdict.rule == Rule::IdentityChanged {
-            let outcome = match verdict.decision {
-                Decision::Allow => KeyChangeOutcome::Served,
-                Decision::Refuse => KeyChangeOutcome::Refused,
-            };
-            self.trust.note_key_change(
-                &message.source_identity_hash,
-                &hex_lower(&name_hash),
-                outcome,
-                now,
-            );
-        }
-        if verdict.decision != Decision::Allow {
+        judgement.mark(&message.source_identity_hash, &hex_lower(&name_hash));
+        if judgement.origin.verdict.decision != Decision::Allow {
             debug!("Propagated access request from {id8} dropped: instance {dest8} is not trusted");
             return Delivery::Dropped;
         }
@@ -1856,7 +1963,7 @@ mod no_answer_tests {
             .to_string();
         assert_eq!(
             err,
-            AccessError::NoAnswer(NoAnswer::new(&to, own.clone()).named(Some(&who)))
+            AccessError::Declined(PeerDecline::silent(&to, own.clone()).named(Some(&who)))
         );
         assert_eq!(
             err.to_string(),
@@ -1912,8 +2019,12 @@ mod tests {
     };
     use crate::mesh::notify::{NOTIFICATION_LINE_MAX_CHARS, Notification};
     use crate::mesh::request::{PathHash, RequestId};
-    use crate::mesh::test_support::{TempDir, TrustList, snapshot_fixture};
+    use crate::mesh::test_support::{
+        RecordingIdleSink, TempDir, TrustList, map, snapshot_fixture, t_epoch,
+    };
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
+    use crate::source_scan;
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
     use rns_transport::destination::link::LinkId;
     use rns_transport::hash::AddressHash;
     use rns_transport::identity::PrivateIdentity as TransportIdentity;
@@ -1944,7 +2055,8 @@ mod tests {
     use crate::mesh::request::MESSAGE_PATH;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        PeerStub, derived_sighting, loopback_relay, mesh_paths, private_config, wait_until,
+        AccessScript, PeerStub, ScriptedAccess, TestNode, derived_sighting, loopback_relay,
+        wait_until,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -1964,15 +2076,6 @@ mod tests {
 
     fn destination() -> String {
         hex_lower(&DESTINATION)
-    }
-
-    fn map(entries: Vec<(&str, Value)>) -> Value {
-        Value::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (Value::from(key), value))
-                .collect(),
-        )
     }
 
     fn list(paths: &[&str]) -> Value {
@@ -2020,24 +2123,6 @@ mod tests {
             request: validate_access(id, strings(paths), reason).unwrap(),
             via: PeerVia::Direct,
         }
-    }
-
-    #[derive(Default)]
-    struct RecordingIdleSink(parking_lot::Mutex<Vec<IdleNotify>>);
-
-    impl RecordingIdleSink {
-        fn texts(&self) -> Vec<String> {
-            self.0.lock().iter().map(|note| note.text.plain()).collect()
-        }
-    }
-
-    impl IdleSink for RecordingIdleSink {
-        fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
-            self.0.lock().push(note);
-            Ok(())
-        }
-
-        fn request_sync(&self) {}
     }
 
     /// A slot with everything admission touches but a node: the inbound store, an idle
@@ -2094,7 +2179,7 @@ mod tests {
             fixture
                 .slot
                 .admit_access(inbound(&identity(), "a-1", &PATHS, "need it"));
-            let note = fixture.idle.0.lock().pop().expect("one access line");
+            let note = fixture.idle.notes().pop().expect("one access line");
             Notification::new(note.source, note.text)
         }
 
@@ -2163,7 +2248,7 @@ mod tests {
         fn an_expired_rows_peer_chosen_id_keeps_its_dot() {
             let fixture = bare_slot("access-prefix-expired-id");
             fixture.slot.announce_expired([question_record(".session")]);
-            let note = fixture.idle.0.lock().pop().expect("one expiry line");
+            let note = fixture.idle.notes().pop().expect("one expiry line");
             assert_eq!(
                 note.text.render(CommandPrefix::Slash),
                 format!(
@@ -2210,7 +2295,7 @@ mod tests {
     const EXPIRES_SECS: u64 = 1_790_000_900;
 
     fn expires() -> SystemTime {
-        UNIX_EPOCH + Duration::from_secs(EXPIRES_SECS)
+        t_epoch(EXPIRES_SECS)
     }
 
     fn granted_data(expires: Option<SystemTime>) -> serde_json::Value {
@@ -2345,6 +2430,57 @@ mod tests {
     }
 
     #[test]
+    fn a_nil_reason_reads_as_none_and_a_non_text_one_is_refused() {
+        let with_reason = |reason: Value| {
+            map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+                ("reason", reason),
+            ])
+        };
+        assert_eq!(
+            decode_access(&with_reason(Value::Nil)),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&with_reason(Value::from(7))),
+            Err("reason is not text")
+        );
+    }
+
+    #[test]
+    fn an_access_body_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ])),
+            validate_access("a-1", strings(&["src/x.rs"]), "")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ])),
+            Err("id is missing or not text")
+        );
+        assert_eq!(
+            decode_access(&map(vec![
+                ("v", Value::from(PEER_WIRE_VERSION)),
+                ("id", Value::from("a-1")),
+                ("paths", Value::Array(vec![Value::from(7)])),
+            ])),
+            Err("a path is not text")
+        );
+    }
+
+    #[test]
     fn duplicate_paths_within_one_request_collapse_before_the_count() {
         let mut padded: Vec<String> = (0..15).map(|n| format!("src/{n}.rs")).collect();
         padded.push("src/0.rs".to_string());
@@ -2434,7 +2570,7 @@ mod tests {
             ),
             "named for the row that went, not the request that took its id"
         );
-        let pushed = fixture.idle.0.lock();
+        let pushed = fixture.idle.notes();
         assert_eq!(pushed[0].source, Source::Message);
         assert_eq!(
             pushed[0].origin,
@@ -2486,7 +2622,7 @@ mod tests {
             ),
             "the question that went, not an access request"
         );
-        let pushed = fixture.idle.0.lock();
+        let pushed = fixture.idle.notes();
         assert_eq!(
             pushed[0].origin,
             Origin::Peer(short(&other_asker).to_string()),
@@ -2823,11 +2959,17 @@ mod tests {
     /// re-used id is a duplicate whoever sends it.
     #[test]
     fn rate_rule_compares_identities_in_constant_time_shape() {
-        let source = include_str!("access.rs");
-        let production = &source[..source.find("\nmod tests {").unwrap()];
-        let needle = ["eq_ignore_", "ascii_case"].concat();
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let production = source_scan::module_text(&mesh, "access");
+        let needle = "eq_ignore_ascii_case";
         assert!(
-            !production.contains(&needle),
+            production.contains("same_hash(&record.peer_identity"),
+            "the scan does not reach the per-identity rate rule"
+        );
+        assert!(
+            !production.contains(needle),
             "the serving path compares identities and destinations with same_hash, not {needle}"
         );
 
@@ -2934,7 +3076,7 @@ mod tests {
                     .to_string()
             ]
         );
-        let notes = fixture.idle.0.lock();
+        let notes = fixture.idle.notes();
         let note = &notes[0];
         assert_eq!(note.source, Source::Access);
         assert_eq!(note.origin, Origin::Peer("abababab".to_string()));
@@ -2974,7 +3116,7 @@ mod tests {
         let filed = access_records(&fixture.slot);
         assert_eq!(filed.len(), 1);
 
-        let notes = fixture.idle.0.lock();
+        let notes = fixture.idle.notes();
         assert!(
             notes[0].model_note.is_none(),
             "the reason is not for a model"
@@ -3481,7 +3623,7 @@ mod tests {
 
     #[test]
     fn grant_expiry_falls_back_to_the_default_ttl_for_unreadable_input() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let now = t_epoch(1_700_000_000);
         assert_eq!(grant_expiry(EXPIRES_SECS as f64, now), expires());
         for broken in [f64::NAN, -1.0, f64::INFINITY, f64::MAX] {
             assert_eq!(
@@ -3851,13 +3993,13 @@ mod tests {
         /// Joined to a relay with no snapshot published, so there is no share root.
         async fn unrooted(tag: &str) -> Self {
             let (addr, relay, _) = loopback_relay().await;
-            Self::start_in(TempDir::new(tag), Session::default(), addr.port(), relay).await
+            Self::start_under(TempDir::new(tag), Session::default(), addr.port(), relay).await
         }
 
         /// Joined to `stub` as its one peer, each trusting the other, so a decision
         /// reply has somewhere to land.
         async fn beside(tag: &str, stub: &PeerStub) -> Self {
-            let installed = Self::start_in(
+            let installed = Self::start_under(
                 TempDir::new(tag),
                 Session::default(),
                 stub.port(),
@@ -3899,14 +4041,14 @@ mod tests {
                 tmp, session, port, ..
             } = self;
             let installed =
-                Self::start_in(tmp, session, port, tokio::spawn(std::future::ready(()))).await;
+                Self::start_under(tmp, session, port, tokio::spawn(std::future::ready(()))).await;
             installed.publish_root();
             installed.learn(stub).await;
             installed.hooks.drain();
             installed
         }
 
-        async fn start_in(
+        async fn start_under(
             tmp: TempDir,
             mut session: Session,
             port: u16,
@@ -3916,18 +4058,15 @@ mod tests {
             fs::create_dir_all(root.join("src")).unwrap();
             let slot = Arc::new(MeshSlot::default());
             let hooks = RecordingHookSink::attach(&slot.hooks());
-            let runtime = MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions {
+            let runtime = TestNode::untagged()
+                .private(port)
+                .options(NodeOptions {
                     hooks: slot.hooks(),
                     ..NodeOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+                })
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             slot.install(Arc::clone(&runtime)).unwrap();
             let idle = Arc::new(RecordingIdleSink::default());
             slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
@@ -5027,6 +5166,190 @@ mod tests {
         );
     }
 
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_access_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::knock::KNOCK_TYPE;
+        use crate::mesh::message::PEER_MESSAGE_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let body = |mut entries: Vec<(Value, Value)>| {
+            entries.push((Value::from("id"), Value::from("a-1")));
+            entries.push((Value::from("paths"), list(&["src/x.rs"])));
+            Value::Map(entries)
+        };
+        let access = || kind(Value::from(ACCESS_TYPE));
+        let good = || data(body(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes = |entries: Vec<(Value, Value)>| fields(vec![access(), data(body(entries))]);
+        let accepted = |byte: u8| AccessMessage::Access {
+            name_hash: [byte; NAME_HASH_LEN],
+            request: validate_access("a-1", strings(&["src/x.rs"]), "").unwrap(),
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let access_then_invalid = [ACCESS_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_access = [&[0xff][..], ACCESS_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), AccessMessage::NotAnAccess),
+            (Some(Value::from("fields")), AccessMessage::NotAnAccess),
+            (Some(Value::Array(vec![])), AccessMessage::NotAnAccess),
+            (fields(vec![]), AccessMessage::NotAnAccess),
+            (fields(vec![good()]), AccessMessage::NotAnAccess),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(PEER_MESSAGE_TYPE)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::Nil), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&access_then_invalid)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_access)), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE))]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![kind(Value::from(KNOCK_TYPE)), access(), good()]),
+                AccessMessage::NotAnAccess,
+            ),
+            (
+                fields(vec![access(), kind(Value::from(KNOCK_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![access(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(ACCESS_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (fields(vec![access()]), AccessMessage::Malformed(no_data)),
+            (
+                fields(vec![access(), data(Value::Nil)]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::from(7))]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::Nil), good()]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), data(Value::from("x")), good()]),
+                AccessMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![access(), good(), data(Value::Nil)]),
+                accepted(5),
+            ),
+            (hashes(vec![]), AccessMessage::Malformed(not_binary)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from("text"))]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                AccessMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN - 1))]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                AccessMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            let message = OutboundMessage {
+                title: None,
+                content: Vec::new(),
+                fields: fields.clone(),
+            };
+            assert_eq!(
+                decode_access_message(&fetched(&message, &identity())),
+                expected,
+                "{fields:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_stored_access_request_is_held_to_the_link_rules() {
         let origin = OriginName([7u8; NAME_HASH_LEN]);
@@ -5063,6 +5386,49 @@ mod tests {
                 "{rule}"
             );
         }
+    }
+
+    #[test]
+    fn a_stored_access_request_reads_the_first_id_and_paths_and_a_nil_first_id_as_missing() {
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        let stored = |entries: Vec<(&str, Value)>| {
+            let mut data = vec![("name_hash", Value::Binary(origin.0.to_vec()))];
+            data.extend(entries);
+            decode_access_message(&fetched(
+                &typed(Value::from(ACCESS_TYPE), map(data)),
+                &identity(),
+            ))
+        };
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                ("id", Value::from("a-2")),
+                ("paths", list(&["src/x.rs"])),
+                ("paths", list(&["docs/y.md"])),
+            ]),
+            AccessMessage::Access {
+                name_hash: origin.0,
+                request: validate_access("a-1", strings(&["src/x.rs"]), "need the struct").unwrap(),
+            }
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::Nil),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ]),
+            AccessMessage::Malformed("id is missing or not text")
+        );
+        assert_eq!(
+            stored(vec![
+                ("id", Value::from("a-1")),
+                (
+                    "paths",
+                    Value::Array(vec![Value::from("src/x.rs"), Value::Nil])
+                ),
+            ]),
+            AccessMessage::Malformed("a path is not text")
+        );
     }
 
     struct Admitted {
@@ -5575,6 +5941,45 @@ mod tests {
         );
     }
 
+    /// The other drops before the verdict log their own lines: a signer whose hash does
+    /// not parse is dropped as malformed, and an identity with no record at all as
+    /// unknown. Neither is asked for admission or reaches the inner sink.
+    #[test]
+    fn a_stored_access_request_from_a_malformed_or_unknown_signer_is_dropped_with_its_own_line() {
+        crate::testing::install_log_collector();
+        let origin = OriginName([14u8; NAME_HASH_LEN]);
+        let malformed = "unparsed-signer";
+        let unknown = hex_lower(&[0x5e; 16]);
+        let (trust, _tmp) = TrustList::default().open("access-route-pre-verdict-drops");
+        let request = validate_access("a-1", strings(&["src/x.rs"]), "please").unwrap();
+        let surface = ScriptedSurface::answering(AccessOutcome::Pending);
+        let inner = CountingSink::default();
+        let routing = AccessRouting {
+            trust: &trust,
+            surface: Some(Arc::clone(&surface) as Arc<dyn AccessSurface>),
+            inner: &inner,
+        };
+
+        for signer in [malformed, unknown.as_str()] {
+            let delivery = routing.deliver(fetched(&access_message(&request, &origin), signer));
+            assert_eq!(delivery, Delivery::Dropped, "{signer}");
+        }
+
+        assert_eq!(surface.admissions(), 0);
+        assert_eq!(inner.count(), 0);
+        let logs = crate::testing::debug_snapshot();
+        let expected = format!(
+            "Propagated access request from {} dropped: the signer's hash is malformed",
+            &malformed[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+        let expected = format!(
+            "Propagated access request from {} dropped: unknown identity",
+            &unknown[..8]
+        );
+        assert!(logs.contains(&expected), "{logs:#?}");
+    }
+
     /// A destination-tier sender passes the identity-standing gate: an identity trusted
     /// for its own instance only (no all-destinations grant) has its stored access request
     /// filed in either mode, with no mark, no line and no write.
@@ -5899,6 +6304,114 @@ mod tests {
         );
     }
 
+    /// What an access request shows and logs for a peer that refused it and for one that
+    /// stayed silent, word for word; the log line names the peer by its short hash alone.
+    #[test]
+    fn a_refused_and_a_silent_access_request_show_and_log_their_sentences_word_for_word() {
+        let destination = "ab".repeat(16);
+        let own = "cd".repeat(16);
+        let refused = AccessError::Declined(PeerDecline::refused(
+            &destination,
+            Some("Ann / laptop"),
+            own.clone(),
+        ));
+        let silent = AccessError::Declined(
+            PeerDecline::silent(&destination, own.clone()).named(Some("Ann / laptop")),
+        );
+
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "\"Ann / laptop\" (abababab) refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            refused.log_text(),
+            format!(
+                "abababab refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)"
+            )
+        );
+        assert_eq!(
+            silent.to_string(),
+            format!(
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+        assert_eq!(
+            silent.log_text(),
+            format!(
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+            )
+        );
+    }
+
+    #[test]
+    fn reply_statuses_and_refusal_reasons_match_case_sensitively() {
+        for status in ["Pending", "GRANTED", "Refused", ""] {
+            assert_eq!(
+                decode_access_response(&reply_with(vec![("status", Value::from(status))]), "a-1"),
+                Err(AccessError::UnknownStatus),
+                "{status}"
+            );
+        }
+        for reason in ["Duplicate", "too-many-pending", "TOO_MANY_PENDING", ""] {
+            assert_eq!(
+                decode_access_response(
+                    &reply_with(vec![
+                        ("status", Value::from("refused")),
+                        ("reason", Value::from(reason)),
+                    ]),
+                    "a-1"
+                ),
+                Err(AccessError::UnknownStatus),
+                "{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_reply_status_and_refusal_reason_is_in_its_table_and_reads_back() {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        for status in [
+            AccessStatus::Pending,
+            AccessStatus::Granted,
+            AccessStatus::Refused,
+        ] {
+            match status {
+                AccessStatus::Pending | AccessStatus::Granted | AccessStatus::Refused => {}
+            }
+            assert!(
+                AccessStatus::ALL.contains(&status),
+                "{status:?} missing from ALL"
+            );
+        }
+        assert_eq!(AccessStatus::ALL.len(), 3);
+        for status in AccessStatus::ALL {
+            assert_eq!(
+                AccessStatus::from_wire_name(status.wire_name()),
+                Some(status)
+            );
+        }
+
+        for refusal in [AccessRefusal::Duplicate, AccessRefusal::TooManyPending] {
+            match refusal {
+                AccessRefusal::Duplicate | AccessRefusal::TooManyPending => {}
+            }
+            assert!(
+                AccessRefusal::ALL.contains(&refusal),
+                "{refusal:?} missing from ALL"
+            );
+        }
+        assert_eq!(AccessRefusal::ALL.len(), 2);
+        for refusal in AccessRefusal::ALL {
+            assert_eq!(
+                AccessRefusal::from_wire_name(refusal.wire_name()),
+                Some(refusal)
+            );
+        }
+    }
+
     #[test]
     fn a_reply_whose_id_differs_is_malformed() {
         let wrong_id = Err(AccessError::Malformed("id is missing or not the one sent"));
@@ -5959,6 +6472,73 @@ mod tests {
             decode_access_response(&Value::from("pending"), "a-1"),
             Err(AccessError::Malformed("the body is not a map"))
         );
+    }
+
+    #[test]
+    fn a_granted_reply_takes_any_float_expires_without_a_finite_check() {
+        let granted = |expires: f64| {
+            decode_access_response(
+                &reply_with(vec![
+                    ("status", Value::from("granted")),
+                    ("expires", Value::from(expires)),
+                ]),
+                "a-1",
+            )
+        };
+        assert_eq!(
+            granted(f64::INFINITY),
+            Ok(AccessOutcome::Granted {
+                expires: f64::INFINITY
+            })
+        );
+        let nan = granted(f64::NAN);
+        assert!(
+            matches!(nan, Ok(AccessOutcome::Granted { expires }) if expires.is_nan()),
+            "{nan:?}"
+        );
+    }
+
+    #[test]
+    fn a_reply_reads_the_first_id_and_a_nil_first_id_as_missing() {
+        assert_eq!(
+            decode_access_response(
+                &reply_with(vec![
+                    ("id", Value::from("a-2")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Ok(AccessOutcome::Pending)
+        );
+        assert_eq!(
+            decode_access_response(
+                &map(vec![
+                    ("v", Value::from(PEER_WIRE_VERSION)),
+                    ("id", Value::Nil),
+                    ("id", Value::from("a-1")),
+                    ("status", Value::from("pending")),
+                ]),
+                "a-1"
+            ),
+            Err(AccessError::Malformed("id is missing or not the one sent"))
+        );
+    }
+
+    #[test]
+    fn a_refused_reply_whose_first_reason_is_not_text_is_an_unknown_status() {
+        for reasons in [
+            vec![Value::from(7)],
+            vec![Value::Nil, Value::from("duplicate")],
+            vec![Value::from(7), Value::from("duplicate")],
+        ] {
+            let mut entries = vec![("status", Value::from("refused"))];
+            entries.extend(reasons.iter().cloned().map(|reason| ("reason", reason)));
+            assert_eq!(
+                decode_access_response(&reply_with(entries), "a-1"),
+                Err(AccessError::UnknownStatus),
+                "{reasons:?}"
+            );
+        }
     }
 
     #[test]
@@ -6128,6 +6708,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_access_rule_displays_as_its_own_text_in_declaration_order() {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        for rule in [
+            AccessRule::IdNotWire,
+            AccessRule::TooManyPaths,
+            AccessRule::PathNotWire,
+            AccessRule::NoPaths,
+            AccessRule::ReasonTooLong,
+        ] {
+            match rule {
+                AccessRule::IdNotWire
+                | AccessRule::TooManyPaths
+                | AccessRule::PathNotWire
+                | AccessRule::NoPaths
+                | AccessRule::ReasonTooLong => {}
+            }
+            assert!(AccessRule::ALL.contains(&rule), "{rule:?} missing from ALL");
+        }
+        assert_eq!(AccessRule::ALL.len(), 5);
+        for rule in AccessRule::ALL {
+            assert_eq!(rule.to_string(), rule.as_str());
+            assert_eq!(remedy(rule.as_str()), rule.remedy());
+        }
+        let texts: Vec<&str> = AccessRule::ALL
+            .into_iter()
+            .map(AccessRule::as_str)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "id is not a wire id",
+                "paths names more than the cap allows",
+                "a path is not a wire path",
+                "paths is empty",
+                "reason is longer than the cap allows",
+            ]
+        );
+    }
+
     mod throttle_wording_tests {
         use super::*;
 
@@ -6138,54 +6759,6 @@ mod tests {
                 AccessError::Throttled { destination }.to_string(),
                 "01234567 refused it: it is busy with a request from you (one at a time per user). Try again in a minute."
             );
-        }
-    }
-
-    #[cfg(unix)]
-    enum Script {
-        Answer(AccessOutcome),
-        Refuse(RefusalCode),
-    }
-
-    /// Serves `/access` on a stub with whatever the script says, keeping each request
-    /// it was asked.
-    #[cfg(unix)]
-    struct ScriptedAccess {
-        script: parking_lot::Mutex<Script>,
-        asked: parking_lot::Mutex<Vec<ValidAccess>>,
-    }
-
-    #[cfg(unix)]
-    impl ScriptedAccess {
-        fn answering(outcome: AccessOutcome) -> Arc<Self> {
-            Arc::new(Self {
-                script: parking_lot::Mutex::new(Script::Answer(outcome)),
-                asked: parking_lot::Mutex::new(Vec::new()),
-            })
-        }
-
-        fn set(&self, script: Script) {
-            *self.script.lock() = script;
-        }
-
-        fn asked(&self) -> Vec<ValidAccess> {
-            self.asked.lock().clone()
-        }
-    }
-
-    #[cfg(unix)]
-    #[async_trait]
-    impl Handler for ScriptedAccess {
-        async fn handle(&self, request: AdmittedRequest) -> Reply {
-            let Ok(access) = decode_access(&request.body) else {
-                return Reply::Code(RefusalCode::InvalidData);
-            };
-            let id = access.id.clone();
-            self.asked.lock().push(access);
-            match &*self.script.lock() {
-                Script::Answer(outcome) => Reply::Value(access_reply(&id, outcome)),
-                Script::Refuse(code) => Reply::Code(*code),
-            }
         }
     }
 
@@ -6269,7 +6842,7 @@ mod tests {
             "the request left pending is filed so the decision reply can settle it"
         );
 
-        responder.set(Script::Answer(AccessOutcome::Granted {
+        responder.set(AccessScript::Answer(AccessOutcome::Granted {
             expires: 1_790_000_900.0,
         }));
         let granted = installed
@@ -6302,7 +6875,7 @@ mod tests {
             "a grant given at once is filed with its expiry, replacing the standing one"
         );
 
-        responder.set(Script::Answer(AccessOutcome::Refused(
+        responder.set(AccessScript::Answer(AccessOutcome::Refused(
             AccessRefusal::Duplicate,
         )));
         let refused = installed
@@ -6316,7 +6889,7 @@ mod tests {
         );
         assert!(installed.slot.correlations().get(&refused.id).is_none());
 
-        responder.set(Script::Refuse(RefusalCode::InvalidData));
+        responder.set(AccessScript::Refuse(RefusalCode::InvalidData));
         let err = installed
             .slot
             .request_access(&to, &paths, "", None)
@@ -6519,6 +7092,79 @@ mod tests {
 
         assert!(responder.asked().is_empty());
         assert!(slot.correlations().list().is_empty());
+        installed.stop().await;
+        stub.stop().await;
+    }
+
+    /// A caller's judgement covers only the destination it was made for: handed with a
+    /// request to another destination, the trust gate runs as without one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_judged_contact_covers_only_the_destination_it_was_judged_for() {
+        let stub = PeerStub::listen("access-judged-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let responder = ScriptedAccess::answering(AccessOutcome::Pending);
+        stub.serve(ACCESS_PATH, Arc::clone(&responder) as Arc<dyn Handler>);
+        let installed = Installed::beside("access-judged", &stub).await;
+        let runtime = &installed.runtime;
+        let to = stub.destination_hex();
+        let trusted = runtime
+            .trusted_contact(&to, &runtime.listed_peer(&to).unwrap())
+            .unwrap();
+        let route = runtime.resolve_route(&to).await.unwrap();
+        let stranger = hex_lower(&[0x5a; 16]);
+
+        let refused = installed
+            .slot
+            .request_access(
+                &stranger,
+                &strings(&["src/x.rs"]),
+                "",
+                Some((trusted, route)),
+            )
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, AccessError::Untrusted);
+        assert!(responder.asked().is_empty());
+        assert!(installed.slot.correlations().list().is_empty());
+        installed.stop().await;
+        stub.stop().await;
+    }
+
+    /// A judgement handed with a request to this session's own hash covers nothing,
+    /// even one the trust list allowed there: the request is refused as your own session.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_judged_contact_does_not_carry_a_request_to_this_sessions_own_hash() {
+        let stub = PeerStub::listen("access-judged-own-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let responder = ScriptedAccess::answering(AccessOutcome::Pending);
+        stub.serve(ACCESS_PATH, Arc::clone(&responder) as Arc<dyn Handler>);
+        let installed = Installed::beside("access-judged-own", &stub).await;
+        let runtime = &installed.runtime;
+        let to = stub.destination_hex();
+        let row = runtime.listed_peer(&to).unwrap();
+        runtime
+            .trust()
+            .trust_identity(
+                installed.slot.as_ref(),
+                &row.identity_hash,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        let own = runtime.current_destination_hash();
+        let trusted = runtime.trusted_contact(&own, &row).unwrap();
+        let route = runtime.resolve_route(&to).await.unwrap();
+
+        let refused = installed
+            .slot
+            .request_access(&own, &strings(&["src/x.rs"]), "", Some((trusted, route)))
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused, AccessError::OwnSession { own });
+        assert!(responder.asked().is_empty());
+        assert!(installed.slot.correlations().list().is_empty());
         installed.stop().await;
         stub.stop().await;
     }

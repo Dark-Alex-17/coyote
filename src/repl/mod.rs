@@ -967,12 +967,19 @@ impl Repl {
 
 #[cfg(test)]
 mod exit_stop_error_tests {
+    use crate::source_scan;
+    use std::path::Path;
+
     /// The node's stop on the way out is a `.mesh` error like autostart's: its hints
     /// follow the prefix the human typed in.
     #[test]
     fn the_exit_time_stop_error_renders_as_a_mesh_verb_error() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let source = strip(include_str!("mod.rs"));
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl")
+            .join("mod.rs");
+        let source = strip(&source_scan::production_code(&path).join("\n"));
         let surfaced = strip(
             &[
                 "if let Err(err) = mesh.",
@@ -3471,6 +3478,7 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::test_support::started_runtime;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
+    use crate::source_scan;
     use crate::testing::EnvVarGuard;
     use crate::turn::driver::{
         auto_compress_session, compress_for_error_retry, compression_failure_notice,
@@ -9720,31 +9728,35 @@ local_hello() {\n\
 
     #[test]
     fn mesh_verbs_and_repl_commands_never_drift() {
-        let commands: Vec<(&str, &str)> = REPL_COMMANDS
-            .iter()
-            .filter_map(|cmd| {
-                cmd.name
-                    .strip_prefix(".mesh ")
-                    .map(|verb| (verb, cmd.description))
-            })
+        let top_level = || mesh::COMMANDS.iter().filter(|spec| spec.group.is_empty());
+        let help = top_level()
+            .find(|spec| spec.verb == "help")
+            .expect("`.mesh help` is a top-level verb");
+        let expected: Vec<(String, &str)> = std::iter::once((".mesh".to_string(), help.summary))
+            .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
+            .chain(
+                mesh::GROUPS
+                    .iter()
+                    .map(|group| (format!(".mesh {}", group.name), group.summary)),
+            )
             .collect();
-        let tree: Vec<(&str, &str)> = mesh::COMMANDS
+        let rows: Vec<(String, &str)> = REPL_COMMANDS
             .iter()
-            .filter(|(group, ..)| group.is_empty())
-            .map(|(_, verb, _, summary)| (*verb, *summary))
-            .chain(mesh::GROUPS.iter().copied())
+            .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
+            .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(commands.len(), 11);
-        assert_eq!(commands, tree);
-        let help = mesh::COMMANDS
-            .iter()
-            .find(|(group, verb, ..)| group.is_empty() && *verb == "help")
-            .map(|(.., summary)| *summary);
-        let bare = REPL_COMMANDS
-            .iter()
-            .find(|cmd| cmd.name == ".mesh")
-            .map(|cmd| cmd.description);
-        assert_eq!(bare, help);
+        assert_eq!(rows.len(), 12);
+        assert_eq!(rows, expected);
+    }
+
+    /// The production code of this file as one string, for the scans that pin the order
+    /// of the REPL's mesh calls.
+    fn repl_production() -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl")
+            .join("mod.rs");
+        source_scan::production_code(&path).join("\n")
     }
 
     /// Where `needle` sits in `source`, which must hold it exactly once.
@@ -9765,9 +9777,8 @@ local_hello() {\n\
 
     #[test]
     fn the_envoy_sees_the_context_replaced_by_the_command_before_the_digest_observes_it() {
-        // Needles are assembled at runtime so this test's own text does not match.
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let source = strip(include_str!("mod.rs"));
+        let source = strip(&repl_production());
         let command = strip(
             &[
                 "run_repl_",
@@ -9880,7 +9891,7 @@ local_hello() {\n\
     #[test]
     fn repl_run_seeds_the_digest_session_after_autostart_and_before_the_first_turn() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let source = strip(include_str!("mod.rs"));
+        let source = strip(&repl_production());
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
         let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
         let seed = strip(&["self.digest.lock().", "observe_session(&self.ctx.read());"].concat());
@@ -9918,7 +9929,7 @@ local_hello() {\n\
     #[test]
     fn the_mesh_autostarts_inside_repl_run_before_the_first_prompt() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let source = strip(include_str!("mod.rs"));
+        let source = strip(&repl_production());
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
         let gate = strip(&["if mesh::autostart_", "wanted(&self.ctx.read()) {"].concat());
         let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
@@ -10012,18 +10023,14 @@ local_hello() {\n\
     /// The paths, in source order: the `.session` arm (its graph-agent bail first), the
     /// `.agent <name> [session]` arm, `.exit session`, `.exit agent`, and a macro run from
     /// the prompt, which joins once its steps are done. The enumeration is closed against
-    /// the non-test half of this file: every `use_session`, `use_agent`, `exit_session`,
+    /// the production code of this file: every `use_session`, `use_agent`, `exit_session`,
     /// `exit_agent_session`, `exit_agent` and `macro_execute` call is one of those, the
     /// REPL's own shutdown stops the node before its `exit_session`, and `.fork`, the one
     /// session switch, re-keys the running node onto the fork instead of leaving.
     #[test]
     fn every_session_enter_and_leave_path_passes_the_mesh_join_and_leave_sites() {
         let strip = |s: &str| s.split_whitespace().collect::<String>();
-        let whole = strip(include_str!("mod.rs"));
-        let tests_start = whole
-            .find(&strip(&["#[cfg(te", "st)] mod tests {"].concat()))
-            .expect("the test module opens the test half of the file");
-        let source = &whole[..tests_start];
+        let source = strip(&repl_production());
         let position = |needle: &str| {
             let first = source
                 .find(needle)
@@ -10146,8 +10153,8 @@ local_hello() {\n\
         // `.exit session`: leave, exit (agent session or plain), report.
         let exit_session_arm = position(&strip(
             &[
-                "Some(\"session\") => { // The node's instance id belongs to the sess",
-                "ion being exited;",
+                "Some(\"session\") => { let left = mesh::before_session_",
+                "left(ctx).await;",
             ]
             .concat(),
         ));
@@ -10164,8 +10171,8 @@ local_hello() {\n\
         // `.exit agent`: leave, exit_agent (which takes the agent's session out), report.
         let exit_agent_arm = position(&strip(
             &[
-                "Some(\"agent\") => { // The agent's sess",
-                "ion, when it holds one, goes with the agent,",
+                "Some(\"agent\") => { let left = mesh::before_session_",
+                "left(ctx).await;",
             ]
             .concat(),
         ));
@@ -10237,7 +10244,16 @@ local_hello() {\n\
 
     #[test]
     fn one_shot_entry_points_never_autostart_the_mesh() {
-        let main = include_str!("../main.rs");
+        let main = source_scan::production_code(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src")
+                .join("main.rs"),
+        )
+        .join("\n");
+        assert!(
+            main.contains("fn main() -> Result<()>"),
+            "the scan does not reach main.rs's entry point"
+        );
         assert!(
             !main.contains("autostart"),
             "main.rs must reach the mesh autostart only through Repl::run and tui::run"

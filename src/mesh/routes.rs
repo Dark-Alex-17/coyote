@@ -17,7 +17,7 @@
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::lan_count::RnsdLanReader;
 use crate::mesh::propagation::PropagationError;
-use crate::mesh::propagation_fetch::FetchError;
+use crate::mesh::propagation_fetch::SyncError;
 use crate::mesh::request::{MESSAGE_PATH, RequestError, redact_hashes, short};
 use crate::mesh::upstream::InterfaceTransitions;
 
@@ -1023,9 +1023,9 @@ pub(crate) fn post_link_error(err: &mut PropagationError) -> Option<&mut Request
 }
 
 /// `LinkErrorOf` for a fetch from a propagation node.
-pub(crate) fn fetch_link_error(err: &mut FetchError) -> Option<&mut RequestError> {
+pub(crate) fn fetch_link_error(err: &mut SyncError) -> Option<&mut RequestError> {
     match err {
-        FetchError::Link(err) => Some(err),
+        SyncError::Link(err) => Some(err),
         _ => None,
     }
 }
@@ -1213,7 +1213,7 @@ impl Routes<'_> {
 mod rnsd_tests {
     use super::*;
     use crate::mesh::lan_count::RnsdLocator;
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::test_support::{TempDir, map, routes_over};
     use crate::mesh::upstream::TransitionKind;
     use hmac::{Hmac, Mac};
     use rmpv::Value;
@@ -1341,15 +1341,6 @@ mod rnsd_tests {
         fn drop(&mut self) {
             self.task.abort();
         }
-    }
-
-    fn map(pairs: Vec<(&str, Value)>) -> Value {
-        Value::Map(
-            pairs
-                .into_iter()
-                .map(|(key, value)| (Value::from(key), value))
-                .collect(),
-        )
     }
 
     fn stat(name: &str, online: bool) -> Value {
@@ -1500,13 +1491,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
 
         let facts = routes.facts(&destination()).await;
         assert!(
@@ -1557,13 +1542,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         assert_eq!(
             routes.facts(&destination()).await.suspicion(),
             Suspicion::Sound
@@ -1620,13 +1599,7 @@ mod rnsd_tests {
             let transport = transport();
             let transitions = InterfaceTransitions::default();
             let book = RouteBook::default();
-            let routes = Routes {
-                transport: &transport,
-                rnsd: Some(&reader),
-                transitions: &transitions,
-                book: &book,
-                own_via_rnsd: true,
-            };
+            let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
             let arrival = AddressHash::new_from_hex_string(&"cd".repeat(16)).unwrap();
             assert_eq!(
                 routes.prefer_up(&destination(), arrival).await,
@@ -1740,13 +1713,7 @@ mod rnsd_tests {
         if marked == Mark::AfterChange {
             transitions.record(TEAM_RELAY, TransitionKind::Up, SystemTime::now());
         }
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, book, true);
         let tries = Mutex::new(Vec::new());
         let answers = Mutex::new(VecDeque::from(answers));
         let said = Arc::new(Mutex::new(Vec::new()));
@@ -1975,13 +1942,7 @@ mod rnsd_tests {
         book.remember_offers(TEAM_RELAY, [(dest.clone(), 1)]);
         book.remember_offers("TCPInterface[Propagation Node]", [(dest.clone(), 2)]);
         book.remember_offers(PUBLIC_HUB, [(dest, 3)]);
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         let drops = || {
             rnsd.asked()
                 .iter()
@@ -2082,13 +2043,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         let dest = destination().to_hex_string();
         let wanted: HashSet<String> = [dest.clone()].into();
         let before = crate::testing::debug_snapshot().len();
@@ -2124,13 +2079,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         routes.remember_rnsd_offers(&[TEAM_RELAY.to_string()]).await;
         let dest = destination().to_hex_string();
         assert_eq!(book.offers_of(TEAM_RELAY), [(dest.clone(), 2)].into());
@@ -2170,13 +2119,7 @@ mod rnsd_tests {
             let transitions = InterfaceTransitions::default();
             let book = RouteBook::default();
             book.remember_offers(TEAM_RELAY, [(dest.clone(), 2)]);
-            let routes = Routes {
-                transport: &transport,
-                rnsd: Some(&reader),
-                transitions: &transitions,
-                book: &book,
-                own_via_rnsd: true,
-            };
+            let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
             let asked = Mutex::new(HashSet::new());
             assert_eq!(
                 routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
@@ -2198,13 +2141,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         let wanted: HashSet<String> = [destination().to_hex_string()].into();
         let asked = Mutex::new(HashSet::new());
         for returned in [TEAM_RELAY, PUBLIC_HUB, RNSD_LAN] {
@@ -2225,13 +2162,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
         assert_eq!(
             book.offers_of(RNSD_LAN),

@@ -7,6 +7,7 @@
 //! look.
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use std::path::Path;
 
 /// The `version` field alone. Read first so a store from another layout is refused by its
@@ -91,12 +92,121 @@ pub(crate) fn unversioned_refusal(
     )
 }
 
+/// The syntax a store's document is written in.
+#[derive(Clone, Copy)]
+pub(crate) enum Format {
+    Json,
+    Yaml,
+}
+
+/// `bytes` as a `T` in `format`; the error is the parser's own text. JSON is read from the
+/// bytes, not a `str`, so a file that is not UTF-8 fails where the parser finds it.
+pub(crate) fn parse_document<T: DeserializeOwned>(
+    bytes: &[u8],
+    format: Format,
+) -> Result<T, String> {
+    match format {
+        Format::Json => serde_json::from_slice(bytes).map_err(|err| err.to_string()),
+        Format::Yaml => serde_yaml::from_slice(bytes).map_err(|err| err.to_string()),
+    }
+}
+
+/// One store, whole-file or one record per line: the nouns its text names it by, the
+/// version this build writes and what the person can do about a file it refuses.
+#[derive(Clone, Copy)]
+pub(crate) struct Store {
+    /// The subject of a refusal, "Mesh {store} '<path>'".
+    pub store: &'static str,
+    /// What a document or line of this store is, "is not a version-N {record}".
+    pub record: &'static str,
+    pub version: u64,
+    pub remedy: Remedy,
+}
+
+/// Why `Store::decode_versioned` gave no document. Each store decides what a case costs:
+/// a refusal, or setting the file aside.
+pub(crate) enum Undecoded {
+    /// The `version` field could not be read; the parser's error.
+    Unversioned(String),
+    /// A readable version other than the one this build writes.
+    Version(u64),
+    /// This build's version, but not this build's shape; the parser's error.
+    Malformed(String),
+}
+
+impl Store {
+    /// Reads the version alone first, so a document from another layout is refused by its
+    /// version rather than by whatever field that layout added or dropped, then the whole
+    /// document.
+    pub(crate) fn decode_versioned<T: DeserializeOwned>(
+        &self,
+        bytes: &[u8],
+        format: Format,
+    ) -> Result<T, Undecoded> {
+        let probe: VersionProbe = parse_document(bytes, format).map_err(Undecoded::Unversioned)?;
+        if probe.version != self.version {
+            return Err(Undecoded::Version(probe.version));
+        }
+        parse_document(bytes, format).map_err(Undecoded::Malformed)
+    }
+
+    pub(crate) fn version_refusal(&self, path: &Path, line: Option<usize>, found: u64) -> String {
+        version_refusal(self.store, path, line, found, self.version, self.remedy)
+    }
+
+    pub(crate) fn unversioned_cause(&self) -> String {
+        unversioned_cause(self.version)
+    }
+
+    /// The unversioned cause followed by the parser's error, for a store that sets the
+    /// file aside rather than refusing it.
+    pub(crate) fn unversioned_cause_with(&self, err: &str) -> String {
+        format!("{}: {err}", self.unversioned_cause())
+    }
+
+    pub(crate) fn unversioned_refusal(&self, path: &Path, line: Option<usize>) -> String {
+        unversioned_refusal(self.store, path, line, self.version, self.remedy)
+    }
+
+    /// The predicate for a document of this build's version that does not parse, for a
+    /// store that keeps the parser's error apart from it.
+    pub(crate) fn malformed_cause(&self) -> String {
+        format!("is not a version-{} {}", self.version, self.record)
+    }
+
+    /// The predicate for a document of this build's version that does not parse, whether
+    /// the store refuses it or sets the file aside with this as its cause.
+    pub(crate) fn not_this_version(&self, err: &str) -> String {
+        format!("{}: {err}", self.malformed_cause())
+    }
+
+    pub(crate) fn malformed_refusal(&self, path: &Path, line: Option<usize>, err: &str) -> String {
+        format!(
+            "{} {}. {}",
+            subject(self.store, path, line),
+            self.not_this_version(err),
+            self.remedy.sentence()
+        )
+    }
+
+    /// `malformed_refusal` without the parser's error, for a store that carries that
+    /// error as the cause beneath the refusal.
+    pub(crate) fn malformed_context(&self, path: &Path, line: Option<usize>) -> String {
+        format!(
+            "{} {}. {}",
+            subject(self.store, path, line),
+            self.malformed_cause(),
+            self.remedy.sentence()
+        )
+    }
+}
+
 /// Every type serde reads from a mesh store, by file. A type missing here is one the
 /// version discipline does not cover, so the list is the contract, not a mirror.
 #[cfg(test)]
 pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     (
-        "trust.rs",
+        "trust/file.rs",
         &[
             "TrustFile",
             "IdentityEntry",
@@ -151,7 +261,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use crate::source_scan;
     use std::path::PathBuf;
 
     /// Types that derive `Deserialize` but need no `deny_unknown_fields`: a fieldless enum
@@ -185,209 +295,85 @@ mod tests {
         Some(&word[..end]).filter(|name| !name.is_empty())
     }
 
-    /// The attribute and doc lines directly above `index`, walking upward over `#[`,
-    /// `///` and the continuation lines of a multi-line attribute until any other line.
-    fn header_above<'a>(lines: &[&'a str], index: usize) -> Vec<&'a str> {
-        lines[..index]
-            .iter()
-            .rev()
-            .map(|line| line.trim())
-            .take_while(|line| {
-                line.starts_with("#[")
-                    || line.starts_with("///")
-                    || line.ends_with(',')
-                    || line.ends_with(")]")
-            })
-            .collect()
-    }
-
-    fn attributes_above<'a>(lines: &[&'a str], index: usize) -> Vec<&'a str> {
-        header_above(lines, index)
-            .into_iter()
-            .filter(|line| line.starts_with("#["))
-            .collect()
-    }
-
-    fn rust_files_under(dir: &Path, skip: &[PathBuf], out: &mut Vec<PathBuf>) {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if skip.contains(&path) {
-                continue;
+    /// Each type the production code at `path` declares, beside the attributes above its
+    /// declaring line (`source_scan::attributes_start`), doc comments not among them.
+    fn declarations(path: &Path) -> Vec<(String, String)> {
+        let code = source_scan::production_code(path).join("\n");
+        let mut found = Vec::new();
+        let mut at = 0;
+        for line in code.split('\n') {
+            if let Some(name) = declared_type(line) {
+                let start = source_scan::attributes_start(&code, at);
+                found.push((name.to_string(), code[start..at].to_string()));
             }
-            if path.is_dir() {
-                rust_files_under(&path, skip, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
-                out.push(path);
-            }
+            at += line.len() + 1;
         }
-    }
-
-    /// An inline module body, `mod name {`; a file module declaration `mod name;` is not
-    /// a test body and leaves the scan running.
-    fn opens_module_body(line: &str) -> bool {
-        line.split_whitespace()
-            .find(|word| !word.starts_with("pub"))
-            == Some("mod")
-            && line.trim_end().ends_with('{')
-    }
-
-    /// The lines of a source file outside its test-only inline modules. A `#[cfg(test)]`
-    /// on an import, alias, helper or file module (`mod fuzz;`) leaves the scan running;
-    /// one gating an inline module body (`mod test_support {`, `mod tests {`) skips that
-    /// body, brace-matched, and the scan resumes after it.
-    fn non_test_lines(source: &str) -> Vec<&str> {
-        let lines: Vec<&str> = source.lines().collect();
-        let mut kept = Vec::new();
-        let mut index = 0;
-        while index < lines.len() {
-            let line = lines[index];
-            let gated_body = line.starts_with("#[cfg(test)]")
-                && lines[index + 1..]
-                    .iter()
-                    .find(|next| !next.trim().is_empty())
-                    .is_some_and(|next| opens_module_body(next));
-            if !(gated_body || line.starts_with("mod tests")) {
-                kept.push(line);
-                index += 1;
-                continue;
-            }
-            let mut depth = 0usize;
-            let mut opened = false;
-            while index < lines.len() {
-                for c in lines[index].chars() {
-                    match c {
-                        '{' => {
-                            depth += 1;
-                            opened = true;
-                        }
-                        '}' => depth = depth.saturating_sub(1),
-                        _ => {}
-                    }
-                }
-                index += 1;
-                if opened && depth == 0 {
-                    break;
-                }
-            }
-        }
-        kept
+        found
     }
 
     #[test]
-    fn non_test_lines_stops_at_the_tests_module_not_at_the_first_cfg_test() {
-        let source = "use a::B;\n\
-                      #[cfg(test)]\n\
-                      use x::Y;\n\
-                      #[cfg(test)]\n\
-                      mod fixtures;\n\
-                      \n\
-                      #[cfg(test)]\n\
-                      pub(crate) mod test_support {\n\
-                          pub(crate) struct Fixture {\n\
-                              pub(crate) x: u8,\n\
-                          }\n\
-                      }\n\
-                      \n\
-                      #[derive(Deserialize)]\n\
-                      struct Late { x: u8 }\n\
-                      \n\
-                      #[cfg(test)]\n\
-                      mod tests {\n\
-                          struct OnlyInTests;\n\
-                      }\n";
-        let lines = non_test_lines(source);
-
-        assert!(lines.contains(&"use x::Y;"), "{lines:#?}");
-        assert!(lines.contains(&"mod fixtures;"), "{lines:#?}");
-        assert!(lines.contains(&"struct Late { x: u8 }"), "{lines:#?}");
-        assert!(
-            !lines.iter().any(|line| line.contains("Fixture")),
-            "{lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("mod tests")),
-            "{lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("OnlyInTests")),
-            "{lines:#?}"
-        );
-
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
-        let node = fs::read_to_string(mesh.join("node.rs")).unwrap();
-        let scanned = non_test_lines(&node).len();
-        assert!(scanned > 2000, "node.rs scan ended after {scanned} lines");
-        assert!(scanned < node.lines().count(), "node.rs has no test module");
-        let root = fs::read_to_string(mesh.join("mod.rs")).unwrap();
-        let kept = non_test_lines(&root);
-        assert!(
-            kept.iter()
-                .any(|line| line.starts_with("pub(crate) fn write_atomically")),
-            "mod.rs production code before test_support is scanned"
-        );
-        assert!(
-            !kept
-                .iter()
-                .any(|line| line.contains("mod test_support") || line.contains("mod tests")),
-            "mod.rs test-only modules are skipped: {kept:#?}"
+    fn declarations_pair_each_type_with_its_attributes_and_skip_test_modules() {
+        let tmp = crate::mesh::test_support::TempDir::new("schema-declarations");
+        let path = tmp.path.join("store.rs");
+        std::fs::write(
+            &path,
+            "#[cfg(test)]\nuse x::Y;\n\n/// Read from disk.\n#[derive(Deserialize)]\n#[serde(\n    deny_unknown_fields,\n)]\npub(crate) struct Stored {\n    x: u8,\n}\n#[cfg(test)]\nmod tests {\n    #[derive(Deserialize)]\n    struct OnlyInTests;\n}\nenum Late { A }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            declarations(&path),
+            [
+                (
+                    "Stored".to_string(),
+                    "#[derive(Deserialize)]\n#[serde(\n    deny_unknown_fields,\n)]\n".to_string()
+                ),
+                ("Late".to_string(), String::new()),
+            ]
         );
     }
 
     #[test]
     fn every_on_disk_struct_rejects_unknown_fields() {
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         for (file, names) in ON_DISK_STRUCTS {
-            let source = fs::read_to_string(mesh.join(file)).unwrap();
-            let lines: Vec<&str> = source.lines().collect();
+            let declared = declarations(&mesh.join(file));
             for name in *names {
-                let index = lines
+                let (_, attributes) = declared
                     .iter()
-                    .position(|line| declared_type(line) == Some(name))
+                    .find(|(declared, _)| declared == name)
                     .unwrap_or_else(|| panic!("src/mesh/{file} declares no struct or enum {name}"));
                 assert!(
-                    attributes_above(&lines, index)
-                        .iter()
-                        .any(|line| line.contains("deny_unknown_fields")),
+                    attributes.contains("deny_unknown_fields"),
                     "src/mesh/{file}: {name} is read from disk but does not carry #[serde(deny_unknown_fields)]"
                 );
             }
         }
     }
 
+    /// Test code is not read, so a fixture type a test module derives `Deserialize` on
+    /// needs no entry; a file declared under `#[cfg(test)]` is test code as a whole.
     #[test]
     fn every_deserializable_mesh_type_is_classified() {
-        let mesh = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh");
-        let mut files = Vec::new();
-        rust_files_under(
-            &mesh,
-            &[mesh.join("conformance"), mesh.join("fuzz")],
-            &mut files,
-        );
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
         let mut unclassified = Vec::new();
-        for path in files {
-            let file = path
-                .strip_prefix(&mesh)
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .to_string();
-            let source = fs::read_to_string(&path).unwrap();
-            let lines = non_test_lines(&source);
-            for (index, line) in lines.iter().enumerate() {
-                let Some(name) = declared_type(line) else {
-                    continue;
-                };
-                let derives_deserialize = header_above(&lines, index)
-                    .iter()
-                    .any(|line| !line.starts_with("///") && line.contains("Deserialize"));
-                if !derives_deserialize {
+        let mut classified = Vec::new();
+        for path in source_scan::rust_files(&[&mesh]) {
+            let file = source_scan::relative_to(&mesh, &path);
+            for (name, attributes) in declarations(&path) {
+                if !attributes.contains("Deserialize") {
                     continue;
                 }
                 let on_disk = ON_DISK_STRUCTS
                     .iter()
-                    .any(|(f, names)| *f == file && names.contains(&name));
+                    .any(|(f, names)| *f == file && names.contains(&name.as_str()));
                 let exempt = EXEMPT.iter().any(|(f, n)| *f == file && *n == name);
-                if !on_disk && !exempt {
+                if on_disk || exempt {
+                    classified.push((file.clone(), name));
+                } else {
                     unclassified.push(format!("src/mesh/{file} {name}"));
                 }
             }
@@ -396,8 +382,26 @@ mod tests {
             unclassified.is_empty(),
             "types deriving Deserialize that are neither in ON_DISK_STRUCTS nor EXEMPT: {unclassified:#?}"
         );
+        let listed: Vec<(&str, &str)> = ON_DISK_STRUCTS
+            .iter()
+            .flat_map(|(file, names)| names.iter().map(move |name| (*file, *name)))
+            .chain(EXEMPT.iter().copied())
+            .collect();
+        let unseen: Vec<&(&str, &str)> = listed
+            .iter()
+            .filter(|(file, name)| !classified.iter().any(|(f, n)| f == file && n == name))
+            .collect();
+        assert!(
+            unseen.is_empty(),
+            "the scan reaches every listed type deriving Deserialize; not seen: {unseen:?}"
+        );
     }
 
+    /// Every `_VERSION` constant the mesh production code declares, of any type and
+    /// visibility, is a store version pinned here or a listed non-store constant: a wire
+    /// schema version, which `mesh::pins` holds with the wire constants, the protocol
+    /// version, or a name that only ends in the word. A new store's version cannot ship
+    /// unpinned.
     #[test]
     fn every_on_disk_store_version_is_pinned() {
         let versions = [
@@ -434,6 +438,11 @@ mod tests {
             (
                 "SENT_THREADS_VERSION",
                 crate::mesh::sent_threads::SENT_THREADS_VERSION,
+                1,
+            ),
+            (
+                "SENT_RECIPIENTS_VERSION",
+                crate::mesh::sent_threads::SENT_RECIPIENTS_VERSION,
                 1,
             ),
             (
@@ -481,6 +490,167 @@ mod tests {
             assert_eq!(
                 version, pinned,
                 "{name} moved: a bump ships a migration or a refusal"
+            );
+        }
+
+        const NON_STORE_VERSIONS: [&str; 5] = [
+            "PEER_WIRE_VERSION",
+            "STATUS_CARD_VERSION",
+            "MESH_PROTOCOL_VERSION",
+            "PEER_PROTOCOL_VERSION",
+            "UNSUPPORTED_VERSION",
+        ];
+        let declared_version = |line: &str| {
+            let mut words = line
+                .split_whitespace()
+                .skip_while(|word| word.starts_with("pub"));
+            if words.next() != Some("const") {
+                return None;
+            }
+            let name = words.next()?.split(':').next()?;
+            name.ends_with("_VERSION").then(|| name.to_string())
+        };
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let (mut declared, mut unpinned) = (Vec::new(), Vec::new());
+        for path in source_scan::rust_files(&[&mesh]) {
+            for (index, line) in source_scan::production_code(&path).iter().enumerate() {
+                let Some(name) = declared_version(line) else {
+                    continue;
+                };
+                let known = versions.iter().any(|(pinned, _, _)| *pinned == name)
+                    || NON_STORE_VERSIONS.contains(&name.as_str());
+                if !known {
+                    let file = source_scan::crate_relative(&path);
+                    unpinned.push(format!("{file}:{} {name}", index + 1));
+                }
+                declared.push(name);
+            }
+        }
+        assert!(
+            unpinned.is_empty(),
+            "pin each store version here, or list a non-store constant in NON_STORE_VERSIONS: {unpinned:?}"
+        );
+        let unseen: Vec<&str> = versions
+            .iter()
+            .map(|(name, _, _)| *name)
+            .chain(NON_STORE_VERSIONS)
+            .filter(|name| !declared.iter().any(|declared| declared == name))
+            .collect();
+        assert!(
+            unseen.is_empty(),
+            "the scan reaches every pinned version's declaration; not seen: {unseen:?}"
+        );
+    }
+
+    /// Every `Store` constant in the mesh, by file, name and the version constant it
+    /// reads at.
+    const STORES: &[(&str, &str, &str)] = &[
+        (
+            "card_refusals.rs",
+            "CARD_REFUSALS_STORE",
+            "CARD_REFUSALS_VERSION",
+        ),
+        (
+            "envoy_sessions.rs",
+            "ENVOY_SESSION_STORE",
+            "ENVOY_SESSION_VERSION",
+        ),
+        (
+            "envoy_sessions.rs",
+            "ENVOY_SESSION_INDEX_STORE",
+            "ENVOY_SESSION_INDEX_VERSION",
+        ),
+        ("grants.rs", "GRANT_STORE", "GRANT_RECORD_VERSION"),
+        (
+            "identity.rs",
+            "PREDECESSORS_STORE",
+            "PREDECESSOR_RECORD_VERSION",
+        ),
+        ("instances.rs", "INSTANCES_STORE", "INSTANCES_VERSION"),
+        ("knocks.rs", "KNOCK_STORE", "KNOCK_RECORD_VERSION"),
+        ("peers.rs", "PEER_TABLE_STORE", "PEER_TABLE_VERSION"),
+        ("pending.rs", "INBOUND_STORE", "INBOUND_RECORD_VERSION"),
+        ("pending.rs", "PENDING_STORE", "PENDING_RECORD_VERSION"),
+        (
+            "propagation_fetch.rs",
+            "PROPAGATION_STORE",
+            "PROPAGATION_STORE_VERSION",
+        ),
+        (
+            "propagation_nodes.rs",
+            "PROPAGATION_NODE_TABLE_STORE",
+            "PROPAGATION_NODE_TABLE_VERSION",
+        ),
+        ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
+        ("trust/file.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
+    ];
+
+    /// Each `: Store =` constant the production code under `src/mesh` declares, as its
+    /// file, its name and the constant its `version` field names.
+    fn declared_stores() -> Vec<(String, String, String)> {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let mut found = Vec::new();
+        for path in source_scan::rust_files(&[&mesh]) {
+            let file = source_scan::relative_to(&mesh, &path);
+            let code = source_scan::production_code(&path).join("\n");
+            for (at, _) in code.match_indices(": Store =") {
+                let name = code[..at].split_whitespace().last().unwrap_or_default();
+                let literal = at + ": Store = Store ".len();
+                let body = code
+                    .get(at..literal)
+                    .filter(|head| *head == ": Store = Store ")
+                    .and_then(|_| source_scan::braced_body(&code, literal))
+                    .unwrap_or_else(|| {
+                        panic!("src/mesh/{file} {name}: write the `Store` out as a literal")
+                    });
+                let version = body
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("version:"))
+                    .map(|version| version.trim().trim_end_matches(','))
+                    .unwrap_or_else(|| panic!("src/mesh/{file} {name} names no `version`"));
+                found.push((file.clone(), name.to_string(), version.to_string()));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// A `Store` constant is a whole-file store: its file holds types read from disk, so
+    /// it is in `ON_DISK_STRUCTS`, and the version it reads at is pinned.
+    #[test]
+    fn every_store_constant_is_on_disk_and_pinned() {
+        let mut listed: Vec<(String, String, String)> = STORES
+            .iter()
+            .map(|(file, name, version)| (file.to_string(), name.to_string(), version.to_string()))
+            .collect();
+        listed.sort();
+        assert_eq!(
+            declared_stores(),
+            listed,
+            "list every `Store` constant in STORES"
+        );
+        let schema =
+            source_scan::code(&Path::new(env!("CARGO_MANIFEST_DIR")).join(file!())).join("\n");
+        // The conformance vectors count the pin test's `fn` header in this module, so
+        // the header is not spelled out here.
+        let pin_test = "every_on_disk_store_version_is_pinned";
+        let pin = schema
+            .find(&format!("fn {pin_test}"))
+            .expect("the pin test is gone");
+        let open = pin + schema[pin..].find('{').expect("the pin test has no body");
+        let pinned = source_scan::braced_body(&schema, open).expect("the pin test never closes");
+        for (file, name, version) in STORES {
+            assert!(
+                ON_DISK_STRUCTS.iter().any(|(listed, _)| listed == file),
+                "src/mesh/{file} declares {name}, but ON_DISK_STRUCTS does not list the file"
+            );
+            assert!(
+                pinned.contains(&format!("\"{version}\"")),
+                "{name} reads at {version}, which {pin_test} does not pin"
             );
         }
     }
@@ -537,5 +707,87 @@ mod tests {
             text.ends_with(". It is cache: move the file aside to start fresh."),
             "{text}"
         );
+    }
+
+    const TEST_STORE: Store = Store {
+        store: "test store",
+        record: "test document",
+        version: 1,
+        remedy: Remedy::Cache,
+    };
+
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct TestDocument {
+        version: u64,
+        name: String,
+    }
+
+    fn undecoded(bytes: &[u8]) -> Undecoded {
+        match TEST_STORE.decode_versioned::<TestDocument>(bytes, Format::Json) {
+            Ok(_) => panic!("{} must not decode", String::from_utf8_lossy(bytes)),
+            Err(undecoded) => undecoded,
+        }
+    }
+
+    #[test]
+    fn decode_versioned_reads_a_document_of_this_version() {
+        let document: TestDocument = TEST_STORE
+            .decode_versioned(br#"{"version": 1, "name": "kept"}"#, Format::Json)
+            .unwrap_or_else(|_| panic!("a version 1 document decodes"));
+        assert_eq!((document.version, document.name.as_str()), (1, "kept"));
+    }
+
+    #[test]
+    fn decode_versioned_calls_an_unreadable_version_unversioned() {
+        match undecoded(br#"{"name": "kept"}"#) {
+            Undecoded::Unversioned(err) => {
+                assert_eq!(err, "missing field `version` at line 1 column 16")
+            }
+            _ => panic!("a document with no version is unversioned"),
+        }
+    }
+
+    #[test]
+    fn decode_versioned_reports_a_foreign_version() {
+        assert!(matches!(
+            undecoded(br#"{"version": 0, "name": "kept"}"#),
+            Undecoded::Version(0)
+        ));
+    }
+
+    #[test]
+    fn decode_versioned_calls_an_unknown_field_at_this_version_malformed() {
+        match undecoded(br#"{"version": 1, "name": "kept", "extra": 1}"#) {
+            Undecoded::Malformed(err) => assert!(
+                err.starts_with("unknown field `extra`, expected `version` or `name`"),
+                "{err}"
+            ),
+            _ => panic!("an unknown field at this version is malformed"),
+        }
+    }
+
+    #[test]
+    fn decode_versioned_judges_the_version_before_the_shape() {
+        assert!(matches!(
+            undecoded(br#"{"version": 2, "later": true}"#),
+            Undecoded::Version(2)
+        ));
+    }
+
+    #[test]
+    fn a_malformed_refusal_reads_in_full() {
+        let path = PathBuf::from("/tmp/mesh/test.json");
+        assert_eq!(
+            TEST_STORE.malformed_refusal(&path, Some(4), "missing field `name`"),
+            "Mesh test store '/tmp/mesh/test.json' line 4 is not a version-1 test document: missing field `name`. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    #[test]
+    fn parse_document_reads_yaml() {
+        let document: TestDocument =
+            parse_document(b"version: 1\nname: kept\n", Format::Yaml).unwrap();
+        assert_eq!((document.version, document.name.as_str()), (1, "kept"));
     }
 }

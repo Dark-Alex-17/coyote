@@ -1,6 +1,17 @@
-//! Pins how the integration suites spawn the real binary, read from the
-//! harness sources themselves (the suites under `tests/` and the shared
-//! modules under `tests/common/`). Two rules:
+//! Pins the environment every integration harness hands the real binary:
+//! the built `coyote` is named in `tests/support/bin.rs`, so every spawn goes
+//! through `support::bin::coyote_command` (or `isolate` for a wrapper such as
+//! `script`). That pins the config, cache and home dirs to the harness's own,
+//! pins the temp dir to whatever the harness passes (most pass the inherited
+//! one, so it is stated explicitly rather than isolated), and clears every
+//! inherited `COYOTE_*` variable, the unit-test workspace-memory root override
+//! among them, so nothing a test run spawns lands in the developer's real
+//! config or cache or picks up their overrides.
+//!
+//! The files in `OWN_HARNESS_SPAWNERS` (the shared pty harness under
+//! `tests/common/` and the self-contained suites that name the binary
+//! themselves) are the only other ones that may name it. Two rules over the
+//! other spawns are read from the harness sources themselves:
 //!
 //! 1. The suites listed in `HARNESS_USERS` (the ones importing the shared
 //!    pty harness, `common::tui_harness`) spawn the binary and open ptys
@@ -17,31 +28,100 @@
 //!    pass it as an argument to a literal program
 //!    (`Command::new("bash").arg(built_binary())`). That is a spawn for
 //!    review to catch; this lint does not look for it.
-//! 2. Every other file (a self-contained harness that spawns the binary
-//!    itself, and the shared harness) pins both dirs at every spawn: per
-//!    file, the spawn sites, the `COYOTE_CONFIG_DIR` sites and the
+//! 2. Every file in `OWN_HARNESS_SPAWNERS` pins both dirs at every spawn:
+//!    per file, the spawn sites, the `COYOTE_CONFIG_DIR` sites and the
 //!    `COYOTE_CACHE_DIR` sites count the same, so nothing a test run
 //!    spawns lands in the developer's real config or cache.
 //!
-//! The list is also the census: the set of files under `tests/` whose
-//! code names the shared harness must equal it, so a new importer has to
-//! be listed (and so put under the first rule) and a listed file that
+//! `HARNESS_USERS` is also the census: the set of files under `tests/`
+//! whose code names the shared harness must equal it, so a new importer has
+//! to be listed (and so put under the first rule) and a listed file that
 //! stops importing is noticed. A file names the harness when the module
 //! name appears outside comments and `mod` declarations, whichever path
 //! it is reached by (`use common::{pty, tui_harness::*}`,
 //! `crate::common::tui_harness`, `super::tui_harness`).
+//!
+//! Also pins the support helpers themselves: `support::repo::read_path` folds
+//! CRLF to LF, and `support::bin::isolate_from` sets exactly the pinned vars,
+//! removes inherited `COYOTE_*` keys only, and lets later vars win.
 
+mod support;
+
+use std::collections::HashMap;
+use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{self, Command};
+
+use support::bin::{Dirs, DryRunConfig, PINNED_VARS, coyote_command, isolate_from};
 
 // Every needle is spelled in halves so this file's own source matches
 // none of them when the scan reaches it.
 const SPAWN_SITE: &str = concat!("CARGO_BIN_EXE_", "coyote");
+const SUPPORT_BIN: &str = "tests/support/bin.rs";
+// Split for the same reason: a bare `Command` around the binary path skips
+// the isolation coyote_command applies.
+const BARE_SPAWNS: [&str; 8] = [
+    concat!("Command::new(support::bin::", "path()"),
+    concat!("Command::new(bin::", "path()"),
+    concat!("Command::new(", "path())"),
+    concat!("Command::new(", "binary)"),
+    concat!("Command::new(&", "binary)"),
+    concat!("Command::new(&support::bin::", "path()"),
+    concat!("Command::new(&bin::", "path()"),
+    concat!("Command::new(&", "path())"),
+];
+// Matches both the `support::bin::` and the `bin::` spelling exactly once.
+const PATH_CALL: &str = concat!("bin::", "path()");
+// Every sanctioned use of the binary path outside tests/support/bin.rs, with
+// its exact count. None of them spawns the binary in a bare Command.
+const PATH_USES: [(&str, usize, &str); 4] = [
+    (
+        "tests/binary_harness_pins.rs",
+        1,
+        "the get_program comparison in the coyote_command pin",
+    ),
+    (
+        "tests/graph_session_block_binary.rs",
+        2,
+        "the binary dir for the PATH pin and for the reported-PATH check",
+    ),
+    (
+        "tests/graph_session_repl_binary.rs",
+        1,
+        "the binary dir for the PATH pin",
+    ),
+    (
+        SBX_ARGV_FORWARDING,
+        SBX_ARGV_USES,
+        "argv for the script(1) wrapper, whose command goes through isolate",
+    ),
+];
+const SBX_ARGV_FORWARDING: &str = "tests/sbx_argv_forwarding_binary.rs";
+const SBX_ARGV_USES: usize = 2;
+const GRAPH_SESSION_HARNESSES: [&str; 2] = [
+    "tests/graph_session_block_binary.rs",
+    "tests/graph_session_repl_binary.rs",
+];
+// The files besides tests/support/bin.rs that name the built binary: the
+// shared pty harness and the self-contained suites that spawn it themselves.
+// Each pins both dirs at every spawn and clears the inherited COYOTE_*
+// variables itself rather than through coyote_command. Sorted, since the
+// census compares it to the sorted scan. The harness path is split like the
+// needles so this file does not count as naming the harness.
+const OWN_HARNESS_SPAWNERS: [&str; 5] = [
+    concat!("tests/common/tui_", "harness.rs"),
+    "tests/headless_prompts_and_hooks_binary.rs",
+    "tests/prompt_protocol.rs",
+    "tests/tui_cli_cold_start.rs",
+    "tests/turn_driver_bytes.rs",
+];
 const CONFIG_ENV: &str = ".env(\"COYOTE_CONFIG_DIR\"";
 const CACHE_ENV: &str = ".env(\"COYOTE_CACHE_DIR\"";
 const HARNESS: &str = concat!("tui_", "harness");
 const COMMAND_NEW: &str = concat!("Command::", "new(");
-const BARE_SPAWNS: [&str; 2] = [
+const HARNESS_BARE_SPAWNS: [&str; 2] = [
     concat!("env!(\"CARGO_BIN_", "EXE_"),
     concat!("Pty::", "spawn("),
 ];
@@ -57,42 +137,96 @@ const HARNESS_USERS: [&str; 10] = [
     "tui_tools.rs",
     "tui_usage_probe.rs",
 ];
-// Files that spawn the binary outside the shared harness's import: 16
-// self-contained suites plus the shared harness itself.
-// Files with no spawn are skipped before they are counted, so this is the
-// number of spawning files, not of files scanned.
-// A floor rather than an exact count, so adding a suite does not require
-// touching this pin.
-const SELF_CONTAINED_FLOOR: usize = 17;
-const PATH_PIN: &str = ".env(\"PATH\", pinned_path(";
-const MEMORY_ROOT_SCRUB: &str = ".env_remove(TEST_WORKSPACE_MEMORY_ROOT_ENV)";
-const MEMORY_ROOT_MIRROR: &str = "const TEST_WORKSPACE_MEMORY_ROOT_ENV: &str = ";
-/// The spellings a harness uses to build a command around the binary.
-const BINARY_COMMANDS: [&str; 3] = [
-    "Command::new(binary)",
-    "Command::new(COYOTE_BIN)",
-    "Command::new(env!(",
-];
 
-/// The graph-session harnesses run fixture hooks and scripts through the
-/// binary, so on top of the dir pins every spawn there pins PATH and scrubs
-/// the unit-test workspace-memory override.
-const GRAPH_SESSION_HARNESSES: [&str; 2] = [
-    "graph_session_block_binary.rs",
-    "graph_session_repl_binary.rs",
-];
-
-fn rust_sources(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    for entry in fs::read_dir(dir).expect("tests dir is readable") {
+fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display())) {
         let path = entry.expect("tests dir entry").path();
         if path.is_dir() {
-            out.extend(rust_sources(&path));
+            rust_sources(&path, out);
         } else if path.extension().is_some_and(|ext| ext == "rs") {
             out.push(path);
         }
     }
-    out
+}
+
+/// Every `tests/**/*.rs` file as its crate-relative `/`-separated path and
+/// its text, sorted by path.
+fn test_sources() -> Vec<(String, String)> {
+    let root = support::repo::root();
+    let mut paths = Vec::new();
+    rust_sources(&root.join("tests"), &mut paths);
+    let mut sources: Vec<(String, String)> = paths
+        .iter()
+        .map(|path| {
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            (rel, support::repo::read_path(path))
+        })
+        .collect();
+    sources.sort();
+    sources
+}
+
+#[test]
+fn every_spawn_goes_through_coyote_command_which_pins_the_dirs_and_clears_inherited_coyote_vars() {
+    let sources = test_sources();
+    let naming: Vec<&str> = sources
+        .iter()
+        .filter(|(_, text)| text.contains(SPAWN_SITE))
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    let mut sanctioned: Vec<&str> = OWN_HARNESS_SPAWNERS.to_vec();
+    sanctioned.push(SUPPORT_BIN);
+    sanctioned.sort_unstable();
+    assert_eq!(
+        naming, sanctioned,
+        "only {SUPPORT_BIN} and OWN_HARNESS_SPAWNERS may name the built binary; every \
+         other spawn goes through support::bin::coyote_command, which pins the config, \
+         cache and home dirs, pins the temp dir to what the caller passes, and clears \
+         every inherited COYOTE_* variable"
+    );
+
+    let bare: Vec<&str> = sources
+        .iter()
+        .filter(|(rel, text)| {
+            rel != SUPPORT_BIN
+                && !OWN_HARNESS_SPAWNERS.contains(&rel.as_str())
+                && BARE_SPAWNS.iter().any(|spawn| text.contains(spawn))
+        })
+        .map(|(rel, _)| rel.as_str())
+        .collect();
+    assert!(
+        bare.is_empty(),
+        "these files wrap the binary path in a bare Command, skipping the dir pins and \
+         COYOTE_* clearing; spawn through support::bin::coyote_command instead: {bare:?}"
+    );
+
+    for (rel, text) in sources.iter().filter(|(rel, _)| rel != SUPPORT_BIN) {
+        let uses = text.matches(PATH_CALL).count();
+        let allowed = PATH_USES
+            .iter()
+            .find(|(file, _, _)| file == rel)
+            .map_or(0, |(_, count, _)| *count);
+        assert_eq!(
+            uses, allowed,
+            "{rel} uses the binary path {uses} times but PATH_USES sanctions {allowed}; \
+             spawn through support::bin::coyote_command, or list a non-spawn use in \
+             PATH_USES with its reason"
+        );
+    }
+
+    let wrapped = sources
+        .iter()
+        .find(|(rel, _)| rel == SBX_ARGV_FORWARDING)
+        .map_or(0, |(_, text)| text.matches("isolate(").count());
+    assert!(
+        wrapped >= SBX_ARGV_USES,
+        "{SBX_ARGV_FORWARDING} feeds the binary path into {SBX_ARGV_USES} script(1) argvs but \
+         has only {wrapped} isolate calls; each wrapper command must go through isolate"
+    );
 }
 
 fn read(path: &Path) -> String {
@@ -148,7 +282,7 @@ fn violations(name: &str, source: &str) -> Vec<String> {
                 ));
             }
         }
-        for needle in BARE_SPAWNS {
+        for needle in HARNESS_BARE_SPAWNS {
             if source.contains(needle) {
                 out.push(format!(
                     "spawns with `{needle}` around the shared harness; use its spawn functions \
@@ -179,26 +313,42 @@ fn violations(name: &str, source: &str) -> Vec<String> {
 
 #[test]
 fn harness_users_spawn_only_through_the_harness_and_every_other_spawn_pins_both_dirs() {
-    let tests_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
     let mut found = Vec::new();
     let mut self_contained = Vec::new();
-    for path in rust_sources(&tests_dir) {
-        let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        let source = read(&path);
+    for (rel, source) in test_sources() {
+        if rel == SUPPORT_BIN {
+            continue;
+        }
+        let name = rel.rsplit('/').next().unwrap_or(&rel).to_string();
         found.extend(
             violations(&name, &source)
                 .into_iter()
-                .map(|violation| format!("{}: {violation}", path.display())),
+                .map(|violation| format!("{rel}: {violation}")),
         );
         if !uses_harness(&source) && site_counts(&source)[0] > 0 {
-            self_contained.push(name);
+            self_contained.push(rel);
         }
     }
     assert!(found.is_empty(), "{}", found.join("\n"));
-    assert!(
-        self_contained.len() >= SELF_CONTAINED_FLOOR,
-        "expected the known self-contained binary harnesses to be scanned, found {self_contained:?}"
+    assert_eq!(
+        self_contained, OWN_HARNESS_SPAWNERS,
+        "the self-contained binary harnesses must be exactly OWN_HARNESS_SPAWNERS"
     );
+}
+
+#[test]
+fn every_graph_session_harness_spawn_pins_path() {
+    let root = support::repo::root();
+    for rel in GRAPH_SESSION_HARNESSES {
+        let text = support::repo::read_path(&root.join(rel));
+        let spawns = text.matches("coyote_command(").count() + text.matches("isolate(").count();
+        let pins = text.matches(".env(\"PATH\", pinned_path(").count();
+        assert!(
+            spawns > 0 && spawns == pins,
+            "{rel}: {spawns} coyote_command or isolate spawns but {pins} PATH pins; a \
+             graph-session spawn must run with only the binary dir and system shells on PATH"
+        );
+    }
 }
 
 #[test]
@@ -216,11 +366,11 @@ fn a_harness_user_spawning_a_non_literal_program_is_named_once() {
 fn a_harness_user_opening_its_own_pty_is_flagged() {
     let source = format!(
         "use common::{{pty, {HARNESS}::*}};\nlet pty = {}\"bash\");\n",
-        BARE_SPAWNS[1]
+        HARNESS_BARE_SPAWNS[1]
     );
     let found = violations(HARNESS_USERS[1], &source);
     assert_eq!(found.len(), 1, "{found:?}");
-    assert!(found[0].contains(BARE_SPAWNS[1]), "{found:?}");
+    assert!(found[0].contains(HARNESS_BARE_SPAWNS[1]), "{found:?}");
 }
 
 #[test]
@@ -253,7 +403,7 @@ fn a_file_naming_the_harness_only_in_a_comment_is_not_a_user() {
         "//! Mirrors the bash wrapper `tests/common/{HARNESS}.rs` holds.\n\
          // crate::common::{HARNESS} is not imported here.\n\
          let pty = {}\"bash\");\n",
-        BARE_SPAWNS[1]
+        HARNESS_BARE_SPAWNS[1]
     );
     assert!(!uses_harness(&source));
     let found = violations("lone.rs", &source);
@@ -261,41 +411,416 @@ fn a_file_naming_the_harness_only_in_a_comment_is_not_a_user() {
 }
 
 #[test]
-fn every_graph_session_harness_spawn_pins_path_and_scrubs_the_memory_root_override() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let memory_source = fs::read_to_string(root.join("src/config/memory.rs"))
-        .expect("src/config/memory.rs is readable");
-    let source_name = memory_source
-        .lines()
-        .find_map(|line| {
-            line.split_once("WORKSPACE_MEMORY_ROOT_TEST_ENV: &str = ")
-                .map(|(_, value)| value.trim_end_matches(';'))
-        })
-        .expect("src/config/memory.rs declares the workspace-memory root override");
-    for name in GRAPH_SESSION_HARNESSES {
-        let path = root.join("tests").join(name);
-        let source =
-            fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
-        let spawn_sites = source.matches(SPAWN_SITE).count();
-        let command_sites: usize = BINARY_COMMANDS
-            .iter()
-            .map(|command| source.matches(command).count())
-            .sum();
-        let path_sites = source.matches(PATH_PIN).count();
-        let scrub_sites = source.matches(MEMORY_ROOT_SCRUB).count();
-        assert!(
-            spawn_sites > 0
-                && spawn_sites == command_sites
-                && command_sites == path_sites
-                && path_sites == scrub_sites,
-            "{name}: {spawn_sites} binary spawn(s), {command_sites} binary command(s), \
-             {path_sites} PATH pin(s), {scrub_sites} memory-root scrub(s); every spawn must pin \
-             PATH and scrub the override"
+fn isolate_from_pins_the_dirs_removes_inherited_coyote_keys_only_and_lets_later_vars_win() {
+    let dirs = distinct_dirs();
+    let mut command = Command::new("true");
+    isolate_from(&mut command, &dirs, ["COYOTE_ISOLATION_PROBE", "PATH"]);
+    command.env("COYOTE_LATER", "1");
+    let envs = envs_of(&command);
+
+    for (key, dir) in expected_pins(&dirs) {
+        assert_eq!(
+            envs.get(OsStr::new(key)),
+            Some(&Some(dir.as_os_str().to_os_string())),
+            "isolate_from must set {key} from Dirs"
         );
-        let mirror = format!("{MEMORY_ROOT_MIRROR}{source_name};");
-        assert!(
-            source.contains(&mirror),
-            "{name} must declare `{mirror}` to mirror src/config/memory.rs"
+    }
+    let mut set: Vec<&OsStr> = envs
+        .iter()
+        .filter(|(key, value)| value.is_some() && key.as_os_str() != "COYOTE_LATER")
+        .map(|(key, _)| key.as_os_str())
+        .collect();
+    let mut listed: Vec<&OsStr> = PINNED_VARS.iter().map(OsStr::new).collect();
+    set.sort_unstable();
+    listed.sort_unstable();
+    assert_eq!(
+        set, listed,
+        "PINNED_VARS must name exactly the vars isolate_from sets"
+    );
+    assert_eq!(
+        envs.get(OsStr::new("COYOTE_ISOLATION_PROBE")),
+        Some(&None),
+        "isolate_from must remove an inherited COYOTE_* key"
+    );
+    assert_eq!(
+        envs.get(OsStr::new("PATH")),
+        None,
+        "isolate_from must leave an inherited non-COYOTE_ key alone"
+    );
+    assert_eq!(
+        envs.get(OsStr::new("COYOTE_LATER")),
+        Some(&Some(OsString::from("1"))),
+        "a variable set after isolate_from must reach the child"
+    );
+}
+
+#[test]
+fn coyote_command_targets_the_built_binary_with_the_dir_pins() {
+    let dirs = distinct_dirs();
+    let command = coyote_command(&dirs);
+    assert_eq!(command.get_program(), support::bin::path());
+    let envs = envs_of(&command);
+    for (key, dir) in expected_pins(&dirs) {
+        assert_eq!(
+            envs.get(OsStr::new(key)),
+            Some(&Some(dir.as_os_str().to_os_string())),
+            "coyote_command must set {key} from Dirs"
+        );
+    }
+}
+
+fn distinct_dirs() -> Dirs {
+    let base = env::temp_dir().join("coyote-isolate-from");
+    Dirs {
+        config: base.join("config"),
+        cache: base.join("cache"),
+        home: base.join("home"),
+        temp: base.join("temp"),
+    }
+}
+
+fn expected_pins(dirs: &Dirs) -> [(&'static str, &PathBuf); 7] {
+    [
+        ("COYOTE_CONFIG_DIR", &dirs.config),
+        ("COYOTE_CACHE_DIR", &dirs.cache),
+        ("HOME", &dirs.home),
+        ("USERPROFILE", &dirs.home),
+        ("TMPDIR", &dirs.temp),
+        ("TMP", &dirs.temp),
+        ("TEMP", &dirs.temp),
+    ]
+}
+
+fn envs_of(command: &Command) -> HashMap<OsString, Option<OsString>> {
+    command
+        .get_envs()
+        .map(|(key, value)| (key.to_os_string(), value.map(OsStr::to_os_string)))
+        .collect()
+}
+
+#[test]
+fn read_path_folds_crlf_to_lf() {
+    let dir = env::temp_dir().join(format!("coyote-read-path-{}", process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("crlf.txt");
+    fs::write(&file, "one\r\ntwo\r\n").unwrap();
+
+    let text = support::repo::read_path(&file);
+    fs::remove_dir_all(&dir).unwrap();
+
+    assert_eq!(text, "one\ntwo\n");
+}
+
+// Each site's current DryRunConfig chain against the literal config.yaml
+// text that site wrote before it moved to DryRunConfig, both filled in with
+// the same placeholder values.
+#[test]
+fn dry_run_config_renders_each_migrated_fixture_byte_for_byte() {
+    let vault_pass = Path::new("/fixture/vault-pass");
+    let started = "touch /fixture/STARTED";
+    let completed = "touch /fixture/COMPLETED";
+    let failed = "touch /fixture/FAILED";
+    let interrupted = "touch /fixture/INTERRUPTED";
+    let stopped = "touch /fixture/STOPPED";
+    let relay_port = 4242;
+    let envoy_block = "  envoy_memory:\n    enabled: true\n";
+    let mesh_enabled = true;
+    let interfaces = "    - {type: private, host: 127.0.0.1, port: 4242}\n";
+    let extra_config = "  agent.extra:\n    - name: mark\nmodel_extra: true\n";
+    let prefix = "command_prefix: '/'";
+
+    let plain_vault = DryRunConfig::default()
+        .vault_password_file(vault_pass)
+        .render();
+    let plain = DryRunConfig::default().render();
+    let command_prefix = |prefix_line: Option<&str>| {
+        let mut config = DryRunConfig::default();
+        if let Some(line) = prefix_line {
+            config = config.setting(line);
+        }
+        config
+            .vault_password_file(vault_pass)
+            .quoted_api_key()
+            .append("memory: false\nstream: false\n")
+            .render()
+    };
+    let command_prefix_old = |prefix_line: Option<&str>| {
+        let prefix_line = prefix_line.map(|l| format!("{l}\n")).unwrap_or_default();
+        format!(
+            "model: dryrun:dry-model\n\
+             dry_run: true\n\
+             {prefix_line}\
+             vault_password_file: '{vault_pass}'\n\
+             clients:\n\
+             \x20 - type: openai\n\
+             \x20   name: dryrun\n\
+             \x20   auth: none\n\
+             \x20   api_key: 'unused'\n\
+             \x20   models:\n\
+             \x20     - name: dry-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             save: false\n\
+             memory: false\n\
+             stream: false\n",
+            vault_pass = vault_pass.display(),
+        )
+    };
+
+    let sites: [(&str, String, String); 10] = [
+        ("envoy_repl Probe::new", plain_vault.clone(), {
+            const DRYRUN_CONFIG_TAIL: &str = r#"clients:
+  - type: openai
+    name: dryrun
+    auth: none
+    api_key: unused
+    models:
+      - name: dry-model
+        max_input_tokens: 100000
+        supports_function_calling: true
+save: false
+"#;
+            format!(
+                "model: dryrun:dry-model\ndry_run: true\nvault_password_file: '{}'\n{DRYRUN_CONFIG_TAIL}",
+                vault_pass.display()
+            )
+        }),
+        (
+            "inspection_flags agent_envoy_build_tools_runs_the_embedded_builtin_and_cleans_up",
+            plain_vault.clone(),
+            format!(
+                "model: dryrun:dry-model\n\
+                 dry_run: true\n\
+                 vault_password_file: '{}'\n\
+                 clients:\n\
+                 \x20 - type: openai\n\
+                 \x20   name: dryrun\n\
+                 \x20   auth: none\n\
+                 \x20   api_key: unused\n\
+                 \x20   models:\n\
+                 \x20     - name: dry-model\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20       supports_function_calling: true\n\
+                 save: false\n",
+                vault_pass.display()
+            ),
+        ),
+        ("inspection_flags EnvoyProbe::new", plain_vault, {
+            const DRYRUN_CONFIG_TAIL: &str = r#"clients:
+  - type: openai
+    name: dryrun
+    auth: none
+    api_key: unused
+    models:
+      - name: dry-model
+        max_input_tokens: 100000
+        supports_function_calling: true
+save: false
+"#;
+            format!(
+                "model: dryrun:dry-model\ndry_run: true\nvault_password_file: '{}'\n{DRYRUN_CONFIG_TAIL}",
+                vault_pass.display()
+            )
+        }),
+        (
+            "inspection_flags sandbox_mutating_vault_flag_stays_strict",
+            plain.clone(),
+            "model: dryrun:dry-model\n\
+             dry_run: true\n\
+             clients:\n\
+             \x20 - type: openai\n\
+             \x20   name: dryrun\n\
+             \x20   auth: none\n\
+             \x20   api_key: unused\n\
+             \x20   models:\n\
+             \x20     - name: dry-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             save: false\n"
+                .to_string(),
+        ),
+        (
+            "inspection_flags probe_strict_mcp_flag",
+            plain,
+            "model: dryrun:dry-model\n\
+             dry_run: true\n\
+             clients:\n\
+             \x20 - type: openai\n\
+             \x20   name: dryrun\n\
+             \x20   auth: none\n\
+             \x20   api_key: unused\n\
+             \x20   models:\n\
+             \x20     - name: dry-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             save: false\n"
+                .to_string(),
+        ),
+        (
+            "mesh_autostart_repl Probe::new",
+            DryRunConfig::default()
+                .vault_password_file(vault_pass)
+                .setting("function_calling_support: true")
+                .append(&format!(
+                    "save_session: false\n\
+                     hooks:\n\
+                     \x20 mesh.started:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{started}'\n\
+                     \x20 mesh.stopped:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{stopped}'\n\
+                     mesh:\n\
+                     \x20 enabled: {mesh_enabled}\n\
+                     \x20 announce: false\n\
+                     \x20 interfaces:\n\
+                     {interfaces}"
+                ))
+                .render(),
+            format!(
+                "model: dryrun:dry-model\n\
+                 dry_run: true\n\
+                 vault_password_file: '{vault_pass}'\n\
+                 function_calling_support: true\n\
+                 clients:\n\
+                 \x20 - type: openai\n\
+                 \x20   name: dryrun\n\
+                 \x20   auth: none\n\
+                 \x20   api_key: unused\n\
+                 \x20   models:\n\
+                 \x20     - name: dry-model\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20       supports_function_calling: true\n\
+                 save: false\n\
+                 save_session: false\n\
+                 hooks:\n\
+                 \x20 mesh.started:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{started}'\n\
+                 \x20 mesh.stopped:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{stopped}'\n\
+                 mesh:\n\
+                 \x20 enabled: {mesh_enabled}\n\
+                 \x20 announce: false\n\
+                 \x20 interfaces:\n\
+                 {interfaces}",
+                vault_pass = vault_pass.display(),
+            ),
+        ),
+        (
+            "mesh_envoy_prune_repl Probe::new",
+            DryRunConfig::default()
+                .vault_password_file(vault_pass)
+                .setting("function_calling_support: true")
+                .append(&format!(
+                    "save_session: false\n\
+                     mesh:\n\
+                     \x20 enabled: true\n\
+                     \x20 announce: false\n\
+                     \x20 interfaces:\n\
+                     \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n\
+                     {envoy_block}"
+                ))
+                .render(),
+            format!(
+                "model: dryrun:dry-model\n\
+                 dry_run: true\n\
+                 vault_password_file: '{vault_pass}'\n\
+                 function_calling_support: true\n\
+                 clients:\n\
+                 \x20 - type: openai\n\
+                 \x20   name: dryrun\n\
+                 \x20   auth: none\n\
+                 \x20   api_key: unused\n\
+                 \x20   models:\n\
+                 \x20     - name: dry-model\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20       supports_function_calling: true\n\
+                 save: false\n\
+                 save_session: false\n\
+                 mesh:\n\
+                 \x20 enabled: true\n\
+                 \x20 announce: false\n\
+                 \x20 interfaces:\n\
+                 \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n\
+                 {envoy_block}",
+                vault_pass = vault_pass.display(),
+            ),
+        ),
+        (
+            "command_prefix_binary write_fixture without a prefix line",
+            command_prefix(None),
+            command_prefix_old(None),
+        ),
+        (
+            "command_prefix_binary write_fixture with a prefix line",
+            command_prefix(Some(prefix)),
+            command_prefix_old(Some(prefix)),
+        ),
+        (
+            "macro_bracketing write_fixture_with",
+            DryRunConfig::default()
+                .vault_password_file(vault_pass)
+                .quoted_api_key()
+                .append(&format!(
+                    "memory: false\n\
+                     stream: false\n\
+                     hooks:\n\
+                     \x20 agent.started:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{started}'\n\
+                     \x20 agent.completed:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{completed}'\n\
+                     \x20 agent.failed:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{failed}'\n\
+                     \x20 agent.interrupted:\n\
+                     \x20   - name: mark\n\
+                     \x20     command: '{interrupted}'\n\
+                     {extra_config}"
+                ))
+                .render(),
+            format!(
+                "model: dryrun:dry-model\n\
+                 dry_run: true\n\
+                 vault_password_file: '{vault_pass}'\n\
+                 clients:\n\
+                 \x20 - type: openai\n\
+                 \x20   name: dryrun\n\
+                 \x20   auth: none\n\
+                 \x20   api_key: 'unused'\n\
+                 \x20   models:\n\
+                 \x20     - name: dry-model\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20       supports_function_calling: true\n\
+                 save: false\n\
+                 memory: false\n\
+                 stream: false\n\
+                 hooks:\n\
+                 \x20 agent.started:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{started}'\n\
+                 \x20 agent.completed:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{completed}'\n\
+                 \x20 agent.failed:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{failed}'\n\
+                 \x20 agent.interrupted:\n\
+                 \x20   - name: mark\n\
+                 \x20     command: '{interrupted}'\n\
+                 {extra_config}",
+                vault_pass = vault_pass.display(),
+            ),
+        ),
+    ];
+
+    for (site, rendered, old) in sites {
+        assert_eq!(
+            rendered, old,
+            "{site}: DryRunConfig must render the config.yaml this site wrote before"
         );
     }
 }

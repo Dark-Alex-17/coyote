@@ -1,4 +1,5 @@
 use crate::mesh::protocol::{MESH_PROTOCOL_VERSION, protocol_supported};
+use crate::mesh::wire::{Dupes, MapReader};
 
 use rmpv::Value;
 pub(crate) use rns_transport::destination::request::{PathHash, RequestId};
@@ -71,39 +72,178 @@ impl Envelope {
     /// version 1: this is the version-1 rule, and pre-release nothing older exists to be
     /// lenient toward.
     pub(crate) fn from_value(value: Value) -> Result<Self, EnvelopeError> {
-        let Value::Map(entries) = value else {
+        let Value::Map(mut entries) = value else {
             return Err(EnvelopeError::Malformed);
         };
-        let mut version = None;
-        let mut origin = None;
-        let mut body = None;
-        for (key, value) in entries {
-            match key.as_str() {
-                Some(VERSION_KEY) => {
-                    version = value.as_u64().and_then(|v| u16::try_from(v).ok());
-                }
-                Some(NAME_HASH_KEY) => origin = Some(value),
-                Some(BODY_KEY) => body = Some(value),
-                _ => {}
-            }
-        }
-        let version = match version {
-            Some(version) if protocol_supported(version) => version,
-            found => return Err(EnvelopeError::UnsupportedVersion { found }),
+        let (version, origin, body_at) = {
+            let reader = MapReader::new(&entries, Dupes::LastWins);
+            let version = reader
+                .u64(VERSION_KEY)
+                .and_then(Result::ok)
+                .and_then(|v| u16::try_from(v).ok());
+            let version = match version {
+                Some(version) if protocol_supported(version) => version,
+                found => return Err(EnvelopeError::UnsupportedVersion { found }),
+            };
+            let origin = match reader.bin_exact::<NAME_HASH_LEN>(NAME_HASH_KEY) {
+                Some(Ok(bytes)) => OriginName(bytes),
+                _ => return Err(EnvelopeError::Malformed),
+            };
+            let body_at = reader.position(BODY_KEY).ok_or(EnvelopeError::Malformed)?;
+            (version, origin, body_at)
         };
-        let Some(Value::Binary(bytes)) = origin else {
-            return Err(EnvelopeError::Malformed);
-        };
-        let origin = OriginName(
-            bytes
-                .as_slice()
-                .try_into()
-                .map_err(|_| EnvelopeError::Malformed)?,
-        );
         Ok(Self {
             version,
             origin,
-            body: body.ok_or(EnvelopeError::Malformed)?,
+            body: entries.swap_remove(body_at).1,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn version(value: Value) -> (Value, Value) {
+        (Value::from(VERSION_KEY), value)
+    }
+
+    fn current() -> (Value, Value) {
+        version(Value::from(MESH_PROTOCOL_VERSION))
+    }
+
+    fn name_hash(value: Value) -> (Value, Value) {
+        (Value::from(NAME_HASH_KEY), value)
+    }
+
+    fn origin(byte: u8, len: usize) -> (Value, Value) {
+        name_hash(Value::Binary(vec![byte; len]))
+    }
+
+    fn body(value: Value) -> (Value, Value) {
+        (Value::from(BODY_KEY), value)
+    }
+
+    fn decode(entries: Vec<(Value, Value)>) -> Result<Envelope, EnvelopeError> {
+        Envelope::from_value(Value::Map(entries))
+    }
+
+    fn decoded(entries: Vec<(Value, Value)>) -> Envelope {
+        match decode(entries.clone()) {
+            Ok(envelope) => envelope,
+            Err(err) => panic!("{entries:?} must read as an envelope: {err:?}"),
+        }
+    }
+
+    #[test]
+    fn a_later_unreadable_version_replaces_an_earlier_supported_one() {
+        for unreadable in [Value::from("1"), Value::from(70_000u32), Value::Nil] {
+            let entries = vec![
+                current(),
+                version(unreadable),
+                origin(7, NAME_HASH_LEN),
+                body(Value::Nil),
+            ];
+            assert_eq!(
+                decode(entries.clone()).err(),
+                Some(EnvelopeError::UnsupportedVersion { found: None }),
+                "{entries:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_later_supported_version_replaces_an_earlier_unreadable_or_unsupported_one() {
+        for earlier in [
+            Value::from("1"),
+            Value::from(70_000u32),
+            Value::Nil,
+            Value::from(MESH_PROTOCOL_VERSION + 1),
+        ] {
+            let entries = vec![
+                version(earlier),
+                current(),
+                origin(7, NAME_HASH_LEN),
+                body(Value::Nil),
+            ];
+            assert_eq!(decoded(entries).version, MESH_PROTOCOL_VERSION);
+        }
+    }
+
+    #[test]
+    fn the_last_name_hash_is_the_one_judged() {
+        let malformed = [
+            vec![origin(7, NAME_HASH_LEN), name_hash(Value::Nil)],
+            vec![origin(7, NAME_HASH_LEN), origin(8, NAME_HASH_LEN - 1)],
+        ];
+        for hashes in malformed {
+            let mut entries = vec![current(), body(Value::Nil)];
+            entries.extend(hashes);
+            assert_eq!(
+                decode(entries.clone()).err(),
+                Some(EnvelopeError::Malformed),
+                "{entries:?}"
+            );
+        }
+
+        for hashes in [
+            vec![origin(7, NAME_HASH_LEN - 1), origin(8, NAME_HASH_LEN)],
+            vec![origin(7, NAME_HASH_LEN), origin(8, NAME_HASH_LEN)],
+        ] {
+            let mut entries = vec![current(), body(Value::Nil)];
+            entries.extend(hashes);
+            assert_eq!(decoded(entries).origin, OriginName([8; NAME_HASH_LEN]));
+        }
+    }
+
+    #[test]
+    fn the_last_body_is_the_one_kept_even_when_it_is_nil() {
+        let head = || vec![current(), origin(7, NAME_HASH_LEN)];
+        let mut two_bodies = head();
+        two_bodies.extend([body(Value::from("first")), body(Value::from("second"))]);
+        assert_eq!(decoded(two_bodies).body, Value::from("second"));
+
+        let mut then_nil = head();
+        then_nil.extend([body(Value::from("first")), body(Value::Nil)]);
+        assert_eq!(decoded(then_nil).body, Value::Nil);
+    }
+
+    #[test]
+    fn a_bad_name_hash_or_a_missing_body_is_malformed() {
+        assert_eq!(
+            decode(vec![current(), origin(7, NAME_HASH_LEN - 1)]).err(),
+            Some(EnvelopeError::Malformed)
+        );
+        assert_eq!(
+            decode(vec![current(), origin(7, NAME_HASH_LEN)]).err(),
+            Some(EnvelopeError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_version_under_a_non_str_key_is_ignored() {
+        let rest = || [origin(7, NAME_HASH_LEN), body(Value::Nil)];
+        let mut only_non_str = vec![
+            (
+                Value::Binary(b"v".to_vec()),
+                Value::from(MESH_PROTOCOL_VERSION),
+            ),
+            (Value::from(0), Value::from(MESH_PROTOCOL_VERSION)),
+        ];
+        only_non_str.extend(rest());
+        assert_eq!(
+            decode(only_non_str).err(),
+            Some(EnvelopeError::UnsupportedVersion { found: None })
+        );
+
+        let mut after_current = vec![
+            current(),
+            (Value::Binary(b"v".to_vec()), Value::Nil),
+            (Value::from(0), Value::from("x")),
+        ];
+        after_current.extend([origin(7, NAME_HASH_LEN), body(Value::from("kept"))]);
+        let envelope = decoded(after_current);
+        assert_eq!(envelope.version, MESH_PROTOCOL_VERSION);
+        assert_eq!(envelope.body, Value::from("kept"));
     }
 }

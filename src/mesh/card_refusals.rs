@@ -2,9 +2,9 @@
 //! instance in `<cache_dir>/mesh/card-refusals-<instance_id>.json` so the stop on the
 //! fetch outlasts a restart.
 
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::sent_threads::SENT_THREADS_MAX_ENTRIES;
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 
 use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
@@ -14,6 +14,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) const CARD_REFUSALS_VERSION: u64 = 1;
+
+const CARD_REFUSALS_STORE: Store = Store {
+    store: "card-refusal list",
+    record: "card-refusal list",
+    version: CARD_REFUSALS_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// Upper bound on the sessions held as refusing, the same as on the remembered threads;
 /// past it the oldest stop goes first.
@@ -112,35 +119,20 @@ pub(crate) fn load_card_refusals(path: &Path) -> Result<CardRefusals> {
         Err(err) => bail!(
             "Mesh card-refusal list '{}' could not be read: {err}. {}",
             path.display(),
-            Remedy::Cache.sentence()
+            CARD_REFUSALS_STORE.remedy.sentence()
         ),
     };
-    let probe: VersionProbe = serde_json::from_slice(&bytes).map_err(|_| {
-        anyhow!(unversioned_refusal(
-            "card-refusal list",
-            path,
-            None,
-            CARD_REFUSALS_VERSION,
-            Remedy::Cache,
-        ))
-    })?;
-    if probe.version != CARD_REFUSALS_VERSION {
-        bail!(version_refusal(
-            "card-refusal list",
-            path,
-            None,
-            probe.version,
-            CARD_REFUSALS_VERSION,
-            Remedy::Cache
-        ));
-    }
-    let file: CardRefusalsFile = serde_json::from_slice(&bytes).map_err(|err| {
-        anyhow!(
-            "Mesh card-refusal list '{}' is not a version-{CARD_REFUSALS_VERSION} card-refusal list: {err}. {}",
-            path.display(),
-            Remedy::Cache.sentence()
-        )
-    })?;
+    let file: CardRefusalsFile = CARD_REFUSALS_STORE
+        .decode_versioned(&bytes, Format::Json)
+        .map_err(|undecoded| {
+            anyhow!(match undecoded {
+                Undecoded::Unversioned(_) => CARD_REFUSALS_STORE.unversioned_refusal(path, None),
+                Undecoded::Version(found) => CARD_REFUSALS_STORE.version_refusal(path, None, found),
+                Undecoded::Malformed(err) => {
+                    CARD_REFUSALS_STORE.malformed_refusal(path, None, &err)
+                }
+            })
+        })?;
     Ok(CardRefusals::from_oldest_first(file.refused))
 }
 
@@ -154,7 +146,7 @@ pub(crate) fn save_card_refusals(path: &Path, refused: &[String]) {
     };
     let written = serde_json::to_vec_pretty(&file)
         .context("Failed to serialize the mesh card-refusal list")
-        .and_then(|json| write_atomically_owner_only(path, &json));
+        .and_then(|json| write_atomically(path, &json));
     if let Err(err) = written {
         warn!(
             "Failed to persist mesh card-refusal list: {}",
@@ -240,54 +232,96 @@ mod tests {
         assert_eq!(load_card_refusals(&path).unwrap().to_vec(), many[1..]);
     }
 
-    fn assert_refused_in_place(tag: &str, bytes: &[u8], says: &str) {
+    /// The whole refusal `load_card_refusals` gives for `bytes`, with `{path}` standing
+    /// for the file's path; the file is left as it was. None of it names the people or
+    /// nodes behind the refusals.
+    fn refusal_of(tag: &str, bytes: &[u8]) -> String {
         let tmp = TempDir::new(tag);
         let path = path_in(&tmp);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, bytes).unwrap();
         let err = format!("{:#}", load_card_refusals(&path).unwrap_err());
-        assert!(err.contains(&path.display().to_string()), "{err}");
-        assert!(err.contains(says), "{err}");
-        assert!(err.ends_with(&Remedy::Cache.sentence()), "{err}");
-        let words = err.replace(&path.display().to_string(), "").to_lowercase();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left untouched"
+        );
+        let err = err.replace(&path.display().to_string(), "{path}");
+        let words = err.to_lowercase();
         for word in ["peer", "owner", "node", "person"] {
             assert!(
                 !words.contains(word),
                 "user-facing text says {word:?}: {err}"
             );
         }
+        err
+    }
+
+    #[test]
+    fn each_refusal_reads_in_full() {
+        let unversioned = "Mesh card-refusal list '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. It is cache: move the file aside to start fresh.";
+        assert_eq!(refusal_of("card-refusals-full-empty", b""), unversioned);
         assert_eq!(
-            fs::read(&path).unwrap(),
-            bytes,
-            "the file is left untouched"
+            refusal_of("card-refusals-full-unversioned", b"{\"refused\": []}"),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of("card-refusals-full-garbage", b"{not json"),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-truncated",
+                b"{\"version\": 1, \"refused\": ["
+            ),
+            unversioned
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-newer",
+                b"{\"version\": 2, \"refused\": []}"
+            ),
+            "Mesh card-refusal list '{path}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-older",
+                b"{\"version\": 0, \"refused\": []}"
+            ),
+            "Mesh card-refusal list '{path}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-unknown-field",
+                b"{\"version\": 1, \"refused\": [], \"later\": true}"
+            ),
+            "Mesh card-refusal list '{path}' is not a version-1 card-refusal list: unknown field `later`, expected `version` or `refused` at line 1 column 37. It is cache: move the file aside to start fresh."
+        );
+        assert_eq!(
+            refusal_of(
+                "card-refusals-full-not-utf8",
+                b"{\"version\": 1, \"refused\": [\"\xff\"]}"
+            ),
+            "Mesh card-refusal list '{path}' is not a version-1 card-refusal list: invalid unicode code point at line 1 column 30. It is cache: move the file aside to start fresh."
         );
     }
 
     #[test]
-    fn a_corrupt_file_is_refused_in_place() {
-        assert_refused_in_place(
-            "card-refusals-corrupt",
-            b"{\"version\": 1, \"refused\": [",
-            "card-refusal list",
-        );
-        assert_refused_in_place(
-            "card-refusals-unknown-field",
-            b"{\"version\": 1, \"refused\": [], \"later\": true}",
-            "is not a version-1 card-refusal list",
-        );
-        assert_refused_in_place(
-            "card-refusals-unversioned",
-            b"{\"refused\": []}",
-            "has no readable `version` field",
-        );
-    }
+    fn a_file_that_cannot_be_read_is_refused() {
+        let tmp = TempDir::new("card-refusals-unreadable");
+        let path = path_in(&tmp);
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
 
-    #[test]
-    fn another_version_is_refused_in_place() {
-        assert_refused_in_place(
-            "card-refusals-newer",
-            b"{\"version\": 2, \"refused\": [\"dd\"]}",
-            "upgrade Coyote",
+        let err = format!("{:#}", load_card_refusals(&path).unwrap_err());
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh card-refusal list '{}' could not be read: {cause}. It is cache: move the file aside to start fresh.",
+                path.display()
+            )
         );
+        assert!(path.is_dir(), "the path is left as it was");
     }
 }

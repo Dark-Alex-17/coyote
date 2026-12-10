@@ -574,10 +574,26 @@ impl Drop for TempNeedleGuard {
 pub(crate) struct RestoreMode(pub(crate) PathBuf, pub(crate) u32);
 
 #[cfg(unix)]
-impl Drop for RestoreMode {
-    fn drop(&mut self) {
+impl RestoreMode {
+    /// Makes `path` read-only (0o500) and returns the guard that puts its current mode back.
+    pub(crate) fn read_only(path: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o500)).unwrap();
+        Self(path.to_path_buf(), mode)
+    }
+
+    /// Puts the mode back now; dropping the guard later sets it again.
+    pub(crate) fn restore(&self) {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 

@@ -680,17 +680,15 @@ mod tests {
     const FIXED_DIGEST: &str = "- Working on the widget\n- Decided on X";
 
     fn test_ctx(mode: MeshBrief) -> RequestContext {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            mesh: MeshConfig {
+        let app = AppState::test_with(|config| {
+            config.compression_keep_last = 2;
+            config.mesh = MeshConfig {
                 enabled: true,
                 brief: mode,
                 ..MeshConfig::default()
-            },
-            ..AppConfig::default()
+            };
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         ctx
     }

@@ -12,13 +12,16 @@
 
 use crate::config::Session;
 use crate::config::mesh_config::EnvoyMemoryConfig;
-use crate::mesh::lock::{ExistingInstanceLock, InstanceLock};
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_refusal, version_refusal};
+use crate::mesh::lock::{
+    ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
+};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
-    write_atomically_owner_only,
+    write_atomically,
 };
+use crate::utils::fs::create_private_dir_all;
 
 use log::warn;
 use parking_lot::Mutex;
@@ -27,7 +30,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::mem;
 use std::path::{Path, PathBuf};
@@ -37,6 +40,21 @@ pub(crate) const ENVOY_SESSION_VERSION: u64 = 1;
 pub(crate) const ENVOY_SESSION_INDEX_VERSION: u64 = 1;
 
 const STORE_NAME: &str = "envoy memory";
+
+const ENVOY_SESSION_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory record",
+    version: ENVOY_SESSION_VERSION,
+    remedy: Remedy::Cache,
+};
+
+const ENVOY_SESSION_INDEX_STORE: Store = Store {
+    store: STORE_NAME,
+    record: "envoy memory index",
+    version: ENVOY_SESSION_INDEX_VERSION,
+    remedy: Remedy::Cache,
+};
+
 const INDEX_FILE: &str = "index.json";
 const RECORD_EXTENSION: &str = "yaml";
 
@@ -217,6 +235,9 @@ pub(crate) enum EnvoyMemoryError {
         path: PathBuf,
         source: io::Error,
     },
+    /// The lock beside the index is a symlink, or could not be inspected; the text is
+    /// the shared lock refusal, shown as it is.
+    LockRefused(String),
     /// The record under `key` names another identity than the one asking; it is not
     /// handed back.
     WrongIdentity {
@@ -275,6 +296,7 @@ impl fmt::Display for EnvoyMemoryError {
                 "Failed to lock mesh {STORE_NAME} lock '{}': {source}",
                 path.display()
             ),
+            Self::LockRefused(refusal) => f.write_str(refusal),
             Self::WrongIdentity { key, asked, found } => write!(
                 f,
                 "Mesh {STORE_NAME} record {key} belongs to identity {found}, not {asked}; refusing to hand it over"
@@ -303,6 +325,7 @@ impl std::error::Error for EnvoyMemoryError {
             Self::Version { .. }
             | Self::Unversioned { .. }
             | Self::NotARecord { .. }
+            | Self::LockRefused(_)
             | Self::WrongIdentity { .. }
             | Self::WrongDestination { .. }
             | Self::NotAnIdentity(_)
@@ -589,7 +612,14 @@ impl EnvoySessions {
                     Ok(ExistingInstanceLock::Held) => return Ok(()),
                     Ok(ExistingInstanceLock::Taken(lock)) => Some(lock),
                     Ok(ExistingInstanceLock::Absent) => None,
-                    Err(source) => {
+                    Err(failure) => {
+                        let source = match failure {
+                            LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                            LockFileFailure::Refused(refusal) => {
+                                return Err(EnvoyMemoryError::LockRefused(format!("{refusal:#}")));
+                            }
+                            LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+                        };
                         return Err(EnvoyMemoryError::Lock {
                             path: mesh_cache_dir(cache_dir).join(format!("{name}.lock")),
                             source,
@@ -706,41 +736,28 @@ impl EnvoySessions {
             destination,
             key,
         } = resolve(identity, destination, thread)?;
-        if !self.dir.exists() {
-            return Ok(None);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        if self.index_path().exists() && stamp_is_stale(&index, now) {
-            index.store_last_used = Some(rfc3339_utc(now));
-            if let Err(err) = self.write_index(&index) {
-                warn!(
-                    "Mesh envoy memory under '{}' could not be stamped as used, so an unused-store sweep judges it by its older stamp: {}",
-                    self.dir.display(),
-                    redact_hashes(&err.to_string())
-                );
+        self.with_index(false, |txn| {
+            if self.index_path().exists() && stamp_is_stale(&txn.index, now) {
+                txn.stamp_now_or_warn(now);
             }
-        }
-        let Some(indexed) = self.owned(&index, &key, &identity, &destination)? else {
-            return Ok(None);
-        };
-        if is_expired(
-            &index.entries[indexed.position].last_used,
-            now,
-            self.limits.ttl,
-        ) {
-            index.entries.remove(indexed.position);
-            self.remove_record(&key)?;
-            self.write_index(&index)?;
-            return Ok(None);
-        }
-        let Some(record) = indexed.record else {
-            index.entries.remove(indexed.position);
-            self.write_index(&index)?;
-            return Ok(None);
-        };
-        Ok(Some(record))
+            let Some(indexed) = self.owned(&txn.index, &key, &identity, &destination)? else {
+                return Ok(None);
+            };
+            if is_expired(
+                txn.index.entries[indexed.position].last_used_at(),
+                now,
+                self.limits.ttl,
+            ) {
+                txn.forget_entry(indexed.position, Persist::AtEnd)?;
+                return Ok(None);
+            }
+            let Some(record) = indexed.record else {
+                txn.index.entries.remove(indexed.position);
+                txn.mark_changed();
+                return Ok(None);
+            };
+            Ok(Some(record))
+        })
     }
 
     /// The thread a message's session is kept under. A message resumes only the
@@ -919,80 +936,76 @@ impl EnvoySessions {
                 return Ok(());
             }
         }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        index.store_last_used = Some(rfc3339_utc(now));
-        let indexed = match self.owned(&index, &key, &identity, &destination)? {
-            Some(indexed)
-                if matches!(mode, Write::Append { .. })
-                    && is_expired(
-                        &index.entries[indexed.position].last_used,
-                        now,
-                        self.limits.ttl,
-                    ) =>
-            {
-                index.entries.remove(indexed.position);
-                self.remove_record(&key)?;
-                self.write_index(&index)?;
-                None
-            }
-            indexed => indexed,
-        };
-        let position = indexed.as_ref().map(|indexed| indexed.position);
-        let mut turns = match mode {
-            Write::Replace => turns,
-            Write::Append {
-                create,
-                skip_if_last_equal,
-            } => match indexed.and_then(|indexed| indexed.record) {
-                Some(record) => {
-                    if skip_if_last_equal && record.turns.ends_with(&turns) {
-                        return Ok(());
-                    }
-                    let mut held = record.turns;
-                    held.extend(turns);
-                    held
+        self.with_index(true, |txn| {
+            txn.stamp(now);
+            let indexed = match self.owned(&txn.index, &key, &identity, &destination)? {
+                Some(indexed)
+                    if matches!(mode, Write::Append { .. })
+                        && is_expired(
+                            txn.index.entries[indexed.position].last_used_at(),
+                            now,
+                            self.limits.ttl,
+                        ) =>
+                {
+                    txn.forget_entry(indexed.position, Persist::Now)?;
+                    None
                 }
-                None if create => turns,
-                None => return Ok(()),
-            },
-        };
-        truncate(&mut turns, &self.limits);
-        if turns.is_empty() {
-            if let Some(position) = position {
-                index.entries.remove(position);
-                self.remove_record(&key)?;
-                self.write_index(&index)?;
+                indexed => indexed,
+            };
+            let position = indexed.as_ref().map(|indexed| indexed.position);
+            let mut turns = match mode {
+                Write::Replace => turns,
+                Write::Append {
+                    create,
+                    skip_if_last_equal,
+                } => match indexed.and_then(|indexed| indexed.record) {
+                    Some(record) => {
+                        if skip_if_last_equal && record.turns.ends_with(&turns) {
+                            return Ok(());
+                        }
+                        let mut held = record.turns;
+                        held.extend(turns);
+                        held
+                    }
+                    None if create => turns,
+                    None => return Ok(()),
+                },
+            };
+            truncate(&mut turns, &self.limits);
+            if turns.is_empty() {
+                if let Some(position) = position {
+                    txn.forget_entry(position, Persist::AtEnd)?;
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let record = EnvoySessionFile {
-            version: ENVOY_SESSION_VERSION,
-            identity,
-            destination,
-            thread: thread.to_string(),
-            last_used: rfc3339_utc(now),
-            turns,
-        };
-        self.write_record(&key, &record)?;
-        let entry = EnvoySessionEntry {
-            key: key.clone(),
-            identity: record.identity,
-            destination: record.destination,
-            thread: record.thread,
-            last_used: record.last_used,
-            turns: record.turns.len(),
-            bytes: text_bytes(&record.turns),
-        };
-        match position {
-            Some(position) => index.entries[position] = entry,
-            None => index.entries.push(entry),
-        }
-        for evicted in evict(&mut index, &self.limits, now, Some(&key)) {
-            self.remove_record(&evicted.key)?;
-        }
-        self.write_index(&index)
+            let record = EnvoySessionFile {
+                version: ENVOY_SESSION_VERSION,
+                identity,
+                destination,
+                thread: thread.to_string(),
+                last_used: rfc3339_utc(now),
+                turns,
+            };
+            self.write_record(&key, &record)?;
+            let entry = EnvoySessionEntry {
+                key: key.clone(),
+                identity: record.identity,
+                destination: record.destination,
+                thread: record.thread,
+                last_used: record.last_used,
+                turns: record.turns.len(),
+                bytes: text_bytes(&record.turns),
+            };
+            match position {
+                Some(position) => txn.index.entries[position] = entry,
+                None => txn.index.entries.push(entry),
+            }
+            for evicted in evict(&mut txn.index, &self.limits, now, Some(&key)) {
+                self.remove_record(&evicted.key)?;
+            }
+            txn.mark_changed();
+            Ok(())
+        })
     }
 
     /// Forgets `identity`'s `thread` from every destination it was held under, records
@@ -1019,21 +1032,17 @@ impl EnvoySessions {
     /// it holds. Creates nothing while the store does not exist; the index is rewritten
     /// only when a conversation went.
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        let evicted = evict(&mut index, &self.limits, now, None);
-        for entry in &evicted {
-            self.remove_record(&entry.key)?;
-        }
-        self.remove_orphans(&index)?;
-        if !evicted.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(evicted.len())
+        self.with_index(false, |txn| {
+            let evicted = evict(&mut txn.index, &self.limits, now, None);
+            for entry in &evicted {
+                self.remove_record(&entry.key)?;
+            }
+            self.remove_orphans(&txn.index)?;
+            if !evicted.is_empty() {
+                txn.mark_changed();
+            }
+            Ok(evicted.len())
+        })
     }
 
     /// Under both locks: stamps a store that has no last-used stamp, refuses one whose
@@ -1048,31 +1057,32 @@ impl EnvoySessions {
         unused_for: Option<Duration>,
         now: SystemTime,
     ) -> Result<StoreUse, EnvoyMemoryError> {
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        if !looks_like_a_store(&self.dir) {
-            self.remove_lock_file_and_dir();
-            return Ok(StoreUse::Gone);
-        }
-        let mut index = self.read_index()?;
-        let Some(stamp) = index.store_last_used.as_deref() else {
-            index.store_last_used = Some(rfc3339_utc(now));
-            self.write_index(&index)?;
-            return Ok(StoreUse::Stamped);
+        let gone = || {
+            (!looks_like_a_store(&self.dir)).then(|| {
+                self.remove_lock_file_and_dir();
+                StoreUse::Gone
+            })
         };
-        let last_used = parse_rfc3339(stamp).ok_or_else(|| EnvoyMemoryError::NotARecord {
-            path: self.index_path(),
-            cause: format!("its store_last_used '{stamp}' is not an RFC 3339 time"),
-        })?;
-        let unused = unused_for
-            .is_some_and(|limit| now.duration_since(last_used).unwrap_or_default() > limit);
-        if !unused {
-            return Ok(StoreUse::Used);
-        }
-        // Fails on any record or the index it cannot remove, so `Removed` means both went.
-        self.wipe_unread()?;
-        self.remove_lock_file_and_dir();
-        Ok(StoreUse::Removed)
+        self.with_index_or(true, gone, Err, |txn| {
+            let Some(stamp) = txn.index.store_last_used.as_deref() else {
+                txn.stamp(now);
+                txn.mark_changed();
+                return Ok(StoreUse::Stamped);
+            };
+            let last_used = parse_rfc3339(stamp).ok_or_else(|| EnvoyMemoryError::NotARecord {
+                path: self.index_path(),
+                cause: format!("its store_last_used '{stamp}' is not an RFC 3339 time"),
+            })?;
+            let unused = unused_for
+                .is_some_and(|limit| now.duration_since(last_used).unwrap_or_default() > limit);
+            if !unused {
+                return Ok(StoreUse::Used);
+            }
+            // Fails on any record or the index it cannot remove, so `Removed` means both went.
+            self.wipe_unread()?;
+            self.remove_lock_file_and_dir();
+            Ok(StoreUse::Removed)
+        })
     }
 
     /// Called holding the file lock on a store with no index and no record left.
@@ -1088,54 +1098,44 @@ impl EnvoySessions {
 
     /// `(conversations, distinct identities)`; `(0, 0)` while the store does not exist.
     pub(crate) fn stats(&self) -> Result<(usize, usize), EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok((0, 0));
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let index = self.read_index()?;
-        let identities: HashSet<&str> = index
-            .entries
-            .iter()
-            .map(|entry| entry.identity.as_str())
-            .collect();
-        Ok((index.entries.len(), identities.len()))
+        self.with_index(false, |txn| {
+            let identities: HashSet<&str> = txn
+                .index
+                .entries
+                .iter()
+                .map(|entry| entry.identity.as_str())
+                .collect();
+            Ok((txn.index.entries.len(), identities.len()))
+        })
     }
 
     /// Every conversation the index names, as it names them, and how many record files
     /// it does not name; nothing while the store does not exist.
     fn remembered(&self) -> Result<(Vec<EnvoySessionEntry>, usize), EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok((Vec::new(), 0));
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let index = self.read_index()?;
-        let orphans = self.orphan_records(&index)?.len();
-        Ok((index.entries, orphans))
+        self.with_index(false, |txn| {
+            let orphans = self.orphan_records(&txn.index)?.len();
+            Ok((mem::take(&mut txn.index.entries), orphans))
+        })
     }
 
     fn delete_where(
         &self,
         doomed: impl Fn(&EnvoySessionEntry) -> bool,
     ) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = self.read_index()?;
-        let removed: Vec<EnvoySessionEntry> = index
-            .entries
-            .extract_if(.., |entry| doomed(entry))
-            .collect();
-        for entry in &removed {
-            self.remove_record(&entry.key)?;
-        }
-        if !removed.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(removed.len())
+        self.with_index(false, |txn| {
+            let removed: Vec<EnvoySessionEntry> = txn
+                .index
+                .entries
+                .extract_if(.., |entry| doomed(entry))
+                .collect();
+            for entry in &removed {
+                self.remove_record(&entry.key)?;
+            }
+            if !removed.is_empty() {
+                txn.mark_changed();
+            }
+            Ok(removed.len())
+        })
     }
 
     /// Drops every conversation the index names and every record file it does not, so a
@@ -1143,31 +1143,30 @@ impl EnvoySessions {
     /// be read cannot say what the store holds, and the caller asked for all of it gone:
     /// every record file and the index itself are removed unread, the record files counted.
     fn delete_all(&self) -> Result<usize, EnvoyMemoryError> {
-        if !self.dir.exists() {
-            return Ok(0);
-        }
-        let _guard = self.write_lock.lock();
-        let _file_lock = self.file_lock()?;
-        let mut index = match self.read_index() {
-            Ok(index) => index,
-            Err(err) => {
-                warn!(
-                    "Mesh envoy memory under '{}' is being emptied unread; its index could not be read: {}",
-                    self.dir.display(),
-                    redact_hashes(&err.to_string())
-                );
-                return self.wipe_unread();
-            }
+        let wipe_unread = |err: EnvoyMemoryError| {
+            warn!(
+                "Mesh envoy memory under '{}' is being emptied unread; its index could not be read: {}",
+                self.dir.display(),
+                redact_hashes(&err.to_string())
+            );
+            self.wipe_unread()
         };
-        let removed = mem::take(&mut index.entries);
-        for entry in &removed {
-            self.remove_record(&entry.key)?;
-        }
-        self.remove_orphans(&index)?;
-        if !removed.is_empty() {
-            self.write_index(&index)?;
-        }
-        Ok(removed.len())
+        self.with_index_or(
+            false,
+            || None,
+            wipe_unread,
+            |txn| {
+                let removed = mem::take(&mut txn.index.entries);
+                for entry in &removed {
+                    self.remove_record(&entry.key)?;
+                }
+                self.remove_orphans(&txn.index)?;
+                if !removed.is_empty() {
+                    txn.mark_changed();
+                }
+                Ok(removed.len())
+            },
+        )
     }
 
     /// Called under both locks by `delete_all` and `remove_if_unused`; removes every
@@ -1252,42 +1251,38 @@ impl EnvoySessions {
     /// is renamed over on every write, so the lock lives on a sibling that is never
     /// replaced. The store directory is created here, owner-only, which is why nothing
     /// takes the lock for a store that does not exist yet; a store a sweep listed is not
-    /// created, so the lock fails once its directory has gone.
+    /// created, so the lock fails once its directory has gone. On unix a symlinked lock
+    /// file is refused.
     fn file_lock(&self) -> Result<File, EnvoyMemoryError> {
         if self.create_dir {
-            create_dirs_owner_only(&self.dir).map_err(|source| EnvoyMemoryError::Io {
+            create_private_dir_all(&self.dir).map_err(|source| EnvoyMemoryError::Io {
                 path: self.dir.clone(),
                 source,
             })?;
         }
         let path = self.index_path().with_added_extension("lock");
-        let mut open = OpenOptions::new();
-        open.read(true).write(true).create(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open.mode(0o600);
-        }
-        let file = open.open(&path).map_err(|source| EnvoyMemoryError::Lock {
-            path: path.clone(),
-            source,
-        })?;
-        file.lock()
-            .map_err(|source| EnvoyMemoryError::Lock { path, source })?;
-        Ok(file)
+        open_and_lock(&path, LockWaitKind::Blocking).map_err(|failure| {
+            let source = match failure {
+                LockFileFailure::Open(source) | LockFileFailure::Lock(source) => source,
+                LockFileFailure::Refused(refusal) => {
+                    return EnvoyMemoryError::LockRefused(format!("{refusal:#}"));
+                }
+                LockFileFailure::Held(_) => io::ErrorKind::WouldBlock.into(),
+            };
+            EnvoyMemoryError::Lock { path, source }
+        })
     }
 
     fn read_index(&self) -> Result<EnvoySessionIndex, EnvoyMemoryError> {
-        Ok(read_versioned(
-            &self.index_path(),
-            Format::Json,
-            ENVOY_SESSION_INDEX_VERSION,
-        )?
-        .unwrap_or(EnvoySessionIndex {
-            version: ENVOY_SESSION_INDEX_VERSION,
-            entries: Vec::new(),
-            store_last_used: None,
-        }))
+        Ok(
+            read_versioned(&self.index_path(), Format::Json, ENVOY_SESSION_INDEX_STORE)?.unwrap_or(
+                EnvoySessionIndex {
+                    version: ENVOY_SESSION_INDEX_VERSION,
+                    entries: Vec::new(),
+                    store_last_used: None,
+                },
+            ),
+        )
     }
 
     fn write_index(&self, index: &EnvoySessionIndex) -> Result<(), EnvoyMemoryError> {
@@ -1296,11 +1291,58 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
+    }
+
+    /// One locked read-modify-write of the index: under `write_lock` then `file_lock`,
+    /// both held until the write-back is done, `f` gets the index as read and the index
+    /// is written back once at the end only when `f` marked it changed and returned `Ok`. A
+    /// directory that does not exist yields `T::default()` with no lock taken unless
+    /// `create`, which goes on to `file_lock` and lets it create the directory or fail.
+    fn with_index<T: Default>(
+        &self,
+        create: bool,
+        f: impl FnOnce(&mut IndexTxn<'_>) -> Result<T, EnvoyMemoryError>,
+    ) -> Result<T, EnvoyMemoryError> {
+        self.with_index_or(create, || None, Err, f)
+    }
+
+    /// `with_index` with two more steps under both locks: `before_read`, whose value
+    /// when it has one ends the transaction before the index is read, and `unreadable`,
+    /// which answers an index that cannot be read in place of `f`.
+    fn with_index_or<T: Default>(
+        &self,
+        create: bool,
+        before_read: impl FnOnce() -> Option<T>,
+        unreadable: impl FnOnce(EnvoyMemoryError) -> Result<T, EnvoyMemoryError>,
+        f: impl FnOnce(&mut IndexTxn<'_>) -> Result<T, EnvoyMemoryError>,
+    ) -> Result<T, EnvoyMemoryError> {
+        if !create && !self.dir.exists() {
+            return Ok(T::default());
+        }
+        let _guard = self.write_lock.lock();
+        let _file_lock = self.file_lock()?;
+        if let Some(value) = before_read() {
+            return Ok(value);
+        }
+        let index = match self.read_index() {
+            Ok(index) => index,
+            Err(err) => return unreadable(err),
+        };
+        let mut txn = IndexTxn {
+            store: self,
+            index,
+            changed: false,
+        };
+        let value = f(&mut txn)?;
+        if txn.changed {
+            self.write_index(&txn.index)?;
+        }
+        Ok(value)
     }
 
     fn read_record(&self, key: &str) -> Result<Option<EnvoySessionFile>, EnvoyMemoryError> {
-        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_VERSION)
+        read_versioned(&self.record_path(key), Format::Yaml, ENVOY_SESSION_STORE)
     }
 
     fn write_record(&self, key: &str, record: &EnvoySessionFile) -> Result<(), EnvoyMemoryError> {
@@ -1309,7 +1351,7 @@ impl EnvoySessions {
             path: path.clone(),
             source: io::Error::other(err),
         })?;
-        write_owner_only(&path, text.as_bytes())
+        write_with_cause_chain(&path, text.as_bytes())
     }
 
     fn remove_record(&self, key: &str) -> Result<bool, EnvoyMemoryError> {
@@ -1388,10 +1430,81 @@ struct Indexed {
     record: Option<EnvoySessionFile>,
 }
 
+/// The index one `with_index` transaction holds under both locks.
+struct IndexTxn<'a> {
+    store: &'a EnvoySessions,
+    index: EnvoySessionIndex,
+    /// Whether the transaction ends by writing `index` back.
+    changed: bool,
+}
+
+/// When `IndexTxn::forget_entry` writes the index.
+enum Persist {
+    /// At once, so the forget stays on disk whatever fails after it.
+    Now,
+    /// With the transaction's write-back.
+    AtEnd,
+}
+
+impl IndexTxn<'_> {
+    /// Sets the last-used stamp to `now` without marking the index changed: it is
+    /// written with whatever write follows, if one does.
+    fn stamp(&mut self, now: SystemTime) {
+        self.index.store_last_used = Some(rfc3339_utc(now));
+    }
+
+    fn mark_changed(&mut self) {
+        self.changed = true;
+    }
+
+    /// `stamp`, written at once. A write that fails is warned about and not retried; the
+    /// stamp still goes out with a later write of the index.
+    fn stamp_now_or_warn(&mut self, now: SystemTime) {
+        self.stamp(now);
+        if let Err(err) = self.store.write_index(&self.index) {
+            warn!(
+                "Mesh envoy memory under '{}' could not be stamped as used, so an unused-store sweep judges it by its older stamp: {}",
+                self.store.dir.display(),
+                redact_hashes(&err.to_string())
+            );
+        }
+    }
+
+    /// Drops the entry at `position` and removes the record its key names.
+    fn forget_entry(&mut self, position: usize, persist: Persist) -> Result<(), EnvoyMemoryError> {
+        let entry = self.index.entries.remove(position);
+        self.store.remove_record(&entry.key)?;
+        match persist {
+            Persist::Now => {
+                self.store.write_index(&self.index)?;
+                self.changed = false;
+            }
+            Persist::AtEnd => self.changed = true,
+        }
+        Ok(())
+    }
+}
+
+impl EnvoySessionIndex {
+    /// `store_last_used` as a time; `None` when it is absent or does not parse.
+    fn store_last_used_at(&self) -> Option<SystemTime> {
+        self.store_last_used.as_deref().and_then(parse_rfc3339)
+    }
+}
+
+impl EnvoySessionEntry {
+    /// `last_used` as a time; `None` when it does not parse.
+    fn last_used_at(&self) -> Option<SystemTime> {
+        parse_rfc3339(&self.last_used)
+    }
+}
+
+#[derive(Default)]
 enum StoreUse {
     Used,
     Stamped,
     Removed,
+    #[default]
     Gone,
 }
 
@@ -1431,19 +1544,16 @@ fn text_bytes(turns: &[EnvoyTurn]) -> u64 {
     turns.iter().map(|turn| turn.text.len() as u64).sum()
 }
 
-/// Whether `stamp` is `ttl` or more before `now`, or does not parse at all. A stamp in
-/// the future (clock stepped back) reads as just made.
-fn is_expired(stamp: &str, now: SystemTime, ttl: Duration) -> bool {
-    parse_rfc3339(stamp).is_none_or(|at| now.duration_since(at).unwrap_or_default() >= ttl)
+/// Whether `stamp` is `ttl` or more before `now`, or is `None` (absent or not a time). A
+/// stamp in the future (clock stepped back) reads as just made.
+fn is_expired(stamp: Option<SystemTime>, now: SystemTime, ttl: Duration) -> bool {
+    stamp.is_none_or(|at| now.duration_since(at).unwrap_or_default() >= ttl)
 }
 
 /// Whether a load should rewrite `index` to bump its last-used stamp: it has none, or
 /// one that does not parse, or one `STORE_STAMP_REFRESH` or more before `now`.
 fn stamp_is_stale(index: &EnvoySessionIndex, now: SystemTime) -> bool {
-    index
-        .store_last_used
-        .as_deref()
-        .is_none_or(|stamp| is_expired(stamp, now, STORE_STAMP_REFRESH))
+    is_expired(index.store_last_used_at(), now, STORE_STAMP_REFRESH)
 }
 
 /// Drops whole exchanges from the front of `turns`, oldest first, until it fits
@@ -1478,12 +1588,10 @@ fn evict(
     let mut removed: Vec<EnvoySessionEntry> = index
         .entries
         .extract_if(.., |entry| {
-            !kept(entry) && is_expired(&entry.last_used, now, limits.ttl)
+            !kept(entry) && is_expired(entry.last_used_at(), now, limits.ttl)
         })
         .collect();
-    index
-        .entries
-        .sort_by_key(|entry| parse_rfc3339(&entry.last_used));
+    index.entries.sort_by_key(EnvoySessionEntry::last_used_at);
     let mut per_identity: HashMap<&str, usize> = HashMap::new();
     for entry in &index.entries {
         *per_identity.entry(entry.identity.as_str()).or_default() += 1;
@@ -1517,53 +1625,23 @@ fn evict(
     removed
 }
 
-/// `write_atomically_owner_only` with its whole cause chain kept, since the typed error
-/// shows one line.
-fn write_owner_only(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
-    write_atomically_owner_only(path, bytes).map_err(|err| EnvoyMemoryError::Io {
+/// `write_atomically` with its whole cause chain kept, since the typed error shows one line.
+fn write_with_cause_chain(path: &Path, bytes: &[u8]) -> Result<(), EnvoyMemoryError> {
+    write_atomically(path, bytes).map_err(|err| EnvoyMemoryError::Io {
         path: path.to_path_buf(),
         source: io::Error::other(format!("{err:#}")),
     })
 }
 
-/// `create_dir_all` that creates every directory it has to create owner-only, in the
-/// mkdir itself rather than by a chmod afterwards; a directory that already existed is
-/// not touched.
-fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
-}
-
-#[derive(Clone, Copy)]
-enum Format {
-    Yaml,
-    Json,
-}
-
-impl Format {
-    fn parse<T: DeserializeOwned>(self, text: &str) -> Result<T, String> {
-        match self {
-            Self::Yaml => serde_yaml::from_str(text).map_err(|err| err.to_string()),
-            Self::Json => serde_json::from_str(text).map_err(|err| err.to_string()),
-        }
-    }
-}
-
-/// One whole-file document of `expected` version, or `None` when the file is not there.
-/// The version is read on its own first so a file from a newer Coyote is named as such
-/// rather than failing on whatever field the newer layout added; the document is then
-/// read whole and refused on any field this build does not know. Nothing is moved aside
-/// or migrated: a refused file stays where it is.
+/// One whole-file document of `store`, or `None` when the file is not there. The version
+/// is judged before the shape, so a file from a newer Coyote is named as such rather than
+/// failing on whatever field the newer layout added; the document is refused on any
+/// field this build does not know. Nothing is moved aside or migrated: a refused file
+/// stays where it is.
 fn read_versioned<T: DeserializeOwned>(
     path: &Path,
     format: Format,
-    expected: u64,
+    store: Store,
 ) -> Result<Option<T>, EnvoyMemoryError> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
@@ -1575,32 +1653,28 @@ fn read_versioned<T: DeserializeOwned>(
             });
         }
     };
-    let probe: VersionProbe = format
-        .parse(&text)
-        .map_err(|_| EnvoyMemoryError::Unversioned {
-            path: path.to_path_buf(),
-            expected,
-        })?;
-    if probe.version != expected {
-        return Err(EnvoyMemoryError::Version {
-            path: path.to_path_buf(),
-            found: probe.version,
-            expected,
-        });
-    }
-    format
-        .parse(&text)
+    store
+        .decode_versioned(text.as_bytes(), format)
         .map(Some)
-        .map_err(|cause| EnvoyMemoryError::NotARecord {
-            path: path.to_path_buf(),
-            cause,
+        .map_err(|undecoded| {
+            let path = path.to_path_buf();
+            let expected = store.version;
+            match undecoded {
+                Undecoded::Unversioned(_) => EnvoyMemoryError::Unversioned { path, expected },
+                Undecoded::Version(found) => EnvoyMemoryError::Version {
+                    path,
+                    found,
+                    expected,
+                },
+                Undecoded::Malformed(cause) => EnvoyMemoryError::NotARecord { path, cause },
+            }
         })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::test_support::{TempDir, t_epoch};
     use crate::testing::{install_log_collector, warn_snapshot};
     use std::time::Duration;
 
@@ -1618,10 +1692,6 @@ mod tests {
         } else {
             DEST_A
         }
-    }
-
-    fn t(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     fn enabled() -> EnvoyMemoryConfig {
@@ -1683,7 +1753,7 @@ mod tests {
             identity: IDENTITY_A.to_string(),
             destination: DEST_A.to_string(),
             thread: "thread-one".to_string(),
-            last_used: rfc3339_utc(t(1_000)),
+            last_used: rfc3339_utc(t_epoch(1_000)),
             turns: vec![user("hello"), assistant("hi")],
         };
 
@@ -1751,18 +1821,18 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-lazy");
         let store = store(&tmp, &enabled());
 
-        assert_eq!(store.prune(t(1_000)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
         assert_eq!(store.stats().unwrap(), (0, 0));
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
                 .unwrap(),
             None
         );
         assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 0);
         assert_eq!(store.delete_identity(IDENTITY_A).unwrap(), 0);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", Vec::new(), t(1_000))
+            .save(IDENTITY_A, DEST_A, "thread-one", Vec::new(), t_epoch(1_000))
             .unwrap();
 
         assert!(!tmp.path.join("mesh").exists(), "{:?}", names_in(&tmp.path));
@@ -1774,7 +1844,13 @@ mod tests {
         let store = store(&tmp, &enabled());
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         let dir = tmp.path.join("mesh").join("envoy-sessions").join("inst");
@@ -1790,13 +1866,13 @@ mod tests {
             "the record, the index and its lock, and no temp file"
         );
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap()
             .unwrap();
         assert_eq!(loaded.identity, IDENTITY_A);
         assert_eq!(loaded.destination, DEST_A);
         assert_eq!(loaded.thread, "thread-one");
-        assert_eq!(loaded.last_used, rfc3339_utc(t(1_000)));
+        assert_eq!(loaded.last_used, rfc3339_utc(t_epoch(1_000)));
         assert_eq!(loaded.turns, exchange(1));
         let index: EnvoySessionIndex =
             serde_json::from_str(&fs::read_to_string(dir.join("index.json")).unwrap()).unwrap();
@@ -1808,7 +1884,7 @@ mod tests {
                 identity: IDENTITY_A.to_string(),
                 destination: DEST_A.to_string(),
                 thread: "thread-one".to_string(),
-                last_used: rfc3339_utc(t(1_000)),
+                last_used: rfc3339_utc(t_epoch(1_000)),
                 turns: 2,
                 bytes: 18,
             }]
@@ -1830,7 +1906,13 @@ mod tests {
         let store = store(&tmp, &enabled());
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         let mesh = tmp.path.join("mesh");
@@ -1847,12 +1929,107 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_index_lock_file_is_owner_only_under_any_umask() {
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("envoy-sessions-lock-mode");
+        let store = store(&tmp, &enabled());
+
+        drop(store.file_lock().unwrap());
+
+        assert_eq!(
+            mode_of(&store.index_path().with_added_extension("lock")),
+            0o600
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_index_lock_refuses_a_symlinked_lock_file() {
+        let tmp = TempDir::new("envoy-sessions-lock-symlink");
+        let store = store(&tmp, &enabled());
+        let lock_path = store.index_path().with_added_extension("lock");
+        let target = tmp.path.join("elsewhere.lock");
+        drop(store.file_lock().unwrap());
+        fs::remove_file(&lock_path).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        let err = store.file_lock().unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn the_index_lock_waits_for_its_holder() {
+        let tmp = TempDir::new("envoy-sessions-lock-wait");
+        let store = std::sync::Arc::new(store(&tmp, &enabled()));
+        drop(store.file_lock().unwrap());
+        let held = crate::mesh::jsonl::lock_waits::hold_file_lock(&store.index_path());
+
+        let (sent, taken) = std::sync::mpsc::channel();
+        let taker = std::thread::spawn({
+            let store = std::sync::Arc::clone(&store);
+            move || sent.send(store.file_lock().map(drop)).unwrap()
+        });
+        let early = taken.recv_timeout(Duration::from_millis(500));
+        drop(held);
+        let late = taken.recv_timeout(Duration::from_secs(10));
+        taker.join().unwrap();
+
+        assert!(early.is_err(), "taken while held: {early:?}");
+        late.expect("taken once the holder lets go").unwrap();
+    }
+
+    #[test]
+    fn index_lock_failures_name_the_directory_or_the_lock() {
+        let tmp = TempDir::new("envoy-sessions-lock-failures");
+        let store = store(&tmp, &enabled());
+        fs::create_dir_all(store.dir().parent().unwrap()).unwrap();
+        fs::write(store.dir(), "").unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert!(
+            matches!(&err, EnvoyMemoryError::Io { path, .. } if path == store.dir()),
+            "{err:?}"
+        );
+
+        fs::remove_file(store.dir()).unwrap();
+        let lock_path = store.index_path().with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+        let err = store.file_lock().unwrap_err();
+        assert!(
+            matches!(&err, EnvoyMemoryError::Lock { path, .. } if *path == lock_path),
+            "{err:?}"
+        );
+        assert!(
+            err.to_string().starts_with(&format!(
+                "Failed to lock mesh envoy memory lock '{}': ",
+                lock_path.display()
+            )),
+            "{err}"
+        );
+    }
+
     #[test]
     fn a_record_whose_identity_differs_from_the_asked_identity_is_never_loaded() {
         let tmp = TempDir::new("envoy-sessions-wrong-identity");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let key = session_key(IDENTITY_A, DEST_A, "thread-one").unwrap();
         let path = store.record_path(&key);
@@ -1862,7 +2039,7 @@ mod tests {
         fs::write(&path, planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(&err, EnvoyMemoryError::WrongIdentity { key: k, asked, found }
@@ -1872,7 +2049,7 @@ mod tests {
         assert!(err.to_string().contains("refusing"), "{err}");
         assert_eq!(
             store
-                .load(IDENTITY_B, DEST_B, "thread-one", t(1_000))
+                .load(IDENTITY_B, DEST_B, "thread-one", t_epoch(1_000))
                 .unwrap(),
             None,
             "B's key differs, so B sees nothing either"
@@ -1884,7 +2061,7 @@ mod tests {
             .replace(IDENTITY_A, IDENTITY_B);
         fs::write(&index_path, swapped).unwrap();
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::WrongIdentity { .. }),
@@ -1904,14 +2081,20 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-wrong-destination");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let key = session_key(IDENTITY_A, DEST_A, "thread-one").unwrap();
         let path = store.record_path(&key);
         plant(&path, DEST_A, DEST_A2);
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(&err, EnvoyMemoryError::WrongDestination { key: k, asked, found }
@@ -1927,7 +2110,7 @@ mod tests {
                     DEST_A,
                     "thread-one",
                     exchange(2),
-                    t(1_001),
+                    t_epoch(1_001),
                     true
                 ),
                 Err(EnvoyMemoryError::WrongDestination { .. })
@@ -1935,13 +2118,25 @@ mod tests {
             "a record naming another destination is not written over"
         );
         assert!(matches!(
-            store.save(IDENTITY_A, DEST_A, "thread-one", exchange(2), t(1_001)),
+            store.save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(2),
+                t_epoch(1_001)
+            ),
             Err(EnvoyMemoryError::WrongDestination { .. })
         ));
         assert_eq!(fs::read_to_string(&path).unwrap(), planted);
         install_log_collector();
         let warned_before = warn_snapshot().len();
-        let session = store.session_thread(IDENTITY_A, DEST_A, Some("thread-one"), "m-2", t(1_001));
+        let session = store.session_thread(
+            IDENTITY_A,
+            DEST_A,
+            Some("thread-one"),
+            "m-2",
+            t_epoch(1_001),
+        );
         assert_eq!(session.thread, "m-2");
         assert!(session.resumed.is_none());
         let warned: Vec<String> = warn_snapshot()
@@ -1960,7 +2155,7 @@ mod tests {
         plant(&path, DEST_A2, DEST_A);
         plant(&store.index_path(), DEST_A, DEST_A2);
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::WrongDestination { .. }),
@@ -1973,23 +2168,40 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-other-destination");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A2, "thread-one", t(1_001))
+                .load(IDENTITY_A, DEST_A2, "thread-one", t_epoch(1_001))
                 .unwrap(),
             None
         );
-        let session =
-            store.session_thread(IDENTITY_A, DEST_A2, Some("thread-one"), "m-2", t(1_001));
+        let session = store.session_thread(
+            IDENTITY_A,
+            DEST_A2,
+            Some("thread-one"),
+            "m-2",
+            t_epoch(1_001),
+        );
         assert_eq!(
             session.thread, "m-2",
             "a new session under the message's id"
         );
         assert!(session.resumed.is_none());
-        let own = store.session_thread(IDENTITY_A, DEST_A, Some("thread-one"), "m-3", t(1_001));
+        let own = store.session_thread(
+            IDENTITY_A,
+            DEST_A,
+            Some("thread-one"),
+            "m-3",
+            t_epoch(1_001),
+        );
         assert_eq!(own.thread, "thread-one");
         assert_eq!(own.resumed.unwrap().turns, exchange(1));
 
@@ -1999,13 +2211,13 @@ mod tests {
                 DEST_A2,
                 "thread-one",
                 exchange(2),
-                t(1_002),
+                t_epoch(1_002),
                 true,
             )
             .unwrap();
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_002))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_002))
                 .unwrap()
                 .unwrap()
                 .turns,
@@ -2014,7 +2226,7 @@ mod tests {
         );
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A2, "thread-one", t(1_002))
+                .load(IDENTITY_A, DEST_A2, "thread-one", t_epoch(1_002))
                 .unwrap()
                 .unwrap()
                 .turns,
@@ -2035,11 +2247,17 @@ mod tests {
             (DEST_A2, "thread-three"),
         ] {
             store
-                .save(IDENTITY_A, destination, thread, exchange(1), t(1_000))
+                .save(IDENTITY_A, destination, thread, exchange(1), t_epoch(1_000))
                 .unwrap();
         }
         store
-            .save(IDENTITY_B, DEST_B, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 2);
@@ -2056,7 +2274,13 @@ mod tests {
 
         for destination in [DEST_A, DEST_A2] {
             store
-                .save(IDENTITY_A, destination, "thread-one", exchange(1), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    destination,
+                    "thread-one",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
                 .unwrap();
         }
         assert_eq!(
@@ -2129,7 +2353,7 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-legacy-no-resume");
         let config = enabled();
         let store = store(&tmp, &config);
-        plant_legacy(&store, IDENTITY_A, "thread-one", t(1_000));
+        plant_legacy(&store, IDENTITY_A, "thread-one", t_epoch(1_000));
 
         let index = store.read_index().unwrap();
         let legacy = index
@@ -2145,12 +2369,17 @@ mod tests {
         for destination in [DEST_A, DEST_A2] {
             assert_eq!(
                 store
-                    .load(IDENTITY_A, destination, "thread-one", t(1_001))
+                    .load(IDENTITY_A, destination, "thread-one", t_epoch(1_001))
                     .unwrap(),
                 None
             );
-            let session =
-                store.session_thread(IDENTITY_A, destination, Some("thread-one"), "m-2", t(1_001));
+            let session = store.session_thread(
+                IDENTITY_A,
+                destination,
+                Some("thread-one"),
+                "m-2",
+                t_epoch(1_001),
+            );
             assert_eq!(session.thread, "m-2");
             assert!(session.resumed.is_none());
         }
@@ -2160,13 +2389,13 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 exchange(1),
-                t(1_002),
+                t_epoch(1_002),
                 true,
             )
             .unwrap();
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_002))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_002))
                 .unwrap()
                 .unwrap()
                 .turns,
@@ -2187,7 +2416,7 @@ mod tests {
         let store = store(&tmp, &config);
         let legacy = store.record_path(&legacy_key(IDENTITY_A, "thread-one"));
 
-        plant_legacy(&store, IDENTITY_A, "thread-one", t(1_000));
+        plant_legacy(&store, IDENTITY_A, "thread-one", t_epoch(1_000));
         let remembered = EnvoySessions::remembered_everywhere(&tmp.path, &config).unwrap();
         assert_eq!(remembered.by_identity[IDENTITY_A], ["thread-one"]);
         assert_eq!(
@@ -2198,7 +2427,7 @@ mod tests {
         assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 1);
         assert!(!legacy.exists(), "removed by the key its entry names");
 
-        plant_legacy(&store, IDENTITY_A, "thread-one", t(1_000));
+        plant_legacy(&store, IDENTITY_A, "thread-one", t_epoch(1_000));
         assert_eq!(
             EnvoySessions::delete_thread_everywhere(&tmp.path, &config, IDENTITY_A, "thread-one")
                 .unwrap()
@@ -2207,7 +2436,7 @@ mod tests {
         );
         assert!(!legacy.exists());
 
-        plant_legacy(&store, IDENTITY_A, "thread-one", t(1_000));
+        plant_legacy(&store, IDENTITY_A, "thread-one", t_epoch(1_000));
         assert_eq!(
             EnvoySessions::delete_identity_everywhere(&tmp.path, &config, IDENTITY_A)
                 .unwrap()
@@ -2217,10 +2446,10 @@ mod tests {
         assert!(!legacy.exists());
         assert_eq!(threads_of(&store, IDENTITY_B), ["other"]);
 
-        plant_legacy(&store, IDENTITY_A, "thread-one", t(1_000));
+        plant_legacy(&store, IDENTITY_A, "thread-one", t_epoch(1_000));
         let ttl = Duration::from_secs(config.ttl_hours * 3600);
         assert_eq!(
-            store.prune(t(1_000) + ttl).unwrap(),
+            store.prune(t_epoch(1_000) + ttl).unwrap(),
             2,
             "the old record ages out with the rest"
         );
@@ -2232,10 +2461,22 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-delete");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(2), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(2),
+                t_epoch(1_001),
+            )
             .unwrap();
 
         assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 1);
@@ -2243,14 +2484,14 @@ mod tests {
 
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
                 .unwrap(),
             None
         );
         assert!(!record_path(&store, IDENTITY_A, "thread-one").exists());
         assert!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-two", t(1_001))
+                .load(IDENTITY_A, DEST_A, "thread-two", t_epoch(1_001))
                 .unwrap()
                 .is_some()
         );
@@ -2262,13 +2503,31 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-delete-identity");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(2), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(2),
+                t_epoch(1_001),
+            )
             .unwrap();
         store
-            .save(IDENTITY_B, DEST_B, "thread-one", exchange(3), t(1_002))
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(3),
+                t_epoch(1_002),
+            )
             .unwrap();
 
         assert_eq!(store.delete_identity(IDENTITY_A).unwrap(), 2);
@@ -2278,7 +2537,7 @@ mod tests {
         assert!(!record_path(&store, IDENTITY_A, "thread-two").exists());
         assert_eq!(
             store
-                .load(IDENTITY_B, DEST_B, "thread-one", t(1_002))
+                .load(IDENTITY_B, DEST_B, "thread-one", t_epoch(1_002))
                 .unwrap()
                 .unwrap()
                 .turns,
@@ -2310,14 +2569,32 @@ mod tests {
             .collect();
         for (n, store) in stores.iter().enumerate() {
             store
-                .save(IDENTITY_A, DEST_A, "thread-one", exchange(n), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-one",
+                    exchange(n),
+                    t_epoch(1_000),
+                )
                 .unwrap();
             store
-                .save(IDENTITY_B, DEST_B, "thread-one", exchange(n), t(1_000))
+                .save(
+                    IDENTITY_B,
+                    DEST_B,
+                    "thread-one",
+                    exchange(n),
+                    t_epoch(1_000),
+                )
                 .unwrap();
         }
         stores[0]
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(9), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(9),
+                t_epoch(1_001),
+            )
             .unwrap();
         let refused_index = stores[2].index_path();
         let planted = fs::read_to_string(&refused_index)
@@ -2335,13 +2612,13 @@ mod tests {
         for store in &stores[..2] {
             assert_eq!(
                 store
-                    .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+                    .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
                     .unwrap(),
                 None
             );
             assert!(
                 store
-                    .load(IDENTITY_B, DEST_B, "thread-one", t(1_001))
+                    .load(IDENTITY_B, DEST_B, "thread-one", t_epoch(1_001))
                     .unwrap()
                     .is_some()
             );
@@ -2363,10 +2640,22 @@ mod tests {
     fn delete_identity_everywhere_sweeps_while_the_memory_is_off() {
         let tmp = TempDir::new("envoy-sessions-delete-while-off");
         let on = store(&tmp, &enabled());
-        on.save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
-            .unwrap();
-        on.save(IDENTITY_B, DEST_B, "thread-one", exchange(2), t(1_000))
-            .unwrap();
+        on.save(
+            IDENTITY_A,
+            DEST_A,
+            "thread-one",
+            exchange(1),
+            t_epoch(1_000),
+        )
+        .unwrap();
+        on.save(
+            IDENTITY_B,
+            DEST_B,
+            "thread-one",
+            exchange(2),
+            t_epoch(1_000),
+        )
+        .unwrap();
 
         let off = disabled();
         assert_eq!(
@@ -2380,13 +2669,13 @@ mod tests {
         let reopened = store(&tmp, &enabled());
         assert_eq!(
             reopened
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
                 .unwrap(),
             None
         );
         assert_eq!(
             reopened
-                .load(IDENTITY_B, DEST_B, "thread-one", t(1_001))
+                .load(IDENTITY_B, DEST_B, "thread-one", t_epoch(1_001))
                 .unwrap()
                 .map(|record| record.turns),
             Some(exchange(2))
@@ -2403,14 +2692,32 @@ mod tests {
             .collect();
         for (n, store) in stores.iter().enumerate() {
             store
-                .save(IDENTITY_A, DEST_A, "thread-one", exchange(n), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-one",
+                    exchange(n),
+                    t_epoch(1_000),
+                )
                 .unwrap();
             store
-                .save(IDENTITY_B, DEST_B, "thread-one", exchange(n), t(1_000))
+                .save(
+                    IDENTITY_B,
+                    DEST_B,
+                    "thread-one",
+                    exchange(n),
+                    t_epoch(1_000),
+                )
                 .unwrap();
         }
         stores[0]
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(9), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(9),
+                t_epoch(1_001),
+            )
             .unwrap();
         let refused_index = stores[2].index_path();
         let planted = fs::read_to_string(&refused_index)
@@ -2507,7 +2814,13 @@ mod tests {
         let config = enabled();
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let elsewhere = tmp.path.join("elsewhere");
         fs::create_dir_all(&elsewhere).unwrap();
@@ -2654,7 +2967,13 @@ mod tests {
         let config = enabled();
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let orphan = store.dir().join(format!("{}.yaml", "de".repeat(16)));
         fs::write(&orphan, "version: 1\n").unwrap();
@@ -2686,10 +3005,22 @@ mod tests {
     fn the_everywhere_helpers_take_an_unvalidated_config_while_the_memory_is_off() {
         let tmp = TempDir::new("envoy-sessions-everywhere-unvalidated");
         let on = store(&tmp, &enabled());
-        on.save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
-            .unwrap();
-        on.save(IDENTITY_B, DEST_B, "thread-one", exchange(2), t(1_000))
-            .unwrap();
+        on.save(
+            IDENTITY_A,
+            DEST_A,
+            "thread-one",
+            exchange(1),
+            t_epoch(1_000),
+        )
+        .unwrap();
+        on.save(
+            IDENTITY_B,
+            DEST_B,
+            "thread-one",
+            exchange(2),
+            t_epoch(1_000),
+        )
+        .unwrap();
         let off = EnvoyMemoryConfig {
             enabled: false,
             max_turns: 0,
@@ -2730,12 +3061,30 @@ mod tests {
     fn the_everywhere_helpers_read_and_wipe_while_the_memory_is_off() {
         let tmp = TempDir::new("envoy-sessions-everywhere-while-off");
         let on = store(&tmp, &enabled());
-        on.save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
-            .unwrap();
-        on.save(IDENTITY_A, DEST_A, "thread-two", exchange(2), t(1_000))
-            .unwrap();
-        on.save(IDENTITY_B, DEST_B, "thread-one", exchange(3), t(1_000))
-            .unwrap();
+        on.save(
+            IDENTITY_A,
+            DEST_A,
+            "thread-one",
+            exchange(1),
+            t_epoch(1_000),
+        )
+        .unwrap();
+        on.save(
+            IDENTITY_A,
+            DEST_A,
+            "thread-two",
+            exchange(2),
+            t_epoch(1_000),
+        )
+        .unwrap();
+        on.save(
+            IDENTITY_B,
+            DEST_B,
+            "thread-one",
+            exchange(3),
+            t_epoch(1_000),
+        )
+        .unwrap();
 
         let off = disabled();
         assert_eq!(
@@ -2785,7 +3134,7 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 exchange(1),
-                t(1_000),
+                t_epoch(1_000),
                 false,
             )
             .unwrap();
@@ -2799,7 +3148,7 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 exchange(1),
-                t(1_000),
+                t_epoch(1_000),
                 true,
             )
             .unwrap();
@@ -2810,7 +3159,7 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 vec![assistant("late")],
-                t(1_001),
+                t_epoch(1_001),
                 false,
             )
             .unwrap();
@@ -2820,7 +3169,7 @@ mod tests {
                 DEST_A,
                 "thread-two",
                 exchange(2),
-                t(1_002),
+                t_epoch(1_002),
                 false,
             )
             .unwrap();
@@ -2830,24 +3179,24 @@ mod tests {
                 DEST_A,
                 "thread-three",
                 exchange(3),
-                t(1_003),
+                t_epoch(1_003),
                 true,
             )
             .unwrap();
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
             .unwrap()
             .unwrap();
         assert_eq!(
             loaded.turns,
             [exchange(1), vec![assistant("late")]].concat()
         );
-        assert_eq!(loaded.last_used, rfc3339_utc(t(1_001)));
+        assert_eq!(loaded.last_used, rfc3339_utc(t_epoch(1_001)));
         assert_eq!(store.stats().unwrap(), (2, 1));
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-two", t(1_002))
+                .load(IDENTITY_A, DEST_A, "thread-two", t_epoch(1_002))
                 .unwrap(),
             None,
             "an append without create to a thread not held writes nothing"
@@ -2855,7 +3204,7 @@ mod tests {
         assert!(!record_path(&store, IDENTITY_A, "thread-two").exists());
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-three", t(1_003))
+                .load(IDENTITY_A, DEST_A, "thread-three", t_epoch(1_003))
                 .unwrap()
                 .unwrap()
                 .turns,
@@ -2868,7 +3217,13 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-append-once");
         let store = store(&tmp, &enabled());
         store
-            .append_once(IDENTITY_A, DEST_A, "thread-one", assistant("yes"), t(1_000))
+            .append_once(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                assistant("yes"),
+                t_epoch(1_000),
+            )
             .unwrap();
         assert!(
             !tmp.path.join("mesh").exists(),
@@ -2880,32 +3235,44 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 vec![user("may I?"), assistant("yes")],
-                t(1_000),
+                t_epoch(1_000),
             )
             .unwrap();
 
         store
-            .append_once(IDENTITY_A, DEST_A, "thread-one", assistant("yes"), t(1_001))
+            .append_once(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                assistant("yes"),
+                t_epoch(1_001),
+            )
             .unwrap();
         let held = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
             .unwrap()
             .unwrap();
         assert_eq!(held.turns, vec![user("may I?"), assistant("yes")]);
-        assert_eq!(held.last_used, rfc3339_utc(t(1_000)));
+        assert_eq!(held.last_used, rfc3339_utc(t_epoch(1_000)));
 
         store
-            .append_once(IDENTITY_A, DEST_A, "thread-one", assistant("no"), t(1_002))
+            .append_once(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                assistant("no"),
+                t_epoch(1_002),
+            )
             .unwrap();
         let held = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_002))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_002))
             .unwrap()
             .unwrap();
         assert_eq!(
             held.turns,
             vec![user("may I?"), assistant("yes"), assistant("no")]
         );
-        assert_eq!(held.last_used, rfc3339_utc(t(1_002)));
+        assert_eq!(held.last_used, rfc3339_utc(t_epoch(1_002)));
     }
 
     #[test]
@@ -2917,9 +3284,15 @@ mod tests {
         };
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
-        let late = t(1_000 + 3_601);
+        let late = t_epoch(1_000 + 3_601);
 
         store
             .append_once(IDENTITY_A, DEST_A, "thread-one", assistant("late"), late)
@@ -2932,7 +3305,13 @@ mod tests {
         assert_eq!(store.stats().unwrap(), (0, 0));
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
             .append(IDENTITY_A, DEST_A, "thread-one", exchange(2), late, true)
@@ -2963,16 +3342,28 @@ mod tests {
         let store = store(&tmp, &config);
         let saved = vec![user("may I?"), assistant("yes")];
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", saved.clone(), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                saved.clone(),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", saved.clone(), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                saved.clone(),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         // Half an hour in: a read and a retry of the turn the record ends with.
         assert!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000 + 1_800))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000 + 1_800))
                 .unwrap()
                 .is_some()
         );
@@ -2982,7 +3373,7 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 assistant("yes"),
-                t(1_000 + 1_800),
+                t_epoch(1_000 + 1_800),
             )
             .unwrap();
         // The same half hour in: a turn that is written.
@@ -2992,30 +3383,40 @@ mod tests {
                 DEST_A,
                 "thread-two",
                 assistant("no"),
-                t(1_000 + 1_800),
+                t_epoch(1_000 + 1_800),
             )
             .unwrap();
 
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000 + 3_600))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000 + 3_600))
                 .unwrap(),
             None,
             "neither the read nor the skipped retry kept the thread past its hour"
         );
         assert!(!record_path(&store, IDENTITY_A, "thread-one").exists());
         let held = store
-            .load(IDENTITY_A, DEST_A, "thread-two", t(1_000 + 1_800 + 3_599))
+            .load(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                t_epoch(1_000 + 1_800 + 3_599),
+            )
             .unwrap()
             .expect("the written turn started the hour over");
         assert_eq!(
             held.turns,
             vec![user("may I?"), assistant("yes"), assistant("no")]
         );
-        assert_eq!(held.last_used, rfc3339_utc(t(1_000 + 1_800)));
+        assert_eq!(held.last_used, rfc3339_utc(t_epoch(1_000 + 1_800)));
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-two", t(1_000 + 1_800 + 3_600))
+                .load(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-two",
+                    t_epoch(1_000 + 1_800 + 3_600)
+                )
                 .unwrap(),
             None
         );
@@ -3039,14 +3440,14 @@ mod tests {
                     DEST_A,
                     "thread-one",
                     exchange(n),
-                    t(1_000 + n as u64),
+                    t_epoch(1_000 + n as u64),
                     true,
                 )
                 .unwrap();
         }
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_003))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_003))
             .unwrap()
             .unwrap();
         assert_eq!(loaded.turns, [exchange(2), exchange(3)].concat());
@@ -3057,19 +3458,43 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-stats");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(2), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(2),
+                t_epoch(1_001),
+            )
             .unwrap();
         store
-            .save(IDENTITY_B, DEST_B, "thread-one", exchange(3), t(1_002))
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(3),
+                t_epoch(1_002),
+            )
             .unwrap();
 
         assert_eq!(store.stats().unwrap(), (3, 2));
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(4), t(1_003))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(4),
+                t_epoch(1_003),
+            )
             .unwrap();
         assert_eq!(
             store.stats().unwrap(),
@@ -3083,13 +3508,19 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-missing-record");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         fs::remove_file(record_path(&store, IDENTITY_A, "thread-one")).unwrap();
 
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
                 .unwrap(),
             None
         );
@@ -3104,16 +3535,26 @@ mod tests {
         let not_hex = "g".repeat(32);
         for identity in ["", "abc", not_hex.as_str()] {
             let err = store
-                .save(identity, DEST_A, "thread", exchange(1), t(1_000))
+                .save(identity, DEST_A, "thread", exchange(1), t_epoch(1_000))
                 .unwrap_err();
             assert!(matches!(err, EnvoyMemoryError::NotAnIdentity(_)), "{err:?}");
-            assert!(store.load(identity, DEST_A, "thread", t(1_000)).is_err());
+            assert!(
+                store
+                    .load(identity, DEST_A, "thread", t_epoch(1_000))
+                    .is_err()
+            );
             assert!(store.delete_identity(identity).is_err());
             assert!(store.delete(identity, "thread").is_err());
         }
         for destination in ["", "abc", not_hex.as_str()] {
             let err = store
-                .save(IDENTITY_A, destination, "thread", exchange(1), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    destination,
+                    "thread",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, EnvoyMemoryError::NotADestination(_)),
@@ -3121,7 +3562,7 @@ mod tests {
             );
             assert!(
                 matches!(
-                    store.load(IDENTITY_A, destination, "thread", t(1_000)),
+                    store.load(IDENTITY_A, destination, "thread", t_epoch(1_000)),
                     Err(EnvoyMemoryError::NotADestination(_))
                 ),
                 "a malformed destination keys nothing"
@@ -3206,11 +3647,11 @@ mod tests {
         let turns: Vec<EnvoyTurn> = (1..=3).flat_map(exchange).collect();
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", turns, t(1_000))
+            .save(IDENTITY_A, DEST_A, "thread-one", turns, t_epoch(1_000))
             .unwrap();
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3235,11 +3676,11 @@ mod tests {
         assert_eq!(text_bytes(&turns), 54);
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", turns, t(1_000))
+            .save(IDENTITY_A, DEST_A, "thread-one", turns, t_epoch(1_000))
             .unwrap();
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap()
             .unwrap();
         assert_eq!(loaded.turns, [exchange(2), exchange(3)].concat());
@@ -3266,11 +3707,11 @@ mod tests {
         );
 
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", turns, t(1_000))
+            .save(IDENTITY_A, DEST_A, "thread-one", turns, t_epoch(1_000))
             .unwrap();
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap()
             .unwrap();
         assert_eq!(
@@ -3305,7 +3746,13 @@ mod tests {
         };
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         assert!(record_path(&store, IDENTITY_A, "thread-one").exists());
 
@@ -3315,14 +3762,14 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 vec![user("q"), assistant(&"a".repeat(32))],
-                t(1_001),
+                t_epoch(1_001),
             )
             .unwrap();
 
         assert!(!record_path(&store, IDENTITY_A, "thread-one").exists());
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_001))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_001))
                 .unwrap(),
             None
         );
@@ -3338,13 +3785,31 @@ mod tests {
         };
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_B, DEST_B, "thread-one", exchange(2), t(1_002))
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(2),
+                t_epoch(1_002),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(3), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(3),
+                t_epoch(1_001),
+            )
             .unwrap();
 
         assert_eq!(store.stats().unwrap(), (2, 2));
@@ -3368,19 +3833,37 @@ mod tests {
         };
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_B, DEST_B, "thread-one", exchange(1), t(900))
+            .save(IDENTITY_B, DEST_B, "thread-one", exchange(1), t_epoch(900))
             .unwrap();
         store
-            .save(IDENTITY_B, DEST_B, "thread-two", exchange(2), t(901))
+            .save(IDENTITY_B, DEST_B, "thread-two", exchange(2), t_epoch(901))
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(3), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(3),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(4), t(1_001))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(4),
+                t_epoch(1_001),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-three", exchange(5), t(1_002))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-three",
+                exchange(5),
+                t_epoch(1_002),
+            )
             .unwrap();
 
         assert_eq!(
@@ -3406,22 +3889,34 @@ mod tests {
         };
         let store = store(&tmp, &config);
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-two", exchange(2), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(2),
+                t_epoch(1_000),
+            )
             .unwrap();
 
         assert!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000 + 3_599))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000 + 3_599))
                 .unwrap()
                 .is_some(),
             "one second short of the ttl is still a conversation"
         );
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000 + 3_600))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000 + 3_600))
                 .unwrap(),
             None
         );
@@ -3448,7 +3943,7 @@ mod tests {
             (IDENTITY_B, "b-new", 1_004),
         ] {
             lenient
-                .save(identity, dest(identity), thread, exchange(1), t(at))
+                .save(identity, dest(identity), thread, exchange(1), t_epoch(at))
                 .unwrap();
         }
         assert_eq!(lenient.stats().unwrap(), (6, 2));
@@ -3465,7 +3960,7 @@ mod tests {
         fs::write(&orphan, "version: 1\n").unwrap();
         let index_before = fs::read_to_string(store.index_path()).unwrap();
 
-        assert_eq!(store.prune(t(3_700)).unwrap(), 3);
+        assert_eq!(store.prune(t_epoch(3_700)).unwrap(), 3);
 
         assert_eq!(
             threads_of(&store, IDENTITY_A),
@@ -3494,7 +3989,7 @@ mod tests {
         );
 
         let index_after = fs::read_to_string(store.index_path()).unwrap();
-        assert_eq!(store.prune(t(3_700)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(3_700)).unwrap(), 0);
         assert_eq!(
             fs::read_to_string(store.index_path()).unwrap(),
             index_after,
@@ -3506,14 +4001,20 @@ mod tests {
         let tmp = TempDir::new(tag);
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         (tmp, store)
     }
 
     fn assert_refused_in_place(store: &EnvoySessions, path: &Path, planted: &str) {
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err()
             .to_string();
         assert!(err.contains(&path.display().to_string()), "{err}");
@@ -3521,7 +4022,13 @@ mod tests {
         assert!(err.contains("move the file aside"), "{err}");
         assert!(
             store
-                .save(IDENTITY_A, DEST_A, "thread-one", exchange(2), t(1_001))
+                .save(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-one",
+                    exchange(2),
+                    t_epoch(1_001)
+                )
                 .is_err()
         );
         assert!(
@@ -3531,7 +4038,7 @@ mod tests {
                     DEST_A,
                     "thread-one",
                     exchange(2),
-                    t(1_001),
+                    t_epoch(1_001),
                     false
                 )
                 .is_err()
@@ -3561,7 +4068,7 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::Version { found, expected, .. }
@@ -3588,7 +4095,7 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err()
             .to_string();
         assert!(err.contains("version 0"), "{err}");
@@ -3607,7 +4114,7 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::Unversioned { .. }),
@@ -3628,7 +4135,7 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::NotARecord { .. }),
@@ -3650,14 +4157,14 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::Version { found, expected, .. }
                 if found == ENVOY_SESSION_INDEX_VERSION + 1 && expected == ENVOY_SESSION_INDEX_VERSION),
             "{err:?}"
         );
-        assert!(store.prune(t(2_000)).is_err());
+        assert!(store.prune(t_epoch(2_000)).is_err());
         assert!(store.stats().is_err());
         assert!(store.delete(IDENTITY_A, "thread-one").is_err());
         assert!(store.delete_identity(IDENTITY_A).is_err());
@@ -3680,7 +4187,7 @@ mod tests {
         fs::write(&path, &planted).unwrap();
 
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::NotARecord { .. }),
@@ -3693,11 +4200,171 @@ mod tests {
         entry_field["entries"][0]["added_later"] = serde_json::json!(1);
         fs::write(&path, entry_field.to_string()).unwrap();
         let err = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap_err();
         assert!(
             matches!(err, EnvoyMemoryError::NotARecord { .. }),
             "an unknown field on an entry refuses too: {err:?}"
+        );
+    }
+
+    fn refusal_naming(store: &EnvoySessions, path: &Path) -> String {
+        store
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+            .unwrap_err()
+            .to_string()
+            .replace(&path.display().to_string(), "{path}")
+    }
+
+    #[test]
+    fn a_record_with_an_unknown_field_reads_in_full() {
+        let (_tmp, store) = planted_store("envoy-sessions-unknown-record-field-text");
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        let planted = format!("{}added_later: true\n", fs::read_to_string(&path).unwrap());
+        fs::write(&path, &planted).unwrap();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            "Mesh envoy memory '{path}' is not a record this Coyote reads: unknown field `added_later`, expected one of `version`, `identity`, `destination`, `thread`, `last_used`, `turns` at line 11 column 1. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    #[test]
+    fn an_index_with_an_unknown_field_reads_in_full() {
+        let (_tmp, store) = planted_store("envoy-sessions-unknown-index-field-text");
+        let path = store.index_path();
+        let mut index: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        index["added_later"] = serde_json::json!(true);
+        fs::write(&path, index.to_string()).unwrap();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            "Mesh envoy memory '{path}' is not a record this Coyote reads: unknown field `added_later`, expected one of `version`, `entries`, `store_last_used` at line 1 column 295. It is cache: move the file aside to start fresh."
+        );
+    }
+
+    /// The refusal a load gives once the file `file` names in a planted store holds
+    /// `bytes`, `{path}` standing for that file; the file is left as it was.
+    fn planted_refusal(
+        tag: &str,
+        file: impl Fn(&EnvoySessions) -> PathBuf,
+        bytes: &[u8],
+    ) -> String {
+        let (_tmp, store) = planted_store(tag);
+        let path = file(&store);
+        fs::write(&path, bytes).unwrap();
+        let err = refusal_naming(&store, &path);
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            bytes,
+            "the file is left as it was"
+        );
+        err
+    }
+
+    const UNVERSIONED: &str = "Mesh envoy memory '{path}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1. It is cache: move the file aside to start fresh.";
+    const OLDER: &str = "Mesh envoy memory '{path}' is version 0 but this Coyote writes version 1. It predates this layout and no migration exists for versions before 1. It is cache: move the file aside to start fresh.";
+    const NEWER: &str = "Mesh envoy memory '{path}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.";
+    const NOT_UTF8: &str = "Mesh envoy memory '{path}' could not be read or written: stream did not contain valid UTF-8";
+
+    #[test]
+    fn each_record_refusal_reads_in_full() {
+        let record = |store: &EnvoySessions| record_path(store, IDENTITY_A, "thread-one");
+        for (tag, bytes, expected) in [
+            ("envoy-record-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-record-full-unversioned",
+                b"identity: x\n",
+                UNVERSIONED,
+            ),
+            ("envoy-record-full-garbage", b"version: [\n", UNVERSIONED),
+            ("envoy-record-full-older", b"version: 0\n", OLDER),
+            (
+                "envoy-record-full-newer",
+                b"version: 2\nfuture_field: 1\n",
+                NEWER,
+            ),
+            (
+                "envoy-record-full-missing-field",
+                b"version: 1\n",
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `identity`. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-record-full-not-utf8",
+                b"version: 1\n# \xff\n",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, record, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn each_index_refusal_reads_in_full() {
+        let index = |store: &EnvoySessions| store.index_path();
+        for (tag, bytes, expected) in [
+            ("envoy-index-full-empty", b"".as_slice(), UNVERSIONED),
+            (
+                "envoy-index-full-unversioned",
+                br#"{"entries": []}"#,
+                UNVERSIONED,
+            ),
+            ("envoy-index-full-garbage", b"{not json", UNVERSIONED),
+            ("envoy-index-full-older", br#"{"version": 0}"#, OLDER),
+            (
+                "envoy-index-full-newer",
+                br#"{"version": 2, "later": true}"#,
+                NEWER,
+            ),
+            (
+                "envoy-index-full-missing-field",
+                br#"{"version": 1}"#,
+                "Mesh envoy memory '{path}' is not a record this Coyote reads: missing field `entries` at line 1 column 14. It is cache: move the file aside to start fresh.",
+            ),
+            (
+                "envoy-index-full-not-utf8",
+                b"{\"version\": 1, \"entries\": [\"\xff\"]}",
+                NOT_UTF8,
+            ),
+        ] {
+            assert_eq!(planted_refusal(tag, index, bytes), expected, "{tag}");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_names_the_error() {
+        let (_tmp, store) = planted_store("envoy-record-full-unreadable");
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        fs::remove_file(&path).unwrap();
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read_to_string(&path).unwrap_err();
+
+        assert_eq!(
+            refusal_naming(&store, &path),
+            format!("Mesh envoy memory '{{path}}' could not be read or written: {cause}")
+        );
+        assert!(path.is_dir(), "the path is left as it was");
+    }
+
+    #[test]
+    fn a_missing_record_or_index_loads_nothing() {
+        let (_tmp, store) = planted_store("envoy-record-full-missing");
+        fs::remove_file(record_path(&store, IDENTITY_A, "thread-one")).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
+        );
+
+        let (_tmp, store) = planted_store("envoy-index-full-missing");
+        fs::remove_file(store.index_path()).unwrap();
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap()
+                .is_none()
         );
     }
 
@@ -3715,12 +4382,18 @@ mod tests {
         for _ in 0..3 {
             assert!(
                 store
-                    .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+                    .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
                     .is_err()
             );
             assert!(
                 store
-                    .save(IDENTITY_A, DEST_A, "thread-one", exchange(2), t(1_001))
+                    .save(
+                        IDENTITY_A,
+                        DEST_A,
+                        "thread-one",
+                        exchange(2),
+                        t_epoch(1_001)
+                    )
                     .is_err()
             );
         }
@@ -3740,7 +4413,13 @@ mod tests {
             },
         );
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let path = record_path(&store, IDENTITY_A, "thread-one");
         let planted = fs::read_to_string(&path).unwrap().replace(
@@ -3751,7 +4430,7 @@ mod tests {
         let oversized = vec![user("q"), assistant(&"a".repeat(32))];
 
         let err = store
-            .save(IDENTITY_A, DEST_A, "thread-one", oversized, t(1_001))
+            .save(IDENTITY_A, DEST_A, "thread-one", oversized, t_epoch(1_001))
             .unwrap_err();
 
         assert!(
@@ -3776,14 +4455,20 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-orphans");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let orphan = store.dir().join(format!("{}.yaml", "ab".repeat(16)));
         fs::write(&orphan, "version: 1\n").unwrap();
         let not_a_record = store.dir().join("notes.txt");
         fs::write(&not_a_record, "keep").unwrap();
 
-        store.prune(t(1_000)).unwrap();
+        store.prune(t_epoch(1_000)).unwrap();
 
         assert!(!orphan.exists());
         assert!(not_a_record.exists(), "only record files are swept");
@@ -3795,7 +4480,7 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-prune-missing");
         let store = store(&tmp, &enabled());
 
-        assert_eq!(store.prune(t(1_000)).unwrap(), 0);
+        assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
 
         assert!(!tmp.path.join("mesh").exists());
     }
@@ -3833,11 +4518,12 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-thread-own-id");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t(1_000))
+            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t_epoch(1_000))
             .unwrap();
 
         for wire_thread in [Some("m-1"), None] {
-            let session = store.session_thread(IDENTITY_A, DEST_A, wire_thread, "m-1", t(1_000));
+            let session =
+                store.session_thread(IDENTITY_A, DEST_A, wire_thread, "m-1", t_epoch(1_000));
 
             assert_eq!(session.thread, "m-1", "{wire_thread:?}");
             assert!(session.resumed.is_none(), "{wire_thread:?}");
@@ -3849,10 +4535,10 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-thread-held");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t(1_000))
+            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t_epoch(1_000))
             .unwrap();
 
-        let session = store.session_thread(IDENTITY_A, DEST_A, Some("m-1"), "m-2", t(1_000));
+        let session = store.session_thread(IDENTITY_A, DEST_A, Some("m-1"), "m-2", t_epoch(1_000));
 
         assert_eq!(session.thread, "m-1");
         let record = session.resumed.expect("the held record comes back");
@@ -3865,17 +4551,22 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-thread-not-held");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t(1_000))
+            .save(IDENTITY_A, DEST_A, "m-1", exchange(1), t_epoch(1_000))
             .unwrap();
 
-        let session =
-            store.session_thread(IDENTITY_A, DEST_A, Some("build-status"), "m-2", t(1_000));
+        let session = store.session_thread(
+            IDENTITY_A,
+            DEST_A,
+            Some("build-status"),
+            "m-2",
+            t_epoch(1_000),
+        );
 
         assert_eq!(session.thread, "m-2");
         assert!(session.resumed.is_none());
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "build-status", t(1_000))
+                .load(IDENTITY_A, DEST_A, "build-status", t_epoch(1_000))
                 .unwrap(),
             None
         );
@@ -3887,7 +4578,7 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-thread-other-identity");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "t-other", exchange(1), t(1_000))
+            .save(IDENTITY_A, DEST_A, "t-other", exchange(1), t_epoch(1_000))
             .unwrap();
         let path = record_path(&store, IDENTITY_A, "t-other");
         let planted = fs::read_to_string(&path)
@@ -3895,7 +4586,8 @@ mod tests {
             .replace(IDENTITY_A, IDENTITY_B);
         fs::write(&path, &planted).unwrap();
 
-        let session = store.session_thread(IDENTITY_A, DEST_A, Some("t-other"), "m-2", t(1_000));
+        let session =
+            store.session_thread(IDENTITY_A, DEST_A, Some("t-other"), "m-2", t_epoch(1_000));
 
         assert_eq!(session.thread, "m-2");
         assert!(session.resumed.is_none());
@@ -3914,12 +4606,23 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-thread-unreadable");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "t-unreadable", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "t-unreadable",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         fs::write(record_path(&store, IDENTITY_A, "t-unreadable"), "{not yaml").unwrap();
 
-        let session =
-            store.session_thread(IDENTITY_A, DEST_A, Some("t-unreadable"), "m-2", t(1_000));
+        let session = store.session_thread(
+            IDENTITY_A,
+            DEST_A,
+            Some("t-unreadable"),
+            "m-2",
+            t_epoch(1_000),
+        );
 
         assert_eq!(session.thread, "m-2");
         assert!(session.resumed.is_none());
@@ -3947,11 +4650,12 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-index-unreadable");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "t-held", exchange(1), t(1_000))
+            .save(IDENTITY_A, DEST_A, "t-held", exchange(1), t_epoch(1_000))
             .unwrap();
         fs::write(store.dir().join(INDEX_FILE), "{not json").unwrap();
 
-        let session = store.session_thread(IDENTITY_A, DEST_A, Some("t-held"), "m-3", t(1_000));
+        let session =
+            store.session_thread(IDENTITY_A, DEST_A, Some("t-held"), "m-3", t_epoch(1_000));
 
         assert_eq!(session.thread, "m-3");
         assert!(session.resumed.is_none());
@@ -4002,12 +4706,18 @@ mod tests {
             .map(|instance| {
                 let store = EnvoySessions::open(&tmp.path, instance, &config).unwrap();
                 store
-                    .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+                    .save(
+                        IDENTITY_A,
+                        DEST_A,
+                        "thread-one",
+                        exchange(1),
+                        t_epoch(1_000),
+                    )
                     .unwrap();
                 store
             })
             .collect();
-        let now = t(400 * DAY);
+        let now = t_epoch(400 * DAY);
 
         let swept = EnvoySessions::prune_unused_everywhere(
             &tmp.path,
@@ -4063,9 +4773,15 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-store-stamp");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
-        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t(1_000))));
+        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t_epoch(1_000))));
 
         store
             .append(
@@ -4073,30 +4789,36 @@ mod tests {
                 DEST_A,
                 "thread-one",
                 exchange(2),
-                t(2_000),
+                t_epoch(2_000),
                 false,
             )
             .unwrap();
-        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t(2_000))));
+        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t_epoch(2_000))));
 
         store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(2_000 + 1_800))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(2_000 + 1_800))
             .unwrap();
         assert_eq!(
             stamp_of(&store),
-            Some(rfc3339_utc(t(2_000))),
+            Some(rfc3339_utc(t_epoch(2_000))),
             "a load inside the refresh window leaves the index alone"
         );
         store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(2_000 + 3_600))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(2_000 + 3_600))
             .unwrap();
-        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t(2_000 + 3_600))));
+        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t_epoch(2_000 + 3_600))));
 
         unstamp(&store);
         assert_eq!(stamp_of(&store), None, "an index without the field reads");
-        let session = store.session_thread(IDENTITY_A, DEST_A, Some("thread-one"), "m-2", t(6_000));
+        let session = store.session_thread(
+            IDENTITY_A,
+            DEST_A,
+            Some("thread-one"),
+            "m-2",
+            t_epoch(6_000),
+        );
         assert!(session.resumed.is_some());
-        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t(6_000))));
+        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t_epoch(6_000))));
         assert_eq!(store.read_index().unwrap().version, 1);
     }
 
@@ -4106,7 +4828,7 @@ mod tests {
         let store = store(&tmp, &enabled());
         assert_eq!(
             store
-                .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
                 .unwrap(),
             None
         );
@@ -4115,7 +4837,7 @@ mod tests {
         fs::create_dir_all(store.dir()).unwrap();
         fs::write(&orphan, "version: 1\n").unwrap();
         store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
             .unwrap();
         assert!(!store.index_path().exists());
     }
@@ -4129,8 +4851,8 @@ mod tests {
             ttl_hours: 2 * 366 * 24,
             ..enabled()
         };
-        let now = t(400 * DAY);
-        let year_ago = t(35 * DAY);
+        let now = t_epoch(400 * DAY);
+        let year_ago = t_epoch(35 * DAY);
         let old = EnvoySessions::open(&tmp.path, "inst-old", &config).unwrap();
         let recent = EnvoySessions::open(&tmp.path, "inst-recent", &config).unwrap();
         for store in [&old, &recent] {
@@ -4182,7 +4904,7 @@ mod tests {
                 &tmp.path,
                 &config,
                 0,
-                t(900 * DAY),
+                t_epoch(900 * DAY),
                 &keep_none(),
                 &never
             )
@@ -4199,7 +4921,13 @@ mod tests {
         let config = enabled();
         let store = EnvoySessions::open(&tmp.path, "inst-old", &config).unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         unstamp(&store);
         let orphan_only = stores_dir(&tmp.path).join("inst-orphan");
@@ -4209,7 +4937,7 @@ mod tests {
             "version: 1\n",
         )
         .unwrap();
-        let now = t(400 * DAY);
+        let now = t_epoch(400 * DAY);
 
         assert_eq!(
             EnvoySessions::prune_unused_everywhere(
@@ -4269,11 +4997,23 @@ mod tests {
         let config = enabled();
         let running = EnvoySessions::open(&tmp.path, "inst-running", &config).unwrap();
         running
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let ahead = EnvoySessions::open(&tmp.path, "inst-ahead", &config).unwrap();
         ahead
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(900 * DAY))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(900 * DAY),
+            )
             .unwrap();
         let keep = HashSet::from(["inst-running".to_string()]);
 
@@ -4282,14 +5022,14 @@ mod tests {
                 &tmp.path,
                 &config,
                 1,
-                t(400 * DAY),
+                t_epoch(400 * DAY),
                 &keep,
                 &never
             )
             .unwrap(),
             UnusedStores::default()
         );
-        assert_eq!(stamp_of(&running), Some(rfc3339_utc(t(1_000))));
+        assert_eq!(stamp_of(&running), Some(rfc3339_utc(t_epoch(1_000))));
         assert!(record_path(&running, IDENTITY_A, "thread-one").exists());
         assert!(record_path(&ahead, IDENTITY_A, "thread-one").exists());
     }
@@ -4305,7 +5045,13 @@ mod tests {
         ] {
             let store = EnvoySessions::open(&tmp.path, instance, &config).unwrap();
             store
-                .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-one",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
                 .unwrap();
             unstamp(&store);
             plant(&store.index_path(), "\"version\":1", to);
@@ -4321,7 +5067,7 @@ mod tests {
                     &tmp.path,
                     &config,
                     days,
-                    t(400 * DAY),
+                    t_epoch(400 * DAY),
                     &keep_none(),
                     &never
                 )
@@ -4345,9 +5091,19 @@ mod tests {
         let config = enabled();
         let store = EnvoySessions::open(&tmp.path, "inst-bad-stamp", &config).unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
-        plant(&store.index_path(), &rfc3339_utc(t(1_000)), "not a time");
+        plant(
+            &store.index_path(),
+            &rfc3339_utc(t_epoch(1_000)),
+            "not a time",
+        );
         let text = fs::read_to_string(store.index_path()).unwrap();
 
         assert_eq!(
@@ -4355,7 +5111,7 @@ mod tests {
                 &tmp.path,
                 &config,
                 1,
-                t(400 * DAY),
+                t_epoch(400 * DAY),
                 &keep_none(),
                 &never
             )
@@ -4378,7 +5134,13 @@ mod tests {
         let config = enabled();
         let store = EnvoySessions::open(&tmp.path, "inst-stuck", &config).unwrap();
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let stuck = store.dir().join(format!("{}.yaml", "ef".repeat(16)));
         fs::create_dir(&stuck).unwrap();
@@ -4388,7 +5150,7 @@ mod tests {
                 &tmp.path,
                 &config,
                 1,
-                t(400 * DAY),
+                t_epoch(400 * DAY),
                 &keep_none(),
                 &never
             )
@@ -4413,12 +5175,18 @@ mod tests {
         let listed = EnvoySessions::listed(gone.clone(), &config);
         let unused_for = Some(Duration::from_secs(DAY));
 
-        assert!(listed.remove_if_unused(unused_for, t(400 * DAY)).is_err());
+        assert!(
+            listed
+                .remove_if_unused(unused_for, t_epoch(400 * DAY))
+                .is_err()
+        );
         assert!(!gone.exists());
 
         fs::create_dir_all(&gone).unwrap();
         assert!(matches!(
-            listed.remove_if_unused(unused_for, t(400 * DAY)).unwrap(),
+            listed
+                .remove_if_unused(unused_for, t_epoch(400 * DAY))
+                .unwrap(),
             StoreUse::Gone
         ));
         assert!(!gone.join(INDEX_FILE).exists());
@@ -4440,7 +5208,13 @@ mod tests {
         for id in [&swept_id, &refused_id] {
             EnvoySessions::open(&tmp.path, id, &config)
                 .unwrap()
-                .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+                .save(
+                    IDENTITY_A,
+                    DEST_A,
+                    "thread-one",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
                 .unwrap();
         }
         let refused_lock = mesh_cache_dir(&tmp.path).join(format!("{refused_id}.lock"));
@@ -4451,7 +5225,7 @@ mod tests {
                 &tmp.path,
                 &config,
                 1,
-                t(400 * DAY),
+                t_epoch(400 * DAY),
                 &keep_none(),
                 &never
             )
@@ -4484,18 +5258,24 @@ mod tests {
         let tmp = TempDir::new("envoy-sessions-stamp-unwritable");
         let store = store(&tmp, &enabled());
         store
-            .save(IDENTITY_A, DEST_A, "thread-one", exchange(1), t(1_000))
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
             .unwrap();
         let real = tmp.path.join("real-index.json");
         fs::rename(store.index_path(), &real).unwrap();
         std::os::unix::fs::symlink(&real, store.index_path()).unwrap();
 
         let loaded = store
-            .load(IDENTITY_A, DEST_A, "thread-one", t(1_000 + 2 * 3_600))
+            .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000 + 2 * 3_600))
             .unwrap();
 
         assert!(loaded.is_some());
-        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t(1_000))));
+        assert_eq!(stamp_of(&store), Some(rfc3339_utc(t_epoch(1_000))));
         let warns = warn_snapshot();
         assert!(
             warns
@@ -4505,7 +5285,702 @@ mod tests {
         );
     }
 
+    /// A stamp write that fails is warned about once and not tried again: with nothing
+    /// forgotten, the load ends without another index write.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_load_stamp_is_warned_once_and_not_retried() {
+        install_log_collector();
+        let tmp = TempDir::new("envoy-sessions-stamp-not-retried");
+        let store = store(&tmp, &enabled());
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let real = tmp.path.join("real-index.json");
+        fs::rename(store.index_path(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, store.index_path()).unwrap();
+        let before = backdate_index(&store);
+        let dir = store.dir().display().to_string();
+
+        let loaded = store
+            .load(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                t_epoch(1_000) + STORE_STAMP_REFRESH + Duration::from_secs(1),
+            )
+            .unwrap();
+
+        assert_eq!(
+            loaded.map(|record| record.thread),
+            Some("thread-one".into())
+        );
+        assert_index_untouched(&store, &before, "a failed stamp is not written again");
+        let warned: Vec<String> = warn_snapshot()
+            .into_iter()
+            .filter(|line| line.contains("could not be stamped as used") && line.contains(&dir))
+            .collect();
+        assert_eq!(warned.len(), 1, "{warned:#?}");
+    }
+
     fn store_index(tmp: &TempDir, instance: &str) -> PathBuf {
         stores_dir(&tmp.path).join(instance).join(INDEX_FILE)
+    }
+
+    /// Backdates the index's mtime and returns its text and that mtime, so a rewrite
+    /// shows even inside one second.
+    fn backdate_index(store: &EnvoySessions) -> (String, SystemTime) {
+        let path = store.index_path();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(t_epoch(1_000_000))
+            .unwrap();
+        (
+            fs::read_to_string(&path).unwrap(),
+            fs::metadata(&path).unwrap().modified().unwrap(),
+        )
+    }
+
+    fn assert_index_untouched(store: &EnvoySessions, before: &(String, SystemTime), what: &str) {
+        let path = store.index_path();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before.0, "{what}");
+        assert_eq!(
+            fs::metadata(&path).unwrap().modified().unwrap(),
+            before.1,
+            "{what}: the index was rewritten"
+        );
+    }
+
+    #[test]
+    fn no_read_or_forget_creates_a_missing_store() {
+        let tmp = TempDir::new("envoy-sessions-missing-creates-nothing");
+        let store = store(&tmp, &enabled());
+
+        assert_eq!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(1_000))
+                .unwrap(),
+            None
+        );
+        assert_eq!(store.stats().unwrap(), (0, 0));
+        assert_eq!(store.remembered().unwrap(), (Vec::new(), 0));
+        assert_eq!(store.prune(t_epoch(1_000)).unwrap(), 0);
+        assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 0);
+        assert_eq!(store.delete_identity(IDENTITY_A).unwrap(), 0);
+        assert_eq!(store.delete_all().unwrap(), 0);
+        store
+            .append(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+                false,
+            )
+            .unwrap();
+        store
+            .append_once(IDENTITY_A, DEST_A, "thread-one", user("hi"), t_epoch(1_000))
+            .unwrap();
+
+        assert!(!tmp.path.join("mesh").exists(), "{:?}", names_in(&tmp.path));
+    }
+
+    #[test]
+    fn an_operation_that_changes_nothing_leaves_the_index_unwritten() {
+        let tmp = TempDir::new("envoy-sessions-unchanged-unwritten");
+        let config = enabled();
+        let store = store(&tmp, &config);
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                exchange(2),
+                t_epoch(1_010),
+            )
+            .unwrap();
+        // Oldest first, the reverse of what a rewrite leaves.
+        let mut index: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.index_path()).unwrap()).unwrap();
+        index["entries"].as_array_mut().unwrap().reverse();
+        fs::write(store.index_path(), index.to_string()).unwrap();
+        let orphan = store.dir().join(format!("{}.yaml", "de".repeat(16)));
+        fs::write(&orphan, "version: 1\n").unwrap();
+        let before = backdate_index(&store);
+        let soon = t_epoch(1_060);
+
+        assert_eq!(store.stats().unwrap(), (2, 1));
+        assert_index_untouched(&store, &before, "stats");
+        assert_eq!(store.remembered().unwrap().1, 1);
+        assert_index_untouched(&store, &before, "remembered");
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-one", soon)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-unheld", soon)
+                .unwrap(),
+            None
+        );
+        assert_index_untouched(&store, &before, "a load inside the refresh window");
+        assert_eq!(store.prune(soon).unwrap(), 0);
+        assert!(!orphan.exists(), "prune still removes the orphan");
+        assert_index_untouched(
+            &store,
+            &before,
+            "a prune that evicts nothing, though it reorders what it holds",
+        );
+        assert_eq!(store.delete(IDENTITY_A, "thread-unheld").unwrap(), 0);
+        assert_eq!(store.delete_identity(IDENTITY_B).unwrap(), 0);
+        assert_index_untouched(&store, &before, "a delete that matches nothing");
+        store
+            .append_once(
+                IDENTITY_A,
+                DEST_A,
+                "thread-two",
+                assistant("answer 2"),
+                t_epoch(1_120),
+            )
+            .unwrap();
+        assert_index_untouched(&store, &before, "a retried turn the record ends with");
+        store
+            .append(
+                IDENTITY_A,
+                DEST_A,
+                "thread-unheld",
+                exchange(3),
+                t_epoch(1_120),
+                false,
+            )
+            .unwrap();
+        assert!(!record_path(&store, IDENTITY_A, "thread-unheld").exists());
+        assert_index_untouched(&store, &before, "an append without create to no thread");
+        let listed = EnvoySessions::listed(store.dir().to_path_buf(), &config);
+        for unused_for in [None, Some(Duration::from_secs(DAY))] {
+            assert!(matches!(
+                listed.remove_if_unused(unused_for, t_epoch(1_120)).unwrap(),
+                StoreUse::Used
+            ));
+        }
+        assert_index_untouched(&store, &before, "a store judged used");
+
+        assert_eq!(store.delete_identity(IDENTITY_A).unwrap(), 2);
+        fs::write(&orphan, "version: 1\n").unwrap();
+        let before = backdate_index(&store);
+        assert_eq!(store.delete_all().unwrap(), 0);
+        assert!(!orphan.exists(), "delete_all still removes the orphan");
+        assert_index_untouched(&store, &before, "a delete_all of an index naming nothing");
+    }
+
+    /// The stamp of a stale store is written before the record is judged, so a load
+    /// the record refuses still counts as a use.
+    #[test]
+    fn a_load_writes_its_stamp_before_it_refuses_the_record() {
+        let tmp = TempDir::new("envoy-sessions-stamp-before-refusal");
+        let store = store(&tmp, &enabled());
+        for thread in ["thread-newer", "thread-identity", "thread-destination"] {
+            store
+                .save(IDENTITY_A, DEST_A, thread, exchange(1), t_epoch(1_000))
+                .unwrap();
+        }
+        plant(
+            &record_path(&store, IDENTITY_A, "thread-newer"),
+            "version: 1\n",
+            "version: 2\n",
+        );
+        plant(
+            &record_path(&store, IDENTITY_A, "thread-identity"),
+            IDENTITY_A,
+            IDENTITY_B,
+        );
+        plant(
+            &record_path(&store, IDENTITY_A, "thread-destination"),
+            DEST_A,
+            DEST_A2,
+        );
+        type Refused = fn(&EnvoyMemoryError) -> bool;
+        let refusals: [(&str, Refused); 3] = [
+            ("thread-newer", |err| {
+                matches!(err, EnvoyMemoryError::Version { .. })
+            }),
+            ("thread-identity", |err| {
+                matches!(err, EnvoyMemoryError::WrongIdentity { .. })
+            }),
+            ("thread-destination", |err| {
+                matches!(err, EnvoyMemoryError::WrongDestination { .. })
+            }),
+        ];
+
+        let mut at = t_epoch(1_000);
+        for (thread, refused) in refusals {
+            at += Duration::from_secs(2 * 3_600);
+            let err = store.load(IDENTITY_A, DEST_A, thread, at).unwrap_err();
+            assert!(refused(&err), "{thread}: {err:?}");
+            assert_eq!(stamp_of(&store), Some(rfc3339_utc(at)), "{thread}");
+        }
+        let before = backdate_index(&store);
+        assert!(store.load(IDENTITY_A, DEST_A, "thread-newer", at).is_err());
+        assert_index_untouched(&store, &before, "a refusal inside the refresh window");
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_refuses_only_its_own_key() {
+        let tmp = TempDir::new("envoy-sessions-record-blast-radius");
+        let store = store(&tmp, &enabled());
+        for (thread, n) in [("thread-one", 1), ("thread-two", 2)] {
+            store
+                .save(IDENTITY_A, DEST_A, thread, exchange(n), t_epoch(1_000))
+                .unwrap();
+        }
+        let path = record_path(&store, IDENTITY_A, "thread-one");
+        plant(&path, "version: 1\n", "version: 2\n");
+        let planted = fs::read_to_string(&path).unwrap();
+        let refusal = EnvoyMemoryError::Version {
+            path: path.clone(),
+            found: 2,
+            expected: ENVOY_SESSION_VERSION,
+        }
+        .to_string();
+        let before = backdate_index(&store);
+        let soon = t_epoch(1_060);
+
+        let refused = [
+            (
+                "load",
+                store.load(IDENTITY_A, DEST_A, "thread-one", soon).map(drop),
+            ),
+            (
+                "save",
+                store.save(IDENTITY_A, DEST_A, "thread-one", exchange(3), soon),
+            ),
+            (
+                "append",
+                store.append(IDENTITY_A, DEST_A, "thread-one", exchange(3), soon, true),
+            ),
+            (
+                "append_once",
+                store.append_once(IDENTITY_A, DEST_A, "thread-one", user("again"), soon),
+            ),
+        ];
+        for (op, result) in refused {
+            assert_eq!(
+                result.map_err(|err| err.to_string()),
+                Err(refusal.clone()),
+                "{op}"
+            );
+        }
+        assert_index_untouched(&store, &before, "a refused record leaves the index alone");
+        assert_eq!(fs::read_to_string(&path).unwrap(), planted);
+
+        assert_eq!(
+            store
+                .load(IDENTITY_A, DEST_A, "thread-two", soon)
+                .unwrap()
+                .unwrap()
+                .turns,
+            exchange(2)
+        );
+        store
+            .save(IDENTITY_A, DEST_A, "thread-two", exchange(3), soon)
+            .unwrap();
+        assert_eq!(store.stats().unwrap(), (2, 1));
+        assert_eq!(store.prune(soon).unwrap(), 0);
+        assert_eq!(store.delete(IDENTITY_A, "thread-one").unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_index_that_cannot_be_read_refuses_every_operation_but_delete_all() {
+        let tmp = TempDir::new("envoy-sessions-index-blast-radius");
+        let config = enabled();
+        let store = store(&tmp, &config);
+        for identity in [IDENTITY_A, IDENTITY_B] {
+            store
+                .save(
+                    identity,
+                    dest(identity),
+                    "thread-one",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
+                .unwrap();
+        }
+        plant(&store.index_path(), "\"version\":1", "\"version\":2");
+        let planted = fs::read_to_string(store.index_path()).unwrap();
+        let refusal = EnvoyMemoryError::Version {
+            path: store.index_path(),
+            found: 2,
+            expected: ENVOY_SESSION_INDEX_VERSION,
+        }
+        .to_string();
+        let later = t_epoch(1_000 + 2 * 3_600);
+        let listed = EnvoySessions::listed(store.dir().to_path_buf(), &config);
+
+        let refused = [
+            (
+                "load",
+                store
+                    .load(IDENTITY_A, DEST_A, "thread-one", later)
+                    .map(drop),
+            ),
+            (
+                "save",
+                store.save(IDENTITY_A, DEST_A, "thread-one", exchange(2), later),
+            ),
+            (
+                "append",
+                store.append(IDENTITY_A, DEST_A, "thread-new", exchange(2), later, true),
+            ),
+            (
+                "append_once",
+                store.append_once(IDENTITY_A, DEST_A, "thread-one", user("again"), later),
+            ),
+            ("stats", store.stats().map(drop)),
+            ("remembered", store.remembered().map(drop)),
+            ("prune", store.prune(later).map(drop)),
+            ("delete", store.delete(IDENTITY_A, "thread-one").map(drop)),
+            (
+                "delete_identity",
+                store.delete_identity(IDENTITY_A).map(drop),
+            ),
+            (
+                "remove_if_unused",
+                listed
+                    .remove_if_unused(Some(Duration::from_secs(DAY)), t_epoch(400 * DAY))
+                    .map(drop),
+            ),
+        ];
+        for (op, result) in refused {
+            assert_eq!(
+                result.map_err(|err| err.to_string()),
+                Err(refusal.clone()),
+                "{op}"
+            );
+        }
+        assert_eq!(fs::read_to_string(store.index_path()).unwrap(), planted);
+        for identity in [IDENTITY_A, IDENTITY_B] {
+            assert!(record_path(&store, identity, "thread-one").exists());
+        }
+
+        assert_eq!(store.delete_all().unwrap(), 2);
+        assert_eq!(names_in(store.dir()), ["index.json.lock"]);
+    }
+
+    #[test]
+    fn delete_all_empties_a_store_whose_index_cannot_be_read_unread_and_warns() {
+        install_log_collector();
+        let tmp = TempDir::new("envoy-sessions-delete-all-unread");
+        let store = store(&tmp, &enabled());
+        for identity in [IDENTITY_A, IDENTITY_B] {
+            store
+                .save(
+                    identity,
+                    dest(identity),
+                    "thread-one",
+                    exchange(1),
+                    t_epoch(1_000),
+                )
+                .unwrap();
+        }
+        fs::write(
+            store.dir().join(format!("{}.yaml", "de".repeat(16))),
+            "version: 1\n",
+        )
+        .unwrap();
+        fs::write(store.dir().join("notes.txt"), "keep").unwrap();
+        fs::write(store.index_path(), "not json").unwrap();
+        let cause = store.stats().unwrap_err().to_string();
+
+        assert_eq!(
+            store.delete_all().unwrap(),
+            3,
+            "every record file, the one the index never named included"
+        );
+
+        assert_eq!(names_in(store.dir()), ["index.json.lock", "notes.txt"]);
+        let dir = store.dir().display().to_string();
+        let warned: Vec<String> = warn_snapshot()
+            .into_iter()
+            .filter(|line| line.contains(&dir))
+            .collect();
+        assert_eq!(
+            warned,
+            [format!(
+                "Mesh envoy memory under '{dir}' is being emptied unread; its index could not be read: {}",
+                redact_hashes(&cause)
+            )]
+        );
+    }
+
+    /// The forget of an expired thread an append finds is written at once, so an error
+    /// later in the same append leaves it on disk.
+    #[test]
+    fn an_appends_forget_of_an_expired_thread_stays_when_a_later_step_fails() {
+        let tmp = TempDir::new("envoy-sessions-forget-then-fail");
+        let config = EnvoyMemoryConfig {
+            ttl_hours: 1,
+            ..enabled()
+        };
+        let store = store(&tmp, &config);
+        for (thread, n) in [("thread-one", 1), ("thread-two", 2)] {
+            store
+                .save(IDENTITY_A, DEST_A, thread, exchange(n), t_epoch(1_000))
+                .unwrap();
+        }
+        let stuck = record_path(&store, IDENTITY_A, "thread-two");
+        fs::remove_file(&stuck).unwrap();
+        fs::create_dir(&stuck).unwrap();
+        let late = t_epoch(1_000 + 3_601);
+
+        let err = store
+            .append(IDENTITY_A, DEST_A, "thread-one", exchange(3), late, true)
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, EnvoyMemoryError::Io { path, .. } if *path == stuck),
+            "evicting thread-two fails: {err:?}"
+        );
+        let index = store.read_index().unwrap();
+        let threads: Vec<&str> = index
+            .entries
+            .iter()
+            .map(|entry| entry.thread.as_str())
+            .collect();
+        assert_eq!(threads, ["thread-two"]);
+        assert_eq!(index.store_last_used, Some(rfc3339_utc(late)));
+    }
+
+    type StoreOp = fn(&EnvoySessions);
+
+    /// Runs `op` on another thread while another process holds the index lock, and
+    /// checks that it neither returns nor touches the index until the lock is let go.
+    fn assert_waits_for_the_index_lock(
+        store: &std::sync::Arc<EnvoySessions>,
+        what: &str,
+        op: StoreOp,
+    ) {
+        let before = backdate_index(store);
+        let held = crate::mesh::jsonl::lock_waits::hold_file_lock(&store.index_path());
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn({
+            let store = std::sync::Arc::clone(store);
+            move || {
+                op(&store);
+                done.send(()).unwrap();
+            }
+        });
+        let early = finished.recv_timeout(Duration::from_millis(300));
+        assert!(early.is_err(), "{what} returned while the lock was held");
+        assert_index_untouched(store, &before, what);
+        drop(held);
+        let late = finished.recv_timeout(Duration::from_secs(10));
+        worker.join().unwrap();
+        late.unwrap_or_else(|_| panic!("{what} never returned"));
+    }
+
+    #[test]
+    fn every_operation_waits_for_the_index_lock_before_it_reads_or_writes() {
+        let tmp = TempDir::new("envoy-sessions-every-op-locks");
+        let store = std::sync::Arc::new(store(&tmp, &enabled()));
+        for thread in ["thread-one", "thread-two"] {
+            store
+                .save(IDENTITY_A, DEST_A, thread, exchange(1), t_epoch(1_000))
+                .unwrap();
+        }
+        let ops: [(&str, StoreOp); 9] = [
+            ("load", |store| {
+                store
+                    .load(IDENTITY_A, DEST_A, "thread-one", t_epoch(8_200))
+                    .unwrap()
+                    .unwrap();
+            }),
+            ("save", |store| {
+                store
+                    .save(
+                        IDENTITY_A,
+                        DEST_A,
+                        "thread-three",
+                        exchange(3),
+                        t_epoch(8_300),
+                    )
+                    .unwrap();
+            }),
+            ("append", |store| {
+                store
+                    .append(
+                        IDENTITY_A,
+                        DEST_A,
+                        "thread-three",
+                        exchange(4),
+                        t_epoch(8_400),
+                        false,
+                    )
+                    .unwrap();
+            }),
+            ("stats", |store| {
+                store.stats().unwrap();
+            }),
+            ("remembered", |store| {
+                store.remembered().unwrap();
+            }),
+            ("prune", |store| {
+                store.prune(t_epoch(8_400)).unwrap();
+            }),
+            ("delete", |store| {
+                assert_eq!(store.delete(IDENTITY_A, "thread-three").unwrap(), 1);
+            }),
+            ("remove_if_unused", |store| {
+                let listed = EnvoySessions::listed(store.dir().to_path_buf(), &enabled());
+                assert!(matches!(
+                    listed.remove_if_unused(None, t_epoch(8_400)).unwrap(),
+                    StoreUse::Used
+                ));
+            }),
+            ("delete_all", |store| {
+                assert_eq!(store.delete_all().unwrap(), 2);
+            }),
+        ];
+
+        for (what, op) in ops {
+            assert_waits_for_the_index_lock(&store, what, op);
+        }
+        fs::write(store.index_path(), "not json").unwrap();
+        fs::write(
+            record_path(&store, IDENTITY_A, "thread-one"),
+            "version: 1\n",
+        )
+        .unwrap();
+        assert_waits_for_the_index_lock(&store, "delete_all of an unreadable index", |store| {
+            assert_eq!(store.delete_all().unwrap(), 1);
+        });
+        assert_eq!(names_in(store.dir()), ["index.json.lock"]);
+    }
+
+    #[test]
+    fn remove_if_unused_names_a_stamp_that_does_not_parse_and_a_lock_it_cannot_take() {
+        let tmp = TempDir::new("envoy-sessions-remove-if-unused-errors");
+        let config = enabled();
+        let store = store(&tmp, &config);
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        let mut index: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(store.index_path()).unwrap()).unwrap();
+        index["store_last_used"] = serde_json::json!("not a time");
+        fs::write(store.index_path(), index.to_string()).unwrap();
+        let listed = EnvoySessions::listed(store.dir().to_path_buf(), &config);
+
+        let err = listed
+            .remove_if_unused(Some(Duration::from_secs(DAY)), t_epoch(400 * DAY))
+            .map(drop)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            EnvoyMemoryError::NotARecord {
+                path: store.index_path(),
+                cause: "its store_last_used 'not a time' is not an RFC 3339 time".to_string(),
+            }
+            .to_string()
+        );
+
+        let gone = stores_dir(&tmp.path).join("inst-gone");
+        let err = EnvoySessions::listed(gone.clone(), &config)
+            .remove_if_unused(None, t_epoch(400 * DAY))
+            .map(drop)
+            .unwrap_err();
+        assert!(
+            matches!(&err, EnvoyMemoryError::Lock { path, .. }
+                if *path == gone.join("index.json.lock")),
+            "{err:?}"
+        );
+        assert!(!gone.exists());
+    }
+
+    /// A rewrite of the index writes back the timestamps it did not set as they were
+    /// read, whatever RFC 3339 spelling they have.
+    #[test]
+    fn a_rewrite_keeps_every_timestamp_it_did_not_set_as_written() {
+        let tmp = TempDir::new("envoy-sessions-golden-index");
+        let store = store(&tmp, &enabled());
+        store
+            .save(
+                IDENTITY_A,
+                DEST_A,
+                "thread-one",
+                exchange(1),
+                t_epoch(1_000),
+            )
+            .unwrap();
+        store
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(2),
+                t_epoch(2_000),
+            )
+            .unwrap();
+        plant(
+            &store.index_path(),
+            "\"1970-01-01T00:16:40Z\"",
+            "\"1970-01-01T00:16:40+00:00\"",
+        );
+        plant(
+            &store.index_path(),
+            "\"1970-01-01T00:33:20Z\"",
+            "\"1970-01-01T00:33:20+00:00\"",
+        );
+        let key_a = session_key(IDENTITY_A, DEST_A, "thread-one").unwrap();
+        let key_b = session_key(IDENTITY_B, DEST_B, "thread-one").unwrap();
+
+        assert_eq!(store.delete(IDENTITY_B, "thread-one").unwrap(), 1);
+        assert_eq!(
+            fs::read_to_string(store.index_path()).unwrap(),
+            format!(
+                "{{\"version\":1,\"entries\":[{{\"key\":\"{key_a}\",\"identity\":\"{IDENTITY_A}\",\"destination\":\"{DEST_A}\",\"thread\":\"thread-one\",\"last_used\":\"1970-01-01T00:16:40+00:00\",\"turns\":2,\"bytes\":18}}],\"store_last_used\":\"1970-01-01T00:33:20+00:00\"}}"
+            )
+        );
+
+        store
+            .save(
+                IDENTITY_B,
+                DEST_B,
+                "thread-one",
+                exchange(2),
+                t_epoch(3_000),
+            )
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(store.index_path()).unwrap(),
+            format!(
+                "{{\"version\":1,\"entries\":[{{\"key\":\"{key_b}\",\"identity\":\"{IDENTITY_B}\",\"destination\":\"{DEST_B}\",\"thread\":\"thread-one\",\"last_used\":\"1970-01-01T00:50:00Z\",\"turns\":2,\"bytes\":18}},{{\"key\":\"{key_a}\",\"identity\":\"{IDENTITY_A}\",\"destination\":\"{DEST_A}\",\"thread\":\"thread-one\",\"last_used\":\"1970-01-01T00:16:40+00:00\",\"turns\":2,\"bytes\":18}}],\"store_last_used\":\"1970-01-01T00:50:00Z\"}}"
+            )
+        );
     }
 }

@@ -134,6 +134,7 @@ impl MeshSnapshot {
 mod tests {
     use super::*;
     use crate::mesh::test_support::{TempDir, snapshot_fixture};
+    use crate::source_scan;
     use std::fs;
 
     fn write(path: &Path, text: &str) {
@@ -290,19 +291,18 @@ mod tests {
 
     #[test]
     fn snapshot_holds_only_owned_data() {
-        let source = include_str!("snapshot.rs");
-        let start = source.find("pub(crate) struct MeshSnapshot {").unwrap();
-        let body = &source[start..];
-        let body = &body[..body.find('}').unwrap()];
-        // Assembled at runtime so this test's own text does not match the probes.
-        let needles = [
-            ["Mu", "tex"].concat(),
-            ["Rw", "Lock"].concat(),
-            ["Arc", "<"].concat(),
-            ["Ce", "ll"].concat(),
-            ["&", "'"].concat(),
-        ];
-        for needle in &needles {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let production = source_scan::module_text(&mesh, "snapshot");
+        let header = "pub(crate) struct MeshSnapshot {";
+        let open = production.find(header).expect("MeshSnapshot is defined") + header.len() - 1;
+        let body = source_scan::braced_body(&production, open).expect("the struct body closes");
+        assert!(
+            body.contains("captured_at"),
+            "the scan does not reach the MeshSnapshot fields"
+        );
+        for needle in ["Mutex", "RwLock", "Arc<", "Cell", "&'"] {
             assert!(
                 !body.contains(needle),
                 "MeshSnapshot must not contain {needle}"

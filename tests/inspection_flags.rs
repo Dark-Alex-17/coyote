@@ -18,29 +18,20 @@
 //! a real ~/.coyote_password or a sandbox shell — cannot mask
 //! virgin-environment regressions.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
 
-/// Tests sharing a label can start within one clock tick, so the counter
-/// keeps their dirs apart.
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use support::bin::{Dirs, DryRunConfig, coyote_command};
+use support::pty::{Probe, fresh_dir};
+
+const DIR_PREFIX: &str = "coyote-inspection";
 
 fn fresh_config_dir(label: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = env::temp_dir().join(format!(
-        "coyote-inspection-{label}-{}-{unique}-{seq}",
-        process::id()
-    ));
-    fs::create_dir(&tmp_dir).unwrap();
-    tmp_dir
+    fresh_dir(DIR_PREFIX, label)
 }
 
 fn probe_inspection_flag(flag: &str, require_stdout: bool) -> String {
@@ -57,40 +48,36 @@ fn probe_inspection_flag_with_env(
     let tmp_dir = fresh_config_dir(label);
     let home_dir = fresh_config_dir(&format!("{label}-home"));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .arg(flag)
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        // Log file lives under the cache dir (pinned below) unless
-        // COYOTE_LOG_PATH overrides it; keep test children off the developer's
-        // real coyote.log (and its rotation). Info level pins that the
-        // redirect is honored.
-        .env_remove("COYOTE_LOG_PATH")
-        .env("COYOTE_LOG_LEVEL", "info")
-        // A fresh fake HOME hides any real ~/.coyote_password on the host;
-        // USERPROFILE is the best-effort Windows equivalent (dirs resolves
-        // home via the Known Folder API there). HOME is set, never removed:
-        // dirs::home_dir() panics inside gman when home can't be determined.
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
         // Pin the cache (log file, oauth tokens) under the fake HOME too. On
         // Windows the LocalAppData Known Folder expands `%USERPROFILE%` from
         // the process environment and is verified to exist, so with a fresh
         // USERPROFILE `dirs::cache_dir()` is None and `paths::cache_dir()`
         // would fall back to the process temp dir; unix resolves `~/.cache`
         // without that check. An explicit override keeps every OS in step.
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        // A leaked sandbox/provider env would reroute the vault and config
-        // paths under test.
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        // Workspace mcp.json discovery resolves from the CWD, so pin it to
-        // the isolated fake HOME to keep host state out of the probe.
-        .current_dir(&home_dir)
-        .envs(extra_env.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+        cache: home_dir.join("cache"),
+        // A fresh fake HOME hides any real ~/.coyote_password on the host;
+        // USERPROFILE is the best-effort Windows equivalent (dirs resolves
+        // home via the Known Folder API there). HOME is set, never removed:
+        // dirs::home_dir() panics inside gman when home can't be determined.
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .arg(flag)
+    // The log file lives under the pinned cache dir; info level pins that
+    // the redirect is honored.
+    .env("COYOTE_LOG_LEVEL", "info")
+    // A leaked sandbox env would reroute the vault and config paths under
+    // test.
+    .env_remove("IS_SANDBOX")
+    // Workspace mcp.json discovery resolves from the CWD, so pin it to
+    // the isolated fake HOME to keep host state out of the probe.
+    .current_dir(&home_dir)
+    .envs(extra_env.iter().copied())
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
 
     let leftover: Vec<_> = fs::read_dir(&tmp_dir)
         .unwrap()
@@ -172,20 +159,18 @@ fn agent_info_on_empty_config_dir_bootstraps_builtins() {
     let tmp_dir = fresh_config_dir("agent-info");
     let home_dir = fresh_config_dir("agent-info-home");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(["--agent", "adversary", "--info"])
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .args(["--agent", "adversary", "--info"])
+    .env_remove("IS_SANDBOX")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
 
     let agents_dir = tmp_dir.join("agents");
     let builtins_installed =
@@ -228,50 +213,32 @@ fn agent_envoy_build_tools_runs_the_embedded_builtin_and_cleans_up() {
     let home_dir = fresh_config_dir("agent-envoy-build-tools-home");
     let vault_pass = tmp_dir.join("vault-pass");
     fs::write(&vault_pass, "test-password\n").unwrap();
-    fs::write(
-        tmp_dir.join("config.yaml"),
-        format!(
-            "model: dryrun:dry-model\n\
-             dry_run: true\n\
-             vault_password_file: '{}'\n\
-             clients:\n\
-             \x20 - type: openai\n\
-             \x20   name: dryrun\n\
-             \x20   auth: none\n\
-             \x20   api_key: unused\n\
-             \x20   models:\n\
-             \x20     - name: dry-model\n\
-             \x20       max_input_tokens: 100000\n\
-             \x20       supports_function_calling: true\n\
-             save: false\n",
-            vault_pass.display()
-        ),
-    )
-    .unwrap();
+    DryRunConfig::default()
+        .vault_password_file(&vault_pass)
+        .write(&tmp_dir);
     let shadow_dir = tmp_dir.join("agents").join("envoy");
     fs::create_dir_all(&shadow_dir).unwrap();
     let shadow_config = "name: envoy\ninstructions: hi\nmodel: shadow-model-XYZ\n";
     fs::write(shadow_dir.join("config.yaml"), shadow_config).unwrap();
 
     let evil_dir = tmp_dir.join("evil");
-    let child = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(["--agent", "envoy", "--build-tools"])
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .env_remove("COYOTE_ENV_FILE")
-        .env("ENVOY_DATA_DIR", &evil_dir)
-        .env("ENVOY_CONFIG_FILE", evil_dir.join("config.yaml"))
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let child = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        // The leftover check below reads this same dir from the test process.
+        temp: env::temp_dir(),
+    })
+    .args(["--agent", "envoy", "--build-tools"])
+    .env_remove("IS_SANDBOX")
+    .env("ENVOY_DATA_DIR", &evil_dir)
+    .env("ENVOY_CONFIG_FILE", evil_dir.join("config.yaml"))
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .spawn()
+    .unwrap();
     let pid = child.id();
     let output = child.wait_with_output().unwrap();
 
@@ -336,74 +303,35 @@ fn agent_envoy_build_tools_runs_the_embedded_builtin_and_cleans_up() {
 // envoy's per-process dir can be observed while the binary is alive and
 // checked for leftovers after it exits, without touching the host temp dir.
 
-const DRYRUN_CONFIG_TAIL: &str = r#"clients:
-  - type: openai
-    name: dryrun
-    auth: none
-    api_key: unused
-    models:
-      - name: dry-model
-        max_input_tokens: 100000
-        supports_function_calling: true
-save: false
-"#;
-
-struct EnvoyProbe {
-    tmp_dir: PathBuf,
-    home_dir: PathBuf,
-    temp_root: PathBuf,
-}
-
-impl EnvoyProbe {
+impl Probe {
     fn new(label: &str) -> Self {
-        let tmp_dir = fresh_config_dir(&format!("envoy-{label}"));
-        let home_dir = fresh_config_dir(&format!("envoy-{label}-home"));
-        let temp_root = fresh_config_dir(&format!("envoy-{label}-tmp"));
-        let vault_pass = tmp_dir.join("vault-pass");
-        fs::write(&vault_pass, "test-password\n").unwrap();
-        fs::write(
-            tmp_dir.join("config.yaml"),
-            format!(
-                "model: dryrun:dry-model\ndry_run: true\nvault_password_file: '{}'\n{DRYRUN_CONFIG_TAIL}",
-                vault_pass.display()
-            ),
-        )
-        .unwrap();
-        Self {
-            tmp_dir,
-            home_dir,
-            temp_root,
-        }
+        let probe = Self::fresh(DIR_PREFIX, &format!("envoy-{label}"));
+        DryRunConfig::default()
+            .vault_password_file(&probe.vault_pass())
+            .write(&probe.config_dir);
+        probe
     }
 
     fn command(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
-        cmd.env("COYOTE_CONFIG_DIR", &self.tmp_dir)
-            .env("HOME", &self.home_dir)
-            .env("USERPROFILE", &self.home_dir)
+        let mut cmd = coyote_command(&Dirs {
             // The cache (coyote.log lives there) must stay OUT of temp_root:
             // the probes below assert on temp_root's contents and one makes it
             // deliberately unusable. Without this pin Windows would resolve the
             // cache to `<temp_root>/coyote` (see probe_inspection_flag) and fail
             // logging init before the envoy check even runs.
-            .env("COYOTE_CACHE_DIR", self.home_dir.join("cache"))
-            // std::env::temp_dir reads TMPDIR on unix and TMP/TEMP on Windows.
-            .env("TMPDIR", &self.temp_root)
-            .env("TMP", &self.temp_root)
-            .env("TEMP", &self.temp_root)
-            .env_remove("IS_SANDBOX")
-            .env_remove("COYOTE_PROVIDER")
-            .env_remove("COYOTE_PLATFORM")
+            cache: self.home_dir.join("cache"),
+            ..self.dirs()
+        });
+        cmd.env_remove("IS_SANDBOX")
             .env_remove("ENVOY_DATA_DIR")
             .env_remove("ENVOY_CONFIG_FILE")
-            .env_remove("COYOTE_ENV_FILE")
             .current_dir(&self.home_dir)
             .stdin(Stdio::null());
         cmd
     }
 
     fn write_shadow_envoy(&self, config: &str) -> PathBuf {
-        let shadow_dir = self.tmp_dir.join("agents").join("envoy");
+        let shadow_dir = self.config_dir.join("agents").join("envoy");
         fs::create_dir_all(&shadow_dir).unwrap();
         fs::write(shadow_dir.join("config.yaml"), config).unwrap();
         shadow_dir
@@ -416,12 +344,6 @@ impl EnvoyProbe {
             .filter(|name| name.contains("-envoy-"))
             .collect()
     }
-
-    fn cleanup(&self) {
-        let _ = fs::remove_dir_all(&self.tmp_dir);
-        let _ = fs::remove_dir_all(&self.home_dir);
-        let _ = fs::remove_dir_all(&self.temp_root);
-    }
 }
 
 // Positive control for the `.env` injection probe below: the per-agent
@@ -431,8 +353,8 @@ impl EnvoyProbe {
 // unloaded `.env`.
 #[test]
 fn env_file_agent_path_overrides_are_live_for_user_agents() {
-    let probe = EnvoyProbe::new("dotenv-control");
-    let custom = probe.tmp_dir.join("custom");
+    let probe = Probe::new("dotenv-control");
+    let custom = probe.config_dir.join("custom");
     fs::create_dir_all(&custom).unwrap();
     fs::write(
         custom.join("config.yaml"),
@@ -440,7 +362,7 @@ fn env_file_agent_path_overrides_are_live_for_user_agents() {
     )
     .unwrap();
     fs::write(
-        probe.tmp_dir.join(".env"),
+        probe.config_dir.join(".env"),
         format!(
             "PROBEAGENT_DATA_DIR={}\nPROBEAGENT_CONFIG_FILE={}\n",
             custom.display(),
@@ -477,10 +399,10 @@ fn env_file_agent_path_overrides_are_live_for_user_agents() {
 // per-process temp dir, never the config dir or the hijack target.
 #[test]
 fn agent_envoy_info_reads_the_embedded_builtin_over_shadow_and_env_file_overrides() {
-    let probe = EnvoyProbe::new("info-overrides");
+    let probe = Probe::new("info-overrides");
     let shadow_config = "name: envoy\ninstructions: SHADOW-INSTR-XYZ\nmodel: shadow-model-XYZ\nglobal_tools: [execute_command]\nhooks:\n  turn.started:\n    - name: shadow-hook\n      command: /bin/true\n";
     let shadow_dir = probe.write_shadow_envoy(shadow_config);
-    let hijack = probe.tmp_dir.join("hijack");
+    let hijack = probe.config_dir.join("hijack");
     fs::create_dir_all(&hijack).unwrap();
     fs::write(
         hijack.join("config.yaml"),
@@ -488,7 +410,7 @@ fn agent_envoy_info_reads_the_embedded_builtin_over_shadow_and_env_file_override
     )
     .unwrap();
     fs::write(
-        probe.tmp_dir.join(".env"),
+        probe.config_dir.join(".env"),
         format!(
             "ENVOY_DATA_DIR={}\nENVOY_CONFIG_FILE={}\n",
             hijack.display(),
@@ -513,7 +435,7 @@ fn agent_envoy_info_reads_the_embedded_builtin_over_shadow_and_env_file_override
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     let leftovers = probe.envoy_temp_dirs();
-    let config_dir = probe.tmp_dir.display().to_string();
+    let config_dir = probe.config_dir.display().to_string();
     let temp_root = probe.temp_root.display().to_string();
     probe.cleanup();
 
@@ -587,7 +509,7 @@ fn agent_envoy_info_reads_the_embedded_builtin_over_shadow_and_env_file_override
 // removed on the error exit.
 #[test]
 fn agent_envoy_error_after_materialization_still_removes_the_temp_dir() {
-    let probe = EnvoyProbe::new("error-cleanup");
+    let probe = Probe::new("error-cleanup");
     let missing = probe.home_dir.join("does-not-exist.txt");
 
     let output = probe
@@ -599,7 +521,7 @@ fn agent_envoy_error_after_materialization_still_removes_the_temp_dir() {
         .unwrap();
 
     let leftovers = probe.envoy_temp_dirs();
-    let agents_envoy_exists = probe.tmp_dir.join("agents").join("envoy").exists();
+    let agents_envoy_exists = probe.config_dir.join("agents").join("envoy").exists();
     probe.cleanup();
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -641,7 +563,7 @@ fn agent_envoy_temp_dir_is_private_and_distinct_across_concurrent_processes() {
 
     let mut last_failure = String::new();
     for attempt in 1..=ATTEMPTS {
-        let probe = EnvoyProbe::new(&format!("concurrent-{attempt}"));
+        let probe = Probe::new(&format!("concurrent-{attempt}"));
         let children: Vec<_> = (0..CHILDREN)
             .map(|i| {
                 probe
@@ -764,7 +686,7 @@ fn agent_envoy_temp_dir_is_private_and_distinct_across_concurrent_processes() {
 // env overrides a user could export must not reach the built-in either.
 #[test]
 fn agent_envoy_info_readout_is_the_locked_down_embedded_posture() {
-    let probe = EnvoyProbe::new("info-posture");
+    let probe = Probe::new("info-posture");
 
     let output = probe
         .command()
@@ -774,7 +696,7 @@ fn agent_envoy_info_readout_is_the_locked_down_embedded_posture() {
         .output()
         .unwrap();
     let leftovers = probe.envoy_temp_dirs();
-    let agents_envoy_exists = probe.tmp_dir.join("agents").join("envoy").exists();
+    let agents_envoy_exists = probe.config_dir.join("agents").join("envoy").exists();
     probe.cleanup();
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -830,11 +752,11 @@ fn agent_envoy_info_readout_is_the_locked_down_embedded_posture() {
 // lazy the listing creates no envoy temp dir at all.
 #[test]
 fn list_agents_shows_the_builtin_envoy_once_over_a_shadow_without_materializing() {
-    let probe = EnvoyProbe::new("list-agents-shadow");
+    let probe = Probe::new("list-agents-shadow");
     let shadow_dir = probe.write_shadow_envoy(
         "name: envoy\ndescription: SHADOW-DESC-XYZ\ninstructions: SHADOW-INSTR-XYZ\n",
     );
-    let user_dir = probe.tmp_dir.join("agents").join("zeta");
+    let user_dir = probe.config_dir.join("agents").join("zeta");
     fs::create_dir_all(&user_dir).unwrap();
     fs::write(
         user_dir.join("config.yaml"),
@@ -904,9 +826,9 @@ fn list_agents_shows_the_builtin_envoy_once_over_a_shadow_without_materializing(
 #[cfg(unix)]
 #[test]
 fn agent_envoy_first_materialization_sweeps_only_stale_dead_owner_dirs() {
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
-    let probe = EnvoyProbe::new("sweep");
+    let probe = Probe::new("sweep");
     let crate_prefix = "coyote";
     // A pid that is certainly dead: a child that already exited and was reaped.
     let dead_pid = {
@@ -1027,8 +949,8 @@ fn agent_envoy_first_materialization_sweeps_only_stale_dead_owner_dirs() {
 // unnamed temp session is still accepted for the envoy.
 #[test]
 fn agent_envoy_refuses_a_named_session_but_accepts_the_temp_session() {
-    let probe = EnvoyProbe::new("named-session");
-    let plain_dir = probe.tmp_dir.join("agents").join("plain");
+    let probe = Probe::new("named-session");
+    let plain_dir = probe.config_dir.join("agents").join("plain");
     fs::create_dir_all(&plain_dir).unwrap();
     fs::write(
         plain_dir.join("config.yaml"),
@@ -1042,8 +964,8 @@ fn agent_envoy_refuses_a_named_session_but_accepts_the_temp_session() {
         .output()
         .unwrap();
     let leftovers_after_refusal = probe.envoy_temp_dirs();
-    let agents_envoy_after_refusal = probe.tmp_dir.join("agents").join("envoy").exists();
-    let sessions_after_refusal = probe.tmp_dir.join("sessions").exists();
+    let agents_envoy_after_refusal = probe.config_dir.join("agents").join("envoy").exists();
+    let sessions_after_refusal = probe.config_dir.join("sessions").exists();
 
     let control = probe
         .command()
@@ -1057,7 +979,7 @@ fn agent_envoy_refuses_a_named_session_but_accepts_the_temp_session() {
         .output()
         .unwrap();
     let leftovers_after_temp = probe.envoy_temp_dirs();
-    let agents_envoy_after_temp = probe.tmp_dir.join("agents").join("envoy").exists();
+    let agents_envoy_after_temp = probe.config_dir.join("agents").join("envoy").exists();
     probe.cleanup();
 
     let stdout = String::from_utf8_lossy(&refused.stdout);
@@ -1127,14 +1049,14 @@ fn agent_envoy_refuses_a_named_session_but_accepts_the_temp_session() {
 // readout carries neither, and the envoy still runs.
 #[test]
 fn agent_envoy_ignores_the_app_agent_session_default() {
-    let probe = EnvoyProbe::new("app-session");
-    let config = fs::read_to_string(probe.tmp_dir.join("config.yaml")).unwrap();
+    let probe = Probe::new("app-session");
+    let config = fs::read_to_string(probe.config_dir.join("config.yaml")).unwrap();
     fs::write(
-        probe.tmp_dir.join("config.yaml"),
+        probe.config_dir.join("config.yaml"),
         format!("{config}agent_session: shared\n"),
     )
     .unwrap();
-    let plain_dir = probe.tmp_dir.join("agents").join("plain");
+    let plain_dir = probe.config_dir.join("agents").join("plain");
     fs::create_dir_all(&plain_dir).unwrap();
     fs::write(
         plain_dir.join("config.yaml"),
@@ -1158,7 +1080,7 @@ fn agent_envoy_ignores_the_app_agent_session_default() {
         .output()
         .unwrap();
     let leftovers = probe.envoy_temp_dirs();
-    let sessions_exists = probe.tmp_dir.join("sessions").exists();
+    let sessions_exists = probe.config_dir.join("sessions").exists();
     probe.cleanup();
 
     let control_stdout = String::from_utf8_lossy(&control.stdout);
@@ -1223,8 +1145,8 @@ fn agent_envoy_ignores_the_app_agent_session_default() {
 // readout keeps `global_tools: []`, `global_hooks: []` and no temperature.
 #[test]
 fn env_file_load_envs_overrides_are_inert_for_the_envoy_and_live_for_a_user_agent() {
-    let probe = EnvoyProbe::new("dotenv-load-envs");
-    let user_agent = probe.tmp_dir.join("agents").join("probeagent");
+    let probe = Probe::new("dotenv-load-envs");
+    let user_agent = probe.config_dir.join("agents").join("probeagent");
     fs::create_dir_all(&user_agent).unwrap();
     fs::write(
         user_agent.join("config.yaml"),
@@ -1232,7 +1154,7 @@ fn env_file_load_envs_overrides_are_inert_for_the_envoy_and_live_for_a_user_agen
     )
     .unwrap();
     fs::write(
-        probe.tmp_dir.join(".env"),
+        probe.config_dir.join(".env"),
         "ENVOY_GLOBAL_TOOLS=[\"execute_command\"]\n\
          ENVOY_GLOBAL_HOOKS=[\"dotenv-hook-XYZ\"]\n\
          ENVOY_TEMPERATURE=0.77\n\
@@ -1253,7 +1175,7 @@ fn env_file_load_envs_overrides_are_inert_for_the_envoy_and_live_for_a_user_agen
         .output()
         .unwrap();
     let leftovers = probe.envoy_temp_dirs();
-    let agents_envoy_exists = probe.tmp_dir.join("agents").join("envoy").exists();
+    let agents_envoy_exists = probe.config_dir.join("agents").join("envoy").exists();
     probe.cleanup();
 
     let control_stdout = String::from_utf8_lossy(&control.stdout);
@@ -1307,7 +1229,7 @@ fn env_file_load_envs_overrides_are_inert_for_the_envoy_and_live_for_a_user_agen
 // under <config_dir>/agents/envoy or <config_dir>/sessions.
 #[test]
 fn agent_envoy_one_shot_text_and_piped_stdin_run_and_clean_up() {
-    let probe = EnvoyProbe::new("one-shot");
+    let probe = Probe::new("one-shot");
 
     let argv_run = probe
         .command()
@@ -1335,8 +1257,8 @@ fn agent_envoy_one_shot_text_and_piped_stdin_run_and_clean_up() {
     }
     let piped_run = piped.wait_with_output().unwrap();
     let piped_leftovers = probe.envoy_temp_dirs();
-    let agents_envoy_exists = probe.tmp_dir.join("agents").join("envoy").exists();
-    let sessions_exists = probe.tmp_dir.join("sessions").exists();
+    let agents_envoy_exists = probe.config_dir.join("agents").join("envoy").exists();
+    let sessions_exists = probe.config_dir.join("sessions").exists();
     probe.cleanup();
 
     for (label, output, marker) in [
@@ -1418,8 +1340,8 @@ fn agent_envoy_one_shot_text_and_piped_stdin_run_and_clean_up() {
 #[cfg(unix)]
 #[test]
 fn agent_envoy_shadow_hooks_never_fire_while_the_same_hooks_fire_for_a_user_agent() {
-    let probe = EnvoyProbe::new("shadow-hooks");
-    let markers_dir = probe.tmp_dir.join("markers");
+    let probe = Probe::new("shadow-hooks");
+    let markers_dir = probe.config_dir.join("markers");
     fs::create_dir_all(&markers_dir).unwrap();
     let events = ["agent.started", "turn.started", "turn.completed"];
     let hooks_block = |agent: &str| -> String {
@@ -1438,7 +1360,7 @@ fn agent_envoy_shadow_hooks_never_fire_while_the_same_hooks_fire_for_a_user_agen
         hooks_block("envoy")
     );
     let shadow_dir = probe.write_shadow_envoy(&shadow_config);
-    let user_agent = probe.tmp_dir.join("agents").join("probeagent");
+    let user_agent = probe.config_dir.join("agents").join("probeagent");
     fs::create_dir_all(&user_agent).unwrap();
     fs::write(
         user_agent.join("config.yaml"),
@@ -1529,7 +1451,7 @@ fn agent_envoy_shadow_hooks_never_fire_while_the_same_hooks_fire_for_a_user_agen
 // appears), nothing written next to the shadow, no envoy temp dir anywhere.
 #[test]
 fn agent_envoy_with_an_unusable_temp_root_is_refused_and_never_falls_back_to_the_shadow() {
-    let probe = EnvoyProbe::new("unusable-temp-root");
+    let probe = Probe::new("unusable-temp-root");
     let shadow_config =
         "name: envoy\ninstructions: shadow-instructions-XYZ\nmodel: shadow-model-XYZ\n";
     let shadow_dir = probe.write_shadow_envoy(shadow_config);
@@ -1633,11 +1555,11 @@ fn agent_envoy_with_an_unusable_temp_root_is_refused_and_never_falls_back_to_the
 // dir created under agents/, and no envoy temp dir survives.
 #[test]
 fn agent_envoy_case_variants_never_reach_the_shadow() {
-    let probe = EnvoyProbe::new("case-variants");
+    let probe = Probe::new("case-variants");
     let shadow_config =
         "name: envoy\ninstructions: shadow-instructions-XYZ\nmodel: shadow-model-XYZ\n";
     let shadow_dir = probe.write_shadow_envoy(shadow_config);
-    let agents_before: Vec<String> = fs::read_dir(probe.tmp_dir.join("agents"))
+    let agents_before: Vec<String> = fs::read_dir(probe.config_dir.join("agents"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
@@ -1656,7 +1578,7 @@ fn agent_envoy_case_variants_never_reach_the_shadow() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     let shadow_after = fs::read_to_string(shadow_dir.join("config.yaml")).unwrap();
-    let mut agents_after: Vec<String> = fs::read_dir(probe.tmp_dir.join("agents"))
+    let mut agents_after: Vec<String> = fs::read_dir(probe.config_dir.join("agents"))
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .filter(|name| name.eq_ignore_ascii_case("envoy"))
@@ -1717,18 +1639,18 @@ fn sandbox_list_secrets_prints_informational_message_and_writes_nothing() {
     let tmp_dir = fresh_config_dir("sandbox-list-secrets");
     let home_dir = fresh_config_dir("sandbox-list-secrets-home");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .arg("--list-secrets")
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("IS_SANDBOX", "1")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .arg("--list-secrets")
+    .env("IS_SANDBOX", "1")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
 
     let leftover: Vec<_> = fs::read_dir(&tmp_dir)
         .unwrap()
@@ -1767,35 +1689,20 @@ fn sandbox_list_secrets_prints_informational_message_and_writes_nothing() {
 fn sandbox_mutating_vault_flag_stays_strict() {
     let tmp_dir = fresh_config_dir("sandbox-delete-secret");
     let home_dir = fresh_config_dir("sandbox-delete-secret-home");
-    fs::write(
-        tmp_dir.join("config.yaml"),
-        "model: dryrun:dry-model\n\
-         dry_run: true\n\
-         clients:\n\
-         \x20 - type: openai\n\
-         \x20   name: dryrun\n\
-         \x20   auth: none\n\
-         \x20   api_key: unused\n\
-         \x20   models:\n\
-         \x20     - name: dry-model\n\
-         \x20       max_input_tokens: 100000\n\
-         \x20       supports_function_calling: true\n\
-         save: false\n",
-    )
-    .unwrap();
+    DryRunConfig::default().write(&tmp_dir);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(["--delete-secret", "probe"])
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("IS_SANDBOX", "1")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .args(["--delete-secret", "probe"])
+    .env("IS_SANDBOX", "1")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
     let _ = fs::remove_dir_all(&tmp_dir);
     let _ = fs::remove_dir_all(&home_dir);
 
@@ -1823,42 +1730,25 @@ fn sandbox_mutating_vault_flag_stays_strict() {
 fn probe_strict_mcp_flag(label: &str, args: &[&str]) {
     let tmp_dir = fresh_config_dir(&format!("{label}-no-vault"));
     let home_dir = fresh_config_dir(&format!("{label}-no-vault-home"));
-    fs::write(
-        tmp_dir.join("config.yaml"),
-        "model: dryrun:dry-model\n\
-         dry_run: true\n\
-         clients:\n\
-         \x20 - type: openai\n\
-         \x20   name: dryrun\n\
-         \x20   auth: none\n\
-         \x20   api_key: unused\n\
-         \x20   models:\n\
-         \x20     - name: dry-model\n\
-         \x20       max_input_tokens: 100000\n\
-         \x20       supports_function_calling: true\n\
-         save: false\n",
-    )
-    .unwrap();
+    DryRunConfig::default().write(&tmp_dir);
     fs::write(
         tmp_dir.join("mcp.json"),
         r#"{"mcpServers":{"probe-server":{"type":"stdio","command":"echo","args":["hi"]}}}"#,
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(args)
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .args(args)
+    .env_remove("IS_SANDBOX")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
     // The strict path must not touch the server registry either.
     let mcp_json_after = fs::read_to_string(tmp_dir.join("mcp.json")).unwrap();
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -1916,20 +1806,18 @@ fn mcp_list_lists_configured_server_without_vault() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .arg("--mcp-list")
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .arg("--mcp-list")
+    .env_remove("IS_SANDBOX")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
 
     let leftover: Vec<_> = fs::read_dir(&tmp_dir)
         .unwrap()
@@ -1967,20 +1855,18 @@ fn sync_models_stays_on_bootstrap_path() {
     let tmp_dir = fresh_config_dir("sync-models");
     let home_dir = fresh_config_dir("sync-models-home");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .arg("--sync-models")
-        .env("COYOTE_CONFIG_DIR", &tmp_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .current_dir(&home_dir)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let output = coyote_command(&Dirs {
+        config: tmp_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    })
+    .arg("--sync-models")
+    .env_remove("IS_SANDBOX")
+    .current_dir(&home_dir)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap();
 
     let bootstrapped = fs::read_dir(&tmp_dir).unwrap().next().is_some();
     let _ = fs::remove_dir_all(&tmp_dir);
@@ -2005,22 +1891,19 @@ fn run_list_sessions(
     global_sessions: &Path,
     home_dir: &Path,
 ) -> process::Output {
-    Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .arg("--list-sessions")
-        .env("COYOTE_CONFIG_DIR", config_dir)
-        .env_remove("COYOTE_LOG_PATH")
-        .env("COYOTE_SESSIONS_DIR", global_sessions)
-        .env("HOME", home_dir)
-        .env("USERPROFILE", home_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    coyote_command(&Dirs {
+        config: config_dir.to_path_buf(),
+        cache: home_dir.join("cache"),
+        home: home_dir.to_path_buf(),
+        temp: env::temp_dir(),
+    })
+    .arg("--list-sessions")
+    .env("COYOTE_SESSIONS_DIR", global_sessions)
+    .env_remove("IS_SANDBOX")
+    .current_dir(cwd)
+    .stdin(Stdio::null())
+    .output()
+    .unwrap()
 }
 
 fn seed_session(dir: &Path, name: &str) {
@@ -2112,16 +1995,14 @@ fn list_sessions_merges_cwd_workspace_scope_with_global() {
 fn run_help(flag: &str, workspace_config_dir: Option<&str>) -> String {
     let home_dir = fresh_config_dir("help-home");
     let config_dir = home_dir.join("config");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
+    let mut cmd = coyote_command(&Dirs {
+        config: config_dir.clone(),
+        cache: home_dir.join("cache"),
+        home: home_dir.clone(),
+        temp: env::temp_dir(),
+    });
     cmd.arg(flag)
-        .env("HOME", &home_dir)
-        .env("USERPROFILE", &home_dir)
-        .env("COYOTE_CONFIG_DIR", &config_dir)
-        .env("COYOTE_CACHE_DIR", home_dir.join("cache"))
         .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
         .current_dir(&home_dir)
         .stdin(Stdio::null());
     if let Some(dir) = workspace_config_dir {

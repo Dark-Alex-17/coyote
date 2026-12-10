@@ -491,7 +491,7 @@ fn a_lost_task_lets_go_of_the_mesh() {
         .expect("exit_leaving_the_task_behind");
     let exit_end = exit_leaving
         + code[exit_leaving..]
-            .find("std::process::exit(0)")
+            .find("crate::config::envoy::exit_process(0)")
             .expect("exit_leaving_the_task_behind's exit");
     let exit_body = &code[exit_leaving..exit_end];
     let call = ["mesh.leave_", "behind();"].concat();

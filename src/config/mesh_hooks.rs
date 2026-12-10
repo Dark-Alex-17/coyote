@@ -51,7 +51,6 @@ impl MeshHookSink for MeshHookBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::hooks::{HookDef, HooksMap, test_sink};
     use crate::mesh::MeshSlot;
     use crate::mesh::test_support::snapshot_fixture;
@@ -69,13 +68,7 @@ mod tests {
     }
 
     fn app_with_hooks(hooks: HooksMap) -> Arc<AppState> {
-        Arc::new(AppState {
-            config: Arc::new(AppConfig {
-                hooks,
-                ..AppConfig::default()
-            }),
-            ..AppState::test_default()
-        })
+        AppState::test_with(|config| config.hooks = hooks)
     }
 
     fn started_extras() -> Vec<(&'static str, String)> {
