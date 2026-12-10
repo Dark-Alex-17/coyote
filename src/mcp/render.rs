@@ -2,19 +2,14 @@
 //! paging, grep-style pattern filtering, and spill-to-disk for binary blobs.
 
 use crate::config::paths;
+use crate::utils::spill::{SPILL_DIR_MAX_BYTES, enforce_spill_bound, sha256_hex, write_spill_file};
 use base64::engine::general_purpose::STANDARD;
 use base64::read::DecoderReader;
 use fancy_regex::Regex;
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::error::Error;
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
-#[cfg(unix)]
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::SystemTime;
 use std::{fmt, io};
 
 /// Default page size when the caller does not specify `max_bytes`.
@@ -23,8 +18,6 @@ pub const DEFAULT_TEXT_MAX_BYTES: usize = 51_200;
 pub const TEXT_MAX_BYTES_CLAMP: usize = 204_800;
 /// Maximum decoded size of a base64 blob before rendering is refused.
 pub const BLOB_DECODE_CEILING_BYTES: usize = 50 * 1024 * 1024;
-/// Total size bound for the spill tree; oldest files are evicted beyond it.
-pub const SPILL_DIR_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Byte bound on server-supplied metadata strings (uri, mime type) copied into output.
 pub const METADATA_MAX_BYTES: usize = 4096;
 
@@ -178,34 +171,13 @@ pub fn render_blob_at(
         Ok(text) => return Ok(RenderedBlob::Text(text)),
         Err(error) => error.into_bytes(),
     };
-    let sha256 = format!("{:x}", Sha256::digest(&decoded));
-    let dir = spill_base.join(sanitize_server(server));
-    fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{sha256}.{}", extension_for_mime(claimed_mime)));
-
-    // Writes land in a temp file and are renamed into place, so a visible
-    // file at the final path is always complete and the dedup check below is
-    // race-safe across processes (same sha means same content).
-    if !path.exists() {
-        static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
-        let temp = dir.join(format!(
-            "{sha256}.tmp-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let written = options
-            .open(&temp)
-            .and_then(|mut file| file.write_all(&decoded))
-            .and_then(|()| fs::rename(&temp, &path));
-        if let Err(error) = written {
-            let _ = fs::remove_file(&temp);
-            return Err(RenderError::Io(error));
-        }
-    }
+    let sha256 = sha256_hex(&decoded);
+    let path = write_spill_file(
+        &spill_base.join(sanitize_server(server)),
+        &sha256,
+        extension_for_mime(claimed_mime),
+        &decoded,
+    )?;
     enforce_spill_bound(spill_base, SPILL_DIR_MAX_BYTES, &path);
 
     Ok(RenderedBlob::Spilled(SpillMetadata {
@@ -366,77 +338,19 @@ fn is_windows_reserved(stem: &str) -> bool {
             && matches!(lower.as_bytes()[3], b'1'..=b'9'))
 }
 
-struct SpillEntry {
-    path: PathBuf,
-    size: u64,
-    modified: SystemTime,
-}
-
-fn enforce_spill_bound(base: &Path, max_total: u64, protect: &Path) {
-    let mut entries = Vec::new();
-    collect_spill_files(base, &mut entries);
-    evict_oldest(entries, max_total, protect);
-}
-
-/// Best-effort eviction: the spill dir is shared across processes, so a file
-/// vanishing underneath us (`NotFound`) is expected and never fails the spill.
-fn evict_oldest(mut entries: Vec<SpillEntry>, max_total: u64, protect: &Path) {
-    let mut total: u64 = entries.iter().map(|entry| entry.size).sum();
-    if total <= max_total {
-        return;
-    }
-    entries.sort_by_key(|entry| entry.modified);
-    for entry in &entries {
-        if total <= max_total {
-            break;
-        }
-
-        // Filenames are content-hashed, so name equality is sufficient and
-        // survives filesystems that normalize directory names (case folding,
-        // trailing-dot stripping) where a full-path comparison would miss.
-        if entry.path.file_name() == protect.file_name() {
-            continue;
-        }
-
-        match fs::remove_file(&entry.path) {
-            Ok(()) => total -= entry.size,
-            Err(error) if error.kind() == ErrorKind::NotFound => total -= entry.size,
-            Err(_) => {}
-        }
-    }
-}
-
-fn collect_spill_files(dir: &Path, out: &mut Vec<SpillEntry>) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(metadata) = entry.metadata() else {
-            continue;
-        };
-        if metadata.is_dir() {
-            collect_spill_files(&path, out);
-        } else if metadata.is_file() {
-            out.push(SpillEntry {
-                path,
-                size: metadata.len(),
-                modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-            });
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utils::spill::{SpillEntry, evict_oldest};
     use base64::Engine;
+    use sha2::{Digest, Sha256};
     use std::env;
+    use std::fs::{self, OpenOptions};
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     use std::process;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     fn with_spill_base<F: FnOnce(&Path)>(f: F) {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);

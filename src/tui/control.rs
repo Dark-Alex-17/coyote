@@ -736,9 +736,10 @@ impl App {
         (tree, note)
     }
 
-    /// Opens the highlighted thread in the pop-up's place. A child that
-    /// cannot be read closes the pop-up instead, so the notice saying why
-    /// is not left under it.
+    /// Opens the highlighted thread over the pop-up, which closing the
+    /// thread gives back as it was left. A child that cannot be read
+    /// closes the pop-up instead, so the notice saying why is not left
+    /// under it.
     pub(super) fn choose_thread(&mut self) {
         let Some(Overlay::Threads(threads)) = &self.overlay else {
             return;

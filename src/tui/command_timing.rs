@@ -49,6 +49,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".info tools", Timing::Now),
     (".info todo", Timing::Now),
     (".info mcp-server", Timing::Now),
+    (".cost", Timing::Now),
     (".edit config", Timing::Now),
     (".edit mcp-config", Timing::Now),
     (".edit agent-config", Timing::Now),

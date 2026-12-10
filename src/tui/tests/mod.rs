@@ -15,7 +15,7 @@ mod run_loop;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
-use crate::config::{AppState, Input, Session, SessionScope, WorkingMode};
+use crate::config::{AppState, Input, RoleLike, Session, SessionScope, WorkingMode};
 use crate::events::{Event, EventSink, Origin};
 use crate::prompt::{PromptRequest, Prompter};
 use crate::repl::EXIT_CANCEL_WAIT;
@@ -433,6 +433,7 @@ fn the_footer_shows_the_session_usage_once_the_context_is_back() {
     let mut ctx = chat_ctx();
     let mut session = Session::default();
     session.set_name("usage-x7x".to_string());
+    session.set_model(ctx.model.clone());
     session.accumulate_cost(0.0123);
     ctx.session = Some(session);
     let mut harness = Harness::for_ctx(&ctx);
@@ -954,6 +955,7 @@ fn exit_session_asks_to_save_through_the_modal() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut session = Session::default();
         session.set_name("tui-exit-x7x".to_string());
+        session.set_model(ctx.model.clone());
         session.set_save_session(None);
         session.mark_dirty();
         ctx.session = Some(session);
@@ -1426,6 +1428,87 @@ fn a_cut_reply_carries_its_open_fence_and_takes_its_final_text_whole() {
         !frame.contains("weighing") && !frame.contains("more"),
         "{frame}"
     );
+}
+
+/// Reasoning a reply opens with shows as a folded `Thinking` row, mid
+/// turn and once the reply is done, with the answer always on screen;
+/// with `auto_expand_thinking` on the row starts open on the reasoning.
+#[test]
+fn reasoning_starts_folded_unless_auto_expand_thinking_is_on() {
+    for open in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: open,
+            ..(*plain_config()).clone()
+        });
+        let footer = FooterInfo {
+            model: "openai:test-model".to_string(),
+            ..FooterInfo::default()
+        };
+        let mut harness = Harness::new(80, 24, config, footer);
+        let header = if open {
+            format!("{}Thinking", cells::EXPANDED_ARROW)
+        } else {
+            format!("{}Thinking", cells::COLLAPSED_ARROW)
+        };
+        harness.app.begin_turn("think", false);
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("<think>weighing w3k".to_string()));
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("</think>answer t2r".to_string()));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert!(frame.contains("answer t2r"), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+    }
+}
+
+/// An open `Thinking` fold draws the reasoning in the faded style, the
+/// theme's faded colour or, under `NO_COLOR`, dimmed; the answer is not.
+#[test]
+fn open_reasoning_is_faded_and_the_answer_is_not() {
+    for no_color in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: true,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn("think", false);
+        harness.app.handle_msg(UiMsg::TextDelta(
+            "<think>weighing w3k</think>answer t2r".to_string(),
+        ));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        let faded = harness.app.theme.faded;
+        let cell_at = |needle: &str| {
+            let (y, x) = (0..24)
+                .find_map(|y| {
+                    let text = row_text(&harness, y);
+                    let x = text.find(needle)?;
+                    Some((y, text[..x].chars().count() as u16))
+                })
+                .unwrap_or_else(|| panic!("no {needle:?} in {frame}"));
+            harness.terminal.backend().buffer()[(x, y)].clone()
+        };
+        let reasoning = cell_at("weighing w3k");
+        let answer = cell_at("answer t2r");
+        if no_color {
+            assert!(reasoning.modifier.contains(Modifier::DIM), "{frame}");
+        } else {
+            assert_eq!(Some(reasoning.fg), faded.fg, "{frame}");
+            assert_ne!(Some(answer.fg), faded.fg, "{frame}");
+        }
+        assert!(!answer.modifier.contains(Modifier::DIM), "{frame}");
+    }
 }
 
 /// A setting typed during a turn goes to the loop like a reading
@@ -4494,12 +4577,55 @@ fn leaving_a_session_repaints_in_the_next_frame() {
     assert!(frame.contains(" left session coyote-tui saved "), "{frame}");
 }
 
+/// The footer names the model the next turn is sent to: an agent's own
+/// model, carried into the session it seats, not the config default.
+#[test]
+fn footer_shows_the_agents_model_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+
+    let app = Arc::clone(&ctx.app.config);
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+}
+
+#[test]
+fn footer_follows_a_model_switch_under_an_agent_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    let app = Arc::clone(&ctx.app.config);
+
+    ctx.set_model_on_role_like(&app, "test-seeded:switched-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:switched-model"
+    );
+
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    ctx.set_model_on_role_like(&app, "test-seeded:session-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:session-model"
+    );
+}
+
 /// An agent's session left saved: the rule keeps the agent alone and the
 /// fresh view holds only the divider.
 fn context_label_frame(width: u16, height: u16, no_color: bool) -> (Harness, String) {
     let mut ctx = chat_ctx();
-    ctx.agent = Some(active_agent("architect"));
-    ctx.session = Some(session_named("coyote-tui"));
+    let mut agent = active_agent("architect");
+    agent.set_model(ctx.model.clone());
+    ctx.agent = Some(agent);
+    let mut session = session_named("coyote-tui");
+    session.set_model(ctx.model.clone());
+    ctx.session = Some(session);
     let mut harness = Harness::new(
         width,
         height,

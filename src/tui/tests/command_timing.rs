@@ -393,6 +393,12 @@ fn run_now_gives_what_the_repl_prints() {
                 .unwrap(),
             CommandOutput::Text(format!("{}\n", repl_help_text(CommandPrefix::Dot)))
         );
+        assert_eq!(
+            run_now(&mut ctx, ".cost", create_abort_signal())
+                .await
+                .unwrap(),
+            CommandOutput::Text(ctx.cost_report())
+        );
         let err = run_now(&mut ctx, ".info bogus", create_abort_signal())
             .await
             .unwrap_err()

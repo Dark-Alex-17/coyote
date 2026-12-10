@@ -139,6 +139,9 @@ pub(super) struct Transcript {
     /// focuses and selects. The pager, the exit dump and undo still read
     /// every cell.
     floors: Vec<usize>,
+    /// Whether a reply's reasoning starts open, for replies pushed from
+    /// now on.
+    auto_expand_thinking: bool,
 }
 
 impl Transcript {
@@ -163,7 +166,12 @@ impl Transcript {
             laid_out: Vec::new(),
             full_output_bytes: 0,
             floors: Vec::new(),
+            auto_expand_thinking: false,
         }
+    }
+
+    pub(super) fn set_auto_expand_thinking(&mut self, open: bool) {
+        self.auto_expand_thinking = open;
     }
 
     pub(super) fn cells(&self) -> &[Cell] {
@@ -282,9 +290,16 @@ impl Transcript {
     }
 
     /// Appends a cell. The greeting gives way to the first real entry,
-    /// whatever brings it: a submitted line or a notice.
-    pub(super) fn push(&mut self, cell: Cell) {
+    /// whatever brings it: a submitted line or a notice. A reply's
+    /// reasoning starts open or folded as `auto_expand_thinking` says.
+    pub(super) fn push(&mut self, mut cell: Cell) {
         self.clear_welcome();
+        if let Cell::Assistant {
+            thinking_expanded, ..
+        } = &mut cell
+        {
+            *thinking_expanded = self.auto_expand_thinking;
+        }
         if self.offset_from_bottom > 0 {
             self.unseen += 1;
         }
@@ -434,6 +449,7 @@ impl Transcript {
                 source,
                 done,
                 cache,
+                ..
             }) => {
                 *source = text;
                 *done = true;
@@ -670,15 +686,18 @@ impl Transcript {
             return;
         }
         let row = row - self.last_area.y;
-        let Some(index) = self
+        let Some((index, cell_row)) = self
             .last_layout
             .iter()
             .find(|span| span.first_row <= row && row < span.first_row + span.rows)
-            .map(|span| span.cell)
+            .map(|span| (span.cell, span.from + usize::from(row - span.first_row)))
         else {
             return;
         };
-        if self.cells.get(index).is_some_and(Cell::collapsible)
+        if self
+            .cells
+            .get(index)
+            .is_some_and(|cell| cell.folds_at(cell_row))
             && let Some(cell) = self.touch(index)
         {
             cell.toggle();
@@ -2402,6 +2421,71 @@ mod tests {
             Some(1),
             "a click outside the area did something"
         );
+    }
+
+    fn thinking_open(cell: &Cell) -> bool {
+        matches!(
+            cell,
+            Cell::Assistant {
+                thinking_expanded: true,
+                ..
+            }
+        )
+    }
+
+    /// A reply's reasoning takes the focus and folds like a tool row: a
+    /// click on its header opens and closes it, a click on the reply's
+    /// own text does nothing, and Enter on the focus flips it.
+    #[test]
+    fn a_replys_reasoning_folds_by_click_and_focus() {
+        let (mut transcript, mut renderer) = transcript();
+        transcript.push(Cell::user("hi"));
+        transcript.push(Cell::assistant(
+            "<think>weighing</think>the answer".to_string(),
+            true,
+        ));
+        transcript.view(Rect::new(0, 0, 40, 10), &mut renderer);
+        // The user line, a blank, the header, a blank, then the answer.
+        transcript.click(5, 4);
+        assert_eq!(transcript.focus, None);
+        assert!(!thinking_open(&transcript.cells()[1]));
+        transcript.click(5, 2);
+        assert_eq!(transcript.focus, Some(1));
+        assert!(thinking_open(&transcript.cells()[1]));
+        let view = transcript.view(Rect::new(0, 0, 40, 10), &mut renderer);
+        assert!(rows(&view).iter().any(|row| row.contains("weighing")));
+        transcript.click(5, 2);
+        assert!(!thinking_open(&transcript.cells()[1]));
+
+        transcript.clear_focus();
+        transcript.focus_prev();
+        assert_eq!(transcript.focus, Some(1));
+        transcript.toggle_focused();
+        assert!(thinking_open(&transcript.cells()[1]));
+    }
+
+    /// With `auto_expand_thinking` on, the reasoning of a streamed reply
+    /// and of one read back from history starts open; off, it starts
+    /// folded.
+    #[test]
+    fn auto_expand_thinking_opens_streamed_and_restored_reasoning() {
+        for open in [false, true] {
+            let (mut transcript, _) = transcript();
+            transcript.set_auto_expand_thinking(open);
+            transcript.stream_delta("<think>weigh");
+            transcript.stream_delta("ing</think>answer");
+            transcript.finish_stream("<think>weighing</think>answer".to_string());
+            transcript.push_history(vec![ChildEntry::Assistant(
+                "<think>earlier</think>reply".to_string(),
+            )]);
+            let replies: Vec<bool> = transcript
+                .cells()
+                .iter()
+                .filter(|cell| matches!(cell, Cell::Assistant { .. }))
+                .map(thinking_open)
+                .collect();
+            assert_eq!(replies, [open, open]);
+        }
     }
 
     /// Streams `before`, cuts the reply, streams `after`, and returns the

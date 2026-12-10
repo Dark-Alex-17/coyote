@@ -20,7 +20,7 @@ pub mod types;
 pub mod user_interaction;
 pub mod validator;
 
-use crate::client::{ApiStatusError, ProviderRefusal};
+use crate::client::{ApiStatusError, NodeWallClockTimeout, ProviderRefusal};
 use crate::config::AgentVariable;
 use anyhow::Error;
 pub use dispatch::{
@@ -49,8 +49,13 @@ pub(crate) fn wall_clock(secs: u64) -> Option<Duration> {
 /// their `fallback:` on it, retry is opt-in via `max_attempts`.
 /// A [`ProviderRefusal`] is never transient: the same context is refused
 /// again, so the node goes to its `fallback:` at once.
+/// Nor is a [`NodeWallClockTimeout`]: a retry gets the same budget for the
+/// same work. A request-level `Elapsed` stall stays transient.
 pub(crate) fn is_transient_error(err: &Error) -> bool {
-    if err.chain().any(|c| c.is::<ProviderRefusal>()) {
+    if err
+        .chain()
+        .any(|c| c.is::<ProviderRefusal>() || c.is::<NodeWallClockTimeout>())
+    {
         return false;
     }
     if err.chain().any(|c| {
@@ -327,6 +332,18 @@ mod tests {
         .context("Agent 'domain-reviewer' failed");
 
         assert!(!is_transient_error(&err));
+    }
+
+    #[test]
+    fn is_transient_error_is_false_for_node_wall_clock_timeout() {
+        let err = anyhow::Error::new(client::NodeWallClockTimeout {
+            name: "coder".into(),
+            secs: 300,
+        })
+        .context("Agent node 'implement' failed");
+
+        assert!(!is_transient_error(&err));
+        assert!(format!("{err:#}").contains("Agent 'coder' timed out after 300s"));
     }
 
     #[test]

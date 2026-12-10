@@ -195,10 +195,15 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 79]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 80]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
+        ReplCommand::new(
+            ".cost",
+            "Show cost: this session, its children, per model",
+            AssertState::pass(),
+        ),
         ReplCommand::new(
             ".info tools",
             "Show the list of enabled tools to be passed to the LLM",
@@ -1080,6 +1085,7 @@ async fn dispatch_repl_line(
                 let info = info_output(ctx, args).await?;
                 print!("{info}");
             }
+            ".cost" => print!("{}", ctx.cost_report()),
             ".model" => match args {
                 Some(name) => {
                     let app = Arc::clone(&ctx.app.config);
@@ -9333,6 +9339,39 @@ local_hello() {\n\
     }
 
     #[test]
+    fn repl_cost_command_parses_and_is_listed_in_help() {
+        assert_eq!(
+            parse_command(".cost", CommandPrefix::Dot),
+            Some((Cow::Borrowed(".cost"), None))
+        );
+        assert_eq!(
+            parse_command("/cost", CommandPrefix::Slash),
+            Some((Cow::Owned(".cost".to_string()), None))
+        );
+        let help = repl_help_text(CommandPrefix::Dot);
+        assert!(
+            help.lines().any(|line| line.starts_with(".cost ")
+                && line.ends_with("Show cost: this session, its children, per model")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn repl_cost_command_runs_without_a_session() {
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            ctx.begin_run_stats();
+            Box::pin(run_repl_command(&mut ctx, create_abort_signal(), ".cost"))
+                .await
+                .expect(".cost needs no session");
+            assert!(
+                ctx.cost_report()
+                    .starts_with("Cost of this run (not persisted)\n")
+            );
+        });
+    }
+
+    #[test]
     fn parse_command_normalizes_slash_to_dot_under_slash_and_both() {
         for prefix in [CommandPrefix::Slash, CommandPrefix::Both] {
             assert_eq!(
@@ -9707,8 +9746,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_79_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 79);
+    fn repl_commands_has_80_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 80);
     }
 
     #[test]

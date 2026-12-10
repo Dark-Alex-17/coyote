@@ -961,6 +961,8 @@ fn the_picker_opens_a_cancelled_and_a_completed_childs_thread() {
             assert!(title.contains(session_id), "{frame}");
             assert!(frame.contains(reply), "{frame}");
             harness.press(KeyCode::Esc);
+            assert!(matches!(harness.app.overlay, Some(Overlay::Threads(_))));
+            harness.press(KeyCode::Esc);
             assert!(harness.app.pager().is_some_and(Pager::shows_root));
         }
     });

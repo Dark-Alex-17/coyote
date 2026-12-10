@@ -64,6 +64,7 @@ pub(super) async fn run_now(
     let text = match cmd.as_ref() {
         ".help" => format!("{}\n", repl_help_text(prefix)),
         ".info" => info_output(ctx, args).await?,
+        ".cost" => ctx.cost_report(),
         ".list" => list_output(ctx, args).await?,
         ".sources" => match args {
             Some("rag") => format!("{}\n", ctx.rag_sources()?),

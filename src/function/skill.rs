@@ -1,5 +1,8 @@
 use super::{FunctionDeclaration, JsonSchema};
-use crate::config::{Agent, RequestContext, Skill, SkillPolicy, paths};
+use crate::config::{
+    Agent, RequestContext, Skill, SkillPolicy, paths, skill_instructions_block,
+    skill_unloaded_block,
+};
 use crate::utils::muted_warning_text;
 
 use anyhow::{Result, bail};
@@ -31,9 +34,11 @@ pub fn skill_function_declarations() -> Vec<FunctionDeclaration> {
             name: format!("{SKILL_FUNCTION_PREFIX}load"),
             description:
                 "Load a skill module into the current context after confirming via `skill__list` \
-                 that it applies to the task at hand. The skill's instructions and any tools or \
-                 MCP servers it grants become active for subsequent turns. Call `skill__unload` \
-                 when the skill's work is complete to keep the context lean."
+                 that it applies to the task at hand. The result carries the skill's \
+                 instructions; follow them for the rest of the task. Any tools or MCP servers \
+                 the skill grants become callable once it is loaded. Loading a skill that is \
+                 already loaded returns a short notice, as its instructions are already in \
+                 the conversation. Call `skill__unload` when the skill's work is complete."
                     .to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
@@ -53,8 +58,9 @@ pub fn skill_function_declarations() -> Vec<FunctionDeclaration> {
         FunctionDeclaration {
             name: format!("{SKILL_FUNCTION_PREFIX}unload"),
             description:
-                "Unload a previously loaded skill, removing its instructions and granted tools \
-                 from the context. Call this when the skill's work is complete."
+                "Unload a previously loaded skill. Its instructions stop applying and the tools \
+                 and MCP servers it grants are no longer callable; the earlier load result \
+                 stays in the conversation. Call this when the skill's work is complete."
                     .to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
@@ -159,6 +165,30 @@ async fn handle_load(
         }));
     }
 
+    if ctx.skill_registry.is_loaded(name) {
+        // Loaded outside a tool call and not yet delivered: this result is
+        // where its instructions reach the model. An llm node already has
+        // them in its system prompt.
+        let undelivered = match ctx.session.as_mut() {
+            Some(session) if !ctx.in_graph_llm_node => session.take_skill_instructions(name),
+            _ => None,
+        };
+        if let Some(instructions) = undelivered {
+            return Ok(json!({
+                "status": "ok",
+                "loaded": name,
+                "instructions": instructions,
+            }));
+        }
+        return Ok(json!({
+            "status": "ok",
+            "loaded": name,
+            "message": format!(
+                "Skill '{name}' is already loaded; its instructions are earlier in this conversation and still apply"
+            )
+        }));
+    }
+
     let skill = match Skill::load(name) {
         Ok(s) => s,
         Err(e) => {
@@ -199,6 +229,7 @@ async fn handle_load(
         .agent_tool_gate(&ctx.app.config)
         .map(|gate| gate.warnings(&skill))
         .unwrap_or_default();
+    let instructions = skill_instructions_block(&skill);
     if let Err(e) = ctx.skill_registry.insert(skill) {
         return Ok(json!({"error": e.to_string()}));
     }
@@ -212,12 +243,13 @@ async fn handle_load(
             "error": format!("Loaded skill '{name}' but failed to refresh tool scope: {e}")
         }));
     }
+    ctx.sync_session_loaded_skills();
 
     report_withheld_tools(&warnings, ctx.current_depth == 0);
     let mut result = json!({
         "status": "ok",
         "loaded": name,
-        "message": format!("Skill '{name}' loaded")
+        "instructions": instructions,
     });
     if !warnings.is_empty() {
         result["message"] = json!(format!(
@@ -263,10 +295,12 @@ async fn handle_unload(ctx: &mut RequestContext, args: &Value) -> Result<Value> 
             )
         }));
     }
+    ctx.sync_session_loaded_skills();
 
     Ok(json!({
         "status": "ok",
-        "unloaded": name
+        "unloaded": name,
+        "message": skill_unloaded_block(name),
     }))
 }
 

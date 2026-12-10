@@ -5,6 +5,7 @@ use super::state_updates;
 use super::structured;
 use super::types::AgentNode;
 use super::wall_clock;
+use crate::client::NodeWallClockTimeout;
 use crate::config::RequestContext;
 use crate::events::{AgentOutcome, Event, Origin};
 use crate::function::agents::run_agent_for_graph;
@@ -294,10 +295,9 @@ async fn retry_transient(
     Err(last_err.unwrap_or_else(|| anyhow!("agent node exhausted retries")))
 }
 
-/// Applies the wall-clock bound and the human-readable failure contexts to a
-/// single attempt. The contexts land here, before the caller inspects the
-/// error, because `tokio::time::error::Elapsed` renders as "deadline has
-/// elapsed", which the transient matcher would not recognize as a timeout.
+/// Applies the wall-clock bound and the failure context to a single attempt.
+/// A timeout comes back as [`NodeWallClockTimeout`] rather than the raw
+/// `Elapsed`, which the transient matcher would retry.
 async fn bounded_attempt(
     agent_name: &str,
     secs: u64,
@@ -307,9 +307,14 @@ async fn bounded_attempt(
         Some(d) => timeout(d, fut).await,
         None => Ok(fut.await),
     };
-    raw_result
-        .with_context(|| format!("Agent '{agent_name}' timed out after {secs}s"))?
-        .with_context(|| format!("Agent '{agent_name}' failed"))
+    let Ok(result) = raw_result else {
+        return Err(NodeWallClockTimeout {
+            name: agent_name.to_string(),
+            secs,
+        }
+        .into());
+    };
+    result.with_context(|| format!("Agent '{agent_name}' failed"))
 }
 
 /// Resolves each `inputs` template against the parent state. A lone
@@ -602,45 +607,37 @@ mod tests {
         assert!(chain.contains("connection error"), "{chain}");
     }
 
-    /// Attempt 2 is bounded by the same 1s wall clock as attempt 1 and
-    /// sleeps for most of it; it can only succeed if the retry owns a fresh
-    /// budget rather than the deadline attempt 1 already exhausted.
     #[tokio::test(start_paused = true)]
-    async fn run_with_retries_gives_each_attempt_a_fresh_timeout_budget() {
+    async fn a_timed_out_attempt_is_not_retried() {
         let mut ctx = plain_ctx();
-        let node = retryable_node(2);
+        let mut node = retryable_node(3);
+        node.fallback = Some("recover".into());
         let mut attempts = 0u32;
 
-        let out = run_with_retries(
+        let result = run_with_retries(
             "test_node",
             &node,
             &mut ctx,
             false,
             &mut attempt_runner(|_ctx| {
                 attempts += 1;
-                if attempts == 1 {
-                    boxed_attempt(bounded_attempt(
-                        "test_agent",
-                        1,
-                        std::future::pending::<Result<String>>(),
-                    ))
-                } else {
-                    boxed_attempt(bounded_attempt("test_agent", 1, async move {
-                        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
-                        Ok("recovered".to_string())
-                    }))
-                }
+                boxed_attempt(bounded_attempt(
+                    "test_agent",
+                    1,
+                    std::future::pending::<Result<String>>(),
+                ))
             }),
         )
-        .await
-        .unwrap();
+        .await;
+        let mut state = manager_with(&[]);
+        let outcome = outcome_from("test_node", &node, &mut state, result).unwrap();
 
-        assert_eq!(out, "recovered");
-        assert_eq!(attempts, 2);
+        assert_eq!(attempts, 1);
+        assert_eq!(outcome, AgentExecutionOutcome::FellBack("recover".into()));
     }
 
     #[tokio::test(start_paused = true)]
-    async fn bounded_attempt_timeout_context_is_transient() {
+    async fn bounded_attempt_timeout_is_not_transient() {
         let err = bounded_attempt("test_agent", 1, std::future::pending::<Result<String>>())
             .await
             .expect_err("pending future must hit the wall clock");
@@ -650,7 +647,7 @@ mod tests {
             chain.contains("Agent 'test_agent' timed out after 1s"),
             "{chain}"
         );
-        assert!(is_transient_error(&err));
+        assert!(!is_transient_error(&err));
     }
 
     #[tokio::test]
