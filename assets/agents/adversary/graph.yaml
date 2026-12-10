@@ -259,6 +259,7 @@ nodes:
     output_key: crit_verdict
     collect_into: crit_verdicts
     max_concurrency: 6
+    warm_start: true
     next: holistic
 
   check_criterion:
@@ -411,13 +412,10 @@ nodes:
       whole-file reads, and conclude as soon as the evidence is decisive.
       Never begin `evidence` with the literal `PIPELINE-FAULT:` — that prefix is
       reserved for the graph's own fault markers.
-    prompt: |
+    prompt_prefix: |
       Repository: {{project_dir}}
       Changed files: {{changed_files}}
       Run bookkeeping files (the run's own planning files under the caller-configured planning dirs; a task's file list never names them): {{bookkeeping_files}}
-
-      Criterion to verify (JSON):
-      {{criterion}}
 
       Plan-recorded decisions (context): {{plan_notes}}
       {{extra_context}}
@@ -430,6 +428,9 @@ nodes:
 
       Verification runs (recorded by the deterministic run_checks stage):
       {{exec_results}}{{tier_note}}
+    prompt: |
+      Criterion to verify (JSON):
+      {{criterion}}
       {{gate_feedback}}
     tools:
       - fs_read
