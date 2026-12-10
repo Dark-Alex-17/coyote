@@ -2171,11 +2171,12 @@ pub(crate) fn is_farewell(kind: PeerKind, fields: Option<&serde_json::Value>) ->
             == Some(PRESENCE_LEAVING)
 }
 
-/// `is_farewell` on `fields` as a receiver keeps them: fields over a cap are dropped on
-/// receipt, taking any `presence` with them, so the bulletin is an ordinary one.
+/// `is_farewell` on the raw `fields`, which must also survive the caps: fields over a cap
+/// are dropped on receipt, taking any `presence` with them, so the bulletin is an
+/// ordinary one.
 pub(crate) fn is_farewell_as_kept(kind: PeerKind, fields: Option<serde_json::Value>) -> bool {
-    let kept = fields.and_then(|fields| sanitize_fields(fields).ok());
-    is_farewell(kind, kept.as_ref())
+    is_farewell(kind, fields.as_ref())
+        && fields.is_some_and(|fields| sanitize_fields(fields).is_ok())
 }
 
 /// When a farewell stamped `timestamp` (unix seconds) and received at `received_at` was
@@ -4645,13 +4646,14 @@ impl Handler for PeerMessageHandler {
             );
             return Reply::Silent;
         };
-        // A farewell is judged on the fields as kept, so one whose fields break a cap
-        // loses its presence with them and lands as an ordinary bulletin.
+        // A farewell's raw fields must say leaving and survive the caps: fields that
+        // break a cap take the presence with them, so the bulletin lands as an ordinary one.
+        let raw_farewell = is_farewell(body.kind, body.fields.as_ref());
         let fields = body
             .fields
             .take()
             .and_then(|fields| sanitize_fields(fields).ok());
-        if is_farewell(body.kind, fields.as_ref()) {
+        if raw_farewell && fields.is_some() {
             debug!(
                 "Mesh farewell {} from {id8} (instance {dest8}) received on link {link}",
                 body.id
@@ -4812,12 +4814,13 @@ impl InboundSink for PeerRouting<'_> {
             );
             return Delivery::Dropped;
         };
-        // Judged on the fields as kept, as on a link.
+        // Judged as on a link.
+        let raw_farewell = is_farewell(kind, raw.fields.as_ref());
         let fields = raw
             .fields
             .take()
             .and_then(|fields| sanitize_fields(fields).ok());
-        if is_farewell(kind, fields.as_ref()) {
+        if raw_farewell && fields.is_some() {
             debug!(
                 "Propagated farewell {} from {id8} (instance {dest8}) taken as presence",
                 raw.message_id
