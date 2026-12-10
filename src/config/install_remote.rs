@@ -2284,6 +2284,7 @@ fn merge_mcp_json(
     } else {
         McpServersConfig {
             mcp_servers: IndexMap::new(),
+            ..Default::default()
         }
     };
 

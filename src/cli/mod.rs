@@ -100,7 +100,7 @@ pub struct Cli {
             "mcp_get", "sync_models", "list_models", "list_roles", "list_agents", "list_rags",
             "list_macros", "list_skills", "build_tools", "list_sessions", "init_memory",
             "init_instructions", "info", "authenticate", "auth_mcp", "add_secret", "get_secret",
-            "update_secret", "delete_secret", "list_secrets", "rebuild_rag",
+            "update_secret", "delete_secret", "list_secrets", "rebuild_rag", "add_client",
         ]
     )]
     pub json: bool,
@@ -160,6 +160,7 @@ pub struct Cli {
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
             "disable_log_colors", "mcp_command", "tui", "repl", "json",
+            "add_client",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -310,6 +311,9 @@ pub struct Cli {
     /// With --update, update even if Coyote was installed via a package manager
     #[arg(long, requires = "update", help_heading = "Installation & Updates")]
     pub force: bool,
+    /// Add a model provider client to config.yaml interactively (`.client add` in the REPL does the same); a config.yaml that fails to load must be fixed first
+    #[arg(long, exclusive = true, help_heading = "Configuration")]
+    pub add_client: bool,
 
     /// Add a secret to the Coyote vault
     #[arg(
@@ -877,6 +881,40 @@ mod tests {
         assert!(cli.no_stream);
         assert!(cli.headless);
         assert_eq!(cli.session, Some(Some("s".to_string())));
+    }
+
+    #[test]
+    fn parse_add_client_stands_alone() {
+        assert!(parse(&["--add-client"]).add_client);
+        assert!(!parse(&[]).add_client);
+        for rival in [
+            &["--json", "hi"][..],
+            &["--memory-migrate", "all"],
+            &["--add-secret", "X"],
+            &["--model", "openai:gpt-4o"],
+            &["hi"],
+        ] {
+            let mut args = vec!["coyote", "--add-client"];
+            args.extend_from_slice(rival);
+            assert_eq!(
+                Cli::try_parse_from(&args).err().map(|err| err.kind()),
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn add_client_help_points_at_the_repl_command_under_configuration() {
+        use clap::CommandFactory;
+
+        let command = Cli::command();
+        let arg = command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "add_client")
+            .unwrap();
+        assert!(arg.get_help().unwrap().to_string().contains(".client add"));
+        assert_eq!(arg.get_help_heading(), Some("Configuration"));
     }
 
     #[test]

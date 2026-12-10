@@ -28,6 +28,7 @@ reedline = { version = "0.52.0", features = ["external_printer"] }
 serde = { version = "1.0.152", features = ["derive"] }
 serde_json = { version = "1.0.93", features = ["preserve_order"] }
 serde_yaml = "0.9.17"
+noyalib = { version = "=0.0.65", default-features = false, features = ["std"] }
 tokio = { version = "1.34.0", features = [
   "rt",
   "time",
