@@ -1,9 +1,13 @@
+use super::map::open_warm_gate;
 use super::state::StateManager;
 use super::state_updates;
 use super::structured;
 use super::structured::ExtractorTransport;
 use super::types::LlmNode;
-use super::{is_transient_error, wall_clock};
+use super::{
+    is_context_overflow_error, is_transient_error, sleep_unless_aborted, transient_retry_delay,
+    wall_clock,
+};
 use crate::client::native_format::with_native_format_fallback;
 use crate::client::structured_output::{SchemaDialect, StructuredOutputSpec, sanitize_schema_name};
 use crate::client::{Client, Model, ModelType, call_chat_completions_streaming_quiet};
@@ -169,6 +173,14 @@ async fn run(
     let mut prompt = state_manager
         .interpolate(&node.prompt)
         .context("Failed to interpolate llm node prompt")?;
+    let prompt_prefix = match &node.prompt_prefix {
+        Some(s) => Some(
+            state_manager
+                .interpolate(s)
+                .context("Failed to interpolate llm node prompt_prefix")?,
+        ),
+        None => None,
+    };
 
     if let Some(schema) = &node.output_schema {
         let hint = format_schema_hint(schema);
@@ -275,7 +287,11 @@ async fn run(
     // Inside the node, user__/todo__ builtins require explicit opt-in via the
     // node's `tools:` list; mem::replace so nested execution restores cleanly.
     let saved_in_node = std::mem::replace(&mut parent_ctx.in_graph_llm_node, true);
-    let result = bounded_run(node_id, node, &prompt, parent_ctx, abort, runner).await;
+    let node_prompt = NodePrompt {
+        prefix: prompt_prefix.as_deref(),
+        text: &prompt,
+    };
+    let result = bounded_run(node_id, node, node_prompt, parent_ctx, abort, runner).await;
     parent_ctx.in_graph_llm_node = saved_in_node;
     parent_ctx.role = saved_role;
     let node_jobs =
@@ -434,11 +450,26 @@ pub(crate) mod test_support {
     }
 }
 
+/// The node's interpolated user prompt and the optional prefix sent ahead
+/// of it as a separately cached block.
+#[derive(Clone, Copy)]
+struct NodePrompt<'a> {
+    prefix: Option<&'a str>,
+    text: &'a str,
+}
+
+#[cfg(test)]
+impl<'a> From<&'a str> for NodePrompt<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { prefix: None, text }
+    }
+}
+
 /// Applies the node's wall-clock bound around the whole retry loop.
 async fn bounded_run(
     node_id: &str,
     node: &LlmNode,
-    prompt: &str,
+    prompt: NodePrompt<'_>,
     ctx: &mut RequestContext,
     abort: &AbortSignal,
     runner: &mut CompletionRunner<'_>,
@@ -457,26 +488,104 @@ async fn bounded_run(
     }
 }
 
+/// A failed model call is retried in place by `run_chat_turns`; a failure
+/// the turn loop raises itself (an empty completion) restarts the
+/// conversation here. Both spend from the same `max_attempts`.
 async fn run_with_retries(
     node_id: &str,
     node: &LlmNode,
-    prompt: &str,
+    prompt: NodePrompt<'_>,
     ctx: &mut RequestContext,
     abort: &AbortSignal,
     runner: &mut CompletionRunner<'_>,
 ) -> Result<ChatLoopOutput> {
-    let mut last_err: Option<Error> = None;
-    for attempt in 1..=node.max_attempts {
-        match run_chat_turns(node_id, node, prompt, ctx, abort, runner).await {
-            Ok(out) => return Ok(out),
-            Err(e) if is_transient_error(&e) && attempt < node.max_attempts => {
-                warn!("llm node '{node_id}' attempt {attempt} failed (transient): {e:#}; retrying");
-                last_err = Some(e);
-            }
-            Err(e) => return Err(e),
+    if node.max_attempts == 0 {
+        bail!("llm node exhausted retries");
+    }
+    let mut attempt = 1;
+    loop {
+        let err =
+            match run_chat_turns(node_id, node, prompt, ctx, abort, runner, &mut attempt).await {
+                Ok(out) => return Ok(out),
+                Err(e) => e,
+            };
+        if !backoff_for_retry(node_id, node, &err, &mut attempt, abort).await? {
+            return Err(err);
         }
     }
-    Err(last_err.unwrap_or_else(|| anyhow!("llm node exhausted retries")))
+}
+
+/// Whether to retry after failed attempt `attempt`: the error is transient,
+/// the node has an attempt left, and the provider's wait is not too long.
+/// Counts the retry in `attempt`. An abort during the backoff is an error.
+async fn backoff_for_retry(
+    node_id: &str,
+    node: &LlmNode,
+    err: &Error,
+    attempt: &mut u32,
+    abort: &AbortSignal,
+) -> Result<bool> {
+    if !is_transient_error(err) || *attempt >= node.max_attempts {
+        return Ok(false);
+    }
+    let Some(delay) = transient_retry_delay(err, *attempt) else {
+        return Ok(false);
+    };
+    warn!(
+        "llm node '{node_id}' attempt {attempt} failed (transient): {err:#}; retrying in {}ms",
+        delay.as_millis()
+    );
+    if !sleep_unless_aborted(delay, abort).await {
+        bail!("llm node aborted");
+    }
+    *attempt += 1;
+    Ok(true)
+}
+
+/// Tool outputs a context overflow cuts down to, in chars.
+const ELIDED_TOOL_OUTPUT_CHARS: usize = 2_000;
+/// Context overflows an attempt answers by eliding tool outputs before it fails.
+const MAX_OVERFLOW_ELISIONS: u32 = 2;
+
+fn tool_output_chars(result: &ToolResult) -> usize {
+    match &result.output {
+        Value::String(s) => s.chars().count(),
+        other => other.to_string().chars().count(),
+    }
+}
+
+/// Truncates the input's tool outputs, largest first, until their total is
+/// at most half of what it was. Calls and arguments stay as they were, so
+/// the rounds still replay. False when nothing could shrink.
+fn elide_largest_tool_outputs(input: &mut Input) -> bool {
+    let Some(tool_calls) = input.tool_calls_mut() else {
+        return false;
+    };
+    let results = &mut tool_calls.tool_results;
+    let sizes: Vec<usize> = results.iter().map(tool_output_chars).collect();
+    let total: usize = sizes.iter().sum();
+    let mut largest_first: Vec<usize> = (0..results.len()).collect();
+    largest_first.sort_by_key(|&i| std::cmp::Reverse(sizes[i]));
+    let mut remaining = total;
+    let mut elided = false;
+    for i in largest_first {
+        if remaining <= total / 2 {
+            break;
+        }
+        let shorter = results[i]
+            .clone()
+            .truncate_to(ELIDED_TOOL_OUTPUT_CHARS, None);
+        let shorter_chars = tool_output_chars(&shorter);
+        // The truncation marker can outgrow an output just over the cap;
+        // every output after this one is smaller still.
+        if shorter_chars >= sizes[i] {
+            break;
+        }
+        remaining = remaining - sizes[i] + shorter_chars;
+        results[i] = shorter;
+        elided = true;
+    }
+    elided
 }
 
 /// Whether `turn` (0-based) is the final turn the node's cap allows. A cap of 0 means no cap.
@@ -487,24 +596,47 @@ pub(crate) fn is_last_turn(turn: u32, max_iterations: u32) -> bool {
 async fn run_chat_turns(
     node_id: &str,
     node: &LlmNode,
-    prompt: &str,
+    prompt: NodePrompt<'_>,
     ctx: &mut RequestContext,
     abort: &AbortSignal,
     runner: &mut CompletionRunner<'_>,
+    attempt: &mut u32,
 ) -> Result<ChatLoopOutput> {
     let abort = abort.clone();
     let app_cfg = Arc::clone(&ctx.app.config);
-    let role_for_input = ctx.role.clone();
-    let mut input = Input::from_str(ctx, prompt, role_for_input)?
-        .long_lived_with_ttl(node.prompt_cache_ttl.clone());
+    let mut input = node_input(ctx, node, prompt.prefix, prompt.text)?;
     let mut accumulated = String::new();
+    let mut overflow_elisions: u32 = 0;
 
     let mut turn: u32 = 0;
     loop {
         if abort.aborted() {
             bail!("llm node aborted");
         }
-        let (output, tool_results) = runner(&input, ctx, abort.clone()).await?;
+        let reply = runner(&input, ctx, abort.clone()).await;
+        let (output, tool_results) = match reply {
+            Ok(reply) => {
+                open_warm_gate();
+                reply
+            }
+            Err(e) => {
+                if overflow_elisions < MAX_OVERFLOW_ELISIONS
+                    && is_context_overflow_error(&e)
+                    && elide_largest_tool_outputs(&mut input)
+                {
+                    overflow_elisions += 1;
+                    warn!(
+                        "llm node '{node_id}' overflowed the model's context on turn {turn}; \
+                         retrying with its largest tool outputs elided: {e:#}"
+                    );
+                    continue;
+                }
+                if backoff_for_retry(node_id, node, &e, attempt, &abort).await? {
+                    continue;
+                }
+                return Err(e);
+            }
+        };
         let turn_dialect = ctx.native_format.last_dialect;
         // Defence in depth: the transport bails on abort itself; this closes
         // the window between its check and ours.
@@ -556,16 +688,14 @@ async fn run_chat_turns(
                         native_final,
                     });
                 }
-                GuardrailAction::Inject(prompt) => {
+                GuardrailAction::Inject(reminder) => {
                     if is_last_turn(turn, node.max_iterations) {
                         bail!(
                             "llm node hit max_iterations ({}) before LLM concluded",
                             node.max_iterations
                         );
                     }
-                    let role = ctx.role.clone();
-                    input = Input::from_str(ctx, &prompt, role)?
-                        .long_lived_with_ttl(node.prompt_cache_ttl.clone());
+                    input = node_input(ctx, node, prompt.prefix, &reminder)?;
                 }
             }
         } else {
@@ -583,6 +713,22 @@ async fn run_chat_turns(
         }
         turn = turn.saturating_add(1);
     }
+}
+
+fn node_input(
+    ctx: &RequestContext,
+    node: &LlmNode,
+    prefix: Option<&str>,
+    text: &str,
+) -> Result<Input> {
+    let role = ctx.role.clone();
+    let mut input =
+        Input::from_str(ctx, text, role)?.long_lived_with_ttl(node.prompt_cache_ttl.clone());
+    // An empty cached text block is a non-retryable 400 at Anthropic.
+    if let Some(prefix) = prefix.filter(|p| !p.trim().is_empty()) {
+        input.set_cached_prefix(prefix);
+    }
+    Ok(input)
 }
 
 fn build_inline_role(
@@ -783,6 +929,7 @@ mod tests {
             inject_skill_instructions: None,
             skill_instructions: None,
             can_spawn_agents: None,
+            prompt_prefix: None,
             unknown_keys: Default::default(),
         }
     }
@@ -1080,7 +1227,7 @@ mod tests {
         let out = bounded_run(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| paced_reply(600)),
@@ -1101,7 +1248,7 @@ mod tests {
         let err = bounded_run(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| paced_reply(600)),
@@ -1126,7 +1273,7 @@ mod tests {
         let out = run_with_retries(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1153,9 +1300,154 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
+    fn rate_limited() -> Error {
+        Error::new(crate::client::ApiStatusError {
+            status: 429,
+            message: "slow down".to_string(),
+            retry_after: None,
+        })
+        .context("Failed to call chat-completions api")
+    }
+
+    fn one_tool_round() -> Vec<ToolResult> {
+        let call = crate::function::ToolCall::new("t".into(), json!({}), Some("id-0".into()));
+        vec![ToolResult::new(call, json!("ok"))]
+    }
+
+    /// A transient failure on a later turn resends that turn alone: the
+    /// opening turn, whose tool round already ran, is not sent again.
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_resends_only_the_failed_turn() {
+        let mut node = node_with(None);
+        node.max_attempts = 2;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut calls = 0u32;
+        let mut opening_calls = 0u32;
+
+        let out = run_with_retries(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                calls += 1;
+                if input.tool_calls().is_none() {
+                    opening_calls += 1;
+                }
+                match calls {
+                    1 => boxed_completion(async { Ok((String::new(), one_tool_round())) }),
+                    2 => boxed_completion(async { Err(rate_limited()) }),
+                    _ => boxed_completion(async { Ok(("done".to_string(), vec![])) }),
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.text, "done");
+        assert_eq!(calls, 3);
+        assert_eq!(opening_calls, 1, "the tool round is not replayed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_waits_out_the_retry_after_before_the_resend() {
+        let mut node = node_with(None);
+        node.max_attempts = 2;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let started = tokio::time::Instant::now();
+        let mut call_times = vec![];
+
+        run_with_retries(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|_input, _ctx, _abort| {
+                call_times.push(started.elapsed());
+                match call_times.len() {
+                    1 => boxed_completion(async { Ok((String::new(), one_tool_round())) }),
+                    2 => boxed_completion(async {
+                        Err(crate::client::with_retry_after(
+                            rate_limited(),
+                            Some(Duration::from_secs(5)),
+                        ))
+                    }),
+                    _ => boxed_completion(async { Ok(("done".to_string(), vec![])) }),
+                }
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            call_times,
+            vec![Duration::ZERO, Duration::ZERO, Duration::from_secs(5)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_reports_an_abort_during_the_backoff() {
+        let mut node = node_with(None);
+        node.max_attempts = 2;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+
+        let err = run_with_retries(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|_input, _ctx, abort| {
+                abort.set_ctrlc();
+                boxed_completion(async { Err(rate_limited()) })
+            }),
+        )
+        .await
+        .expect_err("an abort stops the retry");
+
+        assert_eq!(err.to_string(), "llm node aborted");
+    }
+
+    /// The in-place resend and the restart after an empty completion spend
+    /// from one budget: two attempts in all, not two of each.
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_shares_one_attempt_budget_between_resend_and_restart() {
+        let mut node = node_with(None);
+        node.max_attempts = 2;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut calls = 0u32;
+
+        let err = run_with_retries(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|_input, _ctx, _abort| {
+                calls += 1;
+                match calls {
+                    1 => boxed_completion(async { Err(rate_limited()) }),
+                    2 => boxed_completion(async { Ok((String::new(), vec![])) }),
+                    _ => boxed_completion(async { Ok(("a third attempt".to_string(), vec![])) }),
+                }
+            }),
+        )
+        .await
+        .expect_err("the resend spent the second attempt");
+
+        assert!(format!("{err:#}").contains("empty completion"), "{err:#}");
+        assert_eq!(calls, 2);
+    }
+
     /// A turn with no text and no tool calls is a provider blip, not a
     /// conclusion: it is retried like any other transient failure.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_retries_an_empty_completion_once() {
         let mut node = node_with(None);
         node.max_attempts = 2;
@@ -1166,7 +1458,7 @@ mod tests {
         let out = run_with_retries(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1187,7 +1479,7 @@ mod tests {
 
     /// Whitespace-only text is nothing said, the same rule final_format.sh
     /// applies to the findings.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_retries_a_whitespace_only_completion_once() {
         let mut node = node_with(None);
         node.max_attempts = 2;
@@ -1198,7 +1490,7 @@ mod tests {
         let out = run_with_retries(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1265,7 +1557,7 @@ mod tests {
         let out = run_chat_turns(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|input, ctx, _abort| {
@@ -1277,6 +1569,7 @@ mod tests {
                 let _ = ctx.supervisor.as_ref().unwrap().write().take_job("job_1");
                 boxed_completion(async { Ok(("collected".to_string(), vec![])) })
             }),
+            &mut 1,
         )
         .await
         .unwrap();
@@ -1352,7 +1645,7 @@ mod tests {
         let err = run_chat_turns(
             "silent",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|input, _ctx, _abort| {
@@ -1360,6 +1653,7 @@ mod tests {
                 prompts.push(input.text());
                 boxed_completion(async { Ok((String::new(), vec![])) })
             }),
+            &mut 1,
         )
         .await
         .expect_err("silence through every reminder is not a conclusion");
@@ -1400,13 +1694,14 @@ mod tests {
         let err = run_chat_turns(
             "silent",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
                 turns += 1;
                 boxed_completion(async { Ok(("  \n".to_string(), vec![])) })
             }),
+            &mut 1,
         )
         .await
         .expect_err("whitespace under a force-terminate is still nothing said");
@@ -1439,13 +1734,14 @@ mod tests {
         let out = run_chat_turns(
             "talker",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
                 turns += 1;
                 boxed_completion(async { Ok(("the answer".to_string(), vec![])) })
             }),
+            &mut 1,
         )
         .await
         .unwrap();
@@ -1458,7 +1754,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_fails_when_every_attempt_is_empty() {
         let mut node = node_with(None);
         node.max_attempts = 2;
@@ -1469,7 +1765,7 @@ mod tests {
         let err = run_with_retries(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1503,7 +1799,7 @@ mod tests {
         let out = run_chat_turns(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1520,12 +1816,246 @@ mod tests {
                     boxed_completion(async { Ok((String::new(), vec![])) })
                 }
             }),
+            &mut 1,
         )
         .await
         .unwrap();
 
         assert_eq!(out.text, "partial");
         assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_sends_the_prompt_prefix_as_its_own_leading_part_on_every_turn() {
+        let node = node_with(None);
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut sent: Vec<(Value, bool)> = Vec::new();
+        let prompt = NodePrompt {
+            prefix: Some("shared facts"),
+            text: "user",
+        };
+
+        run_chat_turns(
+            "node",
+            &node,
+            prompt,
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                let data = input
+                    .prepare_completion_data(input.role().model(), false)
+                    .unwrap();
+                sent.push((
+                    serde_json::to_value(input.message_content()).unwrap(),
+                    data.cache_leading_user_block,
+                ));
+                if sent.len() == 1 {
+                    boxed_completion(async { Ok((String::new(), one_tool_round())) })
+                } else {
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+            }),
+            &mut 1,
+        )
+        .await
+        .unwrap();
+
+        let expected = json!([
+            {"type": "text", "text": "shared facts"},
+            {"type": "text", "text": "user"},
+        ]);
+        assert_eq!(sent, vec![(expected.clone(), true), (expected, true)]);
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_drops_a_blank_prompt_prefix() {
+        let node = node_with(None);
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut sent: Vec<(Value, bool)> = Vec::new();
+        let prompt = NodePrompt {
+            prefix: Some(" \n "),
+            text: "user",
+        };
+
+        run_chat_turns(
+            "node",
+            &node,
+            prompt,
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                let data = input
+                    .prepare_completion_data(input.role().model(), false)
+                    .unwrap();
+                sent.push((
+                    serde_json::to_value(input.message_content()).unwrap(),
+                    data.cache_leading_user_block,
+                ));
+                boxed_completion(async { Ok(("done".to_string(), vec![])) })
+            }),
+            &mut 1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sent, vec![(json!("user"), false)]);
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_elides_the_largest_tool_output_after_a_context_overflow() {
+        use crate::function::ToolCall;
+
+        let node = node_with(None);
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut calls = 0u32;
+        let mut resent: Option<Vec<ToolResult>> = None;
+
+        let out = run_chat_turns(
+            "node",
+            &node,
+            "user".into(),
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, _ctx, _abort| {
+                calls += 1;
+                match calls {
+                    1 => boxed_completion(async {
+                        let big = ToolCall::new(
+                            "fs_cat".into(),
+                            json!({"path": "big.txt"}),
+                            Some("id-0".into()),
+                        );
+                        let small = ToolCall::new(
+                            "fs_cat".into(),
+                            json!({"path": "small.txt"}),
+                            Some("id-1".into()),
+                        );
+                        Ok((
+                            String::new(),
+                            vec![
+                                ToolResult::new(big, json!("x".repeat(10_000))),
+                                ToolResult::new(small, json!("ok")),
+                            ],
+                        ))
+                    }),
+                    2 => boxed_completion(async {
+                        Err(crate::client::catch_error(
+                            &json!({"message": "prompt is too long: 250000 tokens > 200000 maximum"}),
+                            400,
+                        )
+                        .unwrap_err())
+                    }),
+                    _ => {
+                        resent = input.tool_calls().clone().map(|t| t.tool_results);
+                        boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                    }
+                }
+            }),
+            &mut 1,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(out.text, "done");
+        assert_eq!(calls, 3, "the overflow resend spends no attempt");
+        let resent = resent.expect("the resend carries the tool round");
+        let big = resent[0].output.as_str().unwrap();
+        assert!(big.contains("[truncated:"), "{big}");
+        assert!(big.chars().count() < 3_000, "{}", big.chars().count());
+        assert_eq!(resent[0].call.arguments, json!({"path": "big.txt"}));
+        assert_eq!(resent[1].output, json!("ok"));
+        assert_eq!(resent[1].call.arguments, json!({"path": "small.txt"}));
+    }
+
+    /// The gate opens on the first successful model reply rather than at
+    /// the end of the node, so a warm-start map's other items start while
+    /// this one is still in its tool rounds.
+    #[tokio::test(start_paused = true)]
+    async fn run_chat_turns_opens_the_warm_start_gate_after_the_first_reply() {
+        use super::super::map::{wait_for_warm_gate, warm_gate, with_warm_gate};
+
+        let (gate, waiters) = warm_gate();
+        let started = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            wait_for_warm_gate(waiters).await;
+            started.elapsed()
+        });
+        let node = node_with(None);
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut calls = 0u32;
+
+        with_warm_gate(
+            Some(gate),
+            run_chat_turns(
+                "node",
+                &node,
+                "user".into(),
+                &mut ctx,
+                &abort,
+                &mut completion_runner(|_input, _ctx, _abort| {
+                    calls += 1;
+                    let first = calls == 1;
+                    boxed_completion(async move {
+                        if first {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                            Ok((String::new(), one_tool_round()))
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            Ok(("done".to_string(), vec![]))
+                        }
+                    })
+                }),
+                &mut 1,
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(waiter.await.unwrap(), Duration::from_secs(5));
+    }
+
+    /// A first call that fails transiently leaves the gate shut, so the
+    /// held items wait for the retry that succeeds instead of all starting
+    /// into the same rate limit.
+    #[tokio::test(start_paused = true)]
+    async fn run_chat_turns_keeps_the_warm_start_gate_shut_through_a_failed_first_call() {
+        use super::super::map::{warm_gate, with_warm_gate};
+
+        let (gate, waiters) = warm_gate();
+        let mut node = node_with(None);
+        node.max_attempts = 2;
+        let mut ctx = plain_ctx();
+        let abort = create_abort_signal();
+        let mut open_at_call = Vec::new();
+
+        with_warm_gate(
+            Some(gate),
+            run_chat_turns(
+                "node",
+                &node,
+                "user".into(),
+                &mut ctx,
+                &abort,
+                &mut completion_runner(|_input, _ctx, _abort| {
+                    open_at_call.push(*waiters.borrow());
+                    if open_at_call.len() == 1 {
+                        boxed_completion(async { Err(rate_limited()) })
+                    } else {
+                        boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                    }
+                }),
+                &mut 1,
+            ),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(open_at_call, [false, false]);
+        assert!(*waiters.borrow(), "the successful retry opens the gate");
     }
 
     /// The TTL every request of a node's conversation asks for: its opening
@@ -1542,7 +2072,7 @@ mod tests {
         run_chat_turns(
             "node",
             node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|input, _ctx, _abort| {
@@ -1561,6 +2091,7 @@ mod tests {
                     boxed_completion(async { Ok(("done".to_string(), vec![])) })
                 }
             }),
+            &mut 1,
         )
         .await
         .unwrap();
@@ -1593,7 +2124,7 @@ mod tests {
     /// log of a multi-node graph can tell which node (e.g. the librarian's
     /// `synthesize`) hit the blip: one per empty turn, one per retried
     /// attempt, and the exhausted attempt carries no retry warn.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn usage_probe_empty_completion_warns_name_the_node_id() {
         use crate::testing::{install_log_collector, warn_snapshot};
 
@@ -1608,7 +2139,7 @@ mod tests {
         let err = run_with_retries(
             node_id,
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1676,7 +2207,7 @@ mod tests {
         let err = run_with_retries(
             node_id,
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1701,7 +2232,7 @@ mod tests {
     /// text leaves `accumulated` empty, so a following empty turn is also
     /// classed as an empty completion (and retried), even though the attempt
     /// did issue tool calls.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn usage_probe_tool_round_without_text_then_empty_turn_is_an_empty_completion() {
         use crate::function::ToolCall;
 
@@ -1715,7 +2246,7 @@ mod tests {
         let out = run_with_retries(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, _abort| {
@@ -1775,7 +2306,7 @@ mod tests {
         let err = run_chat_turns(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(|_input, _ctx, abort| {
@@ -1784,6 +2315,7 @@ mod tests {
                     Ok(("partial".to_string(), vec![]))
                 })
             }),
+            &mut 1,
         )
         .await
         .expect_err("partial output from an aborted call is not a success");
@@ -2238,7 +2770,7 @@ mod tests {
         let out = bounded_run(
             "node",
             &node,
-            "user",
+            "user".into(),
             &mut ctx,
             &abort,
             &mut completion_runner(move |_input, _ctx, _abort| {
@@ -2330,6 +2862,36 @@ mod tests {
 
             assert_eq!(inline_role_for("n", &node, &ctx).can_spawn_agents(), flag);
         }
+    }
+
+    /// An embedded `__INPUT__` role would fold its template into the first
+    /// text part, which is the cached prefix; the node's instructions go to
+    /// the system message instead and leave the prefix byte-identical.
+    #[test]
+    fn inline_role_sends_instructions_as_system_and_keeps_the_prefix_part_intact() {
+        use crate::client::MessageRole;
+
+        let ctx = plain_ctx();
+        let node = node_with(None);
+        let (regular, mcp) = categorize_tools(node.tools.as_deref());
+        let role =
+            build_inline_role("n", &node, Some("You review."), &regular, &mcp, &ctx).unwrap();
+        assert!(!role.is_embedded_prompt());
+        let mut input = Input::from_str(&ctx, "item text", Some(role.clone())).unwrap();
+        input.set_cached_prefix("shared facts");
+
+        let messages = role.build_messages(&input);
+
+        assert_eq!(messages[0].role, MessageRole::System);
+        let user = messages.last().unwrap();
+        assert_eq!(user.role, MessageRole::User);
+        assert_eq!(
+            serde_json::to_value(&user.content).unwrap(),
+            json!([
+                {"type": "text", "text": "shared facts"},
+                {"type": "text", "text": "item text"},
+            ])
+        );
     }
 
     #[test]
@@ -2787,6 +3349,7 @@ mod tests {
                     Err(Error::new(crate::client::ApiStatusError {
                         status: 400,
                         message: "rejected".to_string(),
+                        retry_after: None,
                     }))
                 } else {
                     Ok(("ok".to_string(), vec![]))
@@ -2828,6 +3391,7 @@ mod tests {
                     Err(Error::new(crate::client::ApiStatusError {
                         status: 400,
                         message: "rejected".to_string(),
+                        retry_after: None,
                     }))
                 } else {
                     Ok(("ok".to_string(), vec![]))

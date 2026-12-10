@@ -229,9 +229,10 @@ fn get_api_base_ext(self_: &OpenAICompatibleClient) -> Result<String> {
 pub async fn generic_rerank(builder: RequestBuilder, _model: &Model) -> Result<RerankOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let mut data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
     if data.get("results").is_none()
         && data.get("data").is_some()
@@ -333,6 +334,7 @@ mod tests {
             stream,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()

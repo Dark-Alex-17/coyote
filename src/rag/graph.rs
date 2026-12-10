@@ -367,6 +367,7 @@ pub async fn extract_entities(
         stream: false,
         prompt_cache_ttl: None,
         structured_output: None,
+        cache_leading_user_block: false,
     };
     let output = client
         .chat_completions_inner(&reqwest_client, data)

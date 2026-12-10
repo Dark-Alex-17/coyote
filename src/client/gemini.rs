@@ -280,9 +280,10 @@ fn resolve_oauth_provider(self_: &GeminiClient) -> Result<(Box<dyn OAuthProvider
 async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;

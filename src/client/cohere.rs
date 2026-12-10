@@ -113,9 +113,10 @@ async fn chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
     debug!("non-stream-data: {data}");
@@ -139,16 +140,22 @@ async fn chat_completions_streaming(
         if let Some(typ) = data["type"].as_str() {
             match typ {
                 "content-delta" => {
-                    if let Some(text) = data["delta"]["message"]["content"]["text"].as_str() {
+                    let content = &data["delta"]["message"]["content"];
+                    if let Some(thinking) = content["thinking"].as_str() {
+                        handler.thinking_text(thinking);
+                    } else if let Some(text) = content["text"].as_str() {
+                        handler.thinking_stopped();
                         handler.text(text)?;
                     }
                 }
                 "tool-plan-delta" => {
                     if let Some(text) = data["delta"]["message"]["tool_plan"].as_str() {
+                        handler.thinking_stopped();
                         handler.text(text)?;
                     }
                 }
                 "tool-call-start" => {
+                    handler.thinking_stopped();
                     if let (Some(function), Some(id)) = (
                         data["delta"]["message"]["tool_calls"]["function"].as_object(),
                         data["delta"]["message"]["tool_calls"]["id"].as_str(),
@@ -193,9 +200,10 @@ async fn chat_completions_streaming(
 async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
@@ -213,10 +221,23 @@ struct EmbeddingsResBodyEmbeddings {
 }
 
 fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
-    let mut text = data["message"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let mut text = String::new();
+    let mut display_thinking = vec![];
+    for block in data["message"]["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("thinking") => {
+                if let Some(thinking) = block["thinking"].as_str() {
+                    display_thinking.push(thinking.to_string());
+                }
+            }
+            _ if text.is_empty() => {
+                if let Some(block_text) = block["text"].as_str() {
+                    text = block_text.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
 
     let mut tool_calls = vec![];
     if let Some(calls) = data["message"]["tool_calls"].as_array() {
@@ -246,7 +267,12 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
     if text.is_empty() && tool_calls.is_empty() {
         bail!("Invalid response data: {data}");
     }
-    let output = ChatCompletionsOutput { text, tool_calls, ..Default::default() };
+    let output = ChatCompletionsOutput {
+        text,
+        tool_calls,
+        display_thinking,
+        ..Default::default()
+    };
     Ok(output)
 }
 
@@ -255,6 +281,53 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
     use std::sync::Arc;
+
+    #[test]
+    fn a_thinking_block_is_shown_apart_from_the_reply() {
+        let data = json!({"message": {"content": [
+            {"type": "thinking", "thinking": "pondering"},
+            {"type": "text", "text": "answer"}
+        ]}});
+
+        let output = extract_chat_completions(&data).unwrap();
+
+        assert_eq!(output.text, "answer");
+        assert_eq!(output.display_thinking, ["pondering"]);
+        assert!(output.thinking.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn streamed_thinking_is_shown_once_and_kept_out_of_the_text() {
+        use crate::client::stream::test_support::{
+            ThisThreadRecording, detached_pair_with_text, new_handler,
+        };
+
+        let body: String = [
+            json!({"type": "content-delta", "delta": {"message": {"content": {"thinking": "pon"}}}}),
+            json!({"type": "content-delta", "delta": {"message": {"content": {"thinking": "dering"}}}}),
+            json!({"type": "content-delta", "delta": {"message": {"content": {"text": "answer"}}}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let url = test_server::serve_once("text/event-stream", body).await;
+        let recording = ThisThreadRecording::install();
+        let (mut handler, _rx) = new_handler();
+
+        chat_completions_streaming(
+            test_server::client().post(url),
+            &mut handler,
+            &Model::new("cohere-test", "command-test"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(recording.events(), detached_pair_with_text("pondering"));
+        let (text, _, thinking, _) = handler.take();
+        assert_eq!(text, "answer");
+        assert!(thinking.is_empty());
+    }
 
     #[test]
     fn native_structured_output_dialect_is_none() {

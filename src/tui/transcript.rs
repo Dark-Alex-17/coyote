@@ -142,6 +142,10 @@ pub(super) struct Transcript {
     /// Whether a reply's reasoning starts open, for replies pushed from
     /// now on.
     auto_expand_thinking: bool,
+    /// Thinking a provider reported apart from the reply's text. The next
+    /// reply cell opened takes it as its leading think span; what no reply
+    /// claims becomes a cell of its own when the round's text ends.
+    pending_thinking: String,
 }
 
 impl Transcript {
@@ -167,11 +171,47 @@ impl Transcript {
             full_output_bytes: 0,
             floors: Vec::new(),
             auto_expand_thinking: false,
+            pending_thinking: String::new(),
         }
     }
 
     pub(super) fn set_auto_expand_thinking(&mut self, open: bool) {
         self.auto_expand_thinking = open;
+    }
+
+    pub(super) fn stage_thinking(&mut self, text: &str) {
+        if !self.pending_thinking.is_empty() {
+            self.pending_thinking.push_str("\n\n");
+        }
+        self.pending_thinking.push_str(text.trim());
+    }
+
+    fn take_thinking_span(&mut self) -> String {
+        if self.pending_thinking.is_empty() {
+            return String::new();
+        }
+        think_span(&std::mem::take(&mut self.pending_thinking))
+    }
+
+    /// The think span the reply's first streamed cell opens with, so final
+    /// text that arrives without it keeps the reasoning streamed above it.
+    fn streamed_thinking_span(&self) -> String {
+        let first = self.stream_parts.first().copied().or(self.stream);
+        match first.and_then(|index| self.cells.get(index)) {
+            Some(Cell::Assistant { source, .. }) => cells::leading_thinking(source, true)
+                .map(think_span)
+                .unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+
+    /// Gives staged thinking no reply claimed a cell of its own, so it
+    /// stays above what the round does next.
+    pub(super) fn flush_thinking(&mut self) {
+        let span = self.take_thinking_span();
+        if !span.is_empty() {
+            self.push(Cell::assistant(span, true));
+        }
     }
 
     pub(super) fn cells(&self) -> &[Cell] {
@@ -386,8 +426,10 @@ impl Transcript {
     /// Opens the next part of a cut reply with what the cut carried and
     /// held back, followed by `delta`.
     fn open_carried_stream(&mut self, delta: &str) {
-        let source =
-            std::mem::take(&mut self.stream_carry) + &std::mem::take(&mut self.stream_held) + delta;
+        let source = self.take_thinking_span()
+            + &std::mem::take(&mut self.stream_carry)
+            + &std::mem::take(&mut self.stream_held)
+            + delta;
         self.open_stream(Cell::assistant(source, false));
     }
 
@@ -441,9 +483,25 @@ impl Transcript {
     /// cells a command cut off go, and the text takes the open cell, or a
     /// cell of its own at the end when none is open.
     pub(super) fn finish_stream(&mut self, text: String) {
+        // Staged reasoning and the reply's own leading span become one span,
+        // since only a leading span renders as a fold.
+        let text = match cells::leading_thinking(&text, true) {
+            Some(inline) if !self.pending_thinking.is_empty() => {
+                self.stage_thinking(inline);
+                cells::without_think_spans(&text, true).to_string()
+            }
+            _ => text,
+        };
+        let staged = self.take_thinking_span();
+        let lead = if staged.is_empty() && cells::leading_thinking(&text, true).is_none() {
+            self.streamed_thinking_span()
+        } else {
+            staged
+        };
         for index in std::mem::take(&mut self.stream_parts).into_iter().rev() {
             self.remove(index);
         }
+        let text = lead + &text;
         match self.close_stream() {
             Some(Cell::Assistant {
                 source,
@@ -1367,6 +1425,10 @@ impl Transcript {
             })?;
         self.cell_mut(index)?.output_for("")
     }
+}
+
+fn think_span(thinking: &str) -> String {
+    format!("<think>{thinking}</think>\n\n")
 }
 
 /// The offset that moves the view the least it has to for line `header`

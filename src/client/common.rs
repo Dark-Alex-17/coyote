@@ -8,7 +8,7 @@ use crate::hooks::{self, HookEvent};
 use crate::turn::{BusyGuard, emit_assistant_text, emit_notice};
 use crate::{
     config::{AppConfig, Input, RequestContext},
-    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls},
+    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls, loop_guard_exempt},
     render::render_stream,
     utils::*,
 };
@@ -417,6 +417,9 @@ pub struct ChatCompletionsData {
     /// and the client has a native dialect: Some means this client writes it
     /// into the body. See `Client::completion_data`.
     pub structured_output: Option<StructuredOutputSpec>,
+    /// Asks the Anthropic clients for a cache breakpoint on the first block of
+    /// the first user message, which then holds a prefix shared across calls.
+    pub cache_leading_user_block: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -424,6 +427,10 @@ pub struct ChatCompletionsOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub thinking: Vec<ThinkingBlock>,
+    /// Reasoning the provider returned with no block to replay (Gemini
+    /// thought parts, Cohere thinking content). Shown only; never stored
+    /// in history or sent back.
+    pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
 }
 
@@ -756,6 +763,7 @@ pub async fn call_chat_completions(
                 mut text,
                 tool_calls,
                 thinking,
+                display_thinking,
                 usage,
             } = ret;
             ctx.record_run_call(succeeded_call(usage.as_ref(), client.model()));
@@ -764,14 +772,21 @@ pub async fn call_chat_completions(
             // bus consumers consistent with what a streamed reply would have
             // published. OpenAI-compatible replies fold `reasoning_content`
             // into the text as a `<think>` span and leave `thinking` empty.
-            let carried_thinking = !thinking.is_empty() || text.trim_start().starts_with("<think>");
+            let carried_thinking = !thinking.is_empty()
+                || !display_thinking.is_empty()
+                || text.trim_start().starts_with("<think>");
             if carried_thinking && ctx.render_mode != RenderMode::Silent {
+                let origin = Origin::from(&*ctx);
                 bus().publish(Event::ThinkingStarted {
-                    origin: Origin::from(&*ctx),
+                    origin: origin.clone(),
                 });
-                bus().publish(Event::ThinkingStopped {
-                    origin: Origin::from(&*ctx),
-                });
+                for block in &thinking {
+                    publish_thinking_text(block, &origin);
+                }
+                for text in &display_thinking {
+                    publish_display_thinking(text, &origin);
+                }
+                bus().publish(Event::ThinkingStopped { origin });
             }
             if !text.is_empty() {
                 if extract_code {
@@ -1033,6 +1048,7 @@ pub async fn call_chat_completions_streaming_quiet(
             text,
             tool_calls,
             thinking,
+            display_thinking: _,
             usage,
         } = output;
         let aborted = abort_signal.aborted();
@@ -1118,9 +1134,11 @@ async fn finish_completion(
     if let Some(first) = tool_results.first_mut() {
         first.thinking = thinking;
     }
-    tool_results
-        .iter()
-        .for_each(|res| ctx.tool_scope.tool_tracker.record_call(res.call.clone()));
+    for res in &tool_results {
+        if !loop_guard_exempt(ctx, &res.call.name) {
+            ctx.tool_scope.tool_tracker.record_call(res.call.clone());
+        }
+    }
     Ok((text, tool_results))
 }
 
@@ -1136,6 +1154,8 @@ pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<Rer
 pub struct ApiStatusError {
     pub status: u16,
     pub message: String,
+    /// The response's `Retry-After`, when it sent a parseable one.
+    pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for ApiStatusError {
@@ -1145,6 +1165,34 @@ impl std::fmt::Display for ApiStatusError {
 }
 
 impl std::error::Error for ApiStatusError {}
+
+/// `Retry-After` as delta-seconds or an HTTP-date. A date already past
+/// reads as zero.
+pub(crate) fn retry_after_from(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
+}
+
+/// Attaches `retry_after` to the [`ApiStatusError`] at the root of `err`;
+/// any other error comes back unchanged.
+pub(crate) fn with_retry_after(
+    mut err: anyhow::Error,
+    retry_after: Option<Duration>,
+) -> anyhow::Error {
+    if let Some(api) = err.downcast_mut::<ApiStatusError>() {
+        api.retry_after = retry_after;
+    }
+    err
+}
 
 /// An agent node's attempt outlived the node's `timeout`. A retry would
 /// get the same budget for the same work, so it is not worth repeating.
@@ -1189,12 +1237,28 @@ fn should_retry_auth(err: &anyhow::Error, client_name: &str) -> bool {
     distrust_access_token(client_name, &token)
 }
 
+/// [`catch_error`] that also carries the response's `Retry-After` on the
+/// resulting [`ApiStatusError`]. Take `headers` before reading the body.
+pub(crate) fn catch_error_with_headers(
+    data: &Value,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<()> {
+    catch_error(data, status).map_err(|e| with_retry_after(e, retry_after_from(headers)))
+}
+
 pub fn catch_error(data: &Value, status: u16) -> Result<()> {
     if (200..300).contains(&status) {
         return Ok(());
     }
     debug!("Invalid response, status: {status}, data: {data}");
-    let api_error = |message: String| anyhow::Error::new(ApiStatusError { status, message });
+    let api_error = |message: String| {
+        anyhow::Error::new(ApiStatusError {
+            status,
+            message,
+            retry_after: None,
+        })
+    };
     if let Some(error) = data["error"].as_object() {
         if let (Some(typ), Some(message)) = (
             json_str_from_map(error, "type"),
@@ -1232,6 +1296,50 @@ pub fn catch_error(data: &Value, status: u16) -> Result<()> {
     Err(api_error(format!(
         "Invalid response data: {data} (status: {status})"
     )))
+}
+
+#[cfg(test)]
+mod retry_after_tests {
+    use super::*;
+
+    fn retry_after_headers(value: &str) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_and_http_dates() {
+        assert_eq!(
+            retry_after_from(&retry_after_headers("7")),
+            Some(Duration::from_secs(7))
+        );
+        let in_a_minute = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let wait = retry_after_from(&retry_after_headers(&in_a_minute)).unwrap();
+        assert!(
+            (Duration::from_secs(55)..=Duration::from_secs(60)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(
+            retry_after_from(&retry_after_headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after_from(&retry_after_headers("soon")), None);
+        assert_eq!(retry_after_from(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn with_retry_after_sets_it_on_a_status_error_only() {
+        let err = with_retry_after(
+            catch_error(&json!({"error": "slow down"}), 429).unwrap_err(),
+            Some(Duration::from_secs(3)),
+        );
+        let api = err.downcast_ref::<ApiStatusError>().unwrap();
+        assert_eq!(api.retry_after, Some(Duration::from_secs(3)));
+
+        let plain = with_retry_after(anyhow::anyhow!("boom"), Some(Duration::from_secs(3)));
+        assert_eq!(plain.to_string(), "boom");
+    }
 }
 
 pub fn json_str_from_map<'a>(
@@ -1441,6 +1549,7 @@ pub(crate) mod test_fakes {
                 text: self.text.clone(),
                 tool_calls: vec![],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
             })
         }
@@ -1532,7 +1641,7 @@ mod tests {
     use super::*;
 
     use super::super::access_token::{is_rejected, set_access_token};
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
     use crate::config::{RunStats, RunStatsSnapshot};
     use crate::events::RecordingSink;
     use anyhow::Error;
@@ -1762,6 +1871,7 @@ mod tests {
         Error::new(ApiStatusError {
             status,
             message: format!("error (status: {status})"),
+            retry_after: None,
         })
         .context("Failed to call chat-completions api")
     }
@@ -1862,6 +1972,7 @@ mod tests {
         Error::new(ApiStatusError {
             status: 401,
             message: "error (status: 401)".to_string(),
+            retry_after: None,
         })
     }
 
@@ -1910,6 +2021,7 @@ mod tests {
                 text: paced_text(),
                 tool_calls: vec![paced_tool_call()],
                 thinking: vec![paced_thinking()],
+                display_thinking: vec![],
                 usage: self.usage.clone(),
             })
         }
@@ -2149,6 +2261,7 @@ mod tests {
             Error::new(ApiStatusError {
                 status: self.status,
                 message: format!("error (status: {})", self.status),
+                retry_after: None,
             })
         }
     }
@@ -2231,6 +2344,36 @@ mod tests {
                 ..Default::default()
             }
         );
+    }
+
+    #[tokio::test]
+    async fn finish_completion_keeps_agent_exempt_tools_off_the_loop_tracker() {
+        let mut ctx = quiet_ctx();
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "long-poll-agent".into(),
+            loop_guard_exempt_tools: vec!["long-poll-probe-x7x".into()],
+            ..Default::default()
+        }));
+        let exempt = ToolCall::new(
+            "long-poll-probe-x7x".into(),
+            json!({"a": 1}),
+            Some("id1".into()),
+        );
+        let other = ToolCall::new(
+            "long-poll-probe-x7y".into(),
+            json!({"a": 1}),
+            Some("id2".into()),
+        );
+        for _ in 0..2 {
+            for call in [&exempt, &other] {
+                finish_completion(&mut ctx, String::new(), vec![call.clone()], vec![])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&exempt).is_none());
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&other).is_some());
     }
 
     #[tokio::test]
@@ -2991,6 +3134,121 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial]
+    async fn plain_transport_publishes_the_thinking_text_inside_the_pair() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-plain".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut client = paced_client(false);
+        client.nonstream_replies = true;
+        let sink = RecordingSink::install();
+
+        call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        let origin = Origin {
+            agent_id: Some("thinking-text-plain".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-plain")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "hmm".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    /// Reasoning with no block to replay is shown inside the pair and goes
+    /// no further: the reply text and the results carry none of it.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn plain_transport_shows_display_only_thinking_and_keeps_it_out_of_the_reply() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-display".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = test_fakes::RecordingChatClient::new(
+            Model::default(),
+            vec![ChatCompletionsOutput {
+                display_thinking: vec!["pondering p4d".to_string()],
+                ..ChatCompletionsOutput::new("answer!")
+            }],
+        );
+        let sink = RecordingSink::install();
+
+        let (text, results) = call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "answer!");
+        assert!(results.is_empty());
+        let origin = Origin {
+            agent_id: Some("thinking-text-display".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-display")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "pondering p4d".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
     async fn a_silent_plain_transport_publishes_no_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -3032,6 +3290,8 @@ mod tests {
         test_fakes::FixedReplyClient::new(&output.text)
     }
 
+    /// The `<think>` span already draws the fold, so no thinking text is
+    /// published beside it and the fold is not shown twice.
     #[tokio::test]
     #[serial_test::serial]
     async fn plain_transport_publishes_one_thinking_pair_ahead_of_an_openai_think_span() {
@@ -3056,7 +3316,9 @@ mod tests {
             .drain()
             .into_iter()
             .filter(|event| match event {
-                Event::ThinkingStarted { origin } | Event::ThinkingStopped { origin } => {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
                     origin.agent_id.as_deref() == Some("thinking-origin-think-span")
                 }
                 Event::AssistantText { text, .. } => text.contains("answer!"),

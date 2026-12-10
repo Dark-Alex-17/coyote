@@ -4,7 +4,7 @@ use super::cost_report::{CacheHitWindow, cache_hit_warning, render_cost_report};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
 use super::rag_cache::{RagCache, RagKey};
-use super::run_stats::{RunCallOutcome, RunStats, UsageEntry};
+use super::run_stats::{RunCallOutcome, RunStats, UsageEntry, record_by_key};
 use super::session::{
     AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession,
     INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SystemPromptSplit,
@@ -21,6 +21,7 @@ use super::todo::TodoList;
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
+use super::usage_ledger::{self, UsageRecord};
 use super::{
     AGENTS_DIR_NAME, Agent, AgentVariables, AppConfig, AppState, AssetCategory, CREATE_TITLE_ROLE,
     CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
@@ -94,6 +95,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, read_dir, read_to_string, remove_dir_all, remove_file};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{env, fs, slice};
@@ -663,6 +665,12 @@ pub struct RequestContext {
     pub last_token_usage: Option<TokenUsage>,
     pub last_cost: Option<f64>,
 
+    /// A child's graph-branch usage, by model, shared with its branch forks.
+    /// A branch's session is a clone that is never written back, so the child
+    /// folds this into its own session once its graph run ends. `None` on a
+    /// root context, whose branch usage reaches its session as descendants.
+    branch_usage: Option<Arc<parking_lot::Mutex<IndexMap<String, UsageEntry>>>>,
+
     /// Prompt-side tokens from the most recent request that reported usage.
     /// Unlike `last_token_usage`, this is never clobbered by requests that
     /// report nothing (e.g. a stream rejected before `message_start`), so the
@@ -745,8 +753,8 @@ pub struct RequestContext {
     pub peer_assignment: Option<(String, Arc<Inbox>)>,
     pub escalation_queue: Option<Arc<EscalationQueue>>,
     /// Usage accumulator for the whole run, shared with every branch fork
-    /// and spawned child. `None` unless a caller began one on the root.
-    pub run_stats: Option<Arc<RunStats>>,
+    /// and spawned child.
+    pub run_stats: Arc<RunStats>,
     pub notification_queue: Arc<NotificationQueue>,
     pub current_depth: usize,
     pub auto_continue_count: usize,
@@ -824,6 +832,7 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -848,7 +857,7 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            run_stats: None,
+            run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -921,6 +930,7 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -949,9 +959,7 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            // Every production entry path (macro, -e, ACP, REPL, TUI) starts here, so
-            // children, forks and map sub-runs always reach a descendant ledger.
-            run_stats: Some(Arc::new(RunStats::default())),
+            run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -1061,6 +1069,7 @@ impl RequestContext {
             last_message: self.last_message.clone(),
             last_token_usage: self.last_token_usage.clone(),
             last_cost: self.last_cost,
+            branch_usage: self.branch_usage.clone(),
             last_prompt_token_usage: self.last_prompt_token_usage,
             valve_checkpoint_floor: self.valve_checkpoint_floor,
             system_prompt_split: parking_lot::Mutex::new(*self.system_prompt_split.lock()),
@@ -1139,6 +1148,7 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            branch_usage: Some(Arc::default()),
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -1323,16 +1333,12 @@ impl RequestContext {
     }
 
     pub fn begin_run_stats(&mut self) -> Arc<RunStats> {
-        self.run_stats
-            .get_or_insert_with(|| Arc::new(RunStats::default()))
-            .clone()
+        self.run_stats.clone()
     }
 
-    /// Records one attempted model call on the run's accumulator, if any.
+    /// Records one attempted model call on the run's accumulator.
     pub fn record_run_call(&self, outcome: RunCallOutcome) {
-        if let Some(stats) = &self.run_stats {
-            stats.record_outcome(outcome);
-        }
+        self.run_stats.record_outcome(outcome);
     }
 
     pub fn ensure_inbox(&mut self) -> Arc<Inbox> {
@@ -4119,15 +4125,21 @@ impl RequestContext {
                 "{}",
                 token_usage_log_line(agent, &model_id, usage, billed)
             );
+            self.append_usage_ledger(&model_id, usage, cost, billed);
             if let Some(session) = self.session.as_mut() {
                 session.accumulate_model_usage(&model_id, usage, cost);
-            }
-            if let Some(stats) = &self.run_stats {
-                if !self.records_own_usage() {
-                    stats.record_descendant(&self.usage_label(), &model_id, usage, cost);
-                } else if self.session.is_none() {
-                    stats.record_sessionless_own(&model_id, usage, cost);
+                if !self.persists_session
+                    && let Some(branch_usage) = &self.branch_usage
+                {
+                    record_by_key(&mut branch_usage.lock(), &model_id, usage, cost);
                 }
+            }
+            if !self.records_own_usage() {
+                self.run_stats
+                    .record_descendant(&self.usage_label(), &model_id, usage, cost);
+            } else if self.session.is_none() {
+                self.run_stats
+                    .record_sessionless_own(&model_id, usage, cost);
             }
             self.observe_cache_hit_rate(usage);
             // Partial usage from an aborted stream lands here on purpose:
@@ -4176,6 +4188,43 @@ impl RequestContext {
             .unwrap_or_else(|| "branch".to_string())
     }
 
+    fn append_usage_ledger(
+        &self,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+        billed: Option<f64>,
+    ) {
+        let app = &self.app.config;
+        if !app.usage_ledger || app.dry_run {
+            return;
+        }
+        let label = if self.records_own_usage() {
+            "root".to_string()
+        } else {
+            self.usage_label()
+        };
+        let record = UsageRecord {
+            session: self
+                .session
+                .as_ref()
+                .map(|session| session.name().to_string()),
+            agent: self.agent.as_ref().map(|agent| agent.name().to_string()),
+            agent_id: self.self_agent_id.clone(),
+            node: self.graph_node.clone(),
+            label,
+            ..UsageRecord::new(model_id, usage, cost, billed)
+        };
+        if let Err(err) = usage_ledger::append(&usage_ledger::ledger_dir(), &record) {
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if WARNED.swap(true, Ordering::Relaxed) {
+                debug!("Failed to append to the usage ledger: {err}");
+            } else {
+                warn!("Failed to append to the usage ledger: {err}");
+            }
+        }
+    }
+
     fn observe_cache_hit_rate(&mut self, usage: &TokenUsage) {
         let threshold = self.app.config.cache_hit_warn_threshold;
         let Some(rate) =
@@ -4207,20 +4256,27 @@ impl RequestContext {
         if !self.records_own_usage() {
             return;
         }
-        if let (Some(stats), Some(session)) = (&self.run_stats, self.session.as_mut()) {
-            session.absorb_descendants(stats.take_descendants());
+        if let Some(session) = self.session.as_mut() {
+            session.absorb_descendants(self.run_stats.take_descendants());
         }
+    }
+
+    /// Folds the usage this child's graph branches recorded into its own
+    /// session. The run's descendant ledger already counts those calls, so
+    /// this only moves them into the child's session file.
+    pub(crate) fn absorb_branch_usage(&mut self) {
+        let (Some(branch_usage), Some(session)) = (&self.branch_usage, self.session.as_mut())
+        else {
+            return;
+        };
+        session.absorb_own_usage(std::mem::take(&mut *branch_usage.lock()));
     }
 
     /// What `.cost` prints: the session's usage and its descendants', or
     /// this run's when no session holds it. Descendant usage not yet
     /// absorbed into the session is counted too.
     pub fn cost_report(&self) -> String {
-        let pending = self
-            .run_stats
-            .as_ref()
-            .map(|stats| stats.descendants())
-            .unwrap_or_default();
+        let pending = self.run_stats.descendants();
         match &self.session {
             Some(session) => {
                 let mut descendants = session.descendants().clone();
@@ -4233,11 +4289,7 @@ impl RequestContext {
                 render_cost_report(&own, session.usage_by_model(), &descendants, true)
             }
             None => {
-                let own_by_model = self
-                    .run_stats
-                    .as_ref()
-                    .map(|stats| stats.sessionless_own())
-                    .unwrap_or_default();
+                let own_by_model = self.run_stats.sessionless_own();
                 let mut own = UsageEntry::default();
                 for entry in own_by_model.values() {
                     own.merge(entry);
@@ -4701,15 +4753,14 @@ impl RequestContext {
     /// indexed skill grants is answered without reading any skill file, and
     /// so is one an indexed skill grants, through the index's policy.
     pub(crate) fn skill_required_for_tool(&self, tool: &str) -> Option<String> {
+        use super::skill_registry::GrantLookup;
+
         let app = self.app.config.as_ref();
         let gate = self.agent_tool_gate(app);
-        let (skill, policy) = match self
-            .skill_registry
-            .indexed_unloaded_grant(tool, &app.mapping_tools)
-        {
-            Some(None) => return None,
-            Some(Some(skill)) => (skill, self.skill_registry.indexed_policy()?),
-            None => {
+        let (skill, policy) = match self.skill_registry.grant_lookup(tool, &app.mapping_tools) {
+            GrantLookup::NotGranted => return None,
+            GrantLookup::Granted { skill, policy } => (skill, policy),
+            GrantLookup::NoIndex => {
                 let policy = SkillPolicy::effective(
                     app,
                     self.role.as_ref(),
@@ -4760,9 +4811,11 @@ impl RequestContext {
     }
 
     /// Loads the skills a resumed session recorded, so the tool-pool rebuild
-    /// that follows offers what they grant. A session never writes skill
-    /// instructions into its prompt, so those of a loaded skill the history
-    /// does not hold are queued for the next user turn.
+    /// that follows offers what they grant. A recorded skill's instructions
+    /// are already in the history, the compressed system message or the
+    /// saved queue. A session never writes skill instructions into its
+    /// prompt, so those of a skill loaded before the session was entered
+    /// are queued for the next user turn.
     fn restore_session_skills(&mut self, app: &AppConfig, session: &mut Session) {
         if !session.loaded_skills().is_empty() {
             match SkillPolicy::effective(app, self.role.as_ref(), self.chat_agent(), Some(session))
@@ -4782,9 +4835,14 @@ impl RequestContext {
                 Err(e) => warn!("Failed to restore the session's skills: {e}"),
             }
         }
+        session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
         for skill in self.skill_registry.loaded_skills() {
-            if !skill.body().is_empty() && !session.history_delivers_skill(skill.name()) {
-                session.queue_skill_instructions(skill.name(), skill_instructions_block(skill));
+            let recorded = session
+                .loaded_skills()
+                .iter()
+                .any(|name| name == skill.name());
+            if !skill.body().is_empty() && !recorded {
+                session.seat_skill_instructions(skill.name(), skill_instructions_block(skill));
             }
         }
     }
@@ -7984,6 +8042,54 @@ impl RequestContext {
         Ok(format!("✓ {verb} skill at '{}'.\n", path.display()))
     }
 
+    /// Loads `skill` and rebuilds the tool scope around it, unloading it
+    /// again when the rebuild fails. Callers run their own pre-checks and
+    /// deliver the instructions.
+    pub(crate) async fn activate_skill(
+        &mut self,
+        skill: Skill,
+        abort_signal: AbortSignal,
+    ) -> Result<super::skill_registry::ActivatedSkill> {
+        let name = skill.name().to_string();
+        let warnings = self
+            .agent_tool_gate(&self.app.config)
+            .map(|gate| gate.warnings(&skill))
+            .unwrap_or_default();
+        let instructions = skill_instructions_block(&skill);
+        self.skill_registry.insert(skill)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(unload_err) = self.skill_registry.unload(&name) {
+                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
+            }
+            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(super::skill_registry::ActivatedSkill {
+            instructions,
+            warnings,
+        })
+    }
+
+    /// Unloads skill `name` and rebuilds the tool scope without it, loading
+    /// it back when the rebuild fails.
+    pub(crate) async fn deactivate_skill(
+        &mut self,
+        name: &str,
+        abort_signal: AbortSignal,
+    ) -> Result<()> {
+        let skill = self.skill_registry.unload(name)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(restore_err) = self.skill_registry.insert(skill) {
+                warn!(
+                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
+                );
+            }
+            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(())
+    }
+
     pub async fn load_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
         paths::validate_skill_name(name)?;
         if !self.app.config.function_calling_support {
@@ -8024,43 +8130,21 @@ impl RequestContext {
             bail!("Skill '{name}' requires MCP servers, which are disabled");
         }
 
-        let warnings = self
-            .agent_tool_gate(&self.app.config)
-            .map(|gate| gate.warnings(&skill))
-            .unwrap_or_default();
-        let instructions = (!skill.body().is_empty()).then(|| skill_instructions_block(&skill));
-        self.skill_registry.insert(skill)?;
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(unload_err) = self.skill_registry.unload(name) {
-                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
-            }
-            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
-        }
-        self.sync_session_loaded_skills();
+        let has_body = !skill.body().is_empty();
+        let activated = self.activate_skill(skill, abort_signal).await?;
         // A session sends its first system message for good, so the
         // instructions ride on the next user turn instead.
-        if let (Some(session), Some(instructions)) = (self.session.as_mut(), instructions) {
-            session.queue_skill_instructions(name, instructions);
+        if let Some(session) = self.session.as_mut().filter(|_| has_body) {
+            session.queue_skill_instructions(name, activated.instructions);
         }
 
         OutputSink::diagnostic().println(format_args!("✓ Loaded skill '{name}'."));
-        report_withheld_tools(&warnings, true);
+        report_withheld_tools(&activated.warnings, true);
         Ok(())
     }
 
     pub async fn unload_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
-        let skill = self.skill_registry.unload(name)?;
-
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(restore_err) = self.skill_registry.insert(skill) {
-                warn!(
-                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
-                );
-            }
-            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
-        }
-        self.sync_session_loaded_skills();
-
+        self.deactivate_skill(name, abort_signal).await?;
         println!("✓ Unloaded skill '{name}'.");
         Ok(())
     }
@@ -8871,11 +8955,15 @@ const TOOL_LOOP_CHECKPOINT_WINDOW_RATIO: f32 = 0.25;
 /// Floor below which a mid-loop checkpoint never fires, so short tool
 /// loops on small-window models keep their single-turn shape.
 const TOOL_LOOP_CHECKPOINT_MIN_TOKENS: usize = 2_000;
+/// Ceiling on the checkpoint size, so large-window models still commit
+/// tool rounds before they grow the uncached tail of every request.
+const TOOL_LOOP_CHECKPOINT_MAX_TOKENS: usize = 40_000;
 
 /// In-flight tool-round size at which a mid-loop checkpoint commits them.
 fn tool_loop_checkpoint_tokens(window: Option<usize>) -> usize {
-    (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
-        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize
+    let share = (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
+        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+    share.min(TOOL_LOOP_CHECKPOINT_MAX_TOKENS)
 }
 
 /// Which bound the in-flight tool rounds crossed.
@@ -9918,6 +10006,105 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn record_token_usage_appends_each_call_to_the_usage_ledger_unless_dry_run() {
+        let guard = TestConfigDirGuard::new("usage-ledger");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        child.record_token_usage(Some(usage_call(40)), &priced_model());
+        ctx.record_token_usage(None, &priced_model());
+        ctx.update_app_config(|app| app.dry_run = true);
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["agent_id"], serde_json::Value::Null);
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert!(
+            lines[0]["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.002).abs() < 1e-12)
+        );
+        assert_eq!(lines[1]["label"], "agent_test_1");
+        assert_eq!(lines[1]["agent_id"], "agent_test_1");
+        assert_eq!(lines[1]["cache_read"], 40);
+    }
+
+    #[test]
+    #[serial]
+    fn usage_ledger_line_names_the_session_agent_and_graph_node_it_ran_under() {
+        let guard = TestConfigDirGuard::new("usage-ledger-context");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        let mut session = Session::default();
+        session.set_name("ledger-session".to_string());
+        ctx.session = Some(session);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "ledger-agent".to_string(),
+            ..AgentConfig::default()
+        }));
+        ctx.graph_node = Some("plan".to_string());
+
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                cache_read_input_tokens: Some(40),
+                cache_creation_input_tokens: Some(50),
+                ..Default::default()
+            }),
+            &priced_model(),
+        );
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let contents = std::fs::read_to_string(&files[0]).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(line["session"], "ledger-session");
+        assert_eq!(line["agent"], "ledger-agent");
+        assert_eq!(line["node"], "plan");
+        assert_eq!(line["pid"], std::process::id());
+        assert_eq!(line["model"], priced_model().id());
+        assert_eq!(line["input"], 100);
+        assert_eq!(line["output"], 10);
+        assert_eq!(line["cache_read"], 40);
+        assert_eq!(line["cache_write_5m"], 50);
+        assert_eq!(line["cache_write_1h"], 0);
+        assert!(
+            line["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.00304).abs() < 1e-12),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn generate_prompt_context_omits_costs_that_render_as_zero() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
@@ -10051,7 +10238,7 @@ mod tests {
         ctx.record_token_usage(Some(usage_call(0)), &priced_model());
         ctx.record_token_usage(Some(usage_call(0)), &priced_model());
 
-        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
+        assert!(ctx.run_stats.descendants().is_empty());
         let session = ctx.session.as_ref().unwrap();
         let by_model = &session.usage_by_model()[&priced_model().id()];
         assert_eq!(by_model.calls, 2);
@@ -10115,7 +10302,7 @@ mod tests {
             ]
         );
         assert_eq!(descendants.by_model()[&model.id()], total);
-        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
+        assert!(ctx.run_stats.descendants().is_empty());
     }
 
     #[test]
@@ -10144,11 +10331,11 @@ mod tests {
         ctx.macro_flag = true;
         ctx.record_token_usage(Some(usage_call(0)), &priced_model());
 
-        let ledger = ctx.run_stats.as_ref().unwrap().descendants();
+        let ledger = ctx.run_stats.descendants();
         assert_eq!(ledger.by_agent()["macro"].calls, 1);
         ctx.absorb_descendant_usage();
         assert!(
-            !ctx.run_stats.as_ref().unwrap().descendants().is_empty(),
+            !ctx.run_stats.descendants().is_empty(),
             "only the root drains the shared ledger"
         );
     }
@@ -14600,19 +14787,42 @@ mod tests {
                 .max_input_tokens()
                 .is_none()
         );
-        let quarter = (SUMMARIZATION_WINDOW_FALLBACK_TOKENS as f32
-            * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+        // A quarter of the 200_000 fallback window is above the cap.
+        assert_eq!(tool_loop_checkpoint_tokens(None), 40_000);
 
         let small = in_flight_input(&ctx, 3, 400);
         assert!(in_flight_tokens(&small) >= TOOL_LOOP_CHECKPOINT_MIN_TOKENS);
         assert_eq!(ctx.tool_loop_checkpoint_due(&small), None);
 
         let large = in_flight_input(&ctx, 5, 4_000);
-        assert!(in_flight_tokens(&large) >= quarter);
+        assert!(in_flight_tokens(&large) >= 40_000);
         assert_eq!(
             ctx.tool_loop_checkpoint_due(&large),
             Some(CheckpointTrigger::InFlightShare)
         );
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_tokens_caps_window_share() {
+        assert_eq!(tool_loop_checkpoint_tokens(Some(100_000)), 25_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(160_000)), 40_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(1_000_000)), 40_000);
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_due_at_cap_on_million_token_window() {
+        let ctx = checkpoint_ctx(Some(1_000_000), AppConfig::default());
+        let large = in_flight_input(&ctx, 5, 4_000);
+        let tokens = in_flight_tokens(&large);
+        assert!((40_000..250_000).contains(&tokens));
+        assert_eq!(
+            ctx.tool_loop_checkpoint_due(&large),
+            Some(CheckpointTrigger::InFlightShare)
+        );
+
+        let below_cap = in_flight_input(&ctx, 3, 4_000);
+        assert!(in_flight_tokens(&below_cap) < 40_000);
+        assert_eq!(ctx.tool_loop_checkpoint_due(&below_cap), None);
     }
 
     #[test]
@@ -16287,13 +16497,13 @@ mod tests {
     }
 
     #[test]
-    fn begin_run_stats_is_idempotent_on_the_root() {
+    fn begin_run_stats_hands_out_the_contexts_own_stats() {
         let mut ctx = create_test_ctx();
-        assert!(ctx.run_stats.is_none());
 
         let first = ctx.begin_run_stats();
         let second = ctx.begin_run_stats();
 
+        assert!(Arc::ptr_eq(&ctx.run_stats, &first));
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -16310,8 +16520,8 @@ mod tests {
             "agent_test_1".to_string(),
         );
 
-        assert!(Arc::ptr_eq(&stats, branch.run_stats.as_ref().unwrap()));
-        assert!(Arc::ptr_eq(&stats, child.run_stats.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&stats, &branch.run_stats));
+        assert!(Arc::ptr_eq(&stats, &child.run_stats));
 
         let usage = TokenUsage {
             input_tokens: Some(1),
@@ -16324,25 +16534,10 @@ mod tests {
             });
         }
 
-        let snapshot = parent.run_stats.as_ref().unwrap().snapshot();
+        let snapshot = parent.run_stats.snapshot();
         assert_eq!(snapshot.model_calls, 3);
         assert_eq!(snapshot.input_tokens, Some(3));
         assert_eq!(snapshot.total_cost_usd, Some(1.5));
-    }
-
-    #[test]
-    fn record_run_call_without_run_stats_is_a_no_op() {
-        let ctx = create_test_ctx();
-
-        ctx.record_run_call(RunCallOutcome::Failed);
-        ctx.record_run_call(RunCallOutcome::Succeeded {
-            usage: None,
-            cost: None,
-        });
-
-        assert!(ctx.run_stats.is_none());
-        assert!(ctx.last_token_usage.is_none());
-        assert!(ctx.last_cost.is_none());
     }
 
     #[test]
@@ -18183,6 +18378,59 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn an_enabled_skill_granting_a_subset_keeps_the_agents_own_and_global_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        write_global_tool_stubs(&["fs_read", "execute_command"]);
+        let skill_file = paths::skill_file("reads-only");
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            "---\ndescription: D\nenabled_tools: fs_read\n---\nRead.\n",
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        let agent_name = unique_name("test_skill_subset_agent");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\ninstructions: hi\nskills_enabled: true\nenabled_skills:\n  - reads-only\nglobal_tools:\n  - fs_read.sh\n  - execute_command.sh\n"
+            ),
+        )
+        .unwrap();
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+        ctx.agent
+            .as_mut()
+            .unwrap()
+            .functions_mut()
+            .append_declaration(test_decl("get_diff"));
+        let assert_all_offered = |ctx: &RequestContext, when: &str| {
+            let offered = offered_tool_names(ctx);
+            for tool in ["get_diff", "fs_read", "execute_command"] {
+                assert!(
+                    offered.iter().any(|name| name == tool),
+                    "{when}: {tool}: {offered:?}"
+                );
+                assert_eq!(ctx.skill_required_for_tool(tool), None, "{when}: {tool}");
+            }
+        };
+
+        assert_all_offered(&ctx, "before the load");
+        let result = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__load",
+            &json!({"name": "reads-only"}),
+        ))
+        .unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_all_offered(&ctx, "after the load");
+    }
+
+    #[test]
     fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
         let app_state = {
             let config = AppConfig {
@@ -19134,8 +19382,6 @@ mod tests {
         assert_eq!(sent["system"].to_string(), system);
         add_turn(&mut ctx, &turn_two);
 
-        let session = ctx.session.as_ref().unwrap();
-        assert!(session.history_delivers_skill("grants-echo"));
         let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
         assert_eq!(body_copies(&claude_body(&turn_three)), 1);
     }
@@ -19178,6 +19424,90 @@ mod tests {
 
         let next = Input::from_str(&ctx, "next", None).unwrap();
         assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
+    /// Saves the session to a file, leaves it, and resumes it from the file.
+    /// The model line is dropped for the one `write_session_file` writes.
+    fn save_and_resume(ctx: &mut RequestContext) {
+        let yaml = serde_yaml::to_string(ctx.session.as_ref().unwrap())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("model: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.session = None;
+        write_session_file(ctx, "resumed", SessionScope::Global, &yaml);
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_a_delivered_skill_body_across_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let input = Input::from_str(&ctx, "load it", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &input.merge_tool_results(String::new(), vec![load]),
+        );
+        let later = Input::from_str(&ctx, "later", None).unwrap();
+        add_turn(&mut ctx, &later);
+        run_async(
+            ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
+        )
+        .unwrap();
+
+        save_and_resume(&mut ctx);
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        let session = ctx.session.as_ref().unwrap();
+        let system = session.messages()[0].content.to_text();
+        assert!(system.contains("<skill name=\"grants-echo\">"), "{system}");
+        assert!(system.contains(ECHO_SKILL_BODY), "{system}");
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        let sent = claude_body(&next).to_string();
+        assert_eq!(sent.matches(ECHO_SKILL_BODY).count(), 1, "{sent}");
+    }
+
+    #[test]
+    #[serial]
+    fn an_undelivered_repl_skill_load_reaches_the_model_after_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        save_and_resume(&mut ctx);
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+        add_turn(&mut ctx, &next);
+
+        save_and_resume(&mut ctx);
+
+        let after = Input::from_str(&ctx, "after", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&after)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_drops_the_queued_body_of_a_skill_the_policy_no_longer_allows() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        ctx.skill_registry = SkillRegistry::default();
+        ctx.update_app_config(|app| app.enabled_skills = Some(Vec::new()));
+
+        save_and_resume(&mut ctx);
+
+        assert!(!ctx.skill_registry.is_loaded("grants-echo"));
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
     }
 
     #[test]
@@ -19712,7 +20042,7 @@ mod tests {
         let reloaded: Session = serde_yaml::from_str(&saved).unwrap();
         assert_eq!(reloaded.descendants().total().calls, 1);
         assert_eq!(reloaded.cost(), 0.0);
-        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
+        assert!(ctx.run_stats.descendants().is_empty());
     }
 
     fn flushed_sessions(recording: &crate::events::RecordingSink) -> Vec<String> {
@@ -23201,7 +23531,7 @@ mod tests {
         assert!(row("compression_keep_last").ends_with('7'));
         assert!(row("compression_valve_limit").ends_with("160000"));
         assert!(row("compression_keep_tokens").ends_with("40000"));
-        assert!(row("compression_checkpoint_tokens").ends_with("50000"));
+        assert!(row("compression_checkpoint_tokens").ends_with("40000"));
         assert!(row("compression_min_reclaim").ends_with("24691"));
         for key in [
             "system_prompt_role_tokens",
@@ -23296,7 +23626,7 @@ mod tests {
         assert_eq!(info.model, None);
         assert_eq!(info.valve_limit, Some(160_000));
         assert_eq!(info.keep_tokens, 40_000);
-        assert_eq!(info.checkpoint_tokens, 50_000);
+        assert_eq!(info.checkpoint_tokens, 40_000);
         assert_eq!(info.min_reclaim, Some(20_000));
         assert_eq!(info.last_prompt_tokens, None);
         assert_eq!(info.reclaimable_tokens, None);

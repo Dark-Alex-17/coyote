@@ -39,7 +39,7 @@ use crate::supervisor::notification::{
 };
 use crate::turn::UiSink;
 use crate::utils::fs::TempFileGuard;
-use crate::utils::spill::{SPILL_DIR_MAX_BYTES, enforce_spill_bound, sha256_hex, write_spill_file};
+use crate::utils::spill::spill;
 use agents::AGENT_FUNCTION_PREFIX;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future;
@@ -384,7 +384,9 @@ pub async fn eval_tool_calls(
     let mut to_execute: Vec<(usize, ToolCall)> = Vec::with_capacity(calls.len());
     let mut indexed_results: Vec<(usize, ToolResult)> = vec![];
     for (idx, call) in calls.into_iter().enumerate() {
-        if let Some(msg) = ctx.tool_scope.tool_tracker.check_loop(&call.clone()) {
+        if !loop_guard_exempt(ctx, &call.name)
+            && let Some(msg) = ctx.tool_scope.tool_tracker.check_loop(&call.clone())
+        {
             let dup_msg = format!("{{\"tool_call_loop_alert\":{}}}", msg.trim());
             let plain = format!("{}: ⚠️ Tool-call loop detected! ⚠️", call.name);
             emit_tool_warning(
@@ -474,13 +476,17 @@ pub async fn eval_tool_calls(
 }
 
 fn cap_tool_results(ctx: &RequestContext, results: Vec<ToolResult>) -> Vec<ToolResult> {
-    let spill_dir = spill_path_readable(ctx).then(|| paths::cache_dir().join("tool-output"));
+    let readers = spill_readers(ctx);
+    let spill_dir = (!readers.is_empty()).then(|| paths::cache_dir().join("tool-output"));
     results
         .into_iter()
-        .map(|r| match result_cap(ctx, &r.call.name) {
-            Some(cap) => r.truncate_to(cap, spill_dir.as_deref()),
-            None => r,
-        })
+        .map(
+            |r| match (result_cap(ctx, &r.call.name), spill_dir.as_deref()) {
+                (Some(cap), Some(dir)) => r.truncate_with_spill(cap, dir, &readers),
+                (Some(cap), None) => r.truncate_to(cap, None),
+                (None, _) => r,
+            },
+        )
         .collect()
 }
 
@@ -505,11 +511,13 @@ fn result_cap(ctx: &RequestContext, tool_name: &str) -> Option<usize> {
 
 const FILE_READ_TOOLS: [&str; 3] = ["fs_read", "fs_cat", "fs_grep"];
 
-/// Whether the model in this context can open a file under the cache dir.
-fn spill_path_readable(ctx: &RequestContext) -> bool {
+/// The declared tools the model in this context can open a file under the
+/// cache dir with.
+fn spill_readers(ctx: &RequestContext) -> Vec<&'static str> {
     FILE_READ_TOOLS
-        .iter()
-        .any(|tool| ctx.declared_function_names.contains(*tool))
+        .into_iter()
+        .filter(|tool| ctx.declared_function_names.contains(*tool))
+        .collect()
 }
 
 /// Tools that succeed silently (e.g. `mkdir -p` via execute_command) evaluate to
@@ -932,8 +940,19 @@ impl ToolResult {
     /// Cuts an output longer than `cap` chars down to its first and last
     /// `cap / 2` chars around an omission line. String output is measured
     /// as the raw string, anything else as compact JSON. With a `spill_dir`
-    /// the full text is written there and the marker names the file.
-    pub fn truncate_to(mut self, cap: usize, spill_dir: Option<&Path>) -> Self {
+    /// the full text is written there and the marker names the file, to be
+    /// read with fs_read or fs_grep.
+    pub fn truncate_to(self, cap: usize, spill_dir: Option<&Path>) -> Self {
+        self.truncated(cap, spill_dir.map(|dir| (dir, &["fs_read", "fs_grep"][..])))
+    }
+
+    /// [`Self::truncate_to`], naming `readers` as the tools to read the spill
+    /// file with. Without readers nothing is spilled.
+    pub fn truncate_with_spill(self, cap: usize, spill_dir: &Path, readers: &[&str]) -> Self {
+        self.truncated(cap, (!readers.is_empty()).then_some((spill_dir, readers)))
+    }
+
+    fn truncated(mut self, cap: usize, spill: Option<(&Path, &[&str])>) -> Self {
         let text = match &self.output {
             Value::String(s) => Cow::Borrowed(s.as_str()),
             other => Cow::Owned(other.to_string()),
@@ -953,12 +972,13 @@ impl ToolResult {
         let head = &text[..byte_at(head_chars)];
         let tail = &text[byte_at(total - tail_chars)..];
         let omitted = total - head_chars - tail_chars;
-        let full_output = spill_dir
-            .and_then(|dir| spill_full_output(dir, &text))
-            .map(|path| {
+        let full_output = spill
+            .and_then(|(dir, readers)| Some((spill_full_output(dir, &text)?, readers)))
+            .map(|(path, readers)| {
                 format!(
-                    " Full output: {} (read it with fs_read offset/limit or fs_grep)",
-                    path.display()
+                    " Full output: {} (read it with {})",
+                    path.display(),
+                    spill_reader_hint(readers)
                 )
             })
             .unwrap_or_default();
@@ -972,12 +992,8 @@ impl ToolResult {
 }
 
 fn spill_full_output(dir: &Path, text: &str) -> Option<PathBuf> {
-    let bytes = text.as_bytes();
-    match write_spill_file(dir, &sha256_hex(bytes), "txt", bytes) {
-        Ok(path) => {
-            enforce_spill_bound(dir, SPILL_DIR_MAX_BYTES, &path);
-            Some(path)
-        }
+    match spill(dir, None, "txt", text.as_bytes()) {
+        Ok(spilled) => Some(spilled.path),
         Err(err) => {
             warn!(
                 "Failed to spill truncated tool output to {}: {err}",
@@ -985,6 +1001,22 @@ fn spill_full_output(dir: &Path, text: &str) -> Option<PathBuf> {
             );
             None
         }
+    }
+}
+
+/// `readers` as a phrase: "fs_read offset/limit, fs_cat or fs_grep".
+fn spill_reader_hint(readers: &[&str]) -> String {
+    let named: Vec<String> = readers
+        .iter()
+        .map(|tool| match *tool {
+            "fs_read" => "fs_read offset/limit".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    match named.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -3644,6 +3676,17 @@ fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
 // calls they interleave with.
 fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX) || name.starts_with(JOB_FUNCTION_PREFIX)
+}
+
+/// Whether the active agent lists `name` in `loop_guard_exempt_tools`, for
+/// long-poll tools that legitimately repeat a call with identical arguments.
+pub(crate) fn loop_guard_exempt(ctx: &RequestContext, name: &str) -> bool {
+    ctx.agent.as_ref().is_some_and(|agent| {
+        agent
+            .loop_guard_exempt_tools()
+            .iter()
+            .any(|tool| tool == name)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -6726,6 +6769,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn eval_tool_calls_skips_the_loop_alert_only_for_an_agent_exempt_tool() {
+        let is_loop_alert = |result: &ToolResult| {
+            result
+                .output
+                .as_str()
+                .is_some_and(|text| text.contains("tool_call_loop_alert"))
+        };
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "long-poll-agent".into(),
+            loop_guard_exempt_tools: vec!["long-poll-probe-x7x".into()],
+            ..Default::default()
+        }));
+
+        let exempt = call_with_args("long-poll-probe-x7x", json!({"a": 1}));
+        ctx.tool_scope.tool_tracker.record_call(exempt.clone());
+        ctx.tool_scope.tool_tracker.record_call(exempt.clone());
+        let results = run_async(eval_tool_calls(&mut ctx, vec![exempt])).unwrap();
+        assert!(!is_loop_alert(&results[0]), "{:?}", results[0].output);
+
+        let other = call_with_args("long-poll-probe-x7y", json!({"a": 1}));
+        ctx.tool_scope.tool_tracker.record_call(other.clone());
+        ctx.tool_scope.tool_tracker.record_call(other.clone());
+        let results = run_async(eval_tool_calls(&mut ctx, vec![other])).unwrap();
+        assert!(is_loop_alert(&results[0]), "{:?}", results[0].output);
+    }
+
     // The capture lock is held on this thread, so a regression that echoes
     // depth-1 output would block the pump thread on `io::stdout()` and
     // `run_llm_function` would never return from joining it. Running it on
@@ -8023,6 +8094,8 @@ mod tests {
 
     #[test]
     fn truncation_spills_full_output_to_cache_file() {
+        use crate::utils::spill::sha256_hex;
+
         let dir = spill_test_dir("tool-output-spill");
         let text = format!("{}{}", "a".repeat(50), "b".repeat(50));
 
@@ -8112,14 +8185,41 @@ mod tests {
     }
 
     #[test]
-    fn spill_path_is_readable_only_with_a_file_read_tool() {
+    fn spill_readers_are_the_declared_file_read_tools() {
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        assert!(!spill_path_readable(&ctx));
+        assert!(spill_readers(&ctx).is_empty());
 
         for tool in FILE_READ_TOOLS {
             ctx.declared_function_names = HashSet::from([tool.to_string()]);
-            assert!(spill_path_readable(&ctx), "{tool}");
+            assert_eq!(spill_readers(&ctx), [tool]);
         }
+        ctx.declared_function_names = HashSet::from(["fs_grep".into(), "fs_read".into()]);
+        assert_eq!(spill_readers(&ctx), ["fs_read", "fs_grep"]);
+    }
+
+    #[test]
+    fn spill_hint_names_only_the_given_readers() {
+        let dir = spill_test_dir("tool-output-readers");
+        let text = "x".repeat(20);
+        let truncate = |readers: &[&str]| {
+            ToolResult::new(call("t", Some("id-1")), json!(text))
+                .truncate_with_spill(4, &dir, readers)
+                .output
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let cat_only = truncate(&["fs_cat"]);
+        assert!(cat_only.contains(" (read it with fs_cat)]"), "{cat_only}");
+        let all = truncate(&FILE_READ_TOOLS);
+        assert!(
+            all.contains(" (read it with fs_read offset/limit, fs_cat or fs_grep)]"),
+            "{all}"
+        );
+        let none = truncate(&[]);
+        assert!(!none.contains("Full output"), "{none}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn ctx_with_caps(app: AppConfig, agent: Option<AgentConfig>) -> RequestContext {

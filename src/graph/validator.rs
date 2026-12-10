@@ -792,6 +792,16 @@ impl GraphValidator {
                     ),
                 ));
             }
+            if llm
+                .prompt_prefix
+                .as_deref()
+                .is_some_and(|p| p.trim().is_empty())
+            {
+                result.warning(ValidationError::with_node(
+                    node_id,
+                    "llm node has an empty prompt_prefix (ignored)",
+                ));
+            }
         }
     }
 
@@ -1634,6 +1644,9 @@ fn primary_templated_fields(node: &Node) -> Vec<String> {
             if let Some(i) = &n.instructions {
                 v.push(i.clone());
             }
+            if let Some(p) = &n.prompt_prefix {
+                v.push(p.to_string());
+            }
             v
         }
         NodeType::Agent(n) => {
@@ -1905,6 +1918,7 @@ mod tests {
                 inject_skill_instructions: None,
                 skill_instructions: None,
                 can_spawn_agents: None,
+                prompt_prefix: None,
                 unknown_keys: Default::default(),
             }),
             next: next.map(NextTargets::from),
@@ -1948,6 +1962,27 @@ mod tests {
         assert_eq!(ttl_warnings("10m"), 1);
         assert_eq!(ttl_warnings("1h"), 0);
         assert_eq!(ttl_warnings("5m"), 0);
+    }
+
+    #[test]
+    fn warns_on_empty_llm_node_prompt_prefix() {
+        let prefix_warnings = |prefix: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_prefix = Some(prefix.into());
+            }
+            let graph = graph_with(vec![("l", node), ("end", end_node("end"))], "l");
+            validator()
+                .validate(&graph)
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("empty prompt_prefix"))
+                .count()
+        };
+
+        assert_eq!(prefix_warnings(""), 1);
+        assert_eq!(prefix_warnings("  "), 1);
+        assert_eq!(prefix_warnings("Facts: {{summary}}"), 0);
     }
 
     #[test]
@@ -3629,6 +3664,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: Some("end".into()),
         };
@@ -3657,6 +3693,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: next.map(NextTargets::from),
         }
@@ -5325,6 +5362,27 @@ mod tests {
     }
 
     #[test]
+    fn parallel_read_in_a_prompt_prefix_of_sibling_write_errors() {
+        let mut reader = llm_with_prompt("worker_a", "Hello", Some("end"));
+        if let NodeType::Llm(ref mut n) = reader.node_type {
+            n.prompt_prefix = Some("Facts: {{summary}}".into());
+        }
+        let writer = llm_with_state_updates("worker_b", &[("summary", "static")], Some("end"));
+        let graph = fan_out_graph_with_two_workers(reader, writer);
+
+        let result = validator().validate(&graph);
+
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("reads state key(s) `summary`")),
+            "a prompt_prefix template is a state read: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
     fn parallel_read_of_upstream_key_passes() {
         let reader_a = llm_with_prompt("worker_a", "Topic is {{topic}}", Some("end"));
         let reader_b = llm_with_prompt("worker_b", "Also {{topic}}", Some("end"));
@@ -5402,6 +5460,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: Some("end".into()),
         };

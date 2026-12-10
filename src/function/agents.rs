@@ -893,13 +893,25 @@ fn run_child_agent_with_graph_inputs(
                 abort_signal,
                 graph_inputs,
             )
-            .await?;
+            .await;
+            let app = Arc::clone(&child_ctx.app.config);
+            // Branch calls are priced whether or not the graph finished, so a
+            // failed run still lands their usage in the child's session file.
+            child_ctx.absorb_branch_usage();
+            let run = match run {
+                Ok(run) => run,
+                Err(error) => {
+                    // checkpoint_session_to_disk already logged a failed
+                    // write-back, and the graph's error is the one to report.
+                    let _ = child_ctx.checkpoint_session_to_disk(app.dry_run);
+                    return Err(error);
+                }
+            };
             let output = run.result.output;
             // A seated child records the run into its own session, so a
             // resume sees the exchange and the carried state. The headless
             // and REPL callers record on their side.
             if child_ctx.session.is_some() {
-                let app = Arc::clone(&child_ctx.app.config);
                 child_ctx.record_graph_run(app.as_ref(), &initial_input, &output, run.last_run)?;
             }
             cancel_on_drop.disarm();
@@ -5783,6 +5795,46 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
+    #[test]
+    #[serial]
+    fn a_seated_child_turn_persists_its_own_cost_in_its_session_file() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_seat_cost");
+        write_config_only_agent(&agent_name);
+        let mut ctx = ctx_with_supervisor(4, 3);
+        let spawn = build_ready_spawn(&mut ctx, json!({"agent": agent_name, "prompt": "hi"}));
+        let ChildSpawn {
+            mut child_ctx,
+            input,
+            session_id,
+            ..
+        } = *spawn;
+        let path = child_ctx
+            .child_session_root
+            .as_ref()
+            .unwrap()
+            .child_session_file(&session_id.unwrap());
+        let app = Arc::clone(&child_ctx.app.config);
+        let mut data = ModelData::new("test");
+        data.input_price = Some(10.0);
+        data.output_price = Some(100.0);
+        let model = Model::from_config("provider", &[data]).remove(0);
+        let usage = crate::client::TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            ..Default::default()
+        };
+
+        child_ctx.record_token_usage(Some(usage), &model);
+        child_ctx
+            .after_chat_completion(app.as_ref(), &input, "child reply", &[])
+            .unwrap();
+
+        let on_disk: Session = read_yaml(&path);
+        assert!((on_disk.cost() - 0.002).abs() < 1e-12, "{}", on_disk.cost());
+        assert_eq!(on_disk.usage_by_model()[&model.id()].calls, 1);
+    }
+
     /// The child loop compresses only over committed transcript, at three
     /// sites: the arm a round with no tool results takes, after
     /// `after_chat_completion` has flushed the turn and before the
@@ -7288,6 +7340,92 @@ mod tests {
         assert!(last_run.exposed.is_empty());
         assert!(!last_run.trace.is_empty());
         assert_eq!(last_run.recorded_at_message_count, on_disk.messages().len());
+    }
+
+    /// An llm node runs on a branch fork whose session copy is discarded,
+    /// yet a seated graph child's session file carries the node's priced
+    /// call, and the spawner's descendant ledger still counts it once.
+    #[test]
+    #[serial]
+    fn a_seated_graph_child_persists_its_llm_node_cost_in_its_session_file() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_graph_child_cost");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("graph.yaml"),
+            format!(
+                "name: {agent_name}\nstart: ask\nnodes:\n  ask:\n    type: llm\n    prompt: say hi\n    next: done\n  done:\n    type: end\n    output: done\n"
+            ),
+        )
+        .unwrap();
+        let server = ScriptedModelServer::serving(vec![ScriptedModelServer::text_reply("hello")]);
+        let mut ctx = ctx_with_stub_model(&server, 10_000);
+        ctx.model = Model::from_config(
+            "stub",
+            &[ModelData {
+                input_price: Some(10.0),
+                output_price: Some(100.0),
+                no_stream: true,
+                ..ModelData::new("stub-model")
+            }],
+        )
+        .remove(0);
+
+        let spawned = run_async(spawn_and_reclaim(&mut ctx, &agent_name));
+
+        let sid = spawned["session_id"].as_str().unwrap().to_string();
+        assert_eq!(child_meta_of(&ctx, &sid).status, ChildStatus::Completed);
+        assert_eq!(server.requests().len(), 1);
+        let on_disk: Session = read_yaml(&spawner_root(&ctx).child_session_file(&sid));
+        assert!(on_disk.cost() > 0.0, "{}", on_disk.cost());
+        assert_eq!(on_disk.usage_by_model()[&ctx.model.id()].calls, 1);
+        assert!(
+            on_disk.descendants().is_empty(),
+            "{:?}",
+            on_disk.descendants()
+        );
+        assert_eq!(ctx.run_stats.descendants().total().calls, 1);
+    }
+
+    /// A graph that fails after its llm node made a priced call still
+    /// leaves that call in the seated child's session file.
+    #[test]
+    #[serial]
+    fn a_failing_graph_child_persists_its_llm_node_cost_in_its_session_file() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_graph_child_failed_cost");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("graph.yaml"),
+            format!(
+                "name: {agent_name}\nstart: ask\nsettings:\n  validate_before_run: false\nnodes:\n  ask:\n    type: llm\n    prompt: say hi\n    next: work\n  work:\n    type: script\n    script: missing.sh\n    next: done\n  done:\n    type: end\n    output: done\n"
+            ),
+        )
+        .unwrap();
+        let server = ScriptedModelServer::serving(vec![ScriptedModelServer::text_reply("hello")]);
+        let mut ctx = ctx_with_stub_model(&server, 10_000);
+        ctx.model = Model::from_config(
+            "stub",
+            &[ModelData {
+                input_price: Some(10.0),
+                output_price: Some(100.0),
+                no_stream: true,
+                ..ModelData::new("stub-model")
+            }],
+        )
+        .remove(0);
+
+        let spawned = run_async(spawn_and_reclaim(&mut ctx, &agent_name));
+
+        let sid = spawned["session_id"].as_str().unwrap().to_string();
+        assert_eq!(child_meta_of(&ctx, &sid).status, ChildStatus::Failed);
+        assert_eq!(server.requests().len(), 1);
+        let on_disk: Session = read_yaml(&spawner_root(&ctx).child_session_file(&sid));
+        assert!(on_disk.cost() > 0.0, "{}", on_disk.cost());
+        assert_eq!(on_disk.usage_by_model()[&ctx.model.id()].calls, 1);
+        assert_eq!(ctx.run_stats.descendants().total().calls, 1);
     }
 
     /// Recording a graph run is the caller's job: the dispatcher hands the

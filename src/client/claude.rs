@@ -2,6 +2,10 @@ use std::collections::HashSet;
 use std::mem;
 
 use super::access_token::get_access_token;
+use super::claude_context::{
+    CONTEXT_MANAGEMENT_BETA, ClaudeContextManagement, apply_context_management,
+    log_applied_edits, merge_beta_header,
+};
 use super::oauth::{self, OAuthConfig};
 use super::structured_output::{SchemaDialect, StructuredOutputSpec, convert_schema};
 use super::*;
@@ -29,6 +33,7 @@ pub struct ClaudeConfig {
     #[serde(default)]
     pub extend_models: bool,
     pub prompt_cache: Option<bool>,
+    pub context_management: Option<ClaudeContextManagement>,
     pub patch: Option<RequestPatch>,
     pub extra: Option<ExtraConfig>,
 }
@@ -133,6 +138,11 @@ pub(super) async fn prepare_chat_completions(
         );
     }
 
+    if let Some(context_management) = &self_.config.context_management {
+        apply_context_management(&mut request_data.body, context_management);
+        merge_beta_header(&mut request_data, CONTEXT_MANAGEMENT_BETA);
+    }
+
     Ok(request_data)
 }
 
@@ -222,9 +232,10 @@ pub async fn claude_chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
     debug!("non-stream-data: {data}");
     claude_extract_chat_completions(&data)
@@ -361,6 +372,7 @@ fn claude_handle_stream_data(
                     debug!("token-usage: {usage:?}");
                     handler.usage(usage);
                 }
+                log_applied_edits(&data["context_management"]);
             }
             _ => {}
         }
@@ -382,6 +394,7 @@ pub fn claude_build_chat_completions_body(
         stream,
         prompt_cache_ttl,
         structured_output,
+        cache_leading_user_block,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -657,7 +670,11 @@ pub fn claude_build_chat_completions_body(
 					.collect();
     }
     if prompt_cache {
-        apply_prompt_cache_breakpoints(&mut body, prompt_cache_ttl.as_deref());
+        apply_prompt_cache_breakpoints(
+            &mut body,
+            prompt_cache_ttl.as_deref(),
+            cache_leading_user_block,
+        );
     }
     Ok(body)
 }
@@ -698,22 +715,44 @@ fn claude_tool_result_content(tool_result: &ToolResult) -> Value {
 /// valid. The history is most of the prompt, and a 5-minute entry on it
 /// expires whenever a turn waits longer (a slow tool, a blocking collect),
 /// which forces a full rewrite at the write price on the next request.
-fn apply_prompt_cache_breakpoints(body: &mut Value, ttl: Option<&str>) {
+///
+/// With `cache_leading_user_block`, the first block of the first user
+/// message (a prefix shared by sibling calls) takes a breakpoint. When the
+/// system prompt is marked, the tools mark is the one given up for it: tools
+/// come before the system prompt, so the system breakpoint caches them too.
+fn apply_prompt_cache_breakpoints(
+    body: &mut Value,
+    ttl: Option<&str>,
+    cache_leading_user_block: bool,
+) {
     let cache_control = match ttl {
         Some(ttl) => json!({ "type": "ephemeral", "ttl": ttl }),
         None => json!({ "type": "ephemeral" }),
     };
-    if let Some(text) = body["system"].as_str().map(str::to_string) {
+    let system_marked = if let Some(text) = body["system"].as_str().map(str::to_string) {
         body["system"] = json!([{
             "type": "text",
             "text": text,
             "cache_control": cache_control.clone(),
         }]);
-    }
-    if let Some(tool) = body
-        .get_mut("tools")
-        .and_then(|v| v.as_array_mut())
-        .and_then(|v| v.last_mut())
+        true
+    } else {
+        false
+    };
+    let prefix_marked = cache_leading_user_block
+        && body
+            .get_mut("messages")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|messages| messages.iter_mut().find(|m| m["role"] == "user"))
+            .and_then(|message| message["content"].as_array_mut())
+            .and_then(|blocks| blocks.first_mut())
+            .map(|block| block["cache_control"] = cache_control.clone())
+            .is_some();
+    if !(system_marked && prefix_marked)
+        && let Some(tool) = body
+            .get_mut("tools")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|v| v.last_mut())
     {
         tool["cache_control"] = cache_control.clone();
     }
@@ -754,6 +793,7 @@ fn claude_parse_usage(usage: &Value) -> Option<TokenUsage> {
 }
 
 pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
+    log_applied_edits(&data["context_management"]);
     let mut text = String::new();
     let mut tool_calls = vec![];
     let mut thinking = vec![];
@@ -811,6 +851,7 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
         tool_calls,
         thinking,
         usage: claude_parse_usage(&data["usage"]),
+        ..Default::default()
     };
     Ok(output)
 }
@@ -988,6 +1029,7 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
         };
         claude_build_chat_completions_body(data, model, prompt_cache).unwrap()
     }
@@ -1021,6 +1063,7 @@ mod tests {
             stream: false,
             prompt_cache_ttl: prompt_cache_ttl.map(str::to_string),
             structured_output: None,
+            cache_leading_user_block: false,
         }
     }
 
@@ -1311,7 +1354,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_without_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, None);
+        apply_prompt_cache_breakpoints(&mut body, None, false);
         assert_eq!(
             body,
             json!({
@@ -1329,7 +1372,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_with_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"));
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false);
         assert_eq!(
             body,
             json!({
@@ -1342,6 +1385,157 @@ mod tests {
                 ],
             })
         );
+    }
+
+    /// A first user message of [shared prefix, item text], then `later_turns`
+    /// assistant/user pairs.
+    fn leading_block_data(system: bool, later_turns: usize) -> ChatCompletionsData {
+        let mut messages = vec![];
+        if system {
+            messages.push(Message::new(
+                MessageRole::System,
+                MessageContent::Text("sys".to_string()),
+            ));
+        }
+        messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Array(vec![
+                MessageContentPart::Text {
+                    text: "shared".to_string(),
+                },
+                MessageContentPart::Text {
+                    text: "item".to_string(),
+                },
+            ]),
+        ));
+        for turn in 0..later_turns {
+            messages.push(Message::new(
+                MessageRole::Assistant,
+                MessageContent::Text(format!("reply {turn}")),
+            ));
+            messages.push(Message::new(
+                MessageRole::User,
+                MessageContent::Text(format!("more {turn}")),
+            ));
+        }
+        ChatCompletionsData {
+            messages,
+            temperature: None,
+            top_p: None,
+            reasoning_effort: None,
+            functions: Some(vec![function_declaration("a"), function_declaration("b")]),
+            stream: false,
+            prompt_cache_ttl: None,
+            structured_output: None,
+            cache_leading_user_block: true,
+        }
+    }
+
+    fn leading_block_body(system: bool, later_turns: usize) -> Value {
+        claude_build_chat_completions_body(
+            leading_block_data(system, later_turns),
+            &Model::new("claude", "claude-test"),
+            true,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn leading_user_block_is_marked_on_the_first_turn_in_place_of_tools() {
+        let body = leading_block_body(true, 0);
+
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["text"], "shared", "body: {body}");
+        assert_eq!(blocks[0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(blocks[1]["cache_control"], json!({ "type": "ephemeral" }));
+        assert!(body["system"][0]["cache_control"].is_object(), "body: {body}");
+        assert!(
+            body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|tool| tool.get("cache_control").is_none()),
+            "body: {body}"
+        );
+        assert_eq!(body.to_string().matches("cache_control").count(), 3);
+    }
+
+    #[test]
+    fn leading_user_block_keeps_its_mark_on_later_turns_within_four() {
+        let body = leading_block_body(true, 2);
+
+        let messages = body["messages"].as_array().unwrap();
+        let first = messages[0]["content"].as_array().unwrap();
+        assert!(first[0]["cache_control"].is_object(), "body: {body}");
+        assert!(first[1].get("cache_control").is_none(), "body: {body}");
+        for idx in [2, 4] {
+            let last = messages[idx]["content"].as_array().unwrap().last().unwrap();
+            assert!(last["cache_control"].is_object(), "body: {body}");
+        }
+        assert!(body["system"][0]["cache_control"].is_object(), "body: {body}");
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+    }
+
+    #[test]
+    fn leading_user_block_keeps_the_tools_mark_without_a_system_prompt() {
+        let body = leading_block_body(false, 2);
+
+        assert!(body.get("system").is_none(), "body: {body}");
+        assert!(
+            body["tools"].as_array().unwrap().last().unwrap()["cache_control"].is_object(),
+            "body: {body}"
+        );
+        assert!(
+            body["messages"][0]["content"][0]["cache_control"].is_object(),
+            "body: {body}"
+        );
+        assert_eq!(body.to_string().matches("cache_control").count(), 4);
+    }
+
+    #[test]
+    fn cache_breakpoints_never_exceed_four_in_any_combination() {
+        for system in [false, true] {
+            for leading in [false, true] {
+                for user_turns in 1..=3usize {
+                    for first_as_string in [false, true] {
+                        let mut data = leading_block_data(system, user_turns - 1);
+                        data.cache_leading_user_block = leading;
+                        if first_as_string {
+                            let first = data
+                                .messages
+                                .iter_mut()
+                                .find(|m| m.role == MessageRole::User)
+                                .unwrap();
+                            first.content = MessageContent::Text("shared item".to_string());
+                        }
+                        let body = claude_build_chat_completions_body(
+                            data,
+                            &Model::new("claude", "claude-test"),
+                            true,
+                        )
+                        .unwrap();
+
+                        // A string first message has no separate leading
+                        // block to mark, so the tools keep their mark.
+                        let prefix_marked = leading && !first_as_string;
+                        let expected = usize::from(!(system && prefix_marked))
+                            + usize::from(system)
+                            + usize::from(prefix_marked)
+                            + user_turns.min(2);
+                        let count = body.to_string().matches("cache_control").count();
+                        assert_eq!(count, expected, "body: {body}");
+                        assert!(count <= 4, "body: {body}");
+                        assert_eq!(
+                            body["messages"][0]["content"][0]
+                                .get("cache_control")
+                                .is_some(),
+                            prefix_marked || (first_as_string && user_turns <= 2),
+                            "body: {body}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1634,6 +1828,52 @@ mod tests {
         assert_eq!(usage.cache_creation_1h_input_tokens, Some(70));
     }
 
+    fn logged_cleared_tokens(cleared_input_tokens: u64) -> bool {
+        let marker = format!("{cleared_input_tokens} input tokens");
+        crate::testing::info_snapshot()
+            .iter()
+            .any(|message| message.contains("context editing applied") && message.contains(&marker))
+    }
+
+    fn applied_edits(cleared_input_tokens: u64) -> Value {
+        json!({
+            "applied_edits": [{
+                "type": "clear_tool_uses_20250919",
+                "cleared_tool_uses": 7,
+                "cleared_input_tokens": cleared_input_tokens,
+            }]
+        })
+    }
+
+    #[test]
+    fn extract_logs_applied_context_edits() {
+        crate::testing::install_log_collector();
+        let data = json!({
+            "content": [{ "type": "text", "text": "hi" }],
+            "context_management": applied_edits(61_337),
+        });
+
+        claude_extract_chat_completions(&data).unwrap();
+
+        assert!(logged_cleared_tokens(61_337));
+    }
+
+    #[test]
+    fn stream_message_delta_logs_applied_context_edits() {
+        crate::testing::install_log_collector();
+        let (mut handler, _rx) = crate::client::stream::test_support::new_handler();
+        let mut state = ClaudeStreamState::default();
+        let data = json!({
+            "type": "message_delta",
+            "delta": { "stop_reason": "end_turn" },
+            "context_management": applied_edits(62_449),
+        });
+
+        claude_handle_stream_data(&data, &mut state, &mut handler).unwrap();
+
+        assert!(logged_cleared_tokens(62_449));
+    }
+
     fn assert_non_streamed_interleaved_thinking_is_kept_as(
         first: Value,
         second: Value,
@@ -1823,6 +2063,56 @@ mod tests {
             request_data.body.get("system").is_none(),
             "body: {}",
             request_data.body
+        );
+    }
+
+    #[test]
+    fn context_management_adds_edit_and_merges_beta_onto_oauth() {
+        let name = "claude-context-management-oauth-test";
+        let mut config = claude_config(name, Some("oauth"), None);
+        config.context_management = Some(ClaudeContextManagement::default());
+        let client = make_client(config.clone(), vec![ClientConfig::ClaudeConfig(config)]);
+        set_access_token(name, "stock-at".into(), Utc::now().timestamp() + 3600, None);
+
+        let request_data = prepare(&client).unwrap();
+
+        assert_eq!(
+            request_data
+                .headers
+                .get("anthropic-beta")
+                .map(String::as_str),
+            Some("oauth-2025-04-20,context-management-2025-06-27")
+        );
+        assert_eq!(
+            request_data.body["context_management"]["edits"][0]["type"],
+            "clear_tool_uses_20250919"
+        );
+    }
+
+    #[test]
+    fn context_management_off_by_default_sends_no_edit() {
+        let name = "claude-context-management-off-test";
+        let mut config = claude_config(name, None, None);
+        config.api_key = Some("sk-test".into());
+        let client = make_client(config.clone(), vec![ClientConfig::ClaudeConfig(config)]);
+
+        let request_data = prepare(&client).unwrap();
+
+        assert!(request_data.body.get("context_management").is_none());
+        assert!(!request_data.headers.contains_key("anthropic-beta"));
+    }
+
+    #[test]
+    fn client_config_load_rejects_invalid_context_management() {
+        let error = serde_yaml::from_str::<ClaudeConfig>(
+            "name: claude\ncontext_management:\n  keep_tool_uses: 0\n",
+        )
+        .expect_err("keep_tool_uses: 0 should be rejected")
+        .to_string();
+
+        assert!(
+            error.contains("context_management.keep_tool_uses must be greater than 0"),
+            "{error}"
         );
     }
 
@@ -2038,7 +2328,7 @@ mod tests {
     mod thinking_events {
         use super::*;
         use crate::client::stream::test_support::{
-            ThisThreadRecording, detached_pair, new_handler,
+            ThisThreadRecording, detached_pair, detached_pair_with_text, new_handler,
         };
         use crate::events::{Event, Origin};
 
@@ -2119,7 +2409,7 @@ mod tests {
                 }),
                 json!({ "type": "content_block_stop", "index": 1 }),
             ]);
-            assert_eq!(events, detached_pair());
+            assert_eq!(events, detached_pair_with_text("hmm"));
             let (text, _, thinking, _) = handler.take();
             assert_eq!(text, "answer");
             assert!(matches!(
@@ -2387,6 +2677,49 @@ mod tests {
             assert_interleaved_response_survives(None);
         }
 
+        /// Publishing the thinking for display leaves the reply text and the
+        /// next request alone: the body built from the streamed round is the
+        /// one built from the same blocks and text given directly.
+        #[test]
+        #[serial_test::serial]
+        fn published_thinking_stays_out_of_the_reply_and_the_next_request() {
+            let (events, handler) = feed(&interleaved_frames(Some("hmm")));
+            assert_eq!(
+                events,
+                [detached_pair_with_text("hmm"), detached_pair_with_text("hmm")].concat()
+            );
+            let (text, tool_calls, thinking, _) = handler.take();
+            assert_eq!(text, "visible reply");
+            let streamed = ToolResult {
+                call: tool_calls[0].clone(),
+                thinking,
+                ..tool_result("toolu_1", None)
+            };
+            let given = ToolResult {
+                call: ToolCall::new(
+                    "agent__collect".into(),
+                    json!({ "id": "agent_x" }),
+                    Some("toolu_1".into()),
+                ),
+                thinking: vec![
+                    ThinkingBlock::Thinking {
+                        thinking: "hmm".into(),
+                        signature: "sig_a".into(),
+                    },
+                    ThinkingBlock::Thinking {
+                        thinking: "hmm".into(),
+                        signature: "sig_b".into(),
+                    },
+                ],
+                ..tool_result("toolu_1", None)
+            };
+
+            let body = build_body_with(vec![streamed], &text, false, false).to_string();
+            let expected = build_body_with(vec![given], "visible reply", false, false).to_string();
+            assert_eq!(body, expected);
+            assert!(!body.contains("<think>"), "{body}");
+        }
+
         #[test]
         #[serial_test::serial]
         fn signature_only_thinking_blocks_publish_a_pair_each() {
@@ -2437,7 +2770,10 @@ mod tests {
                 }),
                 json!({ "type": "content_block_stop", "index": 1 }),
             ]);
-            assert_eq!(events, [detached_pair(), detached_pair()].concat());
+            assert_eq!(
+                events,
+                [detached_pair(), detached_pair_with_text("hmm")].concat()
+            );
             let (_, _, thinking, _) = handler.take();
             assert_eq!(
                 json!(thinking),

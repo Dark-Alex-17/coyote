@@ -1,6 +1,6 @@
 use super::{FunctionDeclaration, JsonSchema};
 use crate::config::{
-    RequestContext, Skill, SkillPolicy, paths, skill_instructions_block, skill_unloaded_block,
+    ActivatedSkill, RequestContext, Skill, SkillPolicy, paths, skill_unloaded_block,
 };
 use crate::utils::muted_warning_text;
 
@@ -217,25 +217,13 @@ async fn handle_load(
         }));
     }
 
-    let warnings = ctx
-        .agent_tool_gate(&ctx.app.config)
-        .map(|gate| gate.warnings(&skill))
-        .unwrap_or_default();
-    let instructions = skill_instructions_block(&skill);
-    if let Err(e) = ctx.skill_registry.insert(skill) {
-        return Ok(json!({"error": e.to_string()}));
-    }
-
-    if let Err(e) = ctx.refresh_tool_scope(ctx.work_abort()).await {
-        if let Err(unload_err) = ctx.skill_registry.unload(name) {
-            warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
-        }
-
-        return Ok(json!({
-            "error": format!("Loaded skill '{name}' but failed to refresh tool scope: {e}")
-        }));
-    }
-    ctx.sync_session_loaded_skills();
+    let ActivatedSkill {
+        instructions,
+        warnings,
+    } = match ctx.activate_skill(skill, ctx.work_abort()).await {
+        Ok(activated) => activated,
+        Err(e) => return Ok(json!({"error": e.to_string()})),
+    };
 
     report_withheld_tools(&warnings, ctx.current_depth == 0);
     let mut result = json!({
@@ -271,23 +259,9 @@ async fn handle_unload(ctx: &mut RequestContext, args: &Value) -> Result<Value> 
         return Ok(json!({"error": e.to_string()}));
     }
 
-    let skill = match ctx.skill_registry.unload(name) {
-        Ok(s) => s,
-        Err(e) => return Ok(json!({"error": e.to_string()})),
-    };
-
-    if let Err(e) = ctx.refresh_tool_scope(ctx.work_abort()).await {
-        if let Err(insert_err) = ctx.skill_registry.insert(skill) {
-            warn!("Failed to restore skill '{name}' after unload recovery: {insert_err}");
-        }
-
-        return Ok(json!({
-            "error": format!(
-                "Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}"
-            )
-        }));
+    if let Err(e) = ctx.deactivate_skill(name, ctx.work_abort()).await {
+        return Ok(json!({"error": e.to_string()}));
     }
-    ctx.sync_session_loaded_skills();
 
     Ok(json!({
         "status": "ok",
@@ -363,15 +337,21 @@ mod tests {
     /// Pinned by source scrape because the refresh sits behind a live MCP
     /// acquisition.
     #[test]
-    fn both_tool_scope_refreshes_run_under_the_ctx_work_signal() {
+    fn skill_handlers_pass_the_ctx_work_signal_to_activation() {
         let source = include_str!("skill.rs").replace("\r\n", "\n");
         let production = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
-        assert_eq!(production.matches("refresh_tool_scope(").count(), 2);
+        assert!(!production.contains("refresh_tool_scope("));
         assert_eq!(
             production
-                .matches("ctx.refresh_tool_scope(ctx.work_abort())")
+                .matches("ctx.activate_skill(skill, ctx.work_abort())")
                 .count(),
-            2
+            1
+        );
+        assert_eq!(
+            production
+                .matches("ctx.deactivate_skill(name, ctx.work_abort())")
+                .count(),
+            1
         );
         assert!(!production.contains("create_abort_signal"));
     }

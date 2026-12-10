@@ -6,7 +6,7 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
@@ -21,12 +21,49 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub struct Spilled {
+    pub path: PathBuf,
+    pub sha256: String,
+}
+
+/// Writes `bytes` under `base`, or under `base/<subdir>` when given, then
+/// evicts the oldest files anywhere under `base` beyond
+/// [`SPILL_DIR_MAX_BYTES`], never the one just written. `subdir` and `ext`
+/// must each be a single plain path segment; anything else is rejected with
+/// `InvalidInput` before a file is touched.
+pub fn spill(base: &Path, subdir: Option<&str>, ext: &str, bytes: &[u8]) -> io::Result<Spilled> {
+    for (what, value) in [("subdir", subdir), ("extension", Some(ext))] {
+        if let Some(value) = value.filter(|value| !is_plain_segment(value)) {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("spill {what} '{value}' is not a single path segment"),
+            ));
+        }
+    }
+    let sha256 = sha256_hex(bytes);
+    let dir = match subdir {
+        Some(subdir) => base.join(subdir),
+        None => base.to_path_buf(),
+    };
+    let path = write_spill_file(&dir, &sha256, ext, bytes)?;
+    enforce_spill_bound(base, SPILL_DIR_MAX_BYTES, &path);
+    Ok(Spilled { path, sha256 })
+}
+
+/// Whether `value` names exactly one entry inside a directory: not empty,
+/// `.` or `..`, and free of separators and prefixes on every platform.
+fn is_plain_segment(value: &str) -> bool {
+    let mut components = Path::new(value).components();
+    !value.contains(['/', '\\'])
+        && matches!(components.next(), Some(Component::Normal(part)) if part == value)
+        && components.next().is_none()
+}
+
 /// Writes `bytes` to `dir/<sha256>.<ext>` with owner-only permissions on
 /// unix (0700 directories, 0600 files) and returns the path. `sha256` must be
 /// [`sha256_hex`] of `bytes`: an existing file at that path is left as is,
-/// since its name already commits to its content. `dir` and `ext` are joined
-/// unescaped, so the caller must sanitize them.
-pub fn write_spill_file(dir: &Path, sha256: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+/// since its name already commits to its content.
+fn write_spill_file(dir: &Path, sha256: &str, ext: &str, bytes: &[u8]) -> io::Result<PathBuf> {
     debug_assert!(ext.chars().all(|c| c.is_ascii_alphanumeric()));
     let mut dir_builder = DirBuilder::new();
     dir_builder.recursive(true);
@@ -176,6 +213,52 @@ mod tests {
         assert!(fresh.exists());
         assert!(!abandoned.exists());
         assert!(keep.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_writes_under_the_subdir_when_given() {
+        let base = env::temp_dir().join(format!("coyote-spill-subdir-test-{}", std::process::id()));
+        let bytes = b"payload";
+
+        let nested = spill(&base, Some("server"), "bin", bytes).unwrap();
+        let flat = spill(&base, None, "txt", bytes).unwrap();
+
+        assert_eq!(nested.sha256, sha256_hex(bytes));
+        assert_eq!(
+            nested.path,
+            base.join("server").join(format!("{}.bin", nested.sha256))
+        );
+        assert_eq!(flat.path, base.join(format!("{}.txt", flat.sha256)));
+        assert_eq!(fs::read(&nested.path).unwrap(), bytes);
+        assert_eq!(fs::read(&flat.path).unwrap(), bytes);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn spill_rejects_a_subdir_or_ext_that_is_not_one_plain_segment() {
+        let base =
+            env::temp_dir().join(format!("coyote-spill-segment-test-{}", std::process::id()));
+        let absolute = env::temp_dir().join("elsewhere");
+        let absolute = absolute.to_str().unwrap();
+        let bad = ["", ".", "..", "a/b", "a\\b", "../up", "a/", absolute];
+
+        for value in bad {
+            let subdir = spill(&base, Some(value), "bin", b"payload").err();
+            assert_eq!(
+                subdir.map(|error| error.kind()),
+                Some(ErrorKind::InvalidInput),
+                "subdir {value:?}"
+            );
+            let ext = spill(&base, None, value, b"payload").err();
+            assert_eq!(
+                ext.map(|error| error.kind()),
+                Some(ErrorKind::InvalidInput),
+                "ext {value:?}"
+            );
+        }
+        assert!(!base.exists());
+        assert!(spill(&base, Some("srv.v1"), "bin", b"payload").is_ok());
         let _ = fs::remove_dir_all(&base);
     }
 

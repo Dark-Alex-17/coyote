@@ -1,10 +1,10 @@
-use super::is_transient_error;
 use super::llm::quiet_transport;
 use super::state::StateManager;
 use super::state_updates;
 use super::structured;
 use super::types::AgentNode;
 use super::wall_clock;
+use super::{is_transient_error, sleep_unless_aborted, transient_retry_delay};
 use crate::client::NodeWallClockTimeout;
 use crate::config::RequestContext;
 use crate::events::{AgentOutcome, Event, Origin};
@@ -12,7 +12,7 @@ use crate::function::agents::run_agent_for_graph;
 use crate::hooks;
 use crate::supervisor::mailbox::{Inbox, PeerRegistry};
 use crate::utils::create_abort_signal;
-use anyhow::{Context, Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow, bail};
 use log::{debug, warn};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -283,9 +283,20 @@ async fn retry_transient(
         match run_attempt(parent_ctx).await {
             Ok(out) => return Ok(out),
             Err(e) if is_transient_error(&e) && attempt < node.max_attempts => {
+                let Some(delay) = transient_retry_delay(&e, attempt) else {
+                    return Err(e);
+                };
                 warn!(
-                    "agent node '{node_id}' attempt {attempt} failed (transient): {e:#}; retrying"
+                    "agent node '{node_id}' attempt {attempt} failed (transient): {e:#}; retrying in {}ms",
+                    delay.as_millis()
                 );
+                let abort = parent_ctx
+                    .session_abort
+                    .clone()
+                    .unwrap_or_else(create_abort_signal);
+                if !sleep_unless_aborted(delay, &abort).await {
+                    bail!("agent node aborted");
+                }
                 last_err = Some(e);
             }
             Err(e) => return Err(e),
@@ -362,6 +373,7 @@ mod tests {
     use serial_test::serial;
     use std::collections::HashMap;
     use std::sync::Arc;
+    use std::time::Duration;
 
     fn manager_with(pairs: &[(&str, Value)]) -> StateManager {
         let mut map = HashMap::new();
@@ -529,7 +541,7 @@ mod tests {
         node
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_retries_transient_failure_and_succeeds() {
         let mut ctx = plain_ctx();
         let node = retryable_node(2);
@@ -557,6 +569,68 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_waits_out_the_retry_after_before_retrying() {
+        let mut ctx = plain_ctx();
+        let node = retryable_node(2);
+        let started = tokio::time::Instant::now();
+        let mut attempt_times = vec![];
+
+        run_with_retries(
+            "test_node",
+            &node,
+            &mut ctx,
+            false,
+            &mut attempt_runner(|_ctx| {
+                attempt_times.push(started.elapsed());
+                let result = if attempt_times.len() == 1 {
+                    Err(crate::client::with_retry_after(
+                        crate::client::catch_error(&json!({ "message": "slow" }), 429).unwrap_err(),
+                        Some(Duration::from_secs(5)),
+                    ))
+                } else {
+                    Ok("recovered".to_string())
+                };
+                boxed_attempt(async move { result })
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            attempt_times,
+            vec![Duration::ZERO, Duration::from_secs(5)],
+            "the retry starts once the provider's Retry-After has passed"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn run_with_retries_reports_an_abort_during_the_backoff() {
+        let mut ctx = plain_ctx();
+        let session = create_abort_signal();
+        ctx.session_abort = Some(session.clone());
+        let node = retryable_node(2);
+
+        let err = run_with_retries(
+            "test_node",
+            &node,
+            &mut ctx,
+            false,
+            &mut attempt_runner(|_ctx| {
+                session.set_ctrlc();
+                boxed_attempt(async {
+                    Err::<String, _>(
+                        crate::client::catch_error(&json!({ "message": "slow" }), 429).unwrap_err(),
+                    )
+                })
+            }),
+        )
+        .await
+        .expect_err("an abort stops the retry");
+
+        assert_eq!(err.to_string(), "agent node aborted");
+    }
+
     #[tokio::test]
     async fn run_with_retries_does_not_retry_non_transient_failures() {
         let mut ctx = plain_ctx();
@@ -580,7 +654,7 @@ mod tests {
         assert!(format!("{err:#}").contains("Unknown model 'foo'"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_stops_at_max_attempts_and_keeps_failure_context() {
         let mut ctx = plain_ctx();
         let node = retryable_node(2);
@@ -650,7 +724,7 @@ mod tests {
         assert!(!is_transient_error(&err));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_rearms_the_same_peer_identity_for_each_retry() {
         let (mut ctx, registry, id) = ctx_at_max_depth_with_peer();
         let expected_inbox = Arc::clone(&ctx.peer_assignment.as_ref().unwrap().1);
@@ -698,7 +772,7 @@ mod tests {
         assert!(registry.is_finished(&id));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn run_with_retries_retires_frontier_peer_after_the_final_failed_attempt() {
         let (mut ctx, registry, id) = ctx_at_max_depth_with_peer();
         let node = retryable_node(2);
@@ -773,7 +847,7 @@ mod tests {
         assert!(format!("{err:#}").contains("agent node exhausted retries"));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn retry_transient_warns_once_per_retried_attempt_with_the_context_chain() {
         install_log_collector();
         let mut ctx = plain_ctx();
