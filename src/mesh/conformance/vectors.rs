@@ -41,7 +41,7 @@ use crate::mesh::message::{
     PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
     PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
     PeerMessage, PeerVia, RawPart, RawPeerMessage, SendError, decode_peer_lxmf, encode_parts,
-    from_request_body, is_received_reply, is_wire_id, packed_len, peer_lxmf_message,
+    from_request_body, is_farewell, is_received_reply, is_wire_id, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
 use crate::mesh::peers::{
@@ -8170,6 +8170,48 @@ fn message_vectors() -> Vec<Vector> {
                 )?;
                 same("the message kept", kept.content, "hi".to_string())?;
                 same("via", kept.via, PeerVia::StoreAndForward)
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-fields-farewell-bulletin-keeps-its-presence",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                set(peer_data(), "kind", Value::from("bulletin")),
+                "fields",
+                map(vec![("presence", Value::from("leaving"))]),
+            ))),
+            peer_text(
+                PeerKind::Bulletin,
+                "m-1",
+                None,
+                Some("ping"),
+                "hi",
+                Some(serde_json::json!({ "presence": "leaving" })),
+            ),
+        ),
+        row(
+            "lxmf-peer-fields-over-4096-bytes-drop-a-farewells-presence",
+            Kind::Invalid,
+            Case::Custom(|| {
+                let big = serde_json::json!({
+                    "presence": "leaving",
+                    "blob": text(PEER_FIELDS_MAX_BYTES),
+                });
+                let kept = PeerMessage::new(RawPeerMessage {
+                    kind: PeerKind::Bulletin,
+                    ..raw(Some(big), Some("ping"), "hi")
+                });
+                same(
+                    "oversize fields dropped with their presence",
+                    kept.fields.clone(),
+                    None,
+                )?;
+                same(
+                    "an ordinary bulletin, not a farewell",
+                    is_farewell(kept.kind, kept.fields.as_ref()),
+                    false,
+                )?;
+                same("the message kept", kept.content, "hi".to_string())
             }),
         ),
         lxmf_peer(
