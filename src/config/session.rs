@@ -1,7 +1,7 @@
 use super::input::*;
 use super::memory::Truncated;
 use super::notices::NoticeStore;
-use super::run_stats::record_by_key;
+use super::run_stats::{merge_by_key, record_by_key};
 use super::todo::TodoList;
 use super::*;
 
@@ -484,7 +484,9 @@ pub struct Session {
     loaded_skills: Vec<String>,
     /// Instruction blocks of skills loaded outside a `skill__load` call, by
     /// skill, that the next user turn carries to the model and into history.
-    #[serde(skip)]
+    /// Saved, so blocks still undelivered at save time reach the model after
+    /// a resume.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
     pending_skill_instructions: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_continue_paused: Option<String>,
@@ -606,6 +608,13 @@ impl Session {
     }
 
     pub fn queue_skill_instructions(&mut self, name: &str, block: String) {
+        self.seat_skill_instructions(name, block);
+        self.dirty = true;
+    }
+
+    /// Queues instructions while seating the session, which is not a change
+    /// the user made, so the session stays clean.
+    pub(super) fn seat_skill_instructions(&mut self, name: &str, block: String) {
         self.pending_skill_instructions
             .insert(name.to_string(), block);
     }
@@ -618,19 +627,6 @@ impl Session {
 
     pub fn retain_skill_instructions(&mut self, keep: impl Fn(&str) -> bool) {
         self.pending_skill_instructions.retain(|name, _| keep(name));
-    }
-
-    /// Whether the history the model is sent holds the instructions of
-    /// skill `name`, not followed by a block that unloads it.
-    pub fn history_delivers_skill(&self, name: &str) -> bool {
-        self.messages.iter().rev().find_map(|message| {
-            let mut texts = vec![];
-            collect_message_texts(&message.content, &mut texts);
-            texts
-                .iter()
-                .rev()
-                .find_map(|text| last_skill_block_delivers(text, name))
-        }) == Some(true)
     }
 
     /// Prepends the queued skill instructions to the newest user message.
@@ -1006,6 +1002,19 @@ impl Session {
 
     pub fn usage_by_model(&self) -> &IndexMap<String, UsageEntry> {
         &self.usage_by_model
+    }
+
+    /// Adds usage recorded elsewhere, by model, to the session's own totals.
+    pub fn absorb_own_usage(&mut self, by_model: IndexMap<String, UsageEntry>) {
+        if by_model.is_empty() {
+            return;
+        }
+        for entry in by_model.values() {
+            self.token_usage.accumulate(&entry.tokens);
+            self.cost += entry.cost_usd;
+        }
+        merge_by_key(&mut self.usage_by_model, &by_model);
+        self.dirty = true;
     }
 
     pub fn descendants(&self) -> &UsageLedger {
@@ -1746,6 +1755,14 @@ impl Session {
         }
     }
 
+    /// Stops further autoname attempts for this session in this process, so a
+    /// failing naming call is not retried on every turn.
+    pub fn mark_autoname_failed(&mut self) {
+        if let Some(v) = self.autoname.as_mut() {
+            v.failed = true;
+        }
+    }
+
     pub fn chat_history_for_autonaming(&self) -> Option<String> {
         self.autoname.as_ref().and_then(|v| v.chat_history.clone())
     }
@@ -2173,30 +2190,6 @@ impl Session {
     }
 }
 
-/// The texts a message shows the model, tool results' string fields
-/// included, in the order it shows them.
-fn collect_message_texts<'a>(content: &'a MessageContent, texts: &mut Vec<&'a str>) {
-    fn collect_value<'a>(value: &'a Value, texts: &mut Vec<&'a str>) {
-        match value {
-            Value::String(text) => texts.push(text),
-            Value::Array(items) => items.iter().for_each(|item| collect_value(item, texts)),
-            Value::Object(map) => map.values().for_each(|item| collect_value(item, texts)),
-            _ => {}
-        }
-    }
-    match content {
-        MessageContent::Text(text) => texts.push(text),
-        MessageContent::Array(parts) => texts.extend(parts.iter().filter_map(|part| match part {
-            MessageContentPart::Text { text } => Some(text.as_str()),
-            MessageContentPart::ImageUrl { .. } => None,
-        })),
-        MessageContent::ToolCalls(calls) => calls
-            .tool_results
-            .iter()
-            .for_each(|result| collect_value(&result.output, texts)),
-    }
-}
-
 /// Takes the messages the user sent mid-turn, `sent`, off a tool result's
 /// output, with the instruction that came with them when nothing else is
 /// left.
@@ -2427,6 +2420,7 @@ impl RoleLike for Session {
 #[derive(Debug, Clone, Default)]
 struct AutoName {
     naming: bool,
+    failed: bool,
     chat_history: Option<String>,
     name: Option<String>,
 }
@@ -2445,7 +2439,7 @@ impl AutoName {
         }
     }
     pub fn need(&self) -> bool {
-        !self.naming && self.chat_history.is_some() && self.name.is_none()
+        !self.naming && !self.failed && self.chat_history.is_some() && self.name.is_none()
     }
 }
 

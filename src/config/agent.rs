@@ -1005,6 +1005,10 @@ impl Agent {
         self.config.prompt_cache_ttl.as_deref()
     }
 
+    pub fn loop_guard_exempt_tools(&self) -> &[String] {
+        &self.config.loop_guard_exempt_tools
+    }
+
     pub fn max_tool_result_chars_by_tool(&self) -> Option<&IndexMap<String, usize>> {
         self.config.max_tool_result_chars_by_tool.as_ref()
     }
@@ -1266,6 +1270,8 @@ pub struct AgentConfig {
     pub max_tool_result_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loop_guard_exempt_tools: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_result_chars_by_tool: Option<IndexMap<String, usize>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2463,6 +2469,19 @@ nodes:
             format!("{err:#}").contains("Invalid prompt_cache_ttl '10m'"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn agent_loop_guard_exempt_tools_loads_and_defaults_to_empty() {
+        let config = load_agent_yaml(
+            "name: minimal\ninstructions: hi\nloop_guard_exempt_tools:\n  - wait_for_build\n",
+        )
+        .unwrap();
+        let agent = Agent::test_new(config);
+        assert_eq!(agent.loop_guard_exempt_tools(), ["wait_for_build"]);
+
+        let config = load_agent_yaml("name: minimal\ninstructions: hi\n").unwrap();
+        assert!(Agent::test_new(config).loop_guard_exempt_tools().is_empty());
     }
 
     #[test]

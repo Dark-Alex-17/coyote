@@ -46,14 +46,6 @@ pub fn strip_skill_blocks(text: &str) -> String {
     out
 }
 
-/// Whether the last block `text` holds for skill `name` delivers its
-/// instructions rather than unloading it; `None` when it holds neither.
-pub fn last_skill_block_delivers(text: &str, name: &str) -> Option<bool> {
-    let delivered = text.rfind(&format!("{SKILL_BLOCK_OPEN}\"{name}\">\n"));
-    let unloaded = text.rfind(&format!("{SKILL_BLOCK_OPEN}\"{name}\"> unloaded"));
-    (delivered.is_some() || unloaded.is_some()).then_some(delivered > unloaded)
-}
-
 /// Whether a list of granted tool entries, concrete names or the
 /// `mapping_tools` aliases and `all` a raw grant may hold, covers `tool`.
 pub fn grants_cover_tool(
@@ -79,6 +71,20 @@ pub enum SkillBodyMode {
     /// the `skill__load` result instead.
     Omit,
     Append,
+}
+
+/// What `SkillRegistry::grant_lookup` found for a tool.
+pub enum GrantLookup {
+    NoIndex,
+    NotGranted,
+    Granted { skill: String, policy: SkillPolicy },
+}
+
+/// A skill that `RequestContext::activate_skill` loaded: its instructions
+/// block and the warnings for the grants the agent withholds.
+pub struct ActivatedSkill {
+    pub instructions: String,
+    pub warnings: Vec<String>,
 }
 
 /// Holds a skill's grants to what the active agent declares: a skill must never
@@ -443,34 +449,27 @@ impl SkillRegistry {
             .collect()
     }
 
-    /// What the grant index says about `tool`: `Some(None)` when no unloaded
-    /// skill in it grants the tool, `Some(Some(skill))` for one that does,
-    /// and `None` when no index is built.
-    pub fn indexed_unloaded_grant(
+    /// What the grant index says about `tool`, read under one lock so the
+    /// granting skill and the policy come from the same index.
+    pub fn grant_lookup(
         &self,
         tool: &str,
         mapping_tools: &IndexMap<String, String>,
-    ) -> Option<Option<String>> {
+    ) -> GrantLookup {
         let index = self.grant_index.lock();
-        let index = index.as_ref()?;
-        Some(
-            index
-                .grants
-                .iter()
-                .find(|(name, granted)| {
-                    !self.is_loaded(name) && grants_cover_tool(granted, tool, mapping_tools)
-                })
-                .map(|(name, _)| name.clone()),
-        )
-    }
-
-    /// The skill policy the grant index was built under, or `None` when no
-    /// index is built.
-    pub fn indexed_policy(&self) -> Option<SkillPolicy> {
-        self.grant_index
-            .lock()
-            .as_ref()
-            .map(|index| index.policy.clone())
+        let Some(index) = index.as_ref() else {
+            return GrantLookup::NoIndex;
+        };
+        index
+            .grants
+            .iter()
+            .find(|(name, granted)| {
+                !self.is_loaded(name) && grants_cover_tool(granted, tool, mapping_tools)
+            })
+            .map_or(GrantLookup::NotGranted, |(name, _)| GrantLookup::Granted {
+                skill: name.clone(),
+                policy: index.policy.clone(),
+            })
     }
 
     /// A loaded skill's grants come from the copy in memory, so only the
@@ -530,7 +529,10 @@ impl SkillRegistry {
             });
             vec![]
         };
-        if grants.is_empty() {
+        // An agent role with no tools list already offers every tool the
+        // agent declares, and the gate keeps only those grants; a list built
+        // from the grants would drop the agent's other tools.
+        if grants.is_empty() || (agent_gate.is_some() && role.enabled_tools().is_none()) {
             return None;
         }
         let mut tools: BTreeSet<String> = role
@@ -593,7 +595,9 @@ impl SkillRegistry {
             }
         }
 
-        if base_tools_set || !tools.is_empty() {
+        // Under an agent gate the grants are already offered when the role
+        // has no tools list; see `declare_unloaded_skill_tools`.
+        if base_tools_set || (!tools.is_empty() && agent_gate.is_none()) {
             effective.set_enabled_tools(Some(tools.into_iter().collect()));
         }
 
@@ -997,15 +1001,15 @@ mod tests {
             compatible_enabled: registry.loaded.keys().cloned().collect(),
             explicit_allowlist: false,
         };
+        let mut base = Role::new("r", "p");
+        base.set_enabled_tools(Some(vec!["fs_ls".to_string()]));
 
-        let effective = registry.effective_role(
-            &Role::new("r", "p"),
-            &policy,
-            Some(&gate),
-            SkillBodyMode::Append,
+        let effective = registry.effective_role(&base, &policy, Some(&gate), SkillBodyMode::Append);
+
+        assert_eq!(
+            effective.enabled_tools(),
+            Some(vec!["fs_ls".to_string(), "fs_read".to_string()])
         );
-
-        assert_eq!(effective.enabled_tools(), Some(vec!["fs_read".to_string()]));
         assert_eq!(
             gate.warnings(registry.loaded.get("grants-exec").unwrap()),
             vec![not_enabled_warning(
@@ -1014,6 +1018,36 @@ mod tests {
                 "gated"
             )]
         );
+    }
+
+    #[test]
+    fn skill_grants_never_narrow_an_agent_role_that_has_no_tools_list() {
+        let agent = agent_providing(&["fs_read", "execute_command", "get_diff"]);
+        let app = AppConfig::default();
+        let gate = AgentToolGate::new(&agent, &app);
+        let policy = SkillPolicy {
+            skills_enabled: true,
+            enabled: HashSet::from(["g".to_string()]),
+            compatible_enabled: BTreeSet::from(["g".to_string()]),
+            explicit_allowlist: true,
+        };
+        let load = |name: &str| Some(make_skill(name, "enabled_tools: fs_read", "body"));
+        let mut registry = SkillRegistry::default();
+        let base = Role::new("r", "p");
+
+        assert!(
+            registry
+                .declare_unloaded_skill_tools(&base, &policy, Some(&gate), load)
+                .is_none()
+        );
+        assert!(matches!(
+            registry.grant_lookup("fs_read", &app.mapping_tools),
+            GrantLookup::Granted { skill, .. } if skill == "g"
+        ));
+
+        registry.insert_for_test(make_skill("g", "enabled_tools: fs_read", "body"));
+        let effective = registry.effective_role(&base, &policy, Some(&gate), SkillBodyMode::Omit);
+        assert_eq!(effective.enabled_tools(), None);
     }
 
     #[test]
@@ -1143,34 +1177,19 @@ mod tests {
         });
         assert_eq!(grants, [("g".to_string(), vec!["echo".to_string()])]);
         let mapping = IndexMap::new();
-        assert_eq!(
-            registry.indexed_unloaded_grant("echo", &mapping),
-            Some(Some("g".to_string()))
-        );
-        assert_eq!(
-            registry.indexed_unloaded_grant("fs_read", &mapping),
-            Some(None)
-        );
+        assert!(matches!(
+            registry.grant_lookup("echo", &mapping),
+            GrantLookup::Granted { skill, policy } if skill == "g" && policy.allows("g")
+        ));
+        assert!(matches!(
+            registry.grant_lookup("fs_read", &mapping),
+            GrantLookup::NotGranted
+        ));
         assert!(registry.clone().grant_index.lock().is_none());
-    }
-
-    #[test]
-    fn last_skill_block_delivers_tracks_the_newest_block() {
-        let skill = make_skill("g", "", "body");
-        let loaded = skill_instructions_block(&skill);
-        let unloaded = skill_unloaded_block("g");
-
-        assert_eq!(last_skill_block_delivers("nothing", "g"), None);
-        assert_eq!(last_skill_block_delivers(&loaded, "g"), Some(true));
-        assert_eq!(last_skill_block_delivers(&loaded, "other"), None);
-        assert_eq!(
-            last_skill_block_delivers(&format!("{loaded}{unloaded}"), "g"),
-            Some(false)
-        );
-        assert_eq!(
-            last_skill_block_delivers(&format!("{unloaded}{loaded}"), "g"),
-            Some(true)
-        );
+        assert!(matches!(
+            registry.clone().grant_lookup("echo", &mapping),
+            GrantLookup::NoIndex
+        ));
     }
 
     #[test]

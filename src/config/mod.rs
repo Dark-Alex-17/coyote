@@ -44,6 +44,7 @@ mod tool_scope;
 pub(crate) mod ui_kind;
 mod ui_mode;
 mod update;
+mod usage_ledger;
 
 #[cfg(test)]
 pub(crate) use self::agent::AgentConfig;
@@ -116,9 +117,7 @@ pub use self::skill_policy::SkillPolicy;
 pub use self::skill_registry::SkillRegistry;
 #[cfg(test)]
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
-pub(crate) use self::skill_registry::{
-    SkillBodyMode, last_skill_block_delivers, skill_instructions_block, skill_unloaded_block,
-};
+pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;
 pub use self::tool_scope::{
@@ -361,6 +360,7 @@ pub struct Config {
     pub child_sessions: Option<bool>,
     pub prompt_cache_ttl: Option<String>,
     pub log_token_usage: bool,
+    pub usage_ledger: bool,
     pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
@@ -469,6 +469,7 @@ impl Default for Config {
             child_sessions: None,
             prompt_cache_ttl: None,
             log_token_usage: false,
+            usage_ledger: true,
             cache_hit_warn_threshold: 0.6,
 
             memory: None,
@@ -1972,12 +1973,16 @@ clients:
         let example = include_str!("../../config.example.yaml");
         for text in [CONFIG_TEMPLATE, example] {
             assert!(text.contains("\nlog_token_usage: false "));
+            assert!(text.contains("\nusage_ledger: true "));
             assert!(text.contains("\ncache_hit_warn_threshold: 0.6 "));
+            assert!(text.contains("`loop_guard_exempt_tools: "));
         }
         let cfg = Config::load_from_str(example).unwrap();
         assert!(!cfg.log_token_usage);
+        assert!(cfg.usage_ledger);
         assert!((cfg.cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
         assert!(!Config::default().log_token_usage);
+        assert!(Config::default().usage_ledger);
         assert!((Config::default().cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
     }
 

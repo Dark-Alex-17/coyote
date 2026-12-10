@@ -44,8 +44,9 @@ const DEBUG_TARGET_PREFIXES: [&str; 6] = [
 /// whose tests assert that a translation is announced at info level exactly
 /// once and never by the resolver itself, and the propagation sync schedule,
 /// whose silence log is bounded per node.
-const INFO_TARGET_PREFIXES: [&str; 7] = [
+const INFO_TARGET_PREFIXES: [&str; 8] = [
     concat!(env!("CARGO_CRATE_NAME"), "::graph::script"),
+    concat!(env!("CARGO_CRATE_NAME"), "::client::claude_context"),
     concat!(env!("CARGO_CRATE_NAME"), "::function"),
     concat!(env!("CARGO_CRATE_NAME"), "::mesh::node"),
     concat!(env!("CARGO_CRATE_NAME"), "::mesh::idle"),

@@ -5598,6 +5598,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok((r#"{"decision":"run"}"#.to_string(), vec![]))
@@ -5655,6 +5656,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok(("ok".to_string(), vec![]))

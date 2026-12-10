@@ -24,6 +24,9 @@ Rules:
 - If a field cannot be determined from the input, use `null` (when allowed) or your best inferred value.
 - Do NOT invent fields not present in the schema.";
 
+/// Bytes of the rejected response quoted back to the model in the repair prompt.
+const REPAIR_QUOTE_MAX_BYTES: usize = 2_000;
+
 /// One model call on the client the caller built, injectable so tests can
 /// fail the first attempt without a provider.
 pub(crate) type ExtractorTransport<'f> = dyn for<'b> FnMut(
@@ -62,7 +65,7 @@ async fn extract_via_extractor(
     transport: &mut ExtractorTransport<'_>,
 ) -> Result<Value> {
     let saved_native_format = std::mem::take(&mut parent_ctx.native_format);
-    let result = extract_with_repair(raw, schema, parent_ctx, abort, false, transport).await;
+    let result = extract_with_repair(raw, schema, parent_ctx, abort, None, transport).await;
     parent_ctx.native_format = saved_native_format;
     result
 }
@@ -72,7 +75,7 @@ async fn extract_with_repair(
     schema: &Value,
     parent_ctx: &mut RequestContext,
     abort: &AbortSignal,
-    is_repair: bool,
+    previous_bad: Option<&str>,
     transport: &mut ExtractorTransport<'_>,
 ) -> Result<Value> {
     let mut role = build_extractor_role(parent_ctx);
@@ -80,7 +83,7 @@ async fn extract_with_repair(
         name: EXTRACTOR_SCHEMA_NAME.to_string(),
         schema: schema.clone(),
     }));
-    let prompt = build_extractor_prompt(raw, schema, is_repair);
+    let prompt = build_extractor_prompt(raw, schema, previous_bad);
 
     let saved_role = parent_ctx.role.clone();
     parent_ctx.role = Some(role);
@@ -97,13 +100,18 @@ async fn extract_with_repair(
             }
             Ok(value)
         }
-        None if is_repair => bail!(
+        None if previous_bad.is_some() => bail!(
             "Structured-output extractor failed to produce valid JSON after repair retry. \
              Last response:\n{output}"
         ),
         None => {
             Box::pin(extract_with_repair(
-                &output, schema, parent_ctx, abort, true, transport,
+                raw,
+                schema,
+                parent_ctx,
+                abort,
+                Some(&output),
+                transport,
             ))
             .await
         }
@@ -118,15 +126,18 @@ fn build_extractor_role(ctx: &RequestContext) -> Role {
     role
 }
 
-fn build_extractor_prompt(raw: &str, schema: &Value, is_repair: bool) -> String {
+fn build_extractor_prompt(raw: &str, schema: &Value, previous_bad: Option<&str>) -> String {
     let schema_json = serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string());
-    if is_repair {
-        format!(
-            "Your previous response was not valid JSON. Output ONLY a JSON object \
-             matching this schema. No prose, no fences.\n\nSchema:\n{schema_json}\n\nInput:\n{raw}"
-        )
-    } else {
-        format!("Schema:\n{schema_json}\n\nInput:\n{raw}")
+    match previous_bad {
+        Some(bad) => {
+            let quoted = &bad[..bad.floor_char_boundary(REPAIR_QUOTE_MAX_BYTES)];
+            format!(
+                "Your previous response was not valid JSON. Output ONLY a JSON object \
+                 matching this schema. No prose, no fences.\n\nYour previous response:\n{quoted}\
+                 \n\nSchema:\n{schema_json}\n\nInput:\n{raw}"
+            )
+        }
+        None => format!("Schema:\n{schema_json}\n\nInput:\n{raw}"),
     }
 }
 
@@ -203,6 +214,7 @@ mod tests {
         anyhow::Error::new(ApiStatusError {
             status,
             message: message.to_string(),
+            retry_after: None,
         })
         .context("Failed to call chat-completions api")
     }
@@ -540,7 +552,7 @@ mod tests {
     fn build_extractor_prompt_includes_schema_and_input() {
         let schema = json!({"type": "object"});
 
-        let prompt = build_extractor_prompt("hello", &schema, false);
+        let prompt = build_extractor_prompt("hello", &schema, None);
 
         assert!(prompt.contains("Schema:"));
         assert!(prompt.contains("Input:"));
@@ -551,10 +563,66 @@ mod tests {
     fn build_extractor_prompt_repair_includes_repair_instruction() {
         let schema = json!({"type": "object"});
 
-        let prompt = build_extractor_prompt("oops", &schema, true);
+        let prompt = build_extractor_prompt("original prose", &schema, Some("oops"));
 
         assert!(prompt.contains("previous response"));
         assert!(prompt.contains("oops"));
+        assert!(prompt.ends_with("Input:\noriginal prose"), "{prompt}");
+    }
+
+    #[test]
+    fn build_extractor_prompt_caps_the_quoted_bad_response() {
+        let bad = format!("a{}{}", "\u{e9}".repeat(REPAIR_QUOTE_MAX_BYTES), "tail-x7x");
+
+        let prompt = build_extractor_prompt("raw", &json!({"type": "object"}), Some(&bad));
+
+        assert!(!prompt.contains("tail-x7x"));
+        let quoted = format!(
+            "a{}\n\nSchema:",
+            "\u{e9}".repeat(REPAIR_QUOTE_MAX_BYTES / 2 - 1)
+        );
+        assert!(prompt.contains(&quoted));
+        assert!(
+            prompt.len() < REPAIR_QUOTE_MAX_BYTES + 500,
+            "{}",
+            prompt.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn extractor_repair_pass_sends_the_original_raw_text() {
+        let mut ctx = structured_ctx();
+        let mut prompts = Vec::new();
+        let mut transport = transport_call(|input, _client, _ctx, _abort| {
+            prompts.push(input.text());
+            let first = prompts.len() == 1;
+            boxed_completion(async move {
+                if first {
+                    Ok(("bad-reply-x7x".to_string(), vec![]))
+                } else {
+                    Ok((r#"{"a": 1}"#.to_string(), vec![]))
+                }
+            })
+        });
+
+        let value = extract_via_extractor(
+            "original-prose-x7x",
+            &json!({"type": "object"}),
+            &mut ctx,
+            &create_abort_signal(),
+            &mut transport,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(value, json!({"a": 1}));
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].ends_with("Input:\noriginal-prose-x7x"),
+            "{}",
+            prompts[1]
+        );
+        assert!(prompts[1].contains("bad-reply-x7x"), "{}", prompts[1]);
     }
 
     #[test]

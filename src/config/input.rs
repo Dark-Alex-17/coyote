@@ -49,6 +49,9 @@ pub struct Input {
     raw: (String, Vec<String>),
     patched_text: Option<String>,
     request_preamble: Option<String>,
+    /// Sent as its own first block of the user message, so a provider can
+    /// cache it apart from the text that follows.
+    cached_prefix: Option<String>,
     last_reply: Option<String>,
     continue_output: Option<String>,
     regenerate: bool,
@@ -95,6 +98,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -158,6 +162,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -202,6 +207,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -304,6 +310,7 @@ impl Input {
             raw: (raw_text.to_string(), raw_paths),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply,
             continue_output: None,
             regenerate: false,
@@ -391,6 +398,12 @@ impl Input {
 
     pub fn set_request_preamble(&mut self, text: impl Into<String>) {
         self.request_preamble = Some(strip_image_slots(&text.into()));
+    }
+
+    pub fn set_cached_prefix(&mut self, text: impl Into<String>) {
+        // An empty cached block is rejected by Anthropic, so blank means none.
+        let text = strip_image_slots(&text.into());
+        self.cached_prefix = (!text.trim().is_empty()).then_some(text);
     }
 
     /// Copies the request-only state of `source`. Its text comes along with
@@ -512,12 +525,17 @@ impl Input {
         self
     }
 
+    pub(crate) fn tool_calls_mut(&mut self) -> Option<&mut MessageContentToolCalls> {
+        self.tool_calls.as_mut()
+    }
+
     pub fn into_checkpoint_continuation(mut self, ctx: &RequestContext) -> Self {
         self.tool_calls = None;
         self.text = TOOL_LOOP_CONTINUE_TEXT.into();
         self.raw = (TOOL_LOOP_CONTINUE_TEXT.into(), vec![]);
         self.patched_text = None;
         self.request_preamble = None;
+        self.cached_prefix = None;
         self.rag_name = None;
         self.medias.clear();
         self.data_urls.clear();
@@ -594,6 +612,7 @@ impl Input {
             stream,
             prompt_cache_ttl,
             structured_output,
+            cache_leading_user_block: self.cached_prefix.is_some(),
         })
     }
 
@@ -774,17 +793,32 @@ impl Input {
 
     /// Splits the text at each `IMAGE_SLOT`, the i-th slot taking the i-th
     /// image. Slots beyond the images are dropped; images without a slot
-    /// follow the text, as `.file` has always sent them.
+    /// follow the text, as `.file` has always sent them. A cached prefix
+    /// leads as a part of its own, never joined to the text.
     pub fn message_content(&self) -> MessageContent {
         let text = self.text_with_preamble();
+        let mut parts: Vec<MessageContentPart> = self
+            .cached_prefix
+            .iter()
+            .map(|prefix| MessageContentPart::Text {
+                text: prefix.clone(),
+            })
+            .collect();
+        let leading = parts.len();
         if self.medias.is_empty() {
-            return MessageContent::Text(strip_image_slots(&text));
+            let text = strip_image_slots(&text);
+            if leading == 0 {
+                return MessageContent::Text(text);
+            }
+            if !text.is_empty() {
+                parts.push(MessageContentPart::Text { text });
+            }
+            return MessageContent::Array(parts);
         }
         let image_part = |url: &String| MessageContentPart::ImageUrl {
             image_url: ImageUrl { url: url.clone() },
         };
         let mut medias = self.medias.iter();
-        let mut parts = Vec::new();
         let mut pending = String::new();
         for (index, piece) in text.split(IMAGE_SLOT).enumerate() {
             if index > 0
@@ -796,7 +830,7 @@ impl Input {
             }
             pending.push_str(piece);
         }
-        if !parts.is_empty() {
+        if parts.len() > leading {
             push_trimmed_text(&mut parts, &pending);
         } else if !self.text.is_empty() || self.request_preamble.is_some() {
             parts.push(MessageContentPart::Text { text: pending });
@@ -3025,6 +3059,68 @@ mod tests {
         let input = input_with_text_and_images(&format!("a{IMAGE_SLOT}b"), vec![]);
 
         assert!(matches!(input.message_content(), MessageContent::Text(text) if text == "ab"));
+    }
+
+    #[test]
+    fn cached_prefix_leads_as_its_own_part_and_asks_for_its_own_breakpoint() {
+        let mut input = input_with_text_and_images("item text", vec![]);
+        let model = input.role().model().clone();
+        assert!(
+            !input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+        input.set_cached_prefix("shared facts");
+
+        assert_eq!(
+            part_list(input.message_content()),
+            vec!["shared facts".to_string(), "item text".to_string()]
+        );
+        assert!(
+            input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+        assert_eq!(input.text(), "item text");
+    }
+
+    #[test]
+    fn blank_cached_prefix_clears_it() {
+        let mut input = input_with_text_and_images("item text", vec![]);
+        let model = input.role().model().clone();
+        input.set_cached_prefix("shared facts");
+
+        input.set_cached_prefix(format!(" {IMAGE_SLOT}\n"));
+
+        assert!(
+            matches!(input.message_content(), MessageContent::Text(text) if text == "item text")
+        );
+        assert!(
+            !input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+    }
+
+    #[test]
+    fn cached_prefix_leads_ahead_of_text_and_images() {
+        let one = png_data_url(1);
+        let mut input =
+            input_with_text_and_images(&format!("look {IMAGE_SLOT} here"), vec![one.clone()]);
+        input.set_cached_prefix("shared facts");
+
+        assert_eq!(
+            part_list(input.message_content()),
+            vec![
+                "shared facts".to_string(),
+                "look".to_string(),
+                format!("image:{one}"),
+                "here".to_string(),
+            ]
+        );
     }
 
     #[test]

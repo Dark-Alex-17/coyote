@@ -87,6 +87,7 @@ pub struct AppConfig {
     pub child_sessions: Option<bool>,
     pub prompt_cache_ttl: Option<String>,
     pub log_token_usage: bool,
+    pub usage_ledger: bool,
     pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
@@ -209,6 +210,9 @@ impl Default for AppConfig {
             child_sessions: None,
             prompt_cache_ttl: None,
             log_token_usage: false,
+            // Unit tests build contexts from this default; they must never append to the
+            // developer's real ledger under the unpinned cache dir.
+            usage_ledger: cfg!(not(test)),
             cache_hit_warn_threshold: 0.6,
 
             memory: None,
@@ -331,6 +335,7 @@ impl AppConfig {
             child_sessions: config.child_sessions,
             prompt_cache_ttl: config.prompt_cache_ttl,
             log_token_usage: config.log_token_usage,
+            usage_ledger: config.usage_ledger,
             cache_hit_warn_threshold: config.cache_hit_warn_threshold,
 
             memory: config.memory,

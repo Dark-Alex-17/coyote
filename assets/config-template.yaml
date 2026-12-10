@@ -211,7 +211,12 @@ prompt_cache_ttl: null           # Cache TTL for the system prompt + tool declar
                                  # Long-lived turns are root and spawned-agent session turns and graph llm node conversations.
                                  # One-shot calls (titles, summaries, structured-output extraction) always use 5m.
 log_token_usage: false           # Log each request's token-usage line (tokens per bucket, cache hit rate, cost) at info instead of debug
+usage_ledger: true               # Append one JSON line per model call (tokens per bucket, cost, session, agent, graph node) to
+                                 # <cache dir>/usage/YYYY-MM-DD.jsonl, shared by every coyote process; files older than 30 days
+                                 # are pruned. Nothing is written under `dry_run: true`
 cache_hit_warn_threshold: 0.6    # Warn once per agent when its prompt-cache hit rate over 10 large requests falls below this fraction, 0 to 1 (0 = disabled)
+# An agent's own config.yaml can list `loop_guard_exempt_tools: [tool_name, ...]`: exact tool names (such as long-poll tools)
+# that may repeat a call with identical arguments without tripping the tool-call loop guard.
 
 # ---- Memory ----
 # See the [Memory documentation](https://github.com/Dark-Alex-17/coyote/wiki/Memory) for more information.
@@ -460,6 +465,15 @@ sync_models_ttl_hours: 24        # Hours before the synced model catalog is cons
 #
 # The claude, bedrock, and vertexai clients also support:
 #   prompt_cache: true                              # Enable Anthropic prompt caching (default: true)
+#
+# The claude client (not bedrock or vertexai) also supports server-side context editing, off unless
+# the block is present. Each clear invalidates the prompt cache; `skill__load` results are never cleared.
+# Numeric values must be above 0, and `clear_at_least` must not exceed `trigger_input_tokens`:
+#   context_management:
+#     trigger_input_tokens: 100000                  # Start clearing at this many input tokens
+#     keep_tool_uses: 3                             # Most recent tool uses kept intact
+#     clear_at_least: 50000                         # Minimum input tokens a clear must free
+#     exclude_tools: []                             # Tool names whose results are never cleared
 #
 # The openai and openai-compatible clients also support:
 #   wire_api: responses                             # Which OpenAI wire protocol to use; Possible values: responses and chat

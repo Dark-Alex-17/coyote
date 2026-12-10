@@ -421,6 +421,12 @@ pub struct LlmNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_spawn_agents: Option<bool>,
 
+    /// Templated text sent ahead of `prompt` as a separately cached block,
+    /// for content every branch of a map shares. Boxed to keep `LlmNode`
+    /// within clippy's large_enum_variant margin inside `NodeType`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_prefix: Option<Box<str>>,
+
     /// Keys no field above reads; the validator warns on each one instead of
     /// rejecting the graph, so a graph written for a newer engine still loads.
     #[serde(flatten, default, skip_serializing)]
@@ -448,6 +454,7 @@ pub const LLM_NODE_KEYS: &[&str] = &[
     "inject_skill_instructions",
     "skill_instructions",
     "can_spawn_agents",
+    "prompt_prefix",
 ];
 
 /// Keys every node carries beside its type-specific ones.
@@ -534,6 +541,11 @@ pub struct MapNode {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<ConcurrencyCap>,
+
+    /// Holds items after the first until the first item's first model call
+    /// returns, so they can read the prompt cache it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_start: Option<bool>,
 }
 
 fn default_map_output_key() -> String {
@@ -1955,6 +1967,7 @@ next: done
             inject_skill_instructions: Some(true),
             skill_instructions: Some("s".into()),
             can_spawn_agents: Some(false),
+            prompt_prefix: Some("shared".into()),
             unknown_keys: BTreeMap::from([("bogus".into(), IgnoredAny)]),
         }
     }

@@ -2,7 +2,7 @@
 //! paging, grep-style pattern filtering, and spill-to-disk for binary blobs.
 
 use crate::config::paths;
-use crate::utils::spill::{SPILL_DIR_MAX_BYTES, enforce_spill_bound, sha256_hex, write_spill_file};
+use crate::utils::spill::{Spilled, spill};
 use base64::engine::general_purpose::STANDARD;
 use base64::read::DecoderReader;
 use fancy_regex::Regex;
@@ -171,14 +171,12 @@ pub fn render_blob_at(
         Ok(text) => return Ok(RenderedBlob::Text(text)),
         Err(error) => error.into_bytes(),
     };
-    let sha256 = sha256_hex(&decoded);
-    let path = write_spill_file(
-        &spill_base.join(sanitize_server(server)),
-        &sha256,
+    let Spilled { path, sha256 } = spill(
+        spill_base,
+        Some(&sanitize_server(server)),
         extension_for_mime(claimed_mime),
         &decoded,
     )?;
-    enforce_spill_bound(spill_base, SPILL_DIR_MAX_BYTES, &path);
 
     Ok(RenderedBlob::Spilled(SpillMetadata {
         spilled: true,
@@ -341,7 +339,7 @@ fn is_windows_reserved(stem: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::spill::{SpillEntry, evict_oldest};
+    use crate::utils::spill::{SpillEntry, enforce_spill_bound, evict_oldest};
     use base64::Engine;
     use sha2::{Digest, Sha256};
     use std::env;

@@ -1019,6 +1019,7 @@ impl App {
         if let Some(Cell::Assistant { done, .. }) = self.transcript.close_stream() {
             *done = true;
         }
+        self.transcript.flush_thinking();
     }
 
     fn turn_first_cell(&self) -> usize {
@@ -2714,6 +2715,7 @@ impl App {
                 args,
                 line,
             } => {
+                self.close_stream();
                 // The todo panel shows what a todo call did; its row
                 // would only repeat it.
                 if !name.starts_with("todo__") {
@@ -2932,6 +2934,7 @@ impl App {
                     turn.thinking_since = None;
                 }
             }
+            UiMsg::ThinkingText(text) => self.transcript.stage_thinking(&text),
             UiMsg::UsageUpdated(right) => self.usage = right,
             UiMsg::ToolRunning(tool) => {
                 if let Some(turn) = self.turn.as_mut() {
