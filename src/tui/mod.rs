@@ -233,7 +233,7 @@ impl FooterInfo {
             .or_else(|| ctx.role.as_ref().map(|role| role.name().to_string()));
         Self {
             who,
-            model: ctx.model.id(),
+            model: ctx.current_model().id(),
             session: ctx.session.as_ref().map(|s| s.name().to_string()),
         }
     }
@@ -664,8 +664,10 @@ impl App {
         composer.set_placeholder_style(theme.faded);
         composer.set_selection_style(theme.selection);
         let history_file = history_file(&config, footer.session.as_deref());
+        let mut transcript = Transcript::new();
+        transcript.set_auto_expand_thinking(config.auto_expand_thinking);
         Ok(Self {
-            transcript: Transcript::new(),
+            transcript,
             todo: TodoPanel::default(),
             composer,
             pasted_images: Vec::new(),
@@ -883,6 +885,8 @@ impl App {
                 Err(err) => warn!("Keeping the previous render options: {err}"),
             }
             self.composer.set_command_prefix(config.command_prefix);
+            self.transcript
+                .set_auto_expand_thinking(config.auto_expand_thinking);
             self.config = Arc::clone(&ctx.app.config);
             self.vi_mode = match (vi_mode(&self.config), self.vi_mode) {
                 (Some(_), Some(current)) => Some(current),
@@ -2396,14 +2400,11 @@ impl App {
         self.transcript.touch_running();
     }
 
-    /// Opens `pager` over the tasks pop-up, which closing it gives back.
-    /// The threads pop-up, another pager or the key help it replaces, so
-    /// closing it gives back what they were opened from. A pager never
-    /// stays under another one but the root: a child's thread the
-    /// threads pop-up was opened over gives way like a pager on screen
-    /// would, as only the pager on screen follows its child's flushes.
-    /// The root chosen over the transcript view, directly or from a
-    /// child's thread opened over it, goes back to that view.
+    /// Opens `pager` over the tasks or threads pop-up, which closing the
+    /// pager gives back. A pager or key help it replaces is dropped, not
+    /// stacked: only the pager on screen follows its child's output, so
+    /// at most one pop-up (the newest) is kept under it. Choosing the root
+    /// thread returns to the transcript view with no pop-up kept.
     fn open_pager(&mut self, pager: Pager) {
         match self.overlay.take() {
             Some(Overlay::Pager(previous)) => {
@@ -2414,23 +2415,24 @@ impl App {
                 }
             }
             Some(tasks @ Overlay::Tasks(_)) => self.overlay_stack.push(tasks),
-            Some(Overlay::Threads(_)) => match self.overlay_stack.last() {
-                Some(Overlay::Pager(origin)) if origin.shows_root() && pager.shows_root() => {
+            Some(threads @ Overlay::Threads(_)) => {
+                if let Some(Overlay::Pager(origin)) = self.overlay_stack.last()
+                    && origin.child_session().is_some()
+                {
+                    self.overlay_stack.pop();
+                    self.child_live.release_full_output_caches();
+                    if let Some(Overlay::Threads(_)) = self.overlay_stack.last() {
+                        self.overlay_stack.pop();
+                    }
+                }
+                if pager.shows_root()
+                    && matches!(self.overlay_stack.last(), Some(Overlay::Pager(p)) if p.shows_root())
+                {
                     self.pop_overlay();
                     return;
                 }
-                Some(Overlay::Pager(origin)) if origin.child_session().is_some() => {
-                    self.overlay_stack.pop();
-                    self.child_live.release_full_output_caches();
-                    if pager.shows_root()
-                        && matches!(self.overlay_stack.last(), Some(Overlay::Pager(p)) if p.shows_root())
-                    {
-                        self.pop_overlay();
-                        return;
-                    }
-                }
-                _ => {}
-            },
+                self.overlay_stack.push(threads);
+            }
             Some(Overlay::Help(_) | Overlay::Todo(_)) | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));

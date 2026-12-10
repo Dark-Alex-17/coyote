@@ -436,7 +436,7 @@ impl ChatCompletionsOutput {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
@@ -1145,6 +1145,22 @@ impl std::fmt::Display for ApiStatusError {
 }
 
 impl std::error::Error for ApiStatusError {}
+
+/// An agent node's attempt outlived the node's `timeout`. A retry would
+/// get the same budget for the same work, so it is not worth repeating.
+#[derive(Debug, Clone)]
+pub struct NodeWallClockTimeout {
+    pub name: String,
+    pub secs: u64,
+}
+
+impl std::fmt::Display for NodeWallClockTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Agent '{}' timed out after {}s", self.name, self.secs)
+    }
+}
+
+impl std::error::Error for NodeWallClockTimeout {}
 
 /// True when the error chain bottoms out in an [`ApiStatusError`] with
 /// status 401 EXACTLY. 403 (entitlement) and 429 (rate limit) are never

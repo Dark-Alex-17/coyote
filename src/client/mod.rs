@@ -41,6 +41,9 @@ register_client!(
     (bedrock, "bedrock", BedrockConfig, BedrockClient),
 );
 
+#[cfg(test)]
+pub(crate) use self::claude::claude_build_chat_completions_body;
+
 pub fn client_type_supports_oauth(type_str: &str) -> bool {
     matches!(
         type_str,

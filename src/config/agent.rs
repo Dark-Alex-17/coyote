@@ -888,6 +888,14 @@ impl Agent {
         self.config.max_tool_result_chars
     }
 
+    pub fn prompt_cache_ttl(&self) -> Option<&str> {
+        self.config.prompt_cache_ttl.as_deref()
+    }
+
+    pub fn max_tool_result_chars_by_tool(&self) -> Option<&IndexMap<String, usize>> {
+        self.config.max_tool_result_chars_by_tool.as_ref()
+    }
+
     pub fn max_concurrent_jobs(&self) -> Option<usize> {
         self.config.max_concurrent_jobs
     }
@@ -1126,6 +1134,10 @@ pub struct AgentConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tool_result_chars: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_result_chars_by_tool: Option<IndexMap<String, usize>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrent_jobs: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compression_keep_last: Option<usize>,
@@ -1201,6 +1213,15 @@ impl AgentConfig {
             .with_context(|| format!("Failed to read agent config file at '{}'", path.display()))?;
         let agent_config: Self = serde_yaml::from_str(&contents)
             .with_context(|| format!("Failed to load agent config at '{}'", path.display()))?;
+        if let Some(ttl) = agent_config.prompt_cache_ttl.as_deref()
+            && !PROMPT_CACHE_TTLS.contains(&ttl)
+        {
+            bail!(
+                "Invalid prompt_cache_ttl '{ttl}' in agent config at '{}': expected one of {}",
+                path.display(),
+                PROMPT_CACHE_TTLS.join(", ")
+            );
+        }
 
         Ok(agent_config)
     }
@@ -2174,6 +2195,43 @@ nodes:
         let loaded = AgentConfig::load(&path);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(loaded.unwrap().child_sessions, Some(true));
+    }
+
+    fn load_agent_yaml(yaml: &str) -> Result<AgentConfig> {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "coyote-agent-cache-ttl-{unique}-{}",
+            crate::utils::sha256(yaml)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, yaml).unwrap();
+        let loaded = AgentConfig::load(&path);
+        let _ = std::fs::remove_dir_all(&dir);
+        loaded
+    }
+
+    #[test]
+    fn agent_prompt_cache_ttl_loads_known_values() {
+        let config =
+            load_agent_yaml("name: minimal\ninstructions: hi\nprompt_cache_ttl: 1h\n").unwrap();
+        assert_eq!(Agent::test_new(config).prompt_cache_ttl(), Some("1h"));
+
+        let config = load_agent_yaml("name: minimal\ninstructions: hi\n").unwrap();
+        assert_eq!(config.prompt_cache_ttl, None);
+    }
+
+    #[test]
+    fn agent_prompt_cache_ttl_rejects_unknown_value() {
+        let err = load_agent_yaml("name: minimal\ninstructions: hi\nprompt_cache_ttl: 10m\n")
+            .expect_err("10m is not a prompt cache TTL");
+        assert!(
+            format!("{err:#}").contains("Invalid prompt_cache_ttl '10m'"),
+            "{err:#}"
+        );
     }
 
     #[test]

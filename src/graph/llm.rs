@@ -9,7 +9,8 @@ use crate::client::structured_output::{SchemaDialect, StructuredOutputSpec, sani
 use crate::client::{Client, Model, ModelType, call_chat_completions_streaming_quiet};
 use crate::config::prompts::DEFAULT_SKILL_INSTRUCTIONS;
 use crate::config::{
-    Input, RequestContext, Role, RoleLike, SkillPolicy, should_inject_skill_instructions,
+    Input, RequestContext, Role, RoleLike, SkillBodyMode, SkillPolicy,
+    should_inject_skill_instructions,
 };
 use crate::events::Origin;
 use crate::function::ToolResult;
@@ -247,9 +248,15 @@ async fn run(
 
     let composed_role = {
         let agent_gate = parent_ctx.agent_tool_gate(&parent_ctx.app.config);
-        parent_ctx
-            .skill_registry
-            .effective_role(&role, &policy, agent_gate.as_ref())
+        // The node's inputs are built from this role for the whole node, so
+        // skills loaded before it starts land in its system prompt; a load
+        // during the node reaches the model as the tool result.
+        parent_ctx.skill_registry.effective_role(
+            &role,
+            &policy,
+            agent_gate.as_ref(),
+            SkillBodyMode::Append,
+        )
     };
 
     let saved_role = parent_ctx.role.clone();
@@ -488,7 +495,8 @@ async fn run_chat_turns(
     let abort = abort.clone();
     let app_cfg = Arc::clone(&ctx.app.config);
     let role_for_input = ctx.role.clone();
-    let mut input = Input::from_str(ctx, prompt, role_for_input)?.long_lived();
+    let mut input = Input::from_str(ctx, prompt, role_for_input)?
+        .long_lived_with_ttl(node.prompt_cache_ttl.clone());
     let mut accumulated = String::new();
 
     let mut turn: u32 = 0;
@@ -556,7 +564,8 @@ async fn run_chat_turns(
                         );
                     }
                     let role = ctx.role.clone();
-                    input = Input::from_str(ctx, &prompt, role)?.long_lived();
+                    input = Input::from_str(ctx, &prompt, role)?
+                        .long_lived_with_ttl(node.prompt_cache_ttl.clone());
                 }
             }
         } else {
@@ -768,6 +777,7 @@ mod tests {
             state_updates: updates,
             output_schema: None,
             timeout: None,
+            prompt_cache_ttl: None,
             skills_enabled: None,
             enabled_skills: None,
             inject_skill_instructions: None,
@@ -1518,22 +1528,20 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
-    /// The node's opening input, its tool-result follow-ups and its guardrail
-    /// reminders all form one conversation, so each request asks for the
-    /// extended prompt-cache TTL.
-    #[tokio::test]
-    async fn run_chat_turns_requests_the_extended_prompt_cache_ttl_on_every_turn() {
+    /// The TTL every request of a node's conversation asks for: its opening
+    /// input, its tool-result follow-ups and its guardrail reminders.
+    async fn prompt_cache_ttls_of_every_turn(node: &LlmNode) -> Vec<Option<String>> {
         use crate::function::ToolCall;
 
-        let node = node_with(None);
         let mut ctx = plain_ctx();
+        ctx.in_graph_llm_node = true;
         let _job_abort = register_sleeping_job(&mut ctx, "job_1");
         let abort = create_abort_signal();
         let mut ttls: Vec<Option<String>> = Vec::new();
 
         run_chat_turns(
             "node",
-            &node,
+            node,
             "user",
             &mut ctx,
             &abort,
@@ -1561,6 +1569,20 @@ mod tests {
             ttls.len() >= 3,
             "expected a tool round and a reminder: {ttls:?}"
         );
+        ttls
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_requests_the_default_prompt_cache_ttl_on_every_turn() {
+        let ttls = prompt_cache_ttls_of_every_turn(&node_with(None)).await;
+        assert!(ttls.iter().all(Option::is_none), "{ttls:?}");
+    }
+
+    #[tokio::test]
+    async fn run_chat_turns_requests_the_node_prompt_cache_ttl_on_every_turn() {
+        let mut node = node_with(None);
+        node.prompt_cache_ttl = Some("1h".into());
+        let ttls = prompt_cache_ttls_of_every_turn(&node).await;
         assert!(
             ttls.iter().all(|ttl| ttl.as_deref() == Some("1h")),
             "{ttls:?}"
@@ -2060,6 +2082,57 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn skill_loaded_before_the_node_is_in_its_system_prompt_and_one_loaded_during_it_is_a_tool_result()
+     {
+        let _guard = crate::testing::TestConfigDirGuard::new("llm-node-skills");
+        for (name, body) in [
+            ("before-node", "BEFORE-NODE-BODY"),
+            ("during-node", "DURING-NODE-BODY"),
+        ] {
+            let skill_file = crate::config::paths::skill_file(name);
+            std::fs::create_dir_all(skill_file.parent().unwrap()).unwrap();
+            std::fs::write(&skill_file, format!("---\ndescription: D\n---\n{body}\n")).unwrap();
+        }
+        let node = node_with(None);
+        let mut state = manager_with(&[]);
+        let mut ctx = plain_ctx();
+        ctx.agent = Some(Agent::test_new(AgentConfig::default()));
+        ctx.session = Some(crate::config::Session::default());
+        ctx.skill_registry
+            .insert(crate::config::Skill::load("before-node").unwrap())
+            .unwrap();
+        let abort = create_abort_signal();
+        let mut node_prompt = String::new();
+
+        let out = run(
+            "n",
+            &node,
+            &mut state,
+            &mut ctx,
+            &abort,
+            &mut completion_runner(|input, ctx, _abort| {
+                node_prompt = input.role().prompt().to_string();
+                boxed_completion(async move {
+                    let loaded = crate::function::skill::handle_skill_tool(
+                        ctx,
+                        "skill__load",
+                        &json!({"name": "during-node"}),
+                    )
+                    .await?;
+                    Ok((loaded.to_string(), vec![]))
+                })
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert!(node_prompt.contains("BEFORE-NODE-BODY"), "{node_prompt}");
+        assert!(!node_prompt.contains("DURING-NODE-BODY"), "{node_prompt}");
+        assert!(out.text.contains("DURING-NODE-BODY"), "{}", out.text);
+    }
+
     async fn declared_tools_for(node: &LlmNode, ctx: &mut RequestContext) -> HashSet<String> {
         let mut state = manager_with(&[]);
         let abort = create_abort_signal();
@@ -2426,6 +2499,48 @@ mod tests {
             format!("{functions:?}"),
             format!("{:?}", baseline.functions.unwrap_or_default())
         );
+    }
+
+    /// Under an engaged graph agent an llm node answers with its own
+    /// `model:` when it has one, else with the graph's top-level `model:`,
+    /// never the config default.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn llm_node_resolves_its_own_model_then_the_graphs_model() {
+        use crate::testing::TestConfigDirGuard;
+
+        let _guard = TestConfigDirGuard::new("llm-model");
+        let name = format!(
+            "llm_model_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let agent_dir = crate::config::paths::agent_data_dir(&name);
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        std::fs::write(
+            agent_dir.join("graph.yaml"),
+            format!(
+                "name: {name}\nmodel: test-seeded:graph-top\nstart: done\nnodes:\n  done:\n    type: end\n    output: done\n"
+            ),
+        )
+        .unwrap();
+        let mut ctx = plain_ctx();
+        assert_ne!(ctx.model.id(), "test-seeded:graph-top");
+        let app = ctx.app.config.clone();
+        ctx.use_agent(&app, &name, None, create_abort_signal())
+            .await
+            .unwrap();
+        assert_eq!(ctx.current_model().id(), "test-seeded:graph-top");
+
+        let inherited = inline_role_for("plan", &node_with(None), &ctx);
+        assert_eq!(inherited.model().id(), "test-seeded:graph-top");
+
+        let mut own = node_with(None);
+        own.model = Some("test-seeded:node-own".to_string());
+        let role = inline_role_for("plan", &own, &ctx);
+        assert_eq!(role.model().id(), "test-seeded:node-own");
     }
 
     /// Every request of a schema node, tool rounds included, carries the

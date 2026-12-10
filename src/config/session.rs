@@ -1,5 +1,6 @@
 use super::input::*;
 use super::memory::Truncated;
+use super::run_stats::record_by_key;
 use super::todo::TodoList;
 use super::*;
 
@@ -461,12 +462,29 @@ pub struct Session {
     data_urls: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "TodoList::is_default")]
     todo_list: TodoList,
+    /// The skills loaded when the session was last saved, in load order, so a
+    /// resume restores the tools they grant. Their instructions are already
+    /// in the history as `skill__load` results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loaded_skills: Vec<String>,
+    /// Instruction blocks of skills loaded outside a `skill__load` call, by
+    /// skill, that the next user turn carries to the model and into history.
+    #[serde(skip)]
+    pending_skill_instructions: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_continue_paused: Option<String>,
     #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
     token_usage: TokenUsage,
     #[serde(default, skip_serializing_if = "cost_is_zero")]
     cost: f64,
+    /// The session's own usage split by model; sums to `token_usage` and
+    /// `cost` for every call recorded since the split was introduced.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    usage_by_model: IndexMap<String, UsageEntry>,
+    /// Usage of the children, graph branches and isolated macros this
+    /// session's runs started, kept apart from its own `token_usage`.
+    #[serde(default, skip_serializing_if = "UsageLedger::is_empty")]
+    descendants: UsageLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run: Option<LastRun>,
     /// Stable identity of the directory this session's child sessions live
@@ -545,6 +563,72 @@ impl Session {
         if self.skills_enabled != value {
             self.skills_enabled = value;
             self.dirty = true;
+        }
+    }
+
+    pub fn loaded_skills(&self) -> &[String] {
+        &self.loaded_skills
+    }
+
+    pub fn set_loaded_skills(&mut self, names: Vec<String>) {
+        if self.loaded_skills != names {
+            self.loaded_skills = names;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets the skills loaded while seating the session, which is not a
+    /// change the user made, so the session stays clean.
+    pub(super) fn seat_loaded_skills(&mut self, names: Vec<String>) {
+        self.loaded_skills = names;
+    }
+
+    pub fn queue_skill_instructions(&mut self, name: &str, block: String) {
+        self.pending_skill_instructions
+            .insert(name.to_string(), block);
+    }
+
+    /// Takes the queued instructions of `name`, which then travel some other
+    /// way than the next user turn.
+    pub fn take_skill_instructions(&mut self, name: &str) -> Option<String> {
+        self.pending_skill_instructions.shift_remove(name)
+    }
+
+    pub fn retain_skill_instructions(&mut self, keep: impl Fn(&str) -> bool) {
+        self.pending_skill_instructions.retain(|name, _| keep(name));
+    }
+
+    /// Whether the history the model is sent holds the instructions of
+    /// skill `name`, not followed by a block that unloads it.
+    pub fn history_delivers_skill(&self, name: &str) -> bool {
+        self.messages.iter().rev().find_map(|message| {
+            let mut texts = vec![];
+            collect_message_texts(&message.content, &mut texts);
+            texts
+                .iter()
+                .rev()
+                .find_map(|text| last_skill_block_delivers(text, name))
+        }) == Some(true)
+    }
+
+    /// Prepends the queued skill instructions to the newest user message.
+    fn carry_skill_instructions(pending: &IndexMap<String, String>, messages: &mut [Message]) {
+        if pending.is_empty() {
+            return;
+        }
+        let Some(message) = messages.iter_mut().rev().find(|message| {
+            message.role == MessageRole::User
+                && !matches!(message.content, MessageContent::ToolCalls(_))
+        }) else {
+            return;
+        };
+        let blocks = pending.values().cloned().collect::<Vec<_>>().join("\n\n");
+        match &mut message.content {
+            MessageContent::Text(text) => *text = format!("{blocks}\n\n{text}"),
+            MessageContent::Array(parts) => {
+                parts.insert(0, MessageContentPart::Text { text: blocks });
+            }
+            MessageContent::ToolCalls(_) => {}
         }
     }
 
@@ -779,6 +863,37 @@ impl Session {
 
     pub fn accumulate_cost(&mut self, cost: f64) {
         self.cost += cost;
+        self.dirty = true;
+    }
+
+    /// Records one call's usage against the session's totals and its
+    /// model's share of them.
+    pub fn accumulate_model_usage(
+        &mut self,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+    ) {
+        self.accumulate_token_usage(usage);
+        if let Some(cost) = cost {
+            self.accumulate_cost(cost);
+        }
+        record_by_key(&mut self.usage_by_model, model_id, usage, cost);
+    }
+
+    pub fn usage_by_model(&self) -> &IndexMap<String, UsageEntry> {
+        &self.usage_by_model
+    }
+
+    pub fn descendants(&self) -> &UsageLedger {
+        &self.descendants
+    }
+
+    pub fn absorb_descendants(&mut self, ledger: UsageLedger) {
+        if ledger.is_empty() {
+            return;
+        }
+        self.descendants.merge(&ledger);
         self.dirty = true;
     }
 
@@ -1731,6 +1846,7 @@ impl Session {
                 *text = output.to_string();
             }
         } else {
+            let first_new = self.messages.len();
             if self.messages.is_empty() {
                 if self.name == TEMP_SESSION_NAME && self.save_session == Some(true) {
                     let raw_input = input.raw_without_image_slots();
@@ -1742,6 +1858,11 @@ impl Session {
                 self.messages
                     .push(Message::new(MessageRole::User, input.message_content()));
             }
+            Self::carry_skill_instructions(
+                &self.pending_skill_instructions,
+                &mut self.messages[first_new..],
+            );
+            self.pending_skill_instructions.clear();
             self.data_urls.extend(input.data_urls());
             if let Some(tool_calls) = input.tool_calls() {
                 self.messages.push(Message::new(
@@ -1888,6 +2009,7 @@ impl Session {
         if need_add_msg {
             messages.push(Message::new(MessageRole::User, input.message_content()));
         }
+        Self::carry_skill_instructions(&self.pending_skill_instructions, &mut messages);
         messages
     }
 
@@ -1905,6 +2027,30 @@ impl Session {
     /// one giant exchange compression just folded away comes straight back.
     fn reattach_fits(&self, exchange: &[Message], app: &AppConfig) -> bool {
         self.model().total_tokens(exchange) <= self.keep_tail_token_budget(app)
+    }
+}
+
+/// The texts a message shows the model, tool results' string fields
+/// included, in the order it shows them.
+fn collect_message_texts<'a>(content: &'a MessageContent, texts: &mut Vec<&'a str>) {
+    fn collect_value<'a>(value: &'a Value, texts: &mut Vec<&'a str>) {
+        match value {
+            Value::String(text) => texts.push(text),
+            Value::Array(items) => items.iter().for_each(|item| collect_value(item, texts)),
+            Value::Object(map) => map.values().for_each(|item| collect_value(item, texts)),
+            _ => {}
+        }
+    }
+    match content {
+        MessageContent::Text(text) => texts.push(text),
+        MessageContent::Array(parts) => texts.extend(parts.iter().filter_map(|part| match part {
+            MessageContentPart::Text { text } => Some(text.as_str()),
+            MessageContentPart::ImageUrl { .. } => None,
+        })),
+        MessageContent::ToolCalls(calls) => calls
+            .tool_results
+            .iter()
+            .for_each(|result| collect_value(&result.output, texts)),
     }
 }
 
@@ -2363,6 +2509,26 @@ mod tests {
     }
 
     #[test]
+    fn session_loaded_skills_survive_yaml_round_trip_and_are_omitted_when_empty() {
+        let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+        assert!(session.loaded_skills().is_empty());
+        assert!(
+            !serde_yaml::to_string(&session)
+                .unwrap()
+                .contains("loaded_skills")
+        );
+
+        let mut session = Session::default();
+        session.set_loaded_skills(vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(session.dirty);
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.loaded_skills(), ["alpha", "beta"]);
+    }
+
+    #[test]
     fn session_chat_agent_fields_default_empty_and_stay_out_of_yaml() {
         let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
         assert_eq!(session.chat_agent, None);
@@ -2797,6 +2963,57 @@ mod tests {
         let session = Session::default();
         let yaml = serde_yaml::to_string(&session).unwrap();
         assert!(!yaml.contains("cost"));
+    }
+
+    #[test]
+    fn session_usage_by_model_and_descendants_round_trip() {
+        let mut session = Session::default();
+        let usage = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(90),
+            ..Default::default()
+        };
+        session.accumulate_model_usage("claude:sonnet", &usage, Some(0.25));
+        session.accumulate_model_usage("claude:haiku", &usage, Some(0.5));
+        session.accumulate_model_usage("claude:haiku", &usage, None);
+        let mut ledger = UsageLedger::default();
+        ledger.record("explore", "claude:haiku", &usage, Some(0.125));
+        session.absorb_descendants(ledger);
+
+        let mut by_model_total = UsageEntry::default();
+        for entry in session.usage_by_model().values() {
+            by_model_total.merge(entry);
+        }
+        assert_eq!(&by_model_total.tokens, session.token_usage());
+        assert!((by_model_total.cost_usd - session.cost()).abs() < 1e-12);
+        assert_eq!(by_model_total.calls, 3);
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.usage_by_model(), session.usage_by_model());
+        assert_eq!(reloaded.descendants(), session.descendants());
+        assert!((reloaded.cost() - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn session_legacy_file_without_usage_splits_loads() {
+        let yaml = "model: ''\nmessages: []\ntoken_usage:\n  input_tokens: 10\n  output_tokens: 5\n  cache_creation_input_tokens: null\n  cache_read_input_tokens: null\ncost: 0.5\n";
+        let session: Session = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(session.token_usage().input_tokens, Some(10));
+        assert!((session.cost() - 0.5).abs() < 1e-12);
+        assert!(session.usage_by_model().is_empty());
+        assert!(session.descendants().is_empty());
+    }
+
+    #[test]
+    fn session_empty_usage_splits_are_not_serialized() {
+        let mut session = Session::default();
+        session.absorb_descendants(UsageLedger::default());
+        assert!(!session.dirty());
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        assert!(!yaml.contains("usage_by_model"));
+        assert!(!yaml.contains("descendants"));
     }
 
     fn sample_last_run(prompt: &str) -> LastRun {

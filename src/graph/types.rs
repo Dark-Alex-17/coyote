@@ -404,6 +404,9 @@ pub struct LlmNode {
     pub timeout: Option<u64>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<String>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_enabled: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -439,6 +442,7 @@ pub const LLM_NODE_KEYS: &[&str] = &[
     "state_updates",
     "output_schema",
     "timeout",
+    "prompt_cache_ttl",
     "skills_enabled",
     "enabled_skills",
     "inject_skill_instructions",
@@ -1864,6 +1868,7 @@ state_updates:
 output_schema:
   type: object
 timeout: 30
+prompt_cache_ttl: 1h
 skills_enabled: true
 enabled_skills: [notes]
 inject_skill_instructions: true
@@ -1944,6 +1949,7 @@ next: done
             state_updates: Some(HashMap::from([("r".into(), "{{output}}".into())])),
             output_schema: Some(json!({"type": "object"})),
             timeout: Some(30),
+            prompt_cache_ttl: Some("1h".into()),
             skills_enabled: Some(true),
             enabled_skills: Some(vec!["notes".into()]),
             inject_skill_instructions: Some(true),

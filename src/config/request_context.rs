@@ -1,9 +1,10 @@
 use super::bundles::installed_bundle_names;
 use super::child_sessions::{self, ChildSessionRoot, RootFile};
+use super::cost_report::{CacheHitWindow, cache_hit_warning, render_cost_report};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
 use super::rag_cache::{RagCache, RagKey};
-use super::run_stats::{RunCallOutcome, RunStats};
+use super::run_stats::{RunCallOutcome, RunStats, UsageEntry};
 use super::session::{
     AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession,
     INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SystemPromptSplit,
@@ -12,7 +13,10 @@ use super::session::{
 };
 use super::skill::{SKILL_SCAFFOLD, Skill};
 use super::skill_policy::SkillPolicy;
-use super::skill_registry::{AgentToolGate, SkillRegistry};
+use super::skill_registry::{
+    AgentToolGate, SkillBodyMode, SkillRegistry, grants_cover_tool, skill_instructions_block,
+    strip_skill_blocks,
+};
 use super::todo::TodoList;
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
@@ -30,7 +34,7 @@ use crate::client::native_format::NativeFormatState;
 use crate::client::{
     Message, MessageContent, MessageRole, Model, ModelType, ThinkingBlock, TokenUsage, list_models,
 };
-use crate::events::{self, AgentOutcome, Event, Origin};
+use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
@@ -57,7 +61,7 @@ use crate::supervisor::Supervisor;
 use crate::supervisor::escalation::EscalationQueue;
 use crate::supervisor::mailbox::{Inbox, PeerRegistry};
 use crate::supervisor::notification::NotificationQueue;
-use crate::turn::{StdoutSink, UiSink};
+use crate::turn::{StdoutSink, UiSink, emit_notice};
 use crate::utils::fs::refuse_symlinked_dir;
 use crate::utils::process::ProcessStamp;
 use crate::utils::{
@@ -369,6 +373,14 @@ fn token_usage_log_line(
         line.push_str(" cache_miss");
     }
     line
+}
+
+fn token_usage_log_level(app: &AppConfig) -> log::Level {
+    if app.log_token_usage {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    }
 }
 
 /// Seeds a delegate's shared variables from the session block's
@@ -699,6 +711,9 @@ pub struct RequestContext {
     /// the "tools unavailable" warning prints once per RequestContext; reset
     /// on use_session/exit_session (and on use_agent/exit_agent).
     pub graph_chat_fc_warned: bool,
+    /// This context's own prompt-cache hit rate; forks and children start
+    /// their own, since each sends a different prompt.
+    pub(crate) cache_hit_window: CacheHitWindow,
     /// Branch taken by the most recent graph turn and whether the caller forced it.
     pub last_graph_branch: Option<(Branch, bool)>,
     /// The config agent engaged for the session's chat turns, when
@@ -820,6 +835,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -920,6 +936,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -932,7 +949,9 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            run_stats: None,
+            // Every production entry path (macro, -e, ACP, REPL, TUI) starts here, so
+            // children, forks and map sub-runs always reach a descendant ledger.
+            run_stats: Some(Arc::new(RunStats::default())),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -1053,6 +1072,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: false,
             graph_chat_fc_warned: self.graph_chat_fc_warned,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: self.last_graph_branch,
             delegate,
             child_session_root: self.child_session_root.clone(),
@@ -1134,6 +1154,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: parent.child_session_root.clone(),
@@ -1903,6 +1924,7 @@ impl RequestContext {
                 None,
             );
         }
+        self.absorb_descendant_usage();
         let mut taken = self.session.take();
         let exited = taken.as_mut().map(|session| {
             let sessions_dir = self.sessions_dir_for(session.scope());
@@ -1987,6 +2009,7 @@ impl RequestContext {
         }
         let session_path = self.session_file_for(&session_name, scope);
         let is_repl = self.working_mode.is_repl();
+        self.absorb_descendant_usage();
         let session = self.session.as_mut().unwrap();
         session.save(&session_name, &session_path, is_repl)?;
         session.set_scope(scope);
@@ -2275,6 +2298,7 @@ impl RequestContext {
         if dry_run || !self.persists_session {
             return Ok(());
         }
+        self.absorb_descendant_usage();
         let is_child = self.self_agent_id.is_some();
         let Some(session) = self.session.as_mut() else {
             return Ok(());
@@ -2761,9 +2785,14 @@ impl RequestContext {
         }
 
         let agent_gate = self.agent_tool_gate(app);
+        let body_mode = if self.session.is_some() {
+            SkillBodyMode::Omit
+        } else {
+            SkillBodyMode::Append
+        };
         Ok((
             self.skill_registry
-                .effective_role(&role, &policy, agent_gate.as_ref()),
+                .effective_role(&role, &policy, agent_gate.as_ref(), body_mode),
             prompt_split,
         ))
     }
@@ -3946,6 +3975,7 @@ impl RequestContext {
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
             ),
+            ("auto_expand_thinking", app.auto_expand_thinking.to_string()),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),
@@ -4082,21 +4112,24 @@ impl RequestContext {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
         let billed = usage.as_ref().and_then(|u| u.billed_cost_usd(model));
         if let Some(usage) = &usage {
-            debug!(
+            let model_id = model.id();
+            let agent = self.self_agent_id.as_deref().unwrap_or("root");
+            log!(
+                token_usage_log_level(&self.app.config),
                 "{}",
-                token_usage_log_line(
-                    self.self_agent_id.as_deref().unwrap_or("root"),
-                    &model.id(),
-                    usage,
-                    billed,
-                )
+                token_usage_log_line(agent, &model_id, usage, billed)
             );
             if let Some(session) = self.session.as_mut() {
-                session.accumulate_token_usage(usage);
-                if let Some(cost) = cost {
-                    session.accumulate_cost(cost);
+                session.accumulate_model_usage(&model_id, usage, cost);
+            }
+            if let Some(stats) = &self.run_stats {
+                if !self.records_own_usage() {
+                    stats.record_descendant(&self.usage_label(), &model_id, usage, cost);
+                } else if self.session.is_none() {
+                    stats.record_sessionless_own(&model_id, usage, cost);
                 }
             }
+            self.observe_cache_hit_rate(usage);
             // Partial usage from an aborted stream lands here on purpose:
             // it is a genuine API-reported prompt measurement, not noise.
             // Only usage-less recordings (failed requests) leave the
@@ -4117,6 +4150,100 @@ impl RequestContext {
                 right_prompt,
                 origin: Origin::from(&*self),
             });
+        }
+    }
+
+    /// Whether this context's model calls are the root's own usage. A child,
+    /// a branch fork or the isolated macro context reports its calls to the
+    /// run's descendant ledger instead, which the root's session absorbs.
+    fn records_own_usage(&self) -> bool {
+        self.self_agent_id.is_none() && self.persists_session && !self.in_isolated_macro()
+    }
+
+    /// The name a descendant context's usage is totalled under: the graph
+    /// node it runs, else the agent it runs.
+    fn usage_label(&self) -> String {
+        if let Some(node) = &self.graph_node {
+            return node.clone();
+        }
+        if self.self_agent_id.is_none() && self.in_isolated_macro() {
+            return "macro".to_string();
+        }
+        self.agent
+            .as_ref()
+            .map(|agent| agent.name().to_string())
+            .or_else(|| self.self_agent_id.clone())
+            .unwrap_or_else(|| "branch".to_string())
+    }
+
+    fn observe_cache_hit_rate(&mut self, usage: &TokenUsage) {
+        let threshold = self.app.config.cache_hit_warn_threshold;
+        let Some(rate) =
+            self.cache_hit_window
+                .observe(usage, CACHE_MISS_MIN_PROMPT_TOKENS, threshold)
+        else {
+            return;
+        };
+        if self.records_own_usage() {
+            let agent = self.agent.as_ref().map_or("root", |agent| agent.name());
+            emit_notice(
+                self.ui.as_ref(),
+                NoticeKind::ToolWarning,
+                cache_hit_warning(agent, rate, threshold),
+                Origin::from(&*self),
+            );
+        } else {
+            warn!(
+                "{}",
+                cache_hit_warning(&self.usage_label(), rate, threshold)
+            );
+        }
+    }
+
+    /// Moves the usage the run's other contexts reported into the root's
+    /// session, so the session file carries it. Only the root drains: the
+    /// ledger is shared by every context in the run.
+    fn absorb_descendant_usage(&mut self) {
+        if !self.records_own_usage() {
+            return;
+        }
+        if let (Some(stats), Some(session)) = (&self.run_stats, self.session.as_mut()) {
+            session.absorb_descendants(stats.take_descendants());
+        }
+    }
+
+    /// What `.cost` prints: the session's usage and its descendants', or
+    /// this run's when no session holds it. Descendant usage not yet
+    /// absorbed into the session is counted too.
+    pub fn cost_report(&self) -> String {
+        let pending = self
+            .run_stats
+            .as_ref()
+            .map(|stats| stats.descendants())
+            .unwrap_or_default();
+        match &self.session {
+            Some(session) => {
+                let mut descendants = session.descendants().clone();
+                descendants.merge(&pending);
+                let own = UsageEntry {
+                    calls: session.usage_by_model().values().map(|e| e.calls).sum(),
+                    tokens: session.token_usage().clone(),
+                    cost_usd: session.cost(),
+                };
+                render_cost_report(&own, session.usage_by_model(), &descendants, true)
+            }
+            None => {
+                let own_by_model = self
+                    .run_stats
+                    .as_ref()
+                    .map(|stats| stats.sessionless_own())
+                    .unwrap_or_default();
+                let mut own = UsageEntry::default();
+                for entry in own_by_model.values() {
+                    own.merge(entry);
+                }
+                render_cost_report(&own, &own_by_model, &pending, false)
+            }
         }
     }
 
@@ -4524,6 +4651,8 @@ impl RequestContext {
     }
 
     pub fn select_functions(&self, role: &Role) -> Option<Vec<FunctionDeclaration>> {
+        let declared = self.role_with_skill_tools_declared(role);
+        let role = declared.as_ref().unwrap_or(role);
         let mut functions = vec![];
         functions.extend(self.select_enabled_functions(role));
         functions.extend(self.select_enabled_mcp_servers(role));
@@ -4543,6 +4672,120 @@ impl RequestContext {
             None
         } else {
             Some(functions)
+        }
+    }
+
+    /// `role` with the tools of the allowed but unloaded skills declared up
+    /// front, or `None` when the skill policy does not declare them.
+    fn role_with_skill_tools_declared(&self, role: &Role) -> Option<Role> {
+        let app = self.app.config.as_ref();
+        if !app.function_calling_support {
+            return None;
+        }
+        let policy = SkillPolicy::effective(
+            app,
+            self.role.as_ref(),
+            self.chat_agent(),
+            self.session.as_ref(),
+        )
+        .ok()?;
+        let gate = self.agent_tool_gate(app);
+        self.skill_registry
+            .declare_unloaded_skill_tools(role, &policy, gate.as_ref(), |name| {
+                Skill::load(name).ok()
+            })
+    }
+
+    /// The skill a call to `tool` has to wait for: the tool is declared only
+    /// because an allowed skill that is not loaded grants it. A tool no
+    /// indexed skill grants is answered without reading any skill file, and
+    /// so is one an indexed skill grants, through the index's policy.
+    pub(crate) fn skill_required_for_tool(&self, tool: &str) -> Option<String> {
+        let app = self.app.config.as_ref();
+        let gate = self.agent_tool_gate(app);
+        let (skill, policy) = match self
+            .skill_registry
+            .indexed_unloaded_grant(tool, &app.mapping_tools)
+        {
+            Some(None) => return None,
+            Some(Some(skill)) => (skill, self.skill_registry.indexed_policy()?),
+            None => {
+                let policy = SkillPolicy::effective(
+                    app,
+                    self.role.as_ref(),
+                    self.chat_agent(),
+                    self.session.as_ref(),
+                )
+                .ok()?;
+                let (skill, _) = self
+                    .skill_registry
+                    .unloaded_skill_grants(&policy, gate.as_ref(), |name| Skill::load(name).ok())
+                    .into_iter()
+                    .find(|(_, granted)| grants_cover_tool(granted, tool, &app.mapping_tools))?;
+                (skill, policy)
+            }
+        };
+        // An llm node runs under the role it composed, not the base role.
+        let base = match self.role.as_ref().filter(|_| self.in_graph_llm_node) {
+            Some(role) => role.clone(),
+            None => self.base_role(app),
+        };
+        let role =
+            self.skill_registry
+                .effective_role(&base, &policy, gate.as_ref(), SkillBodyMode::Omit);
+        let offered = self
+            .select_enabled_functions(&role)
+            .iter()
+            .any(|function| function.name == tool);
+        (!offered).then_some(skill)
+    }
+
+    /// Records the loaded skills on the session, so a resume restores them,
+    /// and drops the queued instructions of any skill no longer loaded.
+    pub(crate) fn sync_session_loaded_skills(&mut self) {
+        let names = self.restorable_skill_names();
+        if let Some(session) = self.session.as_mut() {
+            session.set_loaded_skills(names);
+            session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
+        }
+    }
+
+    /// An `auto_unload` skill lasts one turn and is never restored.
+    fn restorable_skill_names(&self) -> Vec<String> {
+        self.skill_registry
+            .loaded_skills()
+            .filter(|skill| !skill.auto_unload())
+            .map(|skill| skill.name().to_string())
+            .collect()
+    }
+
+    /// Loads the skills a resumed session recorded, so the tool-pool rebuild
+    /// that follows offers what they grant. A session never writes skill
+    /// instructions into its prompt, so those of a loaded skill the history
+    /// does not hold are queued for the next user turn.
+    fn restore_session_skills(&mut self, app: &AppConfig, session: &mut Session) {
+        if !session.loaded_skills().is_empty() {
+            match SkillPolicy::effective(app, self.role.as_ref(), self.chat_agent(), Some(session))
+            {
+                Ok(policy) => {
+                    for name in session.loaded_skills() {
+                        if self.skill_registry.is_loaded(name) || !policy.allows(name) {
+                            continue;
+                        }
+                        if let Err(e) =
+                            Skill::load(name).and_then(|skill| self.skill_registry.insert(skill))
+                        {
+                            warn!("Failed to restore skill '{name}' for the session: {e}");
+                        }
+                    }
+                }
+                Err(e) => warn!("Failed to restore the session's skills: {e}"),
+            }
+        }
+        for skill in self.skill_registry.loaded_skills() {
+            if !skill.body().is_empty() && !session.history_delivers_skill(skill.name()) {
+                session.queue_skill_instructions(skill.name(), skill_instructions_block(skill));
+            }
         }
     }
 
@@ -4897,6 +5140,10 @@ impl RequestContext {
 
     pub fn in_non_isolated_macro(&self) -> bool {
         self.macro_flag && self.macro_non_isolated
+    }
+
+    fn in_isolated_macro(&self) -> bool {
+        self.macro_flag && !self.macro_non_isolated
     }
 
     pub fn macro_policy(&self) -> MacroPolicy {
@@ -7119,18 +7366,23 @@ impl RequestContext {
                 }
             }
 
+            self.restore_session_skills(app, session);
+            session.seat_loaded_skills(self.restorable_skill_names());
+
             self.rebuild_tool_scope(app, mcp_servers.clone(), abort_signal.clone())
                 .await?;
             *rebuilt = Some(SessionRebuild { mcp_servers });
 
             if session.is_empty() {
                 new_session = true;
-                if let Some(LastMessage {
-                    input,
-                    output,
-                    continuous,
-                }) = &self.last_message
-                    && (*continuous && !output.is_empty())
+                if let Some(
+                    last_message @ LastMessage {
+                        input,
+                        output,
+                        continuous,
+                    },
+                ) = &self.last_message
+                    && (*continuous && last_message.has_reply())
                     && self.agent.is_some() == input.with_agent()
                 {
                     let ans = self
@@ -7776,12 +8028,19 @@ impl RequestContext {
             .agent_tool_gate(&self.app.config)
             .map(|gate| gate.warnings(&skill))
             .unwrap_or_default();
+        let instructions = (!skill.body().is_empty()).then(|| skill_instructions_block(&skill));
         self.skill_registry.insert(skill)?;
         if let Err(e) = self.refresh_tool_scope(abort_signal).await {
             if let Err(unload_err) = self.skill_registry.unload(name) {
                 warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
             }
             bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        }
+        self.sync_session_loaded_skills();
+        // A session sends its first system message for good, so the
+        // instructions ride on the next user turn instead.
+        if let (Some(session), Some(instructions)) = (self.session.as_mut(), instructions) {
+            session.queue_skill_instructions(name, instructions);
         }
 
         OutputSink::diagnostic().println(format_args!("✓ Loaded skill '{name}'."));
@@ -7800,6 +8059,7 @@ impl RequestContext {
             }
             bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
         }
+        self.sync_session_loaded_skills();
 
         println!("✓ Unloaded skill '{name}'.");
         Ok(())
@@ -8054,7 +8314,9 @@ impl RequestContext {
         'fold: loop {
             let chunks = plan_summarization_chunks(session.model(), &foldable[start..], budget);
             for (first_message, units) in &chunks {
-                let chunk = render_summarization_chunk(units);
+                // Loaded skills come back whole in the rebuilt system
+                // message, so the summary need not carry their instructions.
+                let chunk = strip_skill_blocks(&render_summarization_chunk(units));
                 if let Some((rejected_chunk, err)) = rejected.take()
                     && chunk == rejected_chunk
                 {
@@ -8111,9 +8373,28 @@ impl RequestContext {
             String::new()
         };
 
+        let loaded_before = self.skill_registry.loaded_names();
+        let skills_section = self
+            .skill_registry
+            .fit_loaded_skills_for_compression(COMPRESSED_SKILLS_MAX_CHARS)
+            .map(|section| format!("\n\n{section}"))
+            .unwrap_or_default();
+        if self.skill_registry.loaded_names() != loaded_before {
+            self.sync_session_loaded_skills();
+        }
+
         if let Some(session) = self.session.as_mut() {
+            // The rebuilt system message carries the instructions of every
+            // loaded skill except auto_unload ones, whose queued blocks must
+            // still reach the next turn.
+            let registry = &self.skill_registry;
+            session.retain_skill_instructions(|name| {
+                registry
+                    .loaded_skills()
+                    .any(|skill| skill.name() == name && skill.auto_unload())
+            });
             session.compress(
-                format!("{todo_prefix}{summary_context_prompt}{summary}"),
+                format!("{todo_prefix}{summary_context_prompt}{summary}{skills_section}"),
                 keep,
             );
         }
@@ -8620,6 +8901,10 @@ const SUMMARIZATION_CHUNK_BUDGET_RATIO: f32 = 0.6;
 /// budget to 1/16 of its start, far below any realistic gap between the
 /// local chars/4 estimate and a provider's tokenizer.
 const SUMMARIZATION_BUDGET_HALVINGS: u32 = 4;
+
+/// Room for loaded skills' instructions in the system message a compression
+/// rebuilds, about 25k tokens.
+const COMPRESSED_SKILLS_MAX_CHARS: usize = 100_000;
 
 /// Room reserved inside a truncated result's budget for the omission marker
 /// and JSON escaping of the kept prefix.
@@ -9740,6 +10025,203 @@ mod tests {
         });
         assert!(!published);
         assert!(branch.last_prompt_token_usage.is_some());
+    }
+
+    /// 100 input tokens at $10/1M plus 10 output tokens at $100/1M on
+    /// `priced_model`: $0.002 a call.
+    fn usage_call(cache_read: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cache_read_input_tokens: Some(cache_read),
+            ..Default::default()
+        }
+    }
+
+    fn root_with_run_stats() -> RequestContext {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.begin_run_stats();
+        ctx
+    }
+
+    #[test]
+    fn root_own_usage_stays_out_of_descendants() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
+        let session = ctx.session.as_ref().unwrap();
+        let by_model = &session.usage_by_model()[&priced_model().id()];
+        assert_eq!(by_model.calls, 2);
+        assert_eq!(&by_model.tokens, session.token_usage());
+        assert!((by_model.cost_usd - session.cost()).abs() < 1e-12);
+        assert!((session.cost() - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn descendant_usage_of_a_child_a_two_branch_fork_and_a_map_sums_into_the_root_session() {
+        let mut ctx = root_with_run_stats();
+        let model = priced_model();
+        ctx.record_token_usage(Some(usage_call(0)), &model);
+        let own_tokens = ctx.session.as_ref().unwrap().token_usage().clone();
+        let own_cost = ctx.session.as_ref().unwrap().cost();
+
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        for _ in 0..3 {
+            child.record_token_usage(Some(usage_call(50)), &model);
+        }
+        for node in ["left", "right"] {
+            let mut branch = ctx.fork_for_branch();
+            branch.graph_node = Some(node.to_string());
+            branch.record_token_usage(Some(usage_call(20)), &model);
+        }
+        for _ in 0..2 {
+            let mut item = ctx.fork_for_branch();
+            item.record_token_usage(Some(usage_call(0)), &model);
+        }
+
+        ctx.absorb_descendant_usage();
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.token_usage(), &own_tokens);
+        assert_eq!(session.cost(), own_cost);
+        let descendants = session.descendants();
+        let total = descendants.total();
+        assert_eq!(total.calls, 7);
+        assert_eq!(total.tokens.input_tokens, Some(700));
+        assert_eq!(total.tokens.output_tokens, Some(70));
+        assert_eq!(total.tokens.cache_read_input_tokens, Some(190));
+        assert!((total.cost_usd - 7.0 * 0.002 - 190.0 / 1_000_000.0).abs() < 1e-12);
+        let calls: Vec<(&str, u64)> = descendants
+            .by_agent()
+            .iter()
+            .map(|(agent, entry)| (agent.as_str(), entry.calls))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("agent_test_1", 3),
+                ("left", 1),
+                ("right", 1),
+                ("branch", 2)
+            ]
+        );
+        assert_eq!(descendants.by_model()[&model.id()], total);
+        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
+    }
+
+    #[test]
+    fn descendant_usage_reaches_a_bootstrapped_root_without_begin_run_stats() {
+        let mut ctx = RequestContext::bootstrap(default_app_state(), WorkingMode::Cmd, true)
+            .expect("an empty model_id with info_flag bootstraps on the default model");
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        ctx.absorb_descendant_usage();
+
+        let descendants = ctx.session.as_ref().unwrap().descendants();
+        assert_eq!(descendants.by_agent()["agent_test_1"].calls, 1);
+    }
+
+    #[test]
+    fn isolated_macro_usage_is_descendant_usage() {
+        let mut ctx = root_with_run_stats();
+        ctx.macro_flag = true;
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let ledger = ctx.run_stats.as_ref().unwrap().descendants();
+        assert_eq!(ledger.by_agent()["macro"].calls, 1);
+        ctx.absorb_descendant_usage();
+        assert!(
+            !ctx.run_stats.as_ref().unwrap().descendants().is_empty(),
+            "only the root drains the shared ledger"
+        );
+    }
+
+    #[test]
+    fn descendant_cost_report_counts_usage_not_yet_absorbed() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        let mut branch = ctx.fork_for_branch();
+        branch.graph_node = Some("left".to_string());
+        branch.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(report.starts_with("Cost of this session\n"), "{report}");
+        assert!(report.contains("\nchildren      1    100"), "{report}");
+        assert!(report.contains("\ntotal         2    200"), "{report}");
+        assert!(report.contains("\nleft "), "{report}");
+    }
+
+    #[test]
+    fn descendant_cost_report_without_a_session_shows_the_run_unpersisted() {
+        let mut ctx = create_test_ctx();
+        ctx.begin_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(
+            report.starts_with("Cost of this run (not persisted)\n"),
+            "{report}"
+        );
+        assert!(report.contains("\nown           1    100"), "{report}");
+    }
+
+    #[test]
+    fn log_token_usage_flag_selects_info() {
+        let mut app = AppConfig::default();
+        assert_eq!(token_usage_log_level(&app), log::Level::Debug);
+        app.log_token_usage = true;
+        assert_eq!(token_usage_log_level(&app), log::Level::Info);
+    }
+
+    #[test]
+    #[serial]
+    fn low_cache_hit_warns_once_at_the_root_and_forks_start_their_own_window() {
+        let mut ctx = root_with_run_stats();
+        let recording = crate::events::RecordingSink::install();
+        let low_hit = TokenUsage {
+            input_tokens: Some(7_000),
+            cache_read_input_tokens: Some(3_000),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            ctx.record_token_usage(Some(low_hit.clone()), &priced_model());
+        }
+
+        let warnings = recording
+            .drain()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, Event::Notice { text, .. } if text.contains("prompt-cache hit rate is 30%"))
+            })
+            .count();
+        assert_eq!(warnings, 1);
+        let mut fork = ctx.fork_for_branch();
+        let fresh = (0..12)
+            .filter_map(|_| {
+                fork.cache_hit_window
+                    .observe(&low_hit, CACHE_MISS_MIN_PROMPT_TOKENS, 0.6)
+            })
+            .count();
+        assert_eq!(fresh, 1);
     }
 
     fn todo_updates_bearing(
@@ -14510,6 +14992,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14526,6 +15009,7 @@ mod tests {
             skills_enabled: false,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14543,6 +15027,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: Default::default(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14559,6 +15044,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(should_inject_skill_instructions(&app, &policy));
@@ -18277,6 +18763,449 @@ mod tests {
         );
     }
 
+    const ECHO_SKILL_BODY: &str = "Answer through echo_tool every time.";
+    const ECHO_SKILL_REFUSAL: &str =
+        "tool echo_tool requires skill grants-echo; call skill__load first";
+
+    fn write_skill(name: &str, frontmatter: &str, body: &str) {
+        let skill_file = paths::skill_file(name);
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            format!("---\ndescription: D\n{frontmatter}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A session-backed context whose policy allowlists `grants-echo`, the
+    /// skill that grants `echo_tool`.
+    fn allowlisted_skill_session_ctx() -> RequestContext {
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            enabled_skills: Some(vec!["grants-echo".to_string()]),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.model = fc_model("skill-model");
+        run_async(ctx.refresh_tool_scope(utils::create_abort_signal())).unwrap();
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        let app = ctx.app.config.clone();
+        ctx.session = Some(Session::new_from_ctx(&ctx, &app, "skills").unwrap());
+        ctx
+    }
+
+    fn claude_body(input: &Input) -> serde_json::Value {
+        let model = input.role().model().clone();
+        let data = input.prepare_completion_data(&model, false).unwrap();
+        crate::client::claude_build_chat_completions_body(data, &model, false).unwrap()
+    }
+
+    fn load_skill_tool_result(ctx: &mut RequestContext, name: &str) -> ToolResult {
+        let args = json!({"name": name});
+        let result = run_async(skill::handle_skill_tool(ctx, "skill__load", &args)).unwrap();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            args,
+            Some(format!("call-{name}")),
+        );
+        ToolResult::new(call, result)
+    }
+
+    /// Loads `grants-echo` into an `allowlisted_skill_session_ctx`. The load
+    /// rebuilds the tool pool from disk, where `echo_tool` is not installed,
+    /// so its declaration is put back the way an installed tool would be.
+    fn load_echo_skill(ctx: &mut RequestContext) -> ToolResult {
+        let load = load_skill_tool_result(ctx, "grants-echo");
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        load
+    }
+
+    fn echo_tool_call() -> Vec<crate::function::ToolCall> {
+        vec![crate::function::ToolCall::new(
+            "echo_tool".to_string(),
+            json!({}),
+            Some("call-echo".to_string()),
+        )]
+    }
+
+    #[test]
+    #[serial]
+    fn session_skill_load_on_turn_three_arrives_as_the_tool_result_with_system_and_tools_unchanged()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let mut first_turn = None;
+        for text in ["turn one", "turn two"] {
+            let input = Input::from_str(&ctx, text, None).unwrap();
+            first_turn.get_or_insert_with(|| claude_body(&input));
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "reply")
+                .unwrap();
+        }
+        let first_turn = first_turn.unwrap();
+        assert!(
+            first_turn["tools"].to_string().contains("\"echo_tool\""),
+            "an allowlisted skill's tools are declared before it loads: {}",
+            first_turn["tools"]
+        );
+
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        let before_load = claude_body(&turn_three);
+        let load = load_echo_skill(&mut ctx);
+        let next = turn_three.merge_tool_results(String::new(), vec![load]);
+        let after_load = claude_body(&next);
+
+        assert_eq!(
+            after_load["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert!(!after_load["system"].to_string().contains(ECHO_SKILL_BODY));
+        assert_eq!(
+            after_load["tools"].to_string(),
+            before_load["tools"].to_string()
+        );
+        assert_eq!(
+            before_load["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+        assert_eq!(
+            after_load["messages"]
+                .to_string()
+                .matches(ECHO_SKILL_BODY)
+                .count(),
+            1,
+            "{}",
+            after_load["messages"]
+        );
+
+        let turn_four = Input::from_str(&ctx, "turn four", None).unwrap();
+        let turn_four = claude_body(&turn_four);
+        assert_eq!(
+            turn_four["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert_eq!(
+            turn_four["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_only_tool_is_refused_until_its_skill_loads_and_again_after_unload() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+        assert!(refused[0].output.get("tool_call_error").is_none());
+
+        load_echo_skill(&mut ctx);
+        assert_eq!(ctx.skill_required_for_tool("echo_tool"), None);
+
+        let unloaded = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "grants-echo"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            unloaded["message"],
+            "<skill name=\"grants-echo\"> unloaded: its instructions no longer apply </skill>"
+        );
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_required_for_tool_answers_from_the_grant_index_without_reading_skill_files() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = allowlisted_skill_session_ctx();
+        let role = ctx.extract_role(&ctx.app.config).unwrap();
+        let declared = ctx.select_functions(&role).unwrap();
+        assert!(declared.iter().any(|function| function.name == "echo_tool"));
+
+        remove_dir_all(paths::skill_dir("grants-echo")).unwrap();
+
+        assert_eq!(ctx.skill_required_for_tool("fs_cat"), None);
+        assert_eq!(
+            ctx.skill_required_for_tool("echo_tool").as_deref(),
+            Some("grants-echo")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_twice_returns_already_loaded_without_a_second_copy_of_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let first = load_echo_skill(&mut ctx).output;
+        let second = load_skill_tool_result(&mut ctx, "grants-echo").output;
+
+        let instructions = first["instructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with("<skill name=\"grants-echo\">\nInstructions you loaded."),
+            "{instructions}"
+        );
+        assert!(instructions.contains(ECHO_SKILL_BODY));
+        assert_eq!(second["status"], "ok");
+        assert!(second.get("instructions").is_none(), "{second}");
+        assert!(!second.to_string().contains(ECHO_SKILL_BODY), "{second}");
+        assert!(
+            second["message"]
+                .as_str()
+                .unwrap()
+                .contains("already loaded")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_result_keeps_a_43_kb_body_under_a_25000_char_result_cap() {
+        let _guard = HelperConfigDirGuard::new();
+        let body = "Follow this line exactly.\n".repeat(1654);
+        assert!(body.len() > 43_000);
+        write_skill("big-skill", "", &body);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            max_tool_result_chars: Some(25_000),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.tool_scope.functions.append_skill_functions();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            json!({"name": "big-skill"}),
+            Some("call-big".to_string()),
+        );
+
+        let results = run_async(crate::function::eval_tool_calls(&mut ctx, vec![call])).unwrap();
+
+        let instructions = results[0].output["instructions"].as_str().unwrap();
+        assert!(instructions.contains(body.trim()));
+    }
+
+    #[test]
+    #[serial]
+    fn sessionless_skill_load_appends_the_body_to_the_next_system_prompt() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo");
+
+        assert!(
+            load.output["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(ECHO_SKILL_BODY)
+        );
+        let app = ctx.app.config.clone();
+        assert!(
+            ctx.extract_role(&app)
+                .unwrap()
+                .prompt()
+                .contains(ECHO_SKILL_BODY)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn session_compression_carries_loaded_skills_and_keeps_them_out_of_the_summary_input() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("kept-skill", "", "KEPT-SKILL-BODY");
+        write_skill("dropped-skill", "", "DROPPED-SKILL-BODY");
+        write_skill("brief-skill", "auto_unload: true", "BRIEF-SKILL-BODY");
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        for name in ["kept-skill", "dropped-skill", "brief-skill"] {
+            let input =
+                Input::from_str(&ctx, &format!("load {name}"), Some(Role::new("", ""))).unwrap();
+            let load = load_skill_tool_result(&mut ctx, name);
+            let input = input.merge_tool_results(String::new(), vec![load]);
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "loaded")
+                .unwrap();
+        }
+        run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "dropped-skill"}),
+        ))
+        .unwrap();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let requests_ref = &requests;
+
+        run_async(
+            ctx.compress_session_impl(Some(0), move |input: Input| async move {
+                requests_ref.borrow_mut().push(input.text());
+                Ok("summary".to_string())
+            }),
+        )
+        .unwrap();
+
+        let requests = requests.into_inner();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert!(!request.contains("<skill name="), "{request}");
+            assert!(!request.contains("KEPT-SKILL-BODY"), "{request}");
+        }
+        let system = ctx.session.as_ref().unwrap().messages()[0]
+            .content
+            .to_text();
+        assert!(system.contains("<skill name=\"kept-skill\">"), "{system}");
+        assert!(system.contains("KEPT-SKILL-BODY"), "{system}");
+        assert!(!system.contains("DROPPED-SKILL-BODY"), "{system}");
+        assert!(!system.contains("BRIEF-SKILL-BODY"), "{system}");
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_a_session_restores_its_loaded_skills_without_writing_their_bodies_into_the_prompt()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+        write_session_file(
+            &ctx,
+            "resumed",
+            SessionScope::Global,
+            "loaded_skills:\n- grants-echo\nmessages: []\n",
+        );
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        assert_eq!(
+            ctx.session.as_ref().unwrap().loaded_skills(),
+            ["grants-echo"]
+        );
+        let role = ctx.extract_role(&app).unwrap();
+        assert!(
+            role.enabled_tools()
+                .unwrap_or_default()
+                .contains(&"echo_tool".to_string())
+        );
+        assert!(!role.prompt().contains(ECHO_SKILL_BODY));
+    }
+
+    fn body_copies(body: &serde_json::Value) -> usize {
+        body["messages"]
+            .to_string()
+            .matches(ECHO_SKILL_BODY)
+            .count()
+    }
+
+    fn add_turn(ctx: &mut RequestContext, input: &Input) {
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .add_message(input, "reply")
+            .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn repl_skill_load_in_a_session_carries_the_body_once_on_the_next_turn() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn_one = Input::from_str(&ctx, "turn one", None).unwrap();
+        let system = claude_body(&turn_one)["system"].to_string();
+        add_turn(&mut ctx, &turn_one);
+
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        let turn_two = Input::from_str(&ctx, "turn two", None).unwrap();
+        let sent = claude_body(&turn_two);
+        assert_eq!(body_copies(&sent), 1, "{}", sent["messages"]);
+        assert_eq!(sent["system"].to_string(), system);
+        add_turn(&mut ctx, &turn_two);
+
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.history_delivers_skill("grants-echo"));
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&turn_three)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_after_an_undelivered_repl_load_returns_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(
+            load["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains(ECHO_SKILL_BODY)),
+            "{load}"
+        );
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
+
+        let again = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(again.get("instructions").is_none(), "{again}");
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_the_queued_body_of_a_repl_loaded_auto_unload_skill() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        write_skill("grants-echo", "auto_unload: true", ECHO_SKILL_BODY);
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        run_async(
+            ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
+        )
+        .unwrap();
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn restoring_skills_queues_only_a_body_the_history_lacks() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let app = ctx.app.config.clone();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &turn.merge_tool_results(String::new(), vec![load]),
+        );
+
+        let mut session = ctx.session.take().unwrap();
+        ctx.restore_session_skills(&app, &mut session);
+        ctx.session = Some(session);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+
+        let mut fresh = Session::new_from_ctx(&ctx, &app, "fresh").unwrap();
+        ctx.restore_session_skills(&app, &mut fresh);
+        ctx.session = Some(fresh);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
     #[test]
     fn role_like_mut_returns_none_when_empty() {
         let mut ctx = create_test_ctx();
@@ -18757,6 +19686,33 @@ mod tests {
 
         assert!(read_to_string(&path).unwrap().contains("reply"));
         assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn drain_before_checkpoint_persists_descendants() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-descendants");
+        ctx.session.as_mut().unwrap().set_save_session(Some(true));
+        ctx.begin_run_stats();
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent-descendant-x7x".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("descendants:"), "{saved}");
+        assert!(saved.contains("agent-descendant-x7x"), "{saved}");
+        let reloaded: Session = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.descendants().total().calls, 1);
+        assert_eq!(reloaded.cost(), 0.0);
+        assert!(ctx.run_stats.as_ref().unwrap().descendants().is_empty());
     }
 
     fn flushed_sessions(recording: &crate::events::RecordingSink) -> Vec<String> {
@@ -24109,6 +25065,41 @@ mod tests {
         run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
 
         assert_eq!(ctx.session.as_ref().map(|s| s.name()), Some("inherited"));
+    }
+
+    #[test]
+    #[serial]
+    fn use_agent_with_a_temp_agent_session_answers_with_the_agents_own_model() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_agent_own_model");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\nmodel: test-seeded:agent-own\ninstructions: hi\nagent_session: temp\nauto_continue: true\n"
+            ),
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        assert_ne!(ctx.model.id(), "test-seeded:agent-own");
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+
+        assert_eq!(
+            ctx.session.as_ref().map(|s| s.name()),
+            Some(TEMP_SESSION_NAME)
+        );
+        assert_eq!(ctx.current_model().id(), "test-seeded:agent-own");
+        assert_eq!(
+            ctx.session.as_ref().unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
+        assert_eq!(
+            ctx.extract_role(&app).unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
     }
 
     fn fc_model(name: &str) -> Model {

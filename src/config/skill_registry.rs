@@ -6,7 +6,80 @@ use super::{Agent, AppConfig, CommandPrefix};
 
 use anyhow::{Result, anyhow, bail};
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashSet};
+
+const SKILL_BLOCK_OPEN: &str = "<skill name=";
+const SKILL_BLOCK_CLOSE: &str = "</skill>";
+
+/// The framing a loaded skill's instructions reach the model in.
+pub fn skill_instructions_block(skill: &Skill) -> String {
+    format!(
+        "{SKILL_BLOCK_OPEN}\"{}\">\nInstructions you loaded. Follow them for the rest of this task unless told the skill is unloaded.\n{}\n{SKILL_BLOCK_CLOSE}",
+        skill.name(),
+        skill.body()
+    )
+}
+
+pub fn skill_unloaded_block(name: &str) -> String {
+    format!(
+        "{SKILL_BLOCK_OPEN}\"{name}\"> unloaded: its instructions no longer apply {SKILL_BLOCK_CLOSE}"
+    )
+}
+
+/// `text` with every skill block cut down to a placeholder. The opening tag
+/// is matched up to its attribute value, so a block inside serialized JSON,
+/// quotes escaped, is cut too. A body that itself holds a literal `</skill>`
+/// ends its block there, and the rest of the body is kept.
+pub fn strip_skill_blocks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(SKILL_BLOCK_OPEN) {
+        let Some(len) = rest[start..].find(SKILL_BLOCK_CLOSE) else {
+            break;
+        };
+        out.push_str(&rest[..start]);
+        out.push_str("[skill instructions omitted]");
+        rest = &rest[start + len + SKILL_BLOCK_CLOSE.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether the last block `text` holds for skill `name` delivers its
+/// instructions rather than unloading it; `None` when it holds neither.
+pub fn last_skill_block_delivers(text: &str, name: &str) -> Option<bool> {
+    let delivered = text.rfind(&format!("{SKILL_BLOCK_OPEN}\"{name}\">\n"));
+    let unloaded = text.rfind(&format!("{SKILL_BLOCK_OPEN}\"{name}\"> unloaded"));
+    (delivered.is_some() || unloaded.is_some()).then_some(delivered > unloaded)
+}
+
+/// Whether a list of granted tool entries, concrete names or the
+/// `mapping_tools` aliases and `all` a raw grant may hold, covers `tool`.
+pub fn grants_cover_tool(
+    granted: &[String],
+    tool: &str,
+    mapping_tools: &IndexMap<String, String>,
+) -> bool {
+    granted.iter().map(|entry| entry.trim()).any(|entry| {
+        entry == "all"
+            || entry == tool
+            || mapping_tools
+                .get(entry)
+                .is_some_and(|values| values.split(',').any(|value| value.trim() == tool))
+    })
+}
+
+/// Whether `SkillRegistry::effective_role` writes loaded skill bodies into
+/// the role prompt. Tools and MCP servers merge either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillBodyMode {
+    /// A session freezes its system message on the first exchange, so a body
+    /// written into the prompt later never reaches the model; it travels as
+    /// the `skill__load` result instead.
+    Omit,
+    Append,
+}
 
 /// Holds a skill's grants to what the active agent declares: a skill must never
 /// give the model tools or MCP servers the agent definition does not, beyond
@@ -205,9 +278,33 @@ pub fn mcp_not_enabled_warning(
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub struct SkillRegistry {
     loaded: IndexMap<String, Skill>,
+    grant_index: Mutex<Option<SkillGrantIndex>>,
+}
+
+/// The tools each allowed skill grants, held to the agent's declaration, for
+/// the allowed set and agent it was built for, with the policy that allowed
+/// them. It saves a tool call from reading the skill files `select_functions`
+/// already read for the request.
+#[derive(Clone)]
+struct SkillGrantIndex {
+    allowed: Vec<String>,
+    agent: Option<String>,
+    grants: Vec<(String, Vec<String>)>,
+    policy: SkillPolicy,
+}
+
+/// A clone starts without the grant index, so it reads the skill files the
+/// next time it needs them rather than trusting another context's copy.
+impl Clone for SkillRegistry {
+    fn clone(&self) -> Self {
+        Self {
+            loaded: self.loaded.clone(),
+            grant_index: Mutex::new(None),
+        }
+    }
 }
 
 impl SkillRegistry {
@@ -266,18 +363,200 @@ impl SkillRegistry {
         self.loaded.retain(|_, skill| !skill.auto_unload());
     }
 
+    /// Unloads the older skills whose instructions do not fit in `max_chars`
+    /// and returns the instructions of the rest for the system message a
+    /// compression rebuilds, with a note naming the unloaded skills so the
+    /// model can load them again. `auto_unload` skills are left out.
+    pub fn fit_loaded_skills_for_compression(&mut self, max_chars: usize) -> Option<String> {
+        let mut kept = vec![];
+        let mut dropped = vec![];
+        let mut used = 0;
+        for skill in self
+            .loaded
+            .values()
+            .rev()
+            .filter(|skill| !skill.auto_unload() && !skill.body().is_empty())
+        {
+            let block = skill_instructions_block(skill);
+            if dropped.is_empty() && used + block.len() <= max_chars {
+                used += block.len();
+                kept.push(block);
+            } else {
+                dropped.push(skill.name().to_string());
+            }
+        }
+        kept.reverse();
+        dropped.reverse();
+        for name in &dropped {
+            self.loaded.shift_remove(name);
+        }
+        if !dropped.is_empty() {
+            kept.push(format!(
+                "Skills {} were loaded, but their instructions did not fit here and they are now unloaded; call skill__load to restore them.",
+                dropped.join(", ")
+            ));
+        }
+        (!kept.is_empty()).then(|| kept.join("\n\n"))
+    }
+
+    /// The skills `policy` allows that are not loaded, each with the tools it
+    /// grants, held to the agent's declaration. Empty unless the policy
+    /// declares skill tools up front. Skill files are read only when the
+    /// grant index was not built for this allowed set and agent.
+    pub fn unloaded_skill_grants(
+        &self,
+        policy: &SkillPolicy,
+        agent_gate: Option<&AgentToolGate>,
+        load: impl Fn(&str) -> Option<Skill>,
+    ) -> Vec<(String, Vec<String>)> {
+        if !policy.declares_skill_tools_up_front() {
+            return vec![];
+        }
+        let allowed = Self::allowed_names(policy);
+        let agent = agent_gate.map(|gate| gate.agent_name().to_string());
+        let mut index = self.grant_index.lock();
+        let current = index
+            .as_ref()
+            .is_some_and(|index| index.allowed == allowed && index.agent == agent);
+        if !current {
+            *index = Some(self.build_grant_index(policy, allowed, agent, agent_gate, load));
+        }
+        index
+            .as_ref()
+            .map(|index| {
+                index
+                    .grants
+                    .iter()
+                    .filter(|(name, _)| !self.is_loaded(name))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn allowed_names(policy: &SkillPolicy) -> Vec<String> {
+        policy
+            .compatible_enabled
+            .iter()
+            .filter(|name| policy.allows(name))
+            .cloned()
+            .collect()
+    }
+
+    /// What the grant index says about `tool`: `Some(None)` when no unloaded
+    /// skill in it grants the tool, `Some(Some(skill))` for one that does,
+    /// and `None` when no index is built.
+    pub fn indexed_unloaded_grant(
+        &self,
+        tool: &str,
+        mapping_tools: &IndexMap<String, String>,
+    ) -> Option<Option<String>> {
+        let index = self.grant_index.lock();
+        let index = index.as_ref()?;
+        Some(
+            index
+                .grants
+                .iter()
+                .find(|(name, granted)| {
+                    !self.is_loaded(name) && grants_cover_tool(granted, tool, mapping_tools)
+                })
+                .map(|(name, _)| name.clone()),
+        )
+    }
+
+    /// The skill policy the grant index was built under, or `None` when no
+    /// index is built.
+    pub fn indexed_policy(&self) -> Option<SkillPolicy> {
+        self.grant_index
+            .lock()
+            .as_ref()
+            .map(|index| index.policy.clone())
+    }
+
+    /// A loaded skill's grants come from the copy in memory, so only the
+    /// unloaded ones are read through `load`.
+    fn build_grant_index(
+        &self,
+        policy: &SkillPolicy,
+        allowed: Vec<String>,
+        agent: Option<String>,
+        agent_gate: Option<&AgentToolGate>,
+        load: impl Fn(&str) -> Option<Skill>,
+    ) -> SkillGrantIndex {
+        let grants_of = |skill: &Skill| {
+            let tools = skill.enabled_tools()?;
+            let granted = match agent_gate {
+                Some(gate) => gate.partition(tools).0,
+                None => tools.to_vec(),
+            };
+            (!granted.is_empty()).then(|| (skill.name().to_string(), granted))
+        };
+        let grants = allowed
+            .iter()
+            .filter_map(|name| match self.loaded.get(name) {
+                Some(skill) => grants_of(skill),
+                None => load(name).and_then(|skill| grants_of(&skill)),
+            })
+            .collect();
+        SkillGrantIndex {
+            allowed,
+            agent,
+            grants,
+            policy: policy.clone(),
+        }
+    }
+
+    /// `role` with the tools of every allowed but unloaded skill added the
+    /// way loading the skills would add them, so a load keeps the declared
+    /// tool list as it was. `None` when there is nothing to add. It rebuilds
+    /// the grant index, so each request sees the skill files as they are.
+    pub fn declare_unloaded_skill_tools(
+        &self,
+        role: &Role,
+        policy: &SkillPolicy,
+        agent_gate: Option<&AgentToolGate>,
+        load: impl Fn(&str) -> Option<Skill>,
+    ) -> Option<Role> {
+        let grants = if policy.declares_skill_tools_up_front() {
+            *self.grant_index.lock() = None;
+            self.unloaded_skill_grants(policy, agent_gate, load)
+        } else {
+            // Without up-front declaration no tool waits for a skill.
+            *self.grant_index.lock() = Some(SkillGrantIndex {
+                allowed: vec![],
+                agent: None,
+                grants: vec![],
+                policy: policy.clone(),
+            });
+            vec![]
+        };
+        if grants.is_empty() {
+            return None;
+        }
+        let mut tools: BTreeSet<String> = role
+            .enabled_tools()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        tools.extend(grants.into_iter().flat_map(|(_, granted)| granted));
+        let mut role = role.clone();
+        role.set_enabled_tools(Some(tools.into_iter().collect()));
+        Some(role)
+    }
+
     pub fn effective_role(
         &self,
         base: &Role,
         policy: &SkillPolicy,
         agent_gate: Option<&AgentToolGate>,
+        mode: SkillBodyMode,
     ) -> Role {
         if !policy.skills_enabled || self.loaded.is_empty() {
             return base.clone();
         }
 
         let mut effective = base.clone();
-        let skip_body = effective.is_embedded_prompt();
+        let skip_body = mode == SkillBodyMode::Omit || effective.is_embedded_prompt();
 
         let base_tools = effective.enabled_tools();
         let base_tools_set = base_tools.is_some();
@@ -337,14 +616,16 @@ impl SkillRegistry {
             skills_enabled: true,
             enabled: self.loaded.keys().cloned().collect(),
             compatible_enabled: self.loaded.keys().cloned().collect(),
+            explicit_allowlist: false,
         };
-        self.effective_role(base, &policy, None)
+        self.effective_role(base, &policy, None, SkillBodyMode::Append)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn make_skill(name: &str, frontmatter: &str, body: &str) -> Skill {
         let content = if frontmatter.is_empty() {
@@ -714,9 +995,15 @@ mod tests {
             skills_enabled: true,
             enabled: registry.loaded.keys().cloned().collect(),
             compatible_enabled: registry.loaded.keys().cloned().collect(),
+            explicit_allowlist: false,
         };
 
-        let effective = registry.effective_role(&Role::new("r", "p"), &policy, Some(&gate));
+        let effective = registry.effective_role(
+            &Role::new("r", "p"),
+            &policy,
+            Some(&gate),
+            SkillBodyMode::Append,
+        );
 
         assert_eq!(effective.enabled_tools(), Some(vec!["fs_read".to_string()]));
         assert_eq!(
@@ -727,5 +1014,176 @@ mod tests {
                 "gated"
             )]
         );
+    }
+
+    #[test]
+    fn omit_mode_keeps_the_body_out_of_the_prompt_but_merges_tools() {
+        let mut registry = SkillRegistry::default();
+        registry.insert_for_test(make_skill("a", "enabled_tools: shell", "Alpha body"));
+        let policy = SkillPolicy {
+            skills_enabled: true,
+            enabled: registry.loaded.keys().cloned().collect(),
+            compatible_enabled: registry.loaded.keys().cloned().collect(),
+            explicit_allowlist: false,
+        };
+
+        let effective = registry.effective_role(
+            &Role::new("test", "Base"),
+            &policy,
+            None,
+            SkillBodyMode::Omit,
+        );
+
+        assert_eq!(effective.prompt(), "Base");
+        assert_eq!(effective.enabled_tools(), Some(vec!["shell".to_string()]));
+    }
+
+    #[test]
+    fn strip_skill_blocks_cuts_plain_and_json_escaped_blocks() {
+        let skill = make_skill("a", "", "Alpha body");
+        let block = skill_instructions_block(&skill);
+        let escaped = json!({"instructions": block}).to_string();
+        let text = format!("before {block} middle {escaped} after");
+
+        let stripped = strip_skill_blocks(&text);
+
+        assert!(!stripped.contains("<skill name="), "{stripped}");
+        assert!(!stripped.contains("Alpha body"), "{stripped}");
+        assert!(stripped.starts_with("before [skill instructions omitted] middle "));
+        assert!(stripped.ends_with(" after"));
+        assert_eq!(strip_skill_blocks("no blocks"), "no blocks");
+    }
+
+    #[test]
+    fn fit_loaded_skills_for_compression_keeps_the_newest_skills_within_the_cap() {
+        let mut registry = SkillRegistry::default();
+        registry.insert_for_test(make_skill("old", "", &"o".repeat(40)));
+        registry.insert_for_test(make_skill("mid", "", &"m".repeat(40)));
+        registry.insert_for_test(make_skill("brief", "auto_unload: true", "b"));
+        registry.insert_for_test(make_skill("new", "", &"n".repeat(40)));
+        let block_len = skill_instructions_block(registry.loaded.get("new").unwrap()).len();
+
+        let section = registry
+            .fit_loaded_skills_for_compression(block_len * 2 + 1)
+            .unwrap();
+
+        assert!(section.starts_with("<skill name=\"mid\">"), "{section}");
+        assert!(section.contains("<skill name=\"new\">"), "{section}");
+        assert!(!section.contains("<skill name=\"old\">"), "{section}");
+        assert!(!section.contains("<skill name=\"brief\">"), "{section}");
+        assert!(
+            section.ends_with(
+                "Skills old were loaded, but their instructions did not fit here and they are now unloaded; call skill__load to restore them."
+            ),
+            "{section}"
+        );
+        assert_eq!(registry.loaded_names(), ["mid", "brief", "new"]);
+        assert_eq!(
+            SkillRegistry::default().fit_loaded_skills_for_compression(100),
+            None
+        );
+    }
+
+    #[test]
+    fn unloaded_skill_tools_are_declared_only_under_an_allowlist() {
+        let load = |name: &str| Some(make_skill(name, "enabled_tools: echo", "body"));
+        let mut policy = SkillPolicy {
+            skills_enabled: true,
+            enabled: HashSet::from(["g".to_string()]),
+            compatible_enabled: BTreeSet::from(["g".to_string()]),
+            explicit_allowlist: true,
+        };
+        let mut registry = SkillRegistry::default();
+        let base = Role::new("test", "Base");
+
+        let declared = registry
+            .declare_unloaded_skill_tools(&base, &policy, None, load)
+            .unwrap();
+        assert_eq!(declared.enabled_tools(), Some(vec!["echo".to_string()]));
+        assert_eq!(declared.prompt(), "Base");
+
+        registry.insert_for_test(make_skill("g", "enabled_tools: echo", "body"));
+        assert!(
+            registry
+                .declare_unloaded_skill_tools(&base, &policy, None, load)
+                .is_none()
+        );
+
+        policy.explicit_allowlist = false;
+        assert!(
+            SkillRegistry::default()
+                .declare_unloaded_skill_tools(&base, &policy, None, load)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_tool_call_after_the_declaration_reads_no_skill_file() {
+        let reads = std::cell::Cell::new(0);
+        let load = |name: &str| {
+            reads.set(reads.get() + 1);
+            Some(make_skill(name, "enabled_tools: echo", "body"))
+        };
+        let policy = SkillPolicy {
+            skills_enabled: true,
+            enabled: HashSet::from(["g".to_string()]),
+            compatible_enabled: BTreeSet::from(["g".to_string()]),
+            explicit_allowlist: true,
+        };
+        let registry = SkillRegistry::default();
+        let base = Role::new("test", "Base");
+
+        registry
+            .declare_unloaded_skill_tools(&base, &policy, None, load)
+            .unwrap();
+        assert_eq!(reads.get(), 1);
+
+        let grants = registry.unloaded_skill_grants(&policy, None, |_| -> Option<Skill> {
+            panic!("a tool call must not read a skill file")
+        });
+        assert_eq!(grants, [("g".to_string(), vec!["echo".to_string()])]);
+        let mapping = IndexMap::new();
+        assert_eq!(
+            registry.indexed_unloaded_grant("echo", &mapping),
+            Some(Some("g".to_string()))
+        );
+        assert_eq!(
+            registry.indexed_unloaded_grant("fs_read", &mapping),
+            Some(None)
+        );
+        assert!(registry.clone().grant_index.lock().is_none());
+    }
+
+    #[test]
+    fn last_skill_block_delivers_tracks_the_newest_block() {
+        let skill = make_skill("g", "", "body");
+        let loaded = skill_instructions_block(&skill);
+        let unloaded = skill_unloaded_block("g");
+
+        assert_eq!(last_skill_block_delivers("nothing", "g"), None);
+        assert_eq!(last_skill_block_delivers(&loaded, "g"), Some(true));
+        assert_eq!(last_skill_block_delivers(&loaded, "other"), None);
+        assert_eq!(
+            last_skill_block_delivers(&format!("{loaded}{unloaded}"), "g"),
+            Some(false)
+        );
+        assert_eq!(
+            last_skill_block_delivers(&format!("{unloaded}{loaded}"), "g"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn grants_cover_tool_expands_aliases_and_all() {
+        let mapping = IndexMap::from([("fs".to_string(), "fs_read, fs_write".to_string())]);
+
+        assert!(grants_cover_tool(&["fs".to_string()], "fs_write", &mapping));
+        assert!(grants_cover_tool(&["echo".to_string()], "echo", &mapping));
+        assert!(grants_cover_tool(
+            &["all".to_string()],
+            "anything",
+            &mapping
+        ));
+        assert!(!grants_cover_tool(&["fs".to_string()], "echo", &mapping));
     }
 }

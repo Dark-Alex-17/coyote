@@ -21,7 +21,11 @@ use std::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SUMMARY_MAX_WIDTH: usize = 80;
+const DEFAULT_PROMPT_CACHE_TTL: &str = "5m";
 const EXTENDED_PROMPT_CACHE_TTL: &str = "1h";
+
+/// The values an agent's or graph llm node's `prompt_cache_ttl` accepts.
+pub const PROMPT_CACHE_TTLS: &[&str] = &[DEFAULT_PROMPT_CACHE_TTL, EXTENDED_PROMPT_CACHE_TTL];
 
 pub const TOOL_LOOP_CHECKPOINT_TEXT: &str = "[Context checkpoint: the tool activity above was committed to session history mid-turn so it can be compressed. The task is not finished; it continues in the next turn.]";
 pub const TOOL_LOOP_CONTINUE_TEXT: &str = "Continue exactly where you left off. This is an automatic context checkpoint, not a new instruction: the original request and your progress so far are in the history above. Do not restart or re-summarize; proceed with the next step.";
@@ -55,11 +59,16 @@ pub struct Input {
     rag_name: Option<String>,
     with_session: bool,
     with_agent: bool,
-    /// Requests the extended prompt-cache TTL. True for any input seated on a
-    /// session, root or spawned child, whose turns can sit more than five
-    /// minutes apart waiting on a human, tools or other agents; `long_lived()`
-    /// sets it for other multi-turn callers. One-shots keep the default TTL.
+    /// Makes the input eligible for the extended prompt-cache TTL. True for
+    /// any input seated on a session, root or spawned child, whose turns can
+    /// sit more than five minutes apart waiting on a human, tools or other
+    /// agents; `long_lived_with_ttl` sets it for other multi-turn callers.
+    /// One-shots keep the default TTL. `resolve_prompt_cache_ttl` decides.
     long_lived: bool,
+    agent_prompt_cache_ttl: Option<String>,
+    node_prompt_cache_ttl: Option<String>,
+    /// A spawned child or a graph llm node, which defaults to the 5m TTL.
+    is_subordinate: bool,
     chart_hint: bool,
 }
 
@@ -92,14 +101,19 @@ impl Input {
             with_session,
             with_agent,
             long_lived: with_session,
+            agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
+            node_prompt_cache_ttl: None,
+            is_subordinate: captured.is_subordinate,
             chart_hint,
         })
     }
 
-    /// Requests the extended prompt-cache TTL for a multi-turn conversation
-    /// kept outside a session, such as a graph llm node's tool loop.
-    pub fn long_lived(mut self) -> Self {
+    /// Marks a multi-turn conversation kept outside a session, such as a
+    /// graph llm node's tool loop, as long-lived, with the node's own
+    /// `prompt_cache_ttl` if it sets one.
+    pub fn long_lived_with_ttl(mut self, node_prompt_cache_ttl: Option<String>) -> Self {
         self.long_lived = true;
+        self.node_prompt_cache_ttl = node_prompt_cache_ttl;
         self
     }
 
@@ -136,6 +150,9 @@ impl Input {
             with_session,
             with_agent: ctx.agent.is_some(),
             long_lived: with_session,
+            agent_prompt_cache_ttl: agent_prompt_cache_ttl(ctx),
+            node_prompt_cache_ttl: None,
+            is_subordinate: is_subordinate(ctx),
             chart_hint: chart_hint(ctx),
         })
     }
@@ -176,6 +193,9 @@ impl Input {
             with_session: false,
             with_agent: false,
             long_lived: false,
+            agent_prompt_cache_ttl: None,
+            node_prompt_cache_ttl: None,
+            is_subordinate: false,
             chart_hint: false,
         }
     }
@@ -274,6 +294,9 @@ impl Input {
             with_session,
             with_agent,
             long_lived: with_session,
+            agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
+            node_prompt_cache_ttl: None,
+            is_subordinate: captured.is_subordinate,
             chart_hint,
         })
     }
@@ -533,12 +556,13 @@ impl Input {
         } else {
             None
         };
-        let extended_ttl = matches!(
+        let prompt_cache_ttl = resolve_prompt_cache_ttl(
+            self.long_lived,
             self.app_config.prompt_cache_ttl.as_deref(),
-            None | Some(EXTENDED_PROMPT_CACHE_TTL)
+            self.agent_prompt_cache_ttl.as_deref(),
+            self.node_prompt_cache_ttl.as_deref(),
+            self.is_subordinate,
         );
-        let prompt_cache_ttl =
-            (self.long_lived && extended_ttl).then(|| EXTENDED_PROMPT_CACHE_TTL.to_string());
         Ok(ChatCompletionsData {
             messages,
             temperature,
@@ -803,6 +827,8 @@ struct CapturedInputConfig {
     session: Option<Session>,
     rag: Option<Arc<Rag>>,
     functions: Option<Vec<FunctionDeclaration>>,
+    agent_prompt_cache_ttl: Option<String>,
+    is_subordinate: bool,
 }
 
 fn capture_input_config(ctx: &RequestContext, role: &Role) -> CapturedInputConfig {
@@ -811,7 +837,42 @@ fn capture_input_config(ctx: &RequestContext, role: &Role) -> CapturedInputConfi
         session: ctx.session.clone(),
         rag: ctx.rag.clone(),
         functions: ctx.select_functions(role),
+        agent_prompt_cache_ttl: agent_prompt_cache_ttl(ctx),
+        is_subordinate: is_subordinate(ctx),
     }
+}
+
+fn agent_prompt_cache_ttl(ctx: &RequestContext) -> Option<String> {
+    ctx.agent
+        .as_ref()
+        .and_then(|agent| agent.prompt_cache_ttl())
+        .map(str::to_string)
+}
+
+fn is_subordinate(ctx: &RequestContext) -> bool {
+    ctx.self_agent_id.is_some() || ctx.in_graph_llm_node
+}
+
+/// The TTL a request asks for, or None for the provider default (5m). A
+/// global value other than "1h" is a hard off switch. Otherwise the node's
+/// setting wins over the agent's, then a global "1h" applies to everyone,
+/// and with nothing set a root gets 1h while a subordinate gets 5m. A
+/// setting other than "1h" counts as 5m.
+fn resolve_prompt_cache_ttl(
+    long_lived: bool,
+    global: Option<&str>,
+    agent: Option<&str>,
+    node: Option<&str>,
+    is_subordinate: bool,
+) -> Option<String> {
+    if !long_lived || global.is_some_and(|ttl| ttl != EXTENDED_PROMPT_CACHE_TTL) {
+        return None;
+    }
+    let extended = match node.or(agent) {
+        Some(ttl) => ttl == EXTENDED_PROMPT_CACHE_TTL,
+        None => global.is_some() || !is_subordinate,
+    };
+    extended.then(|| EXTENDED_PROMPT_CACHE_TTL.to_string())
 }
 
 type ResolvePathsOutput = (
@@ -1642,11 +1703,91 @@ mod tests {
     }
 
     #[test]
-    fn spawned_child_session_turn_requests_the_extended_prompt_cache_ttl() {
+    fn spawned_child_session_turn_requests_the_default_prompt_cache_ttl() {
         let child = session_seated_child_of(&create_test_ctx());
         let input = Input::from_str(&child, "test", None).unwrap();
         assert!(input.with_session());
+        assert_eq!(prompt_cache_ttl_of(&input), None);
+    }
+
+    fn with_agent_prompt_cache_ttl(mut ctx: RequestContext, ttl: &str) -> RequestContext {
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "test-agent".to_string(),
+            prompt_cache_ttl: Some(ttl.to_string()),
+            ..AgentConfig::default()
+        }));
+        ctx
+    }
+
+    #[test]
+    fn agent_prompt_cache_ttl_1h_extends_its_child_turns() {
+        let child = with_agent_prompt_cache_ttl(session_seated_child_of(&create_test_ctx()), "1h");
+        let input = Input::from_str(&child, "test", None).unwrap();
         assert_eq!(prompt_cache_ttl_of(&input).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn node_prompt_cache_ttl_1h_extends_a_graph_llm_node() {
+        let mut ctx = create_test_ctx();
+        ctx.in_graph_llm_node = true;
+        let role = Some(Role::new("r", "p"));
+        let default = Input::from_str(&ctx, "test", role.clone())
+            .unwrap()
+            .long_lived_with_ttl(None);
+        assert_eq!(prompt_cache_ttl_of(&default), None);
+
+        let extended = Input::from_str(&ctx, "test", role)
+            .unwrap()
+            .long_lived_with_ttl(Some("1h".to_string()));
+        assert_eq!(prompt_cache_ttl_of(&extended).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn global_prompt_cache_ttl_1h_extends_spawned_child_turns() {
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            prompt_cache_ttl: Some("1h".to_string()),
+            ..AppConfig::default()
+        });
+        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let child = session_seated_child_of(&ctx);
+        let input = Input::from_str(&child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&input).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn resolve_prompt_cache_ttl_precedence() {
+        type Case<'a> = (
+            bool,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+            Option<&'a str>,
+        );
+        let cases: &[Case] = &[
+            (true, None, None, None, false, Some("1h")),
+            (true, None, None, None, true, None),
+            (false, None, Some("1h"), Some("1h"), false, None),
+            (true, Some("5m"), Some("1h"), Some("1h"), false, None),
+            (true, Some("10m"), None, None, false, None),
+            (true, Some("1h"), None, None, true, Some("1h")),
+            (true, Some("1h"), Some("5m"), None, true, None),
+            (true, Some("1h"), None, Some("5m"), false, None),
+            (true, None, Some("1h"), None, true, Some("1h")),
+            (true, None, Some("5m"), None, false, None),
+            (true, None, Some("1h"), Some("5m"), true, None),
+            (true, None, Some("5m"), Some("1h"), true, Some("1h")),
+        ];
+        for &(long_lived, global, agent, node, is_subordinate, expected) in cases {
+            assert_eq!(
+                resolve_prompt_cache_ttl(long_lived, global, agent, node, is_subordinate)
+                    .as_deref(),
+                expected,
+                "long_lived={long_lived} global={global:?} agent={agent:?} node={node:?} \
+                 is_subordinate={is_subordinate}"
+            );
+        }
     }
 
     #[test]
@@ -1658,7 +1799,7 @@ mod tests {
 
         let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
             .unwrap()
-            .long_lived();
+            .long_lived_with_ttl(None);
         assert_eq!(prompt_cache_ttl_of(&marked).as_deref(), Some("1h"));
     }
 
@@ -1686,9 +1827,13 @@ mod tests {
         let child_input = Input::from_str(&child, "test", None).unwrap();
         assert_eq!(prompt_cache_ttl_of(&child_input), None);
 
+        let opted_in_child = with_agent_prompt_cache_ttl(session_seated_child_of(&ctx), "1h");
+        let opted_in_input = Input::from_str(&opted_in_child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&opted_in_input), None);
+
         let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
             .unwrap()
-            .long_lived();
+            .long_lived_with_ttl(Some("1h".to_string()));
         assert_eq!(prompt_cache_ttl_of(&marked), None);
     }
 

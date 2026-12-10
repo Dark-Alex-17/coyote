@@ -2,7 +2,7 @@ use super::state::{is_lone_template, template_root_keys};
 use super::types::{ConcurrencyCap, Graph, LLM_NODE_KEYS, NODE_KEYS, NextTargets, Node, NodeType};
 use crate::client::{Model, ModelType};
 use crate::config;
-use crate::config::{Agent, AppConfig, RoleLike, paths};
+use crate::config::{Agent, AppConfig, PROMPT_CACHE_TTLS, RoleLike, paths};
 use crate::function::agents::is_spawn_tool;
 use crate::function::skill::SKILL_FUNCTION_PREFIX;
 use crate::function::todo::TODO_FUNCTION_PREFIX;
@@ -256,7 +256,7 @@ impl GraphValidator {
         self.validate_structured_output_user_tools(graph, &mut result);
         self.validate_llm_node_todo_tools(graph, &mut result);
         self.validate_llm_node_agent_tools(graph, &mut result);
-        self.validate_llm_node_unknown_keys(graph, &mut result);
+        self.validate_llm_node_unknown_keys_and_values(graph, &mut result);
         self.validate_max_concurrency(graph, &mut result);
         self.validate_max_concurrency_template(graph, &mut result);
         self.validate_orchestration_limits(graph, &mut result);
@@ -763,7 +763,11 @@ impl GraphValidator {
         }
     }
 
-    fn validate_llm_node_unknown_keys(&self, graph: &Graph, result: &mut ValidationResult) {
+    fn validate_llm_node_unknown_keys_and_values(
+        &self,
+        graph: &Graph,
+        result: &mut ValidationResult,
+    ) {
         for (node_id, node) in &graph.nodes {
             let NodeType::Llm(llm) = &node.node_type else {
                 continue;
@@ -776,6 +780,17 @@ impl GraphValidator {
                     None => format!("llm node has unknown key '{key}' (ignored)"),
                 };
                 result.warning(ValidationError::with_node(node_id, message));
+            }
+            if let Some(ttl) = llm.prompt_cache_ttl.as_deref()
+                && !PROMPT_CACHE_TTLS.contains(&ttl)
+            {
+                result.warning(ValidationError::with_node(
+                    node_id,
+                    format!(
+                        "llm node has unknown prompt_cache_ttl '{ttl}' (treated as 5m); expected one of {}",
+                        PROMPT_CACHE_TTLS.join(", ")
+                    ),
+                ));
             }
         }
     }
@@ -1884,6 +1899,7 @@ mod tests {
                 state_updates: None,
                 output_schema: None,
                 timeout: None,
+                prompt_cache_ttl: None,
                 skills_enabled: None,
                 enabled_skills: None,
                 inject_skill_instructions: None,
@@ -1909,6 +1925,29 @@ mod tests {
 
         assert!(!result.is_valid());
         assert!(result.errors.iter().any(|e| e.message.contains("ghost")));
+    }
+
+    #[test]
+    fn warns_on_unknown_llm_node_prompt_cache_ttl() {
+        let graph_with_ttl = |ttl: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_cache_ttl = Some(ttl.into());
+            }
+            graph_with(vec![("l", node), ("end", end_node("end"))], "l")
+        };
+        let ttl_warnings = |ttl: &str| {
+            validator()
+                .validate(&graph_with_ttl(ttl))
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("prompt_cache_ttl"))
+                .count()
+        };
+
+        assert_eq!(ttl_warnings("10m"), 1);
+        assert_eq!(ttl_warnings("1h"), 0);
+        assert_eq!(ttl_warnings("5m"), 0);
     }
 
     #[test]

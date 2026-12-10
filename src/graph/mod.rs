@@ -20,7 +20,7 @@ pub mod types;
 pub mod user_interaction;
 pub mod validator;
 
-use crate::client::ApiStatusError;
+use crate::client::{ApiStatusError, NodeWallClockTimeout};
 use crate::config::AgentVariable;
 use anyhow::Error;
 pub use dispatch::{
@@ -47,7 +47,12 @@ pub(crate) fn wall_clock(secs: u64) -> Option<Duration> {
 /// `empty completion` is raised by the llm-node loop when a node says
 /// nothing on any turn; nodes at the default `max_attempts: 1` fail to
 /// their `fallback:` on it, retry is opt-in via `max_attempts`.
+/// A [`NodeWallClockTimeout`] is never transient: a retry gets the same budget for the
+/// same work. A request-level `Elapsed` stall stays transient.
 pub(crate) fn is_transient_error(err: &Error) -> bool {
+    if err.chain().any(|c| c.is::<NodeWallClockTimeout>()) {
+        return false;
+    }
     if err.chain().any(|c| {
         c.downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout())
@@ -310,6 +315,18 @@ mod tests {
             .context("Failed to call chat-completions api")
             .context("Agent 'domain-reviewer' failed");
         assert!(is_transient_error(&err));
+    }
+
+    #[test]
+    fn is_transient_error_is_false_for_node_wall_clock_timeout() {
+        let err = anyhow::Error::new(client::NodeWallClockTimeout {
+            name: "coder".into(),
+            secs: 300,
+        })
+        .context("Agent node 'implement' failed");
+
+        assert!(!is_transient_error(&err));
+        assert!(format!("{err:#}").contains("Agent 'coder' timed out after 300s"));
     }
 
     #[test]
