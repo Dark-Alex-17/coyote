@@ -9947,7 +9947,7 @@ mod tests {
         }
     }
 
-    /// Usage probe (SCOPE.md 16.3, MSG-010/011): the received-array cap counts every
+    /// The received-array cap (SCOPE.md 16.3, MSG-010/011) counts every
     /// element past the eighth whatever its shape, composes with a known part dropped
     /// inside the first eight and with the unchanged `MAX_PARTS_BYTES` tail drop, and never
     /// refuses the message, on both routes.
