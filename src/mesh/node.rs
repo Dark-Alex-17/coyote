@@ -54,7 +54,7 @@ use crate::mesh::message::{
     PRESENCE_LEAVING, Part, PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage,
     PeerMessageHandler, PeerRouting, PeerSurface, PeerVia, RawPart, RawPeerMessage,
     RepliesForOtherSessions, Route, SendError, SendOutcome, collect_next_action, from_request_body,
-    is_farewell, is_wire_id, unix_now,
+    is_farewell_as_kept, is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -4746,7 +4746,7 @@ impl AllowObserver for AllowedRequestHook {
         let destination = destination.to_hex_string();
         let farewell = path_hash == PathHash::of(MESSAGE_PATH)
             && from_request_body(body)
-                .is_ok_and(|body| is_farewell(body.kind, body.fields.as_ref()));
+                .is_ok_and(|body| is_farewell_as_kept(body.kind, body.fields));
         if !farewell {
             self.peers.note_presence(&destination, SystemTime::now());
             if self.peers.clear_left(&destination) {
@@ -28390,6 +28390,68 @@ mod tests {
             ),
             "{outcome:?}"
         );
+    }
+
+    /// A farewell over a link whose fields break a cap loses them on receipt, so it is an
+    /// ordinary bulletin and the allowed-request hook lifts the sender's left mark; one
+    /// within the caps is presence and leaves the mark.
+    #[test]
+    fn a_link_farewell_over_the_field_caps_lifts_the_left_mark() {
+        use crate::mesh::message::{
+            OutboundPeer, PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, farewell_message,
+        };
+        use crate::mesh::peers::FarewellTime;
+
+        let deep = (0..PEER_FIELDS_MAX_DEPTH).fold(
+            serde_json::json!("leaf"),
+            |inner, _| serde_json::json!({ "n": inner }),
+        );
+        let cases = [
+            (
+                "too large",
+                serde_json::json!({
+                    "presence": "leaving",
+                    "pad": "x".repeat(PEER_FIELDS_MAX_BYTES),
+                }),
+                false,
+            ),
+            (
+                "too deep",
+                serde_json::json!({ "presence": "leaving", "deep": deep }),
+                false,
+            ),
+            ("within", serde_json::json!({ "presence": "leaving" }), true),
+        ];
+        for (case, fields, still_left) in cases {
+            let (_tmp, peers, hash) = compatible_peer_table(&format!("node-hook-farewell-{case}"));
+            let peers = Arc::new(peers);
+            assert_eq!(
+                peers.mark_left(
+                    &hash,
+                    FarewellTime::Arrived(SystemTime::now() + Duration::from_secs(1))
+                ),
+                LeftMark::Marked,
+                "{case}"
+            );
+            let farewell = OutboundPeer {
+                fields: Some(fields),
+                ..farewell_message().unwrap()
+            };
+            AllowedRequestHook {
+                peers: peers.clone(),
+                runtime: Weak::new(),
+            }
+            .allowed(
+                &AddressHash::new_from_hex_string(&hash).unwrap(),
+                PathHash::of(MESSAGE_PATH),
+                &to_request_body(&farewell, unix_now()),
+            );
+            assert_eq!(
+                peers.get(&hash).unwrap().left_at.is_some(),
+                still_left,
+                "{case}"
+            );
+        }
     }
 
     /// A link that never came up marks the row `no route`, and says the peer may have left

@@ -2171,6 +2171,13 @@ pub(crate) fn is_farewell(kind: PeerKind, fields: Option<&serde_json::Value>) ->
             == Some(PRESENCE_LEAVING)
 }
 
+/// `is_farewell` on `fields` as a receiver keeps them: fields over a cap are dropped on
+/// receipt, taking any `presence` with them, so the bulletin is an ordinary one.
+pub(crate) fn is_farewell_as_kept(kind: PeerKind, fields: Option<serde_json::Value>) -> bool {
+    let kept = fields.and_then(|fields| sanitize_fields(fields).ok());
+    is_farewell(kind, kept.as_ref())
+}
+
 /// When a farewell stamped `timestamp` (unix seconds) and received at `received_at` was
 /// sent: the stamp, but never later than its arrival, so a sender whose clock runs ahead
 /// cannot post-date its mark. A missing or unreadable stamp reads as the arrival.

@@ -14,7 +14,7 @@ use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
 use super::lan_count::RnsdLanReader;
 #[cfg(unix)]
-use super::message::{PeerBody, from_request_body, is_farewell, received_reply};
+use super::message::{PeerBody, from_request_body, is_farewell_as_kept, received_reply};
 use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
@@ -1574,7 +1574,7 @@ impl PeerStub {
         let mut seen = self.recorder.seen.lock();
         let (farewells, rest) = seen
             .drain(..)
-            .partition(|body| is_farewell(body.kind, body.fields.as_ref()));
+            .partition(|body| is_farewell_as_kept(body.kind, body.fields.clone()));
         *seen = rest;
         farewells
     }
