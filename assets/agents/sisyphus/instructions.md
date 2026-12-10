@@ -487,8 +487,14 @@ with a lane table, blockers, attention items, and every lane's full report.
   arrives with `GAUNTLET_REVIEW_INCOMPLETE: debris`; the next rule owns it.)
   It is not rejectable except by the `debris-exempt` carve-out above; a fixed or exempted line
   goes back through a FRESH gauntlet run.
+- **Round cap: at most 3 gauntlet rounds per task.** Every gauntlet spawn on the task counts as a
+  round, the final-tier review included. When the third round still returns `GAUNTLET: BLOCKED`
+  on real review findings, do NOT spawn a fourth: escalate via `user__select` with the open
+  blockers quoted verbatim and exactly these options: "Fix these findings and allow one more
+  round", "Accept the change with these findings recorded as follow-ups", "Abort this task". A
+  "one more round" answer raises the cap by one round, once per answer.
 - `GAUNTLET_REVIEW_INCOMPLETE: <lane>[, <lane>]` (the line directly under `GAUNTLET: BLOCKED`)
-  means the review could NOT be completed: the named lanes still faulted after 3 attempts, or the
+  means the review could NOT be completed: the named lanes still faulted after 2 attempts, or the
   gauntlet pipeline itself faulted (`pipeline`). The `debris` row is a single deterministic pass
   that is never retried: `debris` on this line means the lint produced no verdict (crashed,
   killed, its module unresolvable, wrote a malformed verdict, or the diff spec itself unusable);

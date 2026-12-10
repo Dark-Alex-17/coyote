@@ -33468,32 +33468,28 @@ mod tests {
             eprintln!("skipping: python3 not available");
             return;
         }
-        for prior in [0, 1] {
-            let mut state = gauntlet_lane_ran("adversary", GAUNTLET_ADVERSARY_FAULT);
-            state["lane_attempts"] = json!({"adversary": prior});
-            let out = run_gauntlet_script("retry_gate.py", &state);
-            assert_eq!(
-                out["_next"],
-                "build_items",
-                "attempt {} must route back into the builder: {out}",
-                prior + 1
-            );
-            assert_eq!(out["retry_lanes"], json!(["adversary"]), "{out}");
-            assert_eq!(
-                out["kept_results"]["adversary"], GAUNTLET_ADVERSARY_FAULT,
-                "{out}"
-            );
-            assert_eq!(out["review_incomplete"], json!([]), "{out}");
-        }
+        let mut state = gauntlet_lane_ran("adversary", GAUNTLET_ADVERSARY_FAULT);
+        state["lane_attempts"] = json!({"adversary": 0});
+        let out = run_gauntlet_script("retry_gate.py", &state);
+        assert_eq!(
+            out["_next"], "build_items",
+            "the first attempt must route back into the builder: {out}"
+        );
+        assert_eq!(out["retry_lanes"], json!(["adversary"]), "{out}");
+        assert_eq!(
+            out["kept_results"]["adversary"], GAUNTLET_ADVERSARY_FAULT,
+            "{out}"
+        );
+        assert_eq!(out["review_incomplete"], json!([]), "{out}");
 
         let mut state = gauntlet_lane_ran("adversary", GAUNTLET_ADVERSARY_FAULT);
-        state["lane_attempts"] = json!({"adversary": 2});
+        state["lane_attempts"] = json!({"adversary": 1});
         let out = run_gauntlet_script("retry_gate.py", &state);
         assert!(
             out.get("_next").is_none(),
-            "the third attempt must fall through to the verdict gate: {out}"
+            "the second attempt must fall through to the verdict gate: {out}"
         );
-        assert_eq!(out["lane_attempts"]["adversary"], 3, "{out}");
+        assert_eq!(out["lane_attempts"]["adversary"], 2, "{out}");
         assert_eq!(out["retry_lanes"], json!([]), "{out}");
         assert_eq!(out["review_incomplete"], json!(["adversary"]), "{out}");
     }

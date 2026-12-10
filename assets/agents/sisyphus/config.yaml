@@ -93,6 +93,7 @@ global_tools:
   - fs_patch.sh
   - execute_command.sh
   - web_search_coyote.sh
+  - git_command.sh
 
 instructions: |
   Instructions are rendered dynamically: the `_instructions` tool (tools.sh) assembles them from

@@ -560,10 +560,14 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
 
      It returns `GAUNTLET: PASS/BLOCKED`. On BLOCKED with real review findings apply the same
      fix-and-rerun rules as below (resume the SAME Sisyphus session with the findings verbatim,
-     then a FRESH gauntlet run). A BLOCKED whose only blockers are review faults (`PIPELINE-FAULT`
+     then a FRESH gauntlet run), with at most 3 gauntlet rounds per task: when the third round is
+     still BLOCKED on real findings, do not run a fourth; escalate via `user__select` with the
+     blockers verbatim and the options "Fix these findings and allow one more round", "Accept the
+     change with these findings recorded as follow-ups", "Abort this task". A BLOCKED whose only
+     blockers are review faults (`PIPELINE-FAULT`
      / `review incomplete` entries) is NOT a code failure. A `GAUNTLET_REVIEW_INCOMPLETE: <lane>[,
      <lane>]` line directly under `GAUNTLET: BLOCKED` means the review could NOT be completed: the
-     named lanes still faulted after 3 attempts, or the gauntlet pipeline itself faulted
+     named lanes still faulted after 2 attempts, or the gauntlet pipeline itself faulted
      (`pipeline`). The `debris` row is a single deterministic pass that is never retried:
      `debris` on this line means the lint produced no verdict (crashed, killed, its module
      unresolvable, wrote a malformed verdict, or the diff spec itself unusable); re-run the

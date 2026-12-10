@@ -330,6 +330,7 @@ nodes:
   implement:
     id: implement
     type: llm
+    prompt_cache_ttl: 1h
     description: Write code via fs tools. Bounded tool-call loop.
     skills_enabled: true
     enabled_skills:
@@ -659,6 +660,7 @@ nodes:
   self_review:
     id: self_review
     type: llm
+    prompt_cache_ttl: 1h
     description: Skill-driven self-review of the diff. Catches AI slop, dishonest naming, suppressed errors. Bounded to max_review_attempts.
     skills_enabled: true
     enabled_skills:

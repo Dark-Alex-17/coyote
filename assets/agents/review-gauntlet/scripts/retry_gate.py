@@ -42,7 +42,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 # 69600 (graph timeout) − 2 × 11400 (largest lane envelope) − 1200 (script stages)
 # = 45600; 600 s of slack below that.
 MAX_RETRY_ELAPSED_SECS = 45000
-MAX_ATTEMPTS = 3
+MAX_ATTEMPTS = 2
 
 # lane name -> (items key, results key)
 LANES = {

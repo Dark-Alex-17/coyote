@@ -93,9 +93,10 @@ variables:
 settings:
   max_loop_iterations: 10
   log_state_snapshots: true
-  # A faulted lane can be re-run by retry_gate for up to 3 passes, and each
+  # A faulted lane can be re-run by retry_gate for up to 2 passes, and each
   # pass's agent node retries up to max_attempts = 2 with a fresh per-attempt
-  # budget (src/graph/agent.rs retry_transient/bounded_attempt):
+  # budget (src/graph/agent.rs retry_transient/bounded_attempt). The timeout
+  # below still covers the older 3-pass envelope:
   # 3 passes × 2 attempts × 11400 (max lane timeout) = 68400, + 1200 margin
   # for the script stages (signals/debris lint/select/build/retry gate/verdict gate)
   # = 69600; the parse and select_lanes llm nodes carry no `timeout:` and

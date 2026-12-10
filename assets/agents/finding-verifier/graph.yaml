@@ -143,6 +143,7 @@ nodes:
   verify_one:
     id: verify_one
     type: llm
+    reasoning_effort: medium
     description: Verify ONE finding against the working tree — existence and behavior of the cited code, nothing else.
     instructions: |
       You verify a single code-review finding against the actual repository.

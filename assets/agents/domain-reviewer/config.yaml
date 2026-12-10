@@ -2,6 +2,7 @@ name: domain-reviewer
 description: Domain-slice review leader - reviews a group of related changed files as ONE coherent unit (cross-file-within-domain checks are first-class), delegating per-file depth to file-reviewer when the slice is large. Runs as a map branch of the code-reviewer graph with teammate messaging to the other domain leaders.
 version: 1.0.0
 
+reasoning_effort: medium
 auto_continue: true
 max_auto_continues: 20
 inject_todo_instructions: false

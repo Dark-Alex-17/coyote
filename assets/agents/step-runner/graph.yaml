@@ -413,6 +413,7 @@ nodes:
   edge_case_sweep:
     id: edge_case_sweep
     type: llm
+    prompt_cache_ttl: 1h
     description: |
       Post-implementation sweep: missed spots, edge cases, downstream plan
       implications. May annotate downstream plans' Edge cases sections
