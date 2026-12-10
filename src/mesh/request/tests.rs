@@ -5253,8 +5253,9 @@ pub(crate) mod network {
     }
 
     /// A fully trusted identity on another protocol version is refused with the version
-    /// refusal on every path, one the dispatcher has no route for included, before any
-    /// handler or the knock sink sees it: the check sits in the one place all paths pass.
+    /// refusal on every path the dispatcher routes, before any handler or the knock sink
+    /// sees it: the check sits in the one place all paths pass. A path it has no route for
+    /// is dropped before the version is read, so that request hears nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wrong_version_requests_are_refused_on_every_path_without_reaching_a_handler() {
         install_log_collector();
@@ -5266,7 +5267,7 @@ pub(crate) mod network {
         let link_id = *link.lock().await.id();
         let newer = MESH_PROTOCOL_VERSION + 1;
 
-        for path in KNOWN_PATHS.into_iter().chain(["/echo"]) {
+        for path in KNOWN_PATHS {
             let err = request_on_link(
                 &requester.transport,
                 &link,
@@ -5286,6 +5287,16 @@ pub(crate) mod network {
                 "{path}"
             );
         }
+        let err = request_on_link(
+            &requester.transport,
+            &link,
+            "/echo",
+            envelope_at(requester.origin, Some(newer)),
+            SHORT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, timed_out("/echo"));
 
         assert_eq!(recorder.seen_count(), 0, "no handler was entered");
         assert_eq!(gate.sink.count(), 0, "a version refusal is not a knock");

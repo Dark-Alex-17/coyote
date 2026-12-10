@@ -162,7 +162,7 @@ env_vectors/fetch-request-without-a-provider-reports-no-provider 83a17601a96e616
 env_vectors/garbage-envelope-is-version-refused-before-anything-else 83a17602a96e616d655f68617368a178a4626f6479c0
 env_vectors/garbage-knock-from-a-trusted-identity-is-version-refused 83a17602a96e616d655f68617368a178a4626f6479c0
 env_vectors/garbage-message-is-version-refused 83a17602a96e616d655f68617368a178a4626f6479c0
-env_vectors/garbage-on-an-unknown-path-is-version-refused 83a17602a96e616d655f68617368a178a4626f6479c0
+env_vectors/garbage-on-an-unknown-path-is-silent 83a17602a96e616d655f68617368a178a4626f6479c0
 env_vectors/garbage-status-request-is-version-refused 83a17602a96e616d655f68617368a178a4626f6479c0
 env_vectors/knock-claiming-another-destination-is-refused-and-knocks-with-intro 84a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479b064657374696e6174696f6e5f68617368d9206432643264326432643264326432643264326432643264326432643264326432
 env_vectors/knock-denied-the-destination-is-refused-no-access 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
@@ -245,11 +245,11 @@ env_vectors/status-request-without-a-provider-reports-no-provider 83a17601a96e61
 env_vectors/string-body-from-a-blocked-identity-is-silent a96e6f742061206d6170
 env_vectors/string-body-is-not-a-refusal-code a4626f6479
 env_vectors/string-body-status-request-is-refused-no-access a4626f6479
-env_vectors/unknown-path-denied-the-destination-is-refused-no-access 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
+env_vectors/unknown-path-denied-the-destination-is-silent 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
 env_vectors/unknown-path-from-a-trusted-identity-is-silent 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
-env_vectors/unknown-path-from-an-untrusted-identity-is-refused-and-knocks 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
+env_vectors/unknown-path-from-an-untrusted-identity-is-silent-and-files-no-knock 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
 env_vectors/unknown-path-trusted-for-the-destination-is-silent 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
-env_vectors/unknown-path-while-another-key-holds-the-instance-is-refused-no-access 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
+env_vectors/unknown-path-while-another-key-holds-the-instance-is-silent 83a17601a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479
 env_vectors/version-refusal-as-bare-string-is-malformed b3756e737570706f727465645f76657273696f6e
 env_vectors/version-refusal-as-nil-is-malformed c0
 env_vectors/version-refusal-as-refusal-code-byte-is-malformed ccf1
@@ -300,7 +300,7 @@ env_vectors/wrong-version-knock-denied-the-destination-is-version-refused 83a96e
 env_vectors/wrong-version-knock-from-a-blocked-identity-is-silent 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
 env_vectors/wrong-version-knock-from-an-unknown-identity-is-silent 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
 env_vectors/wrong-version-knock-from-an-untrusted-identity-is-version-refused 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
-env_vectors/wrong-version-on-an-unknown-path-is-version-refused 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
+env_vectors/wrong-version-on-an-unknown-path-from-a-trusted-identity-is-silent 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
 env_vectors/wrong-version-unknown-path-from-a-blocked-identity-is-silent 83a96e616d655f68617368c40a07070707070707070707a4626f6479a4626f6479a17602
 share_vectors/fetch-of-a-backslash-path-is-invalid-path-backslash 83a17601a470617468a9646f63735c612e6d64a969665f736861323536c0
 share_vectors/fetch-of-a-decomposed-path-is-invalid-path-nfc 83a17601a470617468a963616665cc812e6d64a969665f736861323536c0

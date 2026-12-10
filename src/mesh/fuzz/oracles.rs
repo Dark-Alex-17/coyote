@@ -924,6 +924,23 @@ fn check_tier(
         .block_on(RequestHandler::handle(&fx.dispatcher, request));
     let handled = fx.handler.0.load(Ordering::SeqCst) - handled_before;
     let knocks = std::mem::take(&mut *fx.knocks.0.lock().unwrap());
+    let Some(path) = KNOWN_PATHS
+        .into_iter()
+        .find(|path| PathHash::of(path) == path_hash)
+    else {
+        ensure(matches!(reply, Reply::Silent), || {
+            format!(
+                "an unregistered path is dropped in silence before anything else is judged, got {}",
+                describe_reply(&reply)
+            )
+        })?;
+        ensure(handled == 0, || {
+            "an unregistered path never reaches a handler".to_string()
+        })?;
+        return ensure(knocks.is_empty(), || {
+            "an unregistered path files no knock".to_string()
+        });
+    };
     let (Some(identity), false) = (tier.identity, tier.gate == Gate::Silent) else {
         ensure(matches!(reply, Reply::Silent), || {
             format!(
@@ -1045,21 +1062,6 @@ fn check_tier(
                     ensure(knocks.is_empty(), || {
                         "an allowed request files no knock".to_string()
                     })?;
-                    let Some(path) = KNOWN_PATHS
-                        .into_iter()
-                        .find(|path| PathHash::of(path) == path_hash)
-                    else {
-                        ensure(handled == 0, || {
-                            "(c) only /status has a provider here; no other path may run it"
-                                .to_string()
-                        })?;
-                        return ensure(matches!(reply, Reply::Silent), || {
-                            format!(
-                                "a path the dispatcher has no route for is dropped in silence, got {}",
-                                describe_reply(&reply)
-                            )
-                        });
-                    };
                     let Reply::Value(value) = &reply else {
                         return Err(format!(
                             "an allowed request is answered with a value, got {}",

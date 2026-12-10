@@ -759,8 +759,8 @@ mod tests {
     }
 
     /// Every path the destination registers is seeded as a route, so a request for a path
-    /// with no route can only come from a registration the dispatcher never heard of. It
-    /// is served nothing and logged by hash, with the rule that admitted the peer.
+    /// with no route is one the node does not register. It is served nothing and logged by
+    /// hash before the peer is judged.
     #[tokio::test]
     async fn a_trusted_request_for_a_path_without_a_route_is_dropped_silently() {
         install_log_collector();
@@ -789,7 +789,7 @@ mod tests {
 
         assert!(matches!(reply, Reply::Silent));
         let line = format!(
-            "Mesh request {request_id} for hash {path_hash} from {} on link {}: dropped: no route for a registered path (IdentityTrusted)",
+            "Mesh request {request_id} for hash {path_hash} from {} on link {}: dropped: no route",
             short(&identity_hex),
             link_id.to_hex_string()
         );
@@ -797,6 +797,118 @@ mod tests {
             debug_snapshot().contains(&line),
             "the no-route drop must be logged: {line:?}"
         );
+    }
+
+    #[derive(Default)]
+    struct CountedKnocks(Mutex<usize>);
+
+    impl KnockSink for CountedKnocks {
+        fn knock(&self, _: KnockEvent) {
+            *self.0.lock().unwrap() += 1;
+        }
+    }
+
+    /// The envelope a fully trusted peer would send at a version this node does not speak.
+    fn envelope_at_version(origin: [u8; NAME_HASH_LEN], version: u64) -> Value {
+        Value::Map(vec![
+            (Value::from("v"), Value::from(version)),
+            (Value::from("name_hash"), Value::Binary(origin.to_vec())),
+            (Value::from("body"), Value::Nil),
+        ])
+    }
+
+    /// A path the node does not register is dropped before the envelope is read, so a
+    /// trusted peer naming a version this node does not speak hears no version refusal on
+    /// it, and nothing knocks.
+    #[tokio::test]
+    async fn a_wrong_version_on_an_unregistered_path_from_a_trusted_identity_is_silent() {
+        const ORIGIN: [u8; NAME_HASH_LEN] = [12; NAME_HASH_LEN];
+        let identity = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let (store, _tmp) = TrustList::default()
+            .identity(&identity.address_hash.to_hex_string(), true)
+            .open("dispatch-unregistered-version");
+        let knocks = Arc::new(CountedKnocks::default());
+        let dispatcher = Dispatcher::new(store, knocks.clone());
+
+        let reply = RequestHandler::handle(
+            &dispatcher,
+            InboundRequest {
+                link_id: LinkId::new_from_rand(OsRng),
+                identity: Some(identity),
+                request_id: RequestId::from([12u8; 16]),
+                path_hash: PathHash::of("/shares"),
+                data: envelope_at_version(ORIGIN, 2),
+            },
+        )
+        .await;
+
+        assert!(matches!(reply, Reply::Silent));
+        assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
+    }
+
+    /// An unregistered path is silent whatever the requester's standing and whatever its
+    /// envelope holds: no refusal of any kind, no knock, no handler and no observer.
+    #[tokio::test]
+    async fn an_unregistered_path_is_silent_for_every_standing_and_envelope() {
+        const ORIGIN: [u8; NAME_HASH_LEN] = [13; NAME_HASH_LEN];
+        let trusted = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let known = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let denied = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let blocked = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let stranger = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let denied_destination = destination_address(&ORIGIN, &denied.address_hash);
+        let (store, _tmp) = TrustList::default()
+            .identity(&trusted.address_hash.to_hex_string(), true)
+            .identity(&known.address_hash.to_hex_string(), false)
+            .identity(&denied.address_hash.to_hex_string(), true)
+            .deny(&denied_destination.to_hex_string())
+            .block(&blocked.address_hash.to_hex_string())
+            .open("dispatch-unregistered-matrix");
+        let knocks = Arc::new(CountedKnocks::default());
+        let dispatcher = Dispatcher::new(store, knocks.clone());
+        let seen = Arc::new(SeenAllowed::default());
+        assert!(dispatcher.set_observer(seen.clone()));
+        let recorder = Arc::new(Recorder::default());
+        dispatcher.register(STATUS_PATH, recorder.clone()).unwrap();
+
+        let standings = [
+            ("trusted", Some(trusted)),
+            ("known", Some(known)),
+            ("denied", Some(denied)),
+            ("blocked", Some(blocked)),
+            ("stranger", Some(stranger)),
+            ("anonymous", None),
+        ];
+        let envelopes = [
+            (
+                "valid",
+                Envelope::new(OriginName(ORIGIN), Value::Nil).into_value(),
+            ),
+            ("wrong version", envelope_at_version(ORIGIN, 2)),
+            ("malformed", Value::from("not a map")),
+        ];
+        for (standing, identity) in standings {
+            for (envelope, data) in &envelopes {
+                let reply = RequestHandler::handle(
+                    &dispatcher,
+                    InboundRequest {
+                        link_id: LinkId::new_from_rand(OsRng),
+                        identity,
+                        request_id: RequestId::from([13u8; 16]),
+                        path_hash: PathHash::of("/shares"),
+                        data: data.clone(),
+                    },
+                )
+                .await;
+                assert!(
+                    matches!(reply, Reply::Silent),
+                    "{standing} requester, {envelope} envelope"
+                );
+            }
+        }
+        assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
+        assert!(seen.0.lock().unwrap().is_empty(), "nothing is shown to the observer");
+        assert!(recorder.0.lock().unwrap().is_none());
     }
 
     #[derive(Default)]
