@@ -79,7 +79,8 @@ fn header_at(buf: &[u8], at: usize) -> Option<Header> {
         0xdd => Header::nested(5, len(4)?),
         0xde => Header::nested(3, len(2)?.checked_mul(2)?),
         0xdf => Header::nested(5, len(4)?.checked_mul(2)?),
-        0xc1 => return None,
+        // `rmpv` reads the reserved marker as a one-byte nil.
+        0xc1 => Header::scalar(1),
     })
 }
 
@@ -218,6 +219,7 @@ pub(crate) fn is_nil(raw: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::wire::MapReader;
     use rmpv::Value;
 
     fn packed(value: &Value) -> Vec<u8> {
@@ -302,7 +304,6 @@ mod tests {
     fn truncated_reserved_and_oversized_headers_read_as_none() {
         for bytes in [
             vec![],
-            vec![0xc1],
             vec![0xcd, 1],
             vec![0xd9],
             vec![0xa3, b'a', b'b'],
@@ -413,5 +414,224 @@ mod tests {
         assert!(!is_nil(items[2]));
         assert_eq!(array_items(&packed(&Value::Map(vec![])), 8), None);
         assert_eq!(array_items(&[0x92, 0xc0], 8), None);
+    }
+
+    #[test]
+    fn every_marker_has_the_layout_rmpv_reads() {
+        for marker in 0u8..=0xff {
+            let mut bytes = vec![marker];
+            bytes.extend([0; 40]);
+            let mut rest = &bytes[..];
+            rmpv::decode::read_value(&mut rest).unwrap();
+            let consumed = bytes.len() - rest.len();
+            assert_eq!(value_end(&bytes, 0), Some(consumed), "{marker:#04x}");
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            usize::try_from(self.next() % u64::try_from(n).unwrap()).unwrap()
+        }
+    }
+
+    const STR_KEYS: [&str; 4] = ["a", "b", "fields", "parts"];
+    const UINT_KEYS: [u64; 2] = [0xfb, 0xfc];
+
+    fn random_key(rng: &mut Rng) -> Value {
+        match rng.below(4) {
+            0 => Value::from(UINT_KEYS[rng.below(2)]),
+            1 => Value::Binary(b"a".to_vec()),
+            _ => Value::from(STR_KEYS[rng.below(4)]),
+        }
+    }
+
+    fn random_value(rng: &mut Rng, depth: usize) -> Value {
+        let pick = if depth == 0 {
+            rng.below(6)
+        } else {
+            rng.below(8)
+        };
+        match pick {
+            0 => Value::Nil,
+            1 => Value::from(rng.next() >> rng.below(64)),
+            2 => Value::from(-i64::try_from(rng.next() >> (1 + rng.below(63))).unwrap() - 1),
+            3 => Value::from("s".repeat([0, 5, 31, 32, 300][rng.below(5)])),
+            4 => Value::Binary(vec![7; [0, 3, 300][rng.below(3)]]),
+            5 => Value::F64(1.5),
+            6 => Value::Array(
+                (0..rng.below(12))
+                    .map(|_| random_value(rng, depth - 1))
+                    .collect(),
+            ),
+            _ => Value::Map(
+                (0..rng.below(8))
+                    .map(|_| (random_key(rng), random_value(rng, depth - 1)))
+                    .collect(),
+            ),
+        }
+    }
+
+    /// Writes the low `width` bytes of `n` after `marker`, the header form the rng picked
+    /// from `forms`: every `(marker, width)` able to hold `n`, width 0 for a fix form whose
+    /// marker already carries it.
+    fn any_form(out: &mut Vec<u8>, rng: &mut Rng, n: u64, forms: &[(u8, usize)]) {
+        let (marker, width) = forms[rng.below(forms.len())];
+        out.push(marker);
+        out.extend(&n.to_be_bytes()[8 - width..]);
+    }
+
+    fn length_forms(n: usize, fix: Option<u8>, wide: &[(u8, usize)]) -> Vec<(u8, usize)> {
+        let fits = |&&(_, width): &&(u8, usize)| width >= 4 || n < 1 << (8 * width);
+        fix.map(|marker| (marker, 0))
+            .into_iter()
+            .chain(wide.iter().filter(fits).copied())
+            .collect()
+    }
+
+    fn int_forms(value: i128) -> Vec<(u8, usize)> {
+        let unsigned = [(0xcc, 1), (0xcd, 2), (0xce, 4), (0xcf, 8)];
+        let signed = [(0xd0, 1), (0xd1, 2), (0xd2, 4), (0xd3, 8)];
+        let mut forms = Vec::new();
+        if (-32..=127).contains(&value) {
+            forms.push((value as u8, 0));
+        }
+        for (marker, width) in unsigned {
+            if (0..1i128 << (8 * width)).contains(&value) {
+                forms.push((marker, width));
+            }
+        }
+        for (marker, width) in signed {
+            let half = 1i128 << (8 * width - 1);
+            if (-half..half).contains(&value) {
+                forms.push((marker, width));
+            }
+        }
+        forms
+    }
+
+    /// `value` with every int, length and count header in a form the rng picks among those
+    /// able to hold it, so most values come out non-minimal.
+    fn write_any_width(out: &mut Vec<u8>, rng: &mut Rng, value: &Value) {
+        let fix = |base: u8, n: usize, below: usize| (n < below).then_some(base | n as u8);
+        match value {
+            Value::Integer(int) => {
+                let n = int
+                    .as_u64()
+                    .map(i128::from)
+                    .or(int.as_i64().map(i128::from))
+                    .unwrap();
+                any_form(out, rng, n as u64, &int_forms(n));
+            }
+            Value::String(text) => {
+                let bytes = text.as_bytes();
+                let wide = [(0xd9, 1), (0xda, 2), (0xdb, 4)];
+                let forms = length_forms(bytes.len(), fix(0xa0, bytes.len(), 32), &wide);
+                any_form(out, rng, bytes.len() as u64, &forms);
+                out.extend(bytes);
+            }
+            Value::Binary(bytes) => {
+                let forms = length_forms(bytes.len(), None, &[(0xc4, 1), (0xc5, 2), (0xc6, 4)]);
+                any_form(out, rng, bytes.len() as u64, &forms);
+                out.extend(bytes);
+            }
+            Value::Array(items) => {
+                let forms = length_forms(
+                    items.len(),
+                    fix(0x90, items.len(), 16),
+                    &[(0xdc, 2), (0xdd, 4)],
+                );
+                any_form(out, rng, items.len() as u64, &forms);
+                for item in items {
+                    write_any_width(out, rng, item);
+                }
+            }
+            Value::Map(entries) => {
+                let forms = length_forms(
+                    entries.len(),
+                    fix(0x80, entries.len(), 16),
+                    &[(0xde, 2), (0xdf, 4)],
+                );
+                any_form(out, rng, entries.len() as u64, &forms);
+                for (key, value) in entries {
+                    write_any_width(out, rng, key);
+                    write_any_width(out, rng, value);
+                }
+            }
+            _ => rmpv::encode::write_value(out, value).unwrap(),
+        }
+    }
+
+    fn decoded(raw: &[u8]) -> Value {
+        rmpv::decode::read_value(&mut &raw[..]).unwrap()
+    }
+
+    /// The walk over `raw` finds every extent where the decoder put the value: a map's
+    /// keys as `MapReader` and `decode_typed` pick them, an array's elements in order.
+    fn assert_walk_lines_up(raw: &[u8], value: &Value) {
+        assert_eq!(value_end(raw, 0), Some(raw.len()), "{raw:02x?}");
+        match value {
+            Value::Map(entries) => {
+                let pairs: Vec<_> = map_pairs(raw).unwrap().collect();
+                assert_eq!(pairs.len(), entries.len());
+                for dupes in [Dupes::FirstWins, Dupes::LastWins] {
+                    let reader = MapReader::new(entries, dupes);
+                    for key in STR_KEYS {
+                        assert_eq!(
+                            map_get(raw, key, dupes).map(decoded).as_ref(),
+                            reader.raw_or_nil(key),
+                            "{key} in {raw:02x?}"
+                        );
+                    }
+                }
+                for key in UINT_KEYS {
+                    let first = entries.iter().find(|(name, _)| name.as_u64() == Some(key));
+                    assert_eq!(
+                        map_get_uint(raw, key).map(decoded).as_ref(),
+                        first.map(|(_, value)| value),
+                        "{key} in {raw:02x?}"
+                    );
+                }
+                for ((raw_key, raw_value), (key, value)) in pairs.into_iter().zip(entries) {
+                    assert_walk_lines_up(raw_key, key);
+                    assert_walk_lines_up(raw_value, value);
+                }
+            }
+            Value::Array(items) => {
+                let raw_items = array_items(raw, usize::MAX).unwrap();
+                assert_eq!(raw_items.len(), items.len());
+                assert_eq!(
+                    array_items(raw, 3).unwrap(),
+                    raw_items[..items.len().min(3)]
+                );
+                for (raw_item, item) in raw_items.into_iter().zip(items) {
+                    assert_walk_lines_up(raw_item, item);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Whatever widths the sender chose, bytes `rmpv` decoded line up with the walk, so the
+    /// caps never need a re-encoding of a value that was received.
+    #[test]
+    fn the_walk_lines_up_with_whatever_rmpv_decoded_from_any_encoding() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..3_000 {
+            let value = random_value(&mut rng, 4);
+            let mut raw = Vec::new();
+            write_any_width(&mut raw, &mut rng, &value);
+            let read = decoded(&raw);
+            assert_eq!(read, value);
+            assert_walk_lines_up(&raw, &read);
+        }
     }
 }

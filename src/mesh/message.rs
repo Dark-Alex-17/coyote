@@ -825,8 +825,9 @@ fn encoded(value: &Value) -> Vec<u8> {
     packed
 }
 
-/// The extent a walk found, or `value` encoded again where the walk could not line up
-/// with what was decoded, so a cap is never judged on nothing.
+/// The extent a walk found, or `value` encoded once where there were no received bytes to
+/// walk: a message built in memory rather than read off the wire. Over bytes the decoder
+/// read the walk always finds the extent, so a received element is never re-encoded.
 fn found_or_encoded(found: Option<&[u8]>, value: impl FnOnce() -> Value) -> Cow<'_, [u8]> {
     found.map_or_else(|| Cow::Owned(encoded(&value())), Cow::Borrowed)
 }
