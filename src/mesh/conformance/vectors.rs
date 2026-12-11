@@ -8614,10 +8614,10 @@ fn fields_at_cap() -> serde_json::Value {
 }
 
 /// The bytes of a second inline file that bring a full default-cap file's to exactly
-/// `MAX_INLINE_FILE_TOTAL` with both bin headers counted: a bin32 header on the first, a
-/// bin16 on the second.
+/// `MAX_INLINE_FILE_TOTAL`. Only payloads count toward the total; the bin headers count
+/// toward `MAX_PARTS_BYTES`.
 fn inline_rest() -> usize {
-    usize::try_from(MAX_INLINE_FILE_TOTAL - DEFAULT_INLINE_MAX_BYTES).unwrap() - 5 - 3
+    usize::try_from(MAX_INLINE_FILE_TOTAL - DEFAULT_INLINE_MAX_BYTES).unwrap()
 }
 
 /// Eight parts whose encoding lands exactly on `MAX_PARTS_BYTES`: two inline files filling
@@ -9512,6 +9512,25 @@ fn part_vectors() -> Vec<Vector> {
                 )
             }),
         ),
+        row(
+            "a-single-inline-file-of-98304-bytes-fits-the-total",
+            Kind::Boundary,
+            Case::Custom(|| {
+                let limits = PartLimits {
+                    inline_max_bytes: MAX_INLINE_FILE_TOTAL,
+                };
+                let whole = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap();
+                let tmp = TempDir::new("conformance-inline-total-single");
+                let parts = vec![inline_file("a.bin", vec![1; whole])];
+                let kept = staged(parts.clone(), &limits, &tmp);
+                same("kept under its bin32 header", kept.parts.len(), 1)?;
+                same("dropped", kept.dropped_parts, 0)?;
+                ensure(
+                    send_parts(parts, &limits).is_ok(),
+                    "the sender refused a single file exactly at the total",
+                )
+            }),
+        ),
         message(
             "reference-part-ref-as-string-is-dropped-and-counted",
             Kind::Invalid,
@@ -10112,22 +10131,15 @@ fn data_part_bytes(data: Vec<u8>) -> Vec<u8> {
     ])
 }
 
-/// An inline file element whose `bytes` value, header included, is `extent` bytes long:
-/// behind a bin32 header when `non_minimal`, else the shortest header that fits.
-fn inline_file_bytes(name: &str, extent: usize, non_minimal: bool) -> Vec<u8> {
-    let header = match (non_minimal, extent) {
-        (true, _) => 5,
-        (false, ..=257) => 2,
-        (false, ..=65_538) => 3,
-        (false, _) => 5,
-    };
-    let bytes = vec![0x5a; extent - header];
+/// An inline file element carrying `len` bytes: behind a bin32 header when `non_minimal`,
+/// else the shortest header that fits.
+fn inline_file_bytes(name: &str, len: usize, non_minimal: bool) -> Vec<u8> {
+    let bytes = vec![0x5a; len];
     let value = if non_minimal {
         bin32(&bytes)
     } else {
         packed(&Value::Binary(bytes.clone()))
     };
-    assert_eq!(value.len(), extent);
     raw_map(vec![
         (key("type"), packed(&Value::from("file"))),
         (key("name"), packed(&Value::from(name))),
@@ -10140,31 +10152,42 @@ fn inline_file_bytes(name: &str, extent: usize, non_minimal: bool) -> Vec<u8> {
     ])
 }
 
-/// Two inline files whose `bytes` values, headers included, total `total`: the first a
-/// full default-cap file behind its bin32 header, the second the rest.
+/// Two inline file elements whose payloads total `total`: a full default-cap file, then
+/// the rest.
 fn inline_files_totalling(total: usize, non_minimal: bool) -> Vec<u8> {
-    let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap() + 5;
-    let mut parts = vec![0x92];
-    parts.extend(inline_file_bytes("a.bin", large, non_minimal));
-    parts.extend(inline_file_bytes("b.bin", total - large, non_minimal));
-    parts
+    let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
+    let mut files = inline_file_bytes("a.bin", large, non_minimal);
+    files.extend(inline_file_bytes("b.bin", total - large, non_minimal));
+    files
+}
+
+fn text_part_bytes(text: &str, non_minimal: bool) -> Vec<u8> {
+    let type_key = if non_minimal {
+        str8("type")
+    } else {
+        key("type")
+    };
+    raw_map(vec![
+        (type_key, packed(&Value::from("text"))),
+        (key("text"), packed(&Value::from(text))),
+    ])
+}
+
+/// A text part element exactly `len` bytes long, in four-byte characters and as many
+/// ASCII ones as it takes to land on the byte.
+fn text_part_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let pad = len - (text_part_bytes(&text(1_000), non_minimal).len() - 1_000);
+    let text = format!("{}{}", "\u{10000}".repeat(pad / 4), text(pad % 4));
+    assert!(text.chars().count() <= PEER_CONTENT_MAX_CHARS);
+    let element = text_part_bytes(&text, non_minimal);
+    assert_eq!(element.len(), len, "a str16 header from 256 bytes up");
+    element
 }
 
 /// Seven text parts whose `parts` array is `len` bytes as sent: six at the character cap
 /// in four-byte characters, the seventh padded to fit. When `non_minimal`, the array
 /// header is an array16 and every `type` key sits behind a str8 header.
 fn text_parts_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
-    let element = |text: &str| {
-        let type_key = if non_minimal {
-            str8("type")
-        } else {
-            key("type")
-        };
-        raw_map(vec![
-            (type_key, packed(&Value::from("text"))),
-            (key("text"), packed(&Value::from(text))),
-        ])
-    };
     let mut array = if non_minimal {
         vec![0xdc, 0, 7]
     } else {
@@ -10172,13 +10195,9 @@ fn text_parts_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
     };
     let full = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
     for _ in 0..6 {
-        array.extend(element(&full));
+        array.extend(text_part_bytes(&full, non_minimal));
     }
-    let pad = len - array.len() - (element(&text(1_000)).len() - 1_000);
-    let last = format!("{}{}", "\u{10000}".repeat(pad / 4), text(pad % 4));
-    assert!(last.chars().count() <= PEER_CONTENT_MAX_CHARS);
-    array.extend(element(&last));
-    assert_eq!(array.len(), len, "a str16 header from 256 bytes up");
+    array.extend(text_part_of_len(len - array.len(), non_minimal));
     array
 }
 
@@ -10310,8 +10329,25 @@ fn data_part_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
     ("parts", array)
 }
 
-fn inline_total_of(total: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
-    ("parts", inline_files_totalling(total, non_minimal))
+fn inline_total_of(total: usize) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x92];
+    array.extend(inline_files_totalling(total, false));
+    ("parts", array)
+}
+
+/// A `parts` array `len` bytes long as sent: two inline files behind bin32 headers whose
+/// payloads fill the inline total exactly, then a text part padded to fit. The bin16 a
+/// minimal encoder would give the second file costs two bytes more as a bin32, and those
+/// bytes count toward `MAX_PARTS_BYTES`, never toward the inline total, so the files
+/// stay and only the array cap can shed a part.
+fn bin32_inline_parts_of(len: usize) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x93];
+    array.extend(inline_files_totalling(
+        usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap(),
+        true,
+    ));
+    array.extend(text_part_of_len(len - array.len(), false));
+    ("parts", array)
 }
 
 fn parts_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
@@ -10423,52 +10459,52 @@ fn received_cap_vectors() -> Vec<Vector> {
             parts_kept(0, 1),
         ),
         received_body(
-            "body-inline-bytes-with-headers-at-98304-are-kept",
+            "body-inline-payloads-at-98304-are-kept",
             Kind::Boundary,
-            inline_total_of(inline, false),
+            inline_total_of(inline),
             parts_kept(2, 0),
         ),
         received_body(
-            "body-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+            "body-inline-payloads-one-byte-over-98304-drop-the-overflowing-file",
             Kind::Invalid,
-            inline_total_of(inline + 1, false),
+            inline_total_of(inline + 1),
             parts_kept(1, 1),
         ),
         received_body(
-            "body-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+            "body-parts-array-with-bin32-inline-headers-at-106496-received-bytes-is-kept",
             Kind::Boundary,
-            inline_total_of(inline, true),
-            parts_kept(2, 0),
+            bin32_inline_parts_of(parts),
+            parts_kept(3, 0),
         ),
         on_reencoded_link(received_body(
-            "body-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+            "body-parts-array-with-bin32-inline-headers-one-byte-over-106496-received-bytes-sheds-the-last-part",
             Kind::Invalid,
-            inline_total_of(inline + 1, true),
-            parts_kept(1, 1),
+            bin32_inline_parts_of(parts + 1),
+            parts_kept(2, 1),
         )),
         received_peer(
-            "lxmf-peer-inline-bytes-with-headers-at-98304-are-kept",
+            "lxmf-peer-inline-payloads-at-98304-are-kept",
             Kind::Boundary,
-            inline_total_of(inline, false),
+            inline_total_of(inline),
             parts_kept(2, 0),
         ),
         received_peer(
-            "lxmf-peer-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+            "lxmf-peer-inline-payloads-one-byte-over-98304-drop-the-overflowing-file",
             Kind::Invalid,
-            inline_total_of(inline + 1, false),
+            inline_total_of(inline + 1),
             parts_kept(1, 1),
         ),
         received_peer(
-            "lxmf-peer-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+            "lxmf-peer-parts-array-with-bin32-inline-headers-at-106496-received-bytes-is-kept",
             Kind::Boundary,
-            inline_total_of(inline, true),
-            parts_kept(2, 0),
+            bin32_inline_parts_of(parts),
+            parts_kept(3, 0),
         ),
         received_peer(
-            "lxmf-peer-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+            "lxmf-peer-parts-array-with-bin32-inline-headers-one-byte-over-106496-received-bytes-sheds-the-last-part",
             Kind::Invalid,
-            inline_total_of(inline + 1, true),
-            parts_kept(1, 1),
+            bin32_inline_parts_of(parts + 1),
+            parts_kept(2, 1),
         ),
         received_body(
             "body-parts-array-at-106496-received-bytes-is-kept",

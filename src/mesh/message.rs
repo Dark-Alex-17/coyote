@@ -11381,9 +11381,8 @@ mod tests {
         assert_eq!(packed_len(&rmpv_from_json(&fields)), PEER_FIELDS_MAX_BYTES);
         let name = "n".repeat(1_024);
         let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-        // The inline total counts each file's bin header: a bin32 on the large file, a
-        // bin16 on the small one.
-        let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - (large + 5) - 3;
+        // The inline total counts payloads only; the bin headers count toward the parts cap.
+        let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
         let fixed = vec![
             inline_file(&name, vec![0xAB; large]),
             inline_file(&name, vec![0xCD; small]),
@@ -11605,7 +11604,7 @@ mod tests {
         assert_eq!(emitted.fields, 1 + 2 + 3 + 300 + 2 + 5);
         assert_eq!(emitted.parts.header, 1);
         assert_eq!(emitted.parts.sizes[1].data, 1 + 2 + 1 + 2 + 3 + 300);
-        assert_eq!(emitted.parts.sizes[2].inline, 2 + 200);
+        assert_eq!(emitted.parts.sizes[2].inline, 200);
         assert_eq!(emitted.parts.sizes[0].data, 0);
         assert_eq!(emitted.parts.sizes[3].inline, 0);
 
