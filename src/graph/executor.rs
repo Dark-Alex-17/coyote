@@ -1,4 +1,5 @@
 use super::agent::{AgentExecutionOutcome, AgentNodeExecutor};
+use super::join_barrier::ForwardReach;
 use super::llm::{LlmExecutionOutcome, LlmNodeExecutor};
 use super::logging::{
     GraphLogger, narrate_node_complete, narrate_node_failed, node_type_label, route_suffix,
@@ -179,6 +180,10 @@ impl GraphExecutor {
         };
 
         let mut frontier: HashSet<String> = HashSet::from([graph.start.clone()]);
+        let reach = ForwardReach::new(&graph);
+        // Nodes some pending branch can still route to: they wait so they
+        // run once, after every such branch has written its state.
+        let mut held: HashSet<String> = HashSet::new();
         let mut trace: Vec<TraceStep> = Vec::new();
         logger.graph_start(&graph.start, graph.nodes.len());
 
@@ -540,10 +545,20 @@ impl GraphExecutor {
                 });
             }
 
-            if in_super_step {
-                logger.super_step_end(&sorted_frontier(&next_frontier));
+            next_frontier.extend(held.drain());
+            let (runnable, waiting) = reach.hold_back(next_frontier);
+            if !waiting.is_empty() {
+                debug!(
+                    "[graph:{}] holding {:?} until no pending branch can reach them",
+                    graph.name,
+                    sorted_frontier(&waiting)
+                );
             }
-            frontier = next_frontier;
+            if in_super_step {
+                logger.super_step_end(&sorted_frontier(&runnable));
+            }
+            frontier = runnable;
+            held = waiting;
         }
     }
 }
@@ -1902,6 +1917,444 @@ nodes:
         assert!(result.contains("a broke"), "{result}");
         assert!(result.contains("script 'b' failed"), "{result}");
         assert!(result.contains("b broke"), "{result}");
+    }
+
+    async fn run_with_trace(ws: &TestWorkspace, yaml: &str) -> GraphRunResult {
+        let graph: Graph = serde_yaml::from_str(yaml).unwrap();
+        let mut ctx = make_ctx();
+        GraphExecutor::new(graph, &ws.dir)
+            .execute_with_trace(&mut ctx, create_abort_signal())
+            .await
+            .unwrap_or_else(|e| panic!("executor failed: {e:#}"))
+    }
+
+    fn runs_of(result: &GraphRunResult, id: &str) -> usize {
+        result.trace.iter().filter(|s| s.node_id == id).count()
+    }
+
+    fn output_json(result: &GraphRunResult) -> Value {
+        serde_json::from_str(&result.output)
+            .unwrap_or_else(|_| panic!("expected JSON output, got: {}", result.output))
+    }
+
+    fn trace_position(result: &GraphRunResult, id: &str) -> usize {
+        result
+            .trace
+            .iter()
+            .position(|s| s.node_id == id)
+            .unwrap_or_else(|| panic!("'{id}' never ran: {:?}", result.trace))
+    }
+
+    const FALLBACK_JOIN_GRAPH: &str = r#"
+name: fallback_join_test
+start: fork
+nodes:
+  fork:
+    type: script
+    script: fork.sh
+    next: [a, b]
+  a:
+    type: script
+    script: a.sh
+    state_updates: {}
+    next: join
+  b:
+    type: script
+    script: b.sh
+    state_updates: {}
+    fallback: b_fault
+    next: join
+  b_fault:
+    type: script
+    script: b_fault.sh
+    next: join
+  join:
+    type: script
+    script: join.py
+    next: after
+  after:
+    type: script
+    script: after.py
+    next: done
+  done:
+    type: end
+    output: "{{findings}}"
+"#;
+
+    fn fallback_join_workspace(b_script: &str) -> TestWorkspace {
+        let ws = TestWorkspace::new();
+        ws.write_script("fork.sh", "#!/bin/bash\necho '{}'\n");
+        ws.write_script("a.sh", "#!/bin/bash\necho '{\"a_out\": \"from-a\"}'\n");
+        ws.write_script("b.sh", b_script);
+        ws.write_script(
+            "b_fault.sh",
+            "#!/bin/bash\necho '{\"b_out\": \"from-b-fault\"}'\n",
+        );
+        ws.write_script(
+            "join.py",
+            r#"#!/usr/bin/env python3
+import os, json
+state = json.loads(os.environ.get("GRAPH_STATE", "{}"))
+print(json.dumps({"findings": [state["a_out"], state["b_out"]]}))
+"#,
+        );
+        ws.write_script(
+            "after.py",
+            r#"#!/usr/bin/env python3
+import os, json
+state = json.loads(os.environ.get("GRAPH_STATE", "{}"))
+print(json.dumps({"findings": state["findings"] + ["after"]}))
+"#,
+        );
+        ws
+    }
+
+    #[tokio::test]
+    async fn join_waits_for_a_branch_that_took_its_fallback() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let ws = fallback_join_workspace("#!/bin/bash\nexit 1\n");
+        let result = run_with_trace(&ws, FALLBACK_JOIN_GRAPH).await;
+
+        assert_eq!(
+            output_json(&result),
+            serde_json::json!(["from-a", "from-b-fault", "after"])
+        );
+        assert_eq!(runs_of(&result, "join"), 1, "{:?}", result.trace);
+        assert_eq!(runs_of(&result, "after"), 1, "{:?}", result.trace);
+        assert!(trace_position(&result, "b_fault") < trace_position(&result, "join"));
+    }
+
+    #[tokio::test]
+    async fn join_runs_once_when_no_branch_falls_back() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let ws = fallback_join_workspace("#!/bin/bash\necho '{\"b_out\": \"from-b\"}'\n");
+        let result = run_with_trace(&ws, FALLBACK_JOIN_GRAPH).await;
+
+        assert_eq!(
+            output_json(&result),
+            serde_json::json!(["from-a", "from-b", "after"])
+        );
+        assert_eq!(runs_of(&result, "join"), 1, "{:?}", result.trace);
+        assert_eq!(runs_of(&result, "b_fault"), 0, "{:?}", result.trace);
+    }
+
+    #[tokio::test]
+    async fn join_of_three_uneven_branches_runs_once_after_the_longest() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let ws = TestWorkspace::new();
+        ws.write_script("noop.sh", "#!/bin/bash\necho '{}'\n");
+        let yaml = r#"
+name: three_branch_join_test
+start: fork
+nodes:
+  fork:
+    type: script
+    script: noop.sh
+    next: [a, b1, c1]
+  a:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: join
+  b1:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: b2
+  b2:
+    type: script
+    script: noop.sh
+    next: join
+  c1:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: c2
+  c2:
+    type: script
+    script: noop.sh
+    next: c3
+  c3:
+    type: script
+    script: noop.sh
+    next: join
+  join:
+    type: script
+    script: noop.sh
+    next: done
+  done:
+    type: end
+    output: ok
+"#;
+        let result = run_with_trace(&ws, yaml).await;
+
+        let order: Vec<&str> = result.trace.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["fork", "a", "b1", "c1", "b2", "c2", "c3", "join", "done"]
+        );
+        let join = &result.trace[trace_position(&result, "join")];
+        assert_eq!(join.visit, 1);
+    }
+
+    /// `b2` declares `join` as its static target but routes elsewhere at run
+    /// time. `a` reaches `join` while `b2` is still pending, so `join` is
+    /// held for a step and released once `b2` has gone.
+    const ROUTE_AWAY_GRAPH: &str = r#"
+name: route_away_test
+start: fork
+nodes:
+  fork:
+    type: script
+    script: noop.sh
+    next: [a, b1]
+  a:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: join
+  b1:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: b2
+  b2:
+    type: script
+    script: route.sh
+    next: join
+  side:
+    type: script
+    script: noop.sh
+    next: done
+  stop:
+    type: end
+    output: stopped
+  join:
+    type: script
+    script: noop.sh
+    next: done
+  done:
+    type: end
+    output: joined
+"#;
+
+    fn route_away_workspace(route_to: &str) -> TestWorkspace {
+        let ws = TestWorkspace::new();
+        ws.write_script("noop.sh", "#!/bin/bash\necho '{}'\n");
+        ws.write_script(
+            "route.sh",
+            &format!("#!/bin/bash\necho '{{\"_next\": \"{route_to}\"}}'\n"),
+        );
+        ws
+    }
+
+    #[tokio::test]
+    async fn branch_routing_away_from_the_join_releases_it() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let ws = route_away_workspace("side");
+        let result = run_with_trace(&ws, ROUTE_AWAY_GRAPH).await;
+
+        assert_eq!(result.output, "joined");
+        let order: Vec<&str> = result.trace.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(order, vec!["fork", "a", "b1", "b2", "join", "side", "done"]);
+    }
+
+    #[tokio::test]
+    async fn branch_ending_after_the_join_is_held_ends_the_run() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let ws = route_away_workspace("stop");
+        let result = run_with_trace(&ws, ROUTE_AWAY_GRAPH).await;
+
+        assert_eq!(result.output, "stopped");
+        let order: Vec<&str> = result.trace.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(order, vec!["fork", "a", "b1", "b2", "join", "stop"]);
+    }
+
+    #[tokio::test]
+    async fn join_that_loops_back_to_a_branch_waits_for_that_branch_first() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let ws = TestWorkspace::new();
+        ws.write_script("fork.sh", "#!/bin/bash\necho '{}'\n");
+        ws.write_script("x.sh", "#!/bin/bash\necho '{\"x_out\": \"from-x\"}'\n");
+        ws.write_script("y.sh", "#!/bin/bash\necho '{\"y_out\": \"from-y\"}'\n");
+        ws.write_script(
+            "join.py",
+            r#"#!/usr/bin/env python3
+import os, json
+state = json.loads(os.environ.get("GRAPH_STATE", "{}"))
+if state["looped"]:
+    print("{}")
+else:
+    print(json.dumps({
+        "first_join": [state.get("x_out"), state.get("y_out")],
+        "looped": True,
+        "_next": "y",
+    }))
+"#,
+        );
+        let yaml = r#"
+name: loop_back_join_test
+start: fork
+initial_state:
+  looped: false
+nodes:
+  fork:
+    type: script
+    script: fork.sh
+    next: [x, y]
+  x:
+    type: script
+    script: x.sh
+    state_updates: {}
+    next: join
+  y:
+    type: script
+    script: y.sh
+    state_updates: {}
+    next: join
+  join:
+    type: script
+    script: join.py
+    next: done
+  done:
+    type: end
+    output: "{{first_join}}"
+"#;
+        let result = run_with_trace(&ws, yaml).await;
+
+        let order: Vec<&str> = result.trace.iter().map(|s| s.node_id.as_str()).collect();
+        assert_eq!(order, vec!["fork", "x", "y", "join", "y", "join", "done"]);
+        assert_eq!(
+            output_json(&result),
+            serde_json::json!(["from-x", "from-y"])
+        );
+    }
+
+    #[tokio::test]
+    async fn branch_looping_on_itself_holds_the_join_only_until_it_leaves() {
+        if !cmd_available("python3") {
+            eprintln!("skipping: python3 not available");
+            return;
+        }
+        let ws = TestWorkspace::new();
+        ws.write_script("noop.sh", "#!/bin/bash\necho '{}'\n");
+        ws.write_script(
+            "spin.py",
+            r#"#!/usr/bin/env python3
+import os, json
+state = json.loads(os.environ.get("GRAPH_STATE", "{}"))
+count = state["spins"] + 1
+out = {"spins": count}
+if count < 3:
+    out["_next"] = "b"
+print(json.dumps(out))
+"#,
+        );
+        let yaml = r#"
+name: self_loop_join_test
+start: fork
+initial_state:
+  spins: 0
+nodes:
+  fork:
+    type: script
+    script: noop.sh
+    next: [a, b]
+  a:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: join
+  b:
+    type: script
+    script: spin.py
+    state_updates: {}
+    next: join
+  join:
+    type: script
+    script: noop.sh
+    next: done
+  done:
+    type: end
+    output: "{{spins}}"
+"#;
+        let result = run_with_trace(&ws, yaml).await;
+
+        assert_eq!(result.output, "3");
+        assert_eq!(runs_of(&result, "b"), 3, "{:?}", result.trace);
+        assert_eq!(runs_of(&result, "join"), 1, "{:?}", result.trace);
+    }
+
+    #[tokio::test]
+    async fn map_branch_beside_a_two_hop_branch_joins_once() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let ws = TestWorkspace::new();
+        ws.write_script("noop.sh", "#!/bin/bash\necho '{}'\n");
+        ws.write_script("worker.sh", "#!/bin/bash\necho '{\"output\": \"w\"}'\n");
+        let yaml = r#"
+name: map_join_test
+start: fork
+initial_state:
+  items: [1, 2]
+nodes:
+  fork:
+    type: script
+    script: noop.sh
+    next: [m, b1]
+  m:
+    type: map
+    over: "{{items}}"
+    as: item
+    branch: worker
+    collect_into: results
+    next: join
+  worker:
+    type: script
+    script: worker.sh
+    state_updates: {}
+  b1:
+    type: script
+    script: noop.sh
+    state_updates: {}
+    next: b2
+  b2:
+    type: script
+    script: noop.sh
+    next: join
+  join:
+    type: script
+    script: noop.sh
+    next: done
+  done:
+    type: end
+    output: "{{results}}"
+"#;
+        let result = run_with_trace(&ws, yaml).await;
+
+        assert_eq!(output_json(&result), serde_json::json!(["w", "w"]));
+        assert_eq!(runs_of(&result, "join"), 1, "{:?}", result.trace);
+        assert!(trace_position(&result, "b2") < trace_position(&result, "join"));
     }
 
     /// The failure chain carries the script's whole stderr, which for a

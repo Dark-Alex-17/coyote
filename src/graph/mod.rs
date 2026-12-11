@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod dispatch;
 pub mod executor;
+pub mod join_barrier;
 pub mod last_run;
 pub mod llm;
 pub mod logging;

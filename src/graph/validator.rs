@@ -1,3 +1,4 @@
+use super::join_barrier::{ForwardReach, HopRanges};
 use super::state::{is_lone_template, template_root_keys};
 use super::types::{ConcurrencyCap, Graph, LLM_NODE_KEYS, NODE_KEYS, NextTargets, Node, NodeType};
 use crate::client::{Model, ModelType};
@@ -282,6 +283,7 @@ impl GraphValidator {
         self.validate_parallel_user_interaction(graph, &mut result);
         self.validate_parallel_writes(graph, &mut result);
         self.validate_parallel_reads(graph, &mut result);
+        self.validate_uneven_join_depths(graph, &mut result);
         self.validate_session_block(graph, &mut result);
         self.validate_session_chat_agent(graph, &mut result);
         self.validate_carry_without_session(graph, &mut result);
@@ -1460,6 +1462,83 @@ impl GraphValidator {
             }
         }
     }
+
+    /// The executor holds a node that parallel branches converge on until
+    /// no branch can still reach it, so uneven branches are legal; a branch
+    /// that arrives early still waits on the slow one.
+    fn validate_uneven_join_depths(&self, graph: &Graph, result: &mut ValidationResult) {
+        let reach = ForwardReach::new(graph);
+        let mut forks: Vec<(&String, &[String])> = graph
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                let targets = node.next.as_ref().filter(|t| t.is_fan_out())?;
+                Some((id, targets.as_slice()))
+            })
+            .collect();
+        forks.sort();
+
+        for (fork, branches) in forks {
+            let ranges: Vec<(&String, HopRanges)> = branches
+                .iter()
+                .map(|branch| (branch, reach.hop_ranges(branch)))
+                .collect();
+            let mut branch_count: HashMap<&String, usize> = HashMap::new();
+            for (_, reached) in &ranges {
+                for id in reached.keys() {
+                    *branch_count.entry(id).or_default() += 1;
+                }
+            }
+            let shared: Vec<&String> = branch_count
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(id, _)| id)
+                .collect();
+            let mut joins: Vec<&String> = shared
+                .iter()
+                .filter(|join| !shared.iter().any(|other| reach.reaches(other, join)))
+                .copied()
+                .collect();
+            joins.sort();
+
+            for join in joins {
+                let depths: Vec<(&String, usize, usize)> = ranges
+                    .iter()
+                    .filter_map(|(branch, reached)| {
+                        reached
+                            .get(join)
+                            .map(|&(fewest, most)| (*branch, fewest + 1, most + 1))
+                    })
+                    .collect();
+                let first = depths[0].1;
+                if depths
+                    .iter()
+                    .all(|&(_, fewest, most)| fewest == first && most == first)
+                {
+                    continue;
+                }
+                let listed: Vec<String> = depths
+                    .iter()
+                    .map(|(branch, fewest, most)| {
+                        if fewest == most {
+                            format!("'{branch}' {fewest}")
+                        } else {
+                            format!("'{branch}' {fewest}-{most}")
+                        }
+                    })
+                    .collect();
+                result.warning(ValidationError::with_node(
+                    fork.as_str(),
+                    format!(
+                        "fan-out '{fork}' reaches join '{join}' at uneven hop depths ({}); \
+                         '{join}' runs once, after every branch that can still reach it \
+                         has arrived, so the shorter branches wait on the longest",
+                        listed.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 /// The llm node key a typo most likely meant: at most two edits away and no
@@ -1534,6 +1613,19 @@ fn outgoing_node_ids(node: &Node) -> Vec<String> {
     declared_targets(node).into_iter().map(|(t, _)| t).collect()
 }
 
+/// The edges the main-flow frontier can follow: every declared target but
+/// a map's `branch`, whose subgraph runs inside the map node's own step.
+pub(super) fn flow_edges(node: &Node) -> Vec<String> {
+    match &node.node_type {
+        NodeType::Map(_) => node
+            .next
+            .as_ref()
+            .map(|t| t.as_slice().to_vec())
+            .unwrap_or_default(),
+        _ => outgoing_node_ids(node),
+    }
+}
+
 fn find_reachable_nodes(graph: &Graph) -> HashSet<String> {
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -1576,15 +1668,7 @@ fn main_flow_reachable(graph: &Graph) -> HashSet<String> {
         let Some(node) = graph.get_node(&id) else {
             continue;
         };
-        let edges: Vec<String> = match &node.node_type {
-            NodeType::Map(_) => node
-                .next
-                .as_ref()
-                .map(|t| t.as_slice().to_vec())
-                .unwrap_or_default(),
-            _ => outgoing_node_ids(node),
-        };
-        for next in edges {
+        for next in flow_edges(node) {
             if graph.has_node(&next) && reachable.insert(next.clone()) {
                 queue.push_back(next);
             }
@@ -2532,8 +2616,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_runs_exactly_thirty_passes() {
-        assert_eq!(validate_pass_count(include_str!("validator.rs")), Some(30));
+    fn validate_runs_exactly_thirty_one_passes() {
+        assert_eq!(validate_pass_count(include_str!("validator.rs")), Some(31));
     }
 
     #[test]
@@ -2549,8 +2633,8 @@ mod tests {
             "CRLF fixture must present the pin's end needle with CRLF bytes"
         );
 
-        assert_eq!(validate_pass_count(&lf), Some(30));
-        assert_eq!(validate_pass_count(&crlf), Some(30));
+        assert_eq!(validate_pass_count(&lf), Some(31));
+        assert_eq!(validate_pass_count(&crlf), Some(31));
         assert_eq!(validate_pass_count(&crlf), validate_pass_count(&lf));
     }
 
@@ -3955,6 +4039,70 @@ mod tests {
                 .any(|e| e.message.contains("no reducer is declared")),
             "expected no collision for disjoint keys: {:?}",
             result.errors
+        );
+    }
+
+    fn fork_join_graph(b_fallback: Option<&str>) -> Graph {
+        let mut fork = script_node("fork", "fork.sh", None);
+        fork.next = Some(NextTargets::Many(vec!["a".into(), "b".into()]));
+        let mut a = script_node("a", "a.sh", None);
+        a.next = Some(NextTargets::One("join".into()));
+        let mut b = script_node("b", "b.sh", b_fallback);
+        b.next = Some(NextTargets::One("join".into()));
+        let mut b_fault = script_node("b_fault", "b_fault.sh", None);
+        b_fault.next = Some(NextTargets::One("join".into()));
+        let mut join = script_node("join", "join.sh", None);
+        join.next = Some(NextTargets::One("done".into()));
+        graph_with(
+            vec![
+                ("fork", fork),
+                ("a", a),
+                ("b", b),
+                ("b_fault", b_fault),
+                ("join", join),
+                ("done", end_node("done")),
+            ],
+            "fork",
+        )
+    }
+
+    fn uneven_join_warnings(result: &ValidationResult) -> Vec<&str> {
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("uneven hop depths"))
+            .map(|w| w.message.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn fallback_detour_into_a_join_warns_with_each_branch_depth() {
+        let result = validator().validate(&fork_join_graph(Some("b_fault")));
+
+        assert_eq!(
+            uneven_join_warnings(&result),
+            vec![
+                "fan-out 'fork' reaches join 'join' at uneven hop depths ('a' 2, 'b' 2-3); \
+                 'join' runs once, after every branch that can still reach it has arrived, \
+                 so the shorter branches wait on the longest"
+            ],
+        );
+        let warning = result
+            .warnings
+            .iter()
+            .find(|w| w.message.contains("uneven hop depths"))
+            .unwrap();
+        assert_eq!(warning.node_id.as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn equal_depth_branches_do_not_warn_about_uneven_joins() {
+        let result = validator().validate(&fork_join_graph(None));
+
+        assert!(
+            uneven_join_warnings(&result).is_empty(),
+            "{:?}",
+            result.warnings
         );
     }
 
