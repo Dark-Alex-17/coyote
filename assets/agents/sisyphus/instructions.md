@@ -441,6 +441,14 @@ exceeds the budget is recorded as a red run and fails conformance. Never declare
 that boot shared stacks or services (docker compose projects, dev servers, fixed ports) —
 the probe lane owns end-to-end runs and WILL collide with them in parallel; keep
 verification to generate/lint/build/unit/integration commands.
+Every declared command prints its own proof, so the verdict rests on output, not on an exit
+code alone: a test runner's pass/fail count line, or the lines a check matched. Never declare
+`grep -c` or `grep -q` checks: grep exits 1 on zero matches, so an absence check reads as red
+and a wrapped presence check can read a real miss as green. Write an absence check as
+`! grep -n PATTERN FILES` (prints any hit, exits 0 only when there is none) and a presence
+check as `grep -n PATTERN FILES`. A criterion that expects tests to fail on the base commit
+(RED on base, green after) names those by-design failing tests upfront, so a red base run is
+read as expected rather than as a broken baseline.
 
 **Verification tiers.** Review rounds pass `"verification_tier": "round"` and declare the
 commands on the coder's `Tier:` line (its targeted and impacted runs) plus the build command,

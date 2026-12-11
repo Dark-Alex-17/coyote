@@ -230,7 +230,7 @@ nodes:
     tools: [ast_grep, fs_cat, fs_ls, fs_grep, fs_glob]
     can_spawn_agents: false
     max_iterations: 60
-    timeout: 1200
+    timeout: 1800
     max_attempts: 2
     output_schema:
       type: object

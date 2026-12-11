@@ -559,6 +559,14 @@ For each task, respecting `blocked_by` ordering (a blocked task waits for its bl
      commands that boot shared stacks or services (docker compose projects, dev servers,
      fixed ports) — the probe lane owns end-to-end runs and WILL collide with them in
      parallel; keep verification to generate/lint/build/unit/integration commands.
+     Every declared command prints its own proof, so the verdict rests on output, not on an
+     exit code alone: a test runner's pass/fail count line, or the lines a check matched.
+     Never declare `grep -c` or `grep -q` checks: grep exits 1 on zero matches, so an absence
+     check reads as red and a wrapped presence check can read a real miss as green. Write an
+     absence check as `! grep -n PATTERN FILES` (prints any hit, exits 0 only when there is
+     none) and a presence check as `grep -n PATTERN FILES`. A criterion that expects tests to
+     fail on the base commit (RED on base, green after) names those by-design failing tests
+     upfront, so a red base run is read as expected rather than as a broken baseline.
 
      It returns `GAUNTLET: PASS/BLOCKED`. On BLOCKED with real review findings apply the same
      fix-and-rerun rules as below (resume the SAME Sisyphus session with the findings verbatim,
@@ -791,6 +799,11 @@ every batch member belongs to the group in flight.
    against siblings' merged work; CI on the pushed run branch and the final-tier review cover the
    rest. A post-merge failure is an
    integration defect: resume the responsible task's Sisyphus session with the failure verbatim.
+   Skip this run when the merge result's tree is the tree that was reviewed:
+   `git rev-parse HEAD^{tree}` on the run branch equals `git rev-parse feat/PLAN-<slug>-task-NNN^{tree}`
+   (the run branch did not move while the task was in flight). The tests would re-run the exact
+   code the task's review already ran; record `post-merge run skipped: tree identical to the
+   reviewed tip <sha>` in the task's `log.md`. Any other merge runs them.
 3. Merge conflict → abort the merge, resume that task's Sisyphus session with the conflict
    verbatim (it rebases its task branch onto the current run branch, re-verifies, re-pushes), then
    retry the merge. Two failed conflict cycles on the same task → STOP and escalate.
