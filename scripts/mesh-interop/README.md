@@ -22,6 +22,10 @@ debug, rather than warning. The vectors half, which needs nothing but Rust, live
 it in the `*_vectors.rs` modules of that directory (and, for the REPL's attachment rules,
 in `src/repl/mesh_share_vectors.rs`).
 
+The reference peer (`reference_peer.py`) is an interop test fixture that sends deliberately
+dirty data; it is NOT a SCOPE-conformant peer and must not be used as a reference for the
+spec.
+
 ## Pins
 
 | Repository | Commit |

@@ -235,19 +235,18 @@ pub(crate) fn session_tail<'a>(text: &'a str, lead: &str) -> Option<&'a str> {
 /// Peer or local text as this node may show or send it: terminal escape sequences stripped,
 /// every other control character and the line and paragraph separators a space, the
 /// invisible formatting characters and variation selectors dropped, trimmed, and cut to
-/// `max_chars` characters on a character boundary with no trailing whitespace. Blank text
-/// is `None`. Escapes go first so a sequence's own bytes never survive as spaces.
+/// `max_chars` characters on a character boundary with no trailing whitespace. Blank text,
+/// and text the cut leaves empty, is `None`. Escapes go first so a sequence's own bytes
+/// never survive as spaces.
 pub(crate) fn display_text(text: &str, max_chars: usize) -> Option<String> {
     let cleaned = display_chars(text);
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     let capped = match trimmed.char_indices().nth(max_chars) {
         Some((cut, _)) => &trimmed[..cut],
         None => trimmed,
     };
-    Some(capped.trim_end().to_string())
+    let capped = capped.trim_end();
+    (!capped.is_empty()).then(|| capped.to_string())
 }
 
 /// `display_text` before it trims and cuts, for a caller that cleans the runs of one line
