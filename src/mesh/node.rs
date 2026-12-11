@@ -7543,13 +7543,14 @@ impl MeshSlot {
 
     /// Offers `identity`'s parked messages to the envoy in order until one does not fit
     /// under the sender's cap, which waits for the next release. One the envoy refuses
-    /// for another reason (its shared queue is full, the sender is over a ceiling) takes
-    /// the inbox path with the typed refusal, as it would have on arrival; with no envoy
-    /// attached any more they are filed as the envoy stopping. The received hook of each
-    /// fires as it leaves. One dispatch or filing runs at a time (`held_turn`), and the
-    /// message offered stays at the front of its queue until the offer is decided, so a
-    /// message arriving meanwhile parks behind it; `held` itself is never locked across
-    /// an offer.
+    /// for another reason (it already holds its place under the node-wide bound, so
+    /// the sender is over a ceiling or the envoy is stopping) takes the inbox path with
+    /// the typed refusal, as it would have on arrival; with no envoy attached any more
+    /// they are filed as the envoy stopping. The received hook of each fires as it
+    /// leaves. One dispatch or filing runs at a time (`held_turn`), and the message
+    /// offered stays at the front of its queue until the offer is decided, so a message
+    /// arriving meanwhile parks behind it; `held` itself is never locked across an
+    /// offer.
     fn dispatch_held(&self, identity: &str) {
         let _turn = self.held_turn.lock();
         loop {
