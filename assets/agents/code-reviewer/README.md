@@ -34,11 +34,11 @@ flowchart TD
     E --> H["completeness_gate (script): required sections even when clean"]
     E -. "fallback" .-> DF["domain_fault (script): ⚠️ PIPELINE-FAULT slice banner"]
     H -. "reject-retry once" .-> E
-    H --> I["synthesize (llm: dedup + prose, NO verdict authority)"]
-    F --> I
-    F -. "fallback" .-> AF["aux_fault (script): PIPELINE-FAULT lane-skip note"]
-    AF --> I
-    G --> I
+    H --> LJ["lanes_join (script): one join for every lane; PIPELINE-FAULT lane-skip note when aux_lanes failed"]
+    F --> LJ
+    F -. "fallback" .-> LJ
+    G --> LJ
+    LJ --> I["synthesize (llm: dedup + prose, NO verdict authority)"]
     I --> AG["anchor_gate (script): note findings not anchored in the diff (advisory)"]
     AG --> J["verify: finding-verifier (agent node, unskippable, max_attempts: 2)"]
     I -. "fallback" .-> K
@@ -55,7 +55,7 @@ the graph, and every fallback that loses review coverage leaves a `PIPELINE-FAUL
 through to the cover gate, which keeps the deterministic proposal; a dead synthesis or verifier
 falls through to the verdict script. The verdict script counts every fault and forces
 `NEEDS-HUMAN`, so a degraded run never reads `MERGE-READY`. The aux context lanes and the
-broader-effort step are the exceptions: they are enrichment, so an aux fault (`aux_fault`) is
+broader-effort step are the exceptions: they are enrichment, so an aux fault (marked by `lanes_join`) is
 surfaced as a lane-skip note and a failed brief (`context_fault`) as a PIPELINE-FAULT appended to
 the context note the synthesis reads; both are reported as degraded lanes but never block. Facts
 that could not be collected are not reported as a degraded lane; the preset lens says the review

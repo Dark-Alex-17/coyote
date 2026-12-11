@@ -75,9 +75,11 @@ if not _crit and isinstance(_prompt, str) and re.search(
     if _pr < 1:
         print(json.dumps({"_next": "parse", "parse_retries": _pr + 1}))
         raise SystemExit(0)
-proj = os.path.expanduser(
-    (state.get("project_dir_in") or "").strip() or state.get("project_dir") or "."
-)
+# The parse step copies the caller's words for the checkout, and prose such as
+# "the configured project_dir" is not a path: only an existing directory it named
+# overrides the project_dir variable.
+_named = os.path.expanduser((state.get("project_dir_in") or "").strip())
+proj = _named if _named and os.path.isdir(_named) else os.path.expanduser(state.get("project_dir") or ".")
 spec = (state.get("diff_spec") or "auto").strip()
 # Plain text from git's own differ whatever the user's diff config (no
 # colour, external driver or textconv), with paths root-relative when

@@ -364,7 +364,7 @@ nodes:
     output_key: domain_report
     collect_into: domain_reports
     max_concurrency: 4
-    next: synthesize
+    next: lanes_join
 
   review_domain:
     id: review_domain
@@ -526,13 +526,18 @@ nodes:
     timeout: 3600
     state_updates:
       aux_failure: '{{output}}'
-    fallback: aux_fault
-    next: synthesize
+    fallback: lanes_join
+    next: lanes_join
 
-  aux_fault:
-    id: aux_fault
+  # Every branch of cover_gate's fan-out, and aux_lanes' fallback, lands here in the
+  # same super-step. The engine starts a node as soon as ANY branch reaches it, so a
+  # branch that took an extra hop (a fallback marker node) would run synthesize early,
+  # then again alongside anchor_gate, and the two parallel writes of `findings` kill
+  # the graph. One equal-length join keeps synthesize to a single run with every lane in.
+  lanes_join:
+    id: lanes_join
     type: script
-    description: Fail-closed marker for dead aux context lanes (reached only via aux_lanes' fallback) -- records the failure as a PIPELINE-FAULT in aux_note, which synthesize surfaces as a lane skip, and lists the configured lanes in aux_faulted, which the report and the review gauntlet show as degraded. Aux lanes are enrichment; the degradation never blocks this graph's verdict.
+    description: Join of the domain, aux and downstream lanes, and the fail-closed marker for dead aux context lanes -- when aux_lanes failed (aux_failure holds the engine's failure string) it records a PIPELINE-FAULT in aux_note, which synthesize surfaces as a lane skip, and lists the configured lanes in aux_faulted, which the report and the review gauntlet show as degraded; otherwise it changes nothing. Aux lanes are enrichment; the degradation never blocks this graph's verdict.
     script: scripts/aux_fault.py
     timeout: 30
     next: synthesize
@@ -545,7 +550,7 @@ nodes:
     timeout: 240
     state_updates:
       downstream_notes: '{{downstream_notes}}'
-    next: synthesize
+    next: lanes_join
 
   synthesize:
     id: synthesize

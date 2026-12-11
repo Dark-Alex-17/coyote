@@ -1006,14 +1006,23 @@ fn spawned_review_lanes_are_seated_in_the_worktree_under_review() {
 /// The spawn variables are a JSON object the model copies verbatim, so a
 /// checkout path holding a quote, a backslash, a newline or a non-ASCII
 /// letter must reach the spawned lane unchanged rather than break or extend
-/// that object. facts.py takes the path as given, so it need not exist.
+/// that object. facts.py takes a named path only when it is a directory, so
+/// the test creates it; Windows forbids quotes, backslashes and newlines in a
+/// name, so there the awkward letters are the ones it allows.
 #[test]
 fn spawn_variables_carry_an_awkward_project_dir_intact() {
     if !python_available() {
         return;
     }
     let dir = temp_dir("awkward");
-    let awkward = s(&dir.0.join("say \"hi\" \\ there\nnext").join("jos\u{e9}"));
+    let outer = if cfg!(windows) {
+        "say 'hi' & there; next"
+    } else {
+        "say \"hi\" \\ there\nnext"
+    };
+    let awkward_path = dir.0.join(outer).join("jos\u{e9}");
+    fs::create_dir_all(&awkward_path).unwrap();
+    let awkward = s(&awkward_path);
     let mut state = json!({
         "project_dir": s(&dir.0),
         "project_dir_in": awkward,
@@ -1026,6 +1035,42 @@ fn spawn_variables_carry_an_awkward_project_dir_intact() {
         spawned_project_dir(&doc["nodes"]["aux_lanes"], &state),
         Ok(awkward)
     );
+}
+
+/// The parse step copies the caller's words for the checkout. A caller that
+/// wrote "the configured project_dir" instead of a path once sent a review
+/// lane to a directory named after that prose, and the lane died with no
+/// changed files. Each fact script takes a named checkout only when it is a
+/// directory and otherwise keeps the project_dir variable.
+#[test]
+fn a_prose_checkout_name_falls_back_to_the_project_dir_variable() {
+    if !python_available() {
+        return;
+    }
+    let dir = temp_dir("prose-checkout");
+    let checkout = s(&dir.0);
+    for script in [
+        "code-reviewer/scripts/facts.py",
+        "adversary/scripts/diff_facts.py",
+        "review-gauntlet/scripts/signals.py",
+    ] {
+        let prose = json!({
+            "project_dir": checkout,
+            "project_dir_in": "the configured project_dir (the only checkout to review)",
+            "diff_spec": "worktree",
+        });
+        let out = run_script(script, &prose);
+        assert_eq!(out["project_dir"], json!(checkout), "{script}: {out}");
+
+        let other = temp_dir("named-checkout");
+        let named = json!({
+            "project_dir": checkout,
+            "project_dir_in": s(&other.0),
+            "diff_spec": "worktree",
+        });
+        let out = run_script(script, &named);
+        assert_eq!(out["project_dir"], json!(s(&other.0)), "{script}: {out}");
+    }
 }
 
 /// Runs step-runner's resolve_step.sh from `cwd` with `project_dir` as the
@@ -1376,6 +1421,73 @@ fn completed_verification_keeps_verified_criticals_blocking() {
         "{gauntlet}"
     );
     assert_eq!(gauntlet["gauntlet_incomplete_line"], "", "{gauntlet}");
+}
+
+/// The engine starts a node as soon as any branch of a fan-out reaches it, so
+/// cover_gate's lanes must all arrive at synthesize in the same super-step. A
+/// lane that detours through a fallback marker arrives a step late: synthesize
+/// then runs twice, the second time beside anchor_gate, and both write
+/// `findings` in one super-step, which kills the graph. Every lane, and
+/// aux_lanes' fallback, routes to the one `lanes_join` node instead.
+#[test]
+fn code_reviewer_lanes_meet_at_one_join() {
+    let doc = agent_doc("code-reviewer/graph.yaml");
+    let nodes = &doc["nodes"];
+    let lanes: Vec<&str> = nodes["cover_gate"]["next"]
+        .as_sequence()
+        .expect("cover_gate fans out")
+        .iter()
+        .filter_map(serde_yaml::Value::as_str)
+        .collect();
+    assert_eq!(lanes, ["map_domains", "aux_lanes", "downstream_sweep"]);
+    for lane in lanes {
+        assert_eq!(nodes[lane]["next"].as_str(), Some("lanes_join"), "{lane}.next");
+        if let Some(fallback) = nodes[lane].get("fallback") {
+            assert_eq!(fallback.as_str(), Some("lanes_join"), "{lane}.fallback");
+        }
+    }
+    assert_eq!(nodes["aux_lanes"]["fallback"].as_str(), Some("lanes_join"));
+    assert_eq!(nodes["lanes_join"]["next"].as_str(), Some("synthesize"));
+    assert!(nodes["lanes_join"].get("fallback").is_none());
+}
+
+/// lanes_join runs after every round, so its fault marker must tell aux_lanes'
+/// answer from its failure: state_updates store both as text, the answer as
+/// its JSON object and a failure as the engine's message.
+#[test]
+fn lanes_join_marks_only_a_failed_aux_lane() {
+    if !python_available() {
+        return;
+    }
+    let answer = json!({
+        "org_context_notes": "a recorded decision",
+        "prior_art_notes": "",
+        "aux_note": "",
+        "aux_faulted": []
+    })
+    .to_string();
+    for (label, aux_failure) in [
+        ("the lanes' answer", json!(answer)),
+        ("no aux run", json!("")),
+        ("no aux_failure key", Value::Null),
+    ] {
+        let mut state = json!({"org_context_agent": "org-ctx", "prior_art_agent": "prior"});
+        if !aux_failure.is_null() {
+            state["aux_failure"] = aux_failure;
+        }
+        let out = run_script("code-reviewer/scripts/aux_fault.py", &state);
+        assert_eq!(out, json!({}), "{label}: {out}");
+    }
+    for failure in [
+        "LLM node failed: timed out",
+        "LLM node structured-extraction failed: no JSON object",
+    ] {
+        let state = json!({"aux_failure": failure, "org_context_agent": "org-ctx"});
+        let out = run_script("code-reviewer/scripts/aux_fault.py", &state);
+        let note = out["aux_note"].as_str().unwrap_or_default();
+        assert!(note.starts_with("PIPELINE-FAULT:") && note.contains(failure), "{out}");
+        assert_eq!(out["aux_faulted"], json!(["org-context"]), "{out}");
+    }
 }
 
 /// A faulted aux context lane never leaves a clean code-review row: render.py

@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Fail-closed marker for dead aux context lanes of the code-reviewer graph.
+"""Lane join and fail-closed marker for dead aux context lanes of the code-reviewer graph.
 
-Reached ONLY via aux_lanes' `fallback:` route. aux_lanes' state_updates wrote
-an "LLM node …failed: <chain>" string into `aux_failure` before routing here;
-this node records the failure as a PIPELINE-FAULT in `aux_note`, which flows
+Runs as the `lanes_join` node, which every branch of the lane fan-out reaches,
+aux_lanes' `fallback:` route included. aux_lanes' state_updates write its output
+into `aux_failure` either way, as text: the structured answer's JSON object on
+success, an "LLM node ...failed: <chain>" message on failure. Text that parses as
+a JSON object is a success and leaves the state untouched. Otherwise this node
+records it as a PIPELINE-FAULT in `aux_note`, which flows
 into synthesize's "lane skips" prompt line, and lists every configured lane in
 `aux_faulted` (`aux` when none is configured). render.py prints those lanes on
 its Degraded lanes line, which review-gauntlet reports as a DEGRADED row. Aux
@@ -41,10 +44,23 @@ def configured_lanes(state):
     return lanes or ["aux"]
 
 
+def failed(raw):
+    """True when aux_failure holds a failure message rather than the lanes' answer."""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        return not isinstance(json.loads(raw), dict)
+    except ValueError:
+        return True
+
+
 def main():
     state = load_state()
     raw = state.get("aux_failure")
-    detail = raw.strip().replace("\n", " ") if isinstance(raw, str) else ""
+    if not failed(raw):
+        print("{}")
+        return
+    detail = raw.strip().replace("\n", " ")
     if len(detail) > MAX_DETAIL_CHARS:
         detail = detail[: MAX_DETAIL_CHARS - 1] + "…"
     print(

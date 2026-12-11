@@ -40,9 +40,11 @@ def load_state():
 
 
 state = load_state()
-proj = os.path.expanduser(
-    (state.get("project_dir_in") or "").strip() or state.get("project_dir") or "."
-)
+# The parse step copies the caller's words for the checkout, and prose such as
+# "the configured project_dir" is not a path: only an existing directory it named
+# overrides the project_dir variable.
+_named = os.path.expanduser((state.get("project_dir_in") or "").strip())
+proj = _named if _named and os.path.isdir(_named) else os.path.expanduser(state.get("project_dir") or ".")
 spec = (state.get("diff_spec") or "worktree").strip()
 spec_raw = spec
 # The parse stage should emit a bare revision token, but callers write prose

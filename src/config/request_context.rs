@@ -31006,7 +31006,7 @@ mod tests {
             ("code-reviewer", "parse", "parse_fault"),
             ("code-reviewer", "refine_groups", "cover_gate"),
             ("code-reviewer", "review_domain", "domain_fault"),
-            ("code-reviewer", "aux_lanes", "aux_fault"),
+            ("code-reviewer", "aux_lanes", "lanes_join"),
             ("adversary", "parse", "pipeline_fault"),
             ("adversary", "facts", "pipeline_fault"),
             ("adversary", "run_checks", "pipeline_fault"),
