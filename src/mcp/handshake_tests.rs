@@ -12,8 +12,7 @@ const FALLBACK: &str = "2025-11-25";
 enum InitializeReply {
     /// Answers any offer with 2025-11-25, as the spec asks of a server.
     Negotiates,
-    /// Fails an offer of 2026-07-28 with HTTP 422 and JSON-RPC -32600,
-    /// like mcp.stripe.com.
+    /// Fails an offer of 2026-07-28 with HTTP 422 and JSON-RPC -32600.
     RejectsLatest,
     /// Fails every initialize with HTTP 500 and JSON-RPC -32603.
     InternalError,

@@ -881,10 +881,10 @@ where
 /// Handshakes over a transport from `connect`, retrying once over a fresh
 /// one with [`FALLBACK_PROTOCOL_VERSION`] when the server answers the
 /// latest version with an invalid-request error. The spec has the server
-/// reply with a version it supports instead, but some (mcp.stripe.com)
-/// reject the request outright. `bound` applies to each attempt.
-/// Only a structured JSON-RPC -32600 triggers the retry; any other
-/// rejection, such as a bare non-JSON HTTP 422, is deliberately not retried.
+/// reply with a version it supports instead, but some reject the request
+/// outright. `bound` applies to each attempt. Only a structured JSON-RPC
+/// -32600 triggers the retry; any other rejection, such as a bare
+/// non-JSON HTTP 422, is deliberately not retried.
 async fn serve_with_version_fallback<T, E, A, Fut>(
     mut connect: impl FnMut() -> Fut,
     bound: Option<Duration>,
