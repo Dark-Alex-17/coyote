@@ -1441,7 +1441,11 @@ fn code_reviewer_lanes_meet_at_one_join() {
         .collect();
     assert_eq!(lanes, ["map_domains", "aux_lanes", "downstream_sweep"]);
     for lane in lanes {
-        assert_eq!(nodes[lane]["next"].as_str(), Some("lanes_join"), "{lane}.next");
+        assert_eq!(
+            nodes[lane]["next"].as_str(),
+            Some("lanes_join"),
+            "{lane}.next"
+        );
         if let Some(fallback) = nodes[lane].get("fallback") {
             assert_eq!(fallback.as_str(), Some("lanes_join"), "{lane}.fallback");
         }
@@ -1485,7 +1489,10 @@ fn lanes_join_marks_only_a_failed_aux_lane() {
         let state = json!({"aux_failure": failure, "org_context_agent": "org-ctx"});
         let out = run_script("code-reviewer/scripts/aux_fault.py", &state);
         let note = out["aux_note"].as_str().unwrap_or_default();
-        assert!(note.starts_with("PIPELINE-FAULT:") && note.contains(failure), "{out}");
+        assert!(
+            note.starts_with("PIPELINE-FAULT:") && note.contains(failure),
+            "{out}"
+        );
         assert_eq!(out["aux_faulted"], json!(["org-context"]), "{out}");
     }
 }
