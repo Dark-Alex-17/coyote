@@ -53,6 +53,7 @@ pub(crate) mod snapshot;
 pub(crate) mod trust;
 mod upstream;
 mod wire;
+mod wire_extent;
 #[cfg(test)]
 mod wire_golden;
 pub(crate) mod wire_path;

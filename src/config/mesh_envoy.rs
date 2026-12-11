@@ -4679,6 +4679,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }

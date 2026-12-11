@@ -36,6 +36,7 @@ use crate::mesh::request::{
 use crate::mesh::routes::{RouteBook, Routes};
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire::{Dupes, MapReader};
+use crate::mesh::wire_extent::{array_items, header_len, map_get, map_get_uint};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
     CappedText, age_text, canonical_hash, capped_peer_text, display_text, hex_lower,
@@ -47,12 +48,14 @@ use crate::supervisor::notification::{
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
+use lxmf_core::constants::FIELD_CUSTOM_DATA;
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
@@ -72,14 +75,15 @@ pub(crate) const PEER_CONTENT_MAX_CHARS: usize = 4_000;
 /// A message id is a 32-character uuid; the cap leaves room for another scheme without
 /// letting a peer send a paragraph as one.
 pub(crate) const PEER_ID_MAX_CHARS: usize = 64;
-/// Ceiling on the serialised `fields` JSON; over it the fields are dropped and the
-/// message kept, since the words are what the user asked for.
+/// Ceiling on the `fields` value as the sender encoded it, its msgpack header included;
+/// over it the fields are dropped and the message kept, since the words are what the
+/// user asked for.
 pub(crate) const PEER_FIELDS_MAX_BYTES: usize = 4_096;
 pub(crate) const PEER_FIELDS_MAX_DEPTH: usize = 8;
 pub(crate) const MAX_PARTS: usize = 8;
-/// Ceiling on the msgpack-encoded `parts` array. With content, title, fields and every id
-/// at their caps beside it, this is what keeps a message under the 128 KiB LXMF bound on
-/// the store-and-forward route, with room for the LXMF header.
+/// Ceiling on the `parts` array as the sender encoded it. With content, title, fields and
+/// every id at their caps beside it, this is what keeps a message under the 128 KiB LXMF
+/// bound on the store-and-forward route, with room for the LXMF header.
 pub(crate) const MAX_PARTS_BYTES: usize = 104 * 1024;
 const SHA256_MISMATCH: &str = "file part sha256 does not match its bytes";
 const DATA_PART_RULE: &str = "data part is too large or nests too deeply";
@@ -466,27 +470,29 @@ impl PeerMessage {
     /// `new` with the node's part limits and its staging inbox: an inline file is written
     /// there and kept as its path, dropped and counted when there is no inbox or the write
     /// fails. Runs on a blocking thread on the request path, since it touches the disk.
+    /// The caps measure `raw` as this node's own encoder would send it.
     pub(crate) fn new_with(
         mut raw: RawPeerMessage,
         limits: &PartLimits,
         staging: Option<&InboxStaging>,
     ) -> Self {
-        let fields = raw
-            .fields
-            .take()
-            .and_then(|fields| sanitize_fields(fields).ok());
-        Self::new_with_fields(raw, fields, limits, staging)
+        let fields_len = raw.fields.as_ref().map_or(0, emitted_fields_len);
+        let fields = kept_fields(raw.fields.take(), fields_len);
+        let parts_wire = PartsWire::of_emitted(&raw.parts);
+        Self::new_with_fields(raw, fields, &parts_wire, limits, staging)
     }
 
-    /// `new_with` for a receive path that has already sanitised `fields` to judge a
-    /// farewell on them; `raw.fields` is ignored.
-    fn new_with_fields(
+    /// `new_with` for a receive path that has already judged `fields` to judge a farewell
+    /// on them, with the parts' extents as received; `raw.fields` is ignored.
+    pub(crate) fn new_with_fields(
         raw: RawPeerMessage,
         fields: Option<serde_json::Value>,
+        parts_wire: &PartsWire,
         limits: &PartLimits,
         staging: Option<&InboxStaging>,
     ) -> Self {
-        let (admitted, dropped) = admit_parts(raw.parts, limits, &raw.source_destination);
+        let (admitted, dropped) =
+            admit_parts(raw.parts, parts_wire, limits, &raw.source_destination);
         let mut dropped_parts = raw.dropped_parts.saturating_add(dropped);
         let mut parts = Vec::with_capacity(admitted.len());
         for part in admitted {
@@ -678,15 +684,31 @@ impl PeerMessage {
 }
 
 /// `fields` as this node will keep or send it: every string cleaned, every object key
-/// cleaned, refused when it nests past `PEER_FIELDS_MAX_DEPTH` or serialises past
-/// `PEER_FIELDS_MAX_BYTES`.
-fn sanitize_fields(fields: serde_json::Value) -> Result<serde_json::Value, &'static str> {
-    let cleaned = clean_json(fields, 1).ok_or("the fields nest too deeply")?;
-    let bytes = serde_json::to_vec(&cleaned).map_err(|_| "the fields cannot be serialised")?;
-    if bytes.len() > PEER_FIELDS_MAX_BYTES {
-        return Err("the fields are too large once serialised");
-    }
-    Ok(cleaned)
+/// cleaned, refused when it nests past `PEER_FIELDS_MAX_DEPTH`. Its size is judged apart,
+/// by `fields_fit`, on the bytes that carried it.
+fn clean_fields(fields: serde_json::Value) -> Result<serde_json::Value, &'static str> {
+    clean_json(fields, 1).ok_or("the fields nest too deeply")
+}
+
+/// Whether a `fields` or `data` value that took `len` bytes of msgpack fits its cap.
+fn fields_fit(len: usize) -> bool {
+    len <= PEER_FIELDS_MAX_BYTES
+}
+
+/// The fields a receiver keeps: cleaned, or dropped when they took more than the cap as
+/// received (`len`) or nest too deeply.
+pub(crate) fn kept_fields(
+    fields: Option<serde_json::Value>,
+    len: usize,
+) -> Option<serde_json::Value> {
+    fields
+        .filter(|_| fields_fit(len))
+        .and_then(|fields| clean_fields(fields).ok())
+}
+
+/// The msgpack size of `fields` as `encode_tail_into` sends it.
+pub(crate) fn emitted_fields_len(fields: &serde_json::Value) -> usize {
+    packed_len(&rmpv_from_json(fields))
 }
 
 fn clean_json(value: serde_json::Value, depth: usize) -> Option<serde_json::Value> {
@@ -795,6 +817,87 @@ pub(crate) fn packed_len(value: &Value) -> usize {
     }
 }
 
+/// `value` as msgpack. The only error source is the writer, and a `Vec` never fails to
+/// grow, so nothing is lost by ignoring it.
+fn encoded(value: &Value) -> Vec<u8> {
+    let mut packed = Vec::new();
+    let _ = rmpv::encode::write_value(&mut packed, value);
+    packed
+}
+
+/// The extent a walk found, or `value` encoded again where the walk could not line up
+/// with what was decoded, so a cap is never judged on nothing.
+fn found_or_encoded(found: Option<&[u8]>, value: impl FnOnce() -> Value) -> Cow<'_, [u8]> {
+    found.map_or_else(|| Cow::Owned(encoded(&value())), Cow::Borrowed)
+}
+
+/// One part's extents as its sender encoded it, headers included: the element, a `data`
+/// part's `data` value and an inline file's `bytes` value, 0 where the part has none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct PartSizes {
+    pub data: usize,
+    pub inline: u64,
+    pub element: usize,
+}
+
+impl PartSizes {
+    /// The extents of `part` inside `raw`, the element it was read from.
+    fn read(part: &RawPart, raw: &[u8]) -> Self {
+        let extent = |key| map_get(raw, key, Dupes::FirstWins).map_or(0, <[u8]>::len);
+        Self {
+            data: match part {
+                RawPart::Data { .. } => extent("data"),
+                _ => 0,
+            },
+            inline: match part {
+                RawPart::File { bytes: Some(_), .. } => {
+                    u64::try_from(extent("bytes")).unwrap_or(u64::MAX)
+                }
+                _ => 0,
+            },
+            element: raw.len(),
+        }
+    }
+}
+
+/// The `parts` array as its sender encoded it: the array header's length and the
+/// `PartSizes` of each part read from it, in step with those parts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PartsWire {
+    pub header: usize,
+    pub sizes: Vec<PartSizes>,
+}
+
+impl PartsWire {
+    /// The extents of `parts` in the bytes `encode_parts` emits for them.
+    pub(crate) fn of_emitted(parts: &[RawPart]) -> Self {
+        let raw = encoded(&encode_parts(parts));
+        let items = array_items(&raw, usize::MAX).unwrap_or_default();
+        Self {
+            header: header_len(&raw).unwrap_or_default(),
+            sizes: parts
+                .iter()
+                .zip(items)
+                .map(|(part, item)| PartSizes::read(part, item))
+                .collect(),
+        }
+    }
+
+    /// The array's size with exactly the parts `sizes` holds in it.
+    fn encoded_len(&self) -> usize {
+        self.sizes
+            .iter()
+            .fold(self.header, |len, sizes| len.saturating_add(sizes.element))
+    }
+}
+
+/// The extents the caps are judged on: `fields` (0 when absent) and the `parts` array.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct WireSizes {
+    pub fields: usize,
+    pub parts: PartsWire,
+}
+
 /// `parts` as both routes carry it: a list of string-keyed maps, each with a `type`. A
 /// file carries `sha256` as 32 binary bytes and either `bytes` (inline) or `ref: {path}`.
 pub(crate) fn encode_parts(parts: &[RawPart]) -> Value {
@@ -848,13 +951,20 @@ pub(crate) fn encode_parts(parts: &[RawPart]) -> Value {
 /// part this build does not know never costs the message its words; one of a known type
 /// whose fields do not decode is dropped and counted, since the sender meant it and the
 /// receiver can tell.
-fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
+/// The extents of each part read are taken from `raw`, the bytes `value` was decoded
+/// from.
+fn decode_parts(value: &Value, raw: &[u8]) -> (Vec<RawPart>, PartsWire, u32) {
     let Some(items) = value.as_array() else {
-        return (Vec::new(), 1);
+        return (Vec::new(), PartsWire::default(), 1);
     };
+    let raw_items = array_items(raw, MAX_PARTS).unwrap_or_default();
     let mut parts = Vec::new();
+    let mut wire = PartsWire {
+        header: header_len(raw).unwrap_or_default(),
+        sizes: Vec::new(),
+    };
     let mut dropped = u32::try_from(items.len().saturating_sub(MAX_PARTS)).unwrap_or(u32::MAX);
-    for item in items.iter().take(MAX_PARTS) {
+    for (index, item) in items.iter().take(MAX_PARTS).enumerate() {
         let Some(part) = MapReader::of(item, Dupes::FirstWins) else {
             continue;
         };
@@ -862,12 +972,16 @@ fn decode_parts(value: &Value) -> (Vec<RawPart>, u32) {
             continue;
         };
         match decode_part(&kind, part) {
-            Some(Some(part)) => parts.push(part),
+            Some(Some(part)) => {
+                let element = found_or_encoded(raw_items.get(index).copied(), || item.clone());
+                wire.sizes.push(PartSizes::read(&part, &element));
+                parts.push(part);
+            }
             Some(None) => dropped = dropped.saturating_add(1),
             None => {}
         }
     }
-    (parts, dropped)
+    (parts, wire, dropped)
 }
 
 /// `None` for a `type` this build does not know; `Some(None)` for a known type whose
@@ -914,16 +1028,21 @@ fn decode_file_part(part: MapReader<'_>) -> Option<RawPart> {
     })
 }
 
-/// The rule `part` breaks, if any, given the inline bytes already admitted before it.
-/// The sender refuses on the first rule; the receiver drops the part and keeps the
-/// message. The text names the rule and nothing of the part, so it can be logged.
-fn part_violation(part: &RawPart, limits: &PartLimits, inline_so_far: u64) -> Option<&'static str> {
+/// The rule `part` breaks, if any, given its extents as sent and the inline bytes
+/// already admitted before it. The sender refuses on the first rule; the receiver drops
+/// the part and keeps the message. The text names the rule and nothing of the part, so it
+/// can be logged.
+fn part_violation(
+    part: &RawPart,
+    sizes: &PartSizes,
+    limits: &PartLimits,
+    inline_so_far: u64,
+) -> Option<&'static str> {
     match part {
         RawPart::Text { text } => {
             (text.chars().count() > PEER_CONTENT_MAX_CHARS).then_some("text part is too long")
         }
-        RawPart::Data { data } => sanitize_fields(data.clone())
-            .is_err()
+        RawPart::Data { data } => (!fields_fit(sizes.data) || clean_fields(data.clone()).is_err())
             .then_some(DATA_PART_RULE),
         RawPart::File {
             name,
@@ -950,7 +1069,7 @@ fn part_violation(part: &RawPart, limits: &PartLimits, inline_so_far: u64) -> Op
             if *size > limits.inline_max_bytes {
                 return Some("file part is over the inline cap");
             }
-            if inline_so_far.saturating_add(*size) > MAX_INLINE_FILE_TOTAL {
+            if inline_so_far.saturating_add(sizes.inline) > MAX_INLINE_FILE_TOTAL {
                 return Some("file parts are over the per-message inline total");
             }
             if Sha256::digest(bytes).as_slice() != sha256 {
@@ -961,42 +1080,39 @@ fn part_violation(part: &RawPart, limits: &PartLimits, inline_so_far: u64) -> Op
     }
 }
 
-pub(crate) fn inline_size(part: &RawPart) -> u64 {
-    match part {
-        RawPart::File {
-            size,
-            bytes: Some(_),
-            ..
-        } => *size,
-        _ => 0,
-    }
-}
-
 /// The receiver's admission: the parts that pass, in order, and how many did not. A part
-/// past `MAX_PARTS` or breaking a rule goes; then parts go from the tail until the encoded
-/// list fits `MAX_PARTS_BYTES`. A hash mismatch is noted once per message.
+/// past `MAX_PARTS` or breaking a rule goes; then parts go from the tail until the list's
+/// header and the kept parts, at their sizes as received, fit `MAX_PARTS_BYTES`. A hash
+/// mismatch is noted once per message.
 pub(crate) fn admit_parts(
     parts: Vec<RawPart>,
+    wire: &PartsWire,
     limits: &PartLimits,
     source_destination: &str,
 ) -> (Vec<RawPart>, u32) {
+    debug_assert_eq!(parts.len(), wire.sizes.len());
     let mut admitted = Vec::new();
+    let mut kept = PartsWire {
+        header: wire.header,
+        sizes: Vec::new(),
+    };
     let mut dropped = 0u32;
     let mut inline_so_far = 0u64;
     let mut hash_mismatch = false;
-    for (index, part) in parts.into_iter().enumerate() {
+    for (index, (part, sizes)) in parts.into_iter().zip(&wire.sizes).enumerate() {
         if index >= MAX_PARTS {
             dropped += 1;
             continue;
         }
-        match part_violation(&part, limits, inline_so_far) {
+        match part_violation(&part, sizes, limits, inline_so_far) {
             Some(rule) => {
                 hash_mismatch |= rule == SHA256_MISMATCH;
                 dropped += 1;
             }
             None => {
-                inline_so_far += inline_size(&part);
+                inline_so_far = inline_so_far.saturating_add(sizes.inline);
                 admitted.push(part);
+                kept.sizes.push(*sizes);
             }
         }
     }
@@ -1006,23 +1122,24 @@ pub(crate) fn admit_parts(
             short(source_destination)
         );
     }
-    while !admitted.is_empty() && packed_len(&encode_parts(&admitted)) > MAX_PARTS_BYTES {
+    while !admitted.is_empty() && kept.encoded_len() > MAX_PARTS_BYTES {
         admitted.pop();
+        kept.sizes.pop();
         dropped += 1;
     }
     (admitted, dropped)
 }
 
 /// `part` as the receiver would keep it, so the sender's caps measure what travels: text
-/// cleaned, data sanitised. Text that cleans to nothing is refused rather than sent for
-/// the receiver to drop.
+/// cleaned, data cleaned. Text that cleans to nothing is refused rather than sent for the
+/// receiver to drop.
 fn normalise_part(part: RawPart) -> Result<RawPart, &'static str> {
     Ok(match part {
         RawPart::Text { text } => RawPart::Text {
             text: display_text(&text, usize::MAX).ok_or("text part is blank")?,
         },
         RawPart::Data { data } => RawPart::Data {
-            data: sanitize_fields(data).map_err(|_| DATA_PART_RULE)?,
+            data: clean_fields(data).map_err(|_| DATA_PART_RULE)?,
         },
         file @ RawPart::File { .. } => file,
     })
@@ -1039,7 +1156,7 @@ fn keep_part(
         RawPart::Text { text } => {
             display_text(&text, PEER_CONTENT_MAX_CHARS).map(|text| Part::Text { text })
         }
-        RawPart::Data { data } => sanitize_fields(data).ok().map(|data| Part::Data { data }),
+        RawPart::Data { data } => clean_fields(data).ok().map(|data| Part::Data { data }),
         RawPart::File {
             name,
             size,
@@ -1124,7 +1241,8 @@ impl OutboundPeer {
     }
 
     /// `new` with `parts`, refused whole on the first rule any part breaks: the receiver
-    /// would drop that part, and the sender is better told than silently trimmed.
+    /// would drop that part, and the sender is better told than silently trimmed. Every
+    /// byte cap measures the bytes this message is sent as.
     pub(crate) fn with_parts(
         kind: PeerKind,
         content: &str,
@@ -1157,9 +1275,17 @@ impl OutboundPeer {
             return Err(SendError::InvalidFields("in_reply_to is not a message id"));
         }
         let fields = fields
-            .map(sanitize_fields)
+            .map(clean_fields)
             .transpose()
             .map_err(SendError::InvalidFields)?;
+        if fields
+            .as_ref()
+            .is_some_and(|fields| !fields_fit(emitted_fields_len(fields)))
+        {
+            return Err(SendError::InvalidFields(
+                "the fields are too large once serialised",
+            ));
+        }
         if parts.len() > MAX_PARTS {
             return Err(SendError::InvalidParts("too many parts"));
         }
@@ -1168,14 +1294,15 @@ impl OutboundPeer {
             .map(normalise_part)
             .collect::<Result<Vec<_>, _>>()
             .map_err(SendError::InvalidParts)?;
+        let wire = PartsWire::of_emitted(&parts);
         let mut inline_so_far = 0u64;
-        for part in &parts {
-            if let Some(rule) = part_violation(part, limits, inline_so_far) {
+        for (part, sizes) in parts.iter().zip(&wire.sizes) {
+            if let Some(rule) = part_violation(part, sizes, limits, inline_so_far) {
                 return Err(SendError::InvalidParts(rule));
             }
-            inline_so_far += inline_size(part);
+            inline_so_far = inline_so_far.saturating_add(sizes.inline);
         }
-        if packed_len(&encode_parts(&parts)) > MAX_PARTS_BYTES {
+        if wire.encoded_len() > MAX_PARTS_BYTES {
             return Err(SendError::InvalidParts("parts are too large once encoded"));
         }
         Ok(Self {
@@ -1381,6 +1508,7 @@ struct BodyExtras {
     disposition: Option<Disposition>,
     retry_after: Option<u32>,
     parts: Vec<RawPart>,
+    parts_wire: PartsWire,
     dropped_parts: u32,
 }
 
@@ -1389,8 +1517,8 @@ struct BodyExtras {
 /// disposition, `Answered` when it names none or one this build does not know; nothing
 /// else carries one. A `retry_after` is kept only on a reply whose disposition is
 /// `Refused` or `BudgetExhausted`. A `parts` that is not a list reads as no parts with one
-/// dropped.
-fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
+/// dropped. `raw` is the map `body` was decoded from.
+fn body_extras(body: MapReader<'_>, raw: &[u8], kind: PeerKind) -> BodyExtras {
     let thread = body
         .text_lossy("thread")
         .and_then(Result::ok)
@@ -1409,25 +1537,64 @@ fn body_extras(body: MapReader<'_>, kind: PeerKind) -> BodyExtras {
     .then(|| body.u64("retry_after").and_then(Result::ok))
     .flatten()
     .and_then(|secs| u32::try_from(secs).ok());
-    let (parts, dropped_parts) = match body.get("parts") {
-        None => (Vec::new(), 0),
-        Some(value) => decode_parts(value),
+    let (parts, parts_wire, dropped_parts) = match body.get("parts") {
+        None => (Vec::new(), PartsWire::default(), 0),
+        Some(value) => decode_parts(
+            value,
+            &found_or_encoded(map_get(raw, "parts", Dupes::FirstWins), || value.clone()),
+        ),
     };
     BodyExtras {
         thread,
         disposition,
         retry_after,
         parts,
+        parts_wire,
         dropped_parts,
     }
 }
 
-/// Reads a `/message` body. Anything the sender's own `OutboundPeer::new` would have
-/// refused is refused here too: a well-behaved peer never sends it, so it is not worth
-/// truncating for. Fields that nest too deeply are dropped and the message kept, and a
-/// bulletin's `in_reply_to` is read as absent once it has passed the id check.
+/// The extent of `key`'s value in the map `raw`, or 0 when `value`, what the reader took
+/// for it, is absent.
+fn extent_of(raw: &[u8], key: &str, value: Option<&Value>) -> usize {
+    value.map_or(0, |value| {
+        found_or_encoded(map_get(raw, key, Dupes::FirstWins), || value.clone()).len()
+    })
+}
+
+/// A `/message` body as the transport decoded it, beside the bytes it was decoded from.
+pub(crate) struct ReceivedBody<'a> {
+    pub value: &'a Value,
+    pub bytes: Vec<u8>,
+}
+
+impl<'a> ReceivedBody<'a> {
+    /// `value` encoded once, before anything reads it. The transport hands the handler
+    /// only the decoded body, so this counts a non-minimal encoding at its minimal size.
+    pub(crate) fn from_value(value: &'a Value) -> Self {
+        Self {
+            value,
+            bytes: encoded(value),
+        }
+    }
+}
+
+/// `from_received_body` over a body encoded once from its decoded value.
+#[cfg(test)]
 pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> {
-    let body = MapReader::of(body, Dupes::FirstWins).ok_or("the body is not a map")?;
+    from_received_body(&ReceivedBody::from_value(body)).map(|(body, _)| body)
+}
+
+/// Reads a `/message` body, with the extents of its `fields` and `parts` in the bytes it
+/// arrived as. Anything the sender's own `OutboundPeer::new` would have refused is refused
+/// here too: a well-behaved peer never sends it, so it is not worth truncating for.
+/// Fields that nest too deeply are dropped and the message kept, and a bulletin's
+/// `in_reply_to` is read as absent once it has passed the id check.
+pub(crate) fn from_received_body(
+    received: &ReceivedBody<'_>,
+) -> Result<(PeerBody, WireSizes), &'static str> {
+    let raw = &received.bytes;
+    let body = MapReader::of(received.value, Dupes::FirstWins).ok_or("the body is not a map")?;
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
     }
@@ -1456,7 +1623,8 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
         .and_then(Result::ok)
         .filter(|content| content.chars().count() <= PEER_CONTENT_MAX_CHARS)
         .ok_or("content is missing, not text or too long")?;
-    let fields = match body.get("fields") {
+    let fields_value = body.get("fields");
+    let fields = match fields_value {
         None => None,
         Some(value @ Value::Map(_)) => json_from_rmpv(value, 1),
         Some(_) => return Err("fields is not a map"),
@@ -1470,22 +1638,29 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
         disposition,
         retry_after,
         parts,
+        parts_wire,
         dropped_parts,
-    } = body_extras(body, kind);
-    Ok(PeerBody {
-        kind,
-        id,
-        in_reply_to,
-        title,
-        content,
-        fields,
-        timestamp,
-        thread,
-        disposition,
-        retry_after,
-        parts,
-        dropped_parts,
-    })
+    } = body_extras(body, raw, kind);
+    Ok((
+        PeerBody {
+            kind,
+            id,
+            in_reply_to,
+            title,
+            content,
+            fields,
+            timestamp,
+            thread,
+            disposition,
+            retry_after,
+            parts,
+            dropped_parts,
+        },
+        WireSizes {
+            fields: extent_of(raw, "fields", fields_value),
+            parts: parts_wire,
+        },
+    ))
 }
 
 /// A peer message as a propagation node stores it: the words as LXMF title and content,
@@ -1535,15 +1710,29 @@ pub(crate) struct LxmfPeer {
     pub dropped_parts: u32,
 }
 
-/// Reads a fetched message as a peer message. Text is returned as sent: the recipient
-/// cannot refuse a stored message back to its sender, so `PeerMessage::new` caps it
-/// rather than dropping the words.
+/// `decode_received_peer_lxmf` without the extents.
 pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
+    decode_received_peer_lxmf(message).0
+}
+
+/// Reads a fetched message as a peer message, with the extents of its `fields` and
+/// `parts` in the LXMF fields as received; a message that kept no received bytes has its
+/// decoded fields encoded once instead. Text is returned as sent: the recipient cannot
+/// refuse a stored message back to its sender, so `PeerMessage::new` caps it rather than
+/// dropping the words.
+pub(crate) fn decode_received_peer_lxmf(message: &InboundMessage) -> (PeerLxmf, WireSizes) {
     let (name_hash, data) = match decode_typed(message, PEER_MESSAGE_TYPE) {
-        Typed::NotThisType => return PeerLxmf::NotAPeer,
-        Typed::Malformed(why) => return PeerLxmf::Malformed(why),
+        Typed::NotThisType => return (PeerLxmf::NotAPeer, WireSizes::default()),
+        Typed::Malformed(why) => return (PeerLxmf::Malformed(why), WireSizes::default()),
         Typed::Payload { name_hash, data } => (name_hash, data),
     };
+    let lxmf_fields = found_or_encoded(message.raw_fields.as_deref(), || {
+        message.fields.clone().unwrap_or(Value::Nil)
+    });
+    let raw = found_or_encoded(
+        map_get_uint(&lxmf_fields, u64::from(FIELD_CUSTOM_DATA)),
+        || Value::Map(data.to_vec()),
+    );
     let data = MapReader::new(data, Dupes::FirstWins);
     let DecodedCore {
         kind,
@@ -1552,7 +1741,7 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
     } = match DecodedCore::decode(data) {
         Ok(core) => core,
         Err(refusal) => {
-            return PeerLxmf::Malformed(match refusal {
+            let why = match refusal {
                 CoreRefusal::Kind => "kind is missing or unknown",
                 CoreRefusal::IdMissing => "id is missing or blank",
                 CoreRefusal::IdInvalid => {
@@ -1560,7 +1749,8 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
                 }
                 CoreRefusal::InReplyTo => "in_reply_to is not a message id",
                 CoreRefusal::ReplyWithoutInReplyTo => REPLY_WITHOUT_IN_REPLY_TO,
-            });
+            };
+            return (PeerLxmf::Malformed(why), WireSizes::default());
         }
     };
     let BodyExtras {
@@ -1568,29 +1758,34 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
         disposition,
         retry_after,
         parts,
+        parts_wire,
         dropped_parts,
-    } = body_extras(data, kind);
+    } = body_extras(data, &raw, kind);
     let bytes_text = |bytes: &Option<Vec<u8>>| {
         bytes
             .as_deref()
             .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
     };
-    PeerLxmf::Peer(Box::new(LxmfPeer {
+    let fields = data.get("fields");
+    let peer = LxmfPeer {
         name_hash,
         kind,
         id,
         in_reply_to,
         title: bytes_text(&message.title),
         content: bytes_text(&message.content).unwrap_or_default(),
-        fields: data
-            .get("fields")
-            .and_then(|fields| json_from_rmpv(fields, 1)),
+        fields: fields.and_then(|fields| json_from_rmpv(fields, 1)),
         thread,
         disposition,
         retry_after,
         parts,
         dropped_parts,
-    }))
+    };
+    let sizes = WireSizes {
+        fields: extent_of(&raw, "fields", fields),
+        parts: parts_wire,
+    };
+    (PeerLxmf::Peer(Box::new(peer)), sizes)
 }
 
 /// The handler's answer once the message is in the inbox.
@@ -1807,10 +2002,10 @@ impl fmt::Display for SendError {
 }
 
 /// The next step after an `InvalidFields` reason, keyed on the reason's own text as the
-/// access rules are. The two `sanitize_fields` size rules share the caps-and-trim tail;
-/// the two id rules name where the id to pass is shown; a serialisation failure is this
-/// build's fault, not the fields'. A reason this table does not know carries its own
-/// next step already (the tool's `kind` refusals do), so nothing is appended to it.
+/// access rules are. The depth and size rules on `fields` share the caps-and-trim tail;
+/// the two id rules name where the id to pass is shown. A reason this table does not
+/// know carries its own next step already (the tool's `kind` refusals do), so nothing is
+/// appended to it.
 fn fields_remedy(reason: &str) -> String {
     match reason {
         "the fields nest too deeply" | "the fields are too large once serialised" => format!(
@@ -1819,9 +2014,6 @@ fn fields_remedy(reason: &str) -> String {
         "in_reply_to is not a message id" | "thread is not a message id" => {
             "; pass the id exactly as `.mesh messaging inbox` or mesh__check_inbox shows it"
                 .to_string()
-        }
-        "the fields cannot be serialised" => {
-            "; this Coyote could not serialise fields it had already cleaned; report it".to_string()
         }
         _ => String::new(),
     }
@@ -2173,10 +2365,13 @@ pub(crate) fn is_farewell(kind: PeerKind, fields: Option<&serde_json::Value>) ->
 
 /// `is_farewell` on the raw `fields`, which must also survive the caps: fields over a cap
 /// are dropped on receipt, taking any `presence` with them, so the bulletin is an
-/// ordinary one.
-pub(crate) fn is_farewell_as_kept(kind: PeerKind, fields: Option<serde_json::Value>) -> bool {
-    is_farewell(kind, fields.as_ref())
-        && fields.is_some_and(|fields| sanitize_fields(fields).is_ok())
+/// ordinary one. `fields_len` is their size as received.
+pub(crate) fn is_farewell_as_kept(
+    kind: PeerKind,
+    fields: Option<serde_json::Value>,
+    fields_len: usize,
+) -> bool {
+    is_farewell(kind, fields.as_ref()) && kept_fields(fields, fields_len).is_some()
 }
 
 /// When a farewell stamped `timestamp` (unix seconds) and received at `received_at` was
@@ -4629,8 +4824,8 @@ impl Handler for PeerMessageHandler {
         let destination_hex = request.destination_hash.to_hex_string();
         let (id8, dest8) = (short(&identity_hex), short(&destination_hex));
         let link = request.link_id.to_hex_string();
-        let mut body = match from_request_body(&request.body) {
-            Ok(body) => body,
+        let (mut body, sizes) = match from_received_body(&ReceivedBody::from_value(&request.body)) {
+            Ok(read) => read,
             Err(why) => {
                 debug!(
                     "Mesh message from {id8} (instance {dest8}) on link {link} refused: {}",
@@ -4649,10 +4844,7 @@ impl Handler for PeerMessageHandler {
         // A farewell's raw fields must say leaving and survive the caps: fields that
         // break a cap take the presence with them, so the bulletin lands as an ordinary one.
         let raw_farewell = is_farewell(body.kind, body.fields.as_ref());
-        let fields = body
-            .fields
-            .take()
-            .and_then(|fields| sanitize_fields(fields).ok());
+        let fields = kept_fields(body.fields.take(), sizes.fields);
         if raw_farewell && fields.is_some() {
             debug!(
                 "Mesh farewell {} from {id8} (instance {dest8}) received on link {link}",
@@ -4690,7 +4882,7 @@ impl Handler for PeerMessageHandler {
             return Reply::Code(RefusalCode::Throttled);
         }
         // The sender checks the acknowledgement against the id it sent, so the raw wire
-        // id is echoed; the alphabet check in `from_request_body` has already bounded it.
+        // id is echoed; the alphabet check in `from_received_body` has already bounded it.
         let id = body.id.clone();
         let kind = body.kind;
         let raw = RawPeerMessage::arrived(
@@ -4710,6 +4902,7 @@ impl Handler for PeerMessageHandler {
             let message = PeerMessage::new_with_fields(
                 raw,
                 fields,
+                &sizes.parts,
                 &surface.part_limits(),
                 surface.inbox_staging().as_ref(),
             );
@@ -4753,7 +4946,8 @@ impl InboundSink for PeerRouting<'_> {
         let id8 = short(&message.source_identity_hash);
         // The sending instance and the local destination are filled in below, once the
         // signer's identity has been read and the surface found.
-        let (name_hash, mut raw) = match decode_peer_lxmf(&message) {
+        let (peer, sizes) = decode_received_peer_lxmf(&message);
+        let (name_hash, mut raw) = match peer {
             PeerLxmf::NotAPeer => return self.inner.deliver(message),
             PeerLxmf::Malformed(why) => {
                 debug!(
@@ -4816,10 +5010,7 @@ impl InboundSink for PeerRouting<'_> {
         };
         // Judged as on a link.
         let raw_farewell = is_farewell(kind, raw.fields.as_ref());
-        let fields = raw
-            .fields
-            .take()
-            .and_then(|fields| sanitize_fields(fields).ok());
+        let fields = kept_fields(raw.fields.take(), sizes.fields);
         if raw_farewell && fields.is_some() {
             debug!(
                 "Propagated farewell {} from {id8} (instance {dest8}) taken as presence",
@@ -4851,8 +5042,13 @@ impl InboundSink for PeerRouting<'_> {
             Ok(()) => surface.inbox_staging(),
             Err(_) => None,
         };
-        let peer =
-            PeerMessage::new_with_fields(raw, fields, &surface.part_limits(), staging.as_ref());
+        let peer = PeerMessage::new_with_fields(
+            raw,
+            fields,
+            &sizes.parts,
+            &surface.part_limits(),
+            staging.as_ref(),
+        );
         if let Err(refusal) = admitted {
             debug!(
                 "Propagated {kind} {} from {id8} (instance {dest8}) over its limit: {}; filed in the inbox without an envoy run and without staging its inline files, the surface answers the first refusal of the hour",
@@ -7729,9 +7925,7 @@ mod tests {
 
     /// `presence: leaving` padded so the fields encode to exactly `len` bytes of msgpack.
     fn padded_farewell_fields(len: usize) -> serde_json::Value {
-        let padded = |pad: usize| {
-            serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "x".repeat(pad) })
-        };
+        let padded = |pad: usize| serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "x".repeat(pad) });
         let encoded = |fields: &serde_json::Value| packed_len(&rmpv_from_json(fields));
         let overhead = encoded(&padded(1_000)) - 1_000;
         let fields = padded(len - overhead);
@@ -11183,10 +11377,7 @@ mod tests {
         let thread = "b".repeat(PEER_ID_MAX_CHARS);
         // A fixmap, the `k` key and a str16 header take 6 bytes.
         let fields = serde_json::json!({ "k": "x".repeat(PEER_FIELDS_MAX_BYTES - 6) });
-        assert_eq!(
-            packed_len(&rmpv_from_json(&fields)),
-            PEER_FIELDS_MAX_BYTES
-        );
+        assert_eq!(packed_len(&rmpv_from_json(&fields)), PEER_FIELDS_MAX_BYTES);
         let name = "n".repeat(1_024);
         let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
         // The inline total counts each file's bin header: a bin32 on the large file, a
@@ -11537,12 +11728,7 @@ mod tests {
             InboundMessage {
                 fields: Some(rmpv::decode::read_value(&mut Cursor::new(&raw)).unwrap()),
                 raw_fields: Some(raw),
-                ..inbound(
-                    None,
-                    None,
-                    Some(stored.content.clone()),
-                    &identity,
-                )
+                ..inbound(None, None, Some(stored.content.clone()), &identity)
             }
         };
         let inner = CountingSink::default();
@@ -11589,8 +11775,10 @@ mod tests {
             parts
                 .iter()
                 .zip(&emitted.sizes)
-                .all(|(part, sizes)| part_violation(part, sizes, &PartLimits::default(), 0)
-                    .is_none()),
+                .all(
+                    |(part, sizes)| part_violation(part, sizes, &PartLimits::default(), 0)
+                        .is_none()
+                ),
             "every part passes its own rule"
         );
         let encoded = packed_len(&encode_parts(&parts));

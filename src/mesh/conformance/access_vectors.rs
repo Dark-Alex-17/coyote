@@ -502,6 +502,7 @@ fn fetched(
         title,
         content,
         fields,
+        raw_fields: None,
         stamp_value: None,
     }
 }

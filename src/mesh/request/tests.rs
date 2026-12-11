@@ -8849,6 +8849,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }
@@ -9081,6 +9082,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }
@@ -10445,6 +10447,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }

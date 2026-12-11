@@ -52,9 +52,9 @@ use crate::mesh::message::{
     CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, HeldPathWarmUp,
     INBOX_FULL_TEXT_POINTER, ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS,
     PRESENCE_LEAVING, Part, PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage,
-    PeerMessageHandler, PeerRouting, PeerSurface, PeerVia, RawPart, RawPeerMessage,
-    RepliesForOtherSessions, Route, SendError, SendOutcome, collect_next_action, from_request_body,
-    is_farewell_as_kept, is_wire_id, unix_now,
+    PeerMessageHandler, PeerRouting, PeerSurface, PeerVia, RawPart, RawPeerMessage, ReceivedBody,
+    RepliesForOtherSessions, Route, SendError, SendOutcome, collect_next_action,
+    from_received_body, is_farewell_as_kept, is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -4745,8 +4745,9 @@ impl AllowObserver for AllowedRequestHook {
     fn allowed(&self, destination: &AddressHash, path_hash: PathHash, body: &rmpv::Value) {
         let destination = destination.to_hex_string();
         let farewell = path_hash == PathHash::of(MESSAGE_PATH)
-            && from_request_body(body)
-                .is_ok_and(|body| is_farewell_as_kept(body.kind, body.fields));
+            && from_received_body(&ReceivedBody::from_value(body)).is_ok_and(|(body, sizes)| {
+                is_farewell_as_kept(body.kind, body.fields, sizes.fields)
+            });
         if !farewell {
             self.peers.note_presence(&destination, SystemTime::now());
             if self.peers.clear_left(&destination) {
@@ -9349,7 +9350,7 @@ mod tests {
     use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
     use crate::mesh::message::{
         PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
-        is_received_reply, peer_lxmf_message, to_request_body,
+        from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
     };
     use crate::mesh::peers::PEER_TTL;
     #[cfg(unix)]
@@ -10972,6 +10973,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         });
 
@@ -11130,6 +11132,7 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: lxmf.fields,
+                    raw_fields: None,
                     stamp_value: None,
                 },
             )
@@ -11212,6 +11215,7 @@ mod tests {
             title: message.title.clone(),
             content: Some(message.content.clone()),
             fields: message.fields.clone(),
+            raw_fields: None,
             stamp_value: None,
         };
 
@@ -14476,6 +14480,7 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: Some(Value::Map(fields)),
+                    raw_fields: None,
                     stamp_value: None,
                 },
             )
@@ -14526,6 +14531,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         });
         assert!(!slot.correlations().is_open("q-stored"));
@@ -19927,6 +19933,7 @@ mod tests {
                 title: None,
                 content: Some(lxmf.content),
                 fields: lxmf.fields,
+                raw_fields: None,
                 stamp_value: None,
             });
 
@@ -19975,6 +19982,7 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: lxmf.fields,
+                    raw_fields: None,
                     stamp_value: None,
                 }
             };

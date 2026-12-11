@@ -42,8 +42,8 @@ use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
     PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
     PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
-    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes,
-    admit_parts, decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
+    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes, admit_parts,
+    decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
     from_request_body, is_received_reply, is_wire_id, kept_fields, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
@@ -10155,7 +10155,11 @@ fn inline_files_totalling(total: usize, non_minimal: bool) -> Vec<u8> {
 /// header is an array16 and every `type` key sits behind a str8 header.
 fn text_parts_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
     let element = |text: &str| {
-        let type_key = if non_minimal { str8("type") } else { key("type") };
+        let type_key = if non_minimal {
+            str8("type")
+        } else {
+            key("type")
+        };
         raw_map(vec![
             (type_key, packed(&Value::from("text"))),
             (key("text"), packed(&Value::from(text))),

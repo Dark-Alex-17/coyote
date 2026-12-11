@@ -5072,6 +5072,7 @@ mod tests {
             title: message.title.clone(),
             content: Some(message.content.clone()),
             fields: message.fields.clone(),
+            raw_fields: None,
             stamp_value: None,
         }
     }

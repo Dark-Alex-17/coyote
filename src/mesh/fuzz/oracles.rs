@@ -22,9 +22,9 @@ use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_f
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_MESSAGE_TYPE,
-    PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf, PeerMessage, PeerVia,
-    RawPart, RawPeerMessage, admit_parts, decode_peer_lxmf, encode_parts, from_request_body,
-    inline_size, is_wire_id, packed_len, to_request_body,
+    PEER_WIRE_VERSION, Part, PartLimits, PartSizes, PartsWire, PeerBody, PeerKind, PeerLxmf,
+    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, admit_parts,
+    decode_received_peer_lxmf, from_received_body, from_request_body, is_wire_id, to_request_body,
 };
 use crate::mesh::pending::{
     CorrelationKind, PENDING_RECORD_VERSION, PENDING_TTL, PendingRecord, PendingState, PendingStore,
@@ -3607,7 +3607,7 @@ fn expect_body_gate(value: &Value) -> Option<&'static str> {
 
 fn check_body(value: &Value) -> Result<(), String> {
     let gate = expect_body_gate(value);
-    match from_request_body(value) {
+    match from_received_body(&ReceivedBody::from_value(value)) {
         Err(reason) => {
             ensure(BODY_REASONS.contains(&reason), || {
                 format!("message body: `{reason}` is not one of the refusals the body table names")
@@ -3621,7 +3621,7 @@ fn check_body(value: &Value) -> Result<(), String> {
                 None => Ok(()),
             }
         }
-        Ok(body) => {
+        Ok((body, sizes)) => {
             ensure(gate.is_none(), || {
                 format!(
                     "message body: a body that is not a map or not version 1 must be refused, got {body:?}"
@@ -3666,32 +3666,67 @@ fn check_body(value: &Value) -> Result<(), String> {
                     "message body round trip: from_request_body(to_request_body(body)) must equal body with nothing dropped; got {again:?} for {body:?}"
                 )
             })?;
-            check_admission(&body.parts, body.dropped_parts)
+            check_admission(&body.parts, &sizes.parts, body.dropped_parts)
         }
     }
 }
 
+/// The sizes as read of the parts `admitted` kept, matched in order against the parts
+/// read, since admission only ever drops.
+fn kept_sizes<'a>(
+    parts: &[RawPart],
+    sizes: &'a [PartSizes],
+    admitted: &[RawPart],
+) -> Result<Vec<&'a PartSizes>, String> {
+    let mut read = parts.iter().zip(sizes);
+    admitted
+        .iter()
+        .map(|part| {
+            read.by_ref()
+                .find(|(candidate, _)| *candidate == part)
+                .map(|(_, sizes)| sizes)
+                .ok_or_else(|| format!("message parts: {part:?} was admitted but not read"))
+        })
+        .collect()
+}
+
 /// The receiver's part admission on what a codec read, with no inbox to stage into: what
-/// `admit_parts` keeps fits every cap and `PeerMessage::new_with` keeps only what passed,
-/// every file name and reference still a wire path, no inline file kept as a path, and
-/// every part the sender attached either kept or counted.
-fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String> {
+/// `admit_parts` keeps fits every cap on the sizes the parts arrived at and the message
+/// keeps only what passed, every file name and reference still a wire path, no inline
+/// file kept as a path, and every part the sender attached either kept or counted.
+fn check_admission(
+    parts: &[RawPart],
+    wire: &PartsWire,
+    dropped_on_read: u32,
+) -> Result<(), String> {
     let source_destination = "0b".repeat(ADDRESS_HASH_SIZE);
-    let (admitted, dropped) =
-        admit_parts(parts.to_vec(), &PartLimits::default(), &source_destination);
+    ensure(wire.sizes.len() == parts.len(), || {
+        format!(
+            "message parts: {} parts read but {} measured",
+            parts.len(),
+            wire.sizes.len()
+        )
+    })?;
+    let (admitted, dropped) = admit_parts(
+        parts.to_vec(),
+        wire,
+        &PartLimits::default(),
+        &source_destination,
+    );
     ensure(admitted.len() <= MAX_PARTS, || {
         format!(
             "message parts: at most {MAX_PARTS} parts are admitted, got {}",
             admitted.len()
         )
     })?;
-    let encoded = packed_len(&encode_parts(&admitted));
-    ensure(encoded <= MAX_PARTS_BYTES, || {
+    let kept = kept_sizes(parts, &wire.sizes, &admitted)?;
+    let received = wire.header + kept.iter().map(|sizes| sizes.element).sum::<usize>();
+    ensure(received <= MAX_PARTS_BYTES, || {
         format!(
-            "message parts: the admitted parts encode to {encoded} bytes, over {MAX_PARTS_BYTES}"
+            "message parts: the admitted parts took {received} bytes as received, over {MAX_PARTS_BYTES}"
         )
     })?;
-    let inline_total: u64 = admitted.iter().map(inline_size).sum();
+    let inline_total: u64 = kept.iter().map(|sizes| sizes.inline).sum();
     ensure(inline_total <= MAX_INLINE_FILE_TOTAL, || {
         format!("message parts: {inline_total} inline bytes admitted, over {MAX_INLINE_FILE_TOTAL}")
     })?;
@@ -3703,7 +3738,7 @@ fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String
         )
     })?;
 
-    let message = PeerMessage::new_with(
+    let message = PeerMessage::new_with_fields(
         RawPeerMessage {
             source_identity: "0a".repeat(ADDRESS_HASH_SIZE),
             source_destination,
@@ -3722,6 +3757,8 @@ fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String
             parts: parts.to_vec(),
             dropped_parts: dropped_on_read,
         },
+        None,
+        wire,
         &PartLimits::default(),
         None,
     );
@@ -4074,12 +4111,13 @@ fn inbound_message(content: Vec<u8>, fields: Value) -> InboundMessage {
         title: None,
         content: Some(content),
         fields: Some(fields),
+        raw_fields: None,
         stamp_value: None,
     }
 }
 
 fn check_peer_fields(fields: &Value) -> Result<(), String> {
-    let observed = decode_peer_lxmf(&inbound_with(fields.clone()));
+    let (observed, sizes) = decode_received_peer_lxmf(&inbound_with(fields.clone()));
     match (expect_typed(fields, PEER_MESSAGE_TYPE), &observed) {
         (None, PeerLxmf::NotAPeer) => Ok(()),
         (Some(_), PeerLxmf::Malformed(reason)) => ensure(PEER_REASONS.contains(reason), || {
@@ -4094,7 +4132,7 @@ fn check_peer_fields(fields: &Value) -> Result<(), String> {
                 .ok_or_else(|| "peer fields: a peer came from a custom data map".to_string())?;
             check_in_reply_to_per_kind(peer.kind, peer.in_reply_to.as_deref())?;
             check_extras(data, &DecodedExtras::of_peer(peer))?;
-            check_admission(&peer.parts, peer.dropped_parts)
+            check_admission(&peer.parts, &sizes.parts, peer.dropped_parts)
         }
         (expected, observed) => Err(format!(
             "peer fields: typed={expected:?} by the predicate, decoded as {observed:?}"

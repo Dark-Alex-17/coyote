@@ -20,6 +20,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{IdentityStanding, TrustStore};
+use crate::mesh::wire_extent::{array_items, is_nil};
 use crate::mesh::{
     PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, mesh_cache_dir, parse_rfc3339, rfc3339_utc,
     write_atomically,
@@ -27,14 +28,19 @@ use crate::mesh::{
 use crate::utils::fs::{create_private_dir_all, read_holder_pid, write_holder_pid};
 
 use async_trait::async_trait;
+use lxmf_core::LxmfError;
+use lxmf_core::constants::{DESTINATION_LENGTH, SIGNATURE_LENGTH};
 use lxmf_core::identity::PrivateIdentity as CorePrivateIdentity;
 use lxmf_core::message::WireMessage;
 use lxmf_core::stamp::invalid_stamp_value;
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::hash::AddressHash;
-use rns_transport::identity::{Identity, PrivateIdentity as TransportIdentity};
-use rns_transport::identity_bridge::{to_core_identity, to_core_private_identity};
+use rns_transport::identity::{Identity, PUBLIC_KEY_LENGTH, PrivateIdentity as TransportIdentity};
+use rns_transport::identity_bridge::{
+    to_core_identity, to_core_private_identity, to_transport_private_identity,
+};
+use rns_transport::ratchets::decrypt_with_identity;
 use rns_transport::transport::Transport;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -516,6 +522,9 @@ pub(crate) struct InboundMessage {
     pub title: Option<Vec<u8>>,
     pub content: Option<Vec<u8>>,
     pub fields: Option<Value>,
+    /// `fields` as the sender encoded it, so a cap is judged on the bytes that arrived;
+    /// `None` when the message was not read off the wire.
+    pub raw_fields: Option<Vec<u8>>,
     /// The work value of the delivery stamp the sender attached, when it attached one.
     pub stamp_value: Option<u32>,
 }
@@ -1743,8 +1752,8 @@ impl BodyPipeline<'_> {
                 "destination is not ours".to_string(),
             )));
         }
-        let wire = match WireMessage::unpack_paper(body, self.recipient) {
-            Ok(wire) => wire,
+        let (wire, plain) = match unpack_paper_keeping_bytes(body, self.recipient) {
+            Ok(unpacked) => unpacked,
             Err(err) => return Ok(Err(Discard::Undecryptable(err.to_string()))),
         };
         let message_id = match wire.try_message_id() {
@@ -1790,9 +1799,42 @@ impl BodyPipeline<'_> {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: payload_fields(&plain),
             stamp_value,
         }))
     }
+}
+
+/// `WireMessage::unpack_paper`, which keeps none of what it decrypts, written out so the
+/// decrypted message comes back beside what it decoded to: `destination || source ||
+/// signature || payload`. It fails as the library does, error texts included.
+fn unpack_paper_keeping_bytes(
+    paper: &[u8],
+    recipient: &CorePrivateIdentity,
+) -> Result<(WireMessage, Vec<u8>), LxmfError> {
+    if paper.len() <= DESTINATION_LENGTH + PUBLIC_KEY_LENGTH {
+        return Err(LxmfError::Decode("paper message too short".into()));
+    }
+    let decrypted = decrypt_with_identity(
+        &to_transport_private_identity(recipient),
+        recipient.address_hash().as_slice(),
+        &paper[DESTINATION_LENGTH..],
+    )
+    .map_err(|err| LxmfError::Decode(format!("paper message decrypt failed: {err:?}")))?;
+    let mut wire = Vec::with_capacity(DESTINATION_LENGTH + decrypted.len());
+    wire.extend_from_slice(&paper[..DESTINATION_LENGTH]);
+    wire.extend_from_slice(&decrypted);
+    let message = WireMessage::unpack(&wire)?;
+    Ok((message, wire))
+}
+
+/// The payload's `fields` element as sent, `None` when it is nil or absent as
+/// `Payload::from_msgpack` reads it.
+fn payload_fields(wire: &[u8]) -> Option<Vec<u8>> {
+    let payload = wire.get(2 * DESTINATION_LENGTH + SIGNATURE_LENGTH..)?;
+    let items = array_items(payload, 4)?;
+    let fields = items.get(3).filter(|fields| !is_nil(fields))?;
+    Some(fields.to_vec())
 }
 
 /// `wait` on the node, unless `cancel` fires first. Only the waits on the node are

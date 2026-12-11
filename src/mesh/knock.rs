@@ -1156,6 +1156,7 @@ mod tests {
             title: None,
             content,
             fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }

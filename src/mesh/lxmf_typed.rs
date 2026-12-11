@@ -95,6 +95,7 @@ mod tests {
             title: None,
             content: None,
             fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }

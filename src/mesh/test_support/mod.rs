@@ -14,7 +14,9 @@ use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
 use super::lan_count::RnsdLanReader;
 #[cfg(unix)]
-use super::message::{PeerBody, from_request_body, is_farewell_as_kept, received_reply};
+use super::message::{
+    PeerBody, emitted_fields_len, from_request_body, is_farewell_as_kept, received_reply,
+};
 use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
 pub(crate) use super::node::LAN_SILENT_NOTE;
@@ -1572,9 +1574,12 @@ impl PeerStub {
     /// read every other message as before.
     pub(crate) fn take_farewells(&self) -> Vec<PeerBody> {
         let mut seen = self.recorder.seen.lock();
-        let (farewells, rest) = seen
-            .drain(..)
-            .partition(|body| is_farewell_as_kept(body.kind, body.fields.clone()));
+        // Every body here came from this build's own encoder, so encoding the decoded
+        // fields again gives back the bytes that were sent.
+        let (farewells, rest) = seen.drain(..).partition(|body| {
+            let fields_len = body.fields.as_ref().map_or(0, emitted_fields_len);
+            is_farewell_as_kept(body.kind, body.fields.clone(), fields_len)
+        });
         *seen = rest;
         farewells
     }

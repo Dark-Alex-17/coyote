@@ -27,7 +27,7 @@ use crate::mesh::grants::{
 };
 use crate::mesh::inbox::{InboxStaging, StageError, inbox_root};
 use crate::mesh::message::{
-    PEER_REQUEST_TIMEOUT, PEER_WIRE_VERSION, PartLimits, RawPart, admit_parts,
+    PEER_REQUEST_TIMEOUT, PEER_WIRE_VERSION, PartLimits, PartsWire, RawPart, admit_parts,
 };
 use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
 use crate::mesh::request::{
@@ -426,7 +426,9 @@ fn run_wire(probe: &WireProbe) -> Result<(), String> {
                 bytes: reference.is_none().then_some(bytes),
                 reference: reference.map(str::to_string),
             };
-            let (admitted, dropped) = admit_parts(vec![part], &PartLimits::default(), "peer");
+            let parts = vec![part];
+            let wire = PartsWire::of_emitted(&parts);
+            let (admitted, dropped) = admit_parts(parts, &wire, &PartLimits::default(), "peer");
             same("file part admitted", admitted.len() == 1, *kept)?;
             same("file parts dropped", dropped, u32::from(!*kept))
         }
