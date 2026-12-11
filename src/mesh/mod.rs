@@ -451,6 +451,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn display_text_cut_to_nothing_is_absent() {
+        assert_eq!(display_text("x", 0), None);
+    }
+
     /// `count` four-letter words separated by spaces: `5 * count - 1` characters.
     fn words(count: usize) -> String {
         (0..count)
