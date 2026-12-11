@@ -3785,7 +3785,8 @@ nodes: {}
                     "git-master",
                     "iwe-knowledge-base",
                 ],
-                &["fs_mkdir", "git_command"],
+                // git_command is not withheld here: the owner grants it to sisyphus directly.
+                &["fs_mkdir"],
             ),
         ];
         for (agent, instructed, withheld) in agents {
