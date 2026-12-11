@@ -11460,6 +11460,102 @@ mod tests {
         );
     }
 
+    /// A parked message moving into the queue keeps its place until it is counted there:
+    /// the dispatch holds `envoy_admission` from the offer until `held_count` drops, so
+    /// an admission arriving mid-move waits for it and then finds the bound full, rather
+    /// than claiming the place the move is still using.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue() {
+        struct BlockingMove {
+            limits: Arc<PeerLimits>,
+            waiting: AtomicUsize,
+            entered: std::sync::mpsc::Sender<()>,
+            release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl EnvoySink for BlockingMove {
+            fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+                self.limits
+                    .try_reserve(&job.message.source_identity, Instant::now())
+                    .map(drop)
+            }
+
+            fn accept_parked(&self, _: EnvoyJob) -> Result<(), PeerRefusal> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().recv_timeout(Duration::from_secs(10));
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn waiting(&self) -> usize {
+                self.waiting.load(Ordering::SeqCst)
+            }
+
+            fn answer(&self, _: &str, _: &str) -> bool {
+                false
+            }
+
+            fn holds(&self, _: &str) -> bool {
+                false
+            }
+
+            fn interrupt(&self) {}
+        }
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(BlockingMove {
+            limits: Arc::clone(slot.limits()),
+            waiting: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(release_rx),
+        });
+        slot.set_envoy(Arc::clone(&sink) as Arc<dyn EnvoySink>);
+        slot.watch_releases();
+        let identity = hex_lower(&PEER_IDENTITY);
+        let mut message = peer_message(PeerKind::Message, "gate-held-0", None);
+        message.via = PeerVia::StoreAndForward;
+
+        let in_flight = slot
+            .limits()
+            .try_reserve(&identity, Instant::now())
+            .unwrap();
+        slot.deliver_peer(message);
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 1, "parked");
+        sink.waiting.store(ENVOY_QUEUE_MAX - 1, Ordering::SeqCst);
+        drop(in_flight);
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the parked message was never offered to the queue");
+        assert!(
+            slot.envoy_admission.try_lock().is_none(),
+            "the move into the queue runs without the admission gate"
+        );
+
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (slot, sink) = (Arc::clone(&slot), Arc::clone(&sink));
+            move || {
+                let admitted = slot.admit_to_envoy(|| sink.waiting(), || Ok(()));
+                let _ = admitted_tx.send(admitted.map_err(|refusal| refusal.reason));
+            }
+        });
+        release_tx.send(()).unwrap();
+        let admitted = admitted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the admission never returned");
+        assert_eq!(admitted, Err(RefusalReason::EnvoyBusy));
+        assert_eq!(sink.waiting(), ENVOY_QUEUE_MAX);
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
+        assert!(slot.held.lock().is_empty());
+    }
+
     /// The store-and-forward path owes a refused sender one typed reply per identity,
     /// per reason, per hour; the link path owes none, since its code is the refusal.
     /// A refused reply is owed none either, since answering it would answer a reply,
