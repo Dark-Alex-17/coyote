@@ -5589,6 +5589,82 @@ mod tests {
         source.remove_dir();
     }
 
+    /// The first offer of a held message is judged against the node-wide bound too:
+    /// with eight parked, a held message from a third sender with room of its own is
+    /// refused busy and filed in the inbox, its received hook routed there, rather
+    /// than parked or queued. It never runs, and the eight still do once released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_held_message_from_a_sender_with_room_is_refused_busy_while_the_bound_is_full() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-busy");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let hooks = crate::mesh::events::RecordingHookSink::attach(&app.mesh.hooks());
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-busy-a");
+        let c = HeldSender::new("mesh-envoy-held-busy-c");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let from_a: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("busy parked {n}"))
+            .collect();
+        let from_a: Vec<&str> = from_a.iter().map(String::as_str).collect();
+        a.sync(&app, &from_a);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+        assert!(!runner.has_room());
+
+        let refused = c.sync(&app, &["busy third"]);
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(peer_of(&envelopes[0]).message_id, refused[0]);
+        assert!(idle.has("envoy_busy"), "{:?}", idle.texts());
+        assert!(!idle.has("peer_concurrency"), "{:?}", idle.texts());
+        assert_eq!(
+            routed_fires(&hooks),
+            [(refused[0].clone(), "inbox".to_string())]
+        );
+        assert!(!runner.has_room(), "the refused message took no place");
+
+        drop(a_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        let in_flight = |hex: &str| {
+            app.mesh
+                .limits()
+                .window_of(hex, Instant::now())
+                .map_or(0, |window| window.in_flight)
+        };
+        wait_until(
+            "the eight parked to be answered and their places given back",
+            || idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX && in_flight(&a.hex) == 0,
+        )
+        .await;
+        assert_eq!(
+            in_flight(&c.hex),
+            0,
+            "the refusal gave its reservation back"
+        );
+        runner.stop().await;
+        let mut ran = runs_of(&seen, &[&from_a[..], &["busy third"]].concat());
+        ran.sort();
+        let mut expected: Vec<String> = from_a.iter().map(|body| body.to_string()).collect();
+        expected.sort();
+        assert_eq!(ran, expected);
+        source.remove_dir();
+    }
+
     /// The node-wide bound is judged after everything an offer was judged on before
     /// it: with eight parked, a job carrying `in_reply_to` is still refused as a loop
     /// guard, a sender over its hourly token ceiling still hears that ceiling, and a
