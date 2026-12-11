@@ -28374,12 +28374,22 @@ mod tests {
 
         // Warning baseline for the shipped graphs: `_next`-routed unreachable
         // nodes, plus variable-shadowing on `coder` and `step-runner` (they
-        // declare variables whose names are also `initial_state` keys). A
-        // new rule that fires on a shipped asset (or a new bundled graph)
-        // must be recorded here deliberately.
+        // declare variables whose names are also `initial_state` keys), plus
+        // an uneven-depth join on `code-reviewer`. A new rule that fires on a
+        // shipped asset (or a new bundled graph) must be recorded here
+        // deliberately.
         let expected_warnings = BTreeMap::from([
             ("adversary".to_string(), Vec::new()),
-            ("code-reviewer".to_string(), Vec::new()),
+            (
+                "code-reviewer".to_string(),
+                vec![
+                    "cover_gate: fan-out 'cover_gate' reaches join 'synthesize' at uneven hop \
+                     depths ('map_domains' 2, 'aux_lanes' 2-3, 'downstream_sweep' 2); \
+                     'synthesize' runs once, after every branch that can still reach it has \
+                     arrived, so the shorter branches wait on the longest"
+                        .to_string(),
+                ],
+            ),
             (
                 "coder".to_string(),
                 [
