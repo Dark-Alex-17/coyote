@@ -2087,16 +2087,9 @@ mod tests {
             let super::super::types::NodeType::Llm(llm) = &node.node_type else {
                 panic!("{node_id} is not an llm node");
             };
-            assert!(
-                llm.prompt.contains(turns_heading),
-                "{node_id}: {}",
-                llm.prompt
-            );
-            assert!(
-                llm.prompt.contains("{{previous_turns}}"),
-                "{node_id}: {}",
-                llm.prompt
-            );
+            let prompt = llm.effective_prompt();
+            assert!(prompt.contains(turns_heading), "{node_id}: {prompt}");
+            assert!(prompt.contains("{{previous_turns}}"), "{node_id}: {prompt}");
             let instructions = llm.instructions.as_deref().unwrap_or("");
             assert!(!instructions.contains(turns_heading), "{node_id}");
             assert!(!instructions.contains("{{previous_turns}}"), "{node_id}");
@@ -2112,19 +2105,18 @@ mod tests {
         else {
             panic!("analyze_request is not an llm node");
         };
+        let analyze_prompt = analyze.effective_prompt();
         assert!(
-            !analyze.prompt.contains("Plan carried from the earlier run"),
-            "{}",
-            analyze.prompt
+            !analyze_prompt.contains("Plan carried from the earlier run"),
+            "{analyze_prompt}"
         );
         assert!(
-            !analyze.prompt.contains("may not have been applied"),
-            "{}",
-            analyze.prompt
+            !analyze_prompt.contains("may not have been applied"),
+            "{analyze_prompt}"
         );
         for key in ["plan_summary", "files_to_modify", "files_to_create"] {
             let placeholder = format!("{{{{{key}}}}}");
-            assert!(!analyze.prompt.contains(&placeholder), "{}", analyze.prompt);
+            assert!(!analyze_prompt.contains(&placeholder), "{analyze_prompt}");
         }
     }
 }

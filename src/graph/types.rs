@@ -438,6 +438,18 @@ pub struct LlmNode {
     pub unknown_keys: BTreeMap<String, IgnoredAny>,
 }
 
+#[cfg(test)]
+impl LlmNode {
+    /// The user prompt as the node sends it: a non-blank `prompt_prefix`
+    /// leads as its own part, ahead of `prompt`.
+    pub fn effective_prompt(&self) -> String {
+        match self.prompt_prefix.as_deref() {
+            Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n{}", self.prompt),
+            _ => self.prompt.clone(),
+        }
+    }
+}
+
 pub const LLM_NODE_KEYS: &[&str] = &[
     "prompt",
     "instructions",

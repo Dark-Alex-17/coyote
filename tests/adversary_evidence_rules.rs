@@ -11,6 +11,11 @@
 //! bash and git, where needed) is missing.
 
 use serde_json::{Value, json};
+
+#[path = "common/graph_prompt.rs"]
+mod graph_prompt;
+
+use graph_prompt::effective_prompt;
 use std::env;
 use std::fs;
 #[cfg(unix)]
@@ -1658,9 +1663,7 @@ fn review_prompts_carry_the_bookkeeping_files_fact() {
     let graph: serde_yaml::Value =
         serde_yaml::from_str(&fs::read_to_string(asset("adversary/graph.yaml")).unwrap()).unwrap();
     for node in ["check_criterion", "holistic"] {
-        let prompt = graph["nodes"][node]["prompt"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{node}: prompt"));
+        let prompt = effective_prompt(&graph["nodes"][node]);
         assert!(prompt.contains("{{bookkeeping_files}}"), "{node}: {prompt}");
     }
     assert_eq!(
@@ -1782,7 +1785,10 @@ fn review_prompts_carry_the_repository_facts_and_the_uncovered_execution_rule() 
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     for node in ["check_criterion", "holistic"] {
-        let prompt = collapsed(node, "prompt");
+        let prompt = effective_prompt(&graph["nodes"][node])
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         for rendered in [
             "Repository facts (recorded by the deterministic facts stage): {{git_facts}}",
             "Verification runs (recorded by the deterministic run_checks stage): {{exec_results}}",

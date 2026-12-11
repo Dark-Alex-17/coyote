@@ -9,6 +9,11 @@
 //! tool cannot hide the pins); elsewhere the script pins skip without them.
 
 use serde_json::Value;
+
+#[path = "common/graph_prompt.rs"]
+mod graph_prompt;
+
+use graph_prompt::effective_prompt;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -1591,12 +1596,7 @@ fn coder_graph_runs_the_baseline_once_before_implement() {
         node["timeout"].as_u64(),
         nodes["verify_tests"]["timeout"].as_u64()
     );
-    assert!(
-        nodes["implement"]["prompt"]
-            .as_str()
-            .unwrap()
-            .contains("{{baseline_note}}")
-    );
+    assert!(effective_prompt(&nodes["implement"]).contains("{{baseline_note}}"));
     assert!(
         nodes["end_success"]["output"].as_str().unwrap().contains(
             "Tests: {{tests_verdict}}{{baseline_report}}\nTier: {{tests_tier}}\nReview: "

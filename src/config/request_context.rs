@@ -31559,10 +31559,10 @@ mod tests {
         let NodeType::Llm(llm) = &node.node_type else {
             panic!("check_criterion must be an llm node");
         };
+        let prompt = llm.effective_prompt();
         assert!(
-            llm.prompt.contains("{{exec_results}}"),
-            "check_criterion's prompt must cite the recorded verification runs: {}",
-            llm.prompt
+            prompt.contains("{{exec_results}}"),
+            "check_criterion's prompt must cite the recorded verification runs: {prompt}"
         );
     }
 
