@@ -269,8 +269,9 @@ prompt_cache_ttl: null           # Cache TTL for the system prompt + tool declar
                                  # One-shot calls (titles, summaries, structured-output extraction) always use 5m.
 log_token_usage: false           # Log each request's token-usage line (tokens per bucket, cache hit rate, cost) at info instead of debug
 usage_ledger: true               # Append one JSON line per model call (tokens per bucket, cost, session, agent, graph node) to
-                                 # <cache dir>/usage/YYYY-MM-DD.jsonl, shared by every coyote process; files older than 30 days
-                                 # are pruned. Nothing is written under `dry_run: true`
+                                 # <cache dir>/usage/YYYY-MM-DD.jsonl, shared by every coyote process; files older than
+                                 # `usage_ledger_retention_days` are pruned. Nothing is written under `dry_run: true`
+usage_ledger_retention_days: 30  # Days to keep usage ledger files (0 = never prune)
 cache_hit_warn_threshold: 0.6    # Warn once per agent when its prompt-cache hit rate over 10 large requests falls below this fraction, 0 to 1 (0 = disabled)
 # An agent's own config.yaml can list `loop_guard_exempt_tools: [tool_name, ...]`: exact tool names (such as long-poll tools)
 # that may repeat a call with identical arguments without tripping the tool-call loop guard.

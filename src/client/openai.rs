@@ -85,7 +85,7 @@ impl Client for OpenAIClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         let request_data = prepare_embeddings(self, client, data).await?;
         let builder = self.request_builder(client, request_data);
         openai_embeddings(builder, self.model()).await
@@ -95,7 +95,7 @@ impl Client for OpenAIClient {
         &self,
         client: &ReqwestClient,
         data: &RerankData,
-    ) -> Result<RerankOutput> {
+    ) -> Result<RerankResponse> {
         let request_data = noop_prepare_rerank(self, data)?;
         let builder = self.request_builder(client, request_data);
         noop_rerank(builder, self.model()).await
@@ -519,7 +519,7 @@ fn openai_chat_handle_chunk(
 pub async fn openai_embeddings(
     builder: RequestBuilder,
     _model: &Model,
-) -> Result<EmbeddingsOutput> {
+) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
     let headers = res.headers().clone();
@@ -527,10 +527,22 @@ pub async fn openai_embeddings(
     if !status.is_success() {
         catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_openai_embeddings(data)
+}
+
+fn parse_openai_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    let usage = &data["usage"];
+    let usage = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["total_tokens"].as_u64())
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    let output = res_body.data.into_iter().map(|v| v.embedding).collect();
-    Ok(output)
+    let vectors = res_body.data.into_iter().map(|v| v.embedding).collect();
+    Ok(EmbeddingsResponse { vectors, usage })
 }
 
 #[derive(Deserialize)]
@@ -1261,6 +1273,28 @@ mod tests {
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolResult};
     use chrono::Utc;
     use std::sync::Arc;
+
+    #[test]
+    fn embeddings_parse_reported_usage() {
+        let resp = parse_openai_embeddings(json!({
+            "data": [{ "embedding": [0.5, 1.0] }],
+            "usage": { "prompt_tokens": 7, "total_tokens": 9 },
+        }))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5, 1.0]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(7));
+
+        let total_only = parse_openai_embeddings(json!({
+            "data": [{ "embedding": [0.5] }],
+            "usage": { "total_tokens": 9 },
+        }))
+        .unwrap();
+        assert_eq!(total_only.usage.unwrap().input_tokens, Some(9));
+
+        let unreported = parse_openai_embeddings(json!({ "data": [{ "embedding": [0.5] }] }))
+            .unwrap();
+        assert_eq!(unreported.usage, None);
+    }
 
     #[test]
     fn chat_interleaved_user_parts_keep_their_order() {

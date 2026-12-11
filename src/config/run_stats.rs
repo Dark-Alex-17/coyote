@@ -29,19 +29,30 @@ pub struct UsageEntry {
     pub calls: u64,
     pub tokens: TokenUsage,
     pub cost_usd: f64,
+    /// Calls whose cost could not be computed; `cost_usd` leaves them out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpriced_calls: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl UsageEntry {
     pub fn record(&mut self, usage: &TokenUsage, cost: Option<f64>) {
         self.calls = self.calls.saturating_add(1);
         self.tokens.accumulate(usage);
-        self.cost_usd += cost.unwrap_or(0.0);
+        match cost {
+            Some(cost) => self.cost_usd += cost,
+            None => self.unpriced_calls = self.unpriced_calls.saturating_add(1),
+        }
     }
 
     pub fn merge(&mut self, other: &UsageEntry) {
         self.calls = self.calls.saturating_add(other.calls);
         self.tokens.accumulate(&other.tokens);
         self.cost_usd += other.cost_usd;
+        self.unpriced_calls = self.unpriced_calls.saturating_add(other.unpriced_calls);
     }
 }
 
@@ -368,5 +379,34 @@ mod tests {
         assert_eq!(ledger.by_model()["m"].tokens.input_tokens, Some(3));
         assert_eq!(ledger.by_agent()["b"].calls, 1);
         assert!((ledger.total().cost_usd - 0.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unpriced_calls_are_counted_merged_and_serialized_only_when_nonzero() {
+        let mut entry = UsageEntry::default();
+        entry.record(&usage(1, 1, None), Some(0.0));
+        assert_eq!(entry.unpriced_calls, 0);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("unpriced_calls").is_none(), "{json}");
+
+        entry.record(&usage(1, 1, None), None);
+        let mut other = UsageEntry::default();
+        other.record(&usage(1, 1, None), None);
+        entry.merge(&other);
+        assert_eq!(entry.calls, 3);
+        assert_eq!(entry.unpriced_calls, 2);
+
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["unpriced_calls"], 2);
+        let back: UsageEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(back, entry);
+
+        let legacy: UsageEntry = serde_json::from_value(serde_json::json!({
+            "calls": 1,
+            "tokens": {},
+            "cost_usd": 0.5,
+        }))
+        .unwrap();
+        assert_eq!(legacy.unpriced_calls, 0);
     }
 }

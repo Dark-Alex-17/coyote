@@ -4149,7 +4149,11 @@ local_hello() {\n\
                     .lock()
                     .maybe_refresh_in_turn(ctx, self.now, move |_input| {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        async { Ok("- Working on the widget".to_string()) }
+                        async {
+                            Ok(crate::config::ChatText::text_only(
+                                "- Working on the widget",
+                            ))
+                        }
                     });
             }
         }

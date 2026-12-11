@@ -88,6 +88,7 @@ pub struct AppConfig {
     pub prompt_cache_ttl: Option<String>,
     pub log_token_usage: bool,
     pub usage_ledger: bool,
+    pub usage_ledger_retention_days: u32,
     pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
@@ -213,6 +214,7 @@ impl Default for AppConfig {
             // Unit tests build contexts from this default; they must never append to the
             // developer's real ledger under the unpinned cache dir.
             usage_ledger: cfg!(not(test)),
+            usage_ledger_retention_days: 30,
             cache_hit_warn_threshold: 0.6,
 
             memory: None,
@@ -336,6 +338,7 @@ impl AppConfig {
             prompt_cache_ttl: config.prompt_cache_ttl,
             log_token_usage: config.log_token_usage,
             usage_ledger: config.usage_ledger,
+            usage_ledger_retention_days: config.usage_ledger_retention_days,
             cache_hit_warn_threshold: config.cache_hit_warn_threshold,
 
             memory: config.memory,

@@ -188,6 +188,11 @@ async fn chat_completions_streaming(
                     function_arguments.clear();
                     function_id.clear();
                 }
+                "message-end" => {
+                    if let Some(usage) = cohere_usage(&data["delta"]["usage"]) {
+                        handler.usage(usage);
+                    }
+                }
                 _ => {}
             }
         }
@@ -197,7 +202,7 @@ async fn chat_completions_streaming(
     sse_stream(builder, handle).await
 }
 
-async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
     let headers = res.headers().clone();
@@ -205,9 +210,22 @@ async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<Embedding
     if !status.is_success() {
         catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_embeddings(data)
+}
+
+fn parse_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    let usage = data["meta"]["billed_units"]["input_tokens"]
+        .as_u64()
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    Ok(res_body.embeddings.float)
+    Ok(EmbeddingsResponse {
+        vectors: res_body.embeddings.float,
+        usage,
+    })
 }
 
 #[derive(Deserialize)]
@@ -218,6 +236,22 @@ struct EmbeddingsResBody {
 #[derive(Deserialize)]
 struct EmbeddingsResBodyEmbeddings {
     float: Vec<Vec<f32>>,
+}
+
+/// Cohere charges for `billed_units`; the raw `tokens` count is only the
+/// fallback when billing is absent.
+fn cohere_usage(usage: &Value) -> Option<TokenUsage> {
+    let count = |field: &str| {
+        usage["billed_units"][field]
+            .as_u64()
+            .or_else(|| usage["tokens"][field].as_u64())
+    };
+    let usage = TokenUsage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        ..Default::default()
+    };
+    (!usage.is_empty()).then_some(usage)
 }
 
 fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
@@ -271,6 +305,7 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
         text,
         tool_calls,
         display_thinking,
+        usage: cohere_usage(&data["usage"]),
         ..Default::default()
     };
     Ok(output)
@@ -294,6 +329,82 @@ mod tests {
         assert_eq!(output.text, "answer");
         assert_eq!(output.display_thinking, ["pondering"]);
         assert!(output.thinking.is_empty());
+    }
+
+    #[test]
+    fn chat_usage_prefers_billed_units_over_raw_tokens() {
+        let data = json!({
+            "message": {"content": [{"type": "text", "text": "answer"}]},
+            "usage": {
+                "billed_units": {"input_tokens": 5, "output_tokens": 3},
+                "tokens": {"input_tokens": 70, "output_tokens": 4},
+            },
+        });
+
+        let usage = extract_chat_completions(&data).unwrap().usage.unwrap();
+
+        assert_eq!(usage.input_tokens, Some(5));
+        assert_eq!(usage.output_tokens, Some(3));
+    }
+
+    #[test]
+    fn chat_usage_falls_back_to_raw_tokens_and_is_none_when_absent() {
+        let with_tokens = json!({
+            "message": {"content": [{"type": "text", "text": "answer"}]},
+            "usage": {"tokens": {"input_tokens": 70, "output_tokens": 4}},
+        });
+        let usage = extract_chat_completions(&with_tokens).unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(70));
+        assert_eq!(usage.output_tokens, Some(4));
+
+        let without = json!({"message": {"content": [{"type": "text", "text": "answer"}]}});
+        assert_eq!(extract_chat_completions(&without).unwrap().usage, None);
+    }
+
+    #[test]
+    fn embeddings_parse_billed_input_tokens() {
+        let resp = parse_embeddings(json!({
+            "embeddings": {"float": [[0.25]]},
+            "meta": {"billed_units": {"input_tokens": 11}},
+        }))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(11));
+
+        let unreported = parse_embeddings(json!({"embeddings": {"float": [[0.25]]}})).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    #[tokio::test]
+    async fn stream_message_end_reports_usage() {
+        use crate::client::stream::test_support::new_handler;
+
+        let body: String = [
+            json!({"type": "content-delta", "delta": {"message": {"content": {"text": "answer"}}}}),
+            json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": {
+                "billed_units": {"input_tokens": 9, "output_tokens": 2},
+                "tokens": {"input_tokens": 80, "output_tokens": 2},
+            }}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let url = test_server::serve_once("text/event-stream", body).await;
+        let (mut handler, _rx) = new_handler();
+
+        chat_completions_streaming(
+            test_server::client().post(url),
+            &mut handler,
+            &Model::new("cohere-test", "command-test"),
+        )
+        .await
+        .unwrap();
+
+        let (text, _, _, usage) = handler.take();
+        assert_eq!(text, "answer");
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(9));
+        assert_eq!(usage.output_tokens, Some(2));
     }
 
     #[tokio::test]

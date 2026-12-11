@@ -1,8 +1,9 @@
 use super::{
-    ApiStatusError, ThinkingBlock, TokenUsage, ToolCall, catch_error_with_headers, retry_after_from,
+    ApiStatusError, ChatCompletionsOutput, ThinkingBlock, TokenUsage, ToolCall,
+    catch_error_with_headers, retry_after_from,
 };
 use crate::events::{Event, Origin, bus};
-use crate::utils::AbortSignal;
+use crate::utils::{AbortSignal, estimate_token_length};
 
 use anyhow::{Context, Result, anyhow, bail};
 use eventsource_stream::{EventStreamError, Eventsource};
@@ -26,6 +27,7 @@ pub struct SseHandler {
     origin: Origin,
     thinking_open: bool,
     display_thinking: String,
+    display_thinking_tokens: u64,
 }
 
 impl SseHandler {
@@ -45,6 +47,7 @@ impl SseHandler {
             origin: Origin::detached(),
             thinking_open: false,
             display_thinking: String::new(),
+            display_thinking_tokens: 0,
         }
     }
 
@@ -231,8 +234,12 @@ impl SseHandler {
     /// Gathers reasoning a provider streams without a block to replay
     /// (Gemini thought parts, Cohere thinking content). It is shown only:
     /// it never joins the reply text or the kept thinking blocks, so it
-    /// stays out of history and the next request.
+    /// stays out of history and the next request. It is billed as output
+    /// whether shown or not, so it is counted even by a silent handler.
     pub fn thinking_text(&mut self, text: &str) {
+        self.display_thinking_tokens = self
+            .display_thinking_tokens
+            .saturating_add(estimate_token_length(text) as u64);
         if self.silent || text.is_empty() {
             return;
         }
@@ -275,12 +282,17 @@ impl SseHandler {
         }
     }
 
-    /// Whether any output (text, tool calls, or thinking blocks) has been
-    /// accumulated. `Client::chat_completions_streaming` gates its 401 retry
-    /// on this: content already streamed to the user would be rendered a
-    /// second time by a retry, so partial responses are never retried.
+    /// Whether any output (text, tool calls, thinking blocks or display-only
+    /// reasoning) has been accumulated. `Client::chat_completions_streaming`
+    /// gates its 401 retry on this: content already streamed to the user
+    /// would be rendered a second time by a retry, so partial responses are
+    /// never retried. An interrupted call with no reported usage is
+    /// estimated only when this holds.
     pub fn has_received_content(&self) -> bool {
-        !self.buffer.is_empty() || !self.tool_calls.is_empty() || !self.thinking.is_empty()
+        !self.buffer.is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.thinking.is_empty()
+            || self.display_thinking_tokens > 0
     }
 
     /// Whether visible output (text or tool calls) has been accumulated.
@@ -289,6 +301,13 @@ impl SseHandler {
     /// response to the caller.
     pub fn has_received_visible_output(&self) -> bool {
         !self.buffer.is_empty() || !self.tool_calls.is_empty()
+    }
+
+    /// What the reply streamed so far would cost in output tokens, for a
+    /// call the provider reported no output count for.
+    pub fn output_token_estimate(&self) -> u64 {
+        estimate_output_tokens(&self.buffer, &self.thinking, &self.tool_calls)
+            .saturating_add(self.display_thinking_tokens)
     }
 
     pub fn abort(&self) -> AbortSignal {
@@ -335,6 +354,85 @@ pub(crate) fn publish_display_thinking(text: &str, origin: &Origin) {
         text: text.to_string(),
         origin: origin.clone(),
     });
+}
+
+/// Which buckets of a call's usage were estimated rather than reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageEstimate {
+    pub prompt: bool,
+    pub output: bool,
+}
+
+impl UsageEstimate {
+    pub fn any(self) -> bool {
+        self.prompt || self.output
+    }
+}
+
+/// A chars/4 estimate of the output tokens a reply generated: its text, its
+/// readable thinking and its tool calls. Redacted thinking has no readable
+/// text to measure and is left out.
+pub fn estimate_output_tokens(
+    text: &str,
+    thinking: &[ThinkingBlock],
+    tool_calls: &[ToolCall],
+) -> u64 {
+    let thinking = thinking
+        .iter()
+        .filter_map(ThinkingBlock::readable_text)
+        .map(|text| estimate_token_length(&text));
+    let tool_calls = tool_calls.iter().map(|call| {
+        estimate_token_length(&call.name) + estimate_token_length(&call.arguments.to_string())
+    });
+    std::iter::once(estimate_token_length(text))
+        .chain(thinking)
+        .chain(tool_calls)
+        .map(|tokens| tokens as u64)
+        .fold(0, u64::saturating_add)
+}
+
+/// [`estimate_output_tokens`] for a whole non-streamed reply, its
+/// display-only reasoning included.
+pub fn estimate_reply_output_tokens(reply: &ChatCompletionsOutput) -> u64 {
+    reply
+        .display_thinking
+        .iter()
+        .map(|text| estimate_token_length(text) as u64)
+        .fold(
+            estimate_output_tokens(&reply.text, &reply.thinking, &reply.tool_calls),
+            u64::saturating_add,
+        )
+}
+
+/// Fills the buckets the provider left unreported with estimates, and says
+/// which ones it filled. `billable` is evidence the provider accepted the
+/// request; without it and without usage nothing is charged. A prompt is
+/// only estimated when no prompt bucket (fresh input, cache read, cache
+/// write) was reported.
+pub fn fill_missing_usage(
+    usage: Option<TokenUsage>,
+    billable: bool,
+    prompt_tokens: impl FnOnce() -> u64,
+    output_tokens: u64,
+) -> (Option<TokenUsage>, UsageEstimate) {
+    let mut usage = match usage {
+        Some(usage) => usage,
+        None if billable => TokenUsage::default(),
+        None => return (None, UsageEstimate::default()),
+    };
+    let mut estimate = UsageEstimate::default();
+    if usage.input_tokens.is_none()
+        && usage.cache_read_input_tokens.is_none()
+        && usage.cache_creation_input_tokens.is_none()
+    {
+        usage.input_tokens = Some(prompt_tokens());
+        estimate.prompt = true;
+    }
+    if usage.output_tokens.is_none() {
+        usage.output_tokens = Some(output_tokens);
+        estimate.output = true;
+    }
+    (Some(usage), estimate)
 }
 
 #[derive(Debug)]
@@ -982,6 +1080,144 @@ mod tests {
         assert_eq!(usage.cache_creation_input_tokens, Some(200));
         assert_eq!(usage.cache_read_input_tokens, Some(300));
         assert_eq!(usage.cache_creation_1h_input_tokens, Some(150));
+    }
+
+    #[test]
+    fn fill_missing_usage_estimates_only_the_unreported_buckets() {
+        let reported = |input: Option<u64>, output: Option<u64>, read: Option<u64>| TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: read,
+            ..Default::default()
+        };
+        let both = UsageEstimate {
+            prompt: true,
+            output: true,
+        };
+        let output_only = UsageEstimate {
+            prompt: false,
+            output: true,
+        };
+        let cases = [
+            (None, false, None, UsageEstimate::default()),
+            (None, true, Some(reported(Some(500), Some(20), None)), both),
+            (
+                Some(reported(Some(40), None, None)),
+                true,
+                Some(reported(Some(40), Some(20), None)),
+                output_only,
+            ),
+            (
+                Some(reported(None, None, Some(900))),
+                false,
+                Some(reported(None, Some(20), Some(900))),
+                output_only,
+            ),
+            (
+                Some(reported(None, Some(7), None)),
+                true,
+                Some(reported(Some(500), Some(7), None)),
+                UsageEstimate {
+                    prompt: true,
+                    output: false,
+                },
+            ),
+            (
+                Some(reported(Some(40), Some(7), None)),
+                true,
+                Some(reported(Some(40), Some(7), None)),
+                UsageEstimate::default(),
+            ),
+        ];
+        for (usage, billable, expected, estimate) in cases {
+            let label = format!("{usage:?} billable={billable}");
+            assert_eq!(
+                fill_missing_usage(usage, billable, || 500, 20),
+                (expected, estimate),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_missing_usage_skips_the_prompt_estimate_when_it_is_not_needed() {
+        let usage = TokenUsage {
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            ..Default::default()
+        };
+        fill_missing_usage(Some(usage), true, || panic!("prompt estimated"), 0);
+        fill_missing_usage(None, false, || panic!("prompt estimated"), 0);
+    }
+
+    #[test]
+    fn output_token_estimate_counts_text_thinking_tool_calls_and_silent_reasoning() {
+        let (mut handler, _rx) = new_handler();
+        handler.set_silent(true);
+        handler.text("abcdefgh").unwrap();
+        handler.thinking_block(ThinkingBlock::Thinking {
+            thinking: "abcd".to_string(),
+            signature: "sig".to_string(),
+        });
+        handler.thinking_block(ThinkingBlock::RedactedThinking {
+            data: "x".repeat(400),
+        });
+        handler
+            .tool_call(ToolCall::new("abcd".to_string(), json!({"k": 1}), None))
+            .unwrap();
+        handler.thinking_text("abcdefghijkl");
+
+        // text 2, thinking 1, redacted 0, tool name 1, `{"k":1}` 2, silent reasoning 3.
+        assert_eq!(handler.output_token_estimate(), 9);
+    }
+
+    #[test]
+    fn an_interrupted_reasoning_only_stream_is_billed_for_its_reasoning() {
+        let (mut handler, _rx) = new_handler();
+        handler.set_silent(true);
+        handler.thinking_text("abcdefghijkl");
+        assert!(handler.has_received_content());
+        assert!(!handler.has_received_visible_output());
+
+        let has_content = handler.has_received_content();
+        let output = handler.output_token_estimate();
+        let (_, _, _, usage) = handler.take();
+        let (usage, estimate) = fill_missing_usage(usage, has_content, || 500, output);
+
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert!(estimate.prompt && estimate.output);
+    }
+
+    /// Claude reports the prompt in `message_start` and the output only in
+    /// `message_delta`; a stream cut off between the two keeps the reported
+    /// prompt and estimates the output it streamed.
+    #[test]
+    fn a_stream_cut_off_before_its_output_count_estimates_only_the_output() {
+        let (mut handler, _rx) = new_handler();
+        handler.usage(TokenUsage {
+            input_tokens: Some(1_200),
+            cache_read_input_tokens: Some(30_000),
+            ..Default::default()
+        });
+        handler.text("partial answer").unwrap();
+        let output = handler.output_token_estimate();
+        let (_, _, _, usage) = handler.take();
+
+        let (usage, estimate) = fill_missing_usage(usage, true, || unreachable!(), output);
+
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(1_200));
+        assert_eq!(usage.cache_read_input_tokens, Some(30_000));
+        assert_eq!(usage.output_tokens, Some(4));
+        assert_eq!(
+            estimate,
+            UsageEstimate {
+                prompt: false,
+                output: true
+            }
+        );
     }
 
     /// A silent handler is the quiet transport's whole output gate: text,

@@ -23,10 +23,10 @@ use super::todo::TodoList;
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
-use super::usage_ledger::{self, UsageRecord};
+use super::usage_ledger::{self, UsagePurpose, UsageRecord, UsageTags};
 use super::{
     AGENTS_DIR_NAME, Agent, AgentVariables, AppConfig, AppState, AssetCategory, CREATE_TITLE_ROLE,
-    CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
+    ChatText, CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
     MacroAllowlistLevel, MacroPolicy, MacroSource, MacroState, RESERVED_MACRO_NAMES, RIGHT_PROMPT,
     ResolvedMacro, Role, RoleLike, SESSIONS_DIR_NAME, SUMMARIZATION_PROMPT, SUMMARY_CONTEXT_PROMPT,
     StateFlags, TEMP_ROLE_NAME, TEMP_SESSION_NAME, UiKind, UiMode, WorkingMode, bundles,
@@ -36,7 +36,7 @@ use super::{MessageContentToolCalls, prompts};
 use crate::client::native_format::NativeFormatState;
 use crate::client::{
     Message, MessageContent, MessageRole, Model, ModelType, RunUsage, ThinkingBlock, TokenUsage,
-    list_models,
+    UsageEstimate, list_models,
 };
 use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
@@ -5078,46 +5078,118 @@ impl RequestContext {
         }
     }
 
+    #[cfg(test)]
     pub fn record_token_usage(&mut self, usage: Option<TokenUsage>, model: &Model) {
+        self.record_token_usage_estimated(usage, model, UsageEstimate::default());
+    }
+
+    /// Records one chat call of this context's turn. An estimated prompt is
+    /// a guess with no cache reads in it, so it neither feeds the cache
+    /// hit-rate window nor replaces the last measured prompt size that
+    /// compression decisions read.
+    pub fn record_token_usage_estimated(
+        &mut self,
+        usage: Option<TokenUsage>,
+        model: &Model,
+        estimate: UsageEstimate,
+    ) {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
-        let billed = usage.as_ref().and_then(|u| u.billed_cost_usd(model));
         if let Some(usage) = &usage {
-            let model_id = model.id();
-            let agent = self.self_agent_id.as_deref().unwrap_or("root");
-            log!(
-                token_usage_log_level(&self.app.config),
-                "{}",
-                token_usage_log_line(agent, &model_id, usage, billed)
-            );
-            self.append_usage_ledger(&model_id, usage, cost, billed);
-            if let Some(session) = self.session.as_mut() {
-                session.accumulate_model_usage(&model_id, usage, cost);
-                if !self.persists_session
-                    && let Some(branch_usage) = &self.branch_usage
-                {
-                    record_by_key(&mut branch_usage.lock(), &model_id, usage, cost);
+            let label = if self.records_own_usage() {
+                "root".to_string()
+            } else {
+                self.usage_label()
+            };
+            let billed = usage.billed_cost_usd(model);
+            self.account_usage(label, &model.id(), usage, cost, billed, estimate);
+            if !estimate.prompt {
+                self.observe_cache_hit_rate(usage);
+                // Partial usage from an aborted stream lands here on purpose:
+                // it is a genuine API-reported prompt measurement, not noise.
+                // Only usage-less recordings (failed requests) leave the
+                // previous measurement in place.
+                let prompt_tokens = usage.total_prompt_tokens();
+                if prompt_tokens > 0 {
+                    self.last_prompt_token_usage = Some(prompt_tokens as usize);
                 }
-            }
-            if !self.records_own_usage() {
-                self.run_stats
-                    .record_descendant(&self.usage_label(), &model_id, usage, cost);
-            } else if self.session.is_none() {
-                self.run_stats
-                    .record_sessionless_own(&model_id, usage, cost);
-            }
-            self.run_usage.record(usage, cost);
-            self.observe_cache_hit_rate(usage);
-            // Partial usage from an aborted stream lands here on purpose:
-            // it is a genuine API-reported prompt measurement, not noise.
-            // Only usage-less recordings (failed requests) leave the
-            // previous measurement in place.
-            let prompt_tokens = usage.total_prompt_tokens();
-            if prompt_tokens > 0 {
-                self.last_prompt_token_usage = Some(prompt_tokens as usize);
             }
         }
         self.last_token_usage = usage;
         self.last_cost = cost;
+        self.publish_usage_updated();
+    }
+
+    /// Records a call made on the context's behalf outside its turn, such as
+    /// a compression fold or a session title. It counts toward the session
+    /// and run cost but is not a turn: the last-call readings, the cache
+    /// window and the run's call count stay as they were.
+    pub fn record_side_call_usage(
+        &mut self,
+        purpose: UsagePurpose,
+        model: &Model,
+        usage: Option<TokenUsage>,
+        estimate: UsageEstimate,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let cost = usage.cost_usd(model);
+        let billed = usage.billed_cost_usd(model);
+        self.account_usage(
+            purpose.label().to_string(),
+            &model.id(),
+            &usage,
+            cost,
+            billed,
+            estimate,
+        );
+        self.publish_usage_updated();
+    }
+
+    /// Adds one call's usage to the log, the ledger, the session (or the
+    /// run's descendant and sessionless totals) and the run usage. Those
+    /// totals take the billed cost, so a call with no price is counted as
+    /// unpriced rather than free.
+    fn account_usage(
+        &mut self,
+        ledger_label: String,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+        billed: Option<f64>,
+        estimate: UsageEstimate,
+    ) {
+        let agent = self.self_agent_id.as_deref().unwrap_or("root");
+        log!(
+            token_usage_log_level(&self.app.config),
+            "{}",
+            token_usage_log_line(agent, model_id, usage, billed)
+        );
+        let record = UsageRecord {
+            label: ledger_label,
+            estimated: estimate.any(),
+            ..UsageRecord::new(model_id, usage, cost, billed).tagged(&self.usage_tags())
+        };
+        usage_ledger::write(&self.app.config, &record);
+        if let Some(session) = self.session.as_mut() {
+            session.accumulate_model_usage(model_id, usage, billed);
+            if !self.persists_session
+                && let Some(branch_usage) = &self.branch_usage
+            {
+                record_by_key(&mut branch_usage.lock(), model_id, usage, billed);
+            }
+        }
+        if !self.records_own_usage() {
+            self.run_stats
+                .record_descendant(&self.usage_label(), model_id, usage, billed);
+        } else if self.session.is_none() {
+            self.run_stats
+                .record_sessionless_own(model_id, usage, billed);
+        }
+        self.run_usage.record(usage, billed);
+    }
+
+    fn publish_usage_updated(&self) {
         // Only the session-owning root context feeds the footer. A child
         // agent or a graph branch (which clones the session but never writes
         // it back) would otherwise overwrite the user's totals with its own.
@@ -5125,7 +5197,7 @@ impl RequestContext {
             let right_prompt = self.render_prompt_right(&self.app.config);
             events::bus().publish(Event::UsageUpdated {
                 right_prompt,
-                origin: Origin::from(&*self),
+                origin: Origin::from(self),
             });
         }
     }
@@ -5153,23 +5225,8 @@ impl RequestContext {
             .unwrap_or_else(|| "branch".to_string())
     }
 
-    fn append_usage_ledger(
-        &self,
-        model_id: &str,
-        usage: &TokenUsage,
-        cost: Option<f64>,
-        billed: Option<f64>,
-    ) {
-        let app = &self.app.config;
-        if !app.usage_ledger || app.dry_run {
-            return;
-        }
-        let label = if self.records_own_usage() {
-            "root".to_string()
-        } else {
-            self.usage_label()
-        };
-        let record = UsageRecord {
+    pub(crate) fn usage_tags(&self) -> UsageTags {
+        UsageTags {
             session: self
                 .session
                 .as_ref()
@@ -5177,16 +5234,6 @@ impl RequestContext {
             agent: self.agent.as_ref().map(|agent| agent.name().to_string()),
             agent_id: self.self_agent_id.clone(),
             node: self.graph_node.clone(),
-            label,
-            ..UsageRecord::new(model_id, usage, cost, billed)
-        };
-        if let Err(err) = usage_ledger::append(&usage_ledger::ledger_dir(), &record) {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if WARNED.swap(true, Ordering::Relaxed) {
-                debug!("Failed to append to the usage ledger: {err}");
-            } else {
-                warn!("Failed to append to the usage ledger: {err}");
-            }
         }
     }
 
@@ -5250,6 +5297,11 @@ impl RequestContext {
                     calls: session.usage_by_model().values().map(|e| e.calls).sum(),
                     tokens: session.token_usage().clone(),
                     cost_usd: session.cost(),
+                    unpriced_calls: session
+                        .usage_by_model()
+                        .values()
+                        .map(|e| e.unpriced_calls)
+                        .sum(),
                 };
                 render_cost_report(&own, session.usage_by_model(), &descendants, true)
             }
@@ -10300,7 +10352,7 @@ impl RequestContext {
     /// for this one compression, so an operator can fold away a tail the
     /// configured policy would keep.
     pub async fn compress_session_with(&mut self, keep_last_override: Option<usize>) -> Result<()> {
-        async fn timed_fetch(input: Input) -> Result<String> {
+        async fn timed_fetch(input: Input) -> Result<ChatText> {
             tokio::time::timeout(Duration::from_secs(120), input.fetch_chat_text())
                 .await
                 .map_err(|_| anyhow!("Compression LLM call timed out after 120 s"))?
@@ -10309,7 +10361,7 @@ impl RequestContext {
         #[cfg(test)]
         if let Some(fetch) = self.test_summary_fetch.clone() {
             let fetch = move |input: Input| {
-                let summary = fetch(&input.text());
+                let summary = ChatText::text_only(fetch(&input.text()));
                 async move { Ok(summary) }
             };
             return self.compress_session_impl(keep_last_override, fetch).await;
@@ -10327,7 +10379,7 @@ impl RequestContext {
     ) -> Result<()>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(session) = self.session.as_ref() else {
             bail!("No session")
@@ -10336,13 +10388,6 @@ impl RequestContext {
             bail!("No need to compress since there are no messages in the session")
         }
         let session_window = session.model().max_input_tokens();
-
-        let prompt = self
-            .app
-            .config
-            .summarization_prompt
-            .clone()
-            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
 
         let compression_model = match self
             .compression_model()
@@ -10402,78 +10447,28 @@ impl RequestContext {
             bail!(message);
         }
 
-        // Fold forward, oldest chunk first: each call carries the summary of
-        // everything before it, and the summarization prompt instructs the
-        // model to merge that prior summary into the new one.
-        //
-        // The chunk budget is an estimate; the summarizer's tokenizer has the
-        // last word. When it rejects a chunk as too long, halve the budget
-        // and re-slice from the first message of the rejected chunk (the
-        // summary folded so far stays) rather than failing a compression
-        // that was only ever going to get harder to run.
-        //
-        // One halving may not change the slice at all: a message that fit
-        // whole at the old budget still fits whole at the new one. Such a
-        // re-render is not sent again (it can only repeat the rejection);
-        // instead the budget halves once more, until the message splits
-        // into parts or a tool result gets truncated for the summarizer.
-        let mut summary = String::new();
-        let mut budget = chunk_budget;
-        let mut start = 0;
-        let mut halvings = 0;
-        let mut rejected: Option<(String, anyhow::Error)> = None;
-        // Both callers sit behind the halving bound, so the count is never
-        // zero here.
-        let give_up = |err: anyhow::Error, halvings: u32| {
-            err.context(format!(
-                "session compression gave up after {halvings} chunk-budget halvings"
-            ))
-        };
-        'fold: loop {
-            let chunks = plan_summarization_chunks(session.model(), &foldable[start..], budget);
-            for (first_message, units) in &chunks {
-                // Loaded skills come back whole in the rebuilt system
-                // message, so the summary need not carry their instructions.
-                let chunk = strip_skill_blocks(&render_summarization_chunk(units));
-                if let Some((rejected_chunk, err)) = rejected.take()
-                    && chunk == rejected_chunk
-                {
-                    if halvings >= SUMMARIZATION_BUDGET_HALVINGS {
-                        return Err(give_up(err, halvings));
-                    }
-                    halvings += 1;
-                    budget /= 2;
-                    rejected = Some((rejected_chunk, err));
-                    continue 'fold;
-                }
-                let request = compose_summarization_request(&prompt, &summary, &chunk);
-                match self
-                    .fetch_summary(compression_model.as_ref(), &request, &fetch)
-                    .await
-                {
-                    Ok(next) => summary = next,
-                    Err(err)
-                        if halvings < SUMMARIZATION_BUDGET_HALVINGS
-                            && graph::is_context_overflow_error(&err) =>
-                    {
-                        halvings += 1;
-                        start += first_message;
-                        let previous = budget;
-                        budget /= 2;
-                        self.compression_notice(format!(
-                            "the summarizer rejected a ~{previous}-token chunk as too long ({err:#}); retrying with chunks of ~{budget} tokens or fewer"
-                        ));
-                        rejected = Some((chunk, err));
-                        continue 'fold;
-                    }
-                    Err(err) if graph::is_context_overflow_error(&err) => {
-                        return Err(give_up(err, halvings));
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
-            break;
+        let mut spent = Vec::new();
+        let folded = self
+            .fold_summary(
+                session.model(),
+                foldable,
+                chunk_budget,
+                compression_model.as_ref(),
+                &fetch,
+                &mut spent,
+            )
+            .await;
+        // Every answered chunk was billed, so its usage counts even when a
+        // later chunk fails the compression.
+        for chat in spent {
+            self.record_side_call_usage(
+                UsagePurpose::Compression,
+                &chat.model,
+                chat.usage,
+                chat.estimate,
+            );
         }
+        let summary = folded?;
 
         let summary_context_prompt = self
             .app
@@ -10522,6 +10517,100 @@ impl RequestContext {
         Ok(())
     }
 
+    /// Folds `foldable` forward, oldest chunk first: each call carries the
+    /// summary of everything before it, and the summarization prompt
+    /// instructs the model to merge that prior summary into the new one.
+    /// Every answered call is pushed onto `spent`, whatever the outcome.
+    ///
+    /// The chunk budget is an estimate; the summarizer's tokenizer has the
+    /// last word. When it rejects a chunk as too long, halve the budget and
+    /// re-slice from the first message of the rejected chunk (the summary
+    /// folded so far stays) rather than failing a compression that was only
+    /// ever going to get harder to run.
+    ///
+    /// One halving may not change the slice at all: a message that fit whole
+    /// at the old budget still fits whole at the new one. Such a re-render is
+    /// not sent again (it can only repeat the rejection); instead the budget
+    /// halves once more, until the message splits into parts or a tool
+    /// result gets truncated for the summarizer.
+    async fn fold_summary<F, Fut>(
+        &self,
+        session_model: &Model,
+        foldable: &[Message],
+        chunk_budget: usize,
+        compression_model: Option<&Model>,
+        fetch: &F,
+        spent: &mut Vec<ChatText>,
+    ) -> Result<String>
+    where
+        F: Fn(Input) -> Fut,
+        Fut: Future<Output = Result<ChatText>>,
+    {
+        let prompt = self
+            .app
+            .config
+            .summarization_prompt
+            .clone()
+            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
+        let mut summary = String::new();
+        let mut budget = chunk_budget;
+        let mut start = 0;
+        let mut halvings = 0;
+        let mut rejected: Option<(String, anyhow::Error)> = None;
+        // Both callers sit behind the halving bound, so the count is never
+        // zero here.
+        let give_up = |err: anyhow::Error, halvings: u32| {
+            err.context(format!(
+                "session compression gave up after {halvings} chunk-budget halvings"
+            ))
+        };
+        'fold: loop {
+            let chunks = plan_summarization_chunks(session_model, &foldable[start..], budget);
+            for (first_message, units) in &chunks {
+                // Loaded skills come back whole in the rebuilt system
+                // message, so the summary need not carry their instructions.
+                let chunk = strip_skill_blocks(&render_summarization_chunk(units));
+                if let Some((rejected_chunk, err)) = rejected.take()
+                    && chunk == rejected_chunk
+                {
+                    if halvings >= SUMMARIZATION_BUDGET_HALVINGS {
+                        return Err(give_up(err, halvings));
+                    }
+                    halvings += 1;
+                    budget /= 2;
+                    rejected = Some((rejected_chunk, err));
+                    continue 'fold;
+                }
+                let request = compose_summarization_request(&prompt, &summary, &chunk);
+                match self.fetch_summary(compression_model, &request, fetch).await {
+                    Ok(next) => {
+                        summary = next.text.clone();
+                        spent.push(next);
+                    }
+                    Err(err)
+                        if halvings < SUMMARIZATION_BUDGET_HALVINGS
+                            && graph::is_context_overflow_error(&err) =>
+                    {
+                        halvings += 1;
+                        start += first_message;
+                        let previous = budget;
+                        budget /= 2;
+                        self.compression_notice(format!(
+                            "the summarizer rejected a ~{previous}-token chunk as too long ({err:#}); retrying with chunks of ~{budget} tokens or fewer"
+                        ));
+                        rejected = Some((chunk, err));
+                        continue 'fold;
+                    }
+                    Err(err) if graph::is_context_overflow_error(&err) => {
+                        return Err(give_up(err, halvings));
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            return Ok(summary);
+        }
+    }
+
     /// One summarization request: the configured compression model first,
     /// then the session's own model if that fails for any reason *other*
     /// than the request being too long. An overflow is a property of the
@@ -10536,10 +10625,10 @@ impl RequestContext {
         compression_model: Option<&Model>,
         request: &str,
         fetch: &F,
-    ) -> Result<String>
+    ) -> Result<ChatText>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(model) = compression_model else {
             return fetch(Input::detached_text(self, request)).await;
@@ -10616,9 +10705,15 @@ impl RequestContext {
         };
         let role = self.retrieve_role(app, CREATE_TITLE_ROLE)?;
         let input = Input::from_str(self, &text, Some(role))?;
-        let text = input.fetch_chat_text().await?;
+        let chat = input.fetch_chat_text().await?;
+        self.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &chat.model,
+            chat.usage,
+            chat.estimate,
+        );
         if let Some(session) = self.session.as_mut() {
-            session.set_autoname(&text);
+            session.set_autoname(&chat.text);
         }
         Ok(())
     }
@@ -12222,6 +12317,115 @@ mod tests {
                 .as_f64()
                 .is_some_and(|cost| (cost - 0.00304).abs() < 1e-12),
             "{line}"
+        );
+    }
+
+    fn ledger_lines(guard: &TestConfigDirGuard) -> Vec<serde_json::Value> {
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn a_side_call_adds_to_the_session_cost_and_ledger_without_counting_as_a_turn() {
+        let guard = TestConfigDirGuard::new("usage-ledger-side-call");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        ctx.last_prompt_token_usage = Some(123);
+        let calls_before = ctx.run_stats.snapshot().model_calls;
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &priced_model(),
+            Some(usage_call(0)),
+            UsageEstimate::default(),
+        );
+
+        let session = ctx.session.as_ref().unwrap();
+        // 100 input at 10/M plus 10 output at 100/M.
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert!(ctx.last_token_usage.is_none());
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.run_stats.snapshot().model_calls, calls_before);
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "autoname");
+        assert_eq!(lines[0]["estimated"], false);
+        assert_eq!(lines[0]["input"], 100);
+    }
+
+    #[test]
+    #[serial]
+    fn an_estimated_prompt_moves_neither_the_prompt_reading_nor_the_cache_window() {
+        let guard = TestConfigDirGuard::new("usage-ledger-estimated");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.last_prompt_token_usage = Some(123);
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: true,
+                output: true,
+            },
+        );
+
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.last_token_usage, Some(usage_call(0)));
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["estimated"], true);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: false,
+                output: true,
+            },
+        );
+        assert_eq!(ctx.last_prompt_token_usage, Some(100));
+        assert_ne!(format!("{:?}", ctx.cache_hit_window), window_before);
+    }
+
+    #[test]
+    fn a_free_call_is_priced_and_a_call_without_prices_is_unpriced() {
+        let mut free = ModelData::new("free");
+        free.input_price = Some(0.0);
+        free.output_price = Some(0.0);
+        let free = Model::from_config("provider", &[free]).remove(0);
+        let unpriced = Model::from_config("provider", &[ModelData::new("unpriced")]).remove(0);
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+
+        ctx.record_token_usage(Some(usage_call(0)), &free);
+        ctx.record_token_usage(Some(usage_call(0)), &unpriced);
+
+        let by_model = ctx.session.as_ref().unwrap().usage_by_model();
+        assert_eq!(by_model[&free.id()].unpriced_calls, 0);
+        assert_eq!(by_model[&unpriced.id()].unpriced_calls, 1);
+        let run = ctx.run_usage.snapshot();
+        assert_eq!((run.calls, run.unpriced_calls), (2, 1));
+        assert_eq!(run.cost_usd, Some(0.0));
+        assert!(
+            ctx.cost_report()
+                .contains("+? = 1 call(s) had no catalog price")
         );
     }
 
@@ -13971,6 +14175,31 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn compressing_a_session_writes_a_compression_ledger_line() {
+        let guard = TestConfigDirGuard::new("usage-ledger-compression");
+        let mut ctx = ctx_with_text_exchanges(1, 10);
+        ctx.update_app_config(|app| app.usage_ledger = true);
+
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText {
+                text: "summary".to_string(),
+                usage: Some(usage_call(0)),
+                estimate: UsageEstimate::default(),
+                model: priced_model(),
+            })
+        }))
+        .unwrap();
+
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "compression");
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert_eq!(lines[0]["estimated"], false);
+    }
+
+    #[test]
     fn compress_session_halves_chunk_budget_when_summarizer_rejects_a_chunk() {
         // ~8 x 150 estimated tokens: one or two chunks at the 1_200 budget,
         // several at 600.
@@ -13992,7 +14221,10 @@ mod tests {
                     if requests.len() == 1 {
                         return Err(prompt_too_long_error());
                     }
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             )
             .unwrap();
@@ -14047,7 +14279,10 @@ mod tests {
                     let mut requests = requests_ref.borrow_mut();
                     requests.push(input.text());
                     fetch_ref(&requests)?;
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             );
         outcome.map(|()| requests.into_inner())
@@ -14259,7 +14494,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -14291,7 +14526,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -14328,7 +14563,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -14339,6 +14574,40 @@ mod tests {
             "a non-overflow failure is not blamed on the budget: {err:#}"
         );
         assert_eq!(calls.get(), 1, "only an overflow earns a re-chunk");
+    }
+
+    #[test]
+    fn compression_records_the_answered_chunks_when_a_later_chunk_fails() {
+        let mut ctx = ctx_with_text_exchanges(4, 600);
+        let calls = std::cell::Cell::new(0usize);
+        let calls_ref = &calls;
+
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                ctx.compress_session_impl(Some(0), move |_: Input| async move {
+                    calls_ref.set(calls_ref.get() + 1);
+                    if calls_ref.get() > 1 {
+                        return Err(anyhow!("rate limit reached"));
+                    }
+                    Ok(ChatText {
+                        usage: Some(usage_call(0)),
+                        model: priced_model(),
+                        ..ChatText::text_only("summary of chunk 1")
+                    })
+                }),
+            )
+            .unwrap_err();
+
+        assert!(err.to_string().contains("rate limit reached"));
+        assert_eq!(calls.get(), 2, "the fold reached a second chunk");
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.compressed_messages().is_empty());
+        assert_eq!(session.usage_by_model()[&priced_model().id()].calls, 1);
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
     }
 
     #[test]
@@ -14360,7 +14629,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 },
             ))
             .unwrap_err();
@@ -14376,7 +14645,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -14401,7 +14670,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -14435,9 +14704,9 @@ mod tests {
             ..(*ctx.app).clone()
         });
         runtime
-            .block_on(
-                ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
-            )
+            .block_on(ctx.compress_session_impl(Some(0), |_: Input| async {
+                Ok(ChatText::text_only("summary"))
+            }))
             .unwrap();
 
         // ~8 x 150 estimated tokens against the 1_200-token budget; the
@@ -14454,7 +14723,7 @@ mod tests {
                     if calls_ref.get() == 1 {
                         return Err(anyhow!("{overflow_ref}"));
                     }
-                    Ok("summary".to_string())
+                    Ok(ChatText::text_only("summary"))
                 }),
             )
             .unwrap();
@@ -14465,7 +14734,7 @@ mod tests {
         runtime
             .block_on(
                 ctx.fetch_summary(Some(&failing), "request", &|_: Input| async {
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -16425,7 +16694,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         let err = runtime
             .block_on(ctx.compress_session_impl(None, fetch))
@@ -16491,7 +16760,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -16524,7 +16793,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert!(
             err.to_string()
@@ -16805,7 +17074,7 @@ mod tests {
         }
         ctx.last_prompt_token_usage = Some(90_000);
         ctx.valve_checkpoint_floor = Some(123);
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -16913,7 +17182,10 @@ mod tests {
                     // The real request pipeline, guard_max_input_tokens included.
                     input.prepare_completion_data(input.role().model(), false)?;
                     requests_ref.borrow_mut().push(input.text());
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -17240,7 +17512,7 @@ mod tests {
         // A compression folds the history and releases the latch. The next
         // request still reports a valve-level prompt: the valve branch is
         // live again.
-        let fetch = |_: Input| async { Ok("recap".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("recap")) };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -17374,7 +17646,10 @@ mod tests {
                     requests_ref
                         .borrow_mut()
                         .push((input.text(), data.messages, data.functions));
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -21995,7 +22270,7 @@ mod tests {
         run_async(
             ctx.compress_session_impl(Some(0), move |input: Input| async move {
                 requests_ref.borrow_mut().push(input.text());
-                Ok("summary".to_string())
+                Ok(ChatText::text_only("summary"))
             }),
         )
         .unwrap();
@@ -22112,9 +22387,9 @@ mod tests {
         add_turn(&mut ctx, &turn);
         run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
 
-        run_async(
-            ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
-        )
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
         .unwrap();
 
         let next = Input::from_str(&ctx, "next", None).unwrap();
@@ -22149,9 +22424,9 @@ mod tests {
         );
         let later = Input::from_str(&ctx, "later", None).unwrap();
         add_turn(&mut ctx, &later);
-        run_async(
-            ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
-        )
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
         .unwrap();
 
         save_and_resume(&mut ctx);

@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::mesh_config::MeshConfig;
 use crate::config::mesh_digest::MeshDigestDriver;
-use crate::config::{Role, publish_mesh_snapshot};
+use crate::config::{ChatText, Role, publish_mesh_snapshot};
 use crate::hooks::{HookDef, HooksMap, test_sink};
 use crate::mesh::snapshot::TurnState;
 use crate::mesh::test_support::snapshot_fixture;
@@ -70,7 +70,7 @@ fn digest_host(ctx: &RequestContext) -> Arc<MeshHost> {
 /// A model call that never answers; `alive` loses a count once the call is dropped.
 fn never_answers(
     alive: &Arc<()>,
-) -> impl Fn(Input) -> std::future::Pending<anyhow::Result<String>> + Send + Sync + 'static {
+) -> impl Fn(Input) -> std::future::Pending<anyhow::Result<ChatText>> + Send + Sync + 'static {
     let alive = Arc::clone(alive);
     move |_| {
         let _ = &alive;
@@ -173,7 +173,7 @@ fn the_boundary_after_a_rewind_drops_the_digest_of_the_removed_exchanges() {
         let mesh = digest_host(&ctx);
         let now = Instant::now();
         mesh.after_line_with(&ctx, false, now, |_| async {
-            Ok("- Working on the widget".to_string())
+            Ok(ChatText::text_only("- Working on the widget"))
         });
         tokio::time::timeout(DIGEST_WAIT, async {
             while ctx.app.mesh.digest().is_none() {
