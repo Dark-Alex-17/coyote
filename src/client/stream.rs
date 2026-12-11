@@ -1,6 +1,9 @@
-use super::{ApiStatusError, ThinkingBlock, TokenUsage, ToolCall, catch_error};
+use super::{
+    ApiStatusError, ChatCompletionsOutput, ThinkingBlock, TokenUsage, ToolCall,
+    catch_error_with_headers, retry_after_from,
+};
 use crate::events::{Event, Origin, bus};
-use crate::utils::AbortSignal;
+use crate::utils::{AbortSignal, estimate_token_length};
 
 use anyhow::{Context, Result, anyhow, bail};
 use eventsource_stream::{EventStreamError, Eventsource};
@@ -23,6 +26,8 @@ pub struct SseHandler {
     call_loop_detection: bool,
     origin: Origin,
     thinking_open: bool,
+    display_thinking: String,
+    display_thinking_tokens: u64,
 }
 
 impl SseHandler {
@@ -41,6 +46,8 @@ impl SseHandler {
             call_loop_detection: true,
             origin: Origin::detached(),
             thinking_open: false,
+            display_thinking: String::new(),
+            display_thinking_tokens: 0,
         }
     }
 
@@ -211,22 +218,43 @@ impl SseHandler {
 
     /// Closes a thinking phase opened by `thinking_started`; a no-op when
     /// none is open, so adapters can call it on every transition out of
-    /// reasoning and `done` can call it unconditionally.
+    /// reasoning and `done` can call it unconditionally. Text gathered by
+    /// `thinking_text` is published as the phase closes.
     pub fn thinking_stopped(&mut self) {
         if !self.thinking_open {
             return;
         }
+        publish_display_thinking(&std::mem::take(&mut self.display_thinking), &self.origin);
         bus().publish(Event::ThinkingStopped {
             origin: self.origin.clone(),
         });
         self.thinking_open = false;
     }
 
+    /// Gathers reasoning a provider streams without a block to replay
+    /// (Gemini thought parts, Cohere thinking content). It is shown only:
+    /// it never joins the reply text or the kept thinking blocks, so it
+    /// stays out of history and the next request. It is billed as output
+    /// whether shown or not, so it is counted even by a silent handler.
+    pub fn thinking_text(&mut self, text: &str) {
+        self.display_thinking_tokens = self
+            .display_thinking_tokens
+            .saturating_add(estimate_token_length(text) as u64);
+        if self.silent || text.is_empty() {
+            return;
+        }
+        self.thinking_started();
+        self.display_thinking.push_str(text);
+    }
+
     /// Keeps a completed thinking block. An adapter that could not announce
     /// the block's start earlier still gets a started/stopped pair around
-    /// its arrival.
+    /// its arrival, and readable thinking is published for display.
     pub fn thinking_block(&mut self, block: ThinkingBlock) {
         self.thinking_started();
+        if !self.silent {
+            publish_thinking_text(&block, &self.origin);
+        }
         self.thinking.push(block);
         self.thinking_stopped();
     }
@@ -249,14 +277,22 @@ impl SseHandler {
         if update.cache_read_input_tokens.is_some() {
             usage.cache_read_input_tokens = update.cache_read_input_tokens;
         }
+        if update.cache_creation_1h_input_tokens.is_some() {
+            usage.cache_creation_1h_input_tokens = update.cache_creation_1h_input_tokens;
+        }
     }
 
-    /// Whether any output (text, tool calls, or thinking blocks) has been
-    /// accumulated. `Client::chat_completions_streaming` gates its 401 retry
-    /// on this: content already streamed to the user would be rendered a
-    /// second time by a retry, so partial responses are never retried.
+    /// Whether any output (text, tool calls, thinking blocks or display-only
+    /// reasoning) has been accumulated. `Client::chat_completions_streaming`
+    /// gates its 401 retry on this: content already streamed to the user
+    /// would be rendered a second time by a retry, so partial responses are
+    /// never retried. An interrupted call with no reported usage is
+    /// estimated only when this holds.
     pub fn has_received_content(&self) -> bool {
-        !self.buffer.is_empty() || !self.tool_calls.is_empty() || !self.thinking.is_empty()
+        !self.buffer.is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.thinking.is_empty()
+            || self.display_thinking_tokens > 0
     }
 
     /// Whether visible output (text or tool calls) has been accumulated.
@@ -265,6 +301,13 @@ impl SseHandler {
     /// response to the caller.
     pub fn has_received_visible_output(&self) -> bool {
         !self.buffer.is_empty() || !self.tool_calls.is_empty()
+    }
+
+    /// What the reply streamed so far would cost in output tokens, for a
+    /// call the provider reported no output count for.
+    pub fn output_token_estimate(&self) -> u64 {
+        estimate_output_tokens(&self.buffer, &self.thinking, &self.tool_calls)
+            .saturating_add(self.display_thinking_tokens)
     }
 
     pub fn abort(&self) -> AbortSignal {
@@ -295,6 +338,103 @@ impl SseHandler {
     }
 }
 
+/// Publishes the readable text of a thinking block. Redacted blocks and
+/// blocks whose thinking was omitted have none to show.
+pub(crate) fn publish_thinking_text(block: &ThinkingBlock, origin: &Origin) {
+    if let Some(text) = block.readable_text() {
+        publish_display_thinking(&text, origin);
+    }
+}
+
+pub(crate) fn publish_display_thinking(text: &str, origin: &Origin) {
+    if text.trim().is_empty() {
+        return;
+    }
+    bus().publish(Event::ThinkingText {
+        text: text.to_string(),
+        origin: origin.clone(),
+    });
+}
+
+/// Which buckets of a call's usage were estimated rather than reported.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageEstimate {
+    pub prompt: bool,
+    pub output: bool,
+}
+
+impl UsageEstimate {
+    pub fn any(self) -> bool {
+        self.prompt || self.output
+    }
+}
+
+/// A chars/4 estimate of the output tokens a reply generated: its text, its
+/// readable thinking and its tool calls. Redacted thinking has no readable
+/// text to measure and is left out.
+pub fn estimate_output_tokens(
+    text: &str,
+    thinking: &[ThinkingBlock],
+    tool_calls: &[ToolCall],
+) -> u64 {
+    let thinking = thinking
+        .iter()
+        .filter_map(ThinkingBlock::readable_text)
+        .map(|text| estimate_token_length(&text));
+    let tool_calls = tool_calls.iter().map(|call| {
+        estimate_token_length(&call.name) + estimate_token_length(&call.arguments.to_string())
+    });
+    std::iter::once(estimate_token_length(text))
+        .chain(thinking)
+        .chain(tool_calls)
+        .map(|tokens| tokens as u64)
+        .fold(0, u64::saturating_add)
+}
+
+/// [`estimate_output_tokens`] for a whole non-streamed reply, its
+/// display-only reasoning included.
+pub fn estimate_reply_output_tokens(reply: &ChatCompletionsOutput) -> u64 {
+    reply
+        .display_thinking
+        .iter()
+        .map(|text| estimate_token_length(text) as u64)
+        .fold(
+            estimate_output_tokens(&reply.text, &reply.thinking, &reply.tool_calls),
+            u64::saturating_add,
+        )
+}
+
+/// Fills the buckets the provider left unreported with estimates, and says
+/// which ones it filled. `billable` is evidence the provider accepted the
+/// request; without it and without usage nothing is charged. A prompt is
+/// only estimated when no prompt bucket (fresh input, cache read, cache
+/// write) was reported.
+pub fn fill_missing_usage(
+    usage: Option<TokenUsage>,
+    billable: bool,
+    prompt_tokens: impl FnOnce() -> u64,
+    output_tokens: u64,
+) -> (Option<TokenUsage>, UsageEstimate) {
+    let mut usage = match usage {
+        Some(usage) => usage,
+        None if billable => TokenUsage::default(),
+        None => return (None, UsageEstimate::default()),
+    };
+    let mut estimate = UsageEstimate::default();
+    if usage.input_tokens.is_none()
+        && usage.cache_read_input_tokens.is_none()
+        && usage.cache_creation_input_tokens.is_none()
+    {
+        usage.input_tokens = Some(prompt_tokens());
+        estimate.prompt = true;
+    }
+    if usage.output_tokens.is_none() {
+        usage.output_tokens = Some(output_tokens);
+        estimate.output = true;
+    }
+    (Some(usage), estimate)
+}
+
 #[derive(Debug)]
 pub enum SseEvent {
     Text(String),
@@ -319,6 +459,7 @@ where
         .await?;
     let status = res.status();
     if !status.is_success() {
+        let headers = res.headers().clone();
         let text = res.text().await?;
         let data: Value = match text.parse() {
             Ok(data) => data,
@@ -329,11 +470,12 @@ where
                         "Invalid response data: {text} (status: {})",
                         status.as_u16()
                     ),
+                    retry_after: retry_after_from(&headers),
                 }
                 .into());
             }
         };
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
         return Ok(());
     }
 
@@ -540,11 +682,26 @@ pub(crate) mod test_support {
             },
         ]
     }
+
+    /// The pair a block with readable thinking publishes: its text between.
+    pub(crate) fn detached_pair_with_text(text: &str) -> Vec<Event> {
+        let [started, stopped]: [Event; 2] = detached_pair().try_into().unwrap();
+        vec![
+            started,
+            Event::ThinkingText {
+                text: text.to_string(),
+                origin: Origin::detached(),
+            },
+            stopped,
+        ]
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{ThisThreadRecording, detached_pair, new_handler};
+    use super::test_support::{
+        ThisThreadRecording, detached_pair, detached_pair_with_text, new_handler,
+    };
     use super::*;
 
     use bytes::Bytes;
@@ -632,6 +789,38 @@ mod tests {
         assert!(format!("{err:#}").starts_with("Failed to read json stream"));
     }
 
+    #[tokio::test]
+    async fn sse_stream_carries_retry_after_from_a_429_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#;
+            let response = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 7\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        });
+        let builder = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(format!("http://{addr}/"));
+
+        let err = sse_stream(builder, |_| Ok(false))
+            .await
+            .expect_err("a 429 must fail the stream");
+
+        let api = err.downcast_ref::<ApiStatusError>().unwrap();
+        assert_eq!(api.status, 429);
+        assert_eq!(api.retry_after, Some(std::time::Duration::from_secs(7)));
+    }
+
     #[test]
     fn test_has_received_content_text() {
         let (mut handler, _rx) = new_handler();
@@ -682,14 +871,113 @@ mod tests {
 
     #[test]
     #[serial_test::serial]
-    fn a_thinking_block_publishes_started_then_stopped() {
+    fn a_thinking_block_publishes_its_text_between_started_and_stopped() {
         let recording = ThisThreadRecording::install();
         let (mut handler, _rx) = new_handler();
         handler.thinking_block(ThinkingBlock::Thinking {
             thinking: "hmm".to_string(),
             signature: "sig".to_string(),
         });
-        assert_eq!(recording.events(), detached_pair());
+        assert_eq!(recording.events(), detached_pair_with_text("hmm"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn redacted_or_omitted_thinking_publishes_no_text() {
+        let recording = ThisThreadRecording::install();
+        let (mut handler, _rx) = new_handler();
+        handler.thinking_block(ThinkingBlock::RedactedThinking {
+            data: "b64".to_string(),
+        });
+        handler.thinking_block(ThinkingBlock::Thinking {
+            thinking: String::new(),
+            signature: "sig".to_string(),
+        });
+        assert_eq!(
+            recording.events(),
+            [detached_pair(), detached_pair()].concat()
+        );
+    }
+
+    /// Every kind of block a provider replays goes through the same seam:
+    /// what a reader can see is published, the rest publishes nothing.
+    #[test]
+    #[serial_test::serial]
+    fn each_thinking_block_kind_publishes_its_readable_text() {
+        let reasoning = |summary: Value| ThinkingBlock::Reasoning {
+            id: "rs_1".to_string(),
+            summary,
+            encrypted_content: Some("enc".to_string()),
+        };
+        let cases = [
+            (
+                ThinkingBlock::Thinking {
+                    thinking: "hmm".to_string(),
+                    signature: "sig".to_string(),
+                },
+                Some("hmm"),
+            ),
+            (
+                ThinkingBlock::Thinking {
+                    thinking: " \n".to_string(),
+                    signature: "sig".to_string(),
+                },
+                None,
+            ),
+            (
+                ThinkingBlock::RedactedThinking {
+                    data: "b64".to_string(),
+                },
+                None,
+            ),
+            (
+                reasoning(serde_json::json!([
+                    { "type": "summary_text", "text": "first" },
+                    { "type": "summary_text", "text": "second" },
+                ])),
+                Some("first\n\nsecond"),
+            ),
+            (reasoning(serde_json::json!([])), None),
+            (reasoning(Value::Null), None),
+        ];
+        for (block, text) in cases {
+            let recording = ThisThreadRecording::install();
+            let (mut handler, _rx) = new_handler();
+            handler.thinking_block(block.clone());
+            let expected = match text {
+                Some(text) => detached_pair_with_text(text),
+                None => detached_pair(),
+            };
+            assert_eq!(recording.events(), expected, "{block:?}");
+        }
+    }
+
+    /// Display-only reasoning arrives in fragments and is published whole
+    /// when the phase closes; it never reaches the text or the blocks.
+    #[test]
+    #[serial_test::serial]
+    fn display_only_thinking_is_published_once_when_the_phase_closes() {
+        let recording = ThisThreadRecording::install();
+        let (mut handler, _rx) = new_handler();
+        handler.thinking_text("let me");
+        handler.thinking_text(" think");
+        handler.thinking_stopped();
+        handler.text("answer").unwrap();
+        assert_eq!(recording.events(), detached_pair_with_text("let me think"));
+        let (text, _, thinking, _) = handler.take();
+        assert_eq!(text, "answer");
+        assert!(thinking.is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_silent_handler_publishes_no_display_only_thinking() {
+        let recording = ThisThreadRecording::install();
+        let (mut handler, _rx) = new_handler();
+        handler.set_silent(true);
+        handler.thinking_text("hmm");
+        handler.done();
+        assert!(recording.events().is_empty());
     }
 
     #[test]
@@ -702,7 +990,7 @@ mod tests {
             thinking: "hmm".to_string(),
             signature: "sig".to_string(),
         });
-        assert_eq!(recording.events(), detached_pair());
+        assert_eq!(recording.events(), detached_pair_with_text("hmm"));
     }
 
     #[test]
@@ -778,6 +1066,7 @@ mod tests {
             output_tokens: Some(1),
             cache_creation_input_tokens: Some(200),
             cache_read_input_tokens: Some(300),
+            cache_creation_1h_input_tokens: Some(150),
         });
         handler.usage(TokenUsage {
             output_tokens: Some(42),
@@ -790,6 +1079,145 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(42));
         assert_eq!(usage.cache_creation_input_tokens, Some(200));
         assert_eq!(usage.cache_read_input_tokens, Some(300));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(150));
+    }
+
+    #[test]
+    fn fill_missing_usage_estimates_only_the_unreported_buckets() {
+        let reported = |input: Option<u64>, output: Option<u64>, read: Option<u64>| TokenUsage {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: read,
+            ..Default::default()
+        };
+        let both = UsageEstimate {
+            prompt: true,
+            output: true,
+        };
+        let output_only = UsageEstimate {
+            prompt: false,
+            output: true,
+        };
+        let cases = [
+            (None, false, None, UsageEstimate::default()),
+            (None, true, Some(reported(Some(500), Some(20), None)), both),
+            (
+                Some(reported(Some(40), None, None)),
+                true,
+                Some(reported(Some(40), Some(20), None)),
+                output_only,
+            ),
+            (
+                Some(reported(None, None, Some(900))),
+                false,
+                Some(reported(None, Some(20), Some(900))),
+                output_only,
+            ),
+            (
+                Some(reported(None, Some(7), None)),
+                true,
+                Some(reported(Some(500), Some(7), None)),
+                UsageEstimate {
+                    prompt: true,
+                    output: false,
+                },
+            ),
+            (
+                Some(reported(Some(40), Some(7), None)),
+                true,
+                Some(reported(Some(40), Some(7), None)),
+                UsageEstimate::default(),
+            ),
+        ];
+        for (usage, billable, expected, estimate) in cases {
+            let label = format!("{usage:?} billable={billable}");
+            assert_eq!(
+                fill_missing_usage(usage, billable, || 500, 20),
+                (expected, estimate),
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn fill_missing_usage_skips_the_prompt_estimate_when_it_is_not_needed() {
+        let usage = TokenUsage {
+            input_tokens: Some(1),
+            output_tokens: Some(1),
+            ..Default::default()
+        };
+        fill_missing_usage(Some(usage), true, || panic!("prompt estimated"), 0);
+        fill_missing_usage(None, false, || panic!("prompt estimated"), 0);
+    }
+
+    #[test]
+    fn output_token_estimate_counts_text_thinking_tool_calls_and_silent_reasoning() {
+        let (mut handler, _rx) = new_handler();
+        handler.set_silent(true);
+        handler.text("abcdefgh").unwrap();
+        handler.thinking_block(ThinkingBlock::Thinking {
+            thinking: "abcd".to_string(),
+            signature: "sig".to_string(),
+        });
+        handler.thinking_block(ThinkingBlock::RedactedThinking {
+            data: "x".repeat(400),
+        });
+        handler
+            .tool_call(ToolCall::new("abcd".to_string(), json!({"k": 1}), None))
+            .unwrap();
+        handler.thinking_text("abcdefghijkl");
+
+        // text 2, thinking 1, redacted 0, tool name 1, `{"k":1}` 2, silent reasoning 3.
+        assert_eq!(handler.output_token_estimate(), 9);
+    }
+
+    #[test]
+    fn an_interrupted_reasoning_only_stream_is_billed_for_its_reasoning() {
+        let (mut handler, _rx) = new_handler();
+        handler.set_silent(true);
+        handler.thinking_text("abcdefghijkl");
+        assert!(handler.has_received_content());
+        assert!(!handler.has_received_visible_output());
+
+        let has_content = handler.has_received_content();
+        let output = handler.output_token_estimate();
+        let (_, _, _, usage) = handler.take();
+        let (usage, estimate) = fill_missing_usage(usage, has_content, || 500, output);
+
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(500));
+        assert_eq!(usage.output_tokens, Some(3));
+        assert!(estimate.prompt && estimate.output);
+    }
+
+    /// Claude reports the prompt in `message_start` and the output only in
+    /// `message_delta`; a stream cut off between the two keeps the reported
+    /// prompt and estimates the output it streamed.
+    #[test]
+    fn a_stream_cut_off_before_its_output_count_estimates_only_the_output() {
+        let (mut handler, _rx) = new_handler();
+        handler.usage(TokenUsage {
+            input_tokens: Some(1_200),
+            cache_read_input_tokens: Some(30_000),
+            ..Default::default()
+        });
+        handler.text("partial answer").unwrap();
+        let output = handler.output_token_estimate();
+        let (_, _, _, usage) = handler.take();
+
+        let (usage, estimate) = fill_missing_usage(usage, true, || unreachable!(), output);
+
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(1_200));
+        assert_eq!(usage.cache_read_input_tokens, Some(30_000));
+        assert_eq!(usage.output_tokens, Some(4));
+        assert_eq!(
+            estimate,
+            UsageEstimate {
+                prompt: false,
+                output: true
+            }
+        );
     }
 
     /// A silent handler is the quiet transport's whole output gate: text,

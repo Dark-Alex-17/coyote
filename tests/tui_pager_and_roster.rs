@@ -75,7 +75,7 @@ mod transcript {
     //!   walks back to the bottom, and Shift+G jumps there only while the
     //!   composer is empty;
     //! - a streamed `<think>` span never shows in the assistant cell, during
-    //!   the stream or after it;
+    //!   the stream or after it, past the folded `Thinking` row it leaves;
     //! - a folded header cuts a long argument to its budget;
     //! - a bookkeeping call (`job__list`) takes one line with no status;
     //! - a mouse click on a folded tool row opens it and a second click folds
@@ -566,8 +566,9 @@ mod transcript {
 
     // ---------------------------------------------------------------------
     // A reasoning model streams its thinking as a `<think>` span ahead of
-    // the answer. The assistant cell shows the answer alone: no tag and no
-    // word of the reasoning, during the stream or once the reply is done.
+    // the answer. The assistant cell shows the answer under a folded
+    // `Thinking` row: no tag and no word of the reasoning, during the
+    // stream or once the reply is done.
     // ---------------------------------------------------------------------
 
     #[test]
@@ -600,6 +601,10 @@ mod transcript {
         assert!(
             frame.contains(&squeezed("the answer n7p")),
             "the answer is not on screen:\n{frame}"
+        );
+        assert!(
+            frame.contains("Thinking"),
+            "the folded reasoning row is not on screen:\n{frame}"
         );
         assert!(
             !frame.contains("<think>") && !frame.contains("</think>"),
@@ -4216,8 +4221,10 @@ mod binary_threads {
             !squeezed(&opened).contains("kiddonem9f"),
             "the malformed child file still showed its old transcript:\n{opened}"
         );
-        pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(300));
+        for _ in 0..2 {
+            pty.send(b"\x1b").unwrap();
+            pty.read_for(Duration::from_millis(300));
+        }
         pty.send(b"q").unwrap();
         pty.read_for(Duration::from_millis(300));
 

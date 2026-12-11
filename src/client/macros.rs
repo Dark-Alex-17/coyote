@@ -242,7 +242,7 @@ macro_rules! impl_client_trait {
                 &self,
                 client: &reqwest::Client,
                 data: &$crate::client::EmbeddingsData,
-            ) -> Result<$crate::client::EmbeddingsOutput> {
+            ) -> Result<$crate::client::EmbeddingsResponse> {
                 let request_data = $prepare_embeddings(self, data)?;
                 let builder = self.request_builder(client, request_data);
                 $embeddings(builder, self.model()).await
@@ -252,7 +252,7 @@ macro_rules! impl_client_trait {
                 &self,
                 client: &reqwest::Client,
                 data: &$crate::client::RerankData,
-            ) -> Result<$crate::client::RerankOutput> {
+            ) -> Result<$crate::client::RerankResponse> {
                 let request_data = $prepare_rerank(self, data)?;
                 let builder = self.request_builder(client, request_data);
                 $rerank(builder, self.model()).await

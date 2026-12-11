@@ -188,7 +188,7 @@ impl Client for BedrockClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         let builder = self.embeddings_builder(client, data)?;
         embeddings(builder).await
     }
@@ -197,10 +197,11 @@ impl Client for BedrockClient {
 async fn chat_completions(builder: RequestBuilder) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
 
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
     debug!("non-stream-data: {data}");
@@ -214,8 +215,9 @@ async fn chat_completions_streaming(
     let res = builder.send().await?;
     let status = res.status();
     if !status.is_success() {
+        let headers = res.headers().clone();
         let data: Value = res.json().await?;
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
         bail!("Invalid response data: {data}");
     }
 
@@ -365,18 +367,36 @@ fn bedrock_handle_stream_event(
     Ok(())
 }
 
-async fn embeddings(builder: RequestBuilder) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
 
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
+    parse_embeddings(data, &headers)
+}
+
+/// The Cohere embed body InvokeModel returns carries no token counts; Bedrock
+/// reports the input count in a response header instead.
+fn parse_embeddings(data: Value, headers: &reqwest::header::HeaderMap) -> Result<EmbeddingsResponse> {
+    let usage = headers
+        .get("x-amzn-bedrock-input-token-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    Ok(res_body.embeddings)
+    Ok(EmbeddingsResponse {
+        vectors: res_body.embeddings,
+        usage,
+    })
 }
 
 #[derive(Deserialize)]
@@ -398,6 +418,8 @@ fn build_chat_completions_body(
         stream: _,
         prompt_cache_ttl,
         structured_output,
+        cache_leading_user_block,
+        history_uses_default_ttl,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -676,7 +698,12 @@ fn build_chat_completions_body(
         })
     }
     if prompt_cache && is_anthropic_model(model) {
-        apply_prompt_cache_points(&mut body, prompt_cache_ttl.as_deref());
+        apply_prompt_cache_points(
+            &mut body,
+            prompt_cache_ttl.as_deref(),
+            cache_leading_user_block,
+            history_uses_default_ttl,
+        );
     }
     Ok(body)
 }
@@ -692,23 +719,49 @@ fn is_anthropic_model(model: &Model) -> bool {
 
 /// Converse counterpart of the claude client's cache_control breakpoints:
 /// a cachePoint after the tools, the system prompt, and the last two user
-/// messages. See `apply_prompt_cache_breakpoints` in claude.rs for why the
-/// last two, and why `ttl` goes on the tools and system points only.
-fn apply_prompt_cache_points(body: &mut Value, ttl: Option<&str>) {
-    let cache_point = || json!({ "cachePoint": { "type": "default" } });
-    let prefix_cache_point = match ttl {
+/// messages, and after the first block of the first user message under
+/// `cache_leading_user_block`. See `apply_prompt_cache_breakpoints` in
+/// claude.rs for why the last two, why `ttl` goes on every point unless
+/// `history_uses_default_ttl` drops it from the two moving ones, and which
+/// point the leading block displaces.
+fn apply_prompt_cache_points(
+    body: &mut Value,
+    ttl: Option<&str>,
+    cache_leading_user_block: bool,
+    history_uses_default_ttl: bool,
+) {
+    let cache_point = match ttl {
         Some(ttl) => json!({ "cachePoint": { "type": "default", "ttl": ttl } }),
-        None => cache_point(),
+        None => json!({ "cachePoint": { "type": "default" } }),
     };
-    if let Some(system) = body.get_mut("system").and_then(|v| v.as_array_mut()) {
-        system.push(prefix_cache_point.clone());
-    }
-    if let Some(tools) = body
-        .get_mut("toolConfig")
-        .and_then(|v| v.get_mut("tools"))
-        .and_then(|v| v.as_array_mut())
+    let history_cache_point = if history_uses_default_ttl {
+        json!({ "cachePoint": { "type": "default" } })
+    } else {
+        cache_point.clone()
+    };
+    let system_marked = match body.get_mut("system").and_then(|v| v.as_array_mut()) {
+        Some(system) => {
+            system.push(cache_point.clone());
+            true
+        }
+        None => false,
+    };
+    let prefix_marked = cache_leading_user_block
+        && body
+            .get_mut("messages")
+            .and_then(|v| v.as_array_mut())
+            .and_then(|messages| messages.iter_mut().find(|m| m["role"] == "user"))
+            .and_then(|message| message["content"].as_array_mut())
+            .filter(|content| !content.is_empty())
+            .map(|content| content.insert(1, cache_point.clone()))
+            .is_some();
+    if !(system_marked && prefix_marked)
+        && let Some(tools) = body
+            .get_mut("toolConfig")
+            .and_then(|v| v.get_mut("tools"))
+            .and_then(|v| v.as_array_mut())
     {
-        tools.push(prefix_cache_point);
+        tools.push(cache_point.clone());
     }
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -723,11 +776,14 @@ fn apply_prompt_cache_points(body: &mut Value, ttl: Option<&str>) {
         }
         // Converse rejects a cachePoint with no preceding block, so an empty
         // content array (a tool-call pair with no results) passes the
-        // breakpoint to an earlier user message.
+        // breakpoint to an earlier user message. A leading block with nothing
+        // after it already ends on its cachePoint.
         if let Some(content) = message["content"].as_array_mut()
             && !content.is_empty()
         {
-            content.push(cache_point());
+            if content.last().and_then(|block| block.get("cachePoint")).is_none() {
+                content.push(history_cache_point.clone());
+            }
             remaining -= 1;
         }
     }
@@ -742,7 +798,27 @@ fn bedrock_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["outputTokens"].as_u64(),
         cache_creation_input_tokens: usage["cacheWriteInputTokens"].as_u64(),
         cache_read_input_tokens: usage["cacheReadInputTokens"].as_u64(),
+        cache_creation_1h_input_tokens: bedrock_cache_write_1h_tokens(usage),
     })
+}
+
+/// The 1h rows of `cacheDetails`, trusted only when every row has a known TTL
+/// and the rows add up to `cacheWriteInputTokens`; otherwise None, which
+/// prices every write at 5m.
+fn bedrock_cache_write_1h_tokens(usage: &Value) -> Option<u64> {
+    let total = usage["cacheWriteInputTokens"].as_u64()?;
+    let rows = usage["cacheDetails"].as_array().filter(|rows| !rows.is_empty())?;
+    let (mut sum, mut one_hour) = (0u64, 0u64);
+    for row in rows {
+        let tokens = row["inputTokens"].as_u64()?;
+        match row["ttl"].as_str()? {
+            "1h" => one_hour = one_hour.checked_add(tokens)?,
+            "5m" => {}
+            _ => return None,
+        }
+        sum = sum.checked_add(tokens)?;
+    }
+    (sum == total).then_some(one_hour)
 }
 
 fn bedrock_tool_result_content(output: &Value) -> Value {
@@ -844,6 +920,7 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
         tool_calls,
         thinking,
         usage: bedrock_parse_usage(&data["usage"]),
+        ..Default::default()
     };
     Ok(output)
 }
@@ -966,6 +1043,72 @@ fn gen_signing_key(key: &str, date_stamp: &str, region: &str, service: &str) -> 
 mod tests {
     use super::*;
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
+
+    #[test]
+    fn embeddings_take_input_tokens_from_the_response_header() {
+        let body = || json!({"embeddings": [[0.5, 0.25]], "id": "x", "texts": ["hi"]});
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-amzn-bedrock-input-token-count", "12".parse().unwrap());
+
+        let resp = parse_embeddings(body(), &headers).unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5, 0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(12));
+
+        let unreported = parse_embeddings(body(), &reqwest::header::HeaderMap::new()).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    fn usage_with_cache_details(details: Value) -> Value {
+        json!({
+            "inputTokens": 0,
+            "cacheReadInputTokens": 0,
+            "cacheWriteInputTokens": 1_000_000,
+            "cacheDetails": details,
+            "outputTokens": 0,
+        })
+    }
+
+    #[test]
+    fn parse_usage_sums_the_1h_rows_of_cache_details_in_any_order() {
+        let usage = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 500_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+            {"ttl": "1h", "inputTokens": 250_000},
+        ])))
+        .unwrap();
+        assert_eq!(usage.cache_creation_input_tokens, Some(1_000_000));
+        assert_eq!(usage.cache_creation_1h_input_tokens, Some(500_000));
+
+        let only_5m = bedrock_parse_usage(&usage_with_cache_details(json!([
+            {"ttl": "5m", "inputTokens": 1_000_000},
+        ])))
+        .unwrap();
+        assert_eq!(only_5m.cache_creation_1h_input_tokens, Some(0));
+    }
+
+    #[test]
+    fn parse_usage_ignores_a_cache_details_split_it_cannot_trust() {
+        let untrusted = [
+            Value::Null,
+            json!([]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "24h", "inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m", "inputTokens": 700_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"inputTokens": 750_000}]),
+            json!([{"ttl": "1h", "inputTokens": 250_000}, {"ttl": "5m"}]),
+        ];
+        for details in untrusted {
+            let usage = bedrock_parse_usage(&usage_with_cache_details(details.clone())).unwrap();
+            assert_eq!(usage.cache_creation_1h_input_tokens, None, "{details}");
+        }
+
+        let no_total = json!({"cacheDetails": [{"ttl": "1h", "inputTokens": 1}]});
+        assert_eq!(
+            bedrock_parse_usage(&no_total)
+                .unwrap()
+                .cache_creation_1h_input_tokens,
+            None
+        );
+    }
 
     #[test]
     fn native_structured_output_dialect_is_anthropic() {
@@ -1094,6 +1237,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         build_chat_completions_body(data, model, prompt_cache)
             .unwrap()
@@ -1167,28 +1312,28 @@ mod tests {
             stream: false,
             prompt_cache_ttl: prompt_cache_ttl.map(str::to_string),
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         }
     }
 
-    /// The system and tools cache points carry `prefix_cache_point`; the two
-    /// message cache points are always the bare default.
-    fn assert_cache_points(body: &Value, prefix_cache_point: &Value) {
-        let cache_point = json!({ "cachePoint": { "type": "default" } });
+    /// The system, tools and two message cache points all carry `cache_point`.
+    fn assert_cache_points(body: &Value, cache_point: &Value) {
         assert_eq!(
             body["system"].as_array().unwrap().last(),
-            Some(prefix_cache_point),
+            Some(cache_point),
             "body: {body}"
         );
         assert_eq!(
             body["toolConfig"]["tools"].as_array().unwrap().last(),
-            Some(prefix_cache_point),
+            Some(cache_point),
             "body: {body}"
         );
         let messages = body["messages"].as_array().unwrap();
         for idx in [0, 2] {
             assert_eq!(
                 messages[idx]["content"].as_array().unwrap().last(),
-                Some(&cache_point),
+                Some(cache_point),
                 "body: {body}"
             );
         }
@@ -1216,7 +1361,7 @@ mod tests {
     }
 
     #[test]
-    fn test_bedrock_prompt_cache_ttl_marks_system_and_tools_points_only() {
+    fn test_bedrock_prompt_cache_ttl_marks_every_cache_point() {
         let body = build_chat_completions_body(
             cache_fixture(Some("1h")),
             &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
@@ -1228,7 +1373,39 @@ mod tests {
             &body,
             &json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
         );
-        assert_eq!(body.to_string().matches("\"ttl\"").count(), 2, "body: {body}");
+        assert_eq!(body.to_string().matches("\"ttl\"").count(), 4, "body: {body}");
+    }
+
+    #[test]
+    fn test_bedrock_default_ttl_history_keeps_the_ttl_on_system_and_tools_only() {
+        let mut data = cache_fixture(Some("1h"));
+        data.history_uses_default_ttl = true;
+        let body = build_chat_completions_body(
+            data,
+            &Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0"),
+            true,
+        )
+        .unwrap();
+
+        let stable = json!({ "cachePoint": { "type": "default", "ttl": "1h" } });
+        assert_eq!(body["system"].as_array().unwrap().last(), Some(&stable));
+        assert_eq!(
+            body["toolConfig"]["tools"].as_array().unwrap().last(),
+            Some(&stable)
+        );
+        let messages = body["messages"].as_array().unwrap();
+        for idx in [0, 2] {
+            assert_eq!(
+                messages[idx]["content"].as_array().unwrap().last(),
+                Some(&json!({ "cachePoint": { "type": "default" } })),
+                "body: {body}"
+            );
+        }
+        assert_eq!(
+            body.to_string().matches("\"ttl\"").count(),
+            2,
+            "body: {body}"
+        );
     }
 
     fn cache_point_fixture() -> Value {
@@ -1246,7 +1423,7 @@ mod tests {
     #[test]
     fn test_bedrock_prompt_cache_points_exact_shape_without_ttl() {
         let mut body = cache_point_fixture();
-        apply_prompt_cache_points(&mut body, None);
+        apply_prompt_cache_points(&mut body, None, false, false);
         assert_eq!(
             body,
             json!({
@@ -1264,19 +1441,163 @@ mod tests {
     #[test]
     fn test_bedrock_prompt_cache_points_exact_shape_with_ttl() {
         let mut body = cache_point_fixture();
-        apply_prompt_cache_points(&mut body, Some("1h"));
+        apply_prompt_cache_points(&mut body, Some("1h"), false, false);
         assert_eq!(
             body,
             json!({
                 "system": [{ "text": "sys" }, { "cachePoint": { "type": "default", "ttl": "1h" } }],
                 "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                 "messages": [
-                    { "role": "user", "content": [{ "text": "hello" }, { "cachePoint": { "type": "default" } }] },
+                    { "role": "user", "content": [{ "text": "hello" }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                     { "role": "assistant", "content": [{ "text": "hi" }] },
-                    { "role": "user", "content": [{ "text": "again" }, { "cachePoint": { "type": "default" } }] },
+                    { "role": "user", "content": [{ "text": "again" }, { "cachePoint": { "type": "default", "ttl": "1h" } }] },
                 ],
             })
         );
+    }
+
+    #[test]
+    fn test_bedrock_leading_user_block_takes_the_tools_point_on_the_first_turn() {
+        let mut body = json!({
+            "system": [{ "text": "sys" }],
+            "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+            "messages": [
+                { "role": "user", "content": [{ "text": "shared" }, { "text": "item" }] },
+            ],
+        });
+        apply_prompt_cache_points(&mut body, None, true, false);
+
+        let cache_point = json!({ "cachePoint": { "type": "default" } });
+        assert_eq!(
+            body,
+            json!({
+                "system": [{ "text": "sys" }, cache_point],
+                "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+                "messages": [
+                    { "role": "user", "content": [{ "text": "shared" }, cache_point, { "text": "item" }, cache_point] },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn test_bedrock_leading_user_block_keeps_its_ttl_with_default_ttl_history() {
+        let mut body = json!({
+            "system": [{ "text": "sys" }],
+            "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+            "messages": [
+                { "role": "user", "content": [{ "text": "shared" }, { "text": "item" }] },
+                { "role": "assistant", "content": [{ "text": "hi" }] },
+                { "role": "user", "content": [{ "text": "again" }] },
+            ],
+        });
+        apply_prompt_cache_points(&mut body, Some("1h"), true, true);
+
+        let stable = json!({ "cachePoint": { "type": "default", "ttl": "1h" } });
+        let moving = json!({ "cachePoint": { "type": "default" } });
+        assert_eq!(
+            body,
+            json!({
+                "system": [{ "text": "sys" }, stable],
+                "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+                "messages": [
+                    { "role": "user", "content": [{ "text": "shared" }, stable, { "text": "item" }, moving] },
+                    { "role": "assistant", "content": [{ "text": "hi" }] },
+                    { "role": "user", "content": [{ "text": "again" }, moving] },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn test_bedrock_one_block_leading_message_keeps_its_ttl_with_default_ttl_history() {
+        let mut body = json!({
+            "system": [{ "text": "sys" }],
+            "messages": [{ "role": "user", "content": [{ "text": "shared" }] }],
+        });
+        apply_prompt_cache_points(&mut body, Some("1h"), true, true);
+
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([{ "text": "shared" }, { "cachePoint": { "type": "default", "ttl": "1h" } }]),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn test_bedrock_leading_user_block_on_a_later_turn_stays_within_four_points() {
+        let mut body = json!({
+            "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+            "messages": [
+                { "role": "user", "content": [{ "text": "shared" }, { "text": "item" }] },
+                { "role": "assistant", "content": [{ "text": "hi" }] },
+                { "role": "user", "content": [{ "text": "again" }] },
+                { "role": "assistant", "content": [{ "text": "hi" }] },
+                { "role": "user", "content": [{ "text": "more" }] },
+            ],
+        });
+        apply_prompt_cache_points(&mut body, None, true, false);
+
+        assert_eq!(body.to_string().matches("cachePoint").count(), 4, "body: {body}");
+        assert!(
+            body["toolConfig"]["tools"][1]["cachePoint"].is_object(),
+            "without a system prompt the tools keep their point: {body}"
+        );
+        let first = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(first.len(), 3, "body: {body}");
+        assert!(first[1]["cachePoint"].is_object(), "body: {body}");
+    }
+
+    #[test]
+    fn test_bedrock_cache_points_never_exceed_four_in_any_combination() {
+        for system in [false, true] {
+            for leading in [false, true] {
+                for user_turns in 1..=3usize {
+                    for first_blocks in [1usize, 2] {
+                        let mut first = vec![json!({ "text": "shared" })];
+                        if first_blocks == 2 {
+                            first.push(json!({ "text": "item" }));
+                        }
+                        let mut messages = vec![json!({ "role": "user", "content": first })];
+                        for turn in 1..user_turns {
+                            messages.push(json!({ "role": "assistant", "content": [{ "text": "hi" }] }));
+                            messages.push(json!({ "role": "user", "content": [{ "text": format!("more {turn}") }] }));
+                        }
+                        let mut body = json!({
+                            "toolConfig": { "tools": [{ "toolSpec": { "name": "a" } }] },
+                            "messages": messages,
+                        });
+                        if system {
+                            body["system"] = json!([{ "text": "sys" }]);
+                        }
+
+                        apply_prompt_cache_points(&mut body, None, leading, false);
+
+                        // A one-block leading message inside the last two
+                        // already ends on its own point, which then counts
+                        // as that message's trailing point.
+                        let shared_point = leading && first_blocks == 1 && user_turns <= 2;
+                        let expected = usize::from(!(system && leading))
+                            + usize::from(system)
+                            + usize::from(leading)
+                            + user_turns.min(2)
+                            - usize::from(shared_point);
+                        let count = body.to_string().matches("cachePoint").count();
+                        assert_eq!(count, expected, "body: {body}");
+                        assert!(count <= 4, "body: {body}");
+                        for message in body["messages"].as_array().unwrap() {
+                            let content = message["content"].as_array().unwrap();
+                            assert!(content[0].get("cachePoint").is_none(), "body: {body}");
+                            assert!(
+                                content.windows(2).all(|pair| pair[0].get("cachePoint").is_none()
+                                    || pair[1].get("cachePoint").is_none()),
+                                "body: {body}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1305,9 +1626,9 @@ mod tests {
                 { "role": "user", "content": [] },
             ],
         });
-        apply_prompt_cache_points(&mut body, Some("1h"));
+        apply_prompt_cache_points(&mut body, Some("1h"), false, false);
 
-        let cache_point = json!({ "cachePoint": { "type": "default" } });
+        let cache_point = json!({ "cachePoint": { "type": "default", "ttl": "1h" } });
         let messages = body["messages"].as_array().unwrap();
         assert!(
             messages[4]["content"].as_array().unwrap().is_empty(),
@@ -1723,7 +2044,7 @@ mod tests {
     mod thinking_events {
         use super::*;
         use crate::client::stream::test_support::{
-            ThisThreadRecording, detached_pair, new_handler,
+            ThisThreadRecording, detached_pair, detached_pair_with_text, new_handler,
         };
         use crate::events::{Event, Origin};
 
@@ -1775,7 +2096,7 @@ mod tests {
                 ("contentBlockDelta", json!({ "delta": { "text": "answer" } })),
                 ("contentBlockStop", json!({ "contentBlockIndex": 1 })),
             ]);
-            assert_eq!(events, detached_pair());
+            assert_eq!(events, detached_pair_with_text("hmm"));
             let (text, _, thinking, _) = handler.take();
             assert_eq!(text, "answer");
             assert!(matches!(
@@ -1802,7 +2123,11 @@ mod tests {
             ]);
             assert_eq!(
                 events,
-                [detached_pair(), detached_pair()].concat()
+                [
+                    detached_pair_with_text("first"),
+                    detached_pair_with_text("second")
+                ]
+                .concat()
             );
         }
 

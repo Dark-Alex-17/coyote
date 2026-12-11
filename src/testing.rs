@@ -36,8 +36,9 @@ const DEBUG_TARGET_PREFIXES: [&str; 4] = [
     concat!(env!("CARGO_CRATE_NAME"), "::function"),
 ];
 
-const INFO_TARGET_PREFIXES: [&str; 3] = [
+const INFO_TARGET_PREFIXES: [&str; 4] = [
     concat!(env!("CARGO_CRATE_NAME"), "::graph::script"),
+    concat!(env!("CARGO_CRATE_NAME"), "::client::claude_context"),
     concat!(env!("CARGO_CRATE_NAME"), "::function"),
     concat!(env!("CARGO_CRATE_NAME"), "::config::child_sessions"),
 ];

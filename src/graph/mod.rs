@@ -20,8 +20,9 @@ pub mod types;
 pub mod user_interaction;
 pub mod validator;
 
-use crate::client::ApiStatusError;
+use crate::client::{ApiStatusError, NodeWallClockTimeout};
 use crate::config::AgentVariable;
+use crate::utils::{AbortSignal, wait_abort_signal};
 use anyhow::Error;
 pub use dispatch::{
     active_agent_graph_name, run_active_agent_graph, run_active_agent_graph_with_inputs,
@@ -47,7 +48,12 @@ pub(crate) fn wall_clock(secs: u64) -> Option<Duration> {
 /// `empty completion` is raised by the llm-node loop when a node says
 /// nothing on any turn; nodes at the default `max_attempts: 1` fail to
 /// their `fallback:` on it, retry is opt-in via `max_attempts`.
+/// A [`NodeWallClockTimeout`] is never transient: a retry gets the same budget for the
+/// same work. A request-level `Elapsed` stall stays transient.
 pub(crate) fn is_transient_error(err: &Error) -> bool {
+    if err.chain().any(|c| c.is::<NodeWallClockTimeout>()) {
+        return false;
+    }
     if err.chain().any(|c| {
         c.downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout())
@@ -79,6 +85,37 @@ pub(crate) fn is_transient_error(err: &Error) -> bool {
 /// 501/505-class capability errors) are excluded.
 fn is_transient_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// The longest `Retry-After` a node waits out. A longer one fails the node
+/// now, so its `fallback:` runs instead of the graph stalling.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(120);
+const RETRY_BACKOFF_BASE: Duration = Duration::from_secs(1);
+const RETRY_BACKOFF_CAP: Duration = Duration::from_secs(30);
+
+/// The wait before retrying after failed attempt number `attempt` (from 1):
+/// the provider's `Retry-After` when it sent one, else full-jitter
+/// exponential backoff. None means do not retry.
+pub(crate) fn transient_retry_delay(err: &Error, attempt: u32) -> Option<Duration> {
+    let retry_after = err
+        .chain()
+        .find_map(|c| c.downcast_ref::<ApiStatusError>())
+        .and_then(|api| api.retry_after);
+    if let Some(wait) = retry_after {
+        return (wait <= MAX_RETRY_AFTER).then_some(wait);
+    }
+    let ceiling = RETRY_BACKOFF_BASE
+        .saturating_mul(2u32.saturating_pow(attempt.saturating_sub(1)))
+        .min(RETRY_BACKOFF_CAP);
+    Some(rand::random_range(Duration::ZERO..=ceiling))
+}
+
+/// Sleeps for `delay` unless `abort` fires first; false when it did.
+pub(crate) async fn sleep_unless_aborted(delay: Duration, abort: &AbortSignal) -> bool {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => true,
+        _ = wait_abort_signal(abort) => false,
+    }
 }
 
 /// A 400 whose body says the prompt outgrew the model's context. Providers
@@ -313,6 +350,18 @@ mod tests {
     }
 
     #[test]
+    fn is_transient_error_is_false_for_node_wall_clock_timeout() {
+        let err = anyhow::Error::new(client::NodeWallClockTimeout {
+            name: "coder".into(),
+            secs: 300,
+        })
+        .context("Agent node 'implement' failed");
+
+        assert!(!is_transient_error(&err));
+        assert!(format!("{err:#}").contains("Agent 'coder' timed out after 300s"));
+    }
+
+    #[test]
     fn is_transient_error_rejects_non_transient_errors() {
         assert!(!is_transient_error(&anyhow!("Unknown model 'foo'")));
         assert!(!is_transient_error(&anyhow!(
@@ -381,6 +430,51 @@ mod tests {
                 "status {status} should not be transient"
             );
         }
+    }
+
+    fn rate_limited(retry_after: Option<Duration>) -> Error {
+        client::with_retry_after(
+            client::catch_error(&serde_json::json!({ "message": "x" }), 429).unwrap_err(),
+            retry_after,
+        )
+        .context("Failed to call chat-completions api")
+    }
+
+    #[test]
+    fn transient_retry_delay_honours_retry_after_through_the_context_chain() {
+        let err = rate_limited(Some(Duration::from_secs(7)));
+        for attempt in [1, 5] {
+            assert_eq!(
+                transient_retry_delay(&err, attempt),
+                Some(Duration::from_secs(7))
+            );
+        }
+        assert_eq!(
+            transient_retry_delay(&rate_limited(Some(MAX_RETRY_AFTER)), 1),
+            Some(MAX_RETRY_AFTER)
+        );
+    }
+
+    #[test]
+    fn transient_retry_delay_refuses_a_retry_after_too_long_to_wait() {
+        let err = rate_limited(Some(MAX_RETRY_AFTER + Duration::from_secs(1)));
+        assert_eq!(transient_retry_delay(&err, 1), None);
+    }
+
+    #[test]
+    fn transient_retry_delay_without_retry_after_is_jittered_under_a_doubling_cap() {
+        let err = rate_limited(None);
+        for (attempt, ceiling_secs) in [(1, 1), (2, 2), (3, 4), (6, 30), (40, 30)] {
+            for _ in 0..50 {
+                let delay = transient_retry_delay(&err, attempt).unwrap();
+                assert!(
+                    delay <= Duration::from_secs(ceiling_secs),
+                    "attempt {attempt}: {delay:?}"
+                );
+            }
+        }
+        let untyped = anyhow!("connection reset by peer");
+        assert!(transient_retry_delay(&untyped, 1).unwrap() <= Duration::from_secs(1));
     }
 
     #[test]

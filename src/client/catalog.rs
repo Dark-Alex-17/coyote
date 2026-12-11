@@ -1,4 +1,4 @@
-use super::model::{ModelData, ProviderModels};
+use super::model::{ModelData, PriceTier, ProviderModels};
 use super::oauth::OAuthConfig;
 use std::cmp::Ordering;
 
@@ -185,6 +185,34 @@ fn clamp_price(value: f64) -> Option<f64> {
     (0.0..=10_000.0).contains(&value).then_some(value)
 }
 
+fn modelsdev_price_tier(above_input_tokens: u64, cost: &Value) -> PriceTier {
+    PriceTier {
+        above_input_tokens,
+        input_price: cost["input"].as_f64().and_then(clamp_price),
+        output_price: cost["output"].as_f64().and_then(clamp_price),
+        cache_read_price: cost["cache_read"].as_f64().and_then(clamp_price),
+        cache_write_price: cost["cache_write"].as_f64().and_then(clamp_price),
+    }
+}
+
+/// models.dev lists context tiers under `cost.tiers`; older entries carry only
+/// `cost.context_over_200k`, read as a tier above 200k tokens.
+fn modelsdev_price_tiers(cost: &Value) -> Vec<PriceTier> {
+    let mut tiers: Vec<PriceTier> = cost["tiers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tier| tier["tier"]["type"].as_str() == Some("context"))
+        .filter_map(|tier| Some(modelsdev_price_tier(tier["tier"]["size"].as_u64()?, tier)))
+        .collect();
+    if tiers.is_empty() && cost["context_over_200k"].is_object() {
+        tiers.push(modelsdev_price_tier(200_000, &cost["context_over_200k"]));
+    }
+    tiers.sort_by_key(|tier| tier.above_input_tokens);
+    tiers.dedup_by_key(|tier| tier.above_input_tokens);
+    tiers
+}
+
 fn modelsdev_provider_models(api: &Value, provider_id: &str) -> Vec<SourcedModel> {
     let Some(models) = api[provider_id]["models"].as_object() else {
         return Vec::new();
@@ -203,6 +231,7 @@ fn modelsdev_provider_models(api: &Value, provider_id: &str) -> Vec<SourcedModel
             data.output_price = entry["cost"]["output"].as_f64().and_then(clamp_price);
             data.cache_read_price = entry["cost"]["cache_read"].as_f64().and_then(clamp_price);
             data.cache_write_price = entry["cost"]["cache_write"].as_f64().and_then(clamp_price);
+            data.price_tiers = modelsdev_price_tiers(&entry["cost"]);
             data.supports_vision = entry["modalities"]["input"]
                 .as_array()
                 .is_some_and(|modes| modes.iter().any(|mode| mode.as_str() == Some("image")));
@@ -594,6 +623,11 @@ pub(crate) fn overlay_hand_owned(hand: ModelData, api: ModelData) -> ModelData {
         output_price: hand.output_price.or(api.output_price),
         cache_read_price: hand.cache_read_price.or(api.cache_read_price),
         cache_write_price: hand.cache_write_price.or(api.cache_write_price),
+        price_tiers: if hand.price_tiers.is_empty() {
+            api.price_tiers
+        } else {
+            hand.price_tiers
+        },
         patch: hand.patch.or(api.patch),
         max_output_tokens: hand.max_output_tokens.or(api.max_output_tokens),
         require_max_tokens: hand.require_max_tokens || api.require_max_tokens,
@@ -1341,6 +1375,93 @@ rules:
     }
 
     #[test]
+    fn overlay_hand_owned_keeps_api_price_tiers_unless_hand_sets_them() {
+        let tier = |above_input_tokens| PriceTier {
+            above_input_tokens,
+            input_price: Some(1.0),
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+        };
+        let mut api = ModelData::new("m");
+        api.price_tiers = vec![tier(200_000)];
+        let mut hand = ModelData::new("m");
+
+        assert_eq!(
+            overlay_hand_owned(hand.clone(), api.clone()).price_tiers,
+            vec![tier(200_000)]
+        );
+
+        hand.price_tiers = vec![tier(128_000)];
+        assert_eq!(
+            overlay_hand_owned(hand, api).price_tiers,
+            vec![tier(128_000)]
+        );
+    }
+
+    #[test]
+    fn modelsdev_context_tiers_win_over_context_over_200k() {
+        let api: Value = serde_json::from_str(MODELSDEV_FIXTURE).unwrap();
+        let openai = modelsdev_provider_models(&api, "openai");
+        let gpt56 = openai
+            .iter()
+            .find(|model| model.data.name == "gpt-5.6")
+            .unwrap();
+
+        assert_eq!(
+            gpt56.data.price_tiers,
+            vec![PriceTier {
+                above_input_tokens: 272_000,
+                input_price: Some(8.0),
+                output_price: Some(30.0),
+                cache_read_price: Some(0.8),
+                cache_write_price: Some(10.0),
+            }]
+        );
+
+        let alibaba = modelsdev_provider_models(&api, "alibaba");
+        assert!(alibaba[0].data.price_tiers.is_empty());
+    }
+
+    #[test]
+    fn modelsdev_legacy_context_over_200k_is_a_200k_tier() {
+        let tiers = modelsdev_price_tiers(&json!({
+            "input": 2,
+            "output": 6,
+            "tiers": [{"input": 9, "tier": {"type": "batch"}}],
+            "context_over_200k": {"input": 4, "output": 12},
+        }));
+
+        assert_eq!(
+            tiers,
+            vec![PriceTier {
+                above_input_tokens: 200_000,
+                input_price: Some(4.0),
+                output_price: Some(12.0),
+                cache_read_price: None,
+                cache_write_price: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn modelsdev_context_tiers_sort_and_dedupe_by_threshold() {
+        let tiers = modelsdev_price_tiers(&json!({
+            "tiers": [
+                {"input": 6, "tier": {"type": "context", "size": 500_000}},
+                {"input": 4, "tier": {"type": "context", "size": 200_000}},
+                {"input": 5, "tier": {"type": "context", "size": 200_000}},
+            ],
+        }));
+
+        let summary: Vec<(u64, Option<f64>)> = tiers
+            .iter()
+            .map(|tier| (tier.above_input_tokens, tier.input_price))
+            .collect();
+        assert_eq!(summary, vec![(200_000, Some(4.0)), (500_000, Some(6.0))]);
+    }
+
+    #[test]
     fn excludes_drop_api_models_but_never_hand_owned() {
         let quirks = parse_quirks(
             r#"
@@ -1485,6 +1606,27 @@ rules:
             serde_yaml::from_str(&serde_yaml::to_string(&data).unwrap()).unwrap();
         assert_eq!(parsed.cache_read_price, Some(0.25));
         assert_eq!(parsed.cache_write_price, Some(2.5));
+    }
+
+    #[test]
+    fn price_tiers_omitted_when_absent_round_trip_when_set() {
+        let yaml = serde_yaml::to_string(&ModelData::new("m")).unwrap();
+        assert!(!yaml.contains("price_tiers"));
+        let shipped = serde_yaml::to_string(&embedded_catalog()).unwrap();
+        assert!(!shipped.contains("price_tiers"));
+
+        let mut data = ModelData::new("m");
+        data.price_tiers = vec![PriceTier {
+            above_input_tokens: 200_000,
+            input_price: Some(6.0),
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+        }];
+        let yaml = serde_yaml::to_string(&data).unwrap();
+        assert!(!yaml.contains("output_price"));
+        let parsed: ModelData = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(parsed.price_tiers, data.price_tiers);
     }
 
     #[test]

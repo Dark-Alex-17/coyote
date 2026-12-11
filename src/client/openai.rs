@@ -85,7 +85,7 @@ impl Client for OpenAIClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         let request_data = prepare_embeddings(self, client, data).await?;
         let builder = self.request_builder(client, request_data);
         openai_embeddings(builder, self.model()).await
@@ -95,7 +95,7 @@ impl Client for OpenAIClient {
         &self,
         client: &ReqwestClient,
         data: &RerankData,
-    ) -> Result<RerankOutput> {
+    ) -> Result<RerankResponse> {
         let request_data = noop_prepare_rerank(self, data)?;
         let builder = self.request_builder(client, request_data);
         noop_rerank(builder, self.model()).await
@@ -336,9 +336,10 @@ pub async fn openai_chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
     debug!("non-stream-data: {data}");
@@ -475,17 +476,30 @@ fn openai_chat_handle_chunk(
 pub async fn openai_embeddings(
     builder: RequestBuilder,
     _model: &Model,
-) -> Result<EmbeddingsOutput> {
+) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_openai_embeddings(data)
+}
+
+fn parse_openai_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    let usage = &data["usage"];
+    let usage = usage["prompt_tokens"]
+        .as_u64()
+        .or_else(|| usage["total_tokens"].as_u64())
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    let output = res_body.data.into_iter().map(|v| v.embedding).collect();
-    Ok(output)
+    let vectors = res_body.data.into_iter().map(|v| v.embedding).collect();
+    Ok(EmbeddingsResponse { vectors, usage })
 }
 
 #[derive(Deserialize)]
@@ -508,6 +522,8 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
         stream,
         prompt_cache_ttl: _,
         structured_output,
+        cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let messages_len = messages.len();
@@ -825,6 +841,7 @@ fn openai_parse_chat_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["completion_tokens"].as_u64(),
         cache_creation_input_tokens: cache_write_tokens.filter(|&n| n > 0),
         cache_read_input_tokens: cached_tokens.filter(|&n| n > 0),
+        cache_creation_1h_input_tokens: None,
     };
     (!usage.is_empty()).then_some(usage)
 }
@@ -847,6 +864,8 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         stream,
         prompt_cache_ttl: _,
         structured_output,
+        cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let messages_len = messages.len();
@@ -991,10 +1010,11 @@ pub async fn openai_responses_chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
 
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
     debug!("non-stream-data: {data}");
@@ -1060,6 +1080,7 @@ pub fn openai_extract_responses(data: &Value) -> Result<ChatCompletionsOutput> {
         tool_calls,
         thinking,
         usage: openai_parse_responses_usage(&data["usage"]),
+        ..Default::default()
     })
 }
 
@@ -1091,6 +1112,7 @@ fn openai_parse_responses_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens: usage["output_tokens"].as_u64(),
         cache_creation_input_tokens: None,
         cache_read_input_tokens: cached_tokens.filter(|&n| n > 0),
+        cache_creation_1h_input_tokens: None,
     };
     (!usage.is_empty()).then_some(usage)
 }
@@ -1209,6 +1231,28 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
+    fn embeddings_parse_reported_usage() {
+        let resp = parse_openai_embeddings(json!({
+            "data": [{ "embedding": [0.5, 1.0] }],
+            "usage": { "prompt_tokens": 7, "total_tokens": 9 },
+        }))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5, 1.0]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(7));
+
+        let total_only = parse_openai_embeddings(json!({
+            "data": [{ "embedding": [0.5] }],
+            "usage": { "total_tokens": 9 },
+        }))
+        .unwrap();
+        assert_eq!(total_only.usage.unwrap().input_tokens, Some(9));
+
+        let unreported = parse_openai_embeddings(json!({ "data": [{ "embedding": [0.5] }] }))
+            .unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    #[test]
     fn chat_interleaved_user_parts_keep_their_order() {
         let body = openai_build_chat_completions_body(
             interleaved_user_data(),
@@ -1265,6 +1309,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_chat_completions_body(data, &Model::new("openai", "gpt-test"))
     }
@@ -1328,6 +1374,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_chat_completions_body(data, model)
     }
@@ -1713,6 +1761,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         openai_build_responses_body(data, model)
     }
@@ -1915,6 +1965,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = openai_build_responses_body(data, &Model::new("openai", "gpt-test"));
@@ -2025,6 +2077,10 @@ mod tests {
 
         assert_eq!(output.text, "answer");
         assert_eq!(output.thinking.len(), 1);
+        assert_eq!(
+            output.thinking[0].readable_text().as_deref(),
+            Some("thinking")
+        );
         match &output.thinking[0] {
             ThinkingBlock::Reasoning {
                 id,
@@ -2969,7 +3025,7 @@ mod tests {
     mod thinking_events {
         use super::*;
         use crate::client::stream::test_support::{
-            ThisThreadRecording, detached_pair, new_handler,
+            ThisThreadRecording, detached_pair, detached_pair_with_text, new_handler,
         };
         use crate::events::{Event, Origin};
 
@@ -3131,7 +3187,7 @@ mod tests {
                     "delta": "answer"
                 }),
             ]);
-            assert_eq!(events, detached_pair());
+            assert_eq!(events, detached_pair_with_text("thinking"));
             let (text, _, thinking, _) = handler.take();
             assert_eq!(text, "answer");
             assert_eq!(thinking.len(), 1);
@@ -3184,7 +3240,7 @@ mod tests {
             ]);
             assert_eq!(
                 events,
-                [detached_pair(), detached_pair()].concat()
+                [detached_pair_with_text("thinking"), detached_pair()].concat()
             );
         }
 

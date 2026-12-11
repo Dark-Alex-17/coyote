@@ -13,6 +13,11 @@
 //! coder at the round tier with its own gates as the step's finalize gate.
 
 use serde_json::{Value, json};
+
+#[path = "common/graph_prompt.rs"]
+mod graph_prompt;
+
+use graph_prompt::effective_prompt;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -5114,7 +5119,7 @@ fn empty_verification_tier_changes_nothing() {
     }
     assert_eq!(adversary["initial_state"]["tier_note"].as_str(), Some(""));
     for node in ["check_criterion", "holistic"] {
-        let prompt = adversary["nodes"][node]["prompt"].as_str().unwrap();
+        let prompt = effective_prompt(&adversary["nodes"][node]);
         assert!(
             prompt.contains("{{exec_results}}{{tier_note}}\n"),
             "{node}: {prompt}"
