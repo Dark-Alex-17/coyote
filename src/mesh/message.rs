@@ -832,8 +832,10 @@ fn found_or_encoded(found: Option<&[u8]>, value: impl FnOnce() -> Value) -> Cow<
     found.map_or_else(|| Cow::Owned(encoded(&value())), Cow::Borrowed)
 }
 
-/// One part's extents as its sender encoded it, headers included: the element, a `data`
-/// part's `data` value and an inline file's `bytes` value, 0 where the part has none.
+/// One part's sizes as its sender encoded it: the element and a `data` part's `data`
+/// value, headers included, and an inline file's payload length, which is what the inline
+/// total counts; its bin header counts toward `MAX_PARTS_BYTES` with the element. Each is
+/// 0 where the part has none.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct PartSizes {
     pub data: usize,
@@ -851,9 +853,9 @@ impl PartSizes {
                 _ => 0,
             },
             inline: match part {
-                RawPart::File { bytes: Some(_), .. } => {
-                    u64::try_from(extent("bytes")).unwrap_or(u64::MAX)
-                }
+                RawPart::File {
+                    bytes: Some(bytes), ..
+                } => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                 _ => 0,
             },
             element: raw.len(),
