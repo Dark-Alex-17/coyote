@@ -192,6 +192,7 @@ mod tests {
     use anyhow::anyhow;
     use indexmap::IndexMap;
     use rmcp::ServiceExt;
+    use rmcp::model::ClientConfig;
     use serial_test::serial;
     use std::collections::HashMap;
 
@@ -384,7 +385,7 @@ mod tests {
         let (client_io, server_io) = tokio::io::duplex(4096);
         let (server, client) = tokio::join!(
             FixtureServer::default().serve(server_io),
-            ().serve(client_io)
+            ClientConfig::default().serve(client_io)
         );
         (Arc::new(client.unwrap()), server.unwrap())
     }

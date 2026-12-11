@@ -1,4 +1,6 @@
 mod auth_client;
+#[cfg(test)]
+mod handshake_tests;
 pub(crate) mod manage;
 pub(crate) mod oauth;
 pub(crate) mod render;
@@ -16,8 +18,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use http::{HeaderName, HeaderValue};
 use indexmap::IndexMap;
 use indoc::formatdoc;
-use rmcp::model::{PromptArgument, ServerCapabilities};
-use rmcp::service::RunningService;
+use rmcp::model::{ClientConfig, ErrorCode, PromptArgument, ProtocolVersion, ServerCapabilities};
+use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::IntoTransport;
 use rmcp::transport::StreamableHttpClientTransport;
 use rmcp::transport::TokioChildProcess;
@@ -64,9 +66,11 @@ pub fn mcp_meta_function_names(server: &str) -> Vec<String> {
         .collect()
 }
 
-pub type ConnectedServer = RunningService<RoleClient, ()>;
+pub type ConnectedServer = RunningService<RoleClient, ClientConfig>;
 
 const DEFAULT_MCP_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(300);
+
+const FALLBACK_PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServerFeatures {
@@ -845,7 +849,21 @@ where
     T: IntoTransport<RoleClient, E, A>,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let handshake = Box::pin(().serve(transport));
+    serve_bounded_offering(transport, ProtocolVersion::LATEST, bound, describe).await
+}
+
+async fn serve_bounded_offering<T, E, A>(
+    transport: T,
+    version: ProtocolVersion,
+    bound: Option<Duration>,
+    describe: impl FnOnce() -> String,
+) -> Result<ConnectedServer>
+where
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let client = ClientConfig::default().with_protocol_version(version);
+    let handshake = Box::pin(client.serve(transport));
     let served = match bound {
         None => handshake.await,
         Some(timeout) => match tokio::time::timeout(timeout, handshake).await {
@@ -860,12 +878,55 @@ where
     served.with_context(|| format!("Failed to initialize {}", describe()))
 }
 
+/// Handshakes over a transport from `connect`, retrying once over a fresh
+/// one with [`FALLBACK_PROTOCOL_VERSION`] when the server answers the
+/// latest version with an invalid-request error. The spec has the server
+/// reply with a version it supports instead, but some (mcp.stripe.com)
+/// reject the request outright. `bound` applies to each attempt.
+/// Only a structured JSON-RPC -32600 triggers the retry; any other
+/// rejection, such as a bare non-JSON HTTP 422, is deliberately not retried.
+async fn serve_with_version_fallback<T, E, A, Fut>(
+    mut connect: impl FnMut() -> Fut,
+    bound: Option<Duration>,
+    describe: impl Fn() -> String,
+) -> Result<ConnectedServer>
+where
+    Fut: Future<Output = Result<T>>,
+    T: IntoTransport<RoleClient, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
+    let latest = ProtocolVersion::LATEST;
+    match serve_bounded_offering(connect().await?, latest.clone(), bound, &describe).await {
+        Err(err) if rejects_offered_version(&err) => {
+            warn!(
+                "{} rejected MCP protocol version {latest}. Retrying with {FALLBACK_PROTOCOL_VERSION}.",
+                describe()
+            );
+            serve_bounded_offering(
+                connect().await?,
+                FALLBACK_PROTOCOL_VERSION,
+                bound,
+                &describe,
+            )
+            .await
+        }
+        served => served,
+    }
+}
+
+fn rejects_offered_version(err: &Error) -> bool {
+    matches!(
+        err.downcast_ref::<ClientInitializeError>(),
+        Some(ClientInitializeError::JsonRpcError(data)) if data.code == ErrorCode::INVALID_REQUEST
+    )
+}
+
 async fn spawn_http_mcp_server(
     url: &str,
     headers: Option<&IndexMap<String, String>>,
     bound: Option<Duration>,
 ) -> Result<Arc<ConnectedServer>> {
-    let transport = if let Some(hdrs) = headers
+    let config = if let Some(hdrs) = headers
         && !hdrs.is_empty()
     {
         let mut custom = HashMap::new();
@@ -878,13 +939,18 @@ async fn spawn_http_mcp_server(
                 .with_context(|| format!("Invalid header value for {k}"))?;
             custom.insert(name, value);
         }
-        let config = StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom);
-        StreamableHttpClientTransport::from_config(config)
+        StreamableHttpClientTransportConfig::with_uri(url).custom_headers(custom)
     } else {
-        StreamableHttpClientTransport::from_uri(url)
+        StreamableHttpClientTransportConfig::with_uri(url)
     };
-    let service =
-        Arc::new(serve_bounded(transport, bound, || format!("HTTP MCP server: {url}")).await?);
+    let connect = || {
+        std::future::ready(Ok(StreamableHttpClientTransport::from_config(
+            config.clone(),
+        )))
+    };
+    let service = Arc::new(
+        serve_with_version_fallback(connect, bound, || format!("HTTP MCP server: {url}")).await?,
+    );
     Ok(service)
 }
 
@@ -931,7 +997,6 @@ async fn spawn_oauth_http_mcp_server(
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("Failed to build HTTP client for OAuth-managed MCP transport")?;
-    let client = McpOAuthClient::new(inner, server);
     // `auth_header` stays None so the wrapper injects a fresh token per
     // request; `reinit_on_expired_session` defaults to true in rmcp 3.1.2
     // but is pinned explicitly because transparent session re-init is
@@ -939,9 +1004,15 @@ async fn spawn_oauth_http_mcp_server(
     let config = StreamableHttpClientTransportConfig::with_uri(url)
         .custom_headers(oauth_custom_headers(headers)?)
         .reinit_on_expired_session(true);
-    let transport = StreamableHttpClientTransport::with_client(client, config);
-    let service =
-        Arc::new(serve_bounded(transport, bound, || format!("HTTP MCP server: {url}")).await?);
+    let connect = || {
+        std::future::ready(Ok(StreamableHttpClientTransport::with_client(
+            McpOAuthClient::new(inner.clone(), server),
+            config.clone(),
+        )))
+    };
+    let service = Arc::new(
+        serve_with_version_fallback(connect, bound, || format!("HTTP MCP server: {url}")).await?,
+    );
 
     Ok(service)
 }
@@ -951,12 +1022,15 @@ async fn spawn_sse_mcp_server(
     headers: Option<&IndexMap<String, String>>,
     bound: Option<Duration>,
 ) -> Result<Arc<ConnectedServer>> {
-    let sse = LegacySseTransport::connect(url, headers)
-        .await
-        .with_context(|| format!("Failed to connect to SSE MCP server: {url}"))?;
-    let (sink, stream) = sse.into_parts();
-    let service =
-        Arc::new(serve_bounded((sink, stream), bound, || format!("SSE MCP server: {url}")).await?);
+    let connect = move || async move {
+        let sse = LegacySseTransport::connect(url, headers)
+            .await
+            .with_context(|| format!("Failed to connect to SSE MCP server: {url}"))?;
+        Ok(sse.into_parts())
+    };
+    let service = Arc::new(
+        serve_with_version_fallback(connect, bound, || format!("SSE MCP server: {url}")).await?,
+    );
     Ok(service)
 }
 

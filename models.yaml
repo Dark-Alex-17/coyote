@@ -940,7 +940,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0125
+    cache_read_price: 0.045
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -950,7 +950,6 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.1
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -8574,17 +8573,17 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.595
-    output_price: 1.5286
-    cache_read_price: 0.22
+    input_price: 0.8384
+    output_price: 1.5358
+    cache_read_price: 0.2
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4-pro-0813
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.1294
+    input_price: 0.139
     output_price: 4.4
-    cache_read_price: 0.13
+    cache_read_price: 0.14
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash
@@ -9118,9 +9117,9 @@
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0446
-    output_price: 0.1634
-    cache_read_price: 0.0125
+    input_price: 0.09
+    output_price: 0.27
+    cache_read_price: 0.045
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9136,9 +9135,9 @@
   - name: google/gemma-4-26b-a4b-it:tee
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0498
+    input_price: 0.0433
     output_price: 0.159
-    cache_read_price: 0.0134
+    cache_read_price: 0.0117
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -9146,10 +9145,9 @@
   - name: google/gemma-4-31b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.1
-    output_price: 0.34
-    cache_read_price: 0.1
-    max_output_tokens: 65024
+    input_price: 0.2
+    output_price: 0.4
+    max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9164,9 +9162,9 @@
   - name: google/gemma-4-31b-it:tee
     type: chat
     max_input_tokens: 131072
-    input_price: 0.1104
+    input_price: 0.096
     output_price: 0.296
-    cache_read_price: 0.0651
+    cache_read_price: 0.0566
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -9513,9 +9511,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -11124,15 +11122,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: particle-ai/particle-1:free
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 0.0
-    output_price: 0.0
-    max_output_tokens: 943718
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
   - name: perceptron/perceptron-mk1
     type: chat
     max_input_tokens: 32768
@@ -11380,7 +11369,7 @@
     type: chat
     max_input_tokens: 262144
     input_price: 0.18
-    output_price: 1.725
+    output_price: 1.5
     cache_read_price: 0.018
     max_output_tokens: 235929
     supports_vision: true
@@ -11409,9 +11398,9 @@
   - name: qwen/qwen3.5-9b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.085
-    output_price: 0.125
-    cache_read_price: 0.0765
+    input_price: 0.083
+    output_price: 0.122
+    cache_read_price: 0.075
     max_output_tokens: 40960
     supports_vision: true
     supports_function_calling: true
@@ -11567,7 +11556,7 @@
     type: chat
     max_input_tokens: 262144
     input_price: 0.034
-    output_price: 1.44
+    output_price: 1.25
     cache_read_price: 0.0163
     max_output_tokens: 65536
     supports_vision: true
@@ -12373,9 +12362,9 @@
   - name: ~deepseek/deepseek-pro-latest
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.1294
+    input_price: 0.139
     output_price: 4.4
-    cache_read_price: 0.13
+    cache_read_price: 0.14
     max_output_tokens: 393216
     supports_function_calling: true
   - name: ~deepseek/deepseek-v4-flash-latest

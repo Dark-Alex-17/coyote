@@ -668,7 +668,7 @@ pub(crate) mod test_fixtures {
     use base64::Engine;
     use base64::engine::general_purpose::STANDARD;
     use rmcp::model::{
-        CallToolResponse, ErrorData, GetPromptResponse, ListPromptsResult,
+        CallToolResponse, ClientConfig, ErrorData, GetPromptResponse, ListPromptsResult,
         ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
         PromptsCapability, ReadResourceResponse, ResourceContents, ResourcesCapability,
         ServerCapabilities, ServerConfig,
@@ -948,7 +948,10 @@ pub(crate) mod test_fixtures {
         fixture: FixtureServer,
     ) -> RunningService<RoleServer, FixtureServer> {
         let (client_io, server_io) = tokio::io::duplex(4096);
-        let (server, client) = tokio::join!(fixture.serve(server_io), ().serve(client_io));
+        let (server, client) = tokio::join!(
+            fixture.serve(server_io),
+            ClientConfig::default().serve(client_io)
+        );
         runtime.insert(name.to_string(), Arc::new(client.unwrap()));
         server.unwrap()
     }
