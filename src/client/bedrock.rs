@@ -188,7 +188,7 @@ impl Client for BedrockClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         let builder = self.embeddings_builder(client, data)?;
         embeddings(builder).await
     }
@@ -367,7 +367,7 @@ fn bedrock_handle_stream_event(
     Ok(())
 }
 
-async fn embeddings(builder: RequestBuilder) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
     let headers = res.headers().clone();
@@ -377,9 +377,26 @@ async fn embeddings(builder: RequestBuilder) -> Result<EmbeddingsOutput> {
         catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
+    parse_embeddings(data, &headers)
+}
+
+/// The Cohere embed body InvokeModel returns carries no token counts; Bedrock
+/// reports the input count in a response header instead.
+fn parse_embeddings(data: Value, headers: &reqwest::header::HeaderMap) -> Result<EmbeddingsResponse> {
+    let usage = headers
+        .get("x-amzn-bedrock-input-token-count")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    Ok(res_body.embeddings)
+    Ok(EmbeddingsResponse {
+        vectors: res_body.embeddings,
+        usage,
+    })
 }
 
 #[derive(Deserialize)]
@@ -1026,6 +1043,20 @@ fn gen_signing_key(key: &str, date_stamp: &str, region: &str, service: &str) -> 
 mod tests {
     use super::*;
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
+
+    #[test]
+    fn embeddings_take_input_tokens_from_the_response_header() {
+        let body = || json!({"embeddings": [[0.5, 0.25]], "id": "x", "texts": ["hi"]});
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-amzn-bedrock-input-token-count", "12".parse().unwrap());
+
+        let resp = parse_embeddings(body(), &headers).unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5, 0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(12));
+
+        let unreported = parse_embeddings(body(), &reqwest::header::HeaderMap::new()).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
 
     fn usage_with_cache_details(details: Value) -> Value {
         json!({

@@ -93,7 +93,7 @@ impl Client for VertexAIClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingsResponse> {
         prepare_gcloud_access_token(client, self.name(), &self.config.adc_file).await?;
         let request_data = prepare_embeddings(self, data)?;
         let builder = self.request_builder(client, request_data);
@@ -286,7 +286,7 @@ pub async fn gemini_chat_completions_streaming(
     Ok(())
 }
 
-async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
     let headers = res.headers().clone();
@@ -294,14 +294,32 @@ async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<Embedding
     if !status.is_success() {
         catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_embeddings(data)
+}
+
+fn parse_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    // A partial sum would undercount, so any prediction without a count
+    // leaves the whole batch to the caller's estimate.
+    let counts: Option<Vec<u64>> = data["predictions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| p["embeddings"]["statistics"]["token_count"].as_u64())
+        .collect();
+    let usage = counts
+        .filter(|counts| !counts.is_empty())
+        .map(|counts| TokenUsage {
+            input_tokens: Some(counts.iter().sum()),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    let output = res_body
+    let vectors = res_body
         .predictions
         .into_iter()
         .map(|v| v.embeddings.values)
         .collect();
-    Ok(output)
+    Ok(EmbeddingsResponse { vectors, usage })
 }
 
 #[derive(Deserialize)]
@@ -729,6 +747,32 @@ mod tests {
     use super::*;
     use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
     use crate::supervisor::notification::MID_TURN_REPLY_RULE;
+
+    #[test]
+    fn embeddings_sum_reported_token_counts() {
+        let resp = parse_embeddings(json!({"predictions": [
+            {"embeddings": {"values": [0.5], "statistics": {"token_count": 4, "truncated": false}}},
+            {"embeddings": {"values": [0.25], "statistics": {"token_count": 6, "truncated": false}}},
+        ]}))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5], vec![0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(10));
+
+        let unreported =
+            parse_embeddings(json!({"predictions": [{"embeddings": {"values": [0.5]}}]})).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    #[test]
+    fn embeddings_with_a_prediction_missing_its_count_report_no_usage() {
+        let mixed = parse_embeddings(json!({"predictions": [
+            {"embeddings": {"values": [0.5], "statistics": {"token_count": 4}}},
+            {"embeddings": {"values": [0.25]}},
+        ]}))
+        .unwrap();
+        assert_eq!(mixed.vectors, vec![vec![0.5], vec![0.25]]);
+        assert_eq!(mixed.usage, None);
+    }
 
     #[test]
     fn gemini_empty_tool_results_emits_no_messages() {

@@ -3,7 +3,8 @@ use super::*;
 use crate::client::structured_output::SchemaDialect;
 use crate::client::{
     ChatCompletionsData, Client, ImageUrl, Message, MessageContent, MessageContentPart,
-    MessageContentToolCalls, MessageRole, Model, init_client, patch_messages,
+    MessageContentToolCalls, MessageRole, Model, TokenUsage, UsageEstimate,
+    estimate_reply_output_tokens, fill_missing_usage, init_client, patch_messages,
 };
 use crate::function::ToolResult;
 use crate::utils::{
@@ -29,6 +30,29 @@ pub const PROMPT_CACHE_TTLS: &[&str] = &[DEFAULT_PROMPT_CACHE_TTL, EXTENDED_PROM
 
 pub const TOOL_LOOP_CHECKPOINT_TEXT: &str = "[Context checkpoint: the tool activity above was committed to session history mid-turn so it can be compressed. The task is not finished; it continues in the next turn.]";
 pub const TOOL_LOOP_CONTINUE_TEXT: &str = "Continue exactly where you left off. This is an automatic context checkpoint, not a new instruction: the original request and your progress so far are in the history above. Do not restart or re-summarize; proceed with the next step.";
+
+/// A one-shot reply as plain text, with the usage of the call that made it.
+/// `usage` is filled with estimates where the provider reported none, and
+/// `estimate` says which buckets those are.
+#[derive(Debug)]
+pub struct ChatText {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
+    pub estimate: UsageEstimate,
+    pub model: Model,
+}
+
+impl ChatText {
+    #[cfg(test)]
+    pub fn text_only(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            usage: None,
+            estimate: UsageEstimate::default(),
+            model: Model::default(),
+        }
+    }
+}
 
 /// The system-prompt line `tui_chart_hint` adds under the TUI. Its field
 /// names follow the chart spec in src/tui/rich/chart.rs.
@@ -539,11 +563,39 @@ impl Input {
         init_client(&self.app_config, self.role().model().clone())
     }
 
-    pub async fn fetch_chat_text(&self) -> Result<String> {
+    pub async fn fetch_chat_text(&self) -> Result<ChatText> {
         let client = self.create_client()?;
-        let text = client.chat_completions(self.clone()).await?.text;
-        let text = strip_think_tag(&text).to_string();
-        Ok(text)
+        let reply = client.chat_completions(self.clone()).await?;
+        let (usage, estimate) = fill_missing_usage(
+            reply.usage.clone(),
+            true,
+            || self.estimate_prompt_tokens(client.model()),
+            estimate_reply_output_tokens(&reply),
+        );
+        Ok(ChatText {
+            text: strip_think_tag(&reply.text).to_string(),
+            usage,
+            estimate,
+            model: client.model().clone(),
+        })
+    }
+
+    /// The prompt tokens this input would send to `model`: its messages and,
+    /// when the model takes them, its function declarations.
+    pub fn estimate_prompt_tokens(&self, model: &Model) -> u64 {
+        let messages = self
+            .build_messages()
+            .map(|messages| model.total_tokens(&messages))
+            .unwrap_or(0);
+        let functions = match &self.functions {
+            Some(functions) if model.supports_function_calling() => {
+                serde_json::to_string(functions)
+                    .map(|json| estimate_token_length(&json))
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        };
+        messages.saturating_add(functions) as u64
     }
 
     pub fn prepare_completion_data(

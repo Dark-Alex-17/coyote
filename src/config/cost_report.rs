@@ -111,6 +111,12 @@ pub fn render_cost_report(
         out.push('\n');
         out.push_str(&usage_table("agent", &keyed_cells(descendants.by_agent())));
     }
+    if total.unpriced_calls > 0 {
+        out.push_str(&format!(
+            "\n+? = {} call(s) had no catalog price; $ undercounts\n",
+            total.unpriced_calls
+        ));
+    }
     out
 }
 
@@ -151,7 +157,11 @@ fn usage_cells(entry: &UsageEntry) -> [String; 8] {
             .to_string(),
         tokens.output_tokens.unwrap_or(0).to_string(),
         hit,
-        format!("{:.4}", entry.cost_usd),
+        if entry.unpriced_calls > 0 {
+            format!("{:.4}+?", entry.cost_usd)
+        } else {
+            format!("{:.4}", entry.cost_usd)
+        },
     ]
 }
 
@@ -271,6 +281,7 @@ mod tests {
                 cache_creation_1h_input_tokens: Some(10),
             },
             cost_usd: cost,
+            unpriced_calls: 0,
         }
     }
 
@@ -338,5 +349,50 @@ explore      1     10          60        20        10       5  60.0%  0.2500
         assert!(report.contains("\nown           -    100"), "{report}");
         assert!(report.contains("\nchildren      1     10"), "{report}");
         assert!(report.contains("\ntotal         -    110"), "{report}");
+    }
+
+    #[test]
+    fn cost_report_marks_unpriced_calls_and_explains_the_marker() {
+        let own = entry(1, 100, 0, 0.5);
+        let own_by_model = IndexMap::from([("claude:sonnet".to_string(), own.clone())]);
+        let mut descendants = UsageLedger::default();
+        descendants.record(
+            "compression",
+            "local:free",
+            &entry(1, 10, 0, 0.0).tokens,
+            None,
+        );
+
+        let report = render_cost_report(&own, &own_by_model, &descendants, true);
+
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("own ") && line.ends_with(" 0.5000")),
+            "{report}"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("total ") && line.ends_with("0.5000+?")),
+            "{report}"
+        );
+        assert!(
+            report
+                .lines()
+                .any(|line| line.starts_with("compression ") && line.ends_with("0.0000+?")),
+            "{report}"
+        );
+        assert!(
+            report.ends_with("\n+? = 1 call(s) had no catalog price; $ undercounts\n"),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn cost_report_has_no_unpriced_footer_when_every_call_was_priced() {
+        let own = entry(1, 100, 0, 0.5);
+        let report = render_cost_report(&own, &IndexMap::new(), &UsageLedger::default(), true);
+        assert!(!report.contains("+?"), "{report}");
     }
 }

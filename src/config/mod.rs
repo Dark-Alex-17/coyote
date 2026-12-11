@@ -32,7 +32,7 @@ mod tool_scope;
 pub(crate) mod ui_kind;
 mod ui_mode;
 mod update;
-mod usage_ledger;
+pub(crate) mod usage_ledger;
 
 #[cfg(test)]
 pub(crate) use self::agent::AgentConfig;
@@ -51,7 +51,7 @@ pub(crate) use self::bundles::installed_bundle_names;
 pub use self::bundles::list_installed_bundles;
 pub use self::command_prefix::CommandPrefix;
 use self::conflict::{InstallMode, StickyMode};
-pub use self::input::{Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
+pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
     DEFAULT_GIT_HOST, install_or_update, install_or_update_from_repl_args, uninstall_bundle,
@@ -329,6 +329,7 @@ pub struct Config {
     pub prompt_cache_ttl: Option<String>,
     pub log_token_usage: bool,
     pub usage_ledger: bool,
+    pub usage_ledger_retention_days: u32,
     pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
@@ -436,6 +437,7 @@ impl Default for Config {
             prompt_cache_ttl: None,
             log_token_usage: false,
             usage_ledger: true,
+            usage_ledger_retention_days: 30,
             cache_hit_warn_threshold: 0.6,
 
             memory: None,
@@ -1925,15 +1927,18 @@ clients:
         for text in [CONFIG_TEMPLATE, example] {
             assert!(text.contains("\nlog_token_usage: false "));
             assert!(text.contains("\nusage_ledger: true "));
+            assert!(text.contains("\nusage_ledger_retention_days: 30 "));
             assert!(text.contains("\ncache_hit_warn_threshold: 0.6 "));
             assert!(text.contains("`loop_guard_exempt_tools: "));
         }
         let cfg = Config::load_from_str(example).unwrap();
         assert!(!cfg.log_token_usage);
         assert!(cfg.usage_ledger);
+        assert_eq!(cfg.usage_ledger_retention_days, 30);
         assert!((cfg.cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
         assert!(!Config::default().log_token_usage);
         assert!(Config::default().usage_ledger);
+        assert_eq!(Config::default().usage_ledger_retention_days, 30);
         assert!((Config::default().cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
     }
 

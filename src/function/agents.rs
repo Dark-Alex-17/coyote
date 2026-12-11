@@ -5,6 +5,7 @@ use crate::config::child_sessions::{
     self, CHILD_RUN_HISTORY, ChildMeta, ChildSessionRoot, ChildStatus, DirInspection,
     EffectiveStatus, RootFile,
 };
+use crate::config::usage_ledger::UsagePurpose;
 use crate::config::{
     Agent, AgentVariable, AgentVariables, AppConfig, AppState, Input, RequestContext, Role,
     RoleLike, Session, TEMP_SESSION_NAME, child_sessions_enabled, default_max_agent_depth,
@@ -4118,7 +4119,11 @@ Rules:
 - Use bullet points for multiple findings
 - If the output contains a final answer or conclusion, lead with it"#;
 
-async fn summarize_output(ctx: &RequestContext, agent_name: &str, output: &str) -> Result<String> {
+async fn summarize_output(
+    ctx: &mut RequestContext,
+    agent_name: &str,
+    output: &str,
+) -> Result<String> {
     let Some(agent) = ctx.agent.as_ref() else {
         return Ok(output.to_string());
     };
@@ -4158,7 +4163,14 @@ async fn summarize_output(ctx: &RequestContext, agent_name: &str, output: &str) 
     );
     let input = Input::from_str(ctx, &user_message, Some(role))?;
 
-    let summary = input.fetch_chat_text().await?;
+    let chat = input.fetch_chat_text().await?;
+    ctx.record_side_call_usage(
+        UsagePurpose::Summarize,
+        &chat.model,
+        chat.usage,
+        chat.estimate,
+    );
+    let summary = chat.text;
 
     debug!(
         "Summarized output from '{}': {} chars -> {} chars",
@@ -6754,6 +6766,52 @@ mod tests {
         )
         .remove(0);
         ctx
+    }
+
+    #[test]
+    #[serial]
+    fn summarizing_a_child_output_writes_a_summarize_ledger_line() {
+        let guard = TestConfigDirGuard::new("agents-summarize-ledger");
+        let server =
+            ScriptedModelServer::serving(vec![ScriptedModelServer::text_reply("the gist")]);
+        let mut ctx = ctx_with_stub_model(&server, 10_000);
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            summarization_threshold: 10,
+            ..AgentConfig::default()
+        }));
+        let mut session = crate::config::Session::default();
+        session.set_model(ctx.model.clone());
+        ctx.session = Some(session);
+
+        let summary = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(summarize_output(
+                &mut ctx,
+                "child",
+                &"long output ".repeat(10),
+            ))
+            .unwrap();
+
+        assert_eq!(summary, "the gist");
+        let usage_dir = guard.cache_root().join("usage");
+        let files: Vec<_> = std::fs::read_dir(&usage_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines: Vec<Value> = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "summarize");
+        assert_eq!(lines[0]["model"], "stub:stub-model");
+        assert_eq!(lines[0]["input"], 1);
+        assert_eq!(lines[0]["output"], 1);
     }
 
     /// Through the real child loop against a loopback model: a tool round
