@@ -5303,9 +5303,9 @@ mod tests {
     }
 
     /// The bound on parked messages is node-wide: with two senders each at their cap,
-    /// five parked from one and three from the other fill it, and the next from either
-    /// is filed in the inbox as a sender-concurrency refusal. Once their runs end the
-    /// eight parked run.
+    /// four parked from each fill it, and a ninth from either sender is filed in the
+    /// inbox as a sender-concurrency refusal. Once their runs end the eight parked run
+    /// and the two filed never do.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn parked_messages_from_every_sender_share_one_bound() {
@@ -5335,36 +5335,27 @@ mod tests {
             .limits()
             .try_reserve(&b.hex, Instant::now())
             .unwrap();
-        let from_a = [
-            "shared a1",
-            "shared a2",
-            "shared a3",
-            "shared a4",
-            "shared a5",
-        ];
+        let from_a = ["shared a1", "shared a2", "shared a3", "shared a4"];
         let from_b = ["shared b1", "shared b2", "shared b3", "shared b4"];
+        let over = ["shared a5", "shared b5"];
 
         a.sync(&app, &from_a);
-        let b_ids = b.sync(&app, &from_b);
-        let (envelopes, _) = app.mesh.peer_inbox().drain();
-        assert_eq!(
-            envelopes
-                .iter()
-                .map(|envelope| peer_of(envelope).message_id.clone())
-                .collect::<Vec<_>>(),
-            [b_ids[3].clone()]
-        );
-        assert!(idle.has("peer_concurrency"), "{:?}", idle.texts());
+        b.sync(&app, &from_b);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
         assert!(!runner.has_room(), "eight parked fill the bound");
-        let a_ids = a.sync(&app, &["shared a6"]);
-        let (envelopes, _) = app.mesh.peer_inbox().drain();
-        assert_eq!(
-            envelopes
-                .iter()
-                .map(|envelope| peer_of(envelope).message_id.clone())
-                .collect::<Vec<_>>(),
-            a_ids
-        );
+        for (sender, body) in [(&a, over[0]), (&b, over[1])] {
+            let refused = sender.sync(&app, &[body]);
+            let (envelopes, _) = app.mesh.peer_inbox().drain();
+            assert_eq!(
+                envelopes
+                    .iter()
+                    .map(|envelope| peer_of(envelope).message_id.clone())
+                    .collect::<Vec<_>>(),
+                refused,
+                "{body}"
+            );
+        }
+        assert_eq!(idle.count("peer_concurrency"), 2, "{:?}", idle.texts());
 
         drop(a_in_flight);
         drop(b_in_flight);
@@ -5374,9 +5365,9 @@ mod tests {
         })
         .await;
         runner.stop().await;
-        let mut ran = runs_of(&seen, &[&from_a[..], &from_b[..3]].concat());
+        let mut ran = runs_of(&seen, &[&from_a[..], &from_b[..], &over[..]].concat());
         ran.sort();
-        assert_eq!(ran, [&from_a[..], &from_b[..3]].concat());
+        assert_eq!(ran, [&from_a[..], &from_b[..]].concat());
         source.remove_dir();
     }
 
