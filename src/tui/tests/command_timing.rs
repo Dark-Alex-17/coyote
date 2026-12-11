@@ -22,6 +22,7 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".vault update",
     ".vault delete",
     ".vault list",
+    ".client add",
     ".clear messages",
     ".macro enable",
     ".macro disable",

@@ -168,10 +168,26 @@ fn extract_shebang_runtime(path: &Path) -> Option<String> {
     }
 }
 
-pub(crate) fn write_file_atomic(
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How many staging names `write_file_atomic` tries. A name can already
+/// exist when an earlier process with the same pid was killed mid-write.
+const STAGING_ATTEMPTS: usize = 8;
+
+fn staging_path(path: &Path, file_name: &str, counter: u64) -> PathBuf {
+    path.with_file_name(format!(".{file_name}.tmp.{}.{counter}", std::process::id()))
+}
+
+pub(crate) fn write_file_atomic(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
+    write_file_atomic_with(path, content, mode, &TMP_COUNTER)
+}
+
+/// [`write_file_atomic`] taking its staging names from `counter`.
+fn write_file_atomic_with(
     path: &Path,
     content: &str,
-    #[cfg_attr(not(unix), expect(unused))] mode: Option<u32>,
+    mode: Option<u32>,
+    counter: &AtomicU64,
 ) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -189,26 +205,33 @@ pub(crate) fn write_file_atomic(
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| anyhow!("Unable to extract file name from path: {}", path.display()))?;
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_synced = || -> io::Result<()> {
-        use std::io::Write;
-        let mut file = File::create(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()
+    let mut attempt = 1;
+    let (tmp, file) = loop {
+        let tmp = staging_path(path, file_name, counter.fetch_add(1, Ordering::Relaxed));
+        match create_staging_file(&tmp, mode) {
+            Ok(file) => break (tmp, file),
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt < STAGING_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
-    if let Err(err) = write_synced() {
+    let write_synced = |mut file: File| -> io::Result<()> {
+        use std::io::Write;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        // The umask can strip bits from the creation mode, so set it exactly.
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = write_synced(file) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
-    }
-
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     }
 
     if let Err(err) = fs::rename(&tmp, path) {
@@ -217,6 +240,21 @@ pub(crate) fn write_file_atomic(
     }
 
     Ok(())
+}
+
+/// Creates `tmp`, which must not exist yet, with `mode` applied at creation
+/// on unix so the content never sits in a file readable at the umask default.
+fn create_staging_file(tmp: &Path, mode: Option<u32>) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(tmp)
 }
 
 fn tool_source_stems() -> Result<HashSet<String>> {
@@ -1138,6 +1176,7 @@ impl Functions {
         } else {
             McpServersConfig {
                 mcp_servers: IndexMap::new(),
+                ..Default::default()
             }
         };
 
@@ -6600,6 +6639,119 @@ mod tests {
             1,
             "no tmp files left behind"
         );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_staging_file_applies_mode_at_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("-atomic-staging-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".config.yaml.tmp");
+
+        drop(create_staging_file(&tmp, Some(0o600)).unwrap());
+        assert_eq!(
+            fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the staging file must never exist with wider permissions"
+        );
+        assert!(
+            create_staging_file(&tmp, Some(0o600)).is_err(),
+            "an existing staging path must not be reused"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_restores_mode_when_content_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("-atomic-mode-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+
+        write_file_atomic(&path, "model: x\n", Some(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_file_atomic(&path, "model: x\n", Some(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_removes_staging_file_when_rename_fails() {
+        let dir = temp_file("-atomic-rename-fail-", "");
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+
+        assert!(write_file_atomic(&target, "content", Some(0o600)).is_err());
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsStr::new("target").to_os_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_skips_staging_names_left_by_a_killed_writer() {
+        let dir = temp_file("-atomic-stale-staging-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let stale: Vec<PathBuf> = (0..STAGING_ATTEMPTS as u64 - 1)
+            .map(|counter| staging_path(&path, "config.yaml", counter))
+            .collect();
+        for name in &stale {
+            fs::write(name, "stale").unwrap();
+        }
+        let counter = AtomicU64::new(0);
+
+        write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "model: x\n");
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
+        for name in &stale {
+            assert_eq!(fs::read_to_string(name).unwrap(), "stale");
+            fs::remove_file(name).unwrap();
+        }
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsStr::new("config.yaml").to_os_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_fails_when_every_staging_name_is_taken() {
+        let dir = temp_file("-atomic-staging-exhausted-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        for counter in 0..STAGING_ATTEMPTS as u64 {
+            fs::write(staging_path(&path, "config.yaml", counter), "stale").unwrap();
+        }
+        let counter = AtomicU64::new(0);
+
+        let err = write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
+        assert!(!path.exists());
 
         fs::remove_dir_all(&dir).unwrap();
     }

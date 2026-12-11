@@ -469,6 +469,7 @@ fn load_config_raw(path: &Path) -> Result<McpServersConfig> {
     if !path.exists() {
         return Ok(McpServersConfig {
             mcp_servers: IndexMap::new(),
+            ..Default::default()
         });
     }
 
@@ -477,6 +478,7 @@ fn load_config_raw(path: &Path) -> Result<McpServersConfig> {
     if raw.trim().is_empty() {
         return Ok(McpServersConfig {
             mcp_servers: IndexMap::new(),
+            ..Default::default()
         });
     }
 

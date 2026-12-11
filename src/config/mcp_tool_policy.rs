@@ -344,6 +344,7 @@ mod tests {
                 .iter()
                 .map(|(name, tools)| (name.to_string(), spec(*tools)))
                 .collect(),
+            ..Default::default()
         }
     }
 
