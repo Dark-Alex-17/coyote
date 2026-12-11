@@ -72,6 +72,70 @@ const UNRECORDED_INPUTS: &[(&str, &str)] = &[
         "share_vectors/shares-page-over-the-page-size-is-cut-to-the-page-size",
         "77 KB of generated entries past the list page size",
     ),
+    (
+        "vectors/body-inline-bytes-with-headers-at-98304-are-kept",
+        "96 KiB of filler inline file bytes at the inline total",
+    ),
+    (
+        "vectors/body-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+        "96 KiB of filler inline file bytes past the inline total",
+    ),
+    (
+        "vectors/body-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+        "96 KiB of filler inline file bytes at the inline total",
+    ),
+    (
+        "vectors/body-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+        "96 KiB of filler inline file bytes past the inline total",
+    ),
+    (
+        "vectors/lxmf-peer-inline-bytes-with-headers-at-98304-are-kept",
+        "96 KiB of filler inline file bytes at the inline total",
+    ),
+    (
+        "vectors/lxmf-peer-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+        "96 KiB of filler inline file bytes past the inline total",
+    ),
+    (
+        "vectors/lxmf-peer-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+        "96 KiB of filler inline file bytes at the inline total",
+    ),
+    (
+        "vectors/lxmf-peer-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+        "96 KiB of filler inline file bytes past the inline total",
+    ),
+    (
+        "vectors/body-parts-array-at-106496-received-bytes-is-kept",
+        "104 KiB of filler text parts at the encoded parts cap",
+    ),
+    (
+        "vectors/body-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+        "104 KiB of filler text parts past the encoded parts cap",
+    ),
+    (
+        "vectors/body-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+        "104 KiB of filler text parts at the encoded parts cap",
+    ),
+    (
+        "vectors/body-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+        "104 KiB of filler text parts past the encoded parts cap",
+    ),
+    (
+        "vectors/lxmf-peer-parts-array-at-106496-received-bytes-is-kept",
+        "104 KiB of filler text parts at the encoded parts cap",
+    ),
+    (
+        "vectors/lxmf-peer-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+        "104 KiB of filler text parts past the encoded parts cap",
+    ),
+    (
+        "vectors/lxmf-peer-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+        "104 KiB of filler text parts at the encoded parts cap",
+    ),
+    (
+        "vectors/lxmf-peer-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+        "104 KiB of filler text parts past the encoded parts cap",
+    ),
 ];
 
 const ORIGIN: OriginName = OriginName([7u8; NAME_HASH_LEN]);

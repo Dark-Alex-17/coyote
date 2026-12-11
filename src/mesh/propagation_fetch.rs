@@ -2584,6 +2584,64 @@ mod tests {
         }
     }
 
+    /// Opening a body while keeping its decrypted bytes reads every body as
+    /// `WireMessage::unpack_paper` reads it, its error texts included, and hands back the
+    /// payload's `fields` exactly as the sender encoded them.
+    #[test]
+    fn unpacking_while_keeping_the_bytes_reads_as_the_library_does() {
+        let sender = CorePrivateIdentity::new_from_rand(OsRng);
+        let recipient = CorePrivateIdentity::new_from_rand(OsRng);
+        let me = transport_identity_of(&recipient);
+        let origin = OriginName([7; crate::mesh::request::NAME_HASH_LEN]);
+        let honest = honest_body(&sender, &me, b"hello");
+        let (stamped, _, _) = stamped_body(&sender, &me, b"stamped", 4);
+        let knock = knock_body(&sender, &me, "hi", &origin);
+        for body in [&honest, &stamped, &knock] {
+            let (ours, wire) = unpack_paper_keeping_bytes(body, &recipient).unwrap();
+            let library = WireMessage::unpack_paper(body, &recipient).unwrap();
+            assert_eq!(ours.destination, library.destination);
+            assert_eq!(ours.source, library.source);
+            assert_eq!(ours.signature, library.signature);
+            assert_eq!(
+                ours.payload.to_msgpack().unwrap(),
+                library.payload.to_msgpack().unwrap()
+            );
+            let mut packed = Vec::new();
+            if let Some(fields) = &library.payload.fields {
+                rmpv::encode::write_value(&mut packed, fields).unwrap();
+            }
+            assert_eq!(
+                payload_fields(&wire),
+                library.payload.fields.is_some().then_some(packed),
+                "a minimal encoder's fields read back as it wrote them"
+            );
+        }
+
+        let mut flipped = honest.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 0x01;
+        let stranger = CorePrivateIdentity::new_from_rand(OsRng);
+        for (body, who) in [
+            (&honest[..48], &recipient),
+            (&honest[..80], &recipient),
+            (&flipped[..], &recipient),
+            (&honest[..], &stranger),
+        ] {
+            assert_eq!(
+                unpack_paper_keeping_bytes(body, who)
+                    .map(|(wire, _)| wire.source)
+                    .unwrap_err()
+                    .to_string(),
+                WireMessage::unpack_paper(body, who)
+                    .map(|wire| wire.source)
+                    .unwrap_err()
+                    .to_string(),
+                "{} bytes",
+                body.len()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn garbage_bodies_are_discarded_in_bound_order_and_never_reach_the_sink() {
         let sender = CorePrivateIdentity::new_from_rand(OsRng);
@@ -2710,6 +2768,11 @@ mod tests {
         assert_eq!(delivered.content.as_deref(), Some(&b"b speaks"[..]));
         assert_eq!(delivered.title.as_deref(), Some(&b"hello"[..]));
         assert_eq!(delivered.fields, Some(Value::Map(vec![])));
+        assert_eq!(
+            delivered.raw_fields,
+            Some(vec![0x80]),
+            "the fields as the sender encoded them"
+        );
         assert_eq!(delivered.timestamp, 1_700_000_000.5);
         assert_eq!(delivered.stamp_value, None);
     }

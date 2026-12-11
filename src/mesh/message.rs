@@ -5291,11 +5291,16 @@ mod tests {
         KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
     };
     use crate::mesh::limits::RefusalReason;
+    use crate::mesh::propagation::{build_signed_message, lxmf_delivery_hash};
     use crate::mesh::request::{PathHash, RequestId};
     use crate::mesh::test_support::{TempDir, TrustList};
+    use crate::mesh::wire_extent::array_items;
     use crate::supervisor::notification::MESH_EVENTS_DROPPED_EVENT;
 
-    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
+    use lxmf_core::constants::{
+        DESTINATION_LENGTH, FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE, SIGNATURE_LENGTH,
+    };
+    use lxmf_core::identity::PrivateIdentity as LxmfIdentity;
     use rns_transport::destination::link::LinkId;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
@@ -5335,6 +5340,7 @@ mod tests {
             title,
             content,
             fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }
@@ -7721,15 +7727,15 @@ mod tests {
         }
     }
 
-    /// `presence: leaving` padded so the fields serialise to exactly `len` bytes.
+    /// `presence: leaving` padded so the fields encode to exactly `len` bytes of msgpack.
     fn padded_farewell_fields(len: usize) -> serde_json::Value {
-        let overhead =
-            serde_json::to_vec(&serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "" }))
-                .unwrap()
-                .len();
-        let fields =
-            serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "x".repeat(len - overhead) });
-        assert_eq!(serde_json::to_vec(&fields).unwrap().len(), len);
+        let padded = |pad: usize| {
+            serde_json::json!({ "presence": PRESENCE_LEAVING, "pad": "x".repeat(pad) })
+        };
+        let encoded = |fields: &serde_json::Value| packed_len(&rmpv_from_json(fields));
+        let overhead = encoded(&padded(1_000)) - 1_000;
+        let fields = padded(len - overhead);
+        assert_eq!(encoded(&fields), len, "a str16 header from 256 bytes up");
         fields
     }
 
@@ -7858,7 +7864,7 @@ mod tests {
                 surface: Some(surface.clone() as Arc<dyn PeerSurface>),
                 inner: &inner,
             };
-            let kept = sanitize_fields(fields.clone()).unwrap();
+            let kept = clean_fields(fields.clone()).unwrap();
             let out = farewell_with_fields(fields);
             let stored = peer_lxmf_message(&out, &origin);
 
@@ -8967,7 +8973,7 @@ mod tests {
             let surface = Arc::new(RecordingSurface::default());
             let handler =
                 PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
-            let kept = sanitize_fields(fields.clone()).unwrap();
+            let kept = clean_fields(fields.clone()).unwrap();
             let out = farewell_with_fields(fields);
 
             match handler.handle(link_request(&out, &origin)).await {
@@ -11175,18 +11181,17 @@ mod tests {
         let title = "\u{10000}".repeat(PEER_TITLE_MAX_CHARS);
         let in_reply_to = "a".repeat(PEER_ID_MAX_CHARS);
         let thread = "b".repeat(PEER_ID_MAX_CHARS);
-        let fields_overhead = serde_json::to_vec(&serde_json::json!({ "k": "" }))
-            .unwrap()
-            .len();
-        let fields =
-            serde_json::json!({ "k": "x".repeat(PEER_FIELDS_MAX_BYTES - fields_overhead) });
+        // A fixmap, the `k` key and a str16 header take 6 bytes.
+        let fields = serde_json::json!({ "k": "x".repeat(PEER_FIELDS_MAX_BYTES - 6) });
         assert_eq!(
-            serde_json::to_vec(&fields).unwrap().len(),
+            packed_len(&rmpv_from_json(&fields)),
             PEER_FIELDS_MAX_BYTES
         );
         let name = "n".repeat(1_024);
         let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-        let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
+        // The inline total counts each file's bin header: a bin32 on the large file, a
+        // bin16 on the small one.
+        let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - (large + 5) - 3;
         let fixed = vec![
             inline_file(&name, vec![0xAB; large]),
             inline_file(&name, vec![0xCD; small]),
@@ -11372,6 +11377,199 @@ mod tests {
         );
     }
 
+    /// The sender judges its caps on the bytes it emits: walking what `to_request_body`
+    /// and the packed LXMF message carry finds exactly the extents `with_parts` measured,
+    /// so a receiver measuring what arrived agrees with the sender's refusal.
+    #[test]
+    fn the_sender_measures_the_extents_both_routes_emit() {
+        let out = OutboundPeer::with_parts(
+            PeerKind::Message,
+            "hi",
+            None,
+            None,
+            Some(serde_json::json!({ "k": "x".repeat(300), "n": 70_000 })),
+            vec![
+                text_part("aside"),
+                RawPart::Data {
+                    data: serde_json::json!({ "n": 1, "s": "y".repeat(300) }),
+                },
+                inline_file("a.bin", vec![7; 200]),
+                RawPart::File {
+                    name: "report.pdf".into(),
+                    size: 70_000,
+                    sha256: [0xEE; 32],
+                    bytes: None,
+                    reference: Some("shared/report.pdf".into()),
+                },
+            ],
+            &PartLimits::default(),
+        )
+        .unwrap();
+        let emitted = WireSizes {
+            fields: emitted_fields_len(out.fields.as_ref().unwrap()),
+            parts: PartsWire::of_emitted(&out.parts),
+        };
+        // A fixmap, `k`, a str16 header and 300 bytes, then `n` and a uint32.
+        assert_eq!(emitted.fields, 1 + 2 + 3 + 300 + 2 + 5);
+        assert_eq!(emitted.parts.header, 1);
+        assert_eq!(emitted.parts.sizes[1].data, 1 + 2 + 1 + 2 + 3 + 300);
+        assert_eq!(emitted.parts.sizes[2].inline, 2 + 200);
+        assert_eq!(emitted.parts.sizes[0].data, 0);
+        assert_eq!(emitted.parts.sizes[3].inline, 0);
+
+        let sent = pack(&to_request_body(&out, 1.5));
+        let decoded = rmpv::decode::read_value(&mut Cursor::new(&sent)).unwrap();
+        let (_, link) = from_received_body(&ReceivedBody {
+            value: &decoded,
+            bytes: sent.clone(),
+        })
+        .unwrap();
+        assert_eq!(link, emitted, "the link body as sent");
+
+        let sender = LxmfIdentity::new_from_rand(OsRng);
+        let recipient = PrivateIdentity::new_from_rand(OsRng);
+        let stored = peer_lxmf_message(&out, &OriginName([7u8; NAME_HASH_LEN]));
+        let wire = build_signed_message(
+            &sender,
+            &lxmf_delivery_hash(recipient.as_identity()),
+            &stored,
+            1.5,
+        )
+        .unwrap()
+        .pack()
+        .unwrap();
+        let payload = &wire[2 * DESTINATION_LENGTH + SIGNATURE_LENGTH..];
+        let raw_fields = array_items(payload, 4).unwrap()[3].to_vec();
+        let message = InboundMessage {
+            fields: Some(rmpv::decode::read_value(&mut Cursor::new(&raw_fields)).unwrap()),
+            raw_fields: Some(raw_fields),
+            ..inbound(None, None, Some(b"hi".to_vec()), &hash_of("s"))
+        };
+        let (PeerLxmf::Peer(_), lxmf) = decode_received_peer_lxmf(&message) else {
+            panic!("a peer message");
+        };
+        assert_eq!(lxmf, emitted, "the LXMF payload as packed");
+    }
+
+    /// A link body whose bytes are the ones the peer sent counts a non-minimal encoding at
+    /// the size the peer spent on it. The handler only ever has the decoded body, so its
+    /// `from_value` re-encoding counts the minimal size instead.
+    #[test]
+    fn a_received_body_counts_a_non_minimal_encoding_at_the_size_sent() {
+        let mut sent = vec![0x85];
+        for (name, value) in [
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            ("kind", Value::from("message")),
+            ("id", Value::from("m-1")),
+            ("content", Value::from("hi")),
+        ] {
+            sent.extend(pack(&Value::from(name)));
+            sent.extend(pack(&value));
+        }
+        sent.extend(pack(&Value::from("fields")));
+        sent.extend([0x81, 0xd9, 0x01, b'n', 0xce, 0, 0, 0, 5]);
+        let decoded = rmpv::decode::read_value(&mut Cursor::new(&sent)).unwrap();
+
+        let (body, as_sent) = from_received_body(&ReceivedBody {
+            value: &decoded,
+            bytes: sent,
+        })
+        .unwrap();
+        assert_eq!(body.fields, Some(serde_json::json!({ "n": 5 })));
+        assert_eq!(as_sent.fields, 1 + 3 + 5);
+        let (_, re_encoded) = from_received_body(&ReceivedBody::from_value(&decoded)).unwrap();
+        assert_eq!(re_encoded.fields, 1 + 2 + 1);
+    }
+
+    /// The farewell rule judges `fields` on the bytes that arrived: stored fields saying
+    /// `presence: leaving` that sit one byte over the cap only because the sender wrote an
+    /// int as a uint32 are dropped, so the bulletin is an ordinary one, while the same
+    /// fields exactly at the cap as sent are still presence.
+    #[test]
+    fn a_stored_farewell_judges_its_fields_on_the_bytes_received() {
+        let identity = hash_of("id-stored-farewell-received");
+        let origin = OriginName([5u8; NAME_HASH_LEN]);
+        let (trust, _destination, _tmp) =
+            farewell_cap_trust("peer-routing-farewell-received", &identity, &origin);
+        let stored = peer_lxmf_message(&farewell_message().unwrap(), &origin);
+        let Some(Value::Map(lxmf)) = stored.fields else {
+            unreachable!()
+        };
+        let fields_as_sent = |len: usize| {
+            let with_pad = |pad: usize| {
+                let mut fields = vec![0x83];
+                fields.extend(pack(&Value::from("presence")));
+                fields.extend(pack(&Value::from(PRESENCE_LEAVING)));
+                fields.extend(pack(&Value::from("n")));
+                fields.extend([0xce, 0, 0, 0, 5]);
+                fields.extend(pack(&Value::from("pad")));
+                fields.extend(pack(&Value::from("x".repeat(pad))));
+                fields
+            };
+            let fields = with_pad(len - (with_pad(1_000).len() - 1_000));
+            assert_eq!(fields.len(), len);
+            fields
+        };
+        let fetched = |fields: Vec<u8>| {
+            let mut data = Vec::new();
+            let mut entries = 0u8;
+            for (key, value) in &lxmf {
+                if key.as_u64() != Some(u64::from(FIELD_CUSTOM_DATA)) {
+                    continue;
+                }
+                for (name, inner) in value.as_map().unwrap() {
+                    if name.as_str() == Some("fields") {
+                        continue;
+                    }
+                    data.extend(pack(name));
+                    data.extend(pack(inner));
+                    entries += 1;
+                }
+            }
+            data.extend(pack(&Value::from("fields")));
+            data.extend(fields);
+            let mut raw = vec![0x82];
+            raw.extend(pack(&Value::from(FIELD_CUSTOM_TYPE)));
+            raw.extend(pack(&Value::from(PEER_MESSAGE_TYPE)));
+            raw.extend(pack(&Value::from(FIELD_CUSTOM_DATA)));
+            raw.push(0x80 | (entries + 1));
+            raw.extend(data);
+            InboundMessage {
+                fields: Some(rmpv::decode::read_value(&mut Cursor::new(&raw)).unwrap()),
+                raw_fields: Some(raw),
+                ..inbound(
+                    None,
+                    None,
+                    Some(stored.content.clone()),
+                    &identity,
+                )
+            }
+        };
+        let inner = CountingSink::default();
+
+        for (len, farewell) in [
+            (PEER_FIELDS_MAX_BYTES, true),
+            (PEER_FIELDS_MAX_BYTES + 1, false),
+        ] {
+            let surface = Arc::new(RecordingSurface::default());
+            let routing = PeerRouting {
+                trust: &trust,
+                surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+                inner: &inner,
+            };
+            let delivery = routing.deliver(fetched(fields_as_sent(len)));
+            if farewell {
+                assert_eq!(delivery, Delivery::Presence, "{len} bytes as sent");
+                assert_eq!(surface.farewells.lock().len(), 1);
+            } else {
+                assert_eq!(delivery, Delivery::Delivered, "{len} bytes as sent");
+                assert!(surface.farewells.lock().is_empty());
+                assert_eq!(surface.delivered.lock()[0].fields, None);
+            }
+        }
+        assert!(inner.messages.lock().is_empty());
+    }
+
     /// Aggregate cap on the receive side: the receiver drops parts from the TAIL until the
     /// msgpack-encoded `parts` list fits `MAX_PARTS_BYTES`, counting each; the message and
     /// its `content` land. Eight text parts each at the per-part cap pass every per-part
@@ -11386,10 +11584,13 @@ mod tests {
                 ))
             })
             .collect();
+        let emitted = PartsWire::of_emitted(&parts);
         assert!(
             parts
                 .iter()
-                .all(|part| part_violation(part, &PartLimits::default(), 0).is_none()),
+                .zip(&emitted.sizes)
+                .all(|(part, sizes)| part_violation(part, sizes, &PartLimits::default(), 0)
+                    .is_none()),
             "every part passes its own rule"
         );
         let encoded = packed_len(&encode_parts(&parts));
@@ -11452,7 +11653,7 @@ mod tests {
             |inner, _| serde_json::json!({ "d": inner }),
         );
         assert!(
-            sanitize_fields(at_depth.clone()).is_ok(),
+            clean_fields(at_depth.clone()).is_ok(),
             "the control nests to the cap and is admitted"
         );
 

@@ -6,7 +6,9 @@
 //! Every row carries a descriptive name and the receiver action expected of it.
 //! A row written faithfully from the spec that the code does not honour is
 //! kept as written and flagged with `known_divergence`; the executor prints such a row
-//! instead of asserting it, and fails when the flag goes stale. No row is flagged.
+//! instead of asserting it, and fails when the flag goes stale. The only flagged rows are
+//! the link route's non-minimal encodings one byte past a cap: the transport hands the
+//! handler a decoded body, so it can measure only a re-encoding of it.
 
 use super::{Kind, Listed};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
@@ -40,8 +42,9 @@ use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
     PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
     PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
-    PeerMessage, PeerVia, RawPart, RawPeerMessage, SendError, decode_peer_lxmf, encode_parts,
-    from_request_body, is_received_reply, is_wire_id, packed_len, peer_lxmf_message,
+    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes,
+    admit_parts, decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
+    from_request_body, is_received_reply, is_wire_id, kept_fields, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
 use crate::mesh::peers::{
@@ -192,6 +195,16 @@ enum Case {
         message: InboundMessage,
         expect: PeerLxmf,
     },
+    /// A `/message` body as the bytes a peer sent, decoded as the transport decodes them
+    /// and judged as `PeerMessageHandler` judges it: `from_received_body`, then the
+    /// fields and part caps on the extents it found.
+    ReceivedBody { bytes: Vec<u8>, expect: Admission },
+    /// `decode_received_peer_lxmf` over a fetched message that keeps its LXMF fields as
+    /// received, then the fields and part caps as `PeerRouting` applies them.
+    ReceivedLxmfPeer {
+        message: InboundMessage,
+        expect: Admission,
+    },
     /// `display_text` at a cap.
     Text {
         input: String,
@@ -290,6 +303,8 @@ impl Case {
             Self::KnockIntro { .. } => "KnockIntro",
             Self::LxmfKnock { .. } => "LxmfKnock",
             Self::LxmfPeer { .. } => "LxmfPeer",
+            Self::ReceivedBody { .. } => "ReceivedBody",
+            Self::ReceivedLxmfPeer { .. } => "ReceivedLxmfPeer",
             Self::Text { .. } => "Text",
             Self::HashText { .. } => "HashText",
             Self::Trust { .. } => "Trust",
@@ -328,13 +343,14 @@ pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
                 Case::Card { value, .. }
                 | Case::MessageBody { value, .. }
                 | Case::Ack { value, .. } => packed(&value),
+                Case::ReceivedBody { bytes, .. } => bytes,
                 Case::CardEncode { expect, .. } => packed(&expect),
                 Case::KnockBody {
                     body: Some(body), ..
                 } => packed(&body),
-                Case::LxmfKnock { message, .. } | Case::LxmfPeer { message, .. } => {
-                    packed_message(message)
-                }
+                Case::LxmfKnock { message, .. }
+                | Case::LxmfPeer { message, .. }
+                | Case::ReceivedLxmfPeer { message, .. } => packed_message(message),
                 Case::AnnounceEncode {
                     expect: EncodeAction::Refused,
                     ..
@@ -358,11 +374,18 @@ pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
 
 fn packed_message(message: InboundMessage) -> Vec<u8> {
     let bytes = |part: Option<Vec<u8>>| part.map_or(Value::Nil, Value::Binary);
-    packed(&Value::Array(vec![
-        bytes(message.title),
-        bytes(message.content),
-        message.fields.unwrap_or(Value::Nil),
-    ]))
+    let Some(raw_fields) = message.raw_fields else {
+        return packed(&Value::Array(vec![
+            bytes(message.title),
+            bytes(message.content),
+            message.fields.unwrap_or(Value::Nil),
+        ]));
+    };
+    let mut array = vec![0x93];
+    array.extend(packed(&bytes(message.title)));
+    array.extend(packed(&bytes(message.content)));
+    array.extend(raw_fields);
+    array
 }
 
 // ---------------------------------------------------------------------------------------
@@ -576,6 +599,26 @@ fn run(case: &Case) -> Result<(), String> {
         ),
         Case::LxmfPeer { message, expect } => {
             same("decode_peer_lxmf", &decode_peer_lxmf(message), expect)
+        }
+        Case::ReceivedBody { bytes, expect } => {
+            let value = unpacked(bytes);
+            let (body, sizes) = from_received_body(&ReceivedBody::from_value(&value))?;
+            same(
+                "admission",
+                &admitted_as_received(body.fields, body.parts, body.dropped_parts, &sizes),
+                expect,
+            )
+        }
+        Case::ReceivedLxmfPeer { message, expect } => {
+            let (PeerLxmf::Peer(peer), sizes) = decode_received_peer_lxmf(message) else {
+                return Err("the fetched message is not a peer message".to_string());
+            };
+            let peer = *peer;
+            same(
+                "admission",
+                &admitted_as_received(peer.fields, peer.parts, peer.dropped_parts, &sizes),
+                expect,
+            )
         }
         Case::Text {
             input,
@@ -891,6 +934,7 @@ fn inbound(fields: Option<Value>, title: Option<&[u8]>, content: Option<&[u8]>) 
         title: title.map(<[u8]>::to_vec),
         content: content.map(<[u8]>::to_vec),
         fields,
+        raw_fields: None,
         stamp_value: None,
     }
 }
@@ -6946,7 +6990,7 @@ fn message_vectors() -> Vec<Vector> {
                 let kept = PeerMessage::new(raw(Some(big), None, "hi"));
                 same("oversize fields dropped", kept.fields, None)?;
                 same("the message kept", kept.content, "hi".to_string())?;
-                let fits = serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 11) });
+                let fits = fields_at_cap();
                 let kept = PeerMessage::new(raw(Some(fits.clone()), None, "hi"));
                 same("fields at the cap kept", kept.fields, Some(fits))
             }),
@@ -8563,9 +8607,17 @@ fn refused_parts(rule: &'static str) -> Result<OutboundPeer, SendError> {
     Err(SendError::InvalidParts(rule))
 }
 
-/// `fields` at exactly `PEER_FIELDS_MAX_BYTES` once serialised.
+/// `fields` at exactly `PEER_FIELDS_MAX_BYTES` once encoded: a fixmap, the `blob` key and
+/// a str16 header take 9 bytes.
 fn fields_at_cap() -> serde_json::Value {
-    serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 11) })
+    serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 9) })
+}
+
+/// The bytes of a second inline file that bring a full default-cap file's to exactly
+/// `MAX_INLINE_FILE_TOTAL` with both bin headers counted: a bin32 header on the first, a
+/// bin16 on the second.
+fn inline_rest() -> usize {
+    usize::try_from(MAX_INLINE_FILE_TOTAL - DEFAULT_INLINE_MAX_BYTES).unwrap() - 5 - 3
 }
 
 /// Eight parts whose encoding lands exactly on `MAX_PARTS_BYTES`: two inline files filling
@@ -8575,10 +8627,9 @@ fn fields_at_cap() -> serde_json::Value {
 fn parts_at_the_encoded_cap() -> Result<Vec<RawPart>, String> {
     let name = "n".repeat(WIRE_PATH_MAX_BYTES);
     let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-    let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
     let mut parts = vec![
         inline_file("large.bin", vec![0xAB; large]),
-        inline_file("small.bin", vec![0xCD; small]),
+        inline_file("small.bin", vec![0xCD; inline_rest()]),
         data_part(fields_at_cap()),
         RawPart::File {
             name: name.clone(),
@@ -9403,7 +9454,7 @@ fn part_vectors() -> Vec<Vector> {
             Kind::Invalid,
             Case::Custom(|| {
                 let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-                let rest = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
+                let rest = inline_rest();
                 let tmp = TempDir::new("conformance-inline-total");
                 let kept = staged(
                     vec![
@@ -9446,18 +9497,19 @@ fn part_vectors() -> Vec<Vector> {
             Kind::Boundary,
             Case::Custom(|| {
                 let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-                let rest = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
+                let rest = inline_rest();
                 let tmp = TempDir::new("conformance-inline-total-fits");
-                let kept = staged(
-                    vec![
-                        inline_file("a.bin", vec![1; large]),
-                        inline_file("b.bin", vec![2; rest]),
-                    ],
-                    &PartLimits::default(),
-                    &tmp,
-                );
+                let parts = vec![
+                    inline_file("a.bin", vec![1; large]),
+                    inline_file("b.bin", vec![2; rest]),
+                ];
+                let kept = staged(parts.clone(), &PartLimits::default(), &tmp);
                 same("both kept at exactly the total", kept.parts.len(), 2)?;
-                same("dropped", kept.dropped_parts, 0)
+                same("dropped", kept.dropped_parts, 0)?;
+                ensure(
+                    send_parts(parts, &PartLimits::default()).is_ok(),
+                    "the sender refused inline files exactly at the total",
+                )
             }),
         ),
         message(
@@ -9987,6 +10039,480 @@ fn part_vectors() -> Vec<Vector> {
                     "the filed answer carries the bytes",
                 )
             }),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------
+// Caps measured on the bytes as received
+// ---------------------------------------------------------------------------------------
+
+/// Why a link row with a non-minimal encoding is not honoured: the transport hands over
+/// only the decoded body, which the handler encodes again to measure.
+const LINK_NEEDS_RAW_BYTES: &str = "needs transport raw request bytes";
+
+/// `text` behind a str8 header, which a minimal encoder spends only past 31 bytes.
+fn str8(text: &str) -> Vec<u8> {
+    let mut out = vec![0xd9, u8::try_from(text.len()).unwrap()];
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// `n` as a uint32, which a minimal encoder spends only past 65 535.
+fn uint32(n: u32) -> Vec<u8> {
+    let mut out = vec![0xce];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+/// `bytes` behind a bin32 header, which a minimal encoder spends only past 65 535 bytes.
+fn bin32(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xc6];
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn key(name: &str) -> Vec<u8> {
+    packed(&Value::from(name))
+}
+
+/// A map of fewer than 16 entries whose keys and values are already encoded.
+fn raw_map(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    let mut out = vec![0x80 | u8::try_from(entries.len()).unwrap()];
+    for (name, value) in entries {
+        out.extend(name);
+        out.extend(value);
+    }
+    out
+}
+
+/// A `fields` or `data` map exactly `len` bytes long: a `blob` string padded to fit,
+/// after `n: 5` written as a uint32 when `non_minimal`.
+fn map_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let with_blob = |blob: &str| {
+        let mut entries = Vec::new();
+        if non_minimal {
+            entries.push((key("n"), uint32(5)));
+        }
+        entries.push((key("blob"), packed(&Value::from(blob))));
+        raw_map(entries)
+    };
+    let wide = with_blob(&text(1_000));
+    let pad = len - (wide.len() - 1_000);
+    let map = with_blob(&text(pad));
+    assert_eq!(map.len(), len, "a str16 header from 256 bytes up");
+    map
+}
+
+fn data_part_bytes(data: Vec<u8>) -> Vec<u8> {
+    raw_map(vec![
+        (key("type"), packed(&Value::from("data"))),
+        (key("data"), data),
+    ])
+}
+
+/// An inline file element whose `bytes` value, header included, is `extent` bytes long:
+/// behind a bin32 header when `non_minimal`, else the shortest header that fits.
+fn inline_file_bytes(name: &str, extent: usize, non_minimal: bool) -> Vec<u8> {
+    let header = match (non_minimal, extent) {
+        (true, _) => 5,
+        (false, ..=257) => 2,
+        (false, ..=65_538) => 3,
+        (false, _) => 5,
+    };
+    let bytes = vec![0x5a; extent - header];
+    let value = if non_minimal {
+        bin32(&bytes)
+    } else {
+        packed(&Value::Binary(bytes.clone()))
+    };
+    assert_eq!(value.len(), extent);
+    raw_map(vec![
+        (key("type"), packed(&Value::from("file"))),
+        (key("name"), packed(&Value::from(name))),
+        (key("size"), packed(&Value::from(bytes.len() as u64))),
+        (
+            key("sha256"),
+            packed(&Value::Binary(Sha256::digest(&bytes).to_vec())),
+        ),
+        (key("bytes"), value),
+    ])
+}
+
+/// Two inline files whose `bytes` values, headers included, total `total`: the first a
+/// full default-cap file behind its bin32 header, the second the rest.
+fn inline_files_totalling(total: usize, non_minimal: bool) -> Vec<u8> {
+    let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap() + 5;
+    let mut parts = vec![0x92];
+    parts.extend(inline_file_bytes("a.bin", large, non_minimal));
+    parts.extend(inline_file_bytes("b.bin", total - large, non_minimal));
+    parts
+}
+
+/// Seven text parts whose `parts` array is `len` bytes as sent: six at the character cap
+/// in four-byte characters, the seventh padded to fit. When `non_minimal`, the array
+/// header is an array16 and every `type` key sits behind a str8 header.
+fn text_parts_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let element = |text: &str| {
+        let type_key = if non_minimal { str8("type") } else { key("type") };
+        raw_map(vec![
+            (type_key, packed(&Value::from("text"))),
+            (key("text"), packed(&Value::from(text))),
+        ])
+    };
+    let mut array = if non_minimal {
+        vec![0xdc, 0, 7]
+    } else {
+        vec![0x97]
+    };
+    let full = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    for _ in 0..6 {
+        array.extend(element(&full));
+    }
+    let pad = len - array.len() - (element(&text(1_000)).len() - 1_000);
+    let last = format!("{}{}", "\u{10000}".repeat(pad / 4), text(pad % 4));
+    assert!(last.chars().count() <= PEER_CONTENT_MAX_CHARS);
+    array.extend(element(&last));
+    assert_eq!(array.len(), len, "a str16 header from 256 bytes up");
+    array
+}
+
+/// What the receiver kept under the caps: the fields or not, how many parts, and how many
+/// were dropped and counted.
+#[derive(Debug, PartialEq)]
+struct Admission {
+    fields: bool,
+    parts: usize,
+    dropped: u32,
+}
+
+fn fields_kept(kept: bool) -> Admission {
+    Admission {
+        fields: kept,
+        parts: 0,
+        dropped: 0,
+    }
+}
+
+fn parts_kept(parts: usize, dropped: u32) -> Admission {
+    Admission {
+        fields: false,
+        parts,
+        dropped,
+    }
+}
+
+/// The caps judged as both receive paths judge them, on the extents the decoder found.
+fn admitted_as_received(
+    fields: Option<serde_json::Value>,
+    parts: Vec<RawPart>,
+    dropped_on_read: u32,
+    sizes: &WireSizes,
+) -> Admission {
+    let (admitted, dropped) = admit_parts(parts, &sizes.parts, &PartLimits::default(), "peer");
+    Admission {
+        fields: kept_fields(fields, sizes.fields).is_some(),
+        parts: admitted.len(),
+        dropped: dropped_on_read + dropped,
+    }
+}
+
+/// A `/message` body as bytes: `body_value`'s entries, then `extra`.
+fn body_bytes(extra: (&str, Vec<u8>)) -> Vec<u8> {
+    let Value::Map(entries) = body_value() else {
+        unreachable!("fixtures are maps")
+    };
+    let mut entries: Vec<_> = entries
+        .iter()
+        .map(|(name, value)| (packed(name), packed(value)))
+        .collect();
+    entries.push((key(extra.0), extra.1));
+    raw_map(entries)
+}
+
+/// A fetched peer message whose LXMF fields arrive as bytes: `peer_data`'s entries, then
+/// `extra`, under the peer message type.
+fn peer_bytes(extra: (&str, Vec<u8>)) -> InboundMessage {
+    let Value::Map(entries) = peer_data() else {
+        unreachable!("fixtures are maps")
+    };
+    let mut data: Vec<_> = entries
+        .iter()
+        .map(|(name, value)| (packed(name), packed(value)))
+        .collect();
+    data.push((key(extra.0), extra.1));
+    let raw_fields = raw_map(vec![
+        (
+            packed(&Value::from(FIELD_CUSTOM_TYPE)),
+            packed(&Value::from(PEER_MESSAGE_TYPE)),
+        ),
+        (packed(&Value::from(FIELD_CUSTOM_DATA)), raw_map(data)),
+    ]);
+    InboundMessage {
+        fields: Some(unpacked(&raw_fields)),
+        raw_fields: Some(raw_fields),
+        ..peer_inbound(Value::Nil)
+    }
+}
+
+fn received_body(
+    name: &'static str,
+    kind: Kind,
+    extra: (&str, Vec<u8>),
+    expect: Admission,
+) -> Vector {
+    row(
+        name,
+        kind,
+        Case::ReceivedBody {
+            bytes: body_bytes(extra),
+            expect,
+        },
+    )
+}
+
+fn received_peer(
+    name: &'static str,
+    kind: Kind,
+    extra: (&str, Vec<u8>),
+    expect: Admission,
+) -> Vector {
+    row(
+        name,
+        kind,
+        Case::ReceivedLxmfPeer {
+            message: peer_bytes(extra),
+            expect,
+        },
+    )
+}
+
+/// A link row the spec mandates but the link route cannot yet honour.
+fn on_reencoded_link(vector: Vector) -> Vector {
+    Vector {
+        known_divergence: Some(LINK_NEEDS_RAW_BYTES),
+        ..vector
+    }
+}
+
+fn fields_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    ("fields", map_of_len(len, non_minimal))
+}
+
+fn data_part_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x91];
+    array.extend(data_part_bytes(map_of_len(len, non_minimal)));
+    ("parts", array)
+}
+
+fn inline_total_of(total: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    ("parts", inline_files_totalling(total, non_minimal))
+}
+
+fn parts_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    ("parts", text_parts_of_len(len, non_minimal))
+}
+
+/// Every byte cap of a message at its edge and one byte past it, as minimal and as
+/// non-minimal msgpack, on both routes. A non-minimal encoding counts at the size the
+/// sender spent on it.
+fn received_cap_vectors() -> Vec<Vector> {
+    let fields = PEER_FIELDS_MAX_BYTES;
+    let inline = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap();
+    let parts = MAX_PARTS_BYTES;
+    vec![
+        received_body(
+            "body-fields-at-4096-received-bytes-are-kept",
+            Kind::Boundary,
+            fields_of(fields, false),
+            fields_kept(true),
+        ),
+        received_body(
+            "body-fields-one-byte-over-4096-received-bytes-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, false),
+            fields_kept(false),
+        ),
+        received_body(
+            "body-fields-at-4096-received-bytes-with-non-minimal-ints-are-kept",
+            Kind::Boundary,
+            fields_of(fields, true),
+            fields_kept(true),
+        ),
+        on_reencoded_link(received_body(
+            "body-fields-one-byte-over-4096-received-bytes-with-non-minimal-ints-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, true),
+            fields_kept(false),
+        )),
+        received_peer(
+            "lxmf-peer-fields-at-4096-received-bytes-are-kept",
+            Kind::Boundary,
+            fields_of(fields, false),
+            fields_kept(true),
+        ),
+        received_peer(
+            "lxmf-peer-fields-one-byte-over-4096-received-bytes-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, false),
+            fields_kept(false),
+        ),
+        received_peer(
+            "lxmf-peer-fields-at-4096-received-bytes-with-non-minimal-ints-are-kept",
+            Kind::Boundary,
+            fields_of(fields, true),
+            fields_kept(true),
+        ),
+        received_peer(
+            "lxmf-peer-fields-one-byte-over-4096-received-bytes-with-non-minimal-ints-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, true),
+            fields_kept(false),
+        ),
+        received_body(
+            "body-data-part-at-4096-received-bytes-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, false),
+            parts_kept(1, 0),
+        ),
+        received_body(
+            "body-data-part-one-byte-over-4096-received-bytes-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, false),
+            parts_kept(0, 1),
+        ),
+        received_body(
+            "body-data-part-at-4096-received-bytes-with-non-minimal-ints-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, true),
+            parts_kept(1, 0),
+        ),
+        on_reencoded_link(received_body(
+            "body-data-part-one-byte-over-4096-received-bytes-with-non-minimal-ints-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, true),
+            parts_kept(0, 1),
+        )),
+        received_peer(
+            "lxmf-peer-data-part-at-4096-received-bytes-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, false),
+            parts_kept(1, 0),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-one-byte-over-4096-received-bytes-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, false),
+            parts_kept(0, 1),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-at-4096-received-bytes-with-non-minimal-ints-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, true),
+            parts_kept(1, 0),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-one-byte-over-4096-received-bytes-with-non-minimal-ints-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, true),
+            parts_kept(0, 1),
+        ),
+        received_body(
+            "body-inline-bytes-with-headers-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline, false),
+            parts_kept(2, 0),
+        ),
+        received_body(
+            "body-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1, false),
+            parts_kept(1, 1),
+        ),
+        received_body(
+            "body-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline, true),
+            parts_kept(2, 0),
+        ),
+        on_reencoded_link(received_body(
+            "body-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1, true),
+            parts_kept(1, 1),
+        )),
+        received_peer(
+            "lxmf-peer-inline-bytes-with-headers-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline, false),
+            parts_kept(2, 0),
+        ),
+        received_peer(
+            "lxmf-peer-inline-bytes-with-headers-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1, false),
+            parts_kept(1, 1),
+        ),
+        received_peer(
+            "lxmf-peer-inline-bytes-with-non-minimal-bin-headers-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline, true),
+            parts_kept(2, 0),
+        ),
+        received_peer(
+            "lxmf-peer-inline-bytes-with-non-minimal-bin-headers-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1, true),
+            parts_kept(1, 1),
+        ),
+        received_body(
+            "body-parts-array-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            parts_of(parts, false),
+            parts_kept(7, 0),
+        ),
+        received_body(
+            "body-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, false),
+            parts_kept(6, 1),
+        ),
+        received_body(
+            "body-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+            Kind::Boundary,
+            parts_of(parts, true),
+            parts_kept(7, 0),
+        ),
+        on_reencoded_link(received_body(
+            "body-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, true),
+            parts_kept(6, 1),
+        )),
+        received_peer(
+            "lxmf-peer-parts-array-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            parts_of(parts, false),
+            parts_kept(7, 0),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, false),
+            parts_kept(6, 1),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+            Kind::Boundary,
+            parts_of(parts, true),
+            parts_kept(7, 0),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, true),
+            parts_kept(6, 1),
         ),
     ]
 }
@@ -11673,6 +12199,7 @@ fn vectors() -> Vec<Vector> {
         status_vectors(),
         message_vectors(),
         part_vectors(),
+        received_cap_vectors(),
         disp_vectors(),
         prop_vectors(),
     ]
@@ -11789,6 +12316,16 @@ mod tests {
     }
 
     #[test]
+    fn received_body_vectors_judge_every_cap_on_the_bytes_as_received() {
+        run_family("ReceivedBody");
+    }
+
+    #[test]
+    fn received_lxmf_peer_vectors_judge_every_cap_on_the_bytes_as_received() {
+        run_family("ReceivedLxmfPeer");
+    }
+
+    #[test]
     fn text_vectors_clean_as_the_canonical_text_rules_mandate() {
         run_family("Text");
     }
@@ -11839,6 +12376,8 @@ mod tests {
             "KnockIntro",
             "LxmfKnock",
             "LxmfPeer",
+            "ReceivedBody",
+            "ReceivedLxmfPeer",
             "Text",
             "HashText",
             "Trust",
