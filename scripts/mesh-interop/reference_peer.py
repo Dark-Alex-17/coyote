@@ -10,6 +10,9 @@ On start the process writes a Reticulum config with transport enabled and a sing
 TCPServerInterface on a free loopback port, starts Reticulum, creates a Coyote-shaped peer
 destination (``scope.session.<instance_id>``) serving ``/status`` and ``/message``, and prints
 ``READY {json}`` once the Rust side may connect.
+
+This peer is an interop test fixture that sends deliberately dirty data; it is NOT a
+SCOPE-conformant peer and must not be used as a reference for the spec.
 """
 
 import json
