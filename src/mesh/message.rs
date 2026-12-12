@@ -971,7 +971,7 @@ fn decode_parts(value: &Value, raw: &[u8]) -> (Vec<RawPart>, PartsWire, u32) {
         let Some(part) = MapReader::of(item, Dupes::FirstWins) else {
             continue;
         };
-        let Some(kind) = part.text_lossy("type").and_then(Result::ok) else {
+        let Some(kind) = part.str_lossy("type").and_then(Result::ok) else {
             continue;
         };
         match decode_part(&kind, part) {
@@ -992,7 +992,7 @@ fn decode_parts(value: &Value, raw: &[u8]) -> (Vec<RawPart>, PartsWire, u32) {
 fn decode_part(kind: &str, part: MapReader<'_>) -> Option<Option<RawPart>> {
     Some(match kind {
         "text" => part
-            .text_lossy("text")
+            .str_lossy("text")
             .and_then(Result::ok)
             .map(|text| RawPart::Text { text }),
         // A `data` part's nil is its JSON null, not an absent value.
@@ -1006,7 +1006,7 @@ fn decode_part(kind: &str, part: MapReader<'_>) -> Option<Option<RawPart>> {
 }
 
 fn decode_file_part(part: MapReader<'_>) -> Option<RawPart> {
-    let name = part.text_lossy("name").and_then(Result::ok)?;
+    let name = part.str_lossy("name").and_then(Result::ok)?;
     let size = part.u64("size").and_then(Result::ok)?;
     let sha256 = part.bin_exact::<32>("sha256").and_then(Result::ok)?;
     let bytes = match part.bin("bytes") {
@@ -1016,7 +1016,7 @@ fn decode_file_part(part: MapReader<'_>) -> Option<RawPart> {
     };
     let reference = match part.map("ref") {
         None => None,
-        Some(Ok(reference)) => Some(reference.text_lossy("path").and_then(Result::ok)?),
+        Some(Ok(reference)) => Some(reference.str_lossy("path").and_then(Result::ok)?),
         Some(Err(_)) => return None,
     };
     if bytes.is_some() == reference.is_some() {
@@ -1453,7 +1453,7 @@ pub(crate) fn is_wire_id(text: &str) -> bool {
 }
 
 fn kind_of(body: MapReader<'_>) -> Option<PeerKind> {
-    body.text_lossy("kind")
+    body.str_lossy("kind")
         .and_then(Result::ok)
         .and_then(|name| PeerKind::from_wire_name(&name))
 }
@@ -1482,14 +1482,14 @@ impl DecodedCore {
     fn decode(body: MapReader<'_>) -> Result<Self, CoreRefusal> {
         let kind = kind_of(body).ok_or(CoreRefusal::Kind)?;
         let id = body
-            .text_lossy("id")
+            .str_lossy("id")
             .and_then(Result::ok)
             .filter(|id| !id.is_empty())
             .ok_or(CoreRefusal::IdMissing)?;
         if !is_wire_id(&id) {
             return Err(CoreRefusal::IdInvalid);
         }
-        let in_reply_to = match body.text_lossy("in_reply_to") {
+        let in_reply_to = match body.str_lossy("in_reply_to") {
             None => None,
             Some(Ok(id)) if is_wire_id(&id) => Some(id),
             Some(_) => return Err(CoreRefusal::InReplyTo),
@@ -1523,12 +1523,12 @@ struct BodyExtras {
 /// dropped. `raw` is the map `body` was decoded from.
 fn body_extras(body: MapReader<'_>, raw: &[u8], kind: PeerKind) -> BodyExtras {
     let thread = body
-        .text_lossy("thread")
+        .str_lossy("thread")
         .and_then(Result::ok)
         .filter(|id| is_wire_id(id));
     let is_reply = kind == PeerKind::Reply;
     let disposition = is_reply.then(|| {
-        body.text_lossy("disposition")
+        body.str_lossy("disposition")
             .and_then(Result::ok)
             .and_then(|name| Disposition::from_wire_name(&name))
             .unwrap_or_default()
@@ -1613,7 +1613,7 @@ pub(crate) fn from_received_body(
         CoreRefusal::InReplyTo => "in_reply_to is not a message id",
         CoreRefusal::ReplyWithoutInReplyTo => REPLY_WITHOUT_IN_REPLY_TO,
     })?;
-    let title = match body.text_lossy("title") {
+    let title = match body.str_lossy("title") {
         None => None,
         Some(text) => Some(
             text.ok()
@@ -1622,7 +1622,7 @@ pub(crate) fn from_received_body(
         ),
     };
     let content = body
-        .text_lossy("content")
+        .str_lossy("content")
         .and_then(Result::ok)
         .filter(|content| content.chars().count() <= PEER_CONTENT_MAX_CHARS)
         .ok_or("content is missing, not text or too long")?;

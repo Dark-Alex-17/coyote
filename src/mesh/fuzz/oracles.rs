@@ -3522,13 +3522,11 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
             .filter(|item| {
                 item.as_map()
                     .and_then(|entries| first(entries, "type"))
-                    .is_some_and(|kind| {
-                        let kind = match kind {
-                            Value::String(text) => text.as_bytes(),
-                            Value::Binary(bytes) => bytes.as_slice(),
-                            _ => return false,
-                        };
-                        PART_TYPES.iter().any(|known| known.as_bytes() == kind)
+                    .is_some_and(|kind| match kind {
+                        Value::String(text) => PART_TYPES
+                            .iter()
+                            .any(|known| known.as_bytes() == text.as_bytes()),
+                        _ => false,
                     })
             })
             .count()

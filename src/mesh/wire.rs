@@ -85,12 +85,11 @@ impl<'a> MapReader<'a> {
         self.typed(key, Value::as_str)
     }
 
-    /// A `str` or a `bin`, since msgpack encoders differ on which they emit; bytes that
-    /// are not UTF-8 are read lossily.
-    pub(crate) fn text_lossy(&self, key: &str) -> Option<Result<String, Mismatch>> {
+    /// A `str`, whose bytes are read lossily when they are not UTF-8; a `bin` is the
+    /// wrong type.
+    pub(crate) fn str_lossy(&self, key: &str) -> Option<Result<String, Mismatch>> {
         self.typed(key, |value| match value {
             Value::String(text) => Some(String::from_utf8_lossy(text.as_bytes()).into_owned()),
-            Value::Binary(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
             _ => None,
         })
     }
@@ -287,11 +286,11 @@ mod tests {
         assert_eq!(reader.str("bad"), Some(Err(Mismatch::WrongType)));
         assert_eq!(reader.str("int"), Some(Err(Mismatch::WrongType)));
 
-        assert_eq!(reader.text_lossy("str"), Some(Ok("plain".to_string())));
-        assert_eq!(reader.text_lossy("bin"), Some(Err(Mismatch::WrongType)));
-        assert_eq!(reader.text_lossy("bad"), Some(Ok("\u{FFFD}x".to_string())));
-        assert_eq!(reader.text_lossy("int"), Some(Err(Mismatch::WrongType)));
-        assert_eq!(reader.text_lossy("missing"), None);
+        assert_eq!(reader.str_lossy("str"), Some(Ok("plain".to_string())));
+        assert_eq!(reader.str_lossy("bin"), Some(Err(Mismatch::WrongType)));
+        assert_eq!(reader.str_lossy("bad"), Some(Ok("\u{FFFD}x".to_string())));
+        assert_eq!(reader.str_lossy("int"), Some(Err(Mismatch::WrongType)));
+        assert_eq!(reader.str_lossy("missing"), None);
     }
 
     #[test]
