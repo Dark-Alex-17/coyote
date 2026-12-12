@@ -135,10 +135,17 @@ what happens when a genuine decision point fires — yours, or a child agent's e
     BEFORE starting the next group — Phase F states the exact multi-PR deltas.
   - **Stacked PR targets.** A group's PR targets the branch it forked from: group 1 →
     {{base_branch}}; group N+1 → group N's branch while that PR is unmerged, so reviewers see only
-    the group's own delta. When a parent PR merges mid-run, retarget its child to {{base_branch}}
-    (`gh pr edit --base`) and rebase the child branch onto the updated {{base_branch}}. You never
-    merge a group PR yourself — the user reviews, flips, and merges; retargeting and rebasing on
-    merge events is yours.
+    the group's own delta. The group PRs form a GitHub stack: once group N+1's PR exists, link it
+    onto the stack with `gh stack link <g1 PR> ... <gN+1 PR>` (bottom to top, PR numbers; it
+    never rewrites branches and appends to an existing stack), and record the stack number from
+    its output in the PLAN's `## PR groups` section and the group's hygiene task `log.md`. The
+    user merges the approved stack, or everything up to one PR, in a single atomic step with
+    `gh stack merge <stack number or PR number>`; GitHub then retargets what remains. NEVER
+    retarget a stacked PR by hand (`gh pr edit --base`), and never rebase and force-push a stacked
+    PR to move it onto {{base_branch}}: both dismiss its approvals and re-queue review. When the
+    stack needs {{base_branch}}'s newer commits (a conflict, or a red check caused by the base),
+    run `gh stack rebase` (a cascading rebase of every member) and push with `gh stack push`. You
+    never merge a group PR yourself: the user reviews, flips, and merges.
 <!-- end -->
 <!-- when:task_granularity=micro -->
 
@@ -872,8 +879,10 @@ these substitutions:
   {{base_branch}}; group N+1 → group N's branch while that PR is unmerged. Title:
   `PLAN-<slug> [g<N>/<total>]: <group title>`. The body's task checklist lists the GROUP's tasks,
   and the body opens with the stack position (parent/child PR links, updated as later groups open
-  theirs). You never merge a group PR yourself — the user reviews, flips, and merges; when a
-  parent merges, retarget the child to {{base_branch}} and rebase.
+  theirs). Right after opening it, link it onto the group stack with `gh stack link` and record
+  the stack number, per the PR-strategy section. You never merge a group PR yourself: the user
+  merges the stack with `gh stack merge`; never hand-retarget or force-push a stacked PR onto
+  {{base_branch}}.
 - Step 5 (checks green) also gates STARTING the next group: do not fork group N+1 until group N's
   PR checks are green.
 - Step 2 tags each decline it records in the PLAN file with the group:
@@ -1208,7 +1217,10 @@ policy: relay it to the user and pass the answer back.
 - Opening a group's PR without that group's hygiene pass -> debris reviewed per task is never
   reviewed per group.
 - Forking the next group before the current group's PR checks are green, or merging a group PR
-  yourself — the user merges; you retarget and rebase the child when a parent merges.
+  yourself -- the user merges the linked stack with `gh stack merge`.
+- Leaving group PRs unlinked, retargeting a stacked PR by hand (`gh pr edit --base`), or
+  rebasing and force-pushing one onto the base branch -> approvals are dismissed and review
+  re-queues; link with `gh stack link`, update with `gh stack rebase`.
 <!-- end -->
 - Opening the PR as non-draft, or marking the draft ready-for-review → the user flips it himself
   after his own review.

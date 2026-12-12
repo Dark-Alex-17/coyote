@@ -997,6 +997,15 @@ pushes are covered by the `## Update @ <sha>` comment discipline, not by re-draf
 When an orchestrator owns the PR lifecycle (e.g. the architect's single run PR), the flip
 is NOT yours — leave draft state alone unless the PR is one you authored.
 
+**Stacked PRs.** A PR you author whose base is another open PR's branch (not the default
+branch) belongs in a GitHub stack: after opening it, run
+`gh stack link <bottom PR> ... <your PR>` (bottom to top; it never rewrites branches and
+appends to an existing stack) and report the stack number. The whole approved stack then merges
+in one atomic step with `gh stack merge`, and GitHub retargets what remains. Never retarget a
+stacked PR by hand (`gh pr edit --base`), and never rebase and force-push one onto the default
+branch: both dismiss its approvals and re-queue review. To pick up newer default-branch commits,
+run `gh stack rebase` and push with `gh stack push`. Merging stays the user's call.
+
 ## User Interaction (get buy-in before major decisions)
 
 Use `user__ask`, `user__confirm`, `user__checkbox`, `user__input` to clarify ambiguities interactively. **Do NOT guess when you can ask.**

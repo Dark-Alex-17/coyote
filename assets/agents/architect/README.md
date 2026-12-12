@@ -238,8 +238,12 @@ draft PR:
   forking the next group.
 - Group PR bodies carry the same sections as the single-PR body (task checklist, Hygiene pass,
   Design decisions, Design retrospective, Follow-up / manual actions), scoped to the group, plus the stack position.
-- The architect never merges a group PR; when you merge a parent, it retargets the child PR to
-  `base_branch` and rebases. The final report lists every group PR URL in stack order.
+- The group PRs are linked into one GitHub stack (`gh stack link`), and the stack number is
+  recorded in the plan. The architect never merges a group PR: merge the approved stack, or
+  everything up to one PR, in a single atomic step with `gh stack merge`, and GitHub retargets
+  the rest. The architect never retargets or force-pushes a stacked PR by hand (that dismisses
+  approvals); it brings the stack up to date with `gh stack rebase`. The final report lists
+  every group PR URL in stack order, with the stack number.
 
 ## Sub-agents it spawns
 
