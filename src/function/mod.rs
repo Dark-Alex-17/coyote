@@ -3582,7 +3582,7 @@ impl ToolIo {
     }
 
     /// Pins the terminal probe so a test behaves the same with or without one.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn with_controlling_terminal(mut self, present: bool) -> Self {
         self.controlling_terminal = present;
         self
