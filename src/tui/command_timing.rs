@@ -5,7 +5,8 @@ use crate::repl::unfence;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Timing {
     /// Runs at once on the context the turn started with: it only reads
-    /// that context or edits a file the next turn picks up.
+    /// that context, edits a file the next turn picks up, or works on the
+    /// mesh node the turn shares.
     Now,
     /// Changes a setting the next turn uses: it runs at once on the
     /// context the turn started with, which checks it, and the live
@@ -17,6 +18,7 @@ pub(super) enum Timing {
 }
 
 const CHANGES_AGENT: Timing = Timing::Queue("changes the agent");
+const CHANGES_BRIEF_MODE: Timing = Timing::Queue("changes the brief mode");
 const CHANGES_CONVERSATION: Timing = Timing::Queue("changes the conversation");
 const CHANGES_RAG: Timing = Timing::Queue("changes the RAG");
 const CHANGES_ROLE: Timing = Timing::Queue("changes the role");
@@ -47,6 +49,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".info tools", Timing::Now),
     (".info todo", Timing::Now),
     (".info mcp-server", Timing::Now),
+    (".cost", Timing::Now),
     (".edit config", Timing::Now),
     (".edit mcp-config", Timing::Now),
     (".edit agent-config", Timing::Now),
@@ -83,6 +86,25 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".mcp auth", PROMPTS_USER),
     (".mcp enable", CHANGES_TOOLS),
     (".mcp disable", CHANGES_TOOLS),
+    (".mesh", Timing::Now),
+    (".mesh help", Timing::Now),
+    (".mesh on", CHANGES_TOOLS),
+    (".mesh off", CHANGES_TOOLS),
+    (".mesh status", Timing::Now),
+    (".mesh session", Timing::Now),
+    (".mesh people", Timing::Now),
+    (".mesh access", Timing::Now),
+    (".mesh messaging", Timing::Now),
+    (".mesh envoy", Timing::Now),
+    (".mesh envoy brief auto", CHANGES_BRIEF_MODE),
+    (".mesh envoy brief manual", CHANGES_BRIEF_MODE),
+    (".mesh envoy brief off", CHANGES_BRIEF_MODE),
+    (".mesh files", Timing::Now),
+    (".mesh config", Timing::Now),
+    (
+        ".mesh config rotate-identity",
+        Timing::Queue("changes this session's mesh identity"),
+    ),
     (".tool enable", CHANGES_TOOLS),
     (".tool disable", CHANGES_TOOLS),
     (".model", Timing::Queue("changes the model")),

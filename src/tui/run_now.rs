@@ -1,9 +1,10 @@
 use crate::config::RequestContext;
+use crate::render::MeshVerbError;
 use crate::repl::{
-    REASONING_USAGE, SET_USAGE, edit_skill_output, info_output, list_output, parse_command,
+    REASONING_USAGE, SET_USAGE, edit_skill_output, info_output, list_output, mesh, parse_command,
     repl_help_text, unfence,
 };
-use crate::utils::{AbortSignal, create_abort_signal};
+use crate::utils::{AbortSignal, create_abort_signal, pretty_error};
 use anyhow::{Result, anyhow, bail};
 
 /// What a command run beside a turn leaves to show.
@@ -14,6 +15,9 @@ pub(crate) enum CommandOutput {
     /// A setting the snapshot took, which the live context takes when
     /// the turn ends.
     Deferred,
+    /// A command that printed `text` and then failed with `error`, which
+    /// the REPL shows in that order.
+    Failed { text: String, error: String },
 }
 
 /// Runs a line the timing table marks `Now` or `Deferred` on the context
@@ -43,10 +47,24 @@ pub(super) async fn run_now(
             ))),
         };
     }
+    if cmd == ".mesh" {
+        if ctx.macro_flag {
+            bail!("Cannot perform this operation because you are in a macro")
+        }
+        return match mesh::run_captured(ctx, abort, args).await {
+            (text, Ok(())) => Ok(CommandOutput::Text(text)),
+            (text, Err(err)) if text.is_empty() => Err(MeshVerbError::wrap(err)),
+            (text, Err(err)) => Ok(CommandOutput::Failed {
+                text,
+                error: pretty_error(&MeshVerbError::wrap(err)),
+            }),
+        };
+    }
     let ctx = &*ctx;
     let text = match cmd.as_ref() {
         ".help" => format!("{}\n", repl_help_text(prefix)),
         ".info" => info_output(ctx, args).await?,
+        ".cost" => ctx.cost_report(),
         ".list" => list_output(ctx, args).await?,
         ".sources" => match args {
             Some("rag") => format!("{}\n", ctx.rag_sources()?),

@@ -8,6 +8,10 @@ pub(crate) mod child_sessions;
 mod command_prefix;
 mod config_edit;
 pub(crate) mod conflict;
+mod cost_report;
+pub(crate) mod envoy;
+#[cfg(test)]
+mod envoy_tools_tests;
 mod input;
 mod install_remote;
 pub(crate) mod instructions;
@@ -17,10 +21,17 @@ mod mcp_factory;
 mod mcp_tool_policy;
 pub(crate) mod memory;
 pub(crate) mod memory_migrate;
+pub(crate) mod mesh_config;
+pub(crate) mod mesh_digest;
+pub(crate) mod mesh_envoy;
+pub(crate) mod mesh_hooks;
+pub(crate) mod mesh_snapshot;
+pub(crate) mod notices;
 pub(crate) mod paths;
 pub(crate) mod prompts;
 mod rag_cache;
 mod request_context;
+pub(crate) mod reserved_agents;
 mod role;
 mod round_chains;
 mod run_stats;
@@ -33,14 +44,16 @@ mod tool_scope;
 pub(crate) mod ui_kind;
 mod ui_mode;
 mod update;
+pub(crate) mod usage_ledger;
 
 #[cfg(test)]
 pub(crate) use self::agent::AgentConfig;
 pub(crate) use self::agent::default_max_agent_depth;
 pub(crate) use self::agent::roster_line;
 pub use self::agent::{
-    Agent, AgentVariable, AgentVariables, complete_agent_variables, list_agents,
-    list_agents_with_descriptions, load_agent_variables, try_load_agent_variables,
+    Agent, AgentListing, AgentVariable, AgentVariables, complete_agent_variables,
+    list_agents_for_humans, list_agents_with_descriptions, load_agent_variables,
+    try_load_agent_variables, validate_agent_name,
 };
 #[allow(unused_imports)]
 pub use self::app_config::AppConfig;
@@ -49,9 +62,12 @@ pub use self::app_state::AppState;
 pub(crate) use self::builtin_manifest::is_plain_file_name;
 pub(crate) use self::bundles::installed_bundle_names;
 pub use self::bundles::list_installed_bundles;
-pub use self::command_prefix::CommandPrefix;
+#[cfg(test)]
+pub(crate) use self::command_prefix::live_prefix_override;
+pub use self::command_prefix::{CommandPrefix, LivePrefix, install_live_prefix, live_prefix};
 use self::conflict::{InstallMode, StickyMode};
-pub use self::input::{Input, vision_unsupported_message};
+pub use self::envoy::{cleanup_envoy_dir, register_envoy_source};
+pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
     DEFAULT_GIT_HOST, install_or_update, install_or_update_from_repl_args, uninstall_bundle,
@@ -65,19 +81,32 @@ pub(crate) use self::mcp_factory::StubSpawnsGuard;
 pub(crate) use self::mcp_tool_policy::expand_mcp_server_alias;
 #[cfg(test)]
 pub(crate) use self::mcp_tool_policy::{LayerSource, ToolFilter};
+pub use self::mesh_config::MeshConfig;
+pub(crate) use self::mesh_digest::MeshDigestDriver;
+pub(crate) use self::mesh_envoy::EnvoyRunner;
+pub(crate) use self::mesh_hooks::MeshHookBridge;
+pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
+pub(crate) use self::request_context::asset_table;
 #[allow(unused_imports)]
 pub use self::request_context::{
-    RenderMode, RequestContext, child_sessions_enabled, effective_max_concurrent_jobs,
-    jobs_enabled, should_inject_skill_instructions,
+    ForkedSession, PendingFork, RenderMode, RequestContext, child_sessions_enabled,
+    effective_max_concurrent_jobs, jobs_enabled, mesh_tools_available,
+    should_inject_skill_instructions,
+};
+pub use self::reserved_agents::{
+    BuiltinAgentSource, BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason,
+    builtin_agent_description, builtin_agent_dir, builtin_agent_tool_runtime,
+    builtin_agent_unavailable_reason, builtin_default_description, register_builtin_source,
+    reserved_agent, reserved_agent_refusal,
 };
 pub use self::role::{
     CODE_ROLE, CREATE_TITLE_ROLE, EXPLAIN_SHELL_ROLE, INPUT_PLACEHOLDER, Role, RoleLike, SHELL_ROLE,
 };
 pub use self::round_chains::RoundChains;
-pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot};
+pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot, UsageEntry, UsageLedger};
 pub(crate) use self::session::ExitedSession;
 pub use self::session::{
-    SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, TURN_INTERRUPTED_TEXT,
+    ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, TURN_INTERRUPTED_TEXT,
     labeled_session_names, session_scope_dirs,
 };
 #[allow(unused_imports)]
@@ -88,6 +117,7 @@ pub use self::skill_policy::SkillPolicy;
 pub use self::skill_registry::SkillRegistry;
 #[cfg(test)]
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
+pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;
 pub use self::tool_scope::{
@@ -140,6 +170,8 @@ use std::{
 pub const TEMP_ROLE_NAME: &str = "temp";
 pub const TEMP_RAG_NAME: &str = "temp";
 pub const TEMP_SESSION_NAME: &str = "temp";
+/// Tool result cap applied when no config layer sets one.
+pub const DEFAULT_MAX_TOOL_RESULT_CHARS: usize = 25_000;
 
 static PASSWORD_FILE_SECRET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"vault_password_file:.*['|"]?\{\{(.+)}}['|"]?"#).unwrap());
@@ -300,6 +332,9 @@ pub struct Config {
     #[serde(default)]
     pub hooks: HooksMap,
 
+    #[serde(default)]
+    pub mesh: MeshConfig,
+
     pub auto_continue: bool,
     pub max_auto_continues: usize,
     pub inject_todo_instructions: bool,
@@ -319,10 +354,15 @@ pub struct Config {
     pub summarization_prompt: Option<String>,
     pub summary_context_prompt: Option<String>,
     pub max_tool_result_chars: Option<usize>,
+    pub max_tool_result_chars_by_tool: IndexMap<String, usize>,
     pub max_concurrent_jobs: Option<usize>,
     pub tool_timeout: Option<u64>,
     pub child_sessions: Option<bool>,
     pub prompt_cache_ttl: Option<String>,
+    pub log_token_usage: bool,
+    pub usage_ledger: bool,
+    pub usage_ledger_retention_days: u32,
+    pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
     #[serde(alias = "memory_cap_with_tools")]
@@ -354,6 +394,7 @@ pub struct Config {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_composer_markdown: bool,
+    pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -402,6 +443,8 @@ impl Default for Config {
 
             hooks: Default::default(),
 
+            mesh: Default::default(),
+
             auto_continue: false,
             max_auto_continues: 10,
             inject_todo_instructions: true,
@@ -420,11 +463,16 @@ impl Default for Config {
             compression_safety_valve: 0.8,
             summarization_prompt: None,
             summary_context_prompt: None,
-            max_tool_result_chars: None,
+            max_tool_result_chars: Some(DEFAULT_MAX_TOOL_RESULT_CHARS),
+            max_tool_result_chars_by_tool: IndexMap::new(),
             max_concurrent_jobs: None,
             tool_timeout: None,
             child_sessions: None,
             prompt_cache_ttl: None,
+            log_token_usage: false,
+            usage_ledger: true,
+            usage_ledger_retention_days: 30,
+            cache_hit_warn_threshold: 0.6,
 
             memory: None,
             memory_facts_cap: None,
@@ -453,6 +501,7 @@ impl Default for Config {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_composer_markdown: true,
+            auto_expand_thinking: false,
             left_prompt: None,
             right_prompt: None,
 
@@ -464,6 +513,14 @@ impl Default for Config {
 
             clients: vec![],
         }
+    }
+}
+
+/// The top-level session's transcript file, honouring its env override.
+pub fn default_messages_file() -> PathBuf {
+    match env::var(get_env_name("messages_file")) {
+        Ok(value) => PathBuf::from(value),
+        Err(_) => paths::cache_dir().join(MESSAGES_FILE_NAME),
     }
 }
 
@@ -910,7 +967,7 @@ impl Config {
         }
         validate_no_template_in_secrets_provider(content)?;
 
-        let config: Self = serde_yaml::from_str(content)
+        let mut config: Self = serde_yaml::from_str(content)
             .map_err(|err| {
                 let err_msg = err.to_string();
                 let err_msg = if err_msg.starts_with(&format!("{CLIENTS_FIELD}: ")) {
@@ -927,6 +984,11 @@ impl Config {
                 anyhow!("{err_msg}")
             })
             .with_context(|| "Failed to load config from str")?;
+
+        config.cache_hit_warn_threshold = match config.cache_hit_warn_threshold {
+            threshold if threshold.is_nan() => 0.0,
+            threshold => threshold.clamp(0.0, 1.0),
+        };
 
         let mut seen = HashSet::new();
         for cc in &config.clients {
@@ -1021,6 +1083,20 @@ impl LastMessage {
             output,
             continuous: true,
         }
+    }
+
+    /// Whether the exchange showed the user a reply. A tool turn can close
+    /// with an empty round once the answer went out beside its last tool
+    /// call, so the text kept on the tool rounds counts as well.
+    pub fn has_reply(&self) -> bool {
+        !self.output.is_empty()
+            || self.input.tool_calls().as_ref().is_some_and(|calls| {
+                !calls.text.is_empty()
+                    || calls
+                        .tool_results
+                        .iter()
+                        .any(|result| result.text.as_deref().is_some_and(|text| !text.is_empty()))
+            })
     }
 }
 
@@ -1826,7 +1902,11 @@ clients:
     #[test]
     fn config_template_does_not_carry_the_per_agent_escalation_timeout_key() {
         // `escalation_timeout` is a per-agent setting; the global template must never grow it.
-        assert!(!CONFIG_TEMPLATE.contains("escalation_timeout"));
+        assert!(
+            !CONFIG_TEMPLATE
+                .lines()
+                .any(|line| line.trim_start().starts_with("escalation_timeout"))
+        );
     }
 
     #[test]
@@ -1839,14 +1919,88 @@ clients:
 
     #[test]
     fn config_template_documents_prompt_cache_ttl() {
-        assert!(CONFIG_TEMPLATE.contains("\nprompt_cache_ttl: null"));
-        assert!(CONFIG_TEMPLATE.contains("long-lived root session turns"));
-        assert!(CONFIG_TEMPLATE.contains("Spawned children and graph nodes always use 5m"));
         let example = include_str!("../../config.example.yaml");
-        assert!(example.contains("\nprompt_cache_ttl: null"));
-        assert!(example.contains("Spawned children and graph nodes always use 5m"));
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nprompt_cache_ttl: null"));
+            assert!(text.contains(
+                "Long-lived turns are root and spawned-agent session turns and graph llm node conversations"
+            ));
+            assert!(text.contains(
+                "null = 1h for root sessions, 5m for spawned agents and graph llm nodes"
+            ));
+            assert!(text.contains("\"5m\" = always 5m, overriding every agent and node setting"));
+            assert!(text.contains("One-shot calls"));
+        }
         let cfg = Config::load_from_str(example).unwrap();
         assert_eq!(cfg.prompt_cache_ttl, None);
+    }
+
+    #[test]
+    fn config_default_caps_tool_results_at_25000() {
+        assert_eq!(Config::default().max_tool_result_chars, Some(25_000));
+        let cfg = Config::load_from_str("model: provider:test\n").unwrap();
+        assert_eq!(cfg.max_tool_result_chars, Some(25_000));
+        assert!(cfg.max_tool_result_chars_by_tool.is_empty());
+    }
+
+    #[test]
+    fn config_template_documents_max_tool_result_chars() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nmax_tool_result_chars: 25000 "));
+            assert!(text.contains(" 25000; 0 = no cap"));
+            assert!(text.contains("0 = no cap"));
+            assert!(text.contains("\nmax_tool_result_chars_by_tool: {} "));
+            assert!(text.contains("skill__load is never capped"));
+        }
+        let cfg = Config::load_from_str(example).unwrap();
+        assert_eq!(cfg.max_tool_result_chars, Some(25_000));
+        assert!(cfg.max_tool_result_chars_by_tool.is_empty());
+        let cfg = Config::load_from_str(
+            "max_tool_result_chars_by_tool:\n  execute_command: 60000\n  fs_read: 0\n",
+        )
+        .unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert_eq!(
+            app.max_tool_result_chars_by_tool,
+            IndexMap::from([
+                ("execute_command".to_string(), 60_000),
+                ("fs_read".to_string(), 0)
+            ])
+        );
+    }
+
+    #[test]
+    fn config_template_documents_cost_visibility_keys() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nlog_token_usage: false "));
+            assert!(text.contains("\nusage_ledger: true "));
+            assert!(text.contains("\nusage_ledger_retention_days: 30 "));
+            assert!(text.contains("\ncache_hit_warn_threshold: 0.6 "));
+            assert!(text.contains("`loop_guard_exempt_tools: "));
+        }
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.log_token_usage);
+        assert!(cfg.usage_ledger);
+        assert_eq!(cfg.usage_ledger_retention_days, 30);
+        assert!((cfg.cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
+        assert!(!Config::default().log_token_usage);
+        assert!(Config::default().usage_ledger);
+        assert_eq!(Config::default().usage_ledger_retention_days, 30);
+        assert!((Config::default().cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cache_hit_warn_threshold_is_clamped_to_a_fraction_at_load() {
+        for (yaml, expected) in [
+            ("cache_hit_warn_threshold: 1.5\n", 1.0),
+            ("cache_hit_warn_threshold: -0.2\n", 0.0),
+            ("cache_hit_warn_threshold: .nan\n", 0.0),
+        ] {
+            let cfg = Config::load_from_str(yaml).unwrap();
+            assert_eq!(cfg.cache_hit_warn_threshold, expected, "{yaml}");
+        }
     }
 
     #[test]
@@ -1894,6 +2048,21 @@ clients:
         let cfg = Config::load_from_str("tui_composer_markdown: false\n").unwrap();
         let app = AppConfig::from_config_lenient(cfg).unwrap();
         assert!(!app.tui_composer_markdown);
+    }
+
+    #[test]
+    fn config_template_documents_auto_expand_thinking() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nauto_expand_thinking: false "));
+            assert!(text.contains("folded behind a `Thinking` row"));
+        }
+        assert!(!Config::default().auto_expand_thinking);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.auto_expand_thinking);
+        let cfg = Config::load_from_str("auto_expand_thinking: true\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(app.auto_expand_thinking);
     }
 
     #[test]
@@ -2148,6 +2317,121 @@ clients:
         // `global_hooks` is a per-agent whitelist; the global template must never grow it.
         assert!(CONFIG_TEMPLATE.contains("\nhooks:"));
         assert!(!CONFIG_TEMPLATE.contains("global_hooks"));
+    }
+
+    const CONFIG_EXAMPLE: &str =
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml"));
+
+    /// The keys of a `mesh:` mapping, a nested block's own keys included as `outer.inner`.
+    fn mesh_keys_in(mesh: &serde_yaml::Value) -> HashSet<String> {
+        let mut keys = HashSet::new();
+        for (key, value) in mesh.as_mapping().expect("mesh: must be a nested mapping") {
+            let key = key.as_str().unwrap();
+            keys.insert(key.to_string());
+            if let Some(nested) = value.as_mapping() {
+                keys.extend(
+                    nested
+                        .keys()
+                        .map(|inner| format!("{key}.{}", inner.as_str().unwrap())),
+                );
+            }
+        }
+        keys
+    }
+
+    fn mesh_keys_of(yaml: &str) -> HashSet<String> {
+        let root: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        mesh_keys_in(&root["mesh"])
+    }
+
+    #[test]
+    fn config_template_and_example_document_every_mesh_key() {
+        let clients = json!([{ "type": "openai", "api_key": "sk-test" }]);
+        let rendered =
+            render_config_template("openai:gpt-4o", None, &clients, CommandPrefix::Dot).unwrap();
+
+        let serialized = serde_yaml::to_value(MeshConfig::default()).unwrap();
+        let struct_keys = mesh_keys_in(&serialized);
+        assert!(struct_keys.contains("fetch.max_bytes"));
+        assert!(struct_keys.contains("envoy_memory.max_turns"));
+
+        let template_keys = mesh_keys_of(&rendered);
+        let example_keys = mesh_keys_of(CONFIG_EXAMPLE);
+        for (file, keys) in [
+            ("config-template.yaml", &template_keys),
+            ("config.example.yaml", &example_keys),
+        ] {
+            let missing: Vec<_> = struct_keys.difference(keys).collect();
+            assert!(missing.is_empty(), "{file} lacks mesh keys {missing:?}");
+            let stale: Vec<_> = keys.difference(&struct_keys).collect();
+            assert!(
+                stale.is_empty(),
+                "{file} carries unknown mesh keys {stale:?}"
+            );
+        }
+
+        let cfg = Config::load_from_str(&rendered).unwrap();
+        assert_eq!(cfg.mesh, MeshConfig::default());
+    }
+
+    /// The `collision_protection` comment is one text in the template and the example,
+    /// and the README row says the same: the setting refuses over a record under another
+    /// identity or a peer-table row under one trusted for all destinations, and the three
+    /// places a user reads that cannot drift apart. The template wraps the comment onto
+    /// continuation lines whose `#` sits under the key line's; they are read as one text.
+    #[test]
+    fn the_collision_protection_comment_is_one_text_across_readme_template_and_example() {
+        const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
+        fn comment_of(yaml: &str) -> String {
+            let lines: Vec<&str> = yaml.lines().collect();
+            let at = lines
+                .iter()
+                .position(|line| line.trim_start().starts_with("collision_protection:"))
+                .expect("a collision_protection key");
+            let column = lines[at].find('#').expect("a comment on the key's line");
+            let continuation = lines[at + 1..].iter().take_while(|line| {
+                line.find('#')
+                    .is_some_and(|hash| hash == column && line[..hash].trim().is_empty())
+            });
+            std::iter::once(&lines[at])
+                .chain(continuation)
+                .map(|line| {
+                    let (_, comment) = line.split_once('#').expect("a `#` on every line");
+                    comment.trim()
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+        let template = comment_of(CONFIG_TEMPLATE);
+        let example = comment_of(CONFIG_EXAMPLE);
+        assert_eq!(template, example, "the template and the example disagree");
+        let clause = "recorded under another identity, or heard in the peer table under one \
+                      trusted for all destinations";
+        assert!(
+            template.contains(clause),
+            "the comment lacks {clause:?}: {template:?}"
+        );
+        let row = README
+            .lines()
+            .find(|line| line.starts_with("| `mesh.collision_protection`"))
+            .expect("the README has a mesh.collision_protection row");
+        assert!(
+            row.contains(clause),
+            "the README row lacks {clause:?}: {row:?}"
+        );
+    }
+
+    #[test]
+    fn config_example_loads_with_the_config_loader() {
+        let example = Config::load_from_str(CONFIG_EXAMPLE).unwrap();
+        assert!(!example.mesh.enabled);
+        assert_eq!(
+            example.mesh.interfaces,
+            vec![mesh_config::MeshInterface::Local {
+                port: None,
+                instance: None
+            }]
+        );
     }
 
     #[test]

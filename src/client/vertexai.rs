@@ -93,7 +93,7 @@ impl Client for VertexAIClient {
         &self,
         client: &ReqwestClient,
         data: &EmbeddingsData,
-    ) -> Result<Vec<Vec<f32>>> {
+    ) -> Result<EmbeddingsResponse> {
         prepare_gcloud_access_token(client, self.name(), &self.config.adc_file).await?;
         let request_data = prepare_embeddings(self, data)?;
         let builder = self.request_builder(client, request_data);
@@ -214,9 +214,10 @@ pub async fn gemini_chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
     debug!("non-stream-data: {data}");
     gemini_extract_chat_completions_text(&data)
@@ -230,8 +231,9 @@ pub async fn gemini_chat_completions_streaming(
     let res = builder.send().await?;
     let status = res.status();
     if !status.is_success() {
+        let headers = res.headers().clone();
         let data: Value = res.json().await?;
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     } else {
         let handle = |value: &str| -> Result<()> {
             let data: Value = serde_json::from_str(value)?;
@@ -243,8 +245,14 @@ pub async fn gemini_chat_completions_streaming(
                 handler.usage(usage);
             }
             if let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() {
-                for (i, part) in parts.iter().enumerate() {
+                let (thoughts, parts): (Vec<&Value>, Vec<&Value>) =
+                    parts.iter().partition(|part| is_thought(part));
+                for text in thoughts.iter().filter_map(|part| part["text"].as_str()) {
+                    handler.thinking_text(text);
+                }
+                for (i, part) in parts.into_iter().enumerate() {
                     if let Some(text) = part["text"].as_str() {
+                        handler.thinking_stopped();
                         if i > 0 {
                             handler.text("\n\n")?;
                         }
@@ -253,6 +261,7 @@ pub async fn gemini_chat_completions_streaming(
                         part["functionCall"]["name"].as_str(),
                         part["functionCall"]["args"].as_object(),
                     ) {
+                        handler.thinking_stopped();
                         let thought_signature = part["thoughtSignature"]
                             .as_str()
                             .or_else(|| part["thought_signature"].as_str())
@@ -263,13 +272,13 @@ pub async fn gemini_chat_completions_streaming(
                         )?;
                     }
                 }
-            } else if let Some("SAFETY") = data["promptFeedback"]["blockReason"]
-                .as_str()
-                .or_else(|| data["candidates"][0]["finishReason"].as_str())
-            {
-                bail!("Blocked due to safety")
             }
-
+            if let Some(category) = gemini_refusal_category(&data) {
+                if !handler.has_received_visible_output() {
+                    return Err(gemini_refusal(category).into());
+                }
+                debug!("stream ended with a provider refusal after partial output");
+            }
             Ok(())
         };
         json_stream(res.bytes_stream(), handle).await?;
@@ -277,21 +286,40 @@ pub async fn gemini_chat_completions_streaming(
     Ok(())
 }
 
-async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_embeddings(data)
+}
+
+fn parse_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    // A partial sum would undercount, so any prediction without a count
+    // leaves the whole batch to the caller's estimate.
+    let counts: Option<Vec<u64>> = data["predictions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|p| p["embeddings"]["statistics"]["token_count"].as_u64())
+        .collect();
+    let usage = counts
+        .filter(|counts| !counts.is_empty())
+        .map(|counts| TokenUsage {
+            input_tokens: Some(counts.iter().sum()),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    let output = res_body
+    let vectors = res_body
         .predictions
         .into_iter()
         .map(|v| v.embeddings.values)
         .collect();
-    Ok(output)
+    Ok(EmbeddingsResponse { vectors, usage })
 }
 
 #[derive(Deserialize)]
@@ -311,11 +339,16 @@ struct EmbeddingsResBodyPredictionEmbeddings {
 
 fn gemini_extract_chat_completions_text(data: &Value) -> Result<ChatCompletionsOutput> {
     let mut text_parts = vec![];
+    let mut display_thinking = vec![];
     let mut tool_calls = vec![];
     if let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() {
         for part in parts {
             if let Some(text) = part["text"].as_str() {
-                text_parts.push(text);
+                if is_thought(part) {
+                    display_thinking.push(text.to_string());
+                } else {
+                    text_parts.push(text);
+                }
             }
             if let (Some(name), Some(args)) = (
                 part["functionCall"]["name"].as_str(),
@@ -334,23 +367,46 @@ fn gemini_extract_chat_completions_text(data: &Value) -> Result<ChatCompletionsO
     }
 
     let text = text_parts.join("\n\n");
+    let refusal = gemini_refusal_category(data).map(gemini_refusal);
     if text.is_empty() && tool_calls.is_empty() {
-        if let Some("SAFETY") = data["promptFeedback"]["blockReason"]
-            .as_str()
-            .or_else(|| data["candidates"][0]["finishReason"].as_str())
-        {
-            bail!("Blocked due to safety")
-        } else {
-            bail!("Invalid response data: {data}");
+        if let Some(refusal) = refusal {
+            return Err(refusal.into());
         }
+        bail!("Invalid response data: {data}");
     }
     let output = ChatCompletionsOutput {
         text,
         tool_calls,
+        display_thinking,
+        refusal,
         usage: gemini_parse_usage(&data["usageMetadata"]),
         ..Default::default()
     };
     Ok(output)
+}
+
+/// A part carrying the model's thought summary rather than its reply. It
+/// has no signature to replay, so it is shown and then dropped.
+fn is_thought(part: &Value) -> bool {
+    part["thought"].as_bool() == Some(true)
+}
+
+/// Gemini blocks a prompt with `promptFeedback.blockReason`, whatever the reason, and
+/// stops a reply on its safety filters with `finishReason: SAFETY`. Either is a
+/// refusal, and the reason names its category.
+fn gemini_refusal_category(data: &Value) -> Option<&str> {
+    data["promptFeedback"]["blockReason"].as_str().or_else(|| {
+        data["candidates"][0]["finishReason"]
+            .as_str()
+            .filter(|reason| *reason == "SAFETY")
+    })
+}
+
+fn gemini_refusal(category: &str) -> ProviderRefusal {
+    ProviderRefusal {
+        category: Some(category.to_string()),
+        explanation: None,
+    }
 }
 
 /// Input is `promptTokenCount` plus `toolUsePromptTokenCount`, less the cached
@@ -381,6 +437,7 @@ pub fn gemini_parse_usage(usage: &Value) -> Option<TokenUsage> {
         output_tokens,
         cache_creation_input_tokens: None,
         cache_read_input_tokens: cached_tokens,
+        cache_creation_1h_input_tokens: None,
     })
 }
 
@@ -397,6 +454,8 @@ pub fn gemini_build_chat_completions_body(
         stream: _,
         prompt_cache_ttl: _,
         structured_output,
+        cache_leading_user_block: _,
+        history_uses_default_ttl: _,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -552,8 +611,13 @@ pub fn gemini_build_chat_completions_body(
     if let Some(v) = top_p {
         body["generationConfig"]["topP"] = v.into();
     }
+    // Gemini returns thought parts only when asked. Without an explicit effort,
+    // only models known to think are asked, since others reject a thinking config.
     if let Some(v) = reasoning_effort {
-        body["generationConfig"]["thinking_config"] = json!({"thinking_level": v});
+        body["generationConfig"]["thinking_config"] =
+            json!({"thinking_level": v, "include_thoughts": true});
+    } else if !model.reasoning_levels().is_empty() {
+        body["generationConfig"]["thinking_config"] = json!({"include_thoughts": true});
     }
     if let Some(StructuredOutputSpec { schema, .. }) = structured_output {
         body["generationConfig"]["responseMimeType"] = "application/json".into();
@@ -697,8 +761,34 @@ fn strip_model_version(name: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::function::{ImageAttachment, ToolCall, ToolResult};
+    use crate::function::{FunctionDeclaration, ImageAttachment, ToolCall, ToolResult};
     use crate::supervisor::notification::MID_TURN_REPLY_RULE;
+
+    #[test]
+    fn embeddings_sum_reported_token_counts() {
+        let resp = parse_embeddings(json!({"predictions": [
+            {"embeddings": {"values": [0.5], "statistics": {"token_count": 4, "truncated": false}}},
+            {"embeddings": {"values": [0.25], "statistics": {"token_count": 6, "truncated": false}}},
+        ]}))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.5], vec![0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(10));
+
+        let unreported =
+            parse_embeddings(json!({"predictions": [{"embeddings": {"values": [0.5]}}]})).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    #[test]
+    fn embeddings_with_a_prediction_missing_its_count_report_no_usage() {
+        let mixed = parse_embeddings(json!({"predictions": [
+            {"embeddings": {"values": [0.5], "statistics": {"token_count": 4}}},
+            {"embeddings": {"values": [0.25]}},
+        ]}))
+        .unwrap();
+        assert_eq!(mixed.vectors, vec![vec![0.5], vec![0.25]]);
+        assert_eq!(mixed.usage, None);
+    }
 
     #[test]
     fn gemini_empty_tool_results_emits_no_messages() {
@@ -722,6 +812,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = gemini_build_chat_completions_body(data, &Model::new("vertexai", "gemini-test"))
@@ -730,6 +822,207 @@ mod tests {
         let contents = body["contents"].as_array().unwrap();
 
         assert_eq!(contents.len(), 1, "body: {body}");
+    }
+
+    mod safety_refusal_tests {
+        use super::*;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        /// Serves one canned JSON response to the first request, then closes.
+        pub(super) async fn serve(status: &'static str, body: Value) -> RequestBuilder {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = body.to_string();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(response.as_bytes()).await.unwrap();
+            });
+            ReqwestClient::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(format!("http://{addr}/"))
+        }
+
+        async fn stream(body: Value) -> (Result<()>, SseHandler) {
+            let builder = serve("200 OK", body).await;
+            let (sender, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut handler = SseHandler::new(sender, crate::utils::create_abort_signal());
+            handler.set_silent(true);
+            let res = gemini_chat_completions_streaming(
+                builder,
+                &mut handler,
+                &Model::new("vertexai", "gemini-test"),
+            )
+            .await;
+            (res, handler)
+        }
+
+        fn refusal_category(err: &anyhow::Error) -> Option<&str> {
+            err.downcast_ref::<ProviderRefusal>()
+                .unwrap_or_else(|| panic!("not a provider refusal: {err:#}"))
+                .category
+                .as_deref()
+        }
+
+        #[test]
+        fn a_blocked_prompt_is_a_refusal_named_by_its_block_reason() {
+            let data = json!({"promptFeedback": {"blockReason": "PROHIBITED_CONTENT"}});
+
+            let err = gemini_extract_chat_completions_text(&data).unwrap_err();
+
+            assert_eq!(refusal_category(&err), Some("PROHIBITED_CONTENT"));
+        }
+
+        #[test]
+        fn a_safety_finish_with_no_content_is_a_refusal() {
+            let data = json!({"candidates": [{"finishReason": "SAFETY"}]});
+
+            let err = gemini_extract_chat_completions_text(&data).unwrap_err();
+
+            assert_eq!(refusal_category(&err), Some("SAFETY"));
+            assert_eq!(
+                format!("{err:#}"),
+                "the model declined to answer (provider refusal: SAFETY)"
+            );
+        }
+
+        #[test]
+        fn an_empty_reply_with_another_finish_reason_is_not_a_refusal() {
+            let data = json!({"candidates": [{"finishReason": "RECITATION"}]});
+
+            let err = gemini_extract_chat_completions_text(&data).unwrap_err();
+
+            assert!(err.downcast_ref::<ProviderRefusal>().is_none(), "{err:#}");
+        }
+
+        #[tokio::test]
+        async fn an_api_error_saying_blocked_due_to_safety_is_not_a_refusal() {
+            let builder = serve(
+                "400 Bad Request",
+                json!({"error": {"code": 400, "message": "Blocked due to safety", "status": "INVALID_ARGUMENT"}}),
+            )
+            .await;
+
+            let err = gemini_chat_completions(builder, &Model::new("vertexai", "gemini-test"))
+                .await
+                .unwrap_err();
+
+            assert!(err.downcast_ref::<ProviderRefusal>().is_none(), "{err:#}");
+            assert!(err.downcast_ref::<ApiStatusError>().is_some(), "{err:#}");
+        }
+
+        #[tokio::test]
+        async fn a_streamed_block_before_any_text_is_a_refusal() {
+            let (res, _) = stream(json!([{"promptFeedback": {"blockReason": "SAFETY"}}])).await;
+
+            let err = res.unwrap_err();
+            assert_eq!(refusal_category(&err), Some("SAFETY"));
+        }
+
+        #[tokio::test]
+        async fn a_streamed_safety_stop_after_text_keeps_the_text() {
+            let (res, handler) = stream(json!([
+                {"candidates": [{"content": {"parts": [{"text": "partial"}]}}]},
+                {"candidates": [{"finishReason": "SAFETY"}]}
+            ]))
+            .await;
+
+            res.unwrap();
+            let (text, _, _, _) = handler.take();
+            assert_eq!(text, "partial");
+        }
+    }
+
+    mod non_stream_refusal_tests {
+        use super::*;
+
+        #[test]
+        fn a_safety_stop_after_text_keeps_the_text_and_carries_the_refusal() {
+            let data = json!({"candidates": [{
+                "content": {"parts": [{"text": "partial"}]},
+                "finishReason": "SAFETY"
+            }]});
+
+            let output = gemini_extract_chat_completions_text(&data).unwrap();
+
+            assert_eq!(output.text, "partial");
+            let refusal = output.refusal.expect("the refusal rides with the text");
+            assert_eq!(refusal.category.as_deref(), Some("SAFETY"));
+        }
+
+        #[test]
+        fn an_ordinary_stop_after_text_carries_no_refusal() {
+            let data = json!({"candidates": [{
+                "content": {"parts": [{"text": "done"}]},
+                "finishReason": "STOP"
+            }]});
+
+            let output = gemini_extract_chat_completions_text(&data).unwrap();
+
+            assert!(output.refusal.is_none());
+        }
+    }
+
+    mod thought_parts {
+        use super::safety_refusal_tests::serve;
+        use super::*;
+        use crate::client::stream::test_support::{
+            ThisThreadRecording, detached_pair_with_text, new_handler,
+        };
+
+        fn chunk(parts: Value) -> Value {
+            json!({"candidates": [{"content": {"parts": parts}}]})
+        }
+
+        #[test]
+        fn a_thought_part_is_shown_apart_from_the_reply() {
+            let data = chunk(json!([
+                {"text": "pondering", "thought": true},
+                {"text": "answer"}
+            ]));
+
+            let output = gemini_extract_chat_completions_text(&data).unwrap();
+
+            assert_eq!(output.text, "answer");
+            assert_eq!(output.display_thinking, ["pondering"]);
+            assert!(output.thinking.is_empty());
+        }
+
+        #[tokio::test]
+        #[serial_test::serial]
+        async fn streamed_thought_parts_are_shown_once_and_kept_out_of_the_text() {
+            let builder = serve(
+                "200 OK",
+                json!([
+                    chunk(json!([{"text": "pon", "thought": true}])),
+                    chunk(json!([{"text": "dering", "thought": true}, {"text": "answer"}])),
+                    chunk(json!([{"text": "more"}])),
+                ]),
+            )
+            .await;
+            let recording = ThisThreadRecording::install();
+            let (mut handler, _rx) = new_handler();
+
+            gemini_chat_completions_streaming(
+                builder,
+                &mut handler,
+                &Model::new("vertexai", "gemini-test"),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(recording.events(), detached_pair_with_text("pondering"));
+            let (text, _, thinking, _) = handler.take();
+            assert_eq!(text, "answermore");
+            assert!(thinking.is_empty());
+        }
     }
 
     #[test]
@@ -777,6 +1070,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
         gemini_build_chat_completions_body(data, model).unwrap()
     }
@@ -1059,6 +1354,8 @@ mod tests {
             stream: false,
             prompt_cache_ttl: None,
             structured_output: None,
+            cache_leading_user_block: false,
+            history_uses_default_ttl: false,
         };
 
         let body = claude_build_chat_completions_body(
@@ -1253,10 +1550,38 @@ mod tests {
                 "maxOutputTokens": 256,
                 "temperature": 0.5,
                 "topP": 0.9,
-                "thinking_config": { "thinking_level": "high" },
+                "thinking_config": { "thinking_level": "high", "include_thoughts": true },
                 "responseMimeType": "application/json",
                 "responseJsonSchema": convert_schema(&structured_output_schema(), SchemaDialect::Gemini),
             })
+        );
+    }
+
+    #[test]
+    fn gemini_thinking_model_without_effort_requests_thoughts() {
+        let mut data = ModelData::new("gemini-test");
+        data.reasoning_levels = vec!["low".to_string(), "high".to_string()];
+        let model = Model::from_config("vertexai", &[data]).remove(0);
+
+        let body = gemini_build_chat_completions_body(plain_data(false), &model).unwrap();
+
+        assert_eq!(
+            body["generationConfig"]["thinking_config"],
+            json!({ "include_thoughts": true })
+        );
+    }
+
+    #[test]
+    fn gemini_non_thinking_model_gets_no_thinking_config() {
+        let body = gemini_build_chat_completions_body(
+            plain_data(false),
+            &Model::new("vertexai", "gemini-test"),
+        )
+        .unwrap();
+
+        assert!(
+            body["generationConfig"].get("thinking_config").is_none(),
+            "body: {body}"
         );
     }
 
@@ -1293,6 +1618,66 @@ mod tests {
             request_data.body["generationConfig"]["responseMimeType"],
             "application/json"
         );
+    }
+
+    #[test]
+    fn vertex_claude_body_keeps_the_leading_block_within_four_breakpoints() {
+        let client = VertexAIClient {
+            model: Model::new("vertex-claude-cache-test", "claude-sonnet-4"),
+            ..mistral_client("vertex-claude-cache-test")
+        };
+        let mut messages = vec![
+            Message::new(MessageRole::System, MessageContent::Text("sys".to_string())),
+            Message::new(
+                MessageRole::User,
+                MessageContent::Array(vec![
+                    MessageContentPart::Text {
+                        text: "shared".to_string(),
+                    },
+                    MessageContentPart::Text {
+                        text: "item".to_string(),
+                    },
+                ]),
+            ),
+        ];
+        for turn in 0..2 {
+            messages.push(Message::new(
+                MessageRole::Assistant,
+                MessageContent::Text(format!("reply {turn}")),
+            ));
+            messages.push(Message::new(
+                MessageRole::User,
+                MessageContent::Text(format!("more {turn}")),
+            ));
+        }
+        let data = ChatCompletionsData {
+            messages,
+            temperature: None,
+            top_p: None,
+            reasoning_effort: None,
+            functions: Some(vec![FunctionDeclaration {
+                name: "a".to_string(),
+                description: "a description".to_string(),
+                parameters: Default::default(),
+                agent: false,
+            }]),
+            stream: false,
+            prompt_cache_ttl: None,
+            structured_output: None,
+            cache_leading_user_block: true,
+            history_uses_default_ttl: false,
+        };
+
+        let body = prepare_chat_completions(&client, data, &ModelCategory::Claude)
+            .unwrap()
+            .body;
+
+        assert_eq!(body.to_string().matches("cache_control").count(), 4, "body: {body}");
+        assert!(
+            body["messages"][0]["content"][0]["cache_control"].is_object(),
+            "body: {body}"
+        );
+        assert!(body["tools"][0].get("cache_control").is_none(), "body: {body}");
     }
 
     #[test]

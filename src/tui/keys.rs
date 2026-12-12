@@ -59,6 +59,18 @@ pub(crate) enum OverlayKind {
     Threads,
     /// The whole todo list, over the transcript like the help.
     Todo,
+    /// The notifications, newest first, over the transcript like the help.
+    Notices,
+    /// One notification opened from the list, over it or beside it.
+    Notice(NoticeFocus),
+}
+
+/// Which of an opened notification and the list beside it takes the keys.
+/// The list has them only while the notification is drawn beside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoticeFocus {
+    Body,
+    List,
 }
 
 /// The layer that takes the keys: whichever of these is open first, in
@@ -113,8 +125,14 @@ pub(crate) struct KeyContext {
     pub(crate) command_running: bool,
     pub(crate) composer_empty: bool,
     /// Whether the composer holds one line (an empty one counts): only
-    /// then do the plain arrows walk the history instead of the draft.
+    /// then do Ctrl+P and Ctrl+N walk the history instead of the draft.
     pub(crate) single_line: bool,
+    /// Whether the composer's cursor is on its first line: Up there walks
+    /// the history instead of moving up a line. True on one line.
+    pub(crate) cursor_on_first_line: bool,
+    /// Whether the composer's cursor is on its last line: Down there
+    /// walks the history instead of moving down a line. True on one line.
+    pub(crate) cursor_on_last_line: bool,
     pub(crate) modal: Option<ModalKind>,
     /// Whether a second has passed since the last key pressed (accepted
     /// or ignored, outside a modal or under one) or since the previous
@@ -273,6 +291,32 @@ pub(crate) enum Action {
     TodoPage(i32),
     /// Open the todo pop-up, or close it when it is open.
     ToggleTodoPopup,
+    /// Stop the notice toasts for the rest of the run, or start them again.
+    ToggleNoticeMute,
+    OpenNotices,
+    CloseNotices,
+    /// Move the notifications list's selection by this many rows, down
+    /// when positive; an opened notification beside it follows.
+    NoticesMove(i32),
+    /// Move the notifications list's selection by this many pages.
+    NoticesPage(i32),
+    /// Open the selected notification.
+    OpenNotice,
+    /// Dismiss the selected notification, which is the opened one when
+    /// one is open.
+    DismissNotice,
+    DismissAllNotices,
+    /// Move the opened notification by this many lines, down when positive.
+    NoticeScroll(i32),
+    /// Move the opened notification by this many pages.
+    NoticePage(i32),
+    /// Put the opened notification's command in the composer and close
+    /// both layers.
+    NoticeToComposer,
+    /// Close the opened notification, back to the list.
+    CloseNotice,
+    FocusNoticeList,
+    FocusNoticeBody,
     /// Move the todo pop-up by this many lines, down when positive.
     TodoPopupScroll(i32),
     /// Move the todo pop-up by this many pages, down when positive.
@@ -382,6 +426,8 @@ pub(crate) enum HelpContext {
     PagerFind,
     ThreadPicker,
     TodoPopup,
+    NoticeList,
+    NoticeOpen,
     KeyHelp,
 }
 
@@ -401,6 +447,8 @@ impl HelpContext {
             HelpContext::PagerFind => "Transcript view find",
             HelpContext::ThreadPicker => "Thread picker",
             HelpContext::TodoPopup => "Todo pop-up",
+            HelpContext::NoticeList => "Notifications",
+            HelpContext::NoticeOpen => "Opened notification",
             HelpContext::KeyHelp => "This help",
         }
     }
@@ -489,7 +537,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             Composer,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Walk the history on a one-line composer",
+            "Walk the history on one line, and Up / Down from a longer draft's first or last line",
         ),
         row(Composer, "Ctrl+R", "Search the history"),
         row(
@@ -516,6 +564,8 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Alt+X",
             "Open the todo list in a pop-up; a click on the todo panel's title does the same",
         ),
+        row(Composer, "Alt+Z", "Mute or unmute notifications"),
+        row(Composer, "Alt+A", "Open the notifications list"),
         row(Composer, "?", "Show this help, on an empty composer"),
         row(
             Composer,
@@ -550,7 +600,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             ComposerEditing,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Move the cursor a line in a multi-line draft",
+            "Move the cursor a line in a multi-line draft, except Up on its first line and Down on its last",
         ),
         row(
             ComposerEditing,
@@ -808,6 +858,54 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "q / Alt+Q / Esc / Ctrl+C / Alt+X",
             "Close the pop-up and go back",
         ),
+        row(NoticeList, "j / k / Up / Down", "Move the selection"),
+        row(NoticeList, "PgUp / PgDn", "Move the selection a page"),
+        row(NoticeList, "Enter", "Open the selected notification"),
+        row(NoticeList, "d", "Dismiss the selected notification"),
+        row(NoticeList, "D", "Dismiss every notification"),
+        row(NoticeList, "Mouse wheel", "Move the selection"),
+        row(
+            NoticeList,
+            "q / Alt+Q / Esc / Ctrl+C / Alt+A",
+            "Close the list and go back",
+        ),
+        row(
+            NoticeOpen,
+            "j / k / Up / Down",
+            "Scroll a line, or move the selection while the list beside it has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "PgUp / PgDn",
+            "Scroll a page, or move the selection a page while the list has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "c",
+            "Put the notification's command in the composer, without running it",
+        ),
+        row(NoticeOpen, "d", "Dismiss the notification"),
+        row(NoticeOpen, "D", "Dismiss every notification"),
+        row(
+            NoticeOpen,
+            "Tab / h / Left",
+            "Give the focus to the list, when the notification is beside it",
+        ),
+        row(
+            NoticeOpen,
+            "Enter / l / Right",
+            "Give the focus back to the notification beside the list",
+        ),
+        row(
+            NoticeOpen,
+            "Mouse wheel",
+            "Scroll, or move the selection while the list has the focus",
+        ),
+        row(
+            NoticeOpen,
+            "q / Alt+Q / Esc / Ctrl+C",
+            "Close the notification and go back to the list",
+        ),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
         row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
@@ -839,6 +937,8 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Tasks) => return tasks_key(key, code),
         Layer::Overlay(OverlayKind::Threads) => return threads_key(key, code),
         Layer::Overlay(OverlayKind::Todo) => return todo_key(key, code),
+        Layer::Overlay(OverlayKind::Notices) => return notices_key(key, code),
+        Layer::Overlay(OverlayKind::Notice(focus)) => return notice_key(key, code, focus),
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
@@ -898,10 +998,17 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
                 KeyCode::Up if ctx.question_overflows => Action::QuestionScroll(-1),
                 KeyCode::Down if ctx.question_overflows => Action::QuestionScroll(1),
                 _ if !answerable => Action::Nothing,
-                KeyCode::Enter => Action::Answer(PromptAnswer::Confirmed(default)),
-                KeyCode::Char('y') if !ctrl => Action::Answer(PromptAnswer::Confirmed(true)),
-                KeyCode::Char('n') if !ctrl => Action::Answer(PromptAnswer::Confirmed(false)),
-                KeyCode::Char('a') if !ctrl && tool => Action::AnswerYesForSession,
+                // An Alt chord is a composer binding (Alt+A opens the
+                // notifications, Alt+Enter is a newline), so it never
+                // answers a modal for the user.
+                KeyCode::Enter if !alt => Action::Answer(PromptAnswer::Confirmed(default)),
+                KeyCode::Char('y') if !ctrl && !alt => {
+                    Action::Answer(PromptAnswer::Confirmed(true))
+                }
+                KeyCode::Char('n') if !ctrl && !alt => {
+                    Action::Answer(PromptAnswer::Confirmed(false))
+                }
+                KeyCode::Char('a') if !ctrl && !alt && tool => Action::AnswerYesForSession,
                 _ => Action::Nothing,
             }
         }
@@ -915,11 +1022,13 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Esc => Action::Answer(PromptAnswer::Cancelled),
             KeyCode::Char('c') if ctrl => Action::Answer(PromptAnswer::Interrupted),
             // The field is one line, so the composer's newline chords have
-            // nothing to insert: Enter submits however it is held, once
-            // the modal has settled; a gated Enter is swallowed rather
-            // than typed.
+            // nothing to insert: Enter submits with Shift or Ctrl held too,
+            // once the modal has settled. Alt+Enter, like every Alt chord,
+            // never answers a modal. A gated or Alt Enter is swallowed
+            // rather than typed.
             KeyCode::Enter if !(ctx.field_settled && ctx.question_fully_shown) => Action::Nothing,
-            KeyCode::Enter => Action::SubmitModalInput,
+            KeyCode::Enter if !alt => Action::SubmitModalInput,
+            KeyCode::Enter => Action::Nothing,
             KeyCode::Char('j') if ctrl => Action::Nothing,
             KeyCode::Char('u') if ctrl => Action::DeleteToLineHead,
             KeyCode::Char('_' | '/' | '7') if ctrl => Action::Undo,
@@ -944,11 +1053,12 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
                 KeyCode::Up => Action::ModalMove(-1),
                 KeyCode::Down => Action::ModalMove(1),
                 _ if !answerable => Action::Nothing,
-                KeyCode::Char(' ') if checkbox => Action::ModalToggle,
-                KeyCode::Enter => Action::SubmitModalChoice,
+                // As under a confirm, no Alt chord answers.
+                KeyCode::Char(' ') if checkbox && !alt => Action::ModalToggle,
+                KeyCode::Enter if !alt => Action::SubmitModalChoice,
                 KeyCode::Char('k') if !ctrl => Action::ModalMove(-1),
                 KeyCode::Char('j') if !ctrl => Action::ModalMove(1),
-                KeyCode::Char(digit @ '1'..='9') if !ctrl && !checkbox => {
+                KeyCode::Char(digit @ '1'..='9') if !ctrl && !alt && !checkbox => {
                     Action::ModalJump(usize::from(digit as u8 - b'1'))
                 }
                 _ => Action::Nothing,
@@ -958,6 +1068,8 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Char('t') if alt && !ctrl => Action::ToggleRoster,
             KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
+            KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
+            KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
             KeyCode::Char('t') if ctrl => Action::OpenPager,
             // A band is the innermost thing open, so the quit chords
             // close it first, as Esc does.
@@ -1039,11 +1151,17 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Enter if ctx.focused && ctx.composer_empty => Action::ToggleFocused,
             KeyCode::Enter if ctx.turn_running => Action::QueueInput,
             KeyCode::Enter => Action::Submit,
-            KeyCode::Up if ctx.single_line && key.modifiers.is_empty() => Action::HistoryPrev,
-            KeyCode::Down if ctx.single_line && key.modifiers.is_empty() => Action::HistoryNext,
-            // Readline's history chords, as the arrows: the history on a
-            // one-line draft, the textarea's line moves on a longer one. Under
-            // a band they stay the textarea's.
+            // On a longer draft the arrows move a line until the cursor is
+            // on the edge line they would leave by.
+            KeyCode::Up if ctx.cursor_on_first_line && key.modifiers.is_empty() => {
+                Action::HistoryPrev
+            }
+            KeyCode::Down if ctx.cursor_on_last_line && key.modifiers.is_empty() => {
+                Action::HistoryNext
+            }
+            // Readline's history chords: the history on a one-line draft,
+            // the textarea's line moves on a longer one. Under a band they
+            // stay the textarea's.
             KeyCode::Char('p' | 'n')
                 if ctx.single_line
                     && ctx.popup.is_none()
@@ -1162,6 +1280,70 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
     }
 }
 
+/// The notifications list's keys: they move the selection and act on the
+/// selected notification, and nothing under the list is reached. `D` is
+/// told from `d` by the key as typed or by Shift.
+fn notices_key(key: KeyEvent, code: KeyCode) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let upper = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    match code {
+        KeyCode::Esc => Action::CloseNotices,
+        KeyCode::Char('c') if ctrl => Action::CloseNotices,
+        KeyCode::Char('a') if alt && !ctrl => Action::CloseNotices,
+        KeyCode::Char('q') if alt && !ctrl => Action::CloseNotices,
+        _ if ctrl || alt => Action::Nothing,
+        KeyCode::Char('q') => Action::CloseNotices,
+        KeyCode::Down | KeyCode::Char('j') => Action::NoticesMove(1),
+        KeyCode::Up | KeyCode::Char('k') => Action::NoticesMove(-1),
+        KeyCode::PageDown => Action::NoticesPage(1),
+        KeyCode::PageUp => Action::NoticesPage(-1),
+        KeyCode::Enter => Action::OpenNotice,
+        KeyCode::Char('d') if upper => Action::DismissAllNotices,
+        KeyCode::Char('d') => Action::DismissNotice,
+        _ => Action::Nothing,
+    }
+}
+
+/// An opened notification's keys. With the focus on the list beside it
+/// they move the list's selection, which the notification follows; `c`,
+/// `d` and `D` act from either side. `D` is told from `d` as in the list.
+fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let upper = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    match code {
+        KeyCode::Esc => Action::CloseNotice,
+        KeyCode::Char('c') if ctrl => Action::CloseNotice,
+        KeyCode::Char('q') if alt && !ctrl => Action::CloseNotice,
+        _ if ctrl || alt => Action::Nothing,
+        KeyCode::Char('q') => Action::CloseNotice,
+        KeyCode::Char('c') => Action::NoticeToComposer,
+        KeyCode::Char('d') if upper => Action::DismissAllNotices,
+        KeyCode::Char('d') => Action::DismissNotice,
+        _ => match focus {
+            NoticeFocus::Body => match code {
+                KeyCode::Down | KeyCode::Char('j') => Action::NoticeScroll(1),
+                KeyCode::Up | KeyCode::Char('k') => Action::NoticeScroll(-1),
+                KeyCode::PageDown => Action::NoticePage(1),
+                KeyCode::PageUp => Action::NoticePage(-1),
+                KeyCode::Tab | KeyCode::Left | KeyCode::Char('h') => Action::FocusNoticeList,
+                _ => Action::Nothing,
+            },
+            NoticeFocus::List => match code {
+                KeyCode::Down | KeyCode::Char('j') => Action::NoticesMove(1),
+                KeyCode::Up | KeyCode::Char('k') => Action::NoticesMove(-1),
+                KeyCode::PageDown => Action::NoticesPage(1),
+                KeyCode::PageUp => Action::NoticesPage(-1),
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => Action::FocusNoticeBody,
+                _ => Action::Nothing,
+            },
+        },
+    }
+}
+
 /// The pager's keys: less's motions over the text, a find field, Tab
 /// for the threads pop-up, and over a child's thread the transcript's
 /// fold keys. `code` is the case-folded key; `G` and `N` are told from
@@ -1273,6 +1455,8 @@ mod tests {
         command_running: false,
         composer_empty: true,
         single_line: true,
+        cursor_on_first_line: true,
+        cursor_on_last_line: true,
         modal: None,
         idle_ok: true,
         field_settled: true,
@@ -1615,16 +1799,15 @@ mod tests {
         assert_eq!(map_key(typed, &popup), Action::ComposerInput(typed));
     }
 
-    /// The plain arrows walk the history only on a one-line composer;
-    /// a multi-line draft keeps them for its own cursor, and a modifier
-    /// (Alt+Up edits the queue) keeps them too.
+    /// The plain arrows walk the history on a one-line composer; a
+    /// multi-line draft keeps them for its own cursor except Up on its
+    /// top line and Down on its bottom line, plain or under vi. A
+    /// modifier (Alt+Up edits the queue) keeps them too.
     #[test]
     fn single_line_arrows_walk_the_history() {
-        let multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..IDLE
-        };
+        let multi_line = MULTI_LINE;
+        let top_line = MULTI_LINE_TOP;
+        let bottom_line = MULTI_LINE_BOTTOM;
         let running = KeyContext {
             turn_running: true,
             ..IDLE
@@ -1648,6 +1831,25 @@ mod tests {
                 multi_line,
                 Action::ComposerInput(plain(KeyCode::Down)),
             ),
+            (plain(KeyCode::Up), top_line, Action::HistoryPrev),
+            (
+                plain(KeyCode::Down),
+                top_line,
+                Action::ComposerInput(plain(KeyCode::Down)),
+            ),
+            (plain(KeyCode::Down), bottom_line, Action::HistoryNext),
+            (
+                plain(KeyCode::Up),
+                bottom_line,
+                Action::ComposerInput(plain(KeyCode::Up)),
+            ),
+            (ctrl('p'), top_line, Action::ComposerInput(ctrl('p'))),
+            (ctrl('n'), bottom_line, Action::ComposerInput(ctrl('n'))),
+            (
+                press(KeyCode::Up, KeyModifiers::SHIFT),
+                top_line,
+                Action::ScrollLines(-1),
+            ),
             (
                 press(KeyCode::Up, KeyModifiers::ALT),
                 IDLE,
@@ -1660,19 +1862,39 @@ mod tests {
         for (key, ctx, expected) in cases {
             assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
         }
+        for mode in [ViMode::Insert, ViMode::Normal] {
+            let vi = |ctx: KeyContext| KeyContext {
+                vi: Some(mode),
+                ..ctx
+            };
+            let cases = [
+                (plain(KeyCode::Up), vi(top_line), Action::HistoryPrev),
+                (plain(KeyCode::Down), vi(bottom_line), Action::HistoryNext),
+                (
+                    plain(KeyCode::Up),
+                    vi(multi_line),
+                    Action::ComposerInput(plain(KeyCode::Up)),
+                ),
+                (
+                    plain(KeyCode::Down),
+                    vi(top_line),
+                    Action::ComposerInput(plain(KeyCode::Down)),
+                ),
+            ];
+            for (key, ctx, expected) in cases {
+                assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
+            }
+        }
     }
 
     /// Ctrl+P and Ctrl+N do what Up and Down do in the composer: the
-    /// history on a one-line draft, a line move on a longer one; with the
-    /// palette open, in a modal or in the transcript view they keep the
-    /// meaning they had.
+    /// history on a one-line draft, a line move inside a longer one, where
+    /// unlike the arrows they never leave the draft from its edge lines;
+    /// with the palette open, in a modal or in the transcript view they
+    /// keep the meaning they had.
     #[test]
     fn ctrl_p_and_ctrl_n_walk_the_history_like_the_arrows() {
-        let multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..IDLE
-        };
+        let multi_line = MULTI_LINE;
         let running = KeyContext {
             turn_running: true,
             ..IDLE
@@ -1695,6 +1917,12 @@ mod tests {
                 map_key(ctrl(chord), &multi_line),
                 Action::ComposerInput(ctrl(chord))
             );
+            for edge in [MULTI_LINE_TOP, MULTI_LINE_BOTTOM] {
+                assert_eq!(
+                    map_key(ctrl(chord), &edge),
+                    Action::ComposerInput(ctrl(chord))
+                );
+            }
             assert_eq!(
                 map_key(plain(arrow), &multi_line),
                 Action::ComposerInput(plain(arrow))
@@ -1938,12 +2166,13 @@ mod tests {
         };
         let focused_multi_line = KeyContext {
             single_line: false,
+            cursor_on_first_line: false,
+            cursor_on_last_line: false,
             ..focused_typing
         };
         let scrolled_multi_line = KeyContext {
-            single_line: false,
-            composer_empty: false,
-            ..scrolled
+            scrolled: true,
+            ..MULTI_LINE
         };
         let shift = |code: KeyCode| press(code, KeyModifiers::SHIFT);
         let control = |code: KeyCode| press(code, KeyModifiers::CONTROL);
@@ -2281,6 +2510,41 @@ mod tests {
             ),
             (ctrl('c'), modal, Action::Answer(PromptAnswer::Interrupted)),
             (plain(KeyCode::Char('x')), modal, Action::Nothing),
+            (
+                press(KeyCode::Char('a'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('z'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('y'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('n'), KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('A'), KeyModifiers::ALT | KeyModifiers::SHIFT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                modal,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                no_tool,
+                Action::Nothing,
+            ),
         ];
         for (key, ctx, expected) in cases {
             assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
@@ -2299,17 +2563,17 @@ mod tests {
             map_key(plain(KeyCode::Enter), &modal),
             Action::SubmitModalInput
         );
-        for modifiers in [
-            KeyModifiers::SHIFT,
-            KeyModifiers::ALT,
-            KeyModifiers::CONTROL,
-        ] {
+        for modifiers in [KeyModifiers::SHIFT, KeyModifiers::CONTROL] {
             assert_eq!(
                 map_key(press(KeyCode::Enter, modifiers), &modal),
                 Action::SubmitModalInput,
                 "{modifiers:?}"
             );
         }
+        assert_eq!(
+            map_key(press(KeyCode::Enter, KeyModifiers::ALT), &modal),
+            Action::Nothing
+        );
         assert_eq!(
             map_key(press(KeyCode::Char('j'), KeyModifiers::CONTROL), &modal),
             Action::Nothing
@@ -2354,6 +2618,11 @@ mod tests {
             let cases = [
                 (plain(KeyCode::Enter), modal, Action::SubmitModalInput),
                 (plain(KeyCode::Enter), busy_typing, Action::SubmitModalInput),
+                (
+                    press(KeyCode::Enter, KeyModifiers::ALT),
+                    modal,
+                    Action::Nothing,
+                ),
                 (plain(KeyCode::Enter), unsettled, Action::Nothing),
                 (plain(KeyCode::Enter), clipped, Action::Nothing),
                 (typed, unsettled, Action::ModalInput(typed)),
@@ -2426,6 +2695,31 @@ mod tests {
             (plain(KeyCode::Enter), select_busy, Action::Nothing),
             (plain(KeyCode::Enter), select_clipped, Action::Nothing),
             (plain(KeyCode::Enter), checkbox_busy, Action::Nothing),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Enter, KeyModifiers::ALT),
+                checkbox,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('1'), KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char(' '), KeyModifiers::ALT),
+                checkbox,
+                Action::Nothing,
+            ),
+            (
+                press(KeyCode::Char('a'), KeyModifiers::ALT),
+                select,
+                Action::Nothing,
+            ),
             (plain(KeyCode::Char('x')), select, Action::Nothing),
             (
                 plain(KeyCode::Esc),
@@ -2809,7 +3103,17 @@ mod tests {
     };
     const MULTI_LINE: KeyContext = KeyContext {
         single_line: false,
+        cursor_on_first_line: false,
+        cursor_on_last_line: false,
         ..TYPING
+    };
+    const MULTI_LINE_TOP: KeyContext = KeyContext {
+        cursor_on_first_line: true,
+        ..MULTI_LINE
+    };
+    const MULTI_LINE_BOTTOM: KeyContext = KeyContext {
+        cursor_on_last_line: true,
+        ..MULTI_LINE
     };
     const SCROLLED: KeyContext = KeyContext {
         scrolled: true,
@@ -2956,6 +3260,18 @@ mod tests {
         overlay: Some(OverlayKind::Todo),
         ..IDLE
     };
+    const NOTICES: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notices),
+        ..IDLE
+    };
+    const NOTICE_BODY: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notice(NoticeFocus::Body)),
+        ..IDLE
+    };
+    const NOTICE_LIST: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Notice(NoticeFocus::List)),
+        ..IDLE
+    };
     const HELP: KeyContext = KeyContext {
         overlay: Some(OverlayKind::Help),
         ..IDLE
@@ -2970,7 +3286,7 @@ mod tests {
     fn swept_contexts() -> Vec<(KeyContext, Vec<HelpContext>)> {
         use HelpContext as H;
         let composer = [H::Anywhere, H::Transcript, H::Composer, H::ComposerEditing];
-        let groups: [(&[KeyContext], Vec<HelpContext>); 11] = [
+        let groups: [(&[KeyContext], Vec<HelpContext>); 13] = [
             (
                 &[
                     IDLE,
@@ -3017,6 +3333,11 @@ mod tests {
             (&[FIND], vec![H::Anywhere, H::PagerFind]),
             (&[PICKER], vec![H::Anywhere, H::ThreadPicker]),
             (&[TODO], vec![H::Anywhere, H::TodoPopup]),
+            (&[NOTICES], vec![H::Anywhere, H::NoticeList]),
+            (
+                &[NOTICE_BODY, NOTICE_LIST],
+                vec![H::Anywhere, H::NoticeOpen],
+            ),
         ];
         let mut swept: Vec<(KeyContext, Vec<HelpContext>)> = groups
             .into_iter()
@@ -3210,6 +3531,22 @@ mod tests {
                 vec![
                     (alt(KeyCode::Char('x')), IDLE, Action::ToggleTodoPopup),
                     (alt(KeyCode::Char('x')), TYPING, Action::ToggleTodoPopup),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+Z",
+                vec![
+                    (alt(KeyCode::Char('z')), IDLE, Action::ToggleNoticeMute),
+                    (alt(KeyCode::Char('z')), RUNNING, Action::ToggleNoticeMute),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+A",
+                vec![
+                    (alt(KeyCode::Char('a')), IDLE, Action::OpenNotices),
+                    (alt(KeyCode::Char('a')), TYPING, Action::OpenNotices),
                 ],
             ),
             (
@@ -3957,6 +4294,136 @@ mod tests {
                 ],
             ),
             (
+                H::NoticeList,
+                "j / k / Up / Down",
+                vec![
+                    (letter('j'), NOTICES, Action::NoticesMove(1)),
+                    (letter('k'), NOTICES, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Up), NOTICES, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Down), NOTICES, Action::NoticesMove(1)),
+                ],
+            ),
+            (
+                H::NoticeList,
+                "PgUp / PgDn",
+                vec![
+                    (plain(KeyCode::PageUp), NOTICES, Action::NoticesPage(-1)),
+                    (plain(KeyCode::PageDown), NOTICES, Action::NoticesPage(1)),
+                ],
+            ),
+            (
+                H::NoticeList,
+                "Enter",
+                vec![(plain(KeyCode::Enter), NOTICES, Action::OpenNotice)],
+            ),
+            (
+                H::NoticeList,
+                "d",
+                vec![(letter('d'), NOTICES, Action::DismissNotice)],
+            ),
+            (
+                H::NoticeList,
+                "D",
+                vec![(letter('D'), NOTICES, Action::DismissAllNotices)],
+            ),
+            (H::NoticeList, "Mouse wheel", vec![]),
+            (
+                H::NoticeList,
+                "q / Alt+Q / Esc / Ctrl+C / Alt+A",
+                vec![
+                    (letter('q'), NOTICES, Action::CloseNotices),
+                    (alt(KeyCode::Char('q')), NOTICES, Action::CloseNotices),
+                    (plain(KeyCode::Esc), NOTICES, Action::CloseNotices),
+                    (ctrl('c'), NOTICES, Action::CloseNotices),
+                    (alt(KeyCode::Char('a')), NOTICES, Action::CloseNotices),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "j / k / Up / Down",
+                vec![
+                    (letter('j'), NOTICE_BODY, Action::NoticeScroll(1)),
+                    (letter('k'), NOTICE_BODY, Action::NoticeScroll(-1)),
+                    (plain(KeyCode::Up), NOTICE_BODY, Action::NoticeScroll(-1)),
+                    (plain(KeyCode::Down), NOTICE_BODY, Action::NoticeScroll(1)),
+                    (letter('j'), NOTICE_LIST, Action::NoticesMove(1)),
+                    (letter('k'), NOTICE_LIST, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Up), NOTICE_LIST, Action::NoticesMove(-1)),
+                    (plain(KeyCode::Down), NOTICE_LIST, Action::NoticesMove(1)),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "PgUp / PgDn",
+                vec![
+                    (plain(KeyCode::PageUp), NOTICE_BODY, Action::NoticePage(-1)),
+                    (plain(KeyCode::PageDown), NOTICE_BODY, Action::NoticePage(1)),
+                    (plain(KeyCode::PageUp), NOTICE_LIST, Action::NoticesPage(-1)),
+                    (
+                        plain(KeyCode::PageDown),
+                        NOTICE_LIST,
+                        Action::NoticesPage(1),
+                    ),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "c",
+                vec![
+                    (letter('c'), NOTICE_BODY, Action::NoticeToComposer),
+                    (letter('c'), NOTICE_LIST, Action::NoticeToComposer),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "d",
+                vec![
+                    (letter('d'), NOTICE_BODY, Action::DismissNotice),
+                    (letter('d'), NOTICE_LIST, Action::DismissNotice),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "D",
+                vec![
+                    (letter('D'), NOTICE_BODY, Action::DismissAllNotices),
+                    (letter('D'), NOTICE_LIST, Action::DismissAllNotices),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "Tab / h / Left",
+                vec![
+                    (plain(KeyCode::Tab), NOTICE_BODY, Action::FocusNoticeList),
+                    (letter('h'), NOTICE_BODY, Action::FocusNoticeList),
+                    (plain(KeyCode::Left), NOTICE_BODY, Action::FocusNoticeList),
+                ],
+            ),
+            (
+                H::NoticeOpen,
+                "Enter / l / Right",
+                vec![
+                    (plain(KeyCode::Enter), NOTICE_LIST, Action::FocusNoticeBody),
+                    (letter('l'), NOTICE_LIST, Action::FocusNoticeBody),
+                    (plain(KeyCode::Right), NOTICE_LIST, Action::FocusNoticeBody),
+                ],
+            ),
+            (H::NoticeOpen, "Mouse wheel", vec![]),
+            (
+                H::NoticeOpen,
+                "q / Alt+Q / Esc / Ctrl+C",
+                vec![
+                    (letter('q'), NOTICE_BODY, Action::CloseNotice),
+                    (alt(KeyCode::Char('q')), NOTICE_BODY, Action::CloseNotice),
+                    (plain(KeyCode::Esc), NOTICE_BODY, Action::CloseNotice),
+                    (ctrl('c'), NOTICE_BODY, Action::CloseNotice),
+                    (letter('q'), NOTICE_LIST, Action::CloseNotice),
+                    (alt(KeyCode::Char('q')), NOTICE_LIST, Action::CloseNotice),
+                    (plain(KeyCode::Esc), NOTICE_LIST, Action::CloseNotice),
+                    (ctrl('c'), NOTICE_LIST, Action::CloseNotice),
+                ],
+            ),
+            (
                 H::KeyHelp,
                 "j / k / Up / Down",
                 vec![
@@ -4269,6 +4736,22 @@ mod tests {
             };
             assert_eq!(map_key(key, &ctx), Action::Nothing, "{modal:?}");
         }
+    }
+
+    /// The toast's `+N more` line names the key the help lists for the
+    /// notifications list, and that key opens it.
+    #[test]
+    fn the_toast_names_the_key_that_opens_the_notifications() {
+        use crate::tui::notices::OPEN_KEY;
+        let open = KEY_HELP
+            .iter()
+            .find(|row| row.does == "Open the notifications list")
+            .expect("the help lists the notifications list");
+        assert_eq!(open.keys, OPEN_KEY);
+        let named = label_keys(OPEN_KEY);
+        assert_eq!(named.len(), 1, "{named:?}");
+        let (code, modifiers) = named[0];
+        assert_eq!(map_key(press(code, modifiers), &IDLE), Action::OpenNotices);
     }
 
     /// Every binding the key map reaches, in every swept context, is
@@ -4706,6 +5189,9 @@ mod tests {
             (ROSTER, Action::ToggleRoster),
             (TODO, Action::ToggleTodoPopup),
             (PICKER, Action::CloseThreadPicker),
+            (NOTICES, Action::CloseNotices),
+            (NOTICE_BODY, Action::CloseNotice),
+            (NOTICE_LIST, Action::CloseNotice),
         ];
         for (ctx, closes) in cases {
             assert_eq!(map_key(plain(KeyCode::Char('q')), &ctx), closes, "{ctx:?}");
@@ -4850,7 +5336,7 @@ mod tests {
 
     /// The contexts of the wiki's keys table, each with the test of
     /// whether a swept context is one its keys apply in.
-    const WIKI_CONTEXTS: [(&str, AppliesIn); 15] = [
+    const WIKI_CONTEXTS: [(&str, AppliesIn); 17] = [
         ("Anywhere", |_| true),
         ("Transcript", |ctx| ctx.overlay.is_none()),
         ("Confirm", |ctx| {
@@ -4893,6 +5379,12 @@ mod tests {
             ctx.overlay == Some(OverlayKind::Threads)
         }),
         ("Todo pop-up", |ctx| ctx.overlay == Some(OverlayKind::Todo)),
+        ("Notifications", |ctx| {
+            ctx.overlay == Some(OverlayKind::Notices)
+        }),
+        ("Opened notification", |ctx| {
+            matches!(ctx.overlay, Some(OverlayKind::Notice(_)))
+        }),
         ("Transcript view", |ctx| {
             ctx.overlay == Some(OverlayKind::Pager(PagerMode::Browse))
         }),

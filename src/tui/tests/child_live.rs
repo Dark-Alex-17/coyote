@@ -1101,36 +1101,132 @@ fn every_close_key_takes_the_threads_popup_back_to_where_it_was_opened() {
     });
 }
 
-/// A thread opened from the threads pop-up takes the pop-up's place, and
-/// Esc on it goes back to the screen the pop-up was opened over.
+fn threads_highlight(harness: &Harness) -> &str {
+    match &harness.app.overlay {
+        Some(Overlay::Threads(threads)) => threads.highlight(),
+        _ => panic!("the threads pop-up is not open"),
+    }
+}
+
+/// A thread opened from the threads pop-up is opened over it, and q or
+/// Esc on the thread gives the pop-up back on the thread it was opened
+/// on. A further q or Esc goes back to the screen the pop-up was opened
+/// over.
 #[test]
 #[serial]
 fn a_thread_opened_from_the_threads_popup_goes_back_to_where_the_popup_was_opened() {
     run_async(async {
         let _guard = TestConfigDirGuard::new("tui-threads-origin-thread");
-        for (origin, open, kind) in threads_origins() {
-            let mut harness = nested_harness(24);
-            open(&mut harness);
-            harness.press(KeyCode::Down);
-            harness.press(KeyCode::Enter);
-            assert_eq!(
-                harness.app.pager().and_then(Pager::child_session),
-                Some("sess_5d6e"),
-                "{origin}"
-            );
-            let top = title(&mut harness);
-            assert!(top.contains("Thread: main > planner"), "{origin}: {top}");
-            harness.press(KeyCode::Esc);
-            assert_eq!(overlay_kind(&harness), kind, "{origin}");
-            let frame = harness.draw();
-            assert!(!frame.contains("(read-only)"), "{origin}: {frame}");
+        for back in [KeyCode::Esc, KeyCode::Char('q')] {
+            for (origin, open, kind) in threads_origins() {
+                let mut harness = nested_harness(24);
+                open(&mut harness);
+                harness.press(KeyCode::Down);
+                let chosen = threads_highlight(&harness).to_string();
+                harness.press(KeyCode::Enter);
+                assert_eq!(
+                    harness.app.pager().and_then(Pager::child_session),
+                    Some("sess_5d6e"),
+                    "{origin}"
+                );
+                let top = title(&mut harness);
+                assert!(top.contains("Thread: main > planner"), "{origin}: {top}");
+                assert!(!top.contains("Enter/o open  q/Esc back"), "{origin}: {top}");
+
+                harness.press(back);
+                assert_eq!(
+                    overlay_kind(&harness),
+                    Some(OverlayKind::Threads),
+                    "{origin}, {back:?}"
+                );
+                assert_eq!(threads_highlight(&harness), chosen, "{origin}, {back:?}");
+                let frame = harness.draw();
+                assert!(
+                    frame.contains("Enter/o open  q/Esc back"),
+                    "{origin}, {back:?}: {frame}"
+                );
+                assert!(
+                    !frame.contains("(read-only)"),
+                    "{origin}, {back:?}: {frame}"
+                );
+
+                harness.press(back);
+                assert_eq!(overlay_kind(&harness), kind, "{origin}, {back:?}");
+                let frame = harness.draw();
+                assert!(
+                    !frame.contains("Enter/o open  q/Esc back"),
+                    "{origin}, {back:?}: {frame}"
+                );
+            }
         }
     });
 }
 
+/// The threads pop-up given back by leaving a thread chosen from it keeps
+/// its folds and its highlight, even on a thread a fold hides it under.
+#[test]
+#[serial]
+fn the_threads_popup_given_back_by_a_thread_keeps_its_folds_and_highlight() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-threads-return-folds");
+        let mut harness = nested_harness(29);
+        harness.app.handle_key(alt(KeyCode::Char('s')));
+        harness.press(KeyCode::Down);
+        harness.press(KeyCode::Down);
+        harness.press(KeyCode::Char(' '));
+        let chosen = threads_highlight(&harness).to_string();
+        let frame = harness.draw();
+        assert!(frame.contains("\u{25B8} coder"), "{frame}");
+        assert!(!frame.contains("tester  running"), "{frame}");
+        harness.press(KeyCode::Enter);
+        assert_eq!(
+            harness.app.pager().and_then(Pager::child_session),
+            Some("sess_9c0d")
+        );
+
+        harness.press(KeyCode::Esc);
+        assert_eq!(threads_highlight(&harness), chosen);
+        let frame = harness.draw();
+        assert!(frame.contains("\u{25B8} coder"), "{frame}");
+        assert!(!frame.contains("tester  running"), "{frame}");
+        harness.press(KeyCode::Up);
+        assert_ne!(threads_highlight(&harness), chosen);
+    });
+}
+
+/// A thread opened by any other way than the threads pop-up goes back to
+/// what it was opened over with no pop-up given back.
+#[test]
+#[serial]
+fn a_thread_not_opened_from_the_threads_popup_gives_no_popup_back() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-threads-other-route");
+        let mut harness = nested_harness(30);
+        open_thread(&mut harness);
+        harness.press(KeyCode::Esc);
+        assert_eq!(overlay_kind(&harness), None);
+        assert!(harness.app.overlay_stack.is_empty());
+
+        press_ctrl(&mut harness, 't');
+        harness.press(KeyCode::Char('q'));
+        assert_eq!(overlay_kind(&harness), None);
+        assert!(harness.app.overlay_stack.is_empty());
+
+        harness.app.handle_key(alt(KeyCode::Char('s')));
+        harness.press(KeyCode::Esc);
+        open_thread(&mut harness);
+        harness.press(KeyCode::Esc);
+        assert_eq!(overlay_kind(&harness), None);
+        let frame = harness.draw();
+        assert!(!frame.contains("Enter/o open  q/Esc back"), "{frame}");
+    });
+}
+
 /// A thread opened from the threads pop-up over another child's thread
-/// takes that thread's place, so going thread to thread keeps one pager
-/// over the origin and Esc still goes back to it.
+/// takes that thread's place, and the pop-up it was chosen from takes
+/// the place of the one that thread was chosen from, so going thread to
+/// thread keeps one pop-up and one pager over the origin. Esc gives back
+/// the pop-up on the last thread chosen, and Esc again the origin.
 #[test]
 #[serial]
 fn going_thread_to_thread_keeps_one_pager_over_the_popups_origin() {
@@ -1142,18 +1238,30 @@ fn going_thread_to_thread_keeps_one_pager_over_the_popups_origin() {
             let origin_depth = harness.app.overlay_stack.len();
             harness.press(KeyCode::Down);
             harness.press(KeyCode::Enter);
+            let mut chosen = String::new();
             for _ in 0..3 {
                 harness.press(KeyCode::Tab);
                 harness.press(KeyCode::Right);
                 harness.press(KeyCode::Char('l'));
+                chosen = threads_highlight(&harness).to_string();
                 harness.press(KeyCode::Enter);
                 let on_show = harness.app.pager().and_then(Pager::child_session);
                 assert!(
                     on_show.is_some_and(|session_id| session_id != "sess_5d6e"),
                     "{origin}: {on_show:?}"
                 );
-                assert_eq!(harness.app.overlay_stack.len(), origin_depth, "{origin}");
+                assert_eq!(
+                    harness.app.overlay_stack.len(),
+                    origin_depth + 1,
+                    "{origin}"
+                );
+                assert!(
+                    matches!(harness.app.overlay_stack.last(), Some(Overlay::Threads(_))),
+                    "{origin}"
+                );
             }
+            harness.press(KeyCode::Esc);
+            assert_eq!(threads_highlight(&harness), chosen, "{origin}");
             harness.press(KeyCode::Esc);
             assert_eq!(overlay_kind(&harness), kind, "{origin}");
         }
@@ -1190,7 +1298,7 @@ fn the_root_thread_chosen_from_a_child_over_the_transcript_view_is_that_view() {
         assert!(harness.app.pager().is_some_and(|pager| !pager.shows_root()));
         assert!(matches!(
             harness.app.overlay_stack.as_slice(),
-            [Overlay::Pager(origin)] if origin.shows_root()
+            [Overlay::Pager(origin), Overlay::Threads(_)] if origin.shows_root()
         ));
 
         harness.press(KeyCode::Tab);

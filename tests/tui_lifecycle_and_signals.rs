@@ -25,6 +25,7 @@ mod binary_lifecycle {
     use std::path::Path;
     use std::time::Duration;
 
+    use super::common::fake_llm::{Chunk, FakeLlm, Reply};
     use super::common::pty::{Pty, strip_ansi};
     use super::common::tui_harness::*;
 
@@ -46,11 +47,11 @@ mod binary_lifecycle {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(80, 100).unwrap();
+        pty.resize(130, 100).unwrap();
         pty.read_for(Duration::from_millis(300));
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .unwrap();
         // Let the capture settle so a late forward would have happened.
         pty.read_for(Duration::from_millis(500));
@@ -393,7 +394,7 @@ mod binary_lifecycle {
         // `fg` as soon as it has reported.
         wait_for_re_entry(&mut pty, stopped_marker);
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after resume");
 
         pty.send(b"\x04").unwrap();
@@ -438,7 +439,7 @@ mod binary_lifecycle {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", re_entered, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, re_entered, PTY_DEADLINE)
             .expect("keys were not handled after resume");
 
         pty.send(b"\x04").unwrap();
@@ -488,7 +489,7 @@ mod binary_lifecycle {
         let re_entered = wait_for_re_entry(&mut pty, left);
         assert_repainted_after(&mut pty, re_entered, "the editor shell-out");
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the editor returned");
 
         pty.send(b"\x04").unwrap();
@@ -523,7 +524,7 @@ mod binary_lifecycle {
         let re_entered = wait_for_re_entry(&mut pty, left);
         assert_repainted_after(&mut pty, re_entered, "the editor shell-out");
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", re_entered, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, re_entered, PTY_DEADLINE)
             .expect("keys were not handled after the editor returned");
 
         pty.send(b"\x04").unwrap();
@@ -709,11 +710,12 @@ mod binary_lifecycle {
         }
     }
 
-    /// A streamed dry-run reply lands rendered in the transcript while the UI
-    /// stays live enough to take Ctrl+D afterwards. The working status row is
-    /// not asserted here: the dry run hands over its reply in one piece, often
-    /// before the turn's first frame, so whether any frame shows the row is
-    /// timing. `a_dry_run_turn_streams_into_the_transcript` covers the row.
+    /// A streamed dry-run reply lands rendered in the transcript and the UI
+    /// stays live enough to take Ctrl+D afterwards. Whether its working row
+    /// is ever drawn depends on the host: frames fold every change made
+    /// within one frame interval, and a dry-run turn can begin and end
+    /// inside one. The working row is checked on a held stream instead, in
+    /// `a_turn_shows_the_working_row_before_its_reply_lands`.
     #[test]
     fn a_typed_prompt_gets_a_dry_run_reply_in_the_transcript() {
         let dir = fresh_config_dir("reply");
@@ -733,6 +735,46 @@ mod binary_lifecycle {
         let transcript_end = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
         assert_eq!(exit_code(&transcript_end), 0, "{transcript_end}");
         assert_tty_restored(&transcript_end);
+    }
+
+    /// A turn shows its working status row while its reply is still to come,
+    /// and the reply lands after it. The fake holds the stream at a gate, so
+    /// the turn outlasts any frame interval and the order does not depend on
+    /// how fast the host is.
+    #[test]
+    fn a_turn_shows_the_working_row_before_its_reply_lands() {
+        let dir = fresh_config_dir("working-row");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+            Chunk::WaitFor(release.clone()),
+            Chunk::Text("the held reply wr7-r".to_string()),
+        ])]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_tui(&dir, &[]);
+
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        let sent_at = pty.raw().len();
+        pty.send(b"hold the reply\r").unwrap();
+        let before_gate = wait_for_squeezed_after(&mut pty, "Working", sent_at, "the working row");
+        assert!(
+            !squeezed(&strip_ansi(&before_gate)).contains(&squeezed("the held reply wr7-r")),
+            "the reply was on screen before the stream let it through:\n{before_gate}"
+        );
+        let gate_at = pty.raw().len();
+        fs::write(&release, b"").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "the held reply wr7-r",
+            gate_at,
+            "the reply once the stream goes on",
+        );
+
+        pty.send(b"\x04").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        assert_tty_restored(&transcript);
+        assert_eq!(fake.served(), 1, "{transcript}");
     }
 
     /// A `.exit session` command turn renders its "Save session?" modal and
@@ -940,7 +982,7 @@ mod binary_lifecycle {
         assert_repainted_after(&mut pty, before, "a resize to 60x20");
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the resize");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -1030,7 +1072,7 @@ mod binary_lifecycle {
         pty.wait_for("Unknown command", PTY_DEADLINE)
             .expect("no hint was shown for an unknown command");
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the unknown command");
 
         pty.send(b"\x04").unwrap();
@@ -1132,7 +1174,7 @@ mod binary_lifecycle {
             "`n` still asked for a session name:\n{since}"
         );
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the modal closed");
 
         pty.send(b"\x04").unwrap();
@@ -1776,7 +1818,7 @@ mod suspend_and_signals {
         // The UI stayed up: the modal is gone and keys are handled again.
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("after Esc on the save modal the UI stayed up but stopped handling keys");
         pty.read_for(Duration::from_millis(500));
         // Quit. If the dirty session is still seated the quit path asks
@@ -1864,7 +1906,7 @@ mod suspend_and_signals {
         );
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the mid-stream resume");
 
         pty.send(b"\x04").unwrap();
@@ -1974,7 +2016,7 @@ mod suspend_and_signals {
         );
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after resume");
         pty.read_for(Duration::from_millis(500));
         let quit_at = pty.raw().len();
@@ -2265,7 +2307,7 @@ mod suspend_and_signals {
         pty.read_for(Duration::from_millis(800));
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("the turn after the kitty chords never ended, or keys stopped being handled");
         let before_quit = since(&pty, esc_at);
         assert!(
@@ -2366,7 +2408,7 @@ mod suspend_and_signals {
         pty.send(b".info\r").unwrap();
         let after = wait_for_painted_after(
             &mut pty,
-            "log_path",
+            INFO_LAST_ROW,
             info_at,
             "the turn on the pasted prompt never ended, or keys stopped being handled",
         );
@@ -2456,7 +2498,7 @@ mod cold_start {
         pty.send(b"\x03").unwrap();
         pty.read_for(HOTKEY_GAP);
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", before, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, before, PTY_DEADLINE)
             .expect("keys were not handled after the malformed bytes");
         assert!(
             find(pty.raw(), LEAVE_ALT, 0).is_none(),
@@ -2557,12 +2599,12 @@ mod cold_start {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(300));
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE).unwrap();
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(500));
 
         let second_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", second_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, second_at, PTY_DEADLINE)
             .expect("the second .info painted no table");
         pty.read_for(Duration::from_millis(500));
         // A full repaint (resize round trip) shows the transcript as it
@@ -2575,7 +2617,7 @@ mod cold_start {
         // The table is taller than the 40-row screen, so only its tail and the
         // footer are visible after a full repaint; `.info`'s own row has
         // scrolled off, which is the transcript's job, not a loss.
-        pty.wait_for_after("log_path", repaint_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, repaint_at, PTY_DEADLINE)
             .expect("the transcript did not repaint after the second .info");
 
         pty.read_for(HOTKEY_GAP);
@@ -2630,7 +2672,7 @@ mod cold_start {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", before, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, before, PTY_DEADLINE)
             .expect("keys were not handled after the resize burst");
         pty.read_for(Duration::from_millis(300));
 
@@ -2642,7 +2684,7 @@ mod cold_start {
         }
         pty.read_for(Duration::from_millis(800));
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", same_size_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, same_size_at, PTY_DEADLINE)
             .expect("keys were not handled after a resize burst back to the same size");
         pty.read_for(HOTKEY_GAP);
         quit_and_check_left_once(pty, "after a resize burst");
@@ -2671,7 +2713,7 @@ mod cold_start {
         pty.resize(40, 100).unwrap();
         assert_repainted_after(&mut pty, before, "growing a 20x4 cold start to 100x40");
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", before, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, before, PTY_DEADLINE)
             .expect("keys were not handled after a tiny cold start");
         pty.read_for(HOTKEY_GAP);
         quit_and_check_left_once(pty, "after a tiny cold start");
@@ -2863,7 +2905,7 @@ mod interrupt_and_paste {
         // Idle again: the UI takes a command, then the quit.
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the interrupt");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"\x04").unwrap();

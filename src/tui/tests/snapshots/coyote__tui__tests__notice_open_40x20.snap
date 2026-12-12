@@ -1,0 +1,24 @@
+---
+source: src/tui/tests/mod.rs
+expression: frame
+---
+"                                        "
+" ┌Notifications───────────── 2 unread ┐ "
+" │▸● ⚑ Jo / desk: Wants to messa… now │ "
+" │   ✓┌Contact request──── 1-3/4 ┐now │ "
+" │   ✉│ ⚑ Jo / desk          now │now │ "
+" │   ↩│──────────────────────────│now │ "
+" │   ⟳│ Wants to message you.    │now │ "
+" │    │ ──────────────────────── │    │ "
+" │    │ also viewable with .mesh │    │ "
+" │    └j/k  d  Esc back──────────┘    │ "
+" └j/k move  Enter open  Esc close─────┘ "
+"                                        "
+"────────────────────────────────────────"
+"                                        "
+"───────────────────────────── your turn "
+" Type a prompt or a .command; Enter send"
+"                                        "
+"                                        "
+"────────────────────────────────────────"
+"openai:test-model . no session . agents "

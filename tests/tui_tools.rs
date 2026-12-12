@@ -477,7 +477,7 @@ mod binary_tools {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the install never rendered");
         assert_eq!(fake.served(), 0, "a bundle install reached the model");
         pty.send(b"\x04").unwrap();
@@ -1506,7 +1506,7 @@ def run(out: str) -> str:
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("`.info` after the cancelled RAG wizard never rendered");
         let since = strip_ansi(&String::from_utf8_lossy(&pty.raw()[before..]));
         assert_eq!(
@@ -1794,7 +1794,7 @@ def run(out: str) -> str:
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the cancelled wizard");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -2676,16 +2676,16 @@ mod bottom_pane {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(80, 100).unwrap();
+        pty.resize(140, 100).unwrap();
         pty.read_for(Duration::from_millis(300));
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .unwrap();
         pty.read_for(Duration::from_millis(300));
         pty.send(b"probe-bg-q9d").unwrap();
         pty.read_for(Duration::from_millis(300));
-        let repainted = repaint_showing(&mut pty, 80, 101, &["probe-bg-q9d", "> .info"]);
+        let repainted = repaint_showing(&mut pty, 140, 101, &["probe-bg-q9d", "> .info"]);
 
         let raw = pty.raw();
         let probe_at = find(raw, b"probe-bg-q9d", repainted).unwrap_or_else(|| {
@@ -3415,7 +3415,7 @@ mod binary {
         pty.wait_for("no session", PTY_DEADLINE)
             .expect("the UI did not come up with stderr redirected to a file");
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE).unwrap();
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE).unwrap();
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
 
@@ -3453,7 +3453,7 @@ mod binary {
         assert_repainted_after(&mut pty, before, "growing back from a 1x1 window");
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the tiny-window round trip");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -3659,7 +3659,7 @@ mod binary {
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE).unwrap();
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE).unwrap();
         pty.read_for(Duration::from_millis(300));
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -3875,7 +3875,7 @@ mod binary {
         assert_eq!(fake.served(), 2, "{transcript}");
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after the declined confirm");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -4077,7 +4077,7 @@ mod binary {
 
         // The UI is still live afterwards.
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", settled_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, settled_at, PTY_DEADLINE)
             .expect("`.info` after the linked reply never rendered");
 
         pty.send(b"\x04").unwrap();
@@ -4165,7 +4165,7 @@ mod binary {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after Ctrl+C cleared the draft");
 
         pty.send(b"\x04").unwrap();
@@ -4398,7 +4398,7 @@ mod binary {
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
         let transcript = pty
-            .wait_for_after("log_path", info_at, PTY_DEADLINE)
+            .wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after the interrupt");
         let squeezed: String = transcript.chars().filter(|c| !c.is_whitespace()).collect();
         assert!(
@@ -4436,7 +4436,7 @@ mod binary {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
             .expect("keys were not handled after a lone Esc");
 
         pty.send(b"\x04").unwrap();
@@ -4602,7 +4602,7 @@ mod binary {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        repaint(&mut pty, 60, 100);
+        repaint(&mut pty, 140, 100);
         pty.read_for(Duration::from_millis(300));
         let before = pty.raw().len();
         pty.send(b"\x1b[200~:::\r.info\r:::\x1b[201~").unwrap();
@@ -4627,7 +4627,7 @@ mod binary {
         let submitted = pty.raw().len();
         pty.send(b"\r").unwrap();
         let since = pty
-            .wait_for_after("log_path", submitted, PTY_DEADLINE)
+            .wait_for_after(INFO_LAST_ROW, submitted, PTY_DEADLINE)
             .expect("the fenced `.info` did not run as a command");
         assert!(
             since.contains("config_dir") && since.contains("dry_run"),
@@ -4733,7 +4733,7 @@ mod binary {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", re_entered, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, re_entered, PTY_DEADLINE)
             .expect("keys were not handled after the `.skill` editor returned");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5215,7 +5215,7 @@ mod binary {
         assert_eq!(fake.served(), 2, "{transcript}");
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for("log_path", PTY_DEADLINE)
+        pty.wait_for(INFO_LAST_ROW, PTY_DEADLINE)
             .expect("keys were not handled after Esc on the clipped modal");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5273,7 +5273,7 @@ mod binary {
         );
 
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", re_entered, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, re_entered, PTY_DEADLINE)
             .expect("keys were not handled after the role editor returned");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5328,7 +5328,7 @@ mod binary {
         pty.wait_for_after("Type a prompt", re_entered, PTY_DEADLINE)
             .expect("the composer was not repainted after the session editor returned");
         pty.send(b".info\r").unwrap();
-        pty.wait_for_after("log_path", re_entered, PTY_DEADLINE)
+        pty.wait_for_after(INFO_LAST_ROW, re_entered, PTY_DEADLINE)
             .expect("keys were not handled after the session editor returned");
         pty.send(b"\x04").unwrap();
         let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE).unwrap();
@@ -5514,7 +5514,7 @@ mod binary {
         pty.send(b".info\r").unwrap();
         wait_for_painted_after(
             &mut pty,
-            "log_path",
+            INFO_LAST_ROW,
             after,
             "keys were not handled after the prompt",
         );
@@ -5544,7 +5544,7 @@ mod binary {
         pty.send(b".info\r").unwrap();
         wait_for_painted_after(
             &mut pty,
-            "log_path",
+            INFO_LAST_ROW,
             after,
             "keys were not handled after the shell line",
         );
@@ -5607,11 +5607,11 @@ mod binary {
             let mut pty = spawn_tui(&dir, &[]);
 
             pty.wait_for("no session", PTY_DEADLINE).unwrap();
-            pty.resize(80, 100).unwrap();
+            pty.resize(140, 100).unwrap();
             pty.read_for(Duration::from_millis(300));
             let info_at = pty.raw().len();
             pty.send(b".info\r").unwrap();
-            pty.wait_for_after("log_path", info_at, PTY_DEADLINE)
+            pty.wait_for_after(INFO_LAST_ROW, info_at, PTY_DEADLINE)
                 .unwrap_or_else(|e| {
                     panic!("round {round}: the `.info` table never appeared: {e:?}")
                 });

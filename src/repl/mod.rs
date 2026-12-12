@@ -1,31 +1,44 @@
 mod completer;
 mod highlighter;
+pub(crate) mod idle;
+pub(crate) mod mesh;
+#[cfg(test)]
+pub(crate) mod mesh_share_vectors;
 mod placeholder_edit;
+mod printer;
 mod prompt;
 pub(crate) mod replay;
 
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
+use self::idle::IdleDriver;
 use self::placeholder_edit::{PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot};
 pub(crate) use self::placeholder_edit::{
     placeholder_ending_at, placeholder_starting_at, recorded_placeholder_indices,
     strip_recorded_placeholders,
 };
+#[cfg(not(test))]
+use self::printer::PromptPrinter;
+#[cfg(test)]
+pub(crate) use self::printer::{PROMPT_PRINTER_CAPACITY, PromptPrinter};
 use self::prompt::ReplPrompt;
 
 use crate::client::native_format::with_native_format_fallback;
 use crate::client::{
-    Client, Message, MessageRole, Model, call_chat_completions, call_chat_completions_streaming,
-    call_chat_completions_streaming_quiet, init_client, oauth,
+    Client, Message, MessageRole, Model, ProviderRefusal, call_chat_completions,
+    call_chat_completions_streaming, call_chat_completions_streaming_quiet, init_client, oauth,
+    refusal_category_label,
 };
 use crate::config::add_client::{
     AddClientDispatch, SANDBOX_REFUSAL, add_client_dispatch, add_client_interactive,
     added_client_message,
 };
+use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::{
-    AgentVariables, AppConfig, AssertState, CommandPrefix, Input, LastMessage, MacroState,
-    RequestContext, SessionScope, StateFlags, flatten_prompt_messages, macro_execute,
+    AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
+    MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
+    flatten_prompt_messages, install_live_prefix, macro_execute, publish_mesh_snapshot,
     resolve_prompt_args, sanitize_display_text, vision_unsupported_message,
 };
 use crate::config::{AssetCategory, paths};
@@ -33,8 +46,11 @@ use crate::events::Origin;
 use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
+use crate::mesh::events::MeshHookSink;
+use crate::mesh::notify::NotificationSink;
+use crate::mesh::snapshot::TurnState;
 use crate::prompt::PromptAction;
-use crate::render::render_error;
+use crate::render::{MeshVerbError, render_command_error, render_error};
 use crate::supervisor::Supervisor;
 use crate::turn::driver::{
     PreflightError, autoname_with_notice, emit_pause_banner, reset_continuation,
@@ -111,6 +127,7 @@ pub(crate) const SET_USAGE: &str = "Usage: .set <key> <value>...";
 /// already shows the session's history.
 pub(crate) const TUI_REDRAW_SESSION_NOTE: &str = "The transcript already shows this session's history: scroll up, or press Ctrl+T for the transcript view.";
 pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
+const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
 
 /// Brackets one user-visible turn at an outer boundary (`ask`,
 /// `start_directive`, `shell_execute`): `enter` fires `turn.started`, and
@@ -182,10 +199,15 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 68]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
+        ReplCommand::new(
+            ".cost",
+            "Show cost: this session, its children, per model",
+            AssertState::pass(),
+        ),
         ReplCommand::new(
             ".info tools",
             "Show the list of enabled tools to be passed to the LLM",
@@ -198,7 +220,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 68]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".authenticate",
-            "Authenticate the current model client via OAuth (if configured)",
+            "Authenticate a client via OAuth: the current model's, or the one named",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -214,6 +236,66 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 68]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mcp disable",
             "Disable a single MCP server in the current context",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh",
+            "List the mesh commands by group",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh on",
+            "Join the mesh for this session only; config.yaml is not changed",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh off",
+            "Leave the mesh and drop the mesh__* tools",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh status",
+            "Show your session's status card or set its objective",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh session",
+            "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh help",
+            "List the mesh commands by group",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh people",
+            "See the users and sessions you have heard from, and what one session is doing",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh access",
+            "Decide whom you trust, block or forget, and answer requests to be trusted",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh messaging",
+            "Send to people's sessions, read your inbox and follow up on what you asked",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh envoy",
+            "Shape what your envoy tells other sessions and handle what it escalates to you",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh files",
+            "Share files, decide requests for them and fetch other sessions' files",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh config",
+            "Show your mesh settings and replace your mesh key",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -508,25 +590,62 @@ pub struct Repl {
     editor: Reedline,
     prompt: ReplPrompt,
     abort_signal: AbortSignal,
+    idle: Option<IdleDriver>,
+    digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
+    envoy: Arc<EnvoyRunner>,
+    mesh_hooks: Arc<MeshHookBridge>,
     macro_names: MacroNames,
 }
 
 impl Repl {
     pub fn init(ctx: RequestContext) -> Result<Self> {
         let app = Arc::clone(&ctx.app.config);
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        let command_prefix = ctx.app.mesh.command_prefix().clone();
+        install_live_prefix(&command_prefix);
+        let printer = Arc::new(PromptPrinter::new(command_prefix));
+        ctx.app
+            .mesh
+            .set_notifier(Arc::clone(&printer) as Arc<dyn NotificationSink>);
+        let mesh_hooks = MeshHookBridge::new(Arc::clone(&ctx.app));
+        ctx.app
+            .mesh
+            .set_hook_sink(Arc::clone(&mesh_hooks) as Arc<dyn MeshHookSink>);
+        let digest = Arc::new(parking_lot::Mutex::new(MeshDigestDriver::new()));
+        ctx.app
+            .mesh
+            .set_digest_hook(Arc::clone(&digest) as Arc<dyn MeshDigestHook>);
+        let app_state = Arc::clone(&ctx.app);
         let ctx = Arc::new(RwLock::new(ctx));
         let macro_names = MacroNames::default();
-        let editor = Self::create_editor(Arc::clone(&ctx), app.as_ref(), macro_names.clone())?;
+        let editor = Self::create_editor(
+            Arc::clone(&ctx),
+            app.as_ref(),
+            &printer,
+            macro_names.clone(),
+        )?;
         let prompt = ReplPrompt::new(Arc::clone(&ctx));
         let abort_signal = create_abort_signal();
+        // Last, so a failed editor set-up leaves no loop task behind.
+        let idle = IdleDriver::start(Arc::clone(&ctx), Arc::clone(&app_state));
+        let envoy = EnvoyRunner::start(app_state);
+        envoy.attach();
 
         Ok(Self {
             ctx,
             editor,
             prompt,
             abort_signal,
+            idle: Some(idle),
+            digest,
+            envoy,
+            mesh_hooks,
             macro_names,
         })
+    }
+
+    fn command_prefix(&self) -> CommandPrefix {
+        self.ctx.read().app.mesh.command_prefix().load()
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -556,7 +675,10 @@ impl Repl {
             };
             if !compressed.is_empty() || !active.is_empty() {
                 let app = Arc::clone(&self.ctx.read().app.config);
-                replay::render(app.as_ref(), &compressed, &active)?;
+                // Replaying history is best-effort: a render failure must not skip shutdown.
+                if let Err(err) = replay::render(app.as_ref(), &compressed, &active) {
+                    render_error(err);
+                }
                 let last_msgs: &[Message] = if !active.is_empty() {
                     &active
                 } else {
@@ -589,6 +711,30 @@ impl Repl {
         // OSC 11 / DA1 responses) so they don't get injected into the prompt.
         drain_stale_tty_input();
 
+        if mesh::autostart_wanted(&self.ctx.read()) {
+            // The digest is observed and refreshed at turn boundaries and progress points
+            // only, so the brief is assembled at the first one, exactly as after a
+            // `.mesh on` typed in a turn.
+            let result = {
+                let mut ctx = self.ctx.write();
+                publish_mesh_snapshot(&ctx, TurnState::working_now());
+                let result = mesh::autostart(&mut ctx).await;
+                self.envoy.refresh(&ctx.app);
+                self.mesh_hooks.refresh(&ctx.app);
+                publish_mesh_snapshot(&ctx, TurnState::idle_now());
+                result
+            };
+            if let Err(err) = result {
+                render_command_error(MeshVerbError::wrap(err), self.command_prefix());
+                println!()
+            }
+        }
+
+        // Without a seed the first turn's progress points would find no boundary
+        // fingerprint and skip the digest. No delegate is parked between turns, so this
+        // is the session the first turn starts in.
+        self.digest.lock().observe_session(&self.ctx.read());
+
         emit_pause_banner(&self.ctx.read());
 
         loop {
@@ -604,8 +750,20 @@ impl Repl {
                     self.abort_signal.reset();
                     let result = {
                         let mut ctx = self.ctx.write();
-                        run_repl_command(&mut ctx, self.abort_signal.clone(), &line).await
+                        publish_mesh_snapshot(&ctx, TurnState::working_now());
+                        let result =
+                            run_repl_command(&mut ctx, self.abort_signal.clone(), &line).await;
+                        self.envoy.refresh(&ctx.app);
+                        self.mesh_hooks.refresh(&ctx.app);
+                        self.digest.lock().observe_session(&ctx);
+                        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+                        result
                     };
+                    // An exiting turn, or one Ctrl-D cut short, spawns nothing: shutdown
+                    // below would only abort it.
+                    if !matches!(result, Ok(true)) && !self.abort_signal.aborted_ctrld() {
+                        self.digest.lock().maybe_refresh(&self.ctx);
+                    }
                     match result {
                         Ok(exit) => {
                             if exit {
@@ -618,7 +776,7 @@ impl Repl {
                             }
                         }
                         Err(err) => {
-                            render_error(err);
+                            render_turn_error(err, self.command_prefix());
                             println!()
                         }
                     }
@@ -678,6 +836,25 @@ impl Repl {
             }
         }
 
+        // Notifier first: lines from children and the envoy winding down under `stop`
+        // then reach stderr instead of a printer the loop above no longer drains.
+        self.ctx.read().app.mesh.clear_notifier();
+        self.ctx.read().app.mesh.clear_digest_hook();
+        let digest_shutdown = self.digest.lock().shutdown();
+        digest_shutdown.await;
+        if let Some(idle) = self.idle.take() {
+            idle.stop().await;
+        }
+        self.envoy.stop().await;
+        // Cloned so the context guard is not held across the await.
+        let mesh = Arc::clone(&self.ctx.read().app.mesh);
+        if let Err(err) = mesh.stop().await {
+            render_command_error(MeshVerbError::wrap(err), self.command_prefix());
+        }
+        // After the node's own `mesh.stopped`, so nothing left in the slot can run hooks
+        // against a session on its way out.
+        mesh.clear_hook_sink();
+
         {
             // Holding the context guard across the wait follows the turn loop,
             // which holds the write guard across run_repl_command; the
@@ -697,6 +874,7 @@ impl Repl {
     fn create_editor(
         ctx: Arc<RwLock<RequestContext>>,
         app: &AppConfig,
+        printer: &PromptPrinter,
         macro_names: MacroNames,
     ) -> Result<Reedline> {
         let completer = ReplCompleter::new(Arc::clone(&ctx));
@@ -716,6 +894,7 @@ impl Repl {
             .with_menu(menu)
             .with_edit_mode(edit_mode)
             .with_cursor_config(cursor_config)
+            .with_external_printer(printer.attach())
             .with_quick_completions(true)
             .with_partial_completions(true)
             .use_bracketed_paste(true)
@@ -800,6 +979,26 @@ impl Repl {
     }
 }
 
+#[cfg(test)]
+mod exit_stop_error_tests {
+    /// The node's stop on the way out is a `.mesh` error like autostart's: its hints
+    /// follow the prefix the human typed in.
+    #[test]
+    fn the_exit_time_stop_error_renders_as_a_mesh_verb_error() {
+        let strip = |s: &str| s.split_whitespace().collect::<String>();
+        let source = strip(include_str!("mod.rs"));
+        let surfaced = strip(
+            &[
+                "if let Err(err) = mesh.",
+                "stop().await { render_command_",
+                "error(MeshVerbError::wrap(err), self.command_prefix()); }",
+            ]
+            .concat(),
+        );
+        assert_eq!(source.matches(&surfaced).count(), 1);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ReplCommand {
     name: &'static str,
@@ -858,7 +1057,9 @@ pub async fn run_repl_command_with_prefix(
     line: &str,
     prefix: CommandPrefix,
 ) -> Result<bool> {
-    let result = dispatch_repl_line(ctx, abort_signal, line, prefix).await;
+    // Boxed: the dispatch future is large, and a macro step re-enters this
+    // function, so keeping it inline stacks one copy per nesting level.
+    let result = Box::pin(dispatch_repl_line(ctx, abort_signal, line, prefix)).await;
     // Placeholders belong to the line just submitted; a later line that
     // types `[Image #1]` must not pick up a stale image.
     ctx.pasted_images.clear();
@@ -893,6 +1094,7 @@ async fn dispatch_repl_line(
                 let info = info_output(ctx, args).await?;
                 print!("{info}");
             }
+            ".cost" => print!("{}", ctx.cost_report()),
             ".model" => match args {
                 Some(name) => {
                     let app = Arc::clone(&ctx.app.config);
@@ -904,18 +1106,27 @@ async fn dispatch_repl_line(
                 ),
             },
             ".authenticate" => {
-                let current_model = ctx.current_model().clone();
-                let app = Arc::clone(&ctx.app.config);
-                let client = init_client(&app, current_model)?;
-                if !client.supports_oauth() {
-                    bail!(
-                        "Client '{}' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)",
-                        client.name()
-                    );
+                let mut words = args.unwrap_or_default().split_whitespace();
+                let named = words.next();
+                if words.next().is_some() {
+                    bail!("{}", ctx.render_hints(AUTHENTICATE_USAGE));
                 }
                 let clients = ctx.app.config.clients.clone();
-                let (client_name, provider) =
-                    resolve_oauth_client(Some(client.name()), &clients, ctx.prompter.as_ref())?;
+                let (client_name, provider) = match named {
+                    Some(name) => resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?,
+                    None => {
+                        let current_model = ctx.current_model().clone();
+                        let app = Arc::clone(&ctx.app.config);
+                        let client = init_client(&app, current_model)?;
+                        if !client.supports_oauth() {
+                            bail!(
+                                "Client '{}' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)",
+                                client.name()
+                            );
+                        }
+                        resolve_oauth_client(Some(client.name()), &clients, ctx.prompter.as_ref())?
+                    }
+                };
                 oauth::run_oauth_flow(
                     &*provider,
                     &client_name,
@@ -1157,6 +1368,9 @@ async fn dispatch_repl_line(
                     let (compressed, active) = replay::snapshot(session);
                     replay::render(app.as_ref(), &compressed, &active)?;
                 }
+                // Entering a session is the other moment `mesh.enabled: true` joins; the
+                // notice lands after the replay.
+                mesh::after_session_entered(ctx).await;
                 emit_pause_banner(ctx);
             }
             ".install" => match parse_repl_install(args) {
@@ -1247,6 +1461,11 @@ async fn dispatch_repl_line(
                     if let Some(session) = &ctx.session {
                         let (compressed, active) = replay::snapshot(session);
                         replay::render(app.as_ref(), &compressed, &active)?;
+                    }
+                    // `use_agent` refuses a held session, so a session here was entered by
+                    // it (named here or the agent's default) and joins like a `.session`.
+                    mesh::after_session_entered(ctx).await;
+                    if ctx.session.is_some() {
                         emit_pause_banner(ctx);
                     }
                 }
@@ -1286,7 +1505,23 @@ async fn dispatch_repl_line(
                 }
             },
             ".fork" => {
-                ctx.fork_session(args)?;
+                // The session switch comes last and cannot fail, so a refused rekey never
+                // leaves the context in the fork while the node still serves the original.
+                let pending = ctx.prepare_fork(args)?;
+                match ctx.app.mesh.rekey(pending.rekey.clone()).await {
+                    Ok(()) => {
+                        let forked = ctx.commit_fork(pending);
+                        ctx.app.mesh.rename_session(&forked.to);
+                        println!("Forked '{}' into '{}'", forked.from, forked.to);
+                    }
+                    Err(err) => {
+                        let (from, to) = (pending.from.clone(), pending.to.clone());
+                        ctx.abandon_fork(pending);
+                        return Err(err.context(format!(
+                            "Could not fork '{from}' into '{to}': the mesh node could not be re-keyed onto the fork, so you are still in '{from}' and the node still serves it; the fork file was removed"
+                        )));
+                    }
+                }
             }
             ".save" => match split_first_arg(args) {
                 Some(("role", name)) => {
@@ -1440,9 +1675,7 @@ async fn dispatch_repl_line(
                     let policy = ctx.macro_policy();
                     match policy.find(name).map(|row| &row.state) {
                         Some(state) if state.is_invocable() => {
-                            // macro_execute recurses back into run_repl_command; boxing here
-                            // keeps its future out of this already-huge state machine.
-                            Box::pin(macro_execute(ctx, name, extra, abort_signal.clone())).await?;
+                            run_macro_from_prompt(ctx, name, extra, abort_signal.clone()).await?;
                         }
                         Some(MacroState::DisabledRuntime) => bail!(
                             r#"Macro '{name}' is disabled. Re-enable it with "{} {name}""#,
@@ -1460,7 +1693,7 @@ async fn dispatch_repl_line(
                                 let app = Arc::clone(&ctx.app.config);
                                 ctx.new_macro(app.as_ref(), name)?;
                             } else {
-                                Box::pin(macro_execute(ctx, name, extra, abort_signal.clone()))
+                                run_macro_from_prompt(ctx, name, extra, abort_signal.clone())
                                     .await?;
                             }
                         }
@@ -1705,6 +1938,10 @@ async fn dispatch_repl_line(
                         .await?;
                 }
                 Some("session") => {
+                    // The node's instance id belongs to the session being exited; the
+                    // session goes even when the node refuses to stop, and that refusal
+                    // is reported once the exit is done.
+                    let left = mesh::before_session_left(ctx).await;
                     // With nothing to settle this is a no-op, not a sweep of
                     // every job and agent the user left running.
                     if ctx.session.is_some() || ctx.child_session_root.is_some() {
@@ -1718,11 +1955,15 @@ async fn dispatch_repl_line(
                     let app = Arc::clone(&ctx.app.config);
                     ctx.bootstrap_tools(app.as_ref(), true, abort_signal.clone())
                         .await?;
+                    left?;
                 }
                 Some("rag") => {
                     ctx.exit_rag()?;
                 }
                 Some("agent") => {
+                    // The agent's session, when it holds one, goes with the agent, so the
+                    // mesh is left first exactly as on `.exit session`.
+                    let left = mesh::before_session_left(ctx).await;
                     // `exit_agent` settles the session's child directory
                     // before it tears the agent's children down.
                     if ctx.session.is_some() || ctx.child_session_root.is_some() {
@@ -1732,6 +1973,7 @@ async fn dispatch_repl_line(
                     ctx.exit_agent(app.as_ref())?;
                     ctx.bootstrap_tools(app.as_ref(), true, abort_signal.clone())
                         .await?;
+                    left?;
                 }
                 Some(_) => unknown_command(ctx)?,
                 None => {
@@ -1800,6 +2042,14 @@ async fn dispatch_repl_line(
                     )
                 }
             },
+            ".mesh" => {
+                if ctx.macro_flag {
+                    bail!("Cannot perform this operation because you are in a macro")
+                }
+                mesh::run(ctx, abort_signal.clone(), args)
+                    .await
+                    .map_err(MeshVerbError::wrap)?;
+            }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
                 _ => println!("{}", ctx.render_hints("Usage: .client add")),
@@ -1809,7 +2059,7 @@ async fn dispatch_repl_line(
                 let policy = ctx.macro_policy();
                 match policy.find(name).map(|row| &row.state) {
                     Some(MacroState::Enabled) => {
-                        Box::pin(macro_execute(ctx, name, args, abort_signal.clone())).await?;
+                        run_macro_from_prompt(ctx, name, args, abort_signal.clone()).await?;
                     }
                     Some(MacroState::DisabledRuntime) => bail!(
                         r#"Macro '{name}' is disabled. Re-enable it with "{} {name}""#,
@@ -1953,6 +2203,28 @@ async fn ask(
     ask_with_branch(ctx, abort_signal, input, with_embeddings, None).await
 }
 
+pub(crate) fn provider_refusal(err: &anyhow::Error) -> Option<&ProviderRefusal> {
+    err.chain()
+        .find_map(|c| c.downcast_ref::<ProviderRefusal>())
+}
+
+/// A turn the provider refused shows one plain line instead of the error chain.
+fn render_turn_error(err: anyhow::Error, prefix: CommandPrefix) {
+    match provider_refusal_line(&err) {
+        Some(line) => eprintln!("{}", prefix.render_hints(&line)),
+        None => render_command_error(err, prefix),
+    }
+}
+
+fn provider_refusal_line(err: &anyhow::Error) -> Option<String> {
+    provider_refusal(err).map(|refusal| {
+        format!(
+            "The model declined to answer (provider refusal: {}). Rephrase the request or switch with .model <name>.",
+            refusal_category_label(refusal.category.as_deref())
+        )
+    })
+}
+
 /// `forced` bypasses the route classifier on a graph agent with a session
 /// block; `None` lets the classifier decide.
 async fn ask_with_branch(
@@ -2066,6 +2338,25 @@ pub(crate) fn latch_prompt_interrupt(
     }
     supervisor.cancel_recursive();
     had_active_tasks
+}
+
+/// A macro run from the prompt (`.macro <name>`, or the macro's own name as a command).
+/// Its steps run under the macro flag, so a `.session` or `.agent` step does not join
+/// by itself; once the macro is done and the flag is back to the REPL's, a session it
+/// left entered joins by the usual gate. The one-shot `--macro` run reaches
+/// `macro_execute` from main.rs, never through here, so it keeps never joining. A
+/// failed step still joins the session the earlier steps entered, and is then reported.
+async fn run_macro_from_prompt(
+    ctx: &mut RequestContext,
+    name: &str,
+    args: Option<&str>,
+    abort_signal: AbortSignal,
+) -> Result<()> {
+    // macro_execute recurses back into run_repl_command; boxing here keeps its future
+    // out of that already-huge state machine.
+    let result = Box::pin(macro_execute(ctx, name, args, abort_signal)).await;
+    mesh::after_session_entered(ctx).await;
+    result
 }
 
 pub(crate) fn unknown_command(ctx: &RequestContext) -> Result<()> {
@@ -2227,18 +2518,20 @@ fn parse_repl_uninstall(args: Option<&str>) -> ReplUninstallDispatch {
 }
 
 fn repl_save_session_help() -> String {
-    r#"Save the current session to a file.
+    format!(
+        r#"Save the current session to a file.
 
 Usage:
   .save session [name] [--workspace|--global]
 
 Flags:
-  --workspace   Save under .coyote/ in the current workspace
+  --workspace   Save under {}/ in the current workspace
   --global      Save under the global config dir
 
 Without a flag the session is re-saved wherever it currently lives; a brand-new
-session lives in the global scope. Re-homing a session never deletes the old file."#
-        .to_string()
+session lives in the global scope. Re-homing a session never deletes the old file."#,
+        paths::workspace_config_dir_name()
+    )
 }
 
 #[derive(Debug, PartialEq)]
@@ -2357,6 +2650,13 @@ pub(crate) fn unfence(line: &str) -> &str {
         Ok(Some(captures)) => captures.get(1).map_or(line, |text| text.as_str()),
         _ => line,
     }
+}
+
+/// The command token the REPL would dispatch on for `line`, after
+/// unwrapping a `:::` multiline fence; `None` when the line is not a
+/// command.
+pub(crate) fn command_head(line: &str, prefix: CommandPrefix) -> Option<Cow<'_, str>> {
+    parse_command(unfence(line), prefix).map(|(cmd, _)| cmd)
 }
 
 /// Whether a submitted line, fence stripped, is a command rather than a
@@ -3207,7 +3507,11 @@ mod tests {
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::graph::route::ROUTE_ROLE_NAME;
     use crate::hooks::{HookDef, HooksMap, test_sink};
+    use crate::mesh::test_support::TempDir;
+    #[cfg(unix)]
+    use crate::mesh::test_support::started_runtime;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
+    use crate::testing::EnvVarGuard;
     use crate::turn::driver::{
         auto_compress_session, compress_for_error_retry, compression_failure_notice,
         dim_notice_color, interrupted_turn_notice, maybe_auto_compress, pause_banner_text,
@@ -3217,6 +3521,7 @@ mod tests {
         cancel_sessionless_turn_tasks, interruptible_step, sessionless_still_running_notice,
         turn_notice_sink,
     };
+    use crate::utils::get_env_name;
     use anyhow::anyhow;
     use serde_json::json;
     use serial_test::serial;
@@ -3507,14 +3812,15 @@ mod tests {
 
     fn unique(prefix: &str) -> String {
         // The clock alone repeats across parallel tests where it only has
-        // microsecond resolution, as on macOS.
+        // microsecond resolution, as on macOS, and the counter restarts in
+        // every process nextest starts, so the pid goes in too.
         static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let count = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        format!("{prefix}_{nanos}_{count}")
+        format!("{prefix}_{nanos}_{}_{count}", std::process::id())
     }
 
     /// A graph agent whose end node echoes `initial_prompt`.
@@ -3550,6 +3856,10 @@ mod tests {
         let mut app = (*ctx.app).clone();
         app.config = Arc::new(config);
         ctx.app = Arc::new(app);
+        ctx.app
+            .mesh
+            .command_prefix()
+            .store(ctx.app.config.command_prefix);
     }
 
     /// Engages the graph agent `name` on `ctx` with a session whose model
@@ -3804,6 +4114,225 @@ local_hello() {\n\
             .skip_while(|m| m.role.is_system())
             .map(|m| (m.role, m.content.to_text()))
             .collect()
+    }
+
+    mod progress_turn_tests {
+        use super::*;
+        use crate::config::mesh_config::{MeshBrief, MeshConfig};
+        use crate::config::mesh_digest::MeshDigestHook;
+        use crate::function::eval_tool_calls;
+        use crate::mesh::card::{CardSource, StatusHandler, build_card};
+        use crate::mesh::snapshot::MeshSnapshot;
+        use crate::mesh::{MESH_PROGRESS_MIN_INTERVAL, MeshSlot};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant, SystemTime};
+
+        const BATCHES: usize = 3;
+
+        /// What a peer could read right after a batch: the published snapshot and the
+        /// card's age for it.
+        type Published = Arc<parking_lot::Mutex<Vec<(Arc<MeshSnapshot>, Option<u64>)>>>;
+
+        /// The real digest driver behind the slot's hook, held at one instant so every
+        /// progress point of the turn falls inside one digest interval, with a model that
+        /// only counts its calls.
+        struct FrozenClockDigest {
+            driver: parking_lot::Mutex<MeshDigestDriver>,
+            now: Instant,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl MeshDigestHook for FrozenClockDigest {
+            fn on_progress(&self, ctx: &RequestContext) {
+                let calls = Arc::clone(&self.calls);
+                self.driver
+                    .lock()
+                    .maybe_refresh_in_turn(ctx, self.now, move |_input| {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        async {
+                            Ok(crate::config::ChatText::text_only(
+                                "- Working on the widget",
+                            ))
+                        }
+                    });
+            }
+        }
+
+        /// A root context with the mesh brief on `auto`, the todo tools, and one earlier
+        /// exchange: too little transcript for growth alone to start a digest.
+        fn digesting_ctx() -> RequestContext {
+            let app = AppState {
+                config: Arc::new(AppConfig {
+                    auto_continue: true,
+                    max_auto_continues: 0,
+                    mesh: MeshConfig {
+                        enabled: true,
+                        brief: MeshBrief::Auto,
+                        ..MeshConfig::default()
+                    },
+                    ..AppConfig::default()
+                }),
+                mesh: Arc::new(MeshSlot::without_node_gate()),
+                ..AppState::test_default()
+            };
+            let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+            ctx.tool_scope.functions.append_todo_functions();
+            ctx.session = Some(Session::default());
+            let input = Input::from_str(&ctx, "start the widget", None).unwrap();
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "on it")
+                .unwrap();
+            ctx
+        }
+
+        /// Runs `BATCHES` tool batches of one `todo__add` each through the real
+        /// `eval_tool_calls`, then answers. The progress clock is moved past the interval
+        /// before each batch, as in a turn whose batches are 5 s apart.
+        fn todo_batches(
+            published: Published,
+        ) -> impl for<'a> FnMut(
+            &'a Input,
+            &'a mut RequestContext,
+            AbortSignal,
+        ) -> CompletionFuture<'a>
+        + Send {
+            let mut batch = 0;
+            completion_runner(move |_input, ctx, _abort| {
+                batch += 1;
+                let n = batch;
+                let published = Arc::clone(&published);
+                boxed_completion(async move {
+                    if n > BATCHES {
+                        return Ok(("done".to_string(), vec![]));
+                    }
+                    ctx.app
+                        .mesh
+                        .rewind_progress_clock_for_tests(MESH_PROGRESS_MIN_INTERVAL);
+                    let call = ToolCall::new(
+                        "todo__add".into(),
+                        json!({ "task": format!("step-{n}") }),
+                        Some(format!("call-{n}")),
+                    );
+                    let results = eval_tool_calls(ctx, vec![call]).await?;
+                    let snapshot = ctx.app.mesh.snapshot().expect("a snapshot is published");
+                    let card = build_card(
+                        Some(&snapshot),
+                        None,
+                        None,
+                        None,
+                        None,
+                        &[],
+                        SystemTime::now(),
+                    );
+                    published.lock().push((snapshot, card.snapshot_age_secs));
+                    Ok((String::new(), results))
+                })
+            })
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn three_tool_batches_publish_three_snapshots_and_digest_once() {
+            let _guard = crate::testing::TestConfigDirGuard::new("repl");
+            let mut ctx = digesting_ctx();
+            let digest = Arc::new(FrozenClockDigest {
+                driver: parking_lot::Mutex::new(MeshDigestDriver::without_node_gate()),
+                now: Instant::now(),
+                calls: Arc::default(),
+            });
+            ctx.app
+                .mesh
+                .set_digest_hook(Arc::clone(&digest) as Arc<dyn MeshDigestHook>);
+            // The same seed `Repl::run` makes before its first turn, so this first turn
+            // has no boundary of its own behind it; in-turn points never fence.
+            digest.driver.lock().observe_session(&ctx);
+            publish_mesh_snapshot(&ctx, TurnState::working_now());
+            let boundary = ctx.app.mesh.snapshot().unwrap();
+            let published: Published = Arc::default();
+            let mut runner = todo_batches(Arc::clone(&published));
+
+            turn(&mut ctx, "build the widget", None, &mut runner)
+                .await
+                .unwrap();
+
+            let published = published.lock().clone();
+            assert_eq!(published.len(), BATCHES);
+            let mut previous = boundary;
+            for (n, (snapshot, age)) in published.into_iter().enumerate() {
+                assert!(!Arc::ptr_eq(&snapshot, &previous), "batch {n} published");
+                assert_eq!(
+                    snapshot.todo.todos.len(),
+                    n + 1,
+                    "batch {n} moved the todo count"
+                );
+                assert!(snapshot.captured_at > previous.captured_at);
+                assert!(
+                    age.is_some_and(|age| age <= 1),
+                    "batch {n} card age {age:?}"
+                );
+                previous = snapshot;
+            }
+
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while ctx.app.mesh.digest().is_none() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the todo change regenerated the digest in the turn");
+            assert_eq!(
+                digest.calls.load(Ordering::SeqCst),
+                1,
+                "the later batches fell inside the digest interval"
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_top_level_agents_status_card_shows_its_todo_progress_mid_run() {
+            let _guard = crate::testing::TestConfigDirGuard::new("repl");
+            let name = unique("repl_progress_agent");
+            write_chat_agent(
+                &name,
+                "instructions: Track the work.\nauto_continue: true\n",
+            );
+            let app = AppState {
+                mesh: Arc::new(MeshSlot::without_node_gate()),
+                ..AppState::test_default()
+            };
+            let ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+            let mut ctx = engage_graph_agent(ctx, &name).await;
+            ctx.tool_scope.functions.append_todo_functions();
+            assert!(ctx.agent.is_some());
+            assert!(
+                ctx.owns_mesh_session(),
+                "use_agent leaves a top-level agent at depth 0 with no agent id"
+            );
+            publish_mesh_snapshot(&ctx, TurnState::working_now());
+            let source: Arc<dyn CardSource> = ctx.app.mesh.clone();
+            let status = StatusHandler::new(Arc::downgrade(&source));
+
+            let batches = [
+                ("todo__add", json!({ "task": "draft" }), (0, 1)),
+                ("todo__add", json!({ "task": "ship" }), (0, 2)),
+                ("todo__done", json!({ "id": 1 }), (1, 2)),
+            ];
+            for (n, (tool, args, expected)) in batches.into_iter().enumerate() {
+                ctx.app
+                    .mesh
+                    .rewind_progress_clock_for_tests(MESH_PROGRESS_MIN_INTERVAL);
+                let call = ToolCall::new(tool.into(), args, Some(format!("call-{n}")));
+                eval_tool_calls(&mut ctx, vec![call]).await.unwrap();
+
+                let todo = status
+                    .card(SystemTime::now())
+                    .todo
+                    .expect("the card shows the todo list");
+                assert_eq!((todo.done, todo.total), expected, "after batch {n}");
+            }
+        }
     }
 
     #[test]
@@ -4337,6 +4866,27 @@ local_hello() {\n\
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.auto_continue_paused(), None);
             assert_eq!(session.last_run().unwrap().prompt, "hello");
+        });
+    }
+
+    /// A `.mesh` line typed under a graph agent with a session block is a
+    /// command: it is parsed off the line before the prompt path, so it never
+    /// reaches the run|chat classifier and records no run.
+    #[test]
+    #[serial]
+    fn mesh_command_under_a_session_block_graph_agent_is_dispatched_not_classified() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let name = unique("repl_mesh_cmd_block");
+        write_graph_agent(&name, SESSION_BLOCK);
+        run_async(async {
+            let mut ctx = engage_graph_agent(repl_ctx(), &name).await;
+
+            repl_command(&mut ctx, ".mesh config show").await.unwrap();
+
+            assert_eq!(ctx.last_graph_branch, None);
+            let session = ctx.session.as_ref().unwrap();
+            assert!(session.last_run().is_none());
+            assert!(session.messages().is_empty());
         });
     }
 
@@ -4889,6 +5439,121 @@ local_hello() {\n\
         assert_eq!(source.to_string(), "root cause");
     }
 
+    mod provider_refusal_tests {
+        use super::*;
+
+        fn refused() -> anyhow::Error {
+            anyhow::Error::new(ProviderRefusal {
+                category: Some("cyber".into()),
+                explanation: Some("looks like an attack".into()),
+            })
+            .context("Failed to call chat-completions api")
+        }
+
+        #[test]
+        #[serial]
+        fn a_refused_turn_renders_one_line_and_leaves_the_session_alone() {
+            let _guard = crate::testing::TestConfigDirGuard::new("repl");
+            run_async(async {
+                let mut ctx = repl_ctx();
+                ctx.session = Some(Session::default());
+                let mut answered = completion_runner(|input, ctx, _abort| {
+                    ctx.before_chat_completion(input).unwrap();
+                    boxed_completion(async { Ok(("first reply".to_string(), vec![])) })
+                });
+                turn(&mut ctx, "hello", None, &mut answered).await.unwrap();
+                let recorded = exchange(&ctx);
+                let tokens_before = ctx.session.as_ref().unwrap().tokens();
+                // Runs the before-hook the real runner runs, so the refused input
+                // is the last message when the error comes back.
+                let mut runner = completion_runner(|input, ctx, _abort| {
+                    ctx.before_chat_completion(input).unwrap();
+                    boxed_completion(async { Err(refused()) })
+                });
+
+                let err = turn(&mut ctx, "scan this host", None, &mut runner)
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(
+                    provider_refusal_line(&err).as_deref(),
+                    Some(
+                        "The model declined to answer (provider refusal: cyber). Rephrase the request or switch with .model <name>."
+                    )
+                );
+                assert!(
+                    ctx.last_message
+                        .as_ref()
+                        .is_none_or(|last| !last.continuous),
+                    "a refused input is not offered to .regenerate"
+                );
+                let regenerate = run_repl_command(&mut ctx, create_abort_signal(), ".regenerate")
+                    .await
+                    .unwrap_err();
+                assert_eq!(
+                    format!("{regenerate:#}"),
+                    "Unable to regenerate the response"
+                );
+                assert_eq!(exchange(&ctx), recorded);
+                let session = ctx.session.as_ref().unwrap();
+                assert_eq!(session.tokens(), tokens_before);
+            });
+        }
+
+        #[test]
+        #[serial]
+        fn a_refusal_after_a_tool_round_keeps_the_round() {
+            let _guard = crate::testing::TestConfigDirGuard::new("repl");
+            run_async(async {
+                let mut ctx = repl_ctx();
+                ctx.session = Some(Session::default());
+                let mut round = Some(vec![ToolResult::new(
+                    ToolCall::new("t".into(), json!({}), Some("id-1".into())),
+                    json!("ok"),
+                )]);
+                let mut runner = completion_runner(move |input, ctx, _abort| {
+                    ctx.before_chat_completion(input).unwrap();
+                    let reply = match round.take() {
+                        Some(results) => Ok(("calling a tool".to_string(), results)),
+                        None => Err(refused()),
+                    };
+                    boxed_completion(async move { reply })
+                });
+
+                let err = turn(&mut ctx, "scan this host", None, &mut runner)
+                    .await
+                    .unwrap_err();
+
+                assert!(provider_refusal_line(&err).is_some(), "{err:#}");
+                let exchange = exchange(&ctx);
+                let roles: Vec<MessageRole> = exchange.iter().map(|(role, _)| *role).collect();
+                assert_eq!(
+                    roles,
+                    [MessageRole::User, MessageRole::Tool, MessageRole::Assistant]
+                );
+                assert_eq!(exchange[2].1, "[Response interrupted due to error]");
+            });
+        }
+
+        #[test]
+        fn a_refusal_without_a_category_says_so() {
+            let err = anyhow::Error::new(ProviderRefusal::default());
+
+            assert_eq!(
+                provider_refusal_line(&err).as_deref(),
+                Some(
+                    "The model declined to answer (provider refusal: no category given). \
+                     Rephrase the request or switch with .model <name>."
+                )
+            );
+        }
+
+        #[test]
+        fn any_other_turn_error_is_not_a_refusal_line() {
+            assert_eq!(provider_refusal_line(&anyhow!("boom")), None);
+        }
+    }
+
     #[test]
     fn select_transport_quiets_the_classifier_and_keeps_the_streaming_split() {
         let mut ctx = repl_ctx();
@@ -4937,6 +5602,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok((r#"{"decision":"run"}"#.to_string(), vec![]))
@@ -4994,6 +5660,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok(("ok".to_string(), vec![]))
@@ -8760,6 +9427,39 @@ local_hello() {\n\
     }
 
     #[test]
+    fn repl_cost_command_parses_and_is_listed_in_help() {
+        assert_eq!(
+            parse_command(".cost", CommandPrefix::Dot),
+            Some((Cow::Borrowed(".cost"), None))
+        );
+        assert_eq!(
+            parse_command("/cost", CommandPrefix::Slash),
+            Some((Cow::Owned(".cost".to_string()), None))
+        );
+        let help = repl_help_text(CommandPrefix::Dot);
+        assert!(
+            help.lines().any(|line| line.starts_with(".cost ")
+                && line.ends_with("Show cost: this session, its children, per model")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn repl_cost_command_runs_without_a_session() {
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            ctx.begin_run_stats();
+            Box::pin(run_repl_command(&mut ctx, create_abort_signal(), ".cost"))
+                .await
+                .expect(".cost needs no session");
+            assert!(
+                ctx.cost_report()
+                    .starts_with("Cost of this run (not persisted)\n")
+            );
+        });
+    }
+
+    #[test]
     fn parse_command_normalizes_slash_to_dot_under_slash_and_both() {
         for prefix in [CommandPrefix::Slash, CommandPrefix::Both] {
             assert_eq!(
@@ -8777,6 +9477,15 @@ local_hello() {\n\
             parse_command(".info", CommandPrefix::Both),
             Some((Cow::Borrowed(".info"), None))
         );
+    }
+
+    #[test]
+    fn parse_command_mesh_dispatches_under_the_configured_prefix() {
+        assert_eq!(
+            parse_command("/mesh access trust abc", CommandPrefix::Slash),
+            Some((Cow::Owned(".mesh".to_string()), Some("access trust abc")))
+        );
+        assert!(parse_command("/mesh status", CommandPrefix::Dot).is_none());
     }
 
     #[test]
@@ -9125,8 +9834,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_68_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 68);
+    fn repl_commands_has_81_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 81);
     }
 
     #[test]
@@ -9134,6 +9843,540 @@ local_hello() {\n\
         let help = repl_help_text(CommandPrefix::Dot);
         assert!(help.lines().any(|line| line.starts_with(".run ")), "{help}");
         assert!(builtin_command_names().contains(&"run"));
+    }
+
+    #[test]
+    fn mesh_verbs_and_repl_commands_never_drift() {
+        let commands: Vec<(&str, &str)> = REPL_COMMANDS
+            .iter()
+            .filter_map(|cmd| {
+                cmd.name
+                    .strip_prefix(".mesh ")
+                    .map(|verb| (verb, cmd.description))
+            })
+            .collect();
+        let tree: Vec<(&str, &str)> = mesh::COMMANDS
+            .iter()
+            .filter(|(group, ..)| group.is_empty())
+            .map(|(_, verb, _, summary)| (*verb, *summary))
+            .chain(mesh::GROUPS.iter().copied())
+            .collect();
+        assert_eq!(commands.len(), 11);
+        assert_eq!(commands, tree);
+        let help = mesh::COMMANDS
+            .iter()
+            .find(|(group, verb, ..)| group.is_empty() && *verb == "help")
+            .map(|(.., summary)| *summary);
+        let bare = REPL_COMMANDS
+            .iter()
+            .find(|cmd| cmd.name == ".mesh")
+            .map(|cmd| cmd.description);
+        assert_eq!(bare, help);
+    }
+
+    /// Where `needle` sits in `source`, which must hold it exactly once.
+    fn unique_at(source: &str, needle: &str, file: &str) -> usize {
+        let first = source
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle} missing from {file}"));
+        assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+        first
+    }
+
+    fn assert_in_order(what: &str, positions: &[usize]) {
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "{what}: out of order at {positions:?}"
+        );
+    }
+
+    #[test]
+    fn the_envoy_sees_the_context_replaced_by_the_command_before_the_digest_observes_it() {
+        // Needles are assembled at runtime so this test's own text does not match.
+        let strip = |s: &str| s.split_whitespace().collect::<String>();
+        let source = strip(include_str!("mod.rs"));
+        let command = strip(
+            &[
+                "run_repl_",
+                "command(&mut ctx, self.abort_signal.clone(), &line)",
+            ]
+            .concat(),
+        );
+        let refresh = strip(&["self.envoy.", "refresh(&ctx.app)"].concat());
+        let observe = strip(&["self.digest.lock().", "observe_session(&ctx)"].concat());
+        let envoy_stop = strip(&["self.envoy.", "stop().await;"].concat());
+        let mesh_stop = strip(&["if let Err(err) = mesh.", "stop().await"].concat());
+        let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
+        let replay_checked = strip(&["if let Err(err) = replay::", "render("].concat());
+        let replay_propagated =
+            strip(&["replay::", "render(app.as_ref(), &compressed, &active)?"].concat());
+
+        let position = |needle: &str| {
+            let first = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"));
+            assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+            first
+        };
+        // The autostart block refreshes the same hooks, so the refresh is located
+        // relative to the per-turn command rather than as a unique needle.
+        let position_after = |start: usize, needle: &str| {
+            start
+                + source[start..]
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle} missing after {start}"))
+        };
+        let command_at = position(&command);
+        let refresh_at = position_after(command_at, &refresh);
+        let observe_at = position(&observe);
+        assert!(
+            command_at < refresh_at,
+            "envoy refresh must follow the command"
+        );
+        assert!(
+            refresh_at < observe_at,
+            "digest must observe after the envoy refresh"
+        );
+        let mesh_stop_at = position(&mesh_stop);
+        assert!(
+            position(&envoy_stop) < mesh_stop_at,
+            "the node must stop after the envoy on shutdown"
+        );
+        let run_at = position(&run_start);
+        let replay_at = position(&replay_checked);
+        assert!(
+            run_at < replay_at && replay_at < mesh_stop_at,
+            "the history replay in Repl::run must precede the node's stop"
+        );
+        assert!(
+            !source[run_at..mesh_stop_at].contains(&replay_propagated),
+            "a replay failure in Repl::run must not skip the shutdown"
+        );
+
+        // The full-screen UI's host keeps the REPL's orders: at start, after every line,
+        // and on the way out.
+        let host = strip(include_str!("../tui/mesh_host.rs"));
+        let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
+        assert_in_order(
+            "the TUI host's start installs the prefix, the hooks and then the envoy",
+            &[
+                in_host(&["pub(super) fn ", "start(ctx: &RequestContext)"].concat()),
+                in_host(&["install_live_", "prefix(ctx.app.mesh.command_prefix());"].concat()),
+                in_host(&[".set_hook_", "sink("].concat()),
+                in_host(&[".set_digest_", "hook("].concat()),
+                in_host(&["envoy.", "attach();"].concat()),
+                in_host(&["fn auto", "start("].concat()),
+            ],
+        );
+        assert_in_order(
+            "the TUI host's digest must observe after its envoy and hook refresh",
+            &[
+                in_host(&["fn after_", "line_then("].concat()),
+                in_host(&["self.envoy.", "refresh(&ctx.app);"].concat()),
+                in_host(&["self.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(
+                    &[
+                        "let mut digest = self.digest.",
+                        "lock(); digest.observe_session(ctx);",
+                    ]
+                    .concat(),
+                ),
+            ],
+        );
+        assert_in_order(
+            "the TUI host's shutdown keeps the REPL's stop order",
+            &[
+                in_host(&["async fn shut", "down(&self, ctx: &RequestContext)"].concat()),
+                in_host(&["ctx.app.mesh.clear_", "notifier();"].concat()),
+                in_host(&["ctx.app.mesh.clear_digest_", "hook();"].concat()),
+                in_host(
+                    &[
+                        "let digest_shutdown = self.digest.lock().shut",
+                        "down(); digest_shutdown.await;",
+                    ]
+                    .concat(),
+                ),
+                in_host(&["self.envoy.", "stop().await;"].concat()),
+                in_host(&["if let Err(err) = mesh.", "stop().await"].concat()),
+                in_host(&["mesh.clear_hook_", "sink();"].concat()),
+                in_host(&["fn leave_", "behind(&self)"].concat()),
+            ],
+        );
+    }
+
+    #[test]
+    fn repl_run_seeds_the_digest_session_after_autostart_and_before_the_first_turn() {
+        let strip = |s: &str| s.split_whitespace().collect::<String>();
+        let source = strip(include_str!("mod.rs"));
+        let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
+        let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
+        let seed = strip(&["self.digest.lock().", "observe_session(&self.ctx.read());"].concat());
+        let first_turn = strip(&["let sig = self.editor.", "read_line(&self.prompt);"].concat());
+
+        let position = |needle: &str| {
+            let first = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"));
+            assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+            first
+        };
+        let seed_at = position(&seed);
+        assert!(
+            position(&run_start) < position(&autostart) && position(&autostart) < seed_at,
+            "the seed follows the autostart inside Repl::run"
+        );
+        assert!(
+            seed_at < position(&first_turn),
+            "the seed precedes the turn loop"
+        );
+
+        // The full-screen UI seeds after its join and before its loop takes the first line.
+        let run_loop = strip(include_str!("../tui/run_loop.rs"));
+        let in_run_loop = |needle: &str| unique_at(&run_loop, &strip(needle), "tui/run_loop.rs");
+        let tui_join = in_run_loop(&["mesh.auto", "start(ctx, tx.clone())"].concat());
+        let tui_seed = in_run_loop(&["mesh.observe_", "session(ctx);"].concat());
+        let tui_loop = in_run_loop(&["run_loop(&mut ", "shell, ctx).await"].concat());
+        assert!(
+            tui_join < tui_seed && tui_seed < tui_loop,
+            "tui::run seeds the digest after the join and before the loop"
+        );
+    }
+
+    #[test]
+    fn the_mesh_autostarts_inside_repl_run_before_the_first_prompt() {
+        let strip = |s: &str| s.split_whitespace().collect::<String>();
+        let source = strip(include_str!("mod.rs"));
+        let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
+        let gate = strip(&["if mesh::autostart_", "wanted(&self.ctx.read()) {"].concat());
+        let autostart = strip(&["mesh::auto", "start(&mut ctx).await"].concat());
+        let surfaced = strip(
+            &[
+                "if let Err(err) = result { render_command_",
+                "error(MeshVerbError::wrap(err), self.command_prefix()); println!() }",
+            ]
+            .concat(),
+        );
+        let banner = strip(&["emit_pause_", "banner(&self.ctx.read());"].concat());
+        let read_line = strip(&["self.editor.", "read_line(&self.prompt)"].concat());
+
+        let position = |needle: &str| {
+            let first = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"));
+            assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+            first
+        };
+        let run_at = position(&run_start);
+        let gate_at = position(&gate);
+        let autostart_at = position(&autostart);
+        let surfaced_at = position(&surfaced);
+        let banner_at = position(&banner);
+        assert!(
+            run_at < gate_at && gate_at < autostart_at,
+            "Repl::run joins only when config.yaml enables the mesh"
+        );
+        assert!(
+            autostart_at < surfaced_at && surfaced_at < banner_at,
+            "an autostart failure is rendered and the REPL goes on to its banner"
+        );
+        assert!(
+            banner_at < position(&read_line),
+            "the join must settle before the first prompt is read"
+        );
+
+        // The full-screen UI joins inside tui::run under the same gate, before its loop
+        // takes the first line, and its host hands a refusal back as a notice, except
+        // one for want of a session, which it holds back as a note.
+        let run_loop = strip(include_str!("../tui/run_loop.rs"));
+        let in_run_loop = |needle: &str| unique_at(&run_loop, &strip(needle), "tui/run_loop.rs");
+        let tui_run = in_run_loop(&["pub async fn run(", "mut ctx: RequestContext)"].concat());
+        let tui_gate =
+            in_run_loop(&["if crate::repl::mesh::autostart_", "wanted(&ctx) {"].concat());
+        let tui_join = in_run_loop(&["mesh.auto", "start(ctx, tx.clone())"].concat());
+        let tui_loop = in_run_loop(&["run_loop(&mut ", "shell, ctx).await"].concat());
+        assert!(
+            tui_run < tui_gate && tui_gate < tui_join && tui_join < tui_loop,
+            "tui::run joins only when config.yaml enables the mesh, before its loop"
+        );
+        let host = strip(include_str!("../tui/mesh_host.rs"));
+        let in_host = |needle: &str| unique_at(&host, &strip(needle), "tui/mesh_host.rs");
+        let host_join = in_host(&autostart);
+        let host_held = in_host(
+            &[
+                "if let Err(err) = result { if err.root_cause().to_string() == MESH_NEEDS_",
+                "SESSION { host.session_note.store(true, Ordering::SeqCst);",
+            ]
+            .concat(),
+        );
+        let host_surfaced = in_host(
+            &[
+                "} else { let text = command_",
+                "error_text(&MeshVerbError::wrap(err),",
+            ]
+            .concat(),
+        );
+        assert!(
+            host_join < host_held && host_held < host_surfaced,
+            "an autostart failure in the TUI other than the session refusal is rendered as a notice"
+        );
+        assert_in_order(
+            "the TUI host's join brackets autostart like a turn and refreshes like the REPL",
+            &[
+                in_host(&["fn auto", "start("].concat()),
+                in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "working_now());"].concat()),
+                in_host(&["mesh::auto", "start(&mut ctx).await;"].concat()),
+                in_host(&["host.envoy.", "refresh(&ctx.app);"].concat()),
+                in_host(&["host.hooks.", "refresh(&ctx.app);"].concat()),
+                in_host(&["publish_mesh_snapshot(&ctx, TurnState::", "idle_now());"].concat()),
+                in_host(&["fn observe_", "session("].concat()),
+            ],
+        );
+    }
+
+    /// Every REPL path that enters a session passes `mesh::after_session_entered` once the
+    /// session is in use and its history replayed, and every path that exits one passes
+    /// `mesh::before_session_left` first, reporting a refused stop only after the exit.
+    /// The paths, in source order: the `.session` arm (its graph-agent bail first), the
+    /// `.agent <name> [session]` arm, `.exit session`, `.exit agent`, and a macro run from
+    /// the prompt, which joins once its steps are done. The enumeration is closed against
+    /// the non-test half of this file: every `use_session`, `use_agent`, `exit_session`,
+    /// `exit_agent_session`, `exit_agent` and `macro_execute` call is one of those, the
+    /// REPL's own shutdown stops the node before its `exit_session`, and `.fork`, the one
+    /// session switch, re-keys the running node onto the fork instead of leaving.
+    #[test]
+    fn every_session_enter_and_leave_path_passes_the_mesh_join_and_leave_sites() {
+        let strip = |s: &str| s.split_whitespace().collect::<String>();
+        let whole = strip(include_str!("mod.rs"));
+        let tests_start = whole
+            .find(&strip(&["#[cfg(te", "st)] mod tests {"].concat()))
+            .expect("the test module opens the test half of the file");
+        let source = &whole[..tests_start];
+        let position = |needle: &str| {
+            let first = source
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} missing"));
+            assert_eq!(source.rfind(needle), Some(first), "{needle} not unique");
+            first
+        };
+        let position_after = |start: usize, needle: &str| {
+            start
+                + source[start..]
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle} missing after {start}"))
+        };
+        let count = |needle: &str| source.matches(needle).count();
+        let join_site = strip(&["mesh::after_session_", "entered(ctx).await;"].concat());
+        let leave_site = strip(&["let left = mesh::before_session_", "left(ctx).await;"].concat());
+        let reported = strip(&[".await?; left", "?; }"].concat());
+        let replayed =
+            strip(&["replay::render(app.as_ref(), &compressed, &act", "ive)?; }"].concat());
+
+        // The transitions themselves, each named once here and nowhere else.
+        let use_session = position(&strip(
+            &[
+                "ctx.use_",
+                "session(app.as_ref(), args, abort_signal.clone())",
+            ]
+            .concat(),
+        ));
+        let use_agent = position(&strip(
+            &[
+                "ctx.use_",
+                "agent(app.as_ref(), agent_name, session_name, abort_signal.clone())",
+            ]
+            .concat(),
+        ));
+        let agent_session_exited = position(&strip(&["ctx.exit_agent_", "session()?;"].concat()));
+        let session_exited = position(&strip(&["} else { ctx.exit_", "session()?; }"].concat()));
+        let agent_exited = position(&strip(&["ctx.exit_", "agent(app.as_ref())?;"].concat()));
+        let macro_run = position(&strip(
+            &[
+                "Box::pin(macro_",
+                "execute(ctx, name, args, abort_signal)).await;",
+            ]
+            .concat(),
+        ));
+        let shutdown_stop = position(&strip(
+            &["if let Err(err) = mesh.", "stop().await"].concat(),
+        ));
+        let shutdown_exit = position(&strip(&["self.ctx.write().exit_", "session();"].concat()));
+        assert_eq!(count(&strip("ctx.use_session(")), 1, "one `.session` entry");
+        assert_eq!(count(&strip("ctx.use_agent(")), 1, "one `.agent` entry");
+        assert_eq!(
+            count(&strip("exit_session()")),
+            2,
+            "`.exit session` and the REPL's shutdown"
+        );
+        assert_eq!(count(&strip("exit_agent_session()")), 1);
+        assert_eq!(count(&strip("exit_agent(app.as_ref())")), 1);
+        assert_eq!(
+            count(&strip("macro_execute(ctx")),
+            1,
+            "every macro run from the prompt goes through run_macro_from_prompt"
+        );
+        assert_eq!(
+            count(&strip("run_macro_from_prompt(ctx,")),
+            3,
+            "`.macro <name>`, `.macro <name> <args>` for a macro that is not enabled, and the macro's own name"
+        );
+        assert_eq!(
+            count(&join_site),
+            3,
+            "the join site: .session, .agent, a macro from the prompt"
+        );
+        assert_eq!(
+            count(&leave_site),
+            2,
+            "the leave site: .exit session, .exit agent"
+        );
+
+        // `.session`: graph bail, use_session, replay, join, banner.
+        let session_arm = position(&strip(&["\".sess", "ion\" => {"].concat()));
+        // The same bail guards `.undo`, so it is located relative to the arm.
+        let graph_bail = position_after(
+            session_arm,
+            &strip(&["bail!(\"{}\", graph::no_session_", "block_text(&name));"].concat()),
+        );
+        let session_replayed = position_after(use_session, &replayed);
+        let session_join = position_after(use_session, &join_site);
+        let session_banner = position_after(use_session, &strip("emit_pause_banner(ctx); }"));
+        assert!(
+            session_arm < graph_bail && graph_bail < use_session,
+            "a graph agent bails before any session or mesh code"
+        );
+        assert!(
+            use_session < session_replayed
+                && session_replayed < session_join
+                && session_join < session_banner,
+            "the `.session` join follows the entered session's replay and precedes the banner"
+        );
+
+        // `.agent <name> [session]`: use_agent, replay, join, banner (only with a session).
+        let agent_replayed = position_after(use_agent, &replayed);
+        let agent_join = position_after(use_agent, &join_site);
+        let agent_banner = position_after(
+            use_agent,
+            &strip("if ctx.session.is_some() { emit_pause_banner(ctx); }"),
+        );
+        assert!(
+            session_join < use_agent
+                && use_agent < agent_replayed
+                && agent_replayed < agent_join
+                && agent_join < agent_banner,
+            "the `.agent` join follows the entered session's replay and precedes the banner"
+        );
+        assert!(
+            !source[use_agent..agent_join].contains(&strip("exit_session")),
+            "nothing between use_agent and the join exits the session"
+        );
+
+        // `.exit session`: leave, exit (agent session or plain), report.
+        let exit_session_arm = position(&strip(
+            &[
+                "Some(\"session\") => { // The node's instance id belongs to the sess",
+                "ion being exited;",
+            ]
+            .concat(),
+        ));
+        let exit_session_left = position_after(exit_session_arm, &leave_site);
+        let exit_session_reported = position_after(exit_session_arm, &reported);
+        assert!(
+            exit_session_arm < exit_session_left
+                && exit_session_left < agent_session_exited
+                && agent_session_exited < session_exited
+                && session_exited < exit_session_reported,
+            "the mesh is left before the session is exited; a refused stop is reported after"
+        );
+
+        // `.exit agent`: leave, exit_agent (which takes the agent's session out), report.
+        let exit_agent_arm = position(&strip(
+            &[
+                "Some(\"agent\") => { // The agent's sess",
+                "ion, when it holds one, goes with the agent,",
+            ]
+            .concat(),
+        ));
+        let exit_agent_left = position_after(exit_agent_arm, &leave_site);
+        let exit_agent_reported = position_after(exit_agent_arm, &reported);
+        assert!(
+            exit_session_reported < exit_agent_arm
+                && exit_agent_arm < exit_agent_left
+                && exit_agent_left < agent_exited
+                && agent_exited < exit_agent_reported,
+            "the mesh is left before the agent takes its session out; a refused stop is reported after"
+        );
+        let rag_arm = position(&strip(
+            &["Some(\"rag\") => { ctx.exit_", "rag()?; }"].concat(),
+        ));
+        assert!(rag_arm < exit_agent_arm, "arm order: session, rag, agent");
+        assert!(
+            !source[exit_session_left..exit_agent_reported]
+                .contains(&strip("set_mesh_enabled_for_session")),
+            "leaving on an exit does not touch the in-memory `mesh.enabled`"
+        );
+
+        // A macro from the prompt: its steps run first, the join gate asks once it is done.
+        let macro_join = position_after(macro_run, &join_site);
+        let macro_result = position_after(macro_run, &strip("result }"));
+        assert!(
+            exit_agent_reported < macro_run && macro_run < macro_join && macro_join < macro_result,
+            "a macro from the prompt joins the session its steps left entered before its result is reported"
+        );
+
+        // The REPL's shutdown and the one session switch.
+        assert!(
+            shutdown_stop < shutdown_exit && shutdown_exit < session_arm,
+            "Repl::run stops the node before exiting the session it served"
+        );
+        let rekey = position(&strip(
+            &["ctx.app.mesh.re", "key(pending.rekey.clone()).await"].concat(),
+        ));
+        let committed = position(&strip(&["ctx.commit_", "fork(pending)"].concat()));
+        assert!(
+            rekey < committed,
+            "`.fork` re-keys the node before switching the session"
+        );
+        assert_eq!(count(&strip("commit_fork(")), 1);
+
+        // The full-screen UI's exit work stops the node, under its output capture, before
+        // it cancels the background tasks and exits the session the node served.
+        let control = strip(include_str!("../tui/control.rs"));
+        let in_control = |needle: &str| unique_at(&control, needle, "tui/control.rs");
+        let exit_work = in_control(&strip(&["pub(super) fn spawn_", "exit("].concat()));
+        let tui_stop = in_control(&strip(&["mesh.shut", "down(&ctx).await;"].concat()));
+        let capture = exit_work
+            + control[exit_work..]
+                .find(&strip(&["FdRedirect::", "begin("].concat()))
+                .expect("the exit work captures its output");
+        let cancel = in_control(&strip(
+            &[
+                "ctx.cancel_background_",
+                "tasks_and_wait(EXIT_CANCEL_WAIT).await;",
+            ]
+            .concat(),
+        ));
+        let tui_exit = in_control(&strip(&["let result = ctx.exit_", "session();"].concat()));
+        assert!(
+            capture < tui_stop && tui_stop < cancel && cancel < tui_exit,
+            "the TUI's exit work stops the node before exiting the session it served"
+        );
+    }
+
+    #[test]
+    fn one_shot_entry_points_never_autostart_the_mesh() {
+        let main = include_str!("../main.rs");
+        assert!(
+            !main.contains("autostart"),
+            "main.rs must reach the mesh autostart only through Repl::run and tui::run"
+        );
+        let code_lines_naming_autostart = include_str!("../tui/run_loop.rs")
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//") && line.contains("autostart"))
+            .count();
+        assert_eq!(
+            code_lines_naming_autostart, 2,
+            "the gate and the join in tui::run are run_loop.rs's only autostart code lines"
+        );
     }
 
     #[test]
@@ -9332,6 +10575,79 @@ local_hello() {\n\
             err.to_string(),
             "The input prompt needs a human and none is attached to this run; \
              run it without --headless or --acp-server"
+        );
+    }
+
+    fn ctx_with_claude_clients(clients: &str) -> RequestContext {
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| {
+            config.clients = serde_yaml::from_str(clients).unwrap();
+        });
+        ctx
+    }
+
+    /// A named client is signed in even when the current model belongs to
+    /// another one. The paste flow's terminal check names the client it
+    /// was started for, and stops before any URL or browser.
+    #[test]
+    #[serial]
+    fn authenticate_with_a_name_runs_the_flow_for_that_client() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _no_tty = crate::config::conflict::prompt_script::install_non_interactive();
+        let mut ctx = ctx_with_claude_clients(
+            "- type: claude\n  name: work\n  auth: oauth\n- type: claude\n  name: home\n  auth: oauth\n",
+        );
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+        assert_ne!(ctx.current_model().client_name(), "home");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate  home ")).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to sign in to 'home' with OAuth non-interactively. Re-run in a terminal."
+        );
+        assert!(prompter.requests().is_empty());
+    }
+
+    #[test]
+    fn authenticate_rejects_a_client_without_oauth_or_unknown() {
+        let mut ctx = ctx_with_claude_clients("- type: claude\n  name: keyed\n");
+
+        for name in ["keyed", "nosuch"] {
+            let err =
+                run_async(repl_command(&mut ctx, &format!(".authenticate {name}"))).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("Client '{name}' not found or doesn't support OAuth")
+            );
+        }
+    }
+
+    #[test]
+    fn authenticate_with_a_second_word_is_refused_with_the_usage() {
+        let mut ctx = ctx_with_claude_clients("- type: claude\n  name: work\n  auth: oauth\n");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate work extra")).unwrap_err();
+
+        assert_eq!(err.to_string(), ctx.render_hints(AUTHENTICATE_USAGE));
+        assert!(err.to_string().starts_with("Usage: "), "{err}");
+    }
+
+    #[test]
+    fn authenticate_without_a_name_still_checks_the_current_models_client() {
+        let mut ctx = ctx_with_claude_clients(
+            "- type: claude\n  name: work\n  auth: oauth\n- type: claude\n  name: keyed\n  api_key: sk-test\n",
+        );
+        ctx.model = Model::new("keyed", "claude-test");
+
+        let err = run_async(repl_command(&mut ctx, ".authenticate")).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Client 'keyed' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)"
         );
     }
 
@@ -9675,6 +10991,19 @@ local_hello() {\n\
         }
     }
 
+    #[test]
+    #[serial]
+    fn repl_save_session_help_names_the_workspace_config_dir_the_process_runs_with() {
+        let _override = EnvVarGuard::set(get_env_name("workspace_config_dir"), ".cfg-help");
+
+        let help = repl_save_session_help();
+
+        assert!(
+            help.contains("  --workspace   Save under .cfg-help/ in the current workspace\n"),
+            "{help}"
+        );
+    }
+
     // `-h/--help` wins from ANY
     // position — including when it is preceded by a token that would
     // otherwise route to Usage (unknown `-` flag) or Conflict (both scope
@@ -9682,7 +11011,7 @@ local_hello() {\n\
     // Usage even when a valid scope flag is present, and a repeated
     // identical flag stays idempotent for `--workspace` too.
     #[test]
-    fn usage_probe_save_session_help_prescan_beats_usage_and_conflict() {
+    fn save_session_help_prescan_beats_usage_and_conflict() {
         for input in [
             "--bogus -h",
             "-h --bogus",
@@ -9979,6 +11308,29 @@ local_hello() {\n\
     }
 
     #[test]
+    fn command_head_unwraps_multiline_fence() {
+        let head = |line| command_head(line, CommandPrefix::Dot);
+        assert_eq!(
+            head("::: .mesh access trust abc :::").as_deref(),
+            Some(".mesh")
+        );
+        assert_eq!(head(":::\n.mesh status\n:::").as_deref(), Some(".mesh"));
+    }
+
+    #[test]
+    fn command_head_returns_command_token_without_args() {
+        let head = |line| command_head(line, CommandPrefix::Dot);
+        assert_eq!(head(".model x").as_deref(), Some(".model"));
+        assert_eq!(head("  .mesh").as_deref(), Some(".mesh"));
+    }
+
+    #[test]
+    fn command_head_prose_returns_none() {
+        assert_eq!(command_head("hello world", CommandPrefix::Dot), None);
+        assert_eq!(command_head("::: echo .mesh :::", CommandPrefix::Dot), None);
+    }
+
+    #[test]
     fn try_extract_shell_command_strips_bang() {
         assert_eq!(try_extract_shell_command("!ls"), Some("ls"));
         assert_eq!(try_extract_shell_command("!ls -la"), Some("ls -la"));
@@ -10196,6 +11548,96 @@ local_hello() {\n\
         assert!(
             child_signal.aborted_ctrlc(),
             "the child must still be cancelled"
+        );
+    }
+
+    /// A REPL ctx holding a named session, with sessions saved under a temp dir for the
+    /// guard's lifetime. Callers must be `#[serial]`: the sessions dir is process env.
+    fn fork_ctx(tag: &str) -> (RequestContext, TempDir, EnvVarGuard) {
+        let sessions_dir = TempDir::new(tag);
+        let env = EnvVarGuard::set(get_env_name("sessions_dir"), &sessions_dir.path);
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+        let mut session = Session::default();
+        session.set_name("original".to_string());
+        ctx.session = Some(session);
+        (ctx, sessions_dir, env)
+    }
+
+    #[test]
+    #[serial]
+    fn fork_command_with_mesh_off_writes_fork_and_switches_to_it() {
+        let (mut ctx, sessions_dir, _env) = fork_ctx("repl-fork-mesh-off");
+        run_async(async {
+            let result = Box::pin(run_repl_command(
+                &mut ctx,
+                create_abort_signal(),
+                ".fork branch",
+            ))
+            .await;
+
+            result.expect("forking with the mesh off must succeed");
+        });
+
+        assert!(sessions_dir.path.join("original.yaml").exists());
+        assert!(sessions_dir.path.join("branch.yaml").exists());
+        let live = ctx.session.as_ref().unwrap();
+        assert_eq!(live.name(), "branch");
+        assert!(live.mesh_instance_id().is_some());
+    }
+
+    /// The rekey is refused hermetically by giving the ctx's session a lineage id other
+    /// than the one the node serves: `MeshRuntime::rekey` bails on that mismatch before it
+    /// takes any lock or touches the transport, so no second process or pre-held lock is
+    /// needed. The fork's own id is minted inside `prepare_fork`, so holding its lock ahead
+    /// of time is not an option.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn fork_command_with_refused_rekey_leaves_context_and_node_on_original() {
+        let (mut ctx, sessions_dir, _env) = fork_ctx("repl-fork-refused");
+        let original_id = ctx
+            .session
+            .as_mut()
+            .unwrap()
+            .ensure_mesh_instance_id()
+            .to_string();
+        run_async(async {
+            let started = started_runtime("repl-fork-refused-node").await;
+            let served_id = started.runtime.instance_id().await;
+            assert_ne!(served_id, original_id);
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+            let err = Box::pin(run_repl_command(
+                &mut ctx,
+                create_abort_signal(),
+                ".fork branch",
+            ))
+            .await
+            .expect_err("a refused rekey must fail the fork");
+
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("Could not fork 'original' into 'branch'"),
+                "{err}"
+            );
+            assert!(err.contains("you are still in 'original'"), "{err}");
+            assert!(
+                err.contains(&format!("serving instance {served_id}")),
+                "{err}"
+            );
+            assert_eq!(started.runtime.instance_id().await, served_id);
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        });
+
+        let live = ctx.session.as_ref().unwrap();
+        assert_eq!(live.name(), "original");
+        assert_eq!(live.mesh_instance_id(), Some(original_id.as_str()));
+        assert!(sessions_dir.path.join("original.yaml").exists());
+        assert!(
+            !sessions_dir.path.join("branch.yaml").exists(),
+            "the fork file must be removed when the rekey is refused"
         );
     }
 

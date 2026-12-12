@@ -45,8 +45,9 @@ const BARE_SPAWNS: [&str; 2] = [
     concat!("env!(\"CARGO_BIN_", "EXE_"),
     concat!("Pty::", "spawn("),
 ];
-const HARNESS_USERS: [&str; 9] = [
+const HARNESS_USERS: [&str; 10] = [
     "editor_setting_usage.rs",
+    "mesh_autostart_tui.rs",
     "theme_setting_usage.rs",
     "tui_composer_and_queue.rs",
     "tui_lifecycle_and_signals.rs",
@@ -58,8 +59,8 @@ const HARNESS_USERS: [&str; 9] = [
 ];
 // Files that spawn the binary outside the shared harness's import: 16
 // self-contained suites plus the shared harness itself.
-// Files with no spawn and no dir pin at all are skipped before they are
-// counted, so this is the number of spawning files, not of files scanned.
+// Files with no spawn are skipped before they are counted, so this is the
+// number of spawning files, not of files scanned.
 // A floor rather than an exact count, so adding a suite does not require
 // touching this pin.
 const SELF_CONTAINED_FLOOR: usize = 17;
@@ -162,7 +163,9 @@ fn violations(name: &str, source: &str) -> Vec<String> {
         out.push("is listed in HARNESS_USERS but does not import the shared harness".to_string());
     }
     let [spawn_sites, config_sites, cache_sites] = site_counts(source);
-    if spawn_sites == 0 && config_sites == 0 && cache_sites == 0 {
+    // A file that never spawns the binary is not one of its harnesses: a script
+    // harness may hand the script under test its own config dir.
+    if spawn_sites == 0 {
         return out;
     }
     if spawn_sites != config_sites || config_sites != cache_sites {
@@ -187,7 +190,7 @@ fn harness_users_spawn_only_through_the_harness_and_every_other_spawn_pins_both_
                 .into_iter()
                 .map(|violation| format!("{}: {violation}", path.display())),
         );
-        if !uses_harness(&source) && site_counts(&source).iter().any(|&n| n > 0) {
+        if !uses_harness(&source) && site_counts(&source)[0] > 0 {
             self_contained.push(name);
         }
     }

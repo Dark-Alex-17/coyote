@@ -3,6 +3,7 @@ use crate::config::child_sessions::{ChildMeta, ChildStatus};
 use crate::tui::control::{
     cancel_context, catch_cancel, catch_child_load, settle_control_tasks, spawn_exit,
 };
+use crate::tui::mesh_host::MeshHost;
 use crate::tui::run_loop::{EXIT_TEARDOWN_WAIT, Join, join_unattended};
 use crate::utils::AbortSignal;
 use chrono::{TimeZone, Utc};
@@ -63,6 +64,11 @@ fn register_stuck_agent(ctx: &mut RequestContext) {
 /// inner one the save is lost to the bounded exit. That case waits
 /// clearly less than the inner one, since two equal deadlines can
 /// fire in the same timer tick and either side may win.
+///
+/// The mesh here has no node, so its stop returns at once: the test
+/// covers the background-task share of `EXIT_TEARDOWN_WAIT`, not a mesh
+/// that uses its `MESH_SHUTDOWN_BUDGET`. That share is held by the
+/// compile-time assertion beside `EXIT_TEARDOWN_WAIT`.
 #[test]
 #[serial]
 fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
@@ -71,8 +77,10 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
         std::fs::create_dir_all(crate::config::paths::local_dir("sessions")).unwrap();
         let abort = create_abort_signal();
         let mut saved_under_short_wait = None;
-        // The roomy wait first: the short wait leaves its exit work
-        // running past the test, under a session name of its own.
+        // The roomy wait first. The short wait leaves its exit work
+        // running, so the test waits for it to end before the config-dir
+        // guard goes; its late save would otherwise land in the real one.
+        let mut outliving_exit = None;
         for (name, wait, expect_saved) in [
             ("exit-save-roomy-e6w", EXIT_TEARDOWN_WAIT, true),
             (
@@ -95,26 +103,50 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
             assert!(session_files.iter().all(|file| !file.exists()));
             register_stuck_agent(&mut ctx);
             let (tx, mut rx) = unbounded_channel();
-            let (joined, _) = join_unattended(
-                spawn_exit(ctx, JoinSet::new(), abort.clone(), tx),
-                &mut rx,
-                wait,
-            )
-            .await;
+            let mesh = MeshHost::start(&ctx);
+            let exit = spawn_exit(ctx, JoinSet::new(), abort.clone(), tx, mesh);
+            let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+            let watched = tokio::spawn(async move {
+                let joined = exit.await;
+                let _ = ended_tx.send(joined.as_ref().map(|_| ()).map_err(|err| err.to_string()));
+                joined
+            });
+            let (joined, _) = join_unattended(watched, &mut rx, wait).await;
             let saved = session_files.iter().any(|file| {
                 std::fs::read_to_string(file).is_ok_and(|text| text.contains("persist me e6w"))
             });
             match expect_saved {
                 true => {
-                    assert!(matches!(joined, Join::Finished((_, Ok(()), _))));
+                    assert!(matches!(joined, Join::Finished(Ok((_, Ok(()), _)))));
                     assert!(saved, "the session was not saved before the exit returned");
                 }
-                false => saved_under_short_wait = Some((matches!(joined, Join::TimedOut), saved)),
+                false => {
+                    saved_under_short_wait = Some((matches!(joined, Join::TimedOut), saved));
+                    outliving_exit = Some((ended_rx, rx));
+                }
             }
         }
         // A wait that does not outlast the inner one is the shape the
         // bug had: it gives up before the save.
         assert_eq!(saved_under_short_wait, Some((true, false)));
+        let (ended, mut rx) = outliving_exit.unwrap();
+        let final_wait = EXIT_TEARDOWN_WAIT.saturating_add(Duration::from_secs(5));
+        let (ended, _) = join_unattended(tokio::spawn(ended), &mut rx, final_wait).await;
+        match ended {
+            Join::Finished(Ok(Ok(()))) => {}
+            Join::Finished(Ok(Err(panic))) => {
+                panic!("the exit work left running by the short wait panicked: {panic}")
+            }
+            Join::Finished(Err(_)) => {
+                panic!("the exit work left running by the short wait ended without reporting")
+            }
+            Join::Panicked(err) => {
+                panic!("the wait on the exit work left running by the short wait failed: {err}")
+            }
+            Join::TimedOut => panic!(
+                "the exit work left running by the short wait was still running after {final_wait:?}"
+            ),
+        }
     });
 }
 
@@ -928,6 +960,8 @@ fn the_picker_opens_a_cancelled_and_a_completed_childs_thread() {
             assert!(title.contains("(read-only)"), "{frame}");
             assert!(title.contains(session_id), "{frame}");
             assert!(frame.contains(reply), "{frame}");
+            harness.press(KeyCode::Esc);
+            assert!(matches!(harness.app.overlay, Some(Overlay::Threads(_))));
             harness.press(KeyCode::Esc);
             assert!(harness.app.pager().is_some_and(Pager::shows_root));
         }

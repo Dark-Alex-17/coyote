@@ -3,7 +3,8 @@ use super::*;
 use crate::client::structured_output::SchemaDialect;
 use crate::client::{
     ChatCompletionsData, Client, ImageUrl, Message, MessageContent, MessageContentPart,
-    MessageContentToolCalls, MessageRole, Model, init_client, patch_messages,
+    MessageContentToolCalls, MessageRole, Model, TokenUsage, UsageEstimate,
+    estimate_reply_output_tokens, fill_missing_usage, init_client, patch_messages,
 };
 use crate::function::ToolResult;
 use crate::utils::{
@@ -21,10 +22,37 @@ use std::{
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SUMMARY_MAX_WIDTH: usize = 80;
+const DEFAULT_PROMPT_CACHE_TTL: &str = "5m";
 const EXTENDED_PROMPT_CACHE_TTL: &str = "1h";
+
+/// The values an agent's or graph llm node's `prompt_cache_ttl` accepts.
+pub const PROMPT_CACHE_TTLS: &[&str] = &[DEFAULT_PROMPT_CACHE_TTL, EXTENDED_PROMPT_CACHE_TTL];
 
 pub const TOOL_LOOP_CHECKPOINT_TEXT: &str = "[Context checkpoint: the tool activity above was committed to session history mid-turn so it can be compressed. The task is not finished; it continues in the next turn.]";
 pub const TOOL_LOOP_CONTINUE_TEXT: &str = "Continue exactly where you left off. This is an automatic context checkpoint, not a new instruction: the original request and your progress so far are in the history above. Do not restart or re-summarize; proceed with the next step.";
+
+/// A one-shot reply as plain text, with the usage of the call that made it.
+/// `usage` is filled with estimates where the provider reported none, and
+/// `estimate` says which buckets those are.
+#[derive(Debug)]
+pub struct ChatText {
+    pub text: String,
+    pub usage: Option<TokenUsage>,
+    pub estimate: UsageEstimate,
+    pub model: Model,
+}
+
+impl ChatText {
+    #[cfg(test)]
+    pub fn text_only(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            usage: None,
+            estimate: UsageEstimate::default(),
+            model: Model::default(),
+        }
+    }
+}
 
 /// The system-prompt line `tui_chart_hint` adds under the TUI. Its field
 /// names follow the chart spec in src/tui/rich/chart.rs.
@@ -45,6 +73,9 @@ pub struct Input {
     raw: (String, Vec<String>),
     patched_text: Option<String>,
     request_preamble: Option<String>,
+    /// Sent as its own first block of the user message, so a provider can
+    /// cache it apart from the text that follows.
+    cached_prefix: Option<String>,
     last_reply: Option<String>,
     continue_output: Option<String>,
     regenerate: bool,
@@ -55,7 +86,22 @@ pub struct Input {
     rag_name: Option<String>,
     with_session: bool,
     with_agent: bool,
+    /// Earlier turns, oldest first, placed before the current text by `build_messages`;
+    /// for a caller that keeps a conversation outside a session. Honoured only on the
+    /// role branch (`with_session` false), and callers keep it to user and assistant
+    /// turns.
+    history: Vec<Message>,
+    /// Makes the input eligible for the extended prompt-cache TTL. True for
+    /// any input seated on a session, root or spawned child, whose turns can
+    /// sit more than five minutes apart waiting on a human, tools or other
+    /// agents; `long_lived_with_ttl` sets it for other multi-turn callers.
+    /// One-shots keep the default TTL. `resolve_prompt_cache_ttl` decides.
     long_lived: bool,
+    agent_prompt_cache_ttl: Option<String>,
+    node_prompt_cache_ttl: Option<String>,
+    node_prompt_cache_history_ttl: Option<String>,
+    /// A spawned child or a graph llm node, which defaults to the 5m TTL.
+    is_subordinate: bool,
     chart_hint: bool,
 }
 
@@ -66,7 +112,6 @@ impl Input {
         let text = strip_image_slots(text);
         let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
-        let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
         Ok(Self {
             app_config: Arc::clone(&ctx.app.config),
@@ -78,6 +123,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -88,9 +134,42 @@ impl Input {
             rag_name: None,
             with_session,
             with_agent,
-            long_lived,
+            history: Vec::new(),
+            long_lived: with_session,
+            agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
+            node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
+            is_subordinate: captured.is_subordinate,
             chart_hint,
         })
+    }
+
+    /// `from_str` with an explicit role and `history` ahead of `text`: the context's
+    /// session and agent do not ride along, only the turns given.
+    pub fn with_history(
+        ctx: &RequestContext,
+        text: &str,
+        role: Role,
+        history: Vec<Message>,
+    ) -> Result<Self> {
+        let mut input = Self::from_str(ctx, text, Some(role))?;
+        input.history = history;
+        Ok(input)
+    }
+
+    /// Marks a multi-turn conversation kept outside a session, such as a
+    /// graph llm node's tool loop, as long-lived, with the node's own
+    /// `prompt_cache_ttl` if it sets one.
+    pub fn long_lived_with_ttl(mut self, node_prompt_cache_ttl: Option<String>) -> Self {
+        self.long_lived = true;
+        self.node_prompt_cache_ttl = node_prompt_cache_ttl;
+        self
+    }
+
+    /// A graph llm node's `prompt_cache_history_ttl`; see `history_uses_default_ttl`.
+    pub fn with_history_cache_ttl(mut self, ttl: Option<String>) -> Self {
+        self.node_prompt_cache_history_ttl = ttl;
+        self
     }
 
     /// Like `from_str` with an explicit role, except the input stays attached
@@ -115,6 +194,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -125,7 +205,12 @@ impl Input {
             rag_name: None,
             with_session,
             with_agent: ctx.agent.is_some(),
-            long_lived: is_long_lived(ctx, with_session),
+            history: Vec::new(),
+            long_lived: with_session,
+            agent_prompt_cache_ttl: agent_prompt_cache_ttl(ctx),
+            node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
+            is_subordinate: is_subordinate(ctx),
             chart_hint: chart_hint(ctx),
         })
     }
@@ -155,6 +240,7 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply: None,
             continue_output: None,
             regenerate: false,
@@ -165,7 +251,12 @@ impl Input {
             rag_name: None,
             with_session: false,
             with_agent: false,
+            history: Vec::new(),
             long_lived: false,
+            agent_prompt_cache_ttl: None,
+            node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
+            is_subordinate: false,
             chart_hint: false,
         }
     }
@@ -242,7 +333,6 @@ impl Input {
         }
         let chart_hint = role.is_none() && chart_hint(ctx);
         let (role, with_session, with_agent) = resolve_role(ctx, role)?;
-        let long_lived = is_long_lived(ctx, with_session);
         let captured = capture_input_config(ctx, &role);
         Ok(Self {
             app_config: Arc::clone(&ctx.app.config),
@@ -254,6 +344,7 @@ impl Input {
             raw: (raw_text.to_string(), raw_paths),
             patched_text: None,
             request_preamble: None,
+            cached_prefix: None,
             last_reply,
             continue_output: None,
             regenerate: false,
@@ -264,7 +355,12 @@ impl Input {
             rag_name: None,
             with_session,
             with_agent,
-            long_lived,
+            history: Vec::new(),
+            long_lived: with_session,
+            agent_prompt_cache_ttl: captured.agent_prompt_cache_ttl,
+            node_prompt_cache_ttl: None,
+            node_prompt_cache_history_ttl: None,
+            is_subordinate: captured.is_subordinate,
             chart_hint,
         })
     }
@@ -337,6 +433,12 @@ impl Input {
 
     pub fn set_request_preamble(&mut self, text: impl Into<String>) {
         self.request_preamble = Some(strip_image_slots(&text.into()));
+    }
+
+    pub fn set_cached_prefix(&mut self, text: impl Into<String>) {
+        // An empty cached block is rejected by Anthropic, so blank means none.
+        let text = strip_image_slots(&text.into());
+        self.cached_prefix = (!text.trim().is_empty()).then_some(text);
     }
 
     /// Copies the request-only state of `source`. Its text comes along with
@@ -458,12 +560,17 @@ impl Input {
         self
     }
 
+    pub(crate) fn tool_calls_mut(&mut self) -> Option<&mut MessageContentToolCalls> {
+        self.tool_calls.as_mut()
+    }
+
     pub fn into_checkpoint_continuation(mut self, ctx: &RequestContext) -> Self {
         self.tool_calls = None;
         self.text = TOOL_LOOP_CONTINUE_TEXT.into();
         self.raw = (TOOL_LOOP_CONTINUE_TEXT.into(), vec![]);
         self.patched_text = None;
         self.request_preamble = None;
+        self.cached_prefix = None;
         self.rag_name = None;
         self.medias.clear();
         self.data_urls.clear();
@@ -478,11 +585,39 @@ impl Input {
         init_client(&self.app_config, self.role().model().clone())
     }
 
-    pub async fn fetch_chat_text(&self) -> Result<String> {
+    pub async fn fetch_chat_text(&self) -> Result<ChatText> {
         let client = self.create_client()?;
-        let text = client.chat_completions(self.clone()).await?.text;
-        let text = strip_think_tag(&text).to_string();
-        Ok(text)
+        let reply = client.chat_completions(self.clone()).await?;
+        let (usage, estimate) = fill_missing_usage(
+            reply.usage.clone(),
+            true,
+            || self.estimate_prompt_tokens(client.model()),
+            estimate_reply_output_tokens(&reply),
+        );
+        Ok(ChatText {
+            text: strip_think_tag(&reply.text).to_string(),
+            usage,
+            estimate,
+            model: client.model().clone(),
+        })
+    }
+
+    /// The prompt tokens this input would send to `model`: its messages and,
+    /// when the model takes them, its function declarations.
+    pub fn estimate_prompt_tokens(&self, model: &Model) -> u64 {
+        let messages = self
+            .build_messages()
+            .map(|messages| model.total_tokens(&messages))
+            .unwrap_or(0);
+        let functions = match &self.functions {
+            Some(functions) if model.supports_function_calling() => {
+                serde_json::to_string(functions)
+                    .map(|json| estimate_token_length(&json))
+                    .unwrap_or(0)
+            }
+            _ => 0,
+        };
+        messages.saturating_add(functions) as u64
     }
 
     pub fn prepare_completion_data(
@@ -524,12 +659,17 @@ impl Input {
         } else {
             None
         };
-        let extended_ttl = matches!(
+        let prompt_cache_ttl = resolve_prompt_cache_ttl(
+            self.long_lived,
             self.app_config.prompt_cache_ttl.as_deref(),
-            None | Some(EXTENDED_PROMPT_CACHE_TTL)
+            self.agent_prompt_cache_ttl.as_deref(),
+            self.node_prompt_cache_ttl.as_deref(),
+            self.is_subordinate,
         );
-        let prompt_cache_ttl =
-            (self.long_lived && extended_ttl).then(|| EXTENDED_PROMPT_CACHE_TTL.to_string());
+        let history_uses_default_ttl = history_uses_default_ttl(
+            prompt_cache_ttl.as_deref(),
+            self.node_prompt_cache_history_ttl.as_deref(),
+        );
         Ok(ChatCompletionsData {
             messages,
             temperature,
@@ -539,6 +679,8 @@ impl Input {
             stream,
             prompt_cache_ttl,
             structured_output,
+            cache_leading_user_block: self.cached_prefix.is_some(),
+            history_uses_default_ttl,
         })
     }
 
@@ -564,10 +706,21 @@ impl Input {
     }
 
     pub fn build_messages(&self) -> Result<Vec<Message>> {
+        debug_assert!(self.history.is_empty() || !self.with_session);
         let mut messages = if let Some(session) = self.session(&self.session) {
             session.build_messages(self)
         } else {
-            self.role().build_messages(self)
+            let mut messages = self.role().build_messages(self);
+            if !self.history.is_empty() {
+                // Ahead of the current turn, so a leading system prompt stays first
+                // and a trailing continuation stays last.
+                let at = messages
+                    .iter()
+                    .rposition(|message| message.role.is_user())
+                    .unwrap_or(messages.len());
+                messages.splice(at..at, self.history.iter().cloned());
+            }
+            messages
         };
         if let Some(tool_calls) = &self.tool_calls {
             messages.push(Message::new(
@@ -708,17 +861,32 @@ impl Input {
 
     /// Splits the text at each `IMAGE_SLOT`, the i-th slot taking the i-th
     /// image. Slots beyond the images are dropped; images without a slot
-    /// follow the text, as `.file` has always sent them.
+    /// follow the text, as `.file` has always sent them. A cached prefix
+    /// leads as a part of its own, never joined to the text.
     pub fn message_content(&self) -> MessageContent {
         let text = self.text_with_preamble();
+        let mut parts: Vec<MessageContentPart> = self
+            .cached_prefix
+            .iter()
+            .map(|prefix| MessageContentPart::Text {
+                text: prefix.clone(),
+            })
+            .collect();
+        let leading = parts.len();
         if self.medias.is_empty() {
-            return MessageContent::Text(strip_image_slots(&text));
+            let text = strip_image_slots(&text);
+            if leading == 0 {
+                return MessageContent::Text(text);
+            }
+            if !text.is_empty() {
+                parts.push(MessageContentPart::Text { text });
+            }
+            return MessageContent::Array(parts);
         }
         let image_part = |url: &String| MessageContentPart::ImageUrl {
             image_url: ImageUrl { url: url.clone() },
         };
         let mut medias = self.medias.iter();
-        let mut parts = Vec::new();
         let mut pending = String::new();
         for (index, piece) in text.split(IMAGE_SLOT).enumerate() {
             if index > 0
@@ -730,7 +898,7 @@ impl Input {
             }
             pending.push_str(piece);
         }
-        if !parts.is_empty() {
+        if parts.len() > leading {
             push_trimmed_text(&mut parts, &pending);
         } else if !self.text.is_empty() || self.request_preamble.is_some() {
             parts.push(MessageContentPart::Text { text: pending });
@@ -756,13 +924,6 @@ fn resolve_role(ctx: &RequestContext, role: Option<Role>) -> Result<(Role, bool,
             ctx.agent.is_some(),
         )),
     }
-}
-
-/// A root context seated on a session is paced by a human, so its turns are
-/// often more than five minutes apart. Spawned children and detached
-/// one-shots run back to back and keep the provider's default cache TTL.
-fn is_long_lived(ctx: &RequestContext, with_session: bool) -> bool {
-    ctx.self_agent_id.is_none() && with_session
 }
 
 /// Only the root conversation, whose replies the transcript draws, gets the
@@ -801,6 +962,8 @@ struct CapturedInputConfig {
     session: Option<Session>,
     rag: Option<Arc<Rag>>,
     functions: Option<Vec<FunctionDeclaration>>,
+    agent_prompt_cache_ttl: Option<String>,
+    is_subordinate: bool,
 }
 
 fn capture_input_config(ctx: &RequestContext, role: &Role) -> CapturedInputConfig {
@@ -809,7 +972,50 @@ fn capture_input_config(ctx: &RequestContext, role: &Role) -> CapturedInputConfi
         session: ctx.session.clone(),
         rag: ctx.rag.clone(),
         functions: ctx.select_functions(role),
+        agent_prompt_cache_ttl: agent_prompt_cache_ttl(ctx),
+        is_subordinate: is_subordinate(ctx),
     }
+}
+
+fn agent_prompt_cache_ttl(ctx: &RequestContext) -> Option<String> {
+    ctx.agent
+        .as_ref()
+        .and_then(|agent| agent.prompt_cache_ttl())
+        .map(str::to_string)
+}
+
+fn is_subordinate(ctx: &RequestContext) -> bool {
+    ctx.self_agent_id.is_some() || ctx.in_graph_llm_node
+}
+
+/// The TTL a request asks for, or None for the provider default (5m). A
+/// global value other than "1h" is a hard off switch. Otherwise the node's
+/// setting wins over the agent's, then a global "1h" applies to everyone,
+/// and with nothing set a root gets 1h while a subordinate gets 5m. A
+/// setting other than "1h" counts as 5m.
+fn resolve_prompt_cache_ttl(
+    long_lived: bool,
+    global: Option<&str>,
+    agent: Option<&str>,
+    node: Option<&str>,
+    is_subordinate: bool,
+) -> Option<String> {
+    if !long_lived || global.is_some_and(|ttl| ttl != EXTENDED_PROMPT_CACHE_TTL) {
+        return None;
+    }
+    let extended = match node.or(agent) {
+        Some(ttl) => ttl == EXTENDED_PROMPT_CACHE_TTL,
+        None => global.is_some() || !is_subordinate,
+    };
+    extended.then(|| EXTENDED_PROMPT_CACHE_TTL.to_string())
+}
+
+/// Whether the moving history breakpoints drop to the default TTL while the
+/// stable ones keep `resolved`. It only ever shortens: with no extended TTL
+/// resolved there is nothing to drop, and any value other than "1h" counts
+/// as 5m.
+fn history_uses_default_ttl(resolved: Option<&str>, history: Option<&str>) -> bool {
+    resolved.is_some() && history.is_some_and(|ttl| ttl != EXTENDED_PROMPT_CACHE_TTL)
 }
 
 type ResolvePathsOutput = (
@@ -1391,6 +1597,44 @@ mod tests {
     }
 
     #[test]
+    fn refresh_session_snapshot_keeps_mesh_instance_id_same_session() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let mut input = Input::from_str(&ctx, "hello", None).unwrap();
+        assert_eq!(input.session.as_ref().unwrap().mesh_instance_id(), None);
+
+        let id = ctx
+            .session
+            .as_mut()
+            .unwrap()
+            .ensure_mesh_instance_id()
+            .to_string();
+        input.refresh_session(&ctx);
+
+        assert_eq!(
+            input.session.as_ref().unwrap().mesh_instance_id(),
+            Some(id.as_str()),
+            "a refreshed request snapshot is the same session, not a new lineage"
+        );
+    }
+
+    #[test]
+    fn capture_input_config_snapshot_keeps_mesh_instance_id_same_session() {
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        let id = session.ensure_mesh_instance_id().to_string();
+        ctx.session = Some(session);
+        let role = Role::new("custom", "be helpful");
+
+        let captured = capture_input_config(&ctx, &role);
+
+        assert_eq!(
+            captured.session.as_ref().unwrap().mesh_instance_id(),
+            Some(id.as_str())
+        );
+    }
+
+    #[test]
     fn resolve_paths_detects_last_reply_syntax() {
         let loaders = HashMap::new();
         let (_, _, _, _, _, with_last_reply) =
@@ -1627,20 +1871,173 @@ mod tests {
         assert_eq!(prompt_cache_ttl_of(&detached), None);
     }
 
-    #[test]
-    fn spawned_child_turn_keeps_the_default_prompt_cache_ttl() {
-        let parent = create_test_ctx();
+    fn session_seated_child_of(parent: &RequestContext) -> RequestContext {
         let mut child = RequestContext::new_for_child(
             Arc::clone(&parent.app),
-            &parent,
+            parent,
             1,
             Arc::new(crate::supervisor::mailbox::Inbox::new()),
             "agent_test_1".to_string(),
         );
         child.session = Some(Session::default());
+        child
+    }
+
+    #[test]
+    fn spawned_child_session_turn_requests_the_default_prompt_cache_ttl() {
+        let child = session_seated_child_of(&create_test_ctx());
         let input = Input::from_str(&child, "test", None).unwrap();
         assert!(input.with_session());
         assert_eq!(prompt_cache_ttl_of(&input), None);
+    }
+
+    fn with_agent_prompt_cache_ttl(mut ctx: RequestContext, ttl: &str) -> RequestContext {
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "test-agent".to_string(),
+            prompt_cache_ttl: Some(ttl.to_string()),
+            ..AgentConfig::default()
+        }));
+        ctx
+    }
+
+    #[test]
+    fn agent_prompt_cache_ttl_1h_extends_its_child_turns() {
+        let child = with_agent_prompt_cache_ttl(session_seated_child_of(&create_test_ctx()), "1h");
+        let input = Input::from_str(&child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&input).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn node_prompt_cache_ttl_1h_extends_a_graph_llm_node() {
+        let mut ctx = create_test_ctx();
+        ctx.in_graph_llm_node = true;
+        let role = Some(Role::new("r", "p"));
+        let default = Input::from_str(&ctx, "test", role.clone())
+            .unwrap()
+            .long_lived_with_ttl(None);
+        assert_eq!(prompt_cache_ttl_of(&default), None);
+
+        let extended = Input::from_str(&ctx, "test", role)
+            .unwrap()
+            .long_lived_with_ttl(Some("1h".to_string()));
+        assert_eq!(prompt_cache_ttl_of(&extended).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn history_uses_default_ttl_only_shortens_an_extended_ttl() {
+        let cases: &[(Option<&str>, Option<&str>, bool)] = &[
+            (None, Some("5m"), false),
+            (Some("1h"), None, false),
+            (Some("1h"), Some("5m"), true),
+            (Some("1h"), Some("1h"), false),
+            (Some("1h"), Some("bogus"), true),
+        ];
+        for &(resolved, history, expected) in cases {
+            assert_eq!(
+                history_uses_default_ttl(resolved, history),
+                expected,
+                "resolved={resolved:?} history={history:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn node_prompt_cache_history_ttl_reaches_the_completion_data() {
+        let graph_node_ctx = |global: Option<&str>| {
+            let mut app = AppState::test_default();
+            app.config = Arc::new(AppConfig {
+                prompt_cache_ttl: global.map(str::to_string),
+                ..AppConfig::default()
+            });
+            let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+            ctx.in_graph_llm_node = true;
+            ctx
+        };
+        let data_of = |ctx: &RequestContext| {
+            let input = Input::from_str(ctx, "test", Some(Role::new("r", "p")))
+                .unwrap()
+                .long_lived_with_ttl(Some("1h".to_string()))
+                .with_history_cache_ttl(Some("5m".to_string()));
+            let data = input
+                .prepare_completion_data(input.role().model(), false)
+                .unwrap();
+            (data.prompt_cache_ttl, data.history_uses_default_ttl)
+        };
+
+        assert_eq!(
+            data_of(&graph_node_ctx(None)),
+            (Some("1h".to_string()), true)
+        );
+        assert_eq!(data_of(&graph_node_ctx(Some("5m"))), (None, false));
+    }
+
+    #[test]
+    fn global_prompt_cache_ttl_1h_extends_spawned_child_turns() {
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            prompt_cache_ttl: Some("1h".to_string()),
+            ..AppConfig::default()
+        });
+        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let child = session_seated_child_of(&ctx);
+        let input = Input::from_str(&child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&input).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn resolve_prompt_cache_ttl_precedence() {
+        type Case<'a> = (
+            bool,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<&'a str>,
+            bool,
+            Option<&'a str>,
+        );
+        let cases: &[Case] = &[
+            (true, None, None, None, false, Some("1h")),
+            (true, None, None, None, true, None),
+            (false, None, Some("1h"), Some("1h"), false, None),
+            (true, Some("5m"), Some("1h"), Some("1h"), false, None),
+            (true, Some("10m"), None, None, false, None),
+            (true, Some("1h"), None, None, true, Some("1h")),
+            (true, Some("1h"), Some("5m"), None, true, None),
+            (true, Some("1h"), None, Some("5m"), false, None),
+            (true, None, Some("1h"), None, true, Some("1h")),
+            (true, None, Some("5m"), None, false, None),
+            (true, None, Some("1h"), Some("5m"), true, None),
+            (true, None, Some("5m"), Some("1h"), true, Some("1h")),
+        ];
+        for &(long_lived, global, agent, node, is_subordinate, expected) in cases {
+            assert_eq!(
+                resolve_prompt_cache_ttl(long_lived, global, agent, node, is_subordinate)
+                    .as_deref(),
+                expected,
+                "long_lived={long_lived} global={global:?} agent={agent:?} node={node:?} \
+                 is_subordinate={is_subordinate}"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_role_input_requests_the_extended_ttl_only_when_marked_long_lived() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let one_shot = Input::from_str(&ctx, "test", Some(Role::new("r", "p"))).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&one_shot), None);
+
+        let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
+            .unwrap()
+            .long_lived_with_ttl(None);
+        assert_eq!(prompt_cache_ttl_of(&marked).as_deref(), Some("1h"));
+    }
+
+    #[test]
+    fn detached_text_keeps_the_default_prompt_cache_ttl() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let detached = Input::detached_text(&ctx, "test");
+        assert_eq!(prompt_cache_ttl_of(&detached), None);
     }
 
     #[test]
@@ -1654,6 +2051,19 @@ mod tests {
         ctx.session = Some(Session::default());
         let input = Input::from_str(&ctx, "test", None).unwrap();
         assert_eq!(prompt_cache_ttl_of(&input), None);
+
+        let child = session_seated_child_of(&ctx);
+        let child_input = Input::from_str(&child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&child_input), None);
+
+        let opted_in_child = with_agent_prompt_cache_ttl(session_seated_child_of(&ctx), "1h");
+        let opted_in_input = Input::from_str(&opted_in_child, "test", None).unwrap();
+        assert_eq!(prompt_cache_ttl_of(&opted_in_input), None);
+
+        let marked = Input::from_str(&ctx, "test", Some(Role::new("r", "p")))
+            .unwrap()
+            .long_lived_with_ttl(Some("1h".to_string()));
+        assert_eq!(prompt_cache_ttl_of(&marked), None);
     }
 
     fn structured_spec() -> StructuredOutputSpec {
@@ -2246,6 +2656,153 @@ mod tests {
         assert_eq!(tool_calls.tool_results.len(), 2);
     }
 
+    fn turn(role: MessageRole, text: &str) -> Message {
+        Message::new(role, MessageContent::Text(text.to_string()))
+    }
+
+    fn roles_and_texts(messages: &[Message]) -> Vec<(MessageRole, String)> {
+        messages
+            .iter()
+            .map(|message| (message.role, message.content.to_text()))
+            .collect()
+    }
+
+    #[test]
+    fn with_history_places_the_turns_between_the_system_prompt_and_the_current_text() {
+        let ctx = create_test_ctx();
+        let history = vec![
+            turn(MessageRole::User, "first question"),
+            turn(MessageRole::Assistant, "first answer"),
+        ];
+        let input =
+            Input::with_history(&ctx, "second question", Role::new("r", "be terse"), history)
+                .unwrap();
+
+        assert_eq!(
+            roles_and_texts(&input.build_messages().unwrap()),
+            vec![
+                (MessageRole::System, "be terse".to_string()),
+                (MessageRole::User, "first question".to_string()),
+                (MessageRole::Assistant, "first answer".to_string()),
+                (MessageRole::User, "second question".to_string()),
+            ]
+        );
+        assert!(!input.with_session());
+        assert!(!input.with_agent());
+    }
+
+    #[test]
+    fn with_history_under_an_empty_prompt_leads_with_the_turns() {
+        let ctx = create_test_ctx();
+        let history = vec![
+            turn(MessageRole::User, "first question"),
+            turn(MessageRole::Assistant, "first answer"),
+        ];
+        let input =
+            Input::with_history(&ctx, "second question", Role::new("r", ""), history).unwrap();
+
+        assert_eq!(
+            roles_and_texts(&input.build_messages().unwrap()),
+            vec![
+                (MessageRole::User, "first question".to_string()),
+                (MessageRole::Assistant, "first answer".to_string()),
+                (MessageRole::User, "second question".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_history_survives_merged_tool_results() {
+        let ctx = create_test_ctx();
+        let history = vec![
+            turn(MessageRole::User, "first question"),
+            turn(MessageRole::Assistant, "first answer"),
+        ];
+        let input = Input::with_history(&ctx, "now", Role::new("r", "be terse"), history)
+            .unwrap()
+            .merge_tool_results("calling".into(), vec![tool_result("id-1", "ok")])
+            .merge_tool_results("again".into(), vec![tool_result("id-2", "ok2")]);
+
+        let messages = input.build_messages().unwrap();
+        assert_eq!(messages.len(), 5, "{messages:?}");
+        assert_eq!(
+            roles_and_texts(&messages[..4]),
+            vec![
+                (MessageRole::System, "be terse".to_string()),
+                (MessageRole::User, "first question".to_string()),
+                (MessageRole::Assistant, "first answer".to_string()),
+                (MessageRole::User, "now".to_string()),
+            ]
+        );
+        assert!(matches!(messages[4].content, MessageContent::ToolCalls(_)));
+    }
+
+    #[test]
+    fn with_history_lands_after_the_roles_few_shot_cases() {
+        let ctx = create_test_ctx();
+        let history = vec![
+            turn(MessageRole::User, "first question"),
+            turn(MessageRole::Assistant, "first answer"),
+        ];
+        let role = Role::new(
+            "r",
+            "be terse\n### INPUT:\nping\n### OUTPUT:\npong\n### INPUT:\nhi\n### OUTPUT:\nhey\n",
+        );
+        let input = Input::with_history(&ctx, "second question", role, history).unwrap();
+
+        assert_eq!(
+            roles_and_texts(&input.build_messages().unwrap()),
+            vec![
+                (MessageRole::System, "be terse".to_string()),
+                (MessageRole::User, "ping".to_string()),
+                (MessageRole::Assistant, "pong".to_string()),
+                (MessageRole::User, "hi".to_string()),
+                (MessageRole::Assistant, "hey".to_string()),
+                (MessageRole::User, "first question".to_string()),
+                (MessageRole::Assistant, "first answer".to_string()),
+                (MessageRole::User, "second question".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn with_history_keeps_the_continuation_last() {
+        let ctx = create_test_ctx();
+        let history = vec![
+            turn(MessageRole::User, "first question"),
+            turn(MessageRole::Assistant, "first answer"),
+        ];
+        let mut input =
+            Input::with_history(&ctx, "second question", Role::new("r", "be terse"), history)
+                .unwrap();
+        input.set_continue_output("so far ");
+
+        assert_eq!(
+            roles_and_texts(&input.build_messages().unwrap()),
+            vec![
+                (MessageRole::System, "be terse".to_string()),
+                (MessageRole::User, "first question".to_string()),
+                (MessageRole::Assistant, "first answer".to_string()),
+                (MessageRole::User, "second question".to_string()),
+                (MessageRole::Assistant, "so far ".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn from_str_carries_no_history() {
+        let ctx = create_test_ctx();
+        let input = Input::from_str(&ctx, "alone", Some(Role::new("r", "be terse"))).unwrap();
+        assert!(input.history.is_empty());
+        assert_eq!(
+            roles_and_texts(&input.build_messages().unwrap()),
+            vec![
+                (MessageRole::System, "be terse".to_string()),
+                (MessageRole::User, "alone".to_string()),
+            ]
+        );
+    }
+
     #[test]
     fn into_checkpoint_continuation_resets_turn_state_keeps_role_session_functions() {
         let mut ctx = create_test_ctx();
@@ -2626,6 +3183,68 @@ mod tests {
         let input = input_with_text_and_images(&format!("a{IMAGE_SLOT}b"), vec![]);
 
         assert!(matches!(input.message_content(), MessageContent::Text(text) if text == "ab"));
+    }
+
+    #[test]
+    fn cached_prefix_leads_as_its_own_part_and_asks_for_its_own_breakpoint() {
+        let mut input = input_with_text_and_images("item text", vec![]);
+        let model = input.role().model().clone();
+        assert!(
+            !input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+        input.set_cached_prefix("shared facts");
+
+        assert_eq!(
+            part_list(input.message_content()),
+            vec!["shared facts".to_string(), "item text".to_string()]
+        );
+        assert!(
+            input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+        assert_eq!(input.text(), "item text");
+    }
+
+    #[test]
+    fn blank_cached_prefix_clears_it() {
+        let mut input = input_with_text_and_images("item text", vec![]);
+        let model = input.role().model().clone();
+        input.set_cached_prefix("shared facts");
+
+        input.set_cached_prefix(format!(" {IMAGE_SLOT}\n"));
+
+        assert!(
+            matches!(input.message_content(), MessageContent::Text(text) if text == "item text")
+        );
+        assert!(
+            !input
+                .prepare_completion_data(&model, false)
+                .unwrap()
+                .cache_leading_user_block
+        );
+    }
+
+    #[test]
+    fn cached_prefix_leads_ahead_of_text_and_images() {
+        let one = png_data_url(1);
+        let mut input =
+            input_with_text_and_images(&format!("look {IMAGE_SLOT} here"), vec![one.clone()]);
+        input.set_cached_prefix("shared facts");
+
+        assert_eq!(
+            part_list(input.message_content()),
+            vec![
+                "shared facts".to_string(),
+                "look".to_string(),
+                format!("image:{one}"),
+                "here".to_string(),
+            ]
+        );
     }
 
     #[test]

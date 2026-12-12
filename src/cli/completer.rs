@@ -1,7 +1,8 @@
+use crate::client::oauth::list_oauth_capable_clients;
 use crate::client::{ModelType, list_models};
 use crate::config::paths;
 use crate::config::{
-    AppConfig, Config, labeled_session_names, list_agents_with_descriptions, sanitize_display_text,
+    AppConfig, Config, labeled_session_names, list_agents_for_humans, sanitize_display_text,
     session_scope_dirs,
 };
 use crate::vault::Vault;
@@ -75,16 +76,12 @@ pub(super) fn role_completer(current: &OsStr) -> Vec<CompletionCandidate> {
 
 pub(super) fn agent_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
-    list_agents_with_descriptions()
+    list_agents_for_humans()
         .into_iter()
-        .filter(|(a, _)| a.starts_with(&*cur))
-        .map(|(name, desc)| {
-            let help = if desc.is_empty() {
-                None
-            } else {
-                Some(desc.into())
-            };
-            CompletionCandidate::new(name).help(help)
+        .filter(|listing| listing.name.starts_with(&*cur))
+        .map(|listing| {
+            let help = listing.help_option().map(Into::into);
+            CompletionCandidate::new(listing.name).help(help)
         })
         .collect()
 }
@@ -192,6 +189,18 @@ pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> 
         .collect()
 }
 
+pub(super) fn oauth_client_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    match load_app_config_for_completion() {
+        Ok(app_config) => list_oauth_capable_clients(&app_config.clients)
+            .into_iter()
+            .filter(|name| name.starts_with(&*cur))
+            .map(CompletionCandidate::new)
+            .collect(),
+        Err(_) => vec![],
+    }
+}
+
 pub(super) fn secrets_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
     match load_app_config_for_completion() {
@@ -213,9 +222,24 @@ pub(super) fn secrets_completer(current: &OsStr) -> Vec<CompletionCandidate> {
 mod tests {
     use super::*;
     use crate::config::default_sessions_dir;
+    use crate::config::reserved_agents::{BuiltinSourceGuard, FixedDirSource};
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use serial_test::serial;
     use std::path::Path;
+    use std::sync::Arc;
+
+    fn candidate_names(candidates: &[CompletionCandidate]) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|c| c.get_value().to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn write_session(dir: &Path, name: &str) {
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join(format!("{name}.yaml")), "").unwrap();
+    }
 
     fn seed(dir: &Path, name: &str) {
         fs::create_dir_all(dir).unwrap();
@@ -232,6 +256,53 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn agent_completer_lists_builtin_envoy_with_marker() {
+        let _guard = TestConfigDirGuard::new("completer-envoy");
+
+        let candidates = agent_completer(OsStr::new(""));
+
+        let envoy = candidates
+            .iter()
+            .find(|c| c.get_value() == "envoy")
+            .expect("envoy candidate");
+        let help = envoy.get_help().expect("envoy help").to_string();
+        assert!(help.contains("(built-in)"), "{help}");
+    }
+
+    #[test]
+    #[serial]
+    fn agent_completer_filters_by_prefix() {
+        let _guard = TestConfigDirGuard::new("completer-prefix");
+
+        assert_eq!(
+            candidate_names(&agent_completer(OsStr::new("env"))),
+            vec!["envoy".to_string()]
+        );
+        assert!(agent_completer(OsStr::new("zzz")).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn oauth_client_completer_offers_only_the_oauth_clients() {
+        let _guard = TestConfigDirGuard::new("completer-oauth");
+        fs::write(
+            paths::config_file(),
+            "model: keyed:test-chat\nclients:\n  - type: claude\n    name: work\n    auth: oauth\n  - type: claude\n    name: keyed\n    api_key: sk-test\n    models:\n      - name: test-chat\n  - type: claude\n    name: home\n    auth: oauth\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new(""))),
+            ["work", "home"]
+        );
+        assert_eq!(
+            candidate_names(&oauth_client_completer(OsStr::new("h"))),
+            ["home"]
+        );
     }
 
     #[test]
@@ -257,6 +328,48 @@ mod tests {
                 ("only-ws".to_string(), Some("workspace".to_string())),
                 ("only-global".to_string(), Some("global".to_string())),
             ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_never_list_shadow_reserved_dir() {
+        let _guard = TestConfigDirGuard::new("completer-shadow-sessions");
+        write_session(&paths::agents_data_dir().join("envoy"), "leak");
+
+        let names = candidate_names(&session_candidates("", Some("envoy")));
+
+        assert!(!names.contains(&"leak".to_string()), "got: {names:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_list_registered_builtin_sessions() {
+        let guard = TestConfigDirGuard::new("completer-builtin-sessions");
+        write_session(&paths::agents_data_dir().join("envoy"), "leak");
+        let dir = guard.path.join("builtin-envoy");
+        write_session(&dir, "real");
+        let _source = BuiltinSourceGuard::new(Arc::new(FixedDirSource(dir)));
+
+        let names = candidate_names(&session_candidates("", Some("Envoy")));
+
+        assert_eq!(names, vec!["real".to_string()]);
+    }
+
+    #[test]
+    #[serial]
+    fn session_candidates_list_user_agent_sessions() {
+        let _guard = TestConfigDirGuard::new("completer-user-sessions");
+        write_session(&paths::agents_data_dir().join("other"), "mine");
+        write_session(&paths::agents_data_dir().join("other"), "yours");
+
+        let mut names = candidate_names(&session_candidates("", Some("other")));
+        names.sort();
+        assert_eq!(names, vec!["mine".to_string(), "yours".to_string()]);
+
+        assert_eq!(
+            candidate_names(&session_candidates("m", Some("other"))),
+            vec!["mine".to_string()]
         );
     }
 

@@ -69,7 +69,7 @@ set -euo pipefail
 here="${BASH_SOURCE[0]%/*}"
 [[ "$here" != "${BASH_SOURCE[0]}" ]] || here=.
 here="$(cd "$here" && pwd)"
-# shellcheck source=leak_scan.sh
+# shellcheck source-path=SCRIPTDIR source=leak_scan.sh
 source "$here/leak_scan.sh"
 repo="$(cd "$here/../.." && pwd)"
 binary="$repo/target/release/coyote"

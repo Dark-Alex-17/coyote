@@ -75,7 +75,7 @@ mod transcript {
     //!   walks back to the bottom, and Shift+G jumps there only while the
     //!   composer is empty;
     //! - a streamed `<think>` span never shows in the assistant cell, during
-    //!   the stream or after it;
+    //!   the stream or after it, past the folded `Thinking` row it leaves;
     //! - a folded header cuts a long argument to its budget;
     //! - a bookkeeping call (`job__list`) takes one line with no status;
     //! - a mouse click on a folded tool row opens it and a second click folds
@@ -95,7 +95,10 @@ mod transcript {
     //! - Esc over a focused row mid-turn interrupts the turn;
     //! - Ctrl+X, PgUp and End keep working under a tool's Confirm modal and the
     //!   Input modal, and leave the question up;
-    //! - a folded tool header at forty columns is one row ending in `ok`.
+    //! - a folded tool header at forty columns is one row ending in `ok`;
+    //! - `Alt+A` lists the notifications a resumed session brought back,
+    //!   `Enter` opens one with its whole body, and two `Esc`s step back to
+    //!   an intact screen.
     use std::fs;
     use std::path::Path;
     use std::time::Duration;
@@ -566,8 +569,9 @@ mod transcript {
 
     // ---------------------------------------------------------------------
     // A reasoning model streams its thinking as a `<think>` span ahead of
-    // the answer. The assistant cell shows the answer alone: no tag and no
-    // word of the reasoning, during the stream or once the reply is done.
+    // the answer. The assistant cell shows the answer under a folded
+    // `Thinking` row: no tag and no word of the reasoning, during the
+    // stream or once the reply is done.
     // ---------------------------------------------------------------------
 
     #[test]
@@ -600,6 +604,10 @@ mod transcript {
         assert!(
             frame.contains(&squeezed("the answer n7p")),
             "the answer is not on screen:\n{frame}"
+        );
+        assert!(
+            frame.contains("Thinking"),
+            "the folded reasoning row is not on screen:\n{frame}"
         );
         assert!(
             !frame.contains("<think>") && !frame.contains("</think>"),
@@ -1904,6 +1912,85 @@ mod transcript {
             }
         }
         quit_declining_save(&mut pty);
+    }
+
+    /// A session saved with a notification lists it under `Alt+A`; `Enter`
+    /// shows its body, and `Esc` closes the notification, then the list.
+    /// The frames are 100 columns wide, so the notification opens beside
+    /// the list. Reading the notification marks the session as changed, so
+    /// the exit declines the save it may ask for.
+    #[test]
+    fn alt_a_lists_a_resumed_session_s_notifications_and_esc_steps_back() {
+        let dir = fresh_config_dir("notices-resumed");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        write_session(&dir, "noticed", 1);
+        let path = dir.join("sessions").join("noticed.yaml");
+        let mut yaml = fs::read_to_string(&path).unwrap();
+        yaml.push_str(
+            "notifications:\n\
+             - id: n-1\n  source: escalation\n  who: Priya / reviewer\n\
+             \x20 summary: 'Asks: share docs/plan.md?'\n\
+             \x20 body: \"Asks: share docs/plan.md?\\n\\nThe envoy holds its reply until you answer.\"\n\
+             \x20 next_step: '.mesh envoy answer q-1 \"\"'\n\
+             \x20 needs_you: true\n  received: 1700000000\n",
+        );
+        fs::write(&path, yaml).unwrap();
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "noticed"]);
+        pty.wait_for("previous conversation", PTY_DEADLINE)
+            .expect("the resumed history never showed its divider");
+        pty.read_for(HOTKEY_GAP);
+
+        pty.send(b"\x1ba").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "share docs/plan.md?",
+            "Alt+A did not list the notification",
+        );
+        assert!(frame.contains("Notifications"), "{frame}");
+
+        pty.send(b"\r").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "holds its reply",
+            "Enter did not open the notification",
+        );
+        let flat = squeezed(&frame);
+        for hint in [
+            "j/k scroll  c command  d dismiss  Esc back",
+            "Tab/h focus list  Esc back",
+        ] {
+            assert!(flat.contains(&squeezed(hint)), "{hint:?}:\n{frame}");
+        }
+
+        pty.send(b"\x1b").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "D dismiss all",
+            "the first Esc closed more than the notification",
+        );
+        assert!(frame.contains("Notifications"), "{frame}");
+        assert!(
+            !squeezed(&frame).contains(&squeezed("holds its reply")),
+            "{frame}"
+        );
+
+        pty.send(b"\x1b").unwrap();
+        let frame = repainted_frame_showing(
+            &mut pty,
+            "answer 00000",
+            "the second Esc did not give the transcript back",
+        );
+        assert!(!frame.contains("Notifications"), "{frame}");
+        let flat = squeezed(&frame);
+        for shown in ["dryrun:dry-model", "noticed", "Type a prompt"] {
+            assert!(
+                flat.contains(&squeezed(shown)),
+                "{shown:?} is not shown:\n{frame}"
+            );
+        }
+        let transcript = quit_declining_save(&mut pty);
+        assert_tty_restored(&transcript);
     }
 
     /// `.session <name>` inside the TUI shows the session's history as
@@ -4216,8 +4303,10 @@ mod binary_threads {
             !squeezed(&opened).contains("kiddonem9f"),
             "the malformed child file still showed its old transcript:\n{opened}"
         );
-        pty.send(b"\x1b").unwrap();
-        pty.read_for(Duration::from_millis(300));
+        for _ in 0..2 {
+            pty.send(b"\x1b").unwrap();
+            pty.read_for(Duration::from_millis(300));
+        }
         pty.send(b"q").unwrap();
         pty.read_for(Duration::from_millis(300));
 

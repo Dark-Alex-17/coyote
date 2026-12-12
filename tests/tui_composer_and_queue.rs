@@ -186,7 +186,7 @@ mod queue_vi_and_headless {
 
         let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "log_path", info_at, "the output of `.info`");
+        wait_for_squeezed_after(&mut pty, INFO_LAST_ROW, info_at, "the output of `.info`");
         let at = repaint_until(&mut pty, 40, 101, |f| f.contains("Esc to interrupt"));
         let frame = since(&pty, at);
         assert!(
@@ -210,7 +210,7 @@ mod queue_vi_and_headless {
             .split_once("replyoneni4")
             .unwrap_or_else(|| panic!("the rest of the reply is out of view:\n{frame}"));
         assert!(
-            above.contains("log_path") && !below.contains("log_path"),
+            above.contains(INFO_LAST_ROW) && !below.contains(INFO_LAST_ROW),
             "the rest of the reply is not below the output of `.info`:\n{frame}"
         );
         pty.read_for(Duration::from_millis(500));
@@ -263,11 +263,10 @@ mod queue_vi_and_headless {
         );
         pty.read_for(Duration::from_millis(500));
 
-        let info_at = pty.raw().len();
         pty.send(b".info\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "log_path", info_at, "the idle `.info`");
-        // Tall enough for the head of the output, where the setting is.
-        let at = repaint_showing(&mut pty, 90, 101, &["temperature 0.5"]);
+        // A full repaint, tall enough for the whole table: the diffed frame
+        // after `.info` can paint its rows in pieces.
+        let at = repaint_showing(&mut pty, 140, 101, &["temperature 0.5", INFO_LAST_ROW]);
         let info = since(&pty, at);
         assert!(
             squeezed(&info).contains("temperature0.5"),
@@ -331,13 +330,16 @@ mod queue_vi_and_headless {
         );
         pty.read_for(Duration::from_millis(500));
         assert_eq!(fake.served(), 1, "a command reached the model");
-        let info_at = pty.raw().len();
+
         pty.send(b".info\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "log_path", info_at, "the idle `.info`");
-        let at = repaint_until(&mut pty, 90, 101, |f| {
+        // A full repaint: the diffed frame after `.info` can paint its rows
+        // in pieces.
+        let at = repaint_until(&mut pty, 140, 101, |f| {
             squeezed(f)
                 .rsplit_once(">.info")
-                .is_some_and(|(_, listing)| listing.contains("temperature"))
+                .is_some_and(|(_, listing)| {
+                    listing.contains("temperature") && listing.contains(&squeezed(INFO_LAST_ROW))
+                })
         });
         let info = since(&pty, at);
         let info = squeezed(&info);
@@ -2375,6 +2377,58 @@ mod editor_status_history_reset_and_bare_agent {
             walk,
             ["p2-c7n", "p1-c7n", "p2-c7n", ""],
             "Ctrl+P, Ctrl+P, Ctrl+N, Ctrl+N"
+        );
+    }
+
+    /// A one-line prompt, then a two-line one sent with Ctrl+J between
+    /// its lines. Up recalls the two-line entry, Up again only climbs to
+    /// its top line, a third Up steps to the older entry; Down comes back
+    /// on its top line, Down again descends, a third Down leaves it for
+    /// the empty draft.
+    #[test]
+    fn up_and_down_walk_through_a_recalled_multi_line_entry() {
+        const CTRL_J: &[u8] = b"\n";
+        let dir = fresh_config_dir("history-multi-line");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(40, 100).unwrap();
+        pty.read_for(Duration::from_millis(400));
+        dry_run_exchange(&mut pty, "old-m3l");
+        key(&mut pty, b"top-m3l");
+        key(&mut pty, CTRL_J);
+        key(&mut pty, b"bottom-m3l");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        let cell = squeezed("\u{258E} top-m3l");
+        assert!(
+            pty.read_until(at, PTY_DEADLINE, |raw| squeezed(&stripped(raw))
+                .contains(&cell)),
+            "the two-line prompt was not sent:\n{}",
+            squeezed(&since(&pty, at))
+        );
+        wait_until_no_turn_runs(&mut pty, "the two-line exchange");
+        let footer = "dryrun:dry-model";
+        let mut toggle = false;
+        let mut walk = Vec::new();
+        for arrow in [UP, UP, UP, DOWN, DOWN, DOWN] {
+            key(&mut pty, arrow);
+            let frame = next_frame(&mut pty, &mut toggle);
+            let draft = if shows_placeholder(&squeezed(&frame)) {
+                String::new()
+            } else {
+                composer_row_with_footer(&frame, footer)
+            };
+            walk.push(draft);
+        }
+        clear_any_draft(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let both = "top-m3l bottom-m3l";
+        assert_eq!(
+            walk,
+            [both, both, "old-m3l", both, both, ""],
+            "Up x3, Down x3"
         );
     }
 

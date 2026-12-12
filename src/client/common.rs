@@ -9,7 +9,7 @@ use crate::prompt::{self, Prompter};
 use crate::turn::{BusyGuard, emit_assistant_text, emit_notice};
 use crate::{
     config::{AppConfig, Input, RequestContext},
-    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls},
+    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls, loop_guard_exempt},
     render::render_stream,
     utils::*,
 };
@@ -18,6 +18,7 @@ use crate::vault::Vault;
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use indexmap::IndexMap;
+use parking_lot::Mutex;
 use reqwest::{Client as ReqwestClient, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -169,7 +170,7 @@ pub trait Client: Sync + Send {
 
     /// Same retry-once-on-401 semantics as [`Self::chat_completions`]
     /// (gemini OAuth embeddings route here).
-    async fn embeddings(&self, data: &EmbeddingsData) -> Result<Vec<Vec<f32>>> {
+    async fn embeddings(&self, data: &EmbeddingsData) -> Result<EmbeddingsResponse> {
         let client = self.build_client()?;
         let err = match self.embeddings_inner(&client, data).await {
             Ok(output) => return Ok(output),
@@ -190,7 +191,7 @@ pub trait Client: Sync + Send {
         ret.context("Failed to call embeddings api")
     }
 
-    async fn rerank(&self, data: &RerankData) -> Result<RerankOutput> {
+    async fn rerank(&self, data: &RerankData) -> Result<RerankResponse> {
         let client = self.build_client()?;
         self.rerank_inner(&client, data)
             .await
@@ -214,7 +215,7 @@ pub trait Client: Sync + Send {
         &self,
         _client: &ReqwestClient,
         _data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         bail!("The client doesn't support embeddings api")
     }
 
@@ -222,7 +223,7 @@ pub trait Client: Sync + Send {
         &self,
         _client: &ReqwestClient,
         _data: &RerankData,
-    ) -> Result<RerankOutput> {
+    ) -> Result<RerankResponse> {
         bail!("The client doesn't support rerank api")
     }
 
@@ -416,6 +417,13 @@ pub struct ChatCompletionsData {
     /// and the client has a native dialect: Some means this client writes it
     /// into the body. See `Client::completion_data`.
     pub structured_output: Option<StructuredOutputSpec>,
+    /// Asks the Anthropic clients for a cache breakpoint on the first block of
+    /// the first user message, which then holds a prefix shared across calls.
+    pub cache_leading_user_block: bool,
+    /// The two moving history breakpoints omit `ttl` (provider default 5m)
+    /// while the stable ones keep `prompt_cache_ttl`. Only the Anthropic
+    /// format clients read it.
+    pub history_uses_default_ttl: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -423,7 +431,15 @@ pub struct ChatCompletionsOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub thinking: Vec<ThinkingBlock>,
+    /// Reasoning the provider returned with no block to replay (Gemini
+    /// thought parts, Cohere thinking content). Shown only; never stored
+    /// in history or sent back.
+    pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
+    /// Set when the provider stopped on a refusal after writing some of the reply. The
+    /// text is still returned as the answer; the non-streaming callers raise the
+    /// context's `refused_after_output` for it and nothing else changes.
+    pub refusal: Option<ProviderRefusal>,
 }
 
 impl ChatCompletionsOutput {
@@ -435,13 +451,20 @@ impl ChatCompletionsOutput {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 pub struct TokenUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
+    /// The part of `cache_creation_input_tokens` written at the 1h TTL; the
+    /// rest was written at the default 5m TTL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_creation_1h_input_tokens: Option<u64>,
 }
+
+/// Anthropic bills a 1h cache write at twice the base input price.
+const CACHE_WRITE_1H_INPUT_PRICE_MULTIPLIER: f64 = 2.0;
 
 impl TokenUsage {
     pub fn is_empty(&self) -> bool {
@@ -449,15 +472,17 @@ impl TokenUsage {
             && self.output_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
+            && self.cache_creation_1h_input_tokens.is_none()
     }
 
     /// Prompt-side tokens the API reported for one request: fresh input plus
     /// cache writes and cache reads. The buckets are disjoint (see
-    /// [`Self::billed_cost_usd`]), so the terms sum without adjustment.
+    /// [`Self::billed_cost_usd`]), so the terms sum without adjustment; saturating.
     pub fn total_prompt_tokens(&self) -> u64 {
-        self.input_tokens.unwrap_or(0)
-            + self.cache_creation_input_tokens.unwrap_or(0)
-            + self.cache_read_input_tokens.unwrap_or(0)
+        self.input_tokens
+            .unwrap_or(0)
+            .saturating_add(self.cache_creation_input_tokens.unwrap_or(0))
+            .saturating_add(self.cache_read_input_tokens.unwrap_or(0))
     }
 
     pub fn accumulate(&mut self, other: &TokenUsage) {
@@ -476,6 +501,17 @@ impl TokenUsage {
             &mut self.cache_read_input_tokens,
             other.cache_read_input_tokens,
         );
+        add(
+            &mut self.cache_creation_1h_input_tokens,
+            other.cache_creation_1h_input_tokens,
+        );
+    }
+
+    /// Cache writes at the default 5m TTL: the total less the 1h part, saturating.
+    pub fn cache_creation_5m_input_tokens(&self) -> u64 {
+        self.cache_creation_input_tokens
+            .unwrap_or(0)
+            .saturating_sub(self.cache_creation_1h_input_tokens.unwrap_or(0))
     }
 
     /// [`Self::billed_cost_usd`] for display: a zero total is `None`,
@@ -485,12 +521,16 @@ impl TokenUsage {
     }
 
     /// USD cost of this usage at the given model's prices (USD per 1M
-    /// tokens), used for run accounting. The four buckets are disjoint on
-    /// both Anthropic direct and Bedrock Converse (`input_tokens` excludes
-    /// cache tokens), so the terms sum without adjustment. Strict on missing
+    /// tokens), used for run accounting. The four reported buckets are
+    /// disjoint on both Anthropic direct and Bedrock Converse (`input_tokens`
+    /// excludes cache tokens), so the terms sum without adjustment; the 1h
+    /// part is a subset of the cache writes, not a fifth bucket. Strict on missing
     /// prices: any nonzero component without a price yields `None` rather
     /// than a silent undercount. Unlike [`Self::cost_usd`], a zero total is a
-    /// known cost.
+    /// known cost. Cache writes are priced per TTL: 5m at the catalog's
+    /// cache-write price, 1h at a multiple of the input price.
+    /// A long-context tier, chosen by [`Self::total_prompt_tokens`], reprices
+    /// every bucket (see [`Model::prices_for`]).
     pub fn billed_cost_usd(&self, model: &Model) -> Option<f64> {
         fn term(tokens: Option<u64>, price: Option<f64>) -> Option<f64> {
             match tokens.unwrap_or(0) {
@@ -498,12 +538,64 @@ impl TokenUsage {
                 tokens => Some(tokens as f64 * price? / 1_000_000.0),
             }
         }
+        let prices = model.prices_for(self.total_prompt_tokens());
+        let write_1h_price = prices
+            .input
+            .map(|price| price * CACHE_WRITE_1H_INPUT_PRICE_MULTIPLIER);
         Some(
-            term(self.input_tokens, model.input_price())?
-                + term(self.output_tokens, model.output_price())?
-                + term(self.cache_read_input_tokens, model.cache_read_price())?
-                + term(self.cache_creation_input_tokens, model.cache_write_price())?,
+            term(self.input_tokens, prices.input)?
+                + term(self.output_tokens, prices.output)?
+                + term(self.cache_read_input_tokens, prices.cache_read)?
+                + term(
+                    Some(self.cache_creation_5m_input_tokens()),
+                    prices.cache_write,
+                )?
+                + term(self.cache_creation_1h_input_tokens, write_1h_price)?,
         )
+    }
+}
+
+/// Usage of one whole run: every API call that reported usage from a context and its
+/// branch forks, readable by whoever holds a clone of the handle after the context
+/// itself is gone.
+#[derive(Debug, Default)]
+pub struct RunUsage {
+    inner: Mutex<RunUsageSnapshot>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct RunUsageSnapshot {
+    pub tokens: TokenUsage,
+    /// Summed over the priced calls only; `None` until one call is priced.
+    pub cost_usd: Option<f64>,
+    /// Every `record` call; the caller decides what counts as reported usage.
+    pub calls: u32,
+    /// Calls whose usage could not be priced, so `cost_usd` undercounts by them.
+    pub unpriced_calls: u32,
+}
+
+impl RunUsage {
+    pub fn record(&self, usage: &TokenUsage, cost_usd: Option<f64>) {
+        let mut inner = self.inner.lock();
+        inner.tokens.accumulate(usage);
+        match cost_usd {
+            Some(cost) => inner.cost_usd = Some(inner.cost_usd.unwrap_or(0.0) + cost),
+            None => inner.unpriced_calls = inner.unpriced_calls.saturating_add(1),
+        }
+        inner.calls = inner.calls.saturating_add(1);
+    }
+
+    pub fn snapshot(&self) -> RunUsageSnapshot {
+        self.inner.lock().clone()
+    }
+}
+
+impl RunUsageSnapshot {
+    /// Prompt-side tokens (input, cache reads, cache writes) plus output, saturating.
+    pub fn total_tokens(&self) -> u64 {
+        self.tokens
+            .total_prompt_tokens()
+            .saturating_add(self.tokens.output_tokens.unwrap_or(0))
     }
 }
 
@@ -517,9 +609,29 @@ impl EmbeddingsData {
     pub fn new(texts: Vec<String>, query: bool) -> Self {
         Self { texts, query }
     }
+
+    /// chars/4 estimate of the input tokens, for providers that report none.
+    pub fn estimated_usage(&self) -> TokenUsage {
+        let input: usize = self
+            .texts
+            .iter()
+            .map(|text| estimate_token_length(text))
+            .sum();
+        TokenUsage {
+            input_tokens: Some(input as u64),
+            ..Default::default()
+        }
+    }
 }
 
 pub type EmbeddingsOutput = Vec<Vec<f32>>;
+
+#[derive(Debug, Default)]
+pub struct EmbeddingsResponse {
+    pub vectors: EmbeddingsOutput,
+    /// `None` when the provider reports no usage.
+    pub usage: Option<TokenUsage>,
+}
 
 #[derive(Debug)]
 pub struct RerankData {
@@ -536,9 +648,31 @@ impl RerankData {
             top_n,
         }
     }
+
+    /// chars/4 estimate of the input tokens, for providers that report none.
+    /// The query is counted once per document, as rerank providers bill it.
+    pub fn estimated_usage(&self) -> TokenUsage {
+        let query = estimate_token_length(&self.query) * self.documents.len();
+        let documents: usize = self
+            .documents
+            .iter()
+            .map(|doc| estimate_token_length(doc))
+            .sum();
+        TokenUsage {
+            input_tokens: Some((query + documents) as u64),
+            ..Default::default()
+        }
+    }
 }
 
 pub type RerankOutput = Vec<RerankResult>;
+
+#[derive(Debug, Default)]
+pub struct RerankResponse {
+    pub results: RerankOutput,
+    /// `None` when the provider reports no usage.
+    pub usage: Option<TokenUsage>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RerankResult {
@@ -873,6 +1007,35 @@ fn succeeded_call<'a>(usage: Option<&'a TokenUsage>, model: &Model) -> RunCallOu
     }
 }
 
+/// A streamed call's usage, with estimates for what the provider did not
+/// report. A stream that delivered content or ran to completion was billed;
+/// one aborted or failed before any content is charged only what the
+/// provider reported. A stream cut short keeps no reported output count
+/// below what it streamed: Claude reports a provisional output count in
+/// `message_start` that only `message_delta` finalises.
+fn streamed_usage(
+    mut usage: Option<TokenUsage>,
+    has_content: bool,
+    completed: bool,
+    output_estimate: u64,
+    prompt_tokens: impl FnOnce() -> u64,
+) -> (Option<TokenUsage>, UsageEstimate) {
+    if !completed
+        && let Some(usage) = usage.as_mut()
+        && usage
+            .output_tokens
+            .is_some_and(|output| output < output_estimate)
+    {
+        usage.output_tokens = None;
+    }
+    fill_missing_usage(
+        usage,
+        has_content || completed,
+        prompt_tokens,
+        output_estimate,
+    )
+}
+
 pub async fn call_chat_completions(
     input: &Input,
     print: bool,
@@ -915,26 +1078,42 @@ pub async fn call_chat_completions(
                 &llm_completed_extras(client, request_started_at),
                 None,
             );
+            let output_estimate = estimate_reply_output_tokens(&ret);
             let ChatCompletionsOutput {
                 mut text,
                 tool_calls,
                 thinking,
+                display_thinking,
                 usage,
+                refusal,
             } = ret;
+            let (usage, estimate) = fill_missing_usage(
+                usage,
+                true,
+                || input.estimate_prompt_tokens(client.model()),
+                output_estimate,
+            );
             ctx.record_run_call(succeeded_call(usage.as_ref(), client.model()));
             // The non-streaming transport only learns of thinking after the
             // fact; the back-to-back pair, published ahead of the text, keeps
             // bus consumers consistent with what a streamed reply would have
             // published. OpenAI-compatible replies fold `reasoning_content`
             // into the text as a `<think>` span and leave `thinking` empty.
-            let carried_thinking = !thinking.is_empty() || text.trim_start().starts_with("<think>");
+            let carried_thinking = !thinking.is_empty()
+                || !display_thinking.is_empty()
+                || text.trim_start().starts_with("<think>");
             if carried_thinking && ctx.render_mode != RenderMode::Silent {
+                let origin = Origin::from(&*ctx);
                 bus().publish(Event::ThinkingStarted {
-                    origin: Origin::from(&*ctx),
+                    origin: origin.clone(),
                 });
-                bus().publish(Event::ThinkingStopped {
-                    origin: Origin::from(&*ctx),
-                });
+                for block in &thinking {
+                    publish_thinking_text(block, &origin);
+                }
+                for text in &display_thinking {
+                    publish_display_thinking(text, &origin);
+                }
+                bus().publish(Event::ThinkingStopped { origin });
             }
             if !text.is_empty() {
                 if extract_code {
@@ -944,7 +1123,10 @@ pub async fn call_chat_completions(
                     emit_assistant_text(ui.as_ref(), &ctx.app.config, &text, Origin::from(&*ctx))?;
                 }
             }
-            ctx.record_token_usage(usage, client.model());
+            ctx.record_token_usage_estimated(usage, client.model(), estimate);
+            if refusal.is_some() {
+                ctx.note_refusal_after_output();
+            }
             finish_completion(ctx, text, tool_calls, thinking).await
         }
         Err(err) => {
@@ -1043,18 +1225,27 @@ pub async fn call_chat_completions_streaming_to(
 
     let aborted_ctrlc = handler.abort().aborted_ctrlc();
     let aborted_ctrld = handler.abort().aborted_ctrld();
+    let output_estimate = handler.output_token_estimate();
+    let has_content = handler.has_received_content();
 
     // Record usage before any early return: the provider bills an interrupted
     // call's input tokens (reported in message_start), so abort and error
     // paths must still count toward the session totals.
     let (text, tool_calls, thinking, usage) = handler.take();
+    let (usage, estimate) = streamed_usage(
+        usage,
+        has_content,
+        send_ret.is_ok() && !aborted_ctrlc && !aborted_ctrld,
+        output_estimate,
+        || input.estimate_prompt_tokens(client.model()),
+    );
     let succeeded = !aborted_ctrld && !aborted_ctrlc && render_ret.is_ok() && send_ret.is_ok();
     ctx.record_run_call(if succeeded {
         succeeded_call(usage.as_ref(), client.model())
     } else {
         RunCallOutcome::Failed
     });
-    ctx.record_token_usage(usage, client.model());
+    ctx.record_token_usage_estimated(usage, client.model(), estimate);
 
     if aborted_ctrld {
         hooks::fire(
@@ -1192,19 +1383,31 @@ pub async fn call_chat_completions_streaming_quiet(
                 bail!("Aborted.")
             }
         };
+        let output_estimate = estimate_reply_output_tokens(&output);
         let ChatCompletionsOutput {
             text,
             tool_calls,
             thinking,
+            display_thinking: _,
             usage,
+            refusal,
         } = output;
+        let (usage, estimate) = fill_missing_usage(
+            usage,
+            true,
+            || input.estimate_prompt_tokens(client.model()),
+            output_estimate,
+        );
         let aborted = abort_signal.aborted();
         ctx.record_run_call(if aborted {
             RunCallOutcome::Failed
         } else {
             succeeded_call(usage.as_ref(), client.model())
         });
-        ctx.record_token_usage(usage, client.model());
+        ctx.record_token_usage_estimated(usage, client.model(), estimate);
+        if refusal.is_some() {
+            ctx.note_refusal_after_output();
+        }
         if aborted {
             hooks::fire(
                 HookEvent::LlmRequestFailed,
@@ -1232,14 +1435,23 @@ pub async fn call_chat_completions_streaming_quiet(
 
     let send_ret = client.chat_completions_streaming(input, &mut handler).await;
 
+    let output_estimate = handler.output_token_estimate();
+    let has_content = handler.has_received_content();
     let (text, tool_calls, thinking, usage) = handler.take();
     let aborted = abort_signal.aborted();
+    let (usage, estimate) = streamed_usage(
+        usage,
+        has_content,
+        send_ret.is_ok() && !aborted,
+        output_estimate,
+        || input.estimate_prompt_tokens(client.model()),
+    );
     ctx.record_run_call(if aborted || send_ret.is_err() {
         RunCallOutcome::Failed
     } else {
         succeeded_call(usage.as_ref(), client.model())
     });
-    ctx.record_token_usage(usage, client.model());
+    ctx.record_token_usage_estimated(usage, client.model(), estimate);
 
     if aborted {
         hooks::fire(
@@ -1281,9 +1493,11 @@ async fn finish_completion(
     if let Some(first) = tool_results.first_mut() {
         first.thinking = thinking;
     }
-    tool_results
-        .iter()
-        .for_each(|res| ctx.tool_scope.tool_tracker.record_call(res.call.clone()));
+    for res in &tool_results {
+        if !loop_guard_exempt(ctx, &res.call.name) {
+            ctx.tool_scope.tool_tracker.record_call(res.call.clone());
+        }
+    }
     Ok((text, tool_results))
 }
 
@@ -1291,7 +1505,7 @@ pub fn noop_prepare_rerank<T>(_client: &T, _data: &RerankData) -> Result<Request
     bail!("The client doesn't support rerank api")
 }
 
-pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<RerankOutput> {
+pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<RerankResponse> {
     bail!("The client doesn't support rerank api")
 }
 
@@ -1299,6 +1513,8 @@ pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<Rer
 pub struct ApiStatusError {
     pub status: u16,
     pub message: String,
+    /// The response's `Retry-After`, when it sent a parseable one.
+    pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for ApiStatusError {
@@ -1308,6 +1524,99 @@ impl std::fmt::Display for ApiStatusError {
 }
 
 impl std::error::Error for ApiStatusError {}
+
+/// `Retry-After` as delta-seconds or an HTTP-date. A date already past
+/// reads as zero.
+pub(crate) fn retry_after_from(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
+}
+
+/// Attaches `retry_after` to the [`ApiStatusError`] at the root of `err`;
+/// any other error comes back unchanged.
+pub(crate) fn with_retry_after(
+    mut err: anyhow::Error,
+    retry_after: Option<Duration>,
+) -> anyhow::Error {
+    if let Some(api) = err.downcast_mut::<ApiStatusError>() {
+        api.retry_after = retry_after;
+    }
+    err
+}
+
+/// The model's provider refused the request. Claude reports this
+/// as `stop_reason: refusal`; Bedrock Converse as `stopReason:
+/// content_filtered`, which carries no category; Gemini as a
+/// `promptFeedback.blockReason` or a `finishReason: SAFETY`.
+#[derive(Debug, Clone, Default)]
+pub struct ProviderRefusal {
+    pub category: Option<String>,
+    pub explanation: Option<String>,
+}
+
+impl ProviderRefusal {
+    pub fn from_stop_details(details: &Value) -> Self {
+        Self {
+            category: details["category"].as_str().map(str::to_string),
+            explanation: details["explanation"].as_str().map(str::to_string),
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the model declined to answer (provider refusal: {})",
+            refusal_category_label(self.category.as_deref())
+        )
+    }
+}
+
+impl std::error::Error for ProviderRefusal {}
+
+/// An agent node's attempt outlived the node's `timeout`. A retry would
+/// get the same budget for the same work, so it is not worth repeating.
+#[derive(Debug, Clone)]
+pub struct NodeWallClockTimeout {
+    pub name: String,
+    pub secs: u64,
+}
+
+impl std::fmt::Display for NodeWallClockTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Agent '{}' timed out after {}s", self.name, self.secs)
+    }
+}
+
+impl std::error::Error for NodeWallClockTimeout {}
+
+pub fn refusal_category_label(category: Option<&str>) -> &str {
+    category.unwrap_or("no category given")
+}
+
+/// One plain sentence for an HTTP status, so a caller can report a provider
+/// failure without echoing the response body.
+pub fn api_status_sentence(status: u16) -> &'static str {
+    match status {
+        503 | 529 => "the model is overloaded",
+        429 => "the provider is rate limiting requests",
+        401 => "the provider rejected the credentials",
+        403 => "the provider refused access to this model",
+        500..=599 => "the provider had an error",
+        400..=499 => "the provider rejected the request",
+        _ => "the provider returned an unexpected status",
+    }
+}
 
 /// True when the error chain bottoms out in an [`ApiStatusError`] with
 /// status 401 EXACTLY. 403 (entitlement) and 429 (rate limit) are never
@@ -1336,12 +1645,28 @@ fn should_retry_auth(err: &anyhow::Error, client_name: &str) -> bool {
     distrust_access_token(client_name, &token)
 }
 
+/// [`catch_error`] that also carries the response's `Retry-After` on the
+/// resulting [`ApiStatusError`]. Take `headers` before reading the body.
+pub(crate) fn catch_error_with_headers(
+    data: &Value,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<()> {
+    catch_error(data, status).map_err(|e| with_retry_after(e, retry_after_from(headers)))
+}
+
 pub fn catch_error(data: &Value, status: u16) -> Result<()> {
     if (200..300).contains(&status) {
         return Ok(());
     }
     debug!("Invalid response, status: {status}, data: {data}");
-    let api_error = |message: String| anyhow::Error::new(ApiStatusError { status, message });
+    let api_error = |message: String| {
+        anyhow::Error::new(ApiStatusError {
+            status,
+            message,
+            retry_after: None,
+        })
+    };
     if let Some(error) = data["error"].as_object() {
         if let (Some(typ), Some(message)) = (
             json_str_from_map(error, "type"),
@@ -1353,6 +1678,11 @@ pub fn catch_error(data: &Value, status: u16) -> Result<()> {
             json_str_from_map(error, "message"),
         ) {
             return Err(api_error(format!("{message} (code: {typ})")));
+        } else if let (Some(message), Some(status)) = (
+            json_str_from_map(error, "message"),
+            json_str_from_map(error, "status"),
+        ) {
+            return Err(api_error(format!("{message} (status: {status})")));
         }
     } else if let Some(error) = data["errors"][0].as_object() {
         if let (Some(code), Some(message)) = (
@@ -1379,6 +1709,83 @@ pub fn catch_error(data: &Value, status: u16) -> Result<()> {
     Err(api_error(format!(
         "Invalid response data: {data} (status: {status})"
     )))
+}
+
+#[cfg(test)]
+mod catch_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_gemini_shaped_503_body_is_a_status_error_without_the_body() {
+        let body = json!({"error": {
+            "code": 503,
+            "message": "The model is overloaded due to high demand. Please try again later.",
+            "status": "UNAVAILABLE"
+        }});
+
+        let err = catch_error(&body, 503).unwrap_err();
+
+        let api = err.downcast_ref::<ApiStatusError>().unwrap();
+        assert_eq!(api.status, 503);
+        assert!(!format!("{err:#}").contains('{'), "{err:#}");
+        assert_eq!(
+            format!("{err:#}"),
+            "The model is overloaded due to high demand. Please try again later. (status: UNAVAILABLE)"
+        );
+        let line = format!("{} {}", api.status, api_status_sentence(api.status));
+        assert_eq!(line, "503 the model is overloaded");
+    }
+
+    fn retry_after_headers(value: &str) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_and_http_dates() {
+        assert_eq!(
+            retry_after_from(&retry_after_headers("7")),
+            Some(Duration::from_secs(7))
+        );
+        let in_a_minute = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let wait = retry_after_from(&retry_after_headers(&in_a_minute)).unwrap();
+        assert!(
+            (Duration::from_secs(55)..=Duration::from_secs(60)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(
+            retry_after_from(&retry_after_headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after_from(&retry_after_headers("soon")), None);
+        assert_eq!(retry_after_from(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn with_retry_after_sets_it_on_a_status_error_only() {
+        let err = with_retry_after(
+            catch_error(&json!({"error": "slow down"}), 429).unwrap_err(),
+            Some(Duration::from_secs(3)),
+        );
+        let api = err.downcast_ref::<ApiStatusError>().unwrap();
+        assert_eq!(api.retry_after, Some(Duration::from_secs(3)));
+
+        let plain = with_retry_after(anyhow::anyhow!("boom"), Some(Duration::from_secs(3)));
+        assert_eq!(plain.to_string(), "boom");
+    }
+
+    #[test]
+    fn credentials_and_access_get_their_own_sentences() {
+        assert_eq!(
+            api_status_sentence(401),
+            "the provider rejected the credentials"
+        );
+        assert_eq!(
+            api_status_sentence(403),
+            "the provider refused access to this model"
+        );
+    }
 }
 
 pub fn json_str_from_map<'a>(
@@ -1595,7 +2002,9 @@ pub(crate) mod test_fakes {
                 text: self.text.clone(),
                 tool_calls: vec![],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
+                refusal: None,
             })
         }
 
@@ -1686,7 +2095,7 @@ mod tests {
     use super::*;
 
     use super::super::access_token::{is_rejected, set_access_token};
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
     use crate::config::{RunStats, RunStatsSnapshot};
     use crate::events::RecordingSink;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
@@ -1719,12 +2128,14 @@ mod tests {
             output_tokens: None,
             cache_creation_input_tokens: Some(50),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         });
         total.accumulate(&TokenUsage {
             input_tokens: Some(20),
             output_tokens: Some(7),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(90),
+            cache_creation_1h_input_tokens: None,
         });
         assert_eq!(total.input_tokens, Some(120));
         assert_eq!(total.output_tokens, Some(7));
@@ -1743,6 +2154,78 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(total.input_tokens, Some(u64::MAX));
+    }
+
+    #[test]
+    fn test_run_usage_sums_tokens_and_priced_cost_and_counts_unpriced_calls() {
+        let run = RunUsage::default();
+        assert_eq!(run.snapshot(), RunUsageSnapshot::default());
+        assert_eq!(run.snapshot().total_tokens(), 0);
+
+        run.record(
+            &TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                cache_creation_input_tokens: Some(20),
+                cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
+            },
+            Some(0.5),
+        );
+        run.record(
+            &TokenUsage {
+                input_tokens: Some(1),
+                output_tokens: Some(2),
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(30),
+                cache_creation_1h_input_tokens: None,
+            },
+            None,
+        );
+        run.record(&TokenUsage::default(), Some(0.25));
+
+        let snapshot = run.snapshot();
+        assert_eq!(snapshot.tokens.input_tokens, Some(101));
+        assert_eq!(snapshot.tokens.output_tokens, Some(12));
+        assert_eq!(snapshot.tokens.cache_creation_input_tokens, Some(20));
+        assert_eq!(snapshot.tokens.cache_read_input_tokens, Some(30));
+        assert_eq!(snapshot.cost_usd, Some(0.75));
+        assert_eq!(snapshot.calls, 3);
+        assert_eq!(snapshot.unpriced_calls, 1);
+        assert_eq!(snapshot.total_tokens(), 163);
+    }
+
+    #[test]
+    fn test_run_usage_cost_stays_none_while_every_call_is_unpriced() {
+        let run = RunUsage::default();
+        run.record(
+            &TokenUsage {
+                input_tokens: Some(u64::MAX),
+                output_tokens: Some(1),
+                ..Default::default()
+            },
+            None,
+        );
+        let snapshot = run.snapshot();
+        assert_eq!(snapshot.cost_usd, None);
+        assert_eq!((snapshot.calls, snapshot.unpriced_calls), (1, 1));
+        assert_eq!(snapshot.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn test_run_usage_total_saturates_across_two_full_prompt_buckets() {
+        let run = RunUsage::default();
+        run.record(
+            &TokenUsage {
+                input_tokens: Some(u64::MAX),
+                cache_read_input_tokens: Some(u64::MAX),
+                ..Default::default()
+            },
+            None,
+        );
+        let snapshot = run.snapshot();
+        assert_eq!(snapshot.tokens.total_prompt_tokens(), u64::MAX);
+        assert_eq!(snapshot.total_tokens(), u64::MAX);
     }
 
     fn priced_model(
@@ -1766,6 +2249,7 @@ mod tests {
             output_tokens: Some(500_000),
             cache_creation_input_tokens: Some(200_000),
             cache_read_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
         // 3.0 + 7.5 + 0.6 + 0.75
@@ -1780,6 +2264,7 @@ mod tests {
             output_tokens: Some(10),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(50),
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), None, Some(3.75));
         assert_eq!(usage.cost_usd(&model), None);
@@ -1792,6 +2277,7 @@ mod tests {
             output_tokens: Some(1_000_000),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: None,
         };
         let model = priced_model(Some(3.0), Some(15.0), None, None);
         let cost = usage.cost_usd(&model).unwrap();
@@ -1807,6 +2293,7 @@ mod tests {
             output_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: None,
         };
         assert_eq!(zero.cost_usd(&model), None);
     }
@@ -1913,6 +2400,7 @@ mod tests {
         Error::new(ApiStatusError {
             status,
             message: format!("error (status: {status})"),
+            retry_after: None,
         })
         .context("Failed to call chat-completions api")
     }
@@ -2013,6 +2501,7 @@ mod tests {
         Error::new(ApiStatusError {
             status: 401,
             message: "error (status: 401)".to_string(),
+            retry_after: None,
         })
     }
 
@@ -2061,7 +2550,9 @@ mod tests {
                 text: paced_text(),
                 tool_calls: vec![paced_tool_call()],
                 thinking: vec![paced_thinking()],
+                display_thinking: vec![],
                 usage: self.usage.clone(),
+                refusal: None,
             })
         }
 
@@ -2279,6 +2770,130 @@ mod tests {
         assert_paced_reply(&text, &results);
     }
 
+    /// Output tokens of the paced reply by chars/4: ten 7-char chunks (18),
+    /// the `hmm` thinking (1), and the `lookup` call (2) with `{"q":1}` (2).
+    const PACED_OUTPUT_ESTIMATE: u64 = 23;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_without_reported_usage_records_an_estimate() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(false);
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, create_abort_signal())
+            .await
+            .unwrap();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        assert_eq!(ctx.last_prompt_token_usage, None);
+        assert_eq!(ctx.run_usage.snapshot().calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_non_streamed_reply_without_reported_usage_records_an_estimate() {
+        let mut ctx = quiet_ctx();
+        ctx.render_mode = RenderMode::Silent;
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut client = paced_client(false);
+        client.nonstream_replies = true;
+
+        call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        assert_eq!(ctx.last_prompt_token_usage, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abort_after_streamed_text_records_an_estimate_of_that_text() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(true);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PACED_GAP * PACED_DELTAS as u32 + Duration::from_secs(30)).await;
+            trigger.set_ctrlc();
+        });
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, abort)
+            .await
+            .unwrap_err();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(18));
+    }
+
+    /// No content and no usage is no evidence the provider billed anything,
+    /// so an abort during prefill charges nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_abort_before_any_content_records_no_usage() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(true);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PACED_GAP / 2).await;
+            trigger.set_ctrlc();
+        });
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, abort)
+            .await
+            .unwrap_err();
+
+        assert_eq!(ctx.last_token_usage, None);
+        assert_eq!(ctx.run_usage.snapshot().calls, 0);
+    }
+
+    #[test]
+    fn a_stream_cut_short_replaces_a_provisional_output_count() {
+        let provisional = TokenUsage {
+            input_tokens: Some(50),
+            output_tokens: Some(1),
+            ..Default::default()
+        };
+        let no_prompt = || unreachable!("the prompt was reported");
+
+        let (usage, estimate) =
+            streamed_usage(Some(provisional.clone()), true, false, 18, no_prompt);
+        assert_eq!(usage.as_ref().unwrap().input_tokens, Some(50));
+        assert_eq!(usage.as_ref().unwrap().output_tokens, Some(18));
+        assert!(estimate.output && !estimate.prompt);
+
+        let (usage, estimate) =
+            streamed_usage(Some(provisional.clone()), true, true, 18, no_prompt);
+        assert_eq!(usage, Some(provisional));
+        assert!(!estimate.any());
+
+        assert_eq!(
+            streamed_usage(None, false, false, 0, no_prompt),
+            (None, UsageEstimate::default())
+        );
+    }
+
     /// Fake provider whose every request fails with an [`ApiStatusError`],
     /// wrapped in the same context chain the real trait defaults produce.
     struct FailingStatusClient {
@@ -2300,6 +2915,7 @@ mod tests {
             Error::new(ApiStatusError {
                 status: self.status,
                 message: format!("error (status: {})", self.status),
+                retry_after: None,
             })
         }
     }
@@ -2385,6 +3001,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_completion_keeps_agent_exempt_tools_off_the_loop_tracker() {
+        let mut ctx = quiet_ctx();
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "long-poll-agent".into(),
+            loop_guard_exempt_tools: vec!["long-poll-probe-x7x".into()],
+            ..Default::default()
+        }));
+        let exempt = ToolCall::new(
+            "long-poll-probe-x7x".into(),
+            json!({"a": 1}),
+            Some("id1".into()),
+        );
+        let other = ToolCall::new(
+            "long-poll-probe-x7y".into(),
+            json!({"a": 1}),
+            Some("id2".into()),
+        );
+        for _ in 0..2 {
+            for call in [&exempt, &other] {
+                finish_completion(&mut ctx, String::new(), vec![call.clone()], vec![])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&exempt).is_none());
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&other).is_some());
+    }
+
+    #[tokio::test]
     async fn plain_transport_records_one_succeeded_run_call() {
         let (mut ctx, stats) = run_stats_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -2452,7 +3098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_succeeded_call_without_usage_makes_the_run_cost_unknown() {
+    async fn a_succeeded_call_without_usage_is_priced_from_its_estimate() {
         let (mut ctx, stats) = run_stats_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
         let mut client = reporting_client();
@@ -2471,8 +3117,12 @@ mod tests {
 
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.model_calls, 1);
-        assert_eq!(snapshot.input_tokens, None);
-        assert_eq!(snapshot.total_cost_usd, None);
+        let input = snapshot.input_tokens.expect("the prompt was estimated");
+        assert!(input > 0, "{snapshot:?}");
+        assert_eq!(snapshot.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        let expected = (input as f64 + 2.0 * PACED_OUTPUT_ESTIMATE as f64) / 1_000_000.0;
+        let cost = snapshot.total_cost_usd.expect("the estimate was priced");
+        assert!((cost - expected).abs() < 1e-12, "{snapshot:?}");
     }
 
     /// The model has no prices at all; a zero bucket costs 0 without consulting one.
@@ -2537,6 +3187,7 @@ mod tests {
             output_tokens: Some(0),
             cache_creation_input_tokens: Some(0),
             cache_read_input_tokens: Some(0),
+            cache_creation_1h_input_tokens: Some(0),
         };
         assert_eq!(zero.billed_cost_usd(&unpriced), Some(0.0));
         assert_eq!(TokenUsage::default().billed_cost_usd(&unpriced), Some(0.0));
@@ -2571,9 +3222,204 @@ mod tests {
             output_tokens: Some(500_000),
             cache_creation_input_tokens: Some(200_000),
             cache_read_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: Some(100_000),
         };
         let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
         assert_eq!(usage.billed_cost_usd(&model), usage.cost_usd(&model));
+    }
+
+    fn cache_writes(total: u64, one_hour: Option<u64>) -> TokenUsage {
+        TokenUsage {
+            cache_creation_input_tokens: Some(total),
+            cache_creation_1h_input_tokens: one_hour,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_1h_cache_writes_at_twice_the_input_price() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        let cost = cache_writes(1_000_000, Some(1_000_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 6.0).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_splits_mixed_cache_writes_by_ttl() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        // 750k at 3.75 plus 250k at 6.0
+        let cost = cache_writes(1_000_000, Some(250_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 4.3125).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_all_cache_writes_at_5m_without_a_1h_part() {
+        let model = priced_model(Some(3.0), Some(15.0), Some(0.3), Some(3.75));
+        for one_hour in [None, Some(0)] {
+            let cost = cache_writes(1_000_000, one_hour)
+                .billed_cost_usd(&model)
+                .unwrap();
+            assert!((cost - 3.75).abs() < 1e-9, "{one_hour:?}: {cost}");
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_is_unknown_for_1h_cache_writes_without_an_input_price() {
+        let model = priced_model(None, Some(15.0), Some(0.3), Some(3.75));
+        assert_eq!(
+            cache_writes(1_000_000, Some(1)).billed_cost_usd(&model),
+            None
+        );
+        assert!(
+            cache_writes(1_000_000, None)
+                .billed_cost_usd(&model)
+                .is_some()
+        );
+    }
+
+    fn tiered_model(tiers: Vec<PriceTier>) -> Model {
+        let mut data = ModelData::new("test");
+        data.input_price = Some(3.0);
+        data.output_price = Some(15.0);
+        data.cache_read_price = Some(0.3);
+        data.cache_write_price = Some(3.75);
+        data.price_tiers = tiers;
+        Model::from_config("provider", &[data]).remove(0)
+    }
+
+    fn long_context_tier(above_input_tokens: u64, input_price: f64) -> PriceTier {
+        PriceTier {
+            above_input_tokens,
+            input_price: Some(input_price),
+            output_price: Some(22.5),
+            cache_read_price: Some(0.6),
+            cache_write_price: Some(7.5),
+        }
+    }
+
+    fn input_only(tokens: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(tokens),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_moves_to_a_tier_only_above_its_threshold() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let at = input_only(200_000).billed_cost_usd(&model).unwrap();
+        assert!((at - 0.6).abs() < 1e-9, "{at}");
+        let above = input_only(200_001).billed_cost_usd(&model).unwrap();
+        assert!((above - 1.200006).abs() < 1e-9, "{above}");
+    }
+
+    #[test]
+    fn billed_cost_usd_uses_the_highest_tier_exceeded() {
+        let model = tiered_model(vec![
+            long_context_tier(500_000, 9.0),
+            long_context_tier(200_000, 6.0),
+        ]);
+        let cost = input_only(600_000).billed_cost_usd(&model).unwrap();
+        assert!((cost - 5.4).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_counts_cache_reads_toward_the_tier_threshold() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let usage = TokenUsage {
+            input_tokens: Some(100_000),
+            cache_read_input_tokens: Some(100_001),
+            ..Default::default()
+        };
+        // 100k at 6.0 plus 100_001 at 0.6
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 0.6600006).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_1h_cache_writes_at_twice_the_tier_input_price() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let cost = cache_writes(1_000_000, Some(1_000_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 12.0).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_tier_without_a_price_inherits_the_base_price() {
+        let model = tiered_model(vec![PriceTier {
+            above_input_tokens: 200_000,
+            input_price: Some(6.0),
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+        }]);
+        let usage = TokenUsage {
+            input_tokens: Some(300_000),
+            output_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        // 300k at the tier's 6.0 plus 1M output at the base 15.0
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 16.8).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_every_bucket_at_the_tier_once_the_prompt_crosses_it() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let usage = TokenUsage {
+            input_tokens: Some(100_000),
+            output_tokens: Some(1_000_000),
+            cache_read_input_tokens: Some(1_000_000),
+            cache_creation_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: Some(1_000_000),
+        };
+        // Input 0.6, output 22.5, cache read 0.6, 5m write 7.5 and 1h write
+        // 12.0 (twice the tier input price).
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 43.2).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn embeddings_estimated_usage_sums_the_texts() {
+        let data = EmbeddingsData::new(vec!["abcd".into(), "abcdefgh".into()], false);
+        assert_eq!(data.estimated_usage(), input_only(3));
+    }
+
+    #[test]
+    fn rerank_estimated_usage_counts_the_query_once_per_document() {
+        let data = RerankData::new(
+            "abcdefgh".into(),
+            vec!["abcd".into(), "abcdefghijkl".into()],
+            1,
+        );
+        // query 2 tokens x 2 documents, plus documents of 1 and 3
+        assert_eq!(data.estimated_usage(), input_only(8));
+    }
+
+    #[test]
+    fn token_usage_1h_cache_writes_accumulate_and_count_as_usage() {
+        assert!(!cache_writes(0, Some(0)).is_empty());
+        let mut total = cache_writes(100, Some(40));
+        total.accumulate(&cache_writes(10, None));
+        total.accumulate(&cache_writes(5, Some(5)));
+        assert_eq!(total.cache_creation_input_tokens, Some(115));
+        assert_eq!(total.cache_creation_1h_input_tokens, Some(45));
+        assert_eq!(total.cache_creation_5m_input_tokens(), 70);
+        assert_eq!(total.total_prompt_tokens(), 115);
+    }
+
+    #[test]
+    fn token_usage_omits_an_absent_1h_part_when_serialized_and_reads_old_yaml() {
+        let old: TokenUsage = serde_yaml::from_str("input_tokens: 3\n").unwrap();
+        assert_eq!(old.cache_creation_1h_input_tokens, None);
+        let yaml = serde_yaml::to_string(&cache_writes(10, None)).unwrap();
+        assert!(!yaml.contains("cache_creation_1h_input_tokens"), "{yaml}");
+        let yaml = serde_yaml::to_string(&cache_writes(10, Some(4))).unwrap();
+        assert!(yaml.contains("cache_creation_1h_input_tokens: 4"), "{yaml}");
     }
 
     #[tokio::test]
@@ -3066,6 +3912,121 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn plain_transport_publishes_the_thinking_text_inside_the_pair() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-plain".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut client = paced_client(false);
+        client.nonstream_replies = true;
+        let sink = RecordingSink::install();
+
+        call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        let origin = Origin {
+            agent_id: Some("thinking-text-plain".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-plain")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "hmm".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    /// Reasoning with no block to replay is shown inside the pair and goes
+    /// no further: the reply text and the results carry none of it.
+    #[tokio::test]
+    #[serial]
+    async fn plain_transport_shows_display_only_thinking_and_keeps_it_out_of_the_reply() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-display".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = test_fakes::RecordingChatClient::new(
+            Model::default(),
+            vec![ChatCompletionsOutput {
+                display_thinking: vec!["pondering p4d".to_string()],
+                ..ChatCompletionsOutput::new("answer!")
+            }],
+        );
+        let sink = RecordingSink::install();
+
+        let (text, results) = call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "answer!");
+        assert!(results.is_empty());
+        let origin = Origin {
+            agent_id: Some("thinking-text-display".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-display")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "pondering p4d".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn a_silent_plain_transport_publishes_no_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -3107,6 +4068,8 @@ mod tests {
         test_fakes::FixedReplyClient::new(&output.text)
     }
 
+    /// The `<think>` span already draws the fold, so no thinking text is
+    /// published beside it and the fold is not shown twice.
     #[tokio::test]
     #[serial]
     async fn plain_transport_publishes_one_thinking_pair_ahead_of_an_openai_think_span() {
@@ -3131,7 +4094,9 @@ mod tests {
             .drain()
             .into_iter()
             .filter(|event| match event {
-                Event::ThinkingStarted { origin } | Event::ThinkingStopped { origin } => {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
                     origin.agent_id.as_deref() == Some("thinking-origin-think-span")
                 }
                 Event::AssistantText { text, .. } => text.contains("answer!"),

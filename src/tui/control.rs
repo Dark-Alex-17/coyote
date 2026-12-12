@@ -1,4 +1,5 @@
 use super::cells::{Cell, LineCache, ToolStatus};
+use super::mesh_host::MeshHost;
 use super::pager::Pager;
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
@@ -11,9 +12,10 @@ use super::{
     App, CONTROL_TASK_WAIT, Overlay, TOOL_OUTPUT_TAIL, TurnStatus, cells, pager, printed_lines,
     render,
 };
-use crate::config::RequestContext;
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
+use crate::config::{RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
+use crate::mesh::snapshot::TurnState;
 use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
@@ -98,7 +100,9 @@ pub(crate) fn spawn_turn(
                 None
             }
         };
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
         let result = Box::pin(run_repl_command(&mut ctx, abort, &line)).await;
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         let captured = guard.map(FdRedirect::finish).unwrap_or_default();
         #[cfg(debug_assertions)]
         if std::env::var(STUBBORN_TURN_ENV).as_deref() == Ok("1") {
@@ -148,13 +152,14 @@ pub(super) fn spawn_run_now(
 }
 
 /// The REPL's teardown on the work task, under the same runtime rule as
-/// [`spawn_turn`]: settles background agents, exits the session (which
-/// may ask to save it) and closes the agent bracket.
+/// [`spawn_turn`]: stops the mesh, settles background agents, exits the
+/// session (which may ask to save it) and closes the agent bracket.
 pub(super) fn spawn_exit(
     mut ctx: RequestContext,
     controls: JoinSet<()>,
     abort: AbortSignal,
     ui: UnboundedSender<UiMsg>,
+    mesh: Arc<MeshHost>,
 ) -> JoinHandle<(RequestContext, Result<()>, String)> {
     spawn_work(async move {
         settle_control_tasks(controls, CONTROL_TASK_WAIT).await;
@@ -174,6 +179,7 @@ pub(super) fn spawn_exit(
         if std::env::var(PANIC_AT_EXIT_ENV).as_deref() == Ok("1") {
             panic!("{PANIC_AT_EXIT_ENV} requested a panic inside the exit work");
         }
+        mesh.shutdown(&ctx).await;
         ctx.cancel_background_tasks_and_wait(EXIT_CANCEL_WAIT).await;
         let result = ctx.exit_session();
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort));
@@ -477,19 +483,15 @@ impl App {
         result: Result<CommandOutput, String>,
     ) {
         let mut cell = Cell::command(line);
-        let error = match result {
-            Ok(output) => {
-                let text = match output {
-                    CommandOutput::Text(text) => text,
-                    CommandOutput::Deferred => format!("{line} applies from the next turn\n"),
-                };
-                if let Cell::Command { output, .. } = &mut cell {
-                    *output = text;
-                }
-                None
-            }
-            Err(error) => Some(error),
+        let (text, error) = match result {
+            Ok(CommandOutput::Text(text)) => (text, None),
+            Ok(CommandOutput::Deferred) => (format!("{line} applies from the next turn\n"), None),
+            Ok(CommandOutput::Failed { text, error }) => (text, Some(error)),
+            Err(error) => (String::new(), Some(error)),
         };
+        if let Cell::Command { output, .. } = &mut cell {
+            *output = text;
+        }
         self.transcript.cut_stream();
         self.transcript.push(cell);
         if let Some(error) = error {
@@ -734,9 +736,10 @@ impl App {
         (tree, note)
     }
 
-    /// Opens the highlighted thread in the pop-up's place. A child that
-    /// cannot be read closes the pop-up instead, so the notice saying why
-    /// is not left under it.
+    /// Opens the highlighted thread over the pop-up, which closing the
+    /// thread gives back as it was left. A child that cannot be read
+    /// closes the pop-up instead, so the notice saying why is not left
+    /// under it.
     pub(super) fn choose_thread(&mut self) {
         let Some(Overlay::Threads(threads)) = &self.overlay else {
             return;
