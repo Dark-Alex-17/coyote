@@ -3335,24 +3335,33 @@ impl MeshRuntime {
     /// once the node has stopped.
     async fn bulletin_audience(&self) -> Option<Vec<PeerRecord>> {
         let transport = self.transport_handle().await?;
-        let trust = self.trust();
         let mut recipients = Vec::new();
-        for peer in self.listed_peers() {
-            if trust
-                .authorize(&peer.identity_hash, &peer.destination_hash)
-                .decision
-                != Decision::Allow
-            {
-                continue;
-            }
-            let Ok(hash) = AddressHash::new_from_hex_string(&peer.destination_hash) else {
-                continue;
-            };
+        for (peer, hash) in self.trusted_peers(false) {
             if transport.has_path(&hash).await {
                 recipients.push(peer);
             }
         }
         Some(recipients)
+    }
+
+    /// The listed peers the trust list allows, with their parsed destination hashes, in
+    /// listing order. Lazy, so each `authorize` runs as its peer is reached; with
+    /// `exclude_left` an instance that said it left is skipped before `authorize` sees
+    /// it, since that call reloads the trust list.
+    fn trusted_peers(&self, exclude_left: bool) -> impl Iterator<Item = (PeerRecord, AddressHash)> {
+        let trust = self.trust();
+        self.listed_peers().into_iter().filter_map(move |peer| {
+            if (exclude_left && peer.left_at.is_some())
+                || trust
+                    .authorize(&peer.identity_hash, &peer.destination_hash)
+                    .decision
+                    != Decision::Allow
+            {
+                return None;
+            }
+            let hash = AddressHash::new_from_hex_string(&peer.destination_hash).ok()?;
+            Some((peer, hash))
+        })
     }
 
     /// Tells every trusted instance that it is leaving the mesh: one farewell bulletin
@@ -3367,20 +3376,8 @@ impl MeshRuntime {
         let Some(transport) = self.transport_handle().await else {
             return FarewellOutcome::default();
         };
-        let trust = self.trust();
         let mut candidates = Vec::new();
-        for peer in self.listed_peers() {
-            if peer.left_at.is_some()
-                || trust
-                    .authorize(&peer.identity_hash, &peer.destination_hash)
-                    .decision
-                    != Decision::Allow
-            {
-                continue;
-            }
-            let Ok(hash) = AddressHash::new_from_hex_string(&peer.destination_hash) else {
-                continue;
-            };
+        for (peer, hash) in self.trusted_peers(true) {
             let has_path = transport.has_path(&hash).await;
             candidates.push((peer, hash, has_path));
         }

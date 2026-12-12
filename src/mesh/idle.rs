@@ -67,6 +67,28 @@ pub(crate) struct IdleNotify {
     pub(crate) model_note: Option<Box<SystemNotification>>,
 }
 
+impl IdleNotify {
+    /// A line this process produced, with no model note.
+    pub(crate) fn local(source: Source, text: NoticeText) -> Self {
+        Self {
+            source,
+            text,
+            origin: Origin::Local,
+            model_note: None,
+        }
+    }
+
+    /// A line about the peer whose 8-hex short hash is `peer`, with no model note.
+    pub(crate) fn from_peer(source: Source, peer: String, text: NoticeText) -> Self {
+        Self {
+            source,
+            text,
+            origin: Origin::Peer(peer),
+            model_note: None,
+        }
+    }
+}
+
 /// Where producers push. `push` returns the note when it could not be queued; the driver
 /// counts overflow itself, so the caller decides what, if anything, to do with it.
 /// `request_sync` asks for a propagation fetch at the driver's next chance and is never

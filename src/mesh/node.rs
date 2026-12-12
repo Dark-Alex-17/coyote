@@ -31,7 +31,9 @@ use crate::mesh::events::{
 use crate::mesh::file_share::{FetchHandler, FetchServing, ListHandler, PeerMemory, ShareSource};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::identity::IdentityLock;
-use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+#[cfg(test)]
+use crate::mesh::idle::Origin;
+use crate::mesh::idle::{IdleNotify, IdleSink};
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::instances::{self, InstanceRow, InstanceSession};
 use crate::mesh::knock::{
@@ -1631,6 +1633,11 @@ impl MeshRuntime {
     pub(crate) fn who_at(&self, destination: &str) -> Who {
         self.namer()
             .who(self.identity_at(destination).as_deref(), destination)
+    }
+
+    /// `<user> / <session>` for the session at `destination` of `identity`.
+    pub(crate) fn who(&self, identity: &str, destination: &str) -> Who {
+        self.namer().who(Some(identity), destination)
     }
 
     /// Every session whose user is proven, as (identity, destination): your own sessions
@@ -5237,12 +5244,7 @@ async fn watch_interfaces(
                     return;
                 };
                 if let Some(line) = follow_local_event(&runtime, &mut local, event) {
-                    slot.push_idle(IdleNotify {
-                        source: Source::Relay,
-                        text: line.into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
+                    slot.push_idle(IdleNotify::local(Source::Relay, line.into()));
                 }
             }
         }
@@ -5273,12 +5275,10 @@ async fn watch_interfaces(
                         continue;
                     };
                     info!("Mesh interface {label} connected");
-                    slot.push_idle(IdleNotify {
-                        source: Source::Mesh,
-                        text: format!("{label}{CONNECTED_IDLE_TAIL}").into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
+                    slot.push_idle(IdleNotify::local(
+                        Source::Mesh,
+                        format!("{label}{CONNECTED_IDLE_TAIL}").into(),
+                    ));
                     tokio::select! {
                         () = cancel.cancelled() => return,
                         outcome = runtime.announce_on_connect() => match outcome {
@@ -5311,12 +5311,7 @@ async fn watch_interfaces(
                         ),
                         _ => info!("Mesh interface {line}"),
                     }
-                    slot.push_idle(IdleNotify {
-                        source: Source::Mesh,
-                        text: line.into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
+                    slot.push_idle(IdleNotify::local(Source::Mesh, line.into()));
                 }
             }
         }
@@ -5381,12 +5376,7 @@ async fn greet_upstream_change(
         }
         _ => info!("Mesh {line}"),
     }
-    slot.push_idle(IdleNotify {
-        source: Source::Relay,
-        text: line.into(),
-        origin: Origin::Local,
-        model_note: None,
-    });
+    slot.push_idle(IdleNotify::local(Source::Relay, line.into()));
 }
 
 /// The idle line for an upstream reconnect of the local rnsd or a change of this host's
@@ -7316,17 +7306,16 @@ impl MeshSlot {
                 InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),
                 InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),
             };
-            self.push_idle(IdleNotify {
-                source: Source::Message,
-                text: NoticeText::default()
+            self.push_idle(IdleNotify::from_peer(
+                Source::Message,
+                short(&record.peer_identity).to_string(),
+                NoticeText::default()
                     .frame(lead)
                     .peer(id8)
                     .frame(EXPIRED_FROM)
                     .peer(name)
                     .frame(tail),
-                origin: Origin::Peer(short(&record.peer_identity).to_string()),
-                model_note: None,
-            });
+            ));
         }
     }
 
@@ -7789,12 +7778,7 @@ impl MeshSlot {
     fn push_peer_lines(&self, identity: &str, lines: Vec<NoticeText>) {
         let id8 = short(identity).to_string();
         for text in lines {
-            self.push_idle(IdleNotify {
-                source: Source::Message,
-                origin: Origin::Peer(id8.clone()),
-                text,
-                model_note: None,
-            });
+            self.push_idle(IdleNotify::from_peer(Source::Message, id8.clone(), text));
         }
     }
 
@@ -7806,31 +7790,13 @@ impl MeshSlot {
     /// other peer message, and marked as this node's own before it is filed, so
     /// `is_from_self` knows it whatever destination the node has later, or none.
     pub(crate) fn record_envoy_exchange(&self, original: &PeerMessage, reply_text: &str) {
-        let runtime = self.get();
-        let reply = PeerMessage::new(RawPeerMessage {
-            source_identity: runtime
-                .as_ref()
-                .map(|runtime| runtime.fingerprint().to_string())
-                .unwrap_or_default(),
-            source_destination: runtime
-                .as_ref()
-                .map(|runtime| runtime.current_destination_hash())
-                .unwrap_or_default(),
-            destination: original.source_destination.clone(),
-            title: None,
-            content: reply_text.to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: Some(original.message_id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: Some(original.thread().to_string()),
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let reply = self.own_reply(
+            &original.source_destination,
+            reply_text,
+            &original.message_id,
+            original.thread(),
+            None,
+        );
         let who = self.sender(original);
         let asked = match original.kind {
             PeerKind::Ask => "asked",
@@ -7851,22 +7817,15 @@ impl MeshSlot {
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
-        self.own_entries.lock().mark(&reply);
-        self.peer_inbox.deliver(original.clone());
-        self.peer_inbox.deliver(reply);
+        self.file_own_reply(reply, Some(original.clone()));
         self.model_notes.push(mesh_notification(
-            "peer_message",
+            MeshNoteEvent::Message.as_str(),
             &local_id,
             "mesh",
             true,
             CHECK_INBOX_NEXT_ACTION.to_string(),
         ));
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy took `original` but did not answer it (timed out, unavailable or
@@ -7893,12 +7852,7 @@ impl MeshSlot {
         );
         let id8 = short(&original.source_identity).to_string();
         self.file_in_inbox(original, None);
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy asked the human about `original` and the answer will go out through
@@ -7913,26 +7867,25 @@ impl MeshSlot {
         let id8 = short(&original.source_identity).to_string();
         let local_id = format!("peer:{}", short(&original.source_destination));
         let event = match original.kind {
-            PeerKind::Ask => "peer_ask",
-            _ => "peer_message",
+            PeerKind::Ask => MeshNoteEvent::Ask,
+            _ => MeshNoteEvent::Message,
         };
         self.peer_inbox.deliver(original);
         self.model_notes.push(mesh_notification(
-            event,
+            event.as_str(),
             &local_id,
             "mesh",
             true,
             format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
         ));
         // The envoy's own escalation line already asked the human.
-        self.push_idle_log_only(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text: NoticeText::default()
+        self.push_idle_log_only(IdleNotify::from_peer(
+            Source::Message,
+            id8,
+            NoticeText::default()
                 .frame("envoy escalated to the human; ")
                 .then(summary),
-            model_note: None,
-        });
+        ));
     }
 
     /// A human answer to the escalated inbound question `id`. A live envoy run still
@@ -8175,31 +8128,13 @@ impl MeshSlot {
     /// `.mesh envoy answer`" one and the person at the keyboard gets one line saying what they
     /// did.
     fn record_human_reply(&self, record: &InboundRecord, text: &str, reply_kind: HumanReply) {
-        let runtime = self.get();
-        let reply = PeerMessage::new(RawPeerMessage {
-            source_identity: runtime
-                .as_ref()
-                .map(|runtime| runtime.fingerprint().to_string())
-                .unwrap_or_default(),
-            source_destination: runtime
-                .as_ref()
-                .map(|runtime| runtime.current_destination_hash())
-                .unwrap_or_default(),
-            destination: record.peer_destination.clone(),
-            title: None,
-            content: text.to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: Some(record.id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: Some(record.thread.clone()),
-            disposition: Some(reply_kind.disposition()),
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let reply = self.own_reply(
+            &record.peer_destination,
+            text,
+            &record.id,
+            &record.thread,
+            Some(reply_kind.disposition()),
+        );
         let who = self.who(&record.peer_identity, &record.peer_destination);
         let hash = hash_after(&who, &record.peer_destination);
         let (text, note) = match reply_kind {
@@ -8226,21 +8161,68 @@ impl MeshSlot {
                 )
             }
         };
-        self.own_entries.lock().mark(&reply);
-        self.peer_inbox.deliver(reply);
+        self.file_own_reply(reply, None);
         self.model_notes.push(mesh_notification(
-            "peer_message",
+            MeshNoteEvent::Message.as_str(),
             &format!("peer:{}", short(&record.peer_destination)),
             "mesh",
             true,
             note.to_string(),
         ));
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(short(&record.peer_identity).to_string()),
+        self.push_idle(IdleNotify::from_peer(
+            Source::Message,
+            short(&record.peer_identity).to_string(),
             text,
-            model_note: None,
-        });
+        ));
+    }
+
+    /// A reply from this node to the message `in_reply_to` from `destination`, minted
+    /// through the one sanitiser as a message from this node's destination so it reads
+    /// back like any other peer message.
+    fn own_reply(
+        &self,
+        destination: &str,
+        content: &str,
+        in_reply_to: &str,
+        thread: &str,
+        disposition: Option<Disposition>,
+    ) -> PeerMessage {
+        let runtime = self.get();
+        PeerMessage::new(RawPeerMessage {
+            source_identity: runtime
+                .as_ref()
+                .map(|runtime| runtime.fingerprint().to_string())
+                .unwrap_or_default(),
+            source_destination: runtime
+                .as_ref()
+                .map(|runtime| runtime.current_destination_hash())
+                .unwrap_or_default(),
+            destination: destination.to_string(),
+            title: None,
+            content: content.to_string(),
+            fields: None,
+            timestamp: unix_now(),
+            message_id: uuid::Uuid::new_v4().simple().to_string(),
+            in_reply_to: Some(in_reply_to.to_string()),
+            kind: PeerKind::Reply,
+            via: PeerVia::Direct,
+            thread: Some(thread.to_string()),
+            disposition,
+            retry_after: None,
+            parts: Vec::new(),
+            dropped_parts: 0,
+        })
+    }
+
+    /// Files `reply` from `own_reply`, with the message it `answered` ahead of it. The
+    /// reply is marked as this node's own before either is delivered, so `is_from_self`
+    /// never sees it filed unmarked.
+    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>) {
+        self.own_entries.lock().mark(&reply);
+        if let Some(answered) = answered {
+            self.peer_inbox.deliver(answered);
+        }
+        self.peer_inbox.deliver(reply);
     }
 
     /// Matches a reply to the question or message of ours it answers; the reply takes the
@@ -8377,7 +8359,12 @@ impl MeshSlot {
         if destination.is_empty() {
             return String::new();
         }
-        self.namer().who(Some(identity), destination).to_string()
+        match self.get() {
+            Some(runtime) => runtime.who(identity, destination).to_string(),
+            None => Namer::default()
+                .who(Some(identity), destination)
+                .to_string(),
+        }
     }
 
     /// `who` for a message's sender; empty for a message with no source destination,
@@ -8444,12 +8431,7 @@ impl MeshSlot {
         } else {
             Source::Message
         };
-        self.push_idle(IdleNotify {
-            source,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(source, id8, text));
     }
 
     /// The inbox path without its idle line: the message lands in the inbox and the
@@ -8467,36 +8449,66 @@ impl MeshSlot {
         let local_id = format!("peer:{}", short(&message.source_destination));
         let (event, id, next_action) = match (answered, message.kind) {
             (Some(Answered::Escalated), _) => (
-                "peer_escalated",
+                MeshNoteEvent::Escalated,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
             (Some(Answered::ClosedMessage), _) => (
-                "peer_reply",
+                MeshNoteEvent::Reply,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
             (Some(Answered::Collectable), _) => {
                 let id = message.in_reply_to.clone().unwrap_or_default();
                 let next_action = collect_next_action(&id);
-                ("peer_reply", id, next_action)
+                (MeshNoteEvent::Reply, id, next_action)
             }
-            (None, PeerKind::Bulletin) => (
-                "peer_bulletin",
-                local_id,
-                CHECK_INBOX_NEXT_ACTION.to_string(),
-            ),
-            (None, PeerKind::Ask) => ("peer_ask", local_id, CHECK_INBOX_NEXT_ACTION.to_string()),
-            (None, _) => (
-                "peer_message",
+            (None, kind) => (
+                MeshNoteEvent::for_kind(kind),
                 local_id,
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
         };
         self.peer_inbox.deliver(message);
-        self.model_notes
-            .push(mesh_notification(event, &id, "mesh", true, next_action));
+        self.model_notes.push(mesh_notification(
+            event.as_str(),
+            &id,
+            "mesh",
+            true,
+            next_action,
+        ));
         text
+    }
+}
+
+/// The event names of the mesh's notes to the model about what landed in the inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshNoteEvent {
+    Message,
+    Ask,
+    Reply,
+    Bulletin,
+    Escalated,
+}
+
+impl MeshNoteEvent {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "peer_message",
+            Self::Ask => "peer_ask",
+            Self::Reply => "peer_reply",
+            Self::Bulletin => "peer_bulletin",
+            Self::Escalated => "peer_escalated",
+        }
+    }
+
+    /// The event for an inbox entry of `kind` that answers nothing of ours.
+    pub(crate) fn for_kind(kind: PeerKind) -> Self {
+        match kind {
+            PeerKind::Ask => Self::Ask,
+            PeerKind::Bulletin => Self::Bulletin,
+            PeerKind::Message | PeerKind::Reply => Self::Message,
+        }
     }
 }
 
@@ -9101,12 +9113,7 @@ impl PeerSurface for MeshSlot {
             .first()
             .map(|record| short(&record.peer_identity).to_string())
             .unwrap_or_default();
-        self.push_idle(IdleNotify {
-            source: Source::Reply,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Reply, id8, text));
     }
 
     fn local_destination(&self) -> Option<String> {
@@ -9401,6 +9408,49 @@ mod tests {
     /// it checks that nothing more happened.
     #[cfg(unix)]
     const WATCH_SETTLE: Duration = Duration::from_secs(1);
+
+    /// The event names are what the model reads, so each stays the string it was.
+    #[test]
+    fn mesh_note_events_keep_their_event_names() {
+        let names = [
+            MeshNoteEvent::Message,
+            MeshNoteEvent::Ask,
+            MeshNoteEvent::Reply,
+            MeshNoteEvent::Bulletin,
+            MeshNoteEvent::Escalated,
+        ]
+        .map(MeshNoteEvent::as_str);
+        assert_eq!(
+            names,
+            [
+                "peer_message",
+                "peer_ask",
+                "peer_reply",
+                "peer_bulletin",
+                "peer_escalated"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_peer_kind_maps_to_its_inbox_event() {
+        let events = [
+            PeerKind::Message,
+            PeerKind::Ask,
+            PeerKind::Reply,
+            PeerKind::Bulletin,
+        ]
+        .map(MeshNoteEvent::for_kind);
+        assert_eq!(
+            events,
+            [
+                MeshNoteEvent::Message,
+                MeshNoteEvent::Ask,
+                MeshNoteEvent::Message,
+                MeshNoteEvent::Bulletin,
+            ]
+        );
+    }
 
     /// Unset timers leave every path's deadlines as they are; set ones apply only where
     /// they are the longer, so a configured value can never shorten a deadline: the one

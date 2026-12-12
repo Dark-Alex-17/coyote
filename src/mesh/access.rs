@@ -18,7 +18,9 @@ use crate::mesh::file_share::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::IdleNotify;
+#[cfg(test)]
+use crate::mesh::idle::Origin;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
@@ -1070,12 +1072,11 @@ impl AccessSurface for MeshSlot {
             path_count: request.paths.len(),
         });
         let label = self.who(&identity_hash, &destination_hash);
-        self.push_idle(IdleNotify {
-            source: Source::Access,
-            origin: Origin::Peer(id8.clone()),
-            text: access_text(&label, &request, root.as_deref()),
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(
+            Source::Access,
+            id8.clone(),
+            access_text(&label, &request, root.as_deref()),
+        ));
         debug!(
             "Mesh /access from {id8} (instance {dest8}) via {} is pending on {} paths",
             via_word(via),

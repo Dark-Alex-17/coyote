@@ -4,7 +4,7 @@ use super::{
     BindingConflict, KeyChangeOutcome, MarkedKeyChange, State, TrustStore, decode_name_hash,
     parse_hash, same_hash,
 };
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::IdleNotify;
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::people::{self, Namer};
 use crate::mesh::request::NAME_HASH_LEN;
@@ -347,12 +347,11 @@ impl TrustStore {
             );
             return Offered::NoSurface;
         };
-        let shown = surface.surface(IdleNotify {
-            source: Source::Mesh,
-            origin: Origin::Peer(short(seen_identity).to_string()),
+        let shown = surface.surface(IdleNotify::from_peer(
+            Source::Mesh,
+            short(seen_identity).to_string(),
             text,
-            model_note: None,
-        });
+        ));
         if shown {
             Offered::Shown
         } else {

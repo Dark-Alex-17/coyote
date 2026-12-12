@@ -9,7 +9,9 @@
 use crate::mesh::announce::MAX_DISPLAY_NAME_BYTES;
 use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::IdleNotify;
+#[cfg(test)]
+use crate::mesh::idle::Origin;
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::{
@@ -711,10 +713,10 @@ impl KnockGate {
             }
             entry.mark_surfaced(&knock.destination_hash);
         }
-        let shown = surface.surface(IdleNotify {
-            source: Source::Knock,
-            origin: Origin::Peer(id8.to_string()),
-            text: knock_text(
+        let shown = surface.surface(IdleNotify::from_peer(
+            Source::Knock,
+            id8.to_string(),
+            knock_text(
                 &knock,
                 &surface
                     .namer()
@@ -722,8 +724,7 @@ impl KnockGate {
                 display_name.as_deref(),
                 cached,
             ),
-            model_note: None,
-        });
+        ));
         if !shown {
             // The line never reached the terminal, so the instance may try again. An
             // older instance evicted to make room for this mark is not restored; it can
