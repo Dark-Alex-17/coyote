@@ -6311,11 +6311,11 @@ mod tests {
             set(e, "content", Value::Binary(vec![0xff, b'h', b'i']));
             set(e, "ts", Value::from(1_700_000_000u64));
         });
-        let decoded = from_request_body(&binary_text).unwrap();
-        assert_eq!(decoded.id, "bin-id");
-        assert_eq!(decoded.kind, PeerKind::Bulletin, "a binary kind reads too");
-        assert_eq!(decoded.content, "\u{FFFD}hi");
-        assert_eq!(decoded.timestamp, Some(1_700_000_000.0));
+        assert_eq!(
+            from_request_body(&binary_text).map(|body| body.id),
+            Err("kind is missing or unknown"),
+            "a bin is not text, so the kind is refused first"
+        );
 
         let unknown_key = good(|e| e.push((Value::from("unknown"), Value::from(1))));
         assert_eq!(
@@ -6497,6 +6497,14 @@ mod tests {
             (
                 Value::Map(vec![
                     name_hash.clone(),
+                    (Value::from("kind"), Value::Binary(b"bulletin".to_vec())),
+                    (Value::from("id"), Value::from("b-1")),
+                ]),
+                "kind is missing or unknown",
+            ),
+            (
+                Value::Map(vec![
+                    name_hash.clone(),
                     (Value::from("kind"), Value::from("message")),
                 ]),
                 "id is missing or blank",
@@ -6573,7 +6581,7 @@ mod tests {
 
         let minimal = with_data(Value::Map(vec![
             name_hash.clone(),
-            (Value::from("kind"), Value::Binary(b"bulletin".to_vec())),
+            (Value::from("kind"), Value::from("bulletin")),
             (Value::from("id"), Value::from("b-1")),
         ]));
         assert_eq!(
@@ -10810,36 +10818,237 @@ mod tests {
         );
     }
 
-    /// Text on the message route is a `str` or a `bin`, read lossily: a `str` whose bytes
-    /// are not UTF-8 is kept with replacement characters, not refused.
+    /// Text on the message route is a `str` only, read lossily: a `str` whose bytes are
+    /// not UTF-8 is kept with replacement characters, not refused, and a `bin` is the
+    /// wrong type.
     #[test]
-    fn body_text_is_str_or_bin_read_lossily_including_a_str_that_is_not_utf8() {
+    fn body_text_is_str_only_read_lossily_including_a_str_that_is_not_utf8() {
         use crate::mesh::test_support::non_utf8_str;
 
         let body = body_entries(PeerKind::Message, |entries| {
             set_entry(entries, "content", non_utf8_str(&[0xff, b'h', b'i']));
-            set_entry(entries, "title", Value::Binary(vec![b't', 0xfe]));
-            set_entry(entries, "thread", Value::Binary(b"t-1".to_vec()));
+            set_entry(entries, "title", non_utf8_str(&[b't', 0xfe]));
         });
         let decoded = from_request_body(&body).unwrap();
         assert_eq!(decoded.content, "\u{FFFD}hi");
         assert_eq!(decoded.title.as_deref(), Some("t\u{FFFD}"));
-        assert_eq!(decoded.thread.as_deref(), Some("t-1"));
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "title", Value::Binary(vec![b't', 0xfe]));
+        });
+        assert_eq!(
+            from_request_body(&body).map(|body| body.title),
+            Err("title is not text or is too long")
+        );
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "thread", Value::Binary(b"t-1".to_vec()));
+        });
+        assert_eq!(from_request_body(&body).map(|body| body.thread), Ok(None));
 
-        let PeerLxmf::Peer(peer) = decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
-            set_entry(data, "id", Value::Binary(b"lx-1".to_vec()));
-            set_entry(data, "kind", Value::Binary(b"ask".to_vec()));
-        })) else {
-            panic!("a peer message");
-        };
-        assert_eq!(peer.id, "lx-1");
-        assert_eq!(peer.kind, PeerKind::Ask);
         assert_eq!(
             decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
-                set_entry(data, "id", non_utf8_str(&[0xff, b'a']));
+                set_entry(data, "id", Value::Binary(b"lx-1".to_vec()));
             })),
+            PeerLxmf::Malformed("id is missing or blank")
+        );
+        assert_eq!(
+            decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "kind", Value::Binary(b"ask".to_vec()));
+            })),
+            PeerLxmf::Malformed("kind is missing or unknown")
+        );
+        // Set after lxmf_data's round trip, since rmpv writes a str that is not UTF-8 as a bin.
+        let mut message = lxmf_data(PeerKind::Message, |_| {});
+        let Some(Value::Map(fields)) = &mut message.fields else {
+            unreachable!()
+        };
+        let Some((_, Value::Map(data))) = fields
+            .iter_mut()
+            .find(|(key, _)| key.as_u64() == Some(u64::from(FIELD_CUSTOM_DATA)))
+        else {
+            unreachable!()
+        };
+        set_entry(data, "id", non_utf8_str(&[0xff, b'a']));
+        assert_eq!(
+            decode_peer_lxmf(&message),
             PeerLxmf::Malformed("id is too long or has characters outside the id alphabet"),
             "a str that is not UTF-8 is read, not taken as missing"
+        );
+    }
+
+    fn bin(text: &str) -> Value {
+        Value::Binary(text.as_bytes().to_vec())
+    }
+
+    /// A `bin` holding a valid value in a `str` field of a link body takes the action an
+    /// integer there takes: it is never read as text.
+    #[test]
+    fn link_body_str_fields_take_the_wrong_type_action_for_a_bin() {
+        for (key, sent, refusal) in [
+            ("kind", "message", "kind is missing or unknown"),
+            (
+                "id",
+                "m-1",
+                "id is missing, blank, too long or outside the id alphabet",
+            ),
+            ("in_reply_to", "m-0", "in_reply_to is not a message id"),
+            ("title", "t", "title is not text or is too long"),
+            ("content", "hi", "content is missing, not text or too long"),
+        ] {
+            let body = body_entries(PeerKind::Message, |entries| {
+                set_entry(entries, key, bin(sent));
+            });
+            assert_eq!(
+                from_request_body(&body).map(|body| body.id),
+                Err(refusal),
+                "{key}"
+            );
+        }
+
+        let body = body_entries(PeerKind::Message, |entries| {
+            set_entry(entries, "thread", bin("t-1"));
+        });
+        assert_eq!(
+            from_request_body(&body).map(|body| body.thread),
+            Ok(None),
+            "a bin thread reads as absent"
+        );
+        let body = body_entries(PeerKind::Reply, |entries| {
+            set_entry(entries, "in_reply_to", Value::from("q-1"));
+            set_entry(entries, "disposition", bin("refused"));
+        });
+        assert_eq!(
+            from_request_body(&body).map(|body| body.disposition),
+            Ok(Some(Disposition::Answered)),
+            "a bin disposition reads as answered"
+        );
+
+        for (what, part, dropped) in [
+            (
+                "type",
+                Value::Map(vec![
+                    (Value::from("type"), bin("text")),
+                    (Value::from("text"), Value::from("x")),
+                ]),
+                0,
+            ),
+            (
+                "text",
+                Value::Map(vec![
+                    (Value::from("type"), Value::from("text")),
+                    (Value::from("text"), bin("x")),
+                ]),
+                1,
+            ),
+            ("name", file_part(|entries| entries[1].1 = bin("a.bin")), 1),
+            (
+                "ref.path",
+                file_part(|entries| {
+                    entries[4].1 = Value::Map(vec![(Value::from("path"), bin("shared/a.bin"))]);
+                }),
+                1,
+            ),
+        ] {
+            assert_eq!(decoded_parts(vec![part]), (vec![], dropped), "part {what}");
+        }
+    }
+
+    /// The same holds in the custom data of a stored LXMF message, where the core fields
+    /// make the message malformed instead of refusing it.
+    #[test]
+    fn lxmf_custom_data_str_fields_take_the_wrong_type_action_for_a_bin() {
+        for (key, sent, why) in [
+            ("kind", "message", "kind is missing or unknown"),
+            ("id", "m-1", "id is missing or blank"),
+            ("in_reply_to", "m-0", "in_reply_to is not a message id"),
+        ] {
+            assert_eq!(
+                decode_peer_lxmf(&lxmf_data(PeerKind::Message, |data| {
+                    set_entry(data, key, bin(sent));
+                })),
+                PeerLxmf::Malformed(why),
+                "{key}"
+            );
+        }
+
+        let peer = |message: InboundMessage| match decode_peer_lxmf(&message) {
+            PeerLxmf::Peer(peer) => *peer,
+            other => panic!("not a peer message: {other:?}"),
+        };
+        let thread = peer(lxmf_data(PeerKind::Message, |data| {
+            set_entry(data, "thread", bin("t-1"));
+        }))
+        .thread;
+        assert_eq!(thread, None, "a bin thread reads as absent");
+        let disposition = peer(lxmf_data(PeerKind::Reply, |data| {
+            set_entry(data, "in_reply_to", Value::from("q-1"));
+            set_entry(data, "disposition", bin("refused"));
+        }))
+        .disposition;
+        assert_eq!(
+            disposition,
+            Some(Disposition::Answered),
+            "a bin disposition reads as answered"
+        );
+
+        for (what, part, dropped) in [
+            (
+                "type",
+                Value::Map(vec![
+                    (Value::from("type"), bin("text")),
+                    (Value::from("text"), Value::from("x")),
+                ]),
+                0,
+            ),
+            (
+                "text",
+                Value::Map(vec![
+                    (Value::from("type"), Value::from("text")),
+                    (Value::from("text"), bin("x")),
+                ]),
+                1,
+            ),
+            ("name", file_part(|entries| entries[1].1 = bin("a.bin")), 1),
+            (
+                "ref.path",
+                file_part(|entries| {
+                    entries[4].1 = Value::Map(vec![(Value::from("path"), bin("shared/a.bin"))]);
+                }),
+                1,
+            ),
+        ] {
+            let read = peer(lxmf_data(PeerKind::Message, |data| {
+                set_entry(data, "parts", Value::Array(vec![part]));
+            }));
+            assert_eq!(
+                (read.parts, read.dropped_parts),
+                (vec![], dropped),
+                "part {what}"
+            );
+        }
+    }
+
+    /// The LXMF title and content slots are LXMF bytes, not msgpack `str` fields: they
+    /// are read as text, lossily where the bytes are not UTF-8.
+    #[test]
+    fn lxmf_title_and_content_slots_are_bytes_read_as_text() {
+        let read = |title: &[u8], content: &[u8]| {
+            let message = InboundMessage {
+                title: Some(title.to_vec()),
+                content: Some(content.to_vec()),
+                ..lxmf_data(PeerKind::Message, |_| {})
+            };
+            match decode_peer_lxmf(&message) {
+                PeerLxmf::Peer(peer) => (peer.title, peer.content),
+                other => panic!("not a peer message: {other:?}"),
+            }
+        };
+        assert_eq!(
+            read(b"ping", b"hi"),
+            (Some("ping".to_string()), "hi".to_string())
+        );
+        assert_eq!(
+            read(&[b't', 0xfe], &[0xff, b'h', b'i']),
+            (Some("t\u{FFFD}".to_string()), "\u{FFFD}hi".to_string())
         );
     }
 
@@ -10950,14 +11159,23 @@ mod tests {
         assert_eq!(dropped, 1, "only the text part whose text is nil counts");
 
         let (parts, dropped) = decoded_parts(vec![Value::Map(vec![
-            (Value::from("type"), Value::Binary(b"text".to_vec())),
+            (Value::from("type"), Value::from("text")),
             (Value::from("text"), non_utf8_str(&[0xff, b'x'])),
         ])]);
         assert_eq!((parts, dropped), (vec![text_part("\u{FFFD}x")], 0));
+        let (parts, dropped) = decoded_parts(vec![Value::Map(vec![
+            (Value::from("type"), Value::Binary(b"text".to_vec())),
+            (Value::from("text"), Value::from("x")),
+        ])]);
+        assert_eq!(
+            (parts, dropped),
+            (vec![], 0),
+            "a bin type is no type, so the part is skipped uncounted"
+        );
     }
 
     /// A file part's `sha256` is a `bin` of exactly 32 bytes; anything else drops the
-    /// part. Its `ref` map reads its first `path`, and a nil first `path` drops it.
+    /// part. Its `ref` map reads its first `path`, and a nil or `bin` first `path` drops it.
     #[test]
     fn a_file_part_needs_a_32_byte_bin_digest_and_reads_its_ref_path_first_wins() {
         let reference = |part: &RawPart| match part {
@@ -10990,7 +11208,7 @@ mod tests {
 
         let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
             entries[4].1 = Value::Map(vec![
-                (Value::from("path"), Value::Binary(b"shared/first".to_vec())),
+                (Value::from("path"), Value::from("shared/first")),
                 (Value::from("path"), Value::from("shared/second")),
             ]);
         })]);
@@ -10999,6 +11217,14 @@ mod tests {
             parts.iter().map(reference).collect::<Vec<_>>(),
             [Some("shared/first".to_string())]
         );
+
+        let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
+            entries[4].1 = Value::Map(vec![
+                (Value::from("path"), Value::Binary(b"shared/first".to_vec())),
+                (Value::from("path"), Value::from("shared/second")),
+            ]);
+        })]);
+        assert_eq!((parts.len(), dropped), (0, 1), "a bin first path drops it");
 
         let (parts, dropped) = decoded_parts(vec![file_part(|entries| {
             entries[4].1 = Value::Map(vec![

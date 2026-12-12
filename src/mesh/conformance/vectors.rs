@@ -3287,8 +3287,8 @@ fn canon_vectors() -> Vec<Vector> {
             },
         ),
         row(
-            "message-body-strings-sent-as-binary-are-read-lossily",
-            Kind::Valid,
+            "message-body-strings-sent-as-binary-are-refused",
+            Kind::Invalid,
             Case::MessageBody {
                 value: set(
                     set(
@@ -3307,19 +3307,12 @@ fn canon_vectors() -> Vec<Vector> {
                     "content",
                     Value::Binary(vec![0xff, b'h', b'i']),
                 ),
-                expect: accepted_body(PeerBody {
-                    kind: PeerKind::Ask,
-                    id: "bin-id".to_string(),
-                    in_reply_to: Some("m-0".to_string()),
-                    title: Some("t".to_string()),
-                    content: "\u{FFFD}hi".to_string(),
-                    ..body()
-                }),
+                expect: refused(KIND_ERR),
             },
         ),
         row(
-            "lxmf-custom-data-strings-sent-as-binary-are-read",
-            Kind::Valid,
+            "lxmf-custom-data-strings-sent-as-binary-are-malformed",
+            Kind::Invalid,
             Case::LxmfPeer {
                 message: peer_inbound(lxmf_fields(
                     Some(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
@@ -3330,7 +3323,7 @@ fn canon_vectors() -> Vec<Vector> {
                         ("name_hash", Value::Binary(ORIGIN.to_vec())),
                     ])),
                 )),
-                expect: peer(PeerKind::Reply, "m-1", Some("m-0")),
+                expect: peer_malformed("kind is missing or unknown"),
             },
         ),
         row(
@@ -6543,13 +6536,10 @@ fn message_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "body-kind-bulletin-as-binary-is-accepted",
-            Kind::Valid,
+            "body-kind-as-binary-is-refused",
+            Kind::Invalid,
             set(body_value(), "kind", Value::Binary(b"bulletin".to_vec())),
-            accepted_body(PeerBody {
-                kind: PeerKind::Bulletin,
-                ..body()
-            }),
+            refused(KIND_ERR),
         ),
         message(
             "body-without-id-is-refused",
@@ -6597,6 +6587,12 @@ fn message_vectors() -> Vec<Vector> {
             "body-id-as-integer-is-refused",
             Kind::Invalid,
             set(body_value(), "id", Value::from(7)),
+            refused(ID_ERR),
+        ),
+        message(
+            "body-id-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "id", Value::Binary(b"m-1".to_vec())),
             refused(ID_ERR),
         ),
         message(
@@ -6674,6 +6670,12 @@ fn message_vectors() -> Vec<Vector> {
             refused(IN_REPLY_TO_ERR),
         ),
         message(
+            "body-in-reply-to-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "in_reply_to", Value::Binary(b"m-0".to_vec())),
+            refused(IN_REPLY_TO_ERR),
+        ),
+        message(
             "reply-body-without-in-reply-to-is-refused",
             Kind::Invalid,
             set(body_value(), "kind", Value::from("reply")),
@@ -6736,6 +6738,12 @@ fn message_vectors() -> Vec<Vector> {
             "body-title-as-boolean-is-refused",
             Kind::Invalid,
             set(body_value(), "title", Value::Boolean(true)),
+            refused(TITLE_ERR),
+        ),
+        message(
+            "body-title-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "title", Value::Binary(b"t".to_vec())),
             refused(TITLE_ERR),
         ),
         message(
@@ -6869,10 +6877,10 @@ fn message_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "body-content-as-binary-is-accepted",
-            Kind::Valid,
+            "body-content-as-binary-is-refused",
+            Kind::Invalid,
             set(body_value(), "content", Value::Binary(b"hi".to_vec())),
-            accepted_body(body()),
+            refused(CONTENT_ERR),
         ),
         message(
             "body-fields-as-integer-is-refused",
@@ -7886,6 +7894,16 @@ fn message_vectors() -> Vec<Vector> {
             peer_malformed("kind is missing or unknown"),
         ),
         lxmf_peer(
+            "lxmf-peer-kind-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "kind",
+                Value::Binary(b"message".to_vec()),
+            ))),
+            peer_malformed("kind is missing or unknown"),
+        ),
+        lxmf_peer(
             "lxmf-peer-kind-ask-is-an-ask",
             Kind::Valid,
             peer_inbound(peer_fields(set(peer_data(), "kind", Value::from("ask")))),
@@ -7929,6 +7947,16 @@ fn message_vectors() -> Vec<Vector> {
             "lxmf-peer-id-as-integer-is-malformed",
             Kind::Invalid,
             peer_inbound(peer_fields(set(peer_data(), "id", Value::from(7)))),
+            peer_malformed("id is missing or blank"),
+        ),
+        lxmf_peer(
+            "lxmf-peer-id-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "id",
+                Value::Binary(b"m-1".to_vec()),
+            ))),
             peer_malformed("id is missing or blank"),
         ),
         lxmf_peer(
@@ -7981,6 +8009,16 @@ fn message_vectors() -> Vec<Vector> {
             "lxmf-peer-in-reply-to-as-integer-is-malformed",
             Kind::Invalid,
             peer_inbound(peer_fields(set(peer_data(), "in_reply_to", Value::from(7)))),
+            peer_malformed("in_reply_to is not a message id"),
+        ),
+        lxmf_peer(
+            "lxmf-peer-in-reply-to-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "in_reply_to",
+                Value::Binary(b"m-0".to_vec()),
+            ))),
             peer_malformed("in_reply_to is not a message id"),
         ),
         lxmf_peer(
@@ -8314,6 +8352,23 @@ fn message_vectors() -> Vec<Vector> {
             Kind::Valid,
             inbound(Some(peer_fields(peer_data())), None, None),
             peer_text(PeerKind::Message, "m-1", None, None, "", None),
+        ),
+        lxmf_peer(
+            "lxmf-peer-title-and-content-slots-are-lxmf-bytes-read-as-text",
+            Kind::Valid,
+            inbound(
+                Some(peer_fields(peer_data())),
+                Some(b"ping"),
+                Some(&[b'h', b'i', 0xff]),
+            ),
+            peer_text(
+                PeerKind::Message,
+                "m-1",
+                None,
+                Some("ping"),
+                "hi\u{FFFD}",
+                None,
+            ),
         ),
         row(
             "admitted-peer-title-and-content-are-truncated-and-cleaned",
@@ -8841,6 +8896,46 @@ fn part_vectors() -> Vec<Vector> {
             peer_with_parts(vec![text_part("kept")], 1),
         ),
         lxmf_peer(
+            "lxmf-peer-part-type-as-binary-is-skipped",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                text_part_value("x"),
+                "type",
+                Value::Binary(b"text".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 0),
+        ),
+        lxmf_peer(
+            "lxmf-peer-text-part-text-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                text_part_value("x"),
+                "text",
+                Value::Binary(b"x".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-file-part-name-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                file_part_value("a.bin", b"hello"),
+                "name",
+                Value::Binary(b"a.bin".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-file-part-ref-path-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                reference_part_value("report.pdf", "shared/report.pdf"),
+                "ref",
+                map(vec![("path", Value::Binary(b"shared/report.pdf".to_vec()))]),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
             "lxmf-peer-drops-and-counts-a-text-part-received-ninth-after-eight-unknown-types",
             Kind::Invalid,
             peer_inbound(peer_fields(peer_parts_value(
@@ -8943,14 +9038,14 @@ fn part_vectors() -> Vec<Vector> {
             accepted_body(body()),
         ),
         message(
-            "part-type-as-binary-text-is-kept",
-            Kind::Valid,
+            "part-type-as-binary-is-skipped",
+            Kind::Invalid,
             parts_value(vec![set(
                 text_part_value("kept"),
                 "type",
                 Value::Binary(b"text".to_vec()),
             )]),
-            accepted_body(body_with_parts(vec![text_part("kept")], 0)),
+            accepted_body(body_with_parts(vec![], 0)),
         ),
         message(
             "known-type-parts-missing-their-payload-are-dropped-and-counted",
@@ -8992,14 +9087,14 @@ fn part_vectors() -> Vec<Vector> {
             accepted_body(body_with_parts(vec![], 1)),
         ),
         message(
-            "text-part-text-as-binary-is-kept",
-            Kind::Valid,
+            "text-part-text-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
             parts_value(vec![set(
                 text_part_value("x"),
                 "text",
                 Value::Binary(b"kept".to_vec()),
             )]),
-            accepted_body(body_with_parts(vec![text_part("kept")], 0)),
+            accepted_body(body_with_parts(vec![], 1)),
         ),
         row(
             "text-part-over-the-character-cap-is-dropped-and-refused",
@@ -9204,6 +9299,16 @@ fn part_vectors() -> Vec<Vector> {
                 file_part_value("a.bin", b"hello"),
                 "name",
                 Value::from(7),
+            )]),
+            accepted_body(body_with_parts(vec![], 1)),
+        ),
+        message(
+            "file-part-name-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(vec![set(
+                file_part_value("a.bin", b"hello"),
+                "name",
+                Value::Binary(b"a.bin".to_vec()),
             )]),
             accepted_body(body_with_parts(vec![], 1)),
         ),
@@ -9656,6 +9761,16 @@ fn part_vectors() -> Vec<Vector> {
             "file-part-without-bytes-or-ref-is-dropped-and-counted",
             Kind::Invalid,
             parts_value(vec![without(file_part_value("a.bin", b"hello"), "bytes")]),
+            accepted_body(body_with_parts(vec![], 1)),
+        ),
+        message(
+            "file-part-ref-path-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(vec![set(
+                reference_part_value("report.pdf", "shared/report.pdf"),
+                "ref",
+                map(vec![("path", Value::Binary(b"shared/report.pdf".to_vec()))]),
+            )]),
             accepted_body(body_with_parts(vec![], 1)),
         ),
         message(
@@ -10776,6 +10891,12 @@ fn disp_vectors() -> Vec<Vector> {
             accepted_body(body()),
         ),
         message(
+            "body-thread-as-binary-is-dropped",
+            Kind::Invalid,
+            set(body_value(), "thread", Value::Binary(b"t-1".to_vec())),
+            accepted_body(body()),
+        ),
+        message(
             "body-thread-empty-is-dropped",
             Kind::Invalid,
             set(body_value(), "thread", Value::from("")),
@@ -10871,17 +10992,14 @@ fn disp_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "disposition-as-binary-escalated-is-read",
-            Kind::Valid,
+            "disposition-as-binary-is-read-as-answered",
+            Kind::Invalid,
             set(
                 reply_value(),
                 "disposition",
                 Value::Binary(b"escalated".to_vec()),
             ),
-            accepted_body(PeerBody {
-                disposition: Some(Disposition::Escalated),
-                ..reply_body()
-            }),
+            accepted_body(reply_body()),
         ),
         message(
             "disposition-on-a-message-is-dropped",
@@ -11079,6 +11197,16 @@ fn disp_vectors() -> Vec<Vector> {
             lxmf(lxmf_body()),
         ),
         lxmf_peer(
+            "lxmf-peer-thread-as-binary-is-dropped",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "thread",
+                Value::Binary(b"t-1".to_vec()),
+            ))),
+            lxmf(lxmf_body()),
+        ),
+        lxmf_peer(
             "lxmf-peer-thread-of-65-chars-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
@@ -11120,6 +11248,16 @@ fn disp_vectors() -> Vec<Vector> {
                 peer_reply_data(),
                 "disposition",
                 Value::from(3),
+            ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-disposition-as-binary-is-read-as-answered",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_reply_data(),
+                "disposition",
+                Value::Binary(b"escalated".to_vec()),
             ))),
             lxmf(lxmf_reply()),
         ),

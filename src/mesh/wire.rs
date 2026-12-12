@@ -274,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn str_is_strict_utf8_str_and_text_lossy_takes_str_or_bin() {
+    fn str_is_strict_utf8_and_the_lossy_reader_takes_any_str_but_no_bin() {
         let entries = pairs(vec![
             ("str", Value::from("plain")),
             ("bin", Value::Binary(vec![b'b', 0xff])),
@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(reader.str("int"), Some(Err(Mismatch::WrongType)));
 
         assert_eq!(reader.text_lossy("str"), Some(Ok("plain".to_string())));
-        assert_eq!(reader.text_lossy("bin"), Some(Ok("b\u{FFFD}".to_string())));
+        assert_eq!(reader.text_lossy("bin"), Some(Err(Mismatch::WrongType)));
         assert_eq!(reader.text_lossy("bad"), Some(Ok("\u{FFFD}x".to_string())));
         assert_eq!(reader.text_lossy("int"), Some(Err(Mismatch::WrongType)));
         assert_eq!(reader.text_lossy("missing"), None);
