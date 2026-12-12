@@ -3305,6 +3305,7 @@ impl App {
                     NoticeCenterView {
                         center,
                         store: self.notices.store(),
+                        prefix: self.config.command_prefix,
                         wall: wall.timestamp(),
                         theme: &self.theme,
                     },

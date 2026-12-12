@@ -2,14 +2,19 @@ use super::mesh_host::pass_through;
 use super::*;
 use crate::config::CommandPrefix;
 use crate::config::mesh_envoy::{answer_command, escalation_line};
-use crate::config::notices::{ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeStore};
+use crate::config::notices::{
+    BODY_MAX_BYTES, ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeStore,
+};
 use crate::mesh::MeshSlot;
 use crate::mesh::idle::{IdleNotify, Origin};
-use crate::mesh::message::{PeerKind, PeerMessage, PeerVia};
-use crate::mesh::notify::{Notification, Source};
+use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::notify::{
+    NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
+};
 use crate::tui::mesh_log::MeshNoticeLog;
 use crate::tui::notices::{
-    TOAST_FADE, TOAST_MIN_COLUMNS, TOAST_QUEUE_MAX, TOAST_SHOW, TOAST_WIDTH, source_style,
+    TOAST_FADE, TOAST_MIN_COLUMNS, TOAST_QUEUE_MAX, TOAST_SHOW, TOAST_TEXT_LINES, TOAST_WIDTH,
+    source_style,
 };
 use crate::tui::redirect::FdRedirect;
 
@@ -452,6 +457,41 @@ fn a_toast_with_no_body_shows_the_summary() {
     });
     let frame = harness.draw();
     assert!(row_text(&harness, 2).contains("mesh is on"), "{frame}");
+}
+
+/// A notification past the line and length caps still toasts in
+/// `TOAST_TEXT_LINES` rows of text, the last cut.
+#[test]
+fn a_toast_of_a_notice_past_the_caps_keeps_to_its_rows() {
+    let mut harness = Harness::standalone(80, 24);
+    let slot = Arc::new(MeshSlot::default());
+    let (tx, mut rx) = unbounded_channel();
+    let _log = MeshNoticeLog::install(&slot, tx);
+    let long = "word ".repeat(NOTIFICATION_LINE_MAX_CHARS / 4);
+    let rest: Vec<String> = (1..=NOTIFICATION_MAX_LINES + 4)
+        .map(|n| format!("line {n}"))
+        .collect();
+    slot.notify(Notification::new(
+        Source::Message,
+        format!("{long}\n{}", rest.join("\n")),
+    ));
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+
+    let frame = harness.draw();
+    let last_text_row = 1 + u16::try_from(TOAST_TEXT_LINES).unwrap();
+    let buffer = harness.terminal.backend().buffer();
+    assert_eq!(
+        buffer[(TOAST_X, last_text_row + 1)].symbol(),
+        "└",
+        "{frame}"
+    );
+    assert!(
+        row_text(&harness, last_text_row).contains(ELLIPSIS),
+        "{frame}"
+    );
+    assert!(!frame.contains("line 1"), "{frame}");
 }
 
 /// Past the cap the oldest waiting toasts are dropped from the queue; the
@@ -1236,7 +1276,178 @@ fn a_long_notice_scrolls_and_shows_the_rows_in_view() {
     }
     let frame = harness.draw();
     assert!(frame.contains("step 30 of the release"), "{frame}");
-    assert!(frame.contains(" 26-32/32 "), "{frame}");
+    assert!(frame.contains(" 28-34/34 "), "{frame}");
+    assert!(
+        frame.contains("also viewable with .mesh messaging inbox"),
+        "{frame}"
+    );
+}
+
+/// The ` a-b/n ` in the border of an opened notice.
+fn rows_in_view(frame: &str) -> (usize, usize, usize) {
+    frame
+        .split_whitespace()
+        .find_map(|token| {
+            let token = token.trim_matches(|c: char| !c.is_ascii_digit());
+            let (range, total) = token.split_once('/')?;
+            let (start, end) = range.split_once('-')?;
+            Some((start.parse().ok()?, end.parse().ok()?, total.parse().ok()?))
+        })
+        .unwrap_or_else(|| panic!("no range shown:\n{frame}"))
+}
+
+/// The row of the frame whose text contains `needle`.
+fn row_with(harness: &Harness, needle: &str) -> u16 {
+    let height = harness.terminal.backend().buffer().area.height;
+    (0..height)
+        .find(|&y| row_text(harness, y).contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} is on no row"))
+}
+
+fn scroll_to_the_bottom(harness: &mut Harness) -> String {
+    harness.draw();
+    for _ in 0..20 {
+        harness.press(KeyCode::PageDown);
+    }
+    harness.draw()
+}
+
+/// A notification past the caps the toast and the log keep, more lines
+/// than they count and a line longer than they cut, opens whole, and its
+/// last row in view is the command line under a rule.
+#[test]
+fn an_opened_notice_shows_the_whole_notification_and_ends_with_its_command() {
+    let mut harness = Harness::standalone(80, 24);
+    let slot = Arc::new(MeshSlot::default());
+    let (tx, mut rx) = unbounded_channel();
+    let _log = MeshNoticeLog::install(&slot, tx);
+    let items: Vec<String> = (1..=20).map(|n| format!("- item {n}")).collect();
+    let long = format!("- {}end-of-the-long-line", "word ".repeat(120));
+    slot.notify(Notification::new(
+        Source::Message,
+        format!("{}\n{long}", items.join("\n")),
+    ));
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert_eq!(body, format!("{}\n{long}", items.join("\n")));
+
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = harness.draw();
+    assert!(frame.contains("item 1"), "{frame}");
+
+    let frame = scroll_to_the_bottom(&mut harness);
+    let (_, end, total) = rows_in_view(&frame);
+    assert_eq!(end, total, "{frame}");
+    assert!(frame.contains("end-of-the-long-line"), "{frame}");
+    assert!(!frame.contains("more lines"), "{frame}");
+    let command = row_with(&harness, "also viewable with .mesh messaging inbox");
+    assert!(
+        row_text(&harness, command - 1).contains(&"─".repeat(20)),
+        "{frame}"
+    );
+    assert!(
+        row_text(&harness, command + 1).contains("j/k scroll"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn an_opened_escalation_ends_with_the_command_that_answers_it() {
+    let mut harness = Harness::standalone(80, 24);
+    escalate_through_the_slot(&mut harness, "Priya / reviewer", "share docs/plan.md?");
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = scroll_to_the_bottom(&mut harness);
+    let command = row_with(&harness, "answer with .mesh envoy answer q-1 \"\"");
+    assert!(
+        row_text(&harness, command - 1).contains(&"─".repeat(20)),
+        "{frame}"
+    );
+    assert!(!frame.contains("also viewable with"), "{frame}");
+}
+
+#[test]
+fn the_command_under_an_opened_notice_is_spelled_in_the_slash_prefix() {
+    let config = Arc::new(AppConfig {
+        command_prefix: CommandPrefix::Slash,
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut harness = Harness::new(80, 24, config, footer);
+    file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = harness.draw();
+    assert!(
+        frame.contains("also viewable with /mesh access requests"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn a_notice_no_command_shows_again_ends_with_its_text() {
+    let mut harness = Harness::standalone(80, 24);
+    file(
+        &mut harness,
+        NoticeSource::Job,
+        "job_1",
+        "cargo test finished",
+    );
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = harness.draw();
+    assert!(frame.contains("cargo test finished"), "{frame}");
+    assert!(!frame.contains("viewable with"), "{frame}");
+    assert!(!frame.contains("answer with"), "{frame}");
+    let text = row_with(&harness, "│ cargo test finished");
+    assert!(
+        !row_text(&harness, text + 1).contains(&"─".repeat(20)),
+        "{frame}"
+    );
+}
+
+/// The longest text a peer can send, with the line the mesh frames it in,
+/// fits the store whole and opens in full down to the command line.
+#[test]
+fn a_peer_message_at_the_content_maximum_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let slot = Arc::new(MeshSlot::default());
+    let (tx, mut rx) = unbounded_channel();
+    let _log = MeshNoticeLog::install(&slot, tx);
+    let content = format!("{}last-word!", "word ".repeat(798));
+    assert_eq!(content.len(), PEER_CONTENT_MAX_CHARS);
+    slot.notify(Notification::new(
+        Source::Message,
+        format!("Sam / build-bot says: {content}"),
+    ));
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert_eq!(body, format!("Sam / build-bot says: {content}"));
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() < BODY_MAX_BYTES, "{}", body.len());
+
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = scroll_to_the_bottom(&mut harness);
+    let (_, end, total) = rows_in_view(&frame);
+    assert_eq!(end, total, "{frame}");
+    assert!(frame.contains("last-word!"), "{frame}");
+    assert!(
+        frame.contains("also viewable with .mesh messaging inbox"),
+        "{frame}"
+    );
 }
 
 /// Esc closes one layer at a time: the opened notice, then the list.
@@ -1620,14 +1831,14 @@ fn an_opened_notice_has_an_accent_border_over_or_beside_the_list() {
     }
 }
 
-/// The first row of the rows in view, from the ` a-b/32 ` in the border.
+/// The first row of the rows in view, from the ` a-b/34 ` in the border.
 fn range_start(frame: &str) -> usize {
     frame
         .split_whitespace()
         .find_map(|token| {
             let token = token.trim_matches(|c: char| !c.is_ascii_digit());
             let (range, total) = token.split_once('/')?;
-            (total == "32").then_some(())?;
+            (total == "34").then_some(())?;
             range.split_once('-')?.0.parse().ok()
         })
         .unwrap_or_else(|| panic!("no range shown:\n{frame}"))
@@ -1658,7 +1869,8 @@ fn k_up_and_page_up_scroll_an_opened_notice_back() {
 }
 
 /// A line far wider than the box wraps onto rows of its own, every word
-/// whole, and a text that fits shows no range.
+/// whole, and a text that fits shows no range. A connection notice has no
+/// command line under its text to take rows.
 #[test]
 fn a_long_line_wraps_whole_and_a_text_that_fits_shows_no_range() {
     let words = [
@@ -1666,7 +1878,7 @@ fn a_long_line_wraps_whole_and_a_text_that_fits_shows_no_range() {
     ];
     let mut harness = Harness::standalone(40, 20);
     harness.app.handle_msg(UiMsg::MeshNotice {
-        source: NoticeSource::Message,
+        source: NoticeSource::Relay,
         who: "Sam".to_string(),
         summary: "Long line".to_string(),
         body: words.join(" "),
@@ -1680,7 +1892,7 @@ fn a_long_line_wraps_whole_and_a_text_that_fits_shows_no_range() {
     }
     assert!(!frame.contains(ELLIPSIS), "{frame}");
     let top = row_text(&harness, 3);
-    assert!(top.contains("┌Message"), "{frame}");
+    assert!(top.contains("┌Connection"), "{frame}");
     assert!(!top.contains('/'), "{frame}");
 }
 

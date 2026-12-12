@@ -297,20 +297,20 @@ impl Notification {
     /// prefix so the event is never silent.
     #[cfg(test)]
     pub(crate) fn render_lines(&self) -> Vec<String> {
-        self.render_spans()
+        self.render_spans(NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES)
             .iter()
             .map(|line| joined(line))
             .collect()
     }
 
-    fn render_spans(&self) -> Vec<Vec<NoticeSpan>> {
+    fn render_spans(&self, max_chars: usize, max_lines: usize) -> Vec<Vec<NoticeSpan>> {
         let prefix = self.source.prefix();
         // Split before sanitising: `sanitize_display_text` maps `\n` to a space.
         let mut lines: Vec<Vec<NoticeSpan>> = self
             .text
             .lines()
             .iter()
-            .filter_map(|spans| clean_line(spans, NOTIFICATION_LINE_MAX_CHARS))
+            .filter_map(|spans| clean_line(spans, max_chars))
             .map(|spans| {
                 let mut line = vec![NoticeSpan::Frame(format!("{prefix} "))];
                 line.extend(spans);
@@ -320,9 +320,9 @@ impl Notification {
         if lines.is_empty() {
             return vec![vec![NoticeSpan::Frame(prefix.to_string())]];
         }
-        if lines.len() > NOTIFICATION_MAX_LINES {
-            let more = lines.len() - NOTIFICATION_MAX_LINES;
-            lines.truncate(NOTIFICATION_MAX_LINES);
+        if lines.len() > max_lines {
+            let more = lines.len() - max_lines;
+            lines.truncate(max_lines);
             lines.push(vec![NoticeSpan::Frame(format!(
                 "{prefix} (+{more} more lines)"
             ))]);
@@ -333,7 +333,8 @@ impl Notification {
     pub(crate) fn render(self) -> RenderedNotification {
         RenderedNotification {
             source: self.source,
-            lines: self.render_spans(),
+            lines: self.render_spans(NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES),
+            full_lines: self.render_spans(usize::MAX, usize::MAX),
             escalation: self.escalation,
             log_only: self.log_only,
             next_step: self
@@ -348,13 +349,16 @@ fn joined(line: &[NoticeSpan]) -> String {
     line.iter().map(NoticeSpan::text).collect()
 }
 
-/// A notification after sanitising: prefixed, escape-free, capped lines. Fields are
-/// private and `Notification::render` is the only constructor, so a sink can trust every
-/// line it receives.
+/// A notification after sanitising: prefixed, escape-free lines, capped and in full.
+/// Fields are private and `Notification::render` is the only constructor, so a sink can
+/// trust every line it receives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RenderedNotification {
     source: Source,
     lines: Vec<Vec<NoticeSpan>>,
+    /// The lines cleaned as `lines` are but neither cut nor counted, for a sink
+    /// that keeps the whole text to show on request.
+    full_lines: Vec<Vec<NoticeSpan>>,
     escalation: bool,
     log_only: bool,
     next_step: Option<Vec<NoticeSpan>>,
@@ -399,11 +403,20 @@ impl RenderedNotification {
     /// The lines with the command hints of their frame runs spelled in `prefix` and their
     /// peer runs as they are. Every sink that prints a notification goes through this.
     pub(crate) fn render_notification_lines(&self, prefix: CommandPrefix) -> Vec<String> {
-        self.lines
-            .iter()
-            .map(|line| line.iter().map(|span| span.render_span(prefix)).collect())
-            .collect()
+        spelled(&self.lines, prefix)
     }
+
+    /// `render_notification_lines` without the caps on line length and count.
+    pub(crate) fn render_full_lines(&self, prefix: CommandPrefix) -> Vec<String> {
+        spelled(&self.full_lines, prefix)
+    }
+}
+
+fn spelled(lines: &[Vec<NoticeSpan>], prefix: CommandPrefix) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| line.iter().map(|span| span.render_span(prefix)).collect())
+        .collect()
 }
 
 /// Where rendered lines go. Implementations must not block: `notify` is called from the
@@ -510,6 +523,27 @@ mod tests {
         assert_eq!(lines[0], "[mesh:message] line 0");
         assert_eq!(lines[15], "[mesh:message] line 15");
         assert_eq!(lines[16], "[mesh:message] (+24 more lines)");
+    }
+
+    #[test]
+    fn the_full_lines_are_cleaned_but_neither_cut_nor_counted() {
+        let mut text = (0..40).map(|i| format!("line {i}")).collect::<Vec<_>>();
+        text.push(format!(
+            "{}\u{1b}[31mend",
+            "x".repeat(2 * NOTIFICATION_LINE_MAX_CHARS)
+        ));
+        let rendered = Notification::new(Source::Message, text.join("\n")).render();
+        let full = rendered.render_full_lines(CommandPrefix::Dot);
+        assert_eq!(full.len(), 41);
+        assert_eq!(full[39], "[mesh:message] line 39");
+        assert_eq!(
+            full[40],
+            format!(
+                "[mesh:message] {}end",
+                "x".repeat(2 * NOTIFICATION_LINE_MAX_CHARS)
+            )
+        );
+        assert_eq!(rendered.lines().len(), NOTIFICATION_MAX_LINES + 1);
     }
 
     #[test]
