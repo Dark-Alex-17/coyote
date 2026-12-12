@@ -403,6 +403,14 @@ pub struct LlmNode {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
 
+    /// This and the other `Option<Box<str>>` fields are boxed to keep
+    /// `LlmNode` within clippy's large_enum_variant margin inside `NodeType`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<Box<str>>,
+
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_history_ttl: Option<Box<str>>,
+
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skills_enabled: Option<bool>,
 
@@ -413,15 +421,33 @@ pub struct LlmNode {
     pub inject_skill_instructions: Option<bool>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub skill_instructions: Option<String>,
+    pub skill_instructions: Option<Box<str>>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub can_spawn_agents: Option<bool>,
+
+    /// Templated text sent ahead of `prompt` as a separately cached block,
+    /// for content every branch of a map shares. Boxed to keep `LlmNode`
+    /// within clippy's large_enum_variant margin inside `NodeType`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_prefix: Option<Box<str>>,
 
     /// Keys no field above reads; the validator warns on each one instead of
     /// rejecting the graph, so a graph written for a newer engine still loads.
     #[serde(flatten, default, skip_serializing)]
     pub unknown_keys: BTreeMap<String, IgnoredAny>,
+}
+
+#[cfg(test)]
+impl LlmNode {
+    /// The user prompt as the node sends it: a non-blank `prompt_prefix`
+    /// leads as its own part, ahead of `prompt`.
+    pub fn effective_prompt(&self) -> String {
+        match self.prompt_prefix.as_deref() {
+            Some(prefix) if !prefix.trim().is_empty() => format!("{prefix}\n\n{}", self.prompt),
+            _ => self.prompt.clone(),
+        }
+    }
 }
 
 pub const LLM_NODE_KEYS: &[&str] = &[
@@ -439,11 +465,14 @@ pub const LLM_NODE_KEYS: &[&str] = &[
     "state_updates",
     "output_schema",
     "timeout",
+    "prompt_cache_ttl",
+    "prompt_cache_history_ttl",
     "skills_enabled",
     "enabled_skills",
     "inject_skill_instructions",
     "skill_instructions",
     "can_spawn_agents",
+    "prompt_prefix",
 ];
 
 /// Keys every node carries beside its type-specific ones.
@@ -530,6 +559,11 @@ pub struct MapNode {
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_concurrency: Option<ConcurrencyCap>,
+
+    /// Holds items after the first until the first item's first model call
+    /// returns, so they can read the prompt cache it wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_start: Option<bool>,
 }
 
 fn default_map_output_key() -> String {
@@ -1864,6 +1898,8 @@ state_updates:
 output_schema:
   type: object
 timeout: 30
+prompt_cache_ttl: 1h
+prompt_cache_history_ttl: 5m
 skills_enabled: true
 enabled_skills: [notes]
 inject_skill_instructions: true
@@ -1884,6 +1920,7 @@ next: done
         assert_eq!(llm.temperature, Some(0.2));
         assert_eq!(llm.max_attempts, 2);
         assert_eq!(llm.can_spawn_agents, Some(false));
+        assert_eq!(llm.prompt_cache_history_ttl.as_deref(), Some("5m"));
         let unknown: Vec<&str> = llm.unknown_keys.keys().map(String::as_str).collect();
         assert_eq!(unknown, ["bogus", "can_spawn_agent"]);
     }
@@ -1944,11 +1981,14 @@ next: done
             state_updates: Some(HashMap::from([("r".into(), "{{output}}".into())])),
             output_schema: Some(json!({"type": "object"})),
             timeout: Some(30),
+            prompt_cache_ttl: Some("1h".into()),
+            prompt_cache_history_ttl: Some("5m".into()),
             skills_enabled: Some(true),
             enabled_skills: Some(vec!["notes".into()]),
             inject_skill_instructions: Some(true),
             skill_instructions: Some("s".into()),
             can_spawn_agents: Some(false),
+            prompt_prefix: Some("shared".into()),
             unknown_keys: BTreeMap::from([("bogus".into(), IgnoredAny)]),
         }
     }

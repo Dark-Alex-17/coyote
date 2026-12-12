@@ -208,6 +208,18 @@ fn write_fixture(dir: &Path, port: u16, save_session: bool) {
     .unwrap();
 }
 
+/// Removes every inherited `COYOTE_*` variable, so a developer's own
+/// override (`COYOTE_CONFIG_FILE` beats the scratch config dir) never
+/// reaches the child; the harness then sets the ones it needs.
+fn scrub_coyote_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("COYOTE_")) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 /// One REPL turn as a macro: the prompt, then (when `save`) `.save session`
 /// so the headless macro arm (which saves nothing on its own) leaves the
 /// session file.
@@ -219,7 +231,7 @@ fn run_turn(dir: &Path, prompt: &str, save: bool) -> Output {
     }
     fs::write(dir.join("macros/turn.yaml"), macro_text).unwrap();
     let home = dir.join("home");
-    Command::new(env!("CARGO_BIN_EXE_coyote"))
+    scrub_coyote_env(&mut Command::new(env!("CARGO_BIN_EXE_coyote")))
         .args(["-a", AGENT, "--session", SESSION, "--macro", "turn"])
         .current_dir(dir)
         .env("COYOTE_CONFIG_DIR", dir)
@@ -275,7 +287,8 @@ fn ids(page: &Value) -> Vec<&str> {
 }
 
 /// Every path under `root` with its bytes (directories map to `None`), so
-/// two snapshots compare by both the entry set and the file contents.
+/// two snapshots compare by both the entry set and the file contents. The
+/// top-level `usage/` ledger is left out: it is append-only measurement.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -284,6 +297,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         for entry in entries.flatten() {
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == Path::new("usage") {
+                continue;
+            }
             if path.is_dir() {
                 out.insert(relative, None);
                 walk(&path, root, out);

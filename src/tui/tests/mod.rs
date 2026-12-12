@@ -13,7 +13,7 @@ mod run_loop;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
-use crate::config::{AppState, Input, Session, SessionScope, WorkingMode};
+use crate::config::{AppState, Input, RoleLike, Session, SessionScope, WorkingMode};
 use crate::events::{Event, EventSink, Origin};
 use crate::prompt::{PromptRequest, Prompter};
 use crate::repl::EXIT_CANCEL_WAIT;
@@ -430,6 +430,7 @@ fn the_footer_shows_the_session_usage_once_the_context_is_back() {
     let mut ctx = chat_ctx();
     let mut session = Session::default();
     session.set_name("usage-x7x".to_string());
+    session.set_model(ctx.model.clone());
     session.accumulate_cost(0.0123);
     ctx.session = Some(session);
     let mut harness = Harness::for_ctx(&ctx);
@@ -951,6 +952,7 @@ fn exit_session_asks_to_save_through_the_modal() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut session = Session::default();
         session.set_name("tui-exit-x7x".to_string());
+        session.set_model(ctx.model.clone());
         session.set_save_session(None);
         session.mark_dirty();
         ctx.session = Some(session);
@@ -1423,6 +1425,254 @@ fn a_cut_reply_carries_its_open_fence_and_takes_its_final_text_whole() {
         !frame.contains("weighing") && !frame.contains("more"),
         "{frame}"
     );
+}
+
+/// Reasoning a reply opens with shows as a folded `Thinking` row, mid
+/// turn and once the reply is done, with the answer always on screen;
+/// with `auto_expand_thinking` on the row starts open on the reasoning.
+#[test]
+fn reasoning_starts_folded_unless_auto_expand_thinking_is_on() {
+    for open in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: open,
+            ..(*plain_config()).clone()
+        });
+        let footer = FooterInfo {
+            model: "openai:test-model".to_string(),
+            ..FooterInfo::default()
+        };
+        let mut harness = Harness::new(80, 24, config, footer);
+        let header = if open {
+            format!("{}Thinking", cells::EXPANDED_ARROW)
+        } else {
+            format!("{}Thinking", cells::COLLAPSED_ARROW)
+        };
+        harness.app.begin_turn("think", false);
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("<think>weighing w3k".to_string()));
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("</think>answer t2r".to_string()));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert!(frame.contains("answer t2r"), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+    }
+}
+
+/// Thinking a provider reports apart from the reply (Claude's thinking
+/// blocks) folds above the reply the same way, streamed or whole, and a
+/// round that only thinks before calling a tool keeps its fold above the
+/// tool row.
+#[test]
+fn thinking_reported_apart_from_the_reply_folds_above_it() {
+    for (open, streamed) in [(false, true), (true, true), (false, false), (true, false)] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: open,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        let header = if open {
+            format!("{}Thinking", cells::EXPANDED_ARROW)
+        } else {
+            format!("{}Thinking", cells::COLLAPSED_ARROW)
+        };
+        harness.app.begin_turn("think", false);
+        harness
+            .app
+            .handle_msg(UiMsg::ThinkingText("planning p7q".to_string()));
+        narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+        harness
+            .app
+            .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+        if streamed {
+            harness
+                .app
+                .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+            harness.app.handle_msg(UiMsg::StreamDone);
+        } else {
+            harness
+                .app
+                .handle_msg(UiMsg::AssistantText("answer t2r".to_string()));
+        }
+        harness.app.end_turn(false, &TurnOutcome::default());
+
+        let cells: Vec<String> = harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Assistant { source, .. } => Some(source.clone()),
+                Cell::Tool { name, .. } => Some(format!("tool {name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "<think>planning p7q</think>\n\n",
+                "tool fs_read",
+                "<think>weighing w3k</think>\n\nanswer t2r"
+            ],
+            "streamed: {streamed}"
+        );
+        let frame = harness.draw();
+        assert_eq!(frame.matches(&header).count(), 2, "{frame}");
+        assert!(frame.contains("answer t2r"), "{frame}");
+        assert_eq!(frame.contains("planning p7q"), open, "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+        assert!(!frame.contains("<think>"), "{frame}");
+    }
+}
+
+/// A streamed reply whose whole text arrives afterwards without the
+/// reasoning keeps the one fold the stream opened above it.
+#[test]
+fn thinking_streamed_ahead_of_a_whole_reply_keeps_its_fold() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    harness.app.begin_turn("think", false);
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("answer t2r".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let cells: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cells, ["<think>weighing w3k</think>\n\nanswer t2r"]);
+    let frame = harness.draw();
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+}
+
+/// Thinking reported apart from a whole reply that opens with its own
+/// think span merges with it into one fold, the reported part first.
+#[test]
+fn thinking_reported_apart_merges_with_the_replys_own_think_span() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    harness.app.begin_turn("think", false);
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    harness.app.handle_msg(UiMsg::AssistantText(
+        "<think>checking c5m</think>answer t2r".to_string(),
+    ));
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let cells: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cells,
+        ["<think>weighing w3k\n\nchecking c5m</think>\n\nanswer t2r"]
+    );
+    let frame = harness.draw();
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+    assert!(!frame.contains("<think>"), "{frame}");
+}
+
+/// A reply that carries its reasoning as a `<think>` span (OpenAI chat and
+/// compatible providers) gets one fold: the thinking phase around it adds
+/// no second one.
+#[test]
+fn a_think_span_reply_folds_once() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    harness.app.begin_turn("think", false);
+    harness.app.handle_msg(UiMsg::ThinkingStarted);
+    harness.app.handle_msg(UiMsg::TextDelta(
+        "<think>\nweighing w3k\n</think>\n\n".to_string(),
+    ));
+    harness.app.handle_msg(UiMsg::ThinkingStopped);
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+    harness.app.handle_msg(UiMsg::StreamDone);
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let replies = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter(|cell| matches!(cell, Cell::Assistant { .. }))
+        .count();
+    assert_eq!(replies, 1);
+    let frame = harness.draw();
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+}
+
+/// An open `Thinking` fold draws the reasoning in the faded style, the
+/// theme's faded colour or, under `NO_COLOR`, dimmed; the answer is not.
+#[test]
+fn open_reasoning_is_faded_and_the_answer_is_not() {
+    for no_color in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: true,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn("think", false);
+        harness.app.handle_msg(UiMsg::TextDelta(
+            "<think>weighing w3k</think>answer t2r".to_string(),
+        ));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        let faded = harness.app.theme.faded;
+        let cell_at = |needle: &str| {
+            let (y, x) = (0..24)
+                .find_map(|y| {
+                    let text = row_text(&harness, y);
+                    let x = text.find(needle)?;
+                    Some((y, text[..x].chars().count() as u16))
+                })
+                .unwrap_or_else(|| panic!("no {needle:?} in {frame}"));
+            harness.terminal.backend().buffer()[(x, y)].clone()
+        };
+        let reasoning = cell_at("weighing w3k");
+        let answer = cell_at("answer t2r");
+        if no_color {
+            assert!(reasoning.modifier.contains(Modifier::DIM), "{frame}");
+        } else {
+            assert_eq!(Some(reasoning.fg), faded.fg, "{frame}");
+            assert_ne!(Some(answer.fg), faded.fg, "{frame}");
+        }
+        assert!(!answer.modifier.contains(Modifier::DIM), "{frame}");
+    }
 }
 
 /// A setting typed during a turn goes to the loop like a reading
@@ -2360,12 +2610,24 @@ fn a_child_agents_thinking_never_drives_the_status_row() {
     sink.on_event(&Event::ThinkingStarted {
         origin: child.clone(),
     });
+    sink.on_event(&Event::ThinkingText {
+        text: "a child's reasoning".into(),
+        origin: child.clone(),
+    });
     sink.on_event(&Event::ThinkingStopped { origin: child });
     assert!(rx.try_recv().is_err(), "a child's thinking reached the UI");
     sink.on_event(&Event::ThinkingStarted {
         origin: Origin::detached(),
     });
     assert!(matches!(rx.try_recv(), Ok(UiMsg::ThinkingStarted)));
+    sink.on_event(&Event::ThinkingText {
+        text: "the root's reasoning".into(),
+        origin: Origin::detached(),
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiMsg::ThinkingText(text)) if text == "the root's reasoning"
+    ));
 }
 
 /// Emitters paint notices for the REPL (`error_text`, a leading
@@ -2757,6 +3019,104 @@ fn a_narration_names_its_row_from_its_call_not_its_line() {
                 && narrated_args == "--fast {\"path\":\"a\"}"
                 && summary == line
     ));
+}
+
+/// What the model writes in a round that also calls tools stays on
+/// screen as its own reply above that round's tool rows, once, whether
+/// the round streamed or came back whole, and the final reply follows.
+#[test]
+fn a_tool_rounds_text_stays_above_its_tool_rows_once() {
+    for streamed in [true, false] {
+        let mut harness = Harness::standalone(80, 24);
+        harness.app.begin_turn("look around", false);
+        let reply = |harness: &mut Harness, text: &str| {
+            if streamed {
+                harness.app.handle_msg(UiMsg::TextDelta(text.to_string()));
+                harness.app.handle_msg(UiMsg::StreamDone);
+            } else {
+                harness
+                    .app
+                    .handle_msg(UiMsg::AssistantText(text.to_string()));
+            }
+        };
+        reply(&mut harness, "Let me check the file i9n.");
+        narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+        start_tool(&mut harness, "call-1", "fs_read", None);
+        tool_output(&mut harness, "call-1", "contents\n");
+        finish_tool(&mut harness, "call-1", true, None);
+        reply(&mut harness, "All done f4l.");
+        harness.app.end_turn(false, &TurnOutcome::default());
+
+        let kinds: Vec<String> = harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Assistant { source, .. } => Some(source.clone()),
+                Cell::Tool { name, .. } => Some(format!("tool {name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "Let me check the file i9n.",
+                "tool fs_read",
+                "All done f4l."
+            ],
+            "streamed: {streamed}"
+        );
+        let frame = harness.draw();
+        assert_eq!(
+            frame.matches("Let me check the file i9n.").count(),
+            1,
+            "{frame}"
+        );
+        assert!(frame.contains("All done f4l."), "{frame}");
+    }
+}
+
+/// A tool that starts while the round's reply is still streaming ends
+/// that reply where it is: the reply, then the thinking staged after it,
+/// then the tool row, and what streams next lands below the row.
+#[test]
+fn a_tool_starting_mid_stream_closes_the_reply_above_its_row() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.begin_turn("look around", false);
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("Let me check i9n.".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("All done f4l.".to_string()));
+    harness.app.handle_msg(UiMsg::StreamDone);
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let kinds: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, done, .. } => Some(format!("{source} done: {done}")),
+            Cell::Tool { name, .. } => Some(format!("tool {name}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "Let me check i9n. done: true",
+            "<think>weighing w3k</think>\n\n done: true",
+            "tool fs_read",
+            "All done f4l. done: true"
+        ]
+    );
 }
 
 /// Sends what the sink sends for a tool's start hook: the status
@@ -4470,12 +4830,55 @@ fn leaving_a_session_repaints_in_the_next_frame() {
     assert!(frame.contains(" left session coyote-tui saved "), "{frame}");
 }
 
+/// The footer names the model the next turn is sent to: an agent's own
+/// model, carried into the session it seats, not the config default.
+#[test]
+fn footer_shows_the_agents_model_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+
+    let app = Arc::clone(&ctx.app.config);
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+}
+
+#[test]
+fn footer_follows_a_model_switch_under_an_agent_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    let app = Arc::clone(&ctx.app.config);
+
+    ctx.set_model_on_role_like(&app, "test-seeded:switched-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:switched-model"
+    );
+
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    ctx.set_model_on_role_like(&app, "test-seeded:session-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:session-model"
+    );
+}
+
 /// An agent's session left saved: the rule keeps the agent alone and the
 /// fresh view holds only the divider.
 fn context_label_frame(width: u16, height: u16, no_color: bool) -> (Harness, String) {
     let mut ctx = chat_ctx();
-    ctx.agent = Some(active_agent("architect"));
-    ctx.session = Some(session_named("coyote-tui"));
+    let mut agent = active_agent("architect");
+    agent.set_model(ctx.model.clone());
+    ctx.agent = Some(agent);
+    let mut session = session_named("coyote-tui");
+    session.set_model(ctx.model.clone());
+    ctx.session = Some(session);
     let mut harness = Harness::new(
         width,
         height,

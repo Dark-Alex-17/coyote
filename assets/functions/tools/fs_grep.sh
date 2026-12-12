@@ -11,6 +11,26 @@ set -e
 
 # @env LLM_OUTPUT=/dev/stdout The output path
 
+# Review lanes ground relative paths in the checkout under review and refuse
+# reads in another clone of the same repository (utils/review-paths.sh).
+if [[ -n "${LLM_PROMPT_UTILS_FILE:-}" ]]; then
+    _review_lib="$(dirname "$LLM_PROMPT_UTILS_FILE")/review-paths.sh"
+else
+    _review_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../utils/review-paths.sh"
+fi
+if [[ -f "$_review_lib" ]]; then
+    # shellcheck source=/dev/null
+    source "$_review_lib"
+else
+    review_ground_path() {
+        if [[ "${LLM_AGENT_VAR_REVIEW_GROUNDING:-}" == "1" ]]; then
+            echo "Refused: the review path guard ($_review_lib) is not installed; reinstall the built-in functions." >> "$LLM_OUTPUT"
+            return 1
+        fi
+        REVIEW_GROUNDED_PATH="$1"
+    }
+fi
+
 MAX_RESULTS=50
 MAX_LINE_LENGTH=2000
 
@@ -19,6 +39,8 @@ main() {
     local search_pattern="$argc_pattern"
     local search_path="${argc_path:-.}"
     local include_filter="${argc_include:-}"
+    review_ground_path "$search_path" || return 0
+    search_path="$REVIEW_GROUNDED_PATH"
 
     if [[ ! -e "$search_path" ]]; then
         echo "Error: path not found: $search_path" >&2
@@ -29,9 +51,20 @@ main() {
     # UTF-8 source files >=128KiB when a multibyte character straddles an
     # internal read-buffer boundary, silently returning zero matches. This tool
     # only searches text, so always force text mode.
-    local grep_args=(-nH --color=never --binary-files=text)
+    # --devices=skip: opening a FIFO or a device blocks grep forever.
+    local grep_args=(-nH --color=never --binary-files=text --devices=skip)
 
     if [[ -d "$search_path" ]]; then
+        # pwd -P resolves `/.` and symlinks, which a string compare against
+        # `/` would miss. It keeps a leading `//`, which POSIX leaves
+        # implementation-defined and every supported system treats as `/`.
+        local resolved
+        resolved=$(CDPATH='' cd -- "$search_path" && pwd -P) || resolved=""
+        if [[ "$resolved" == "/" || "$resolved" == "//" ]]; then
+            echo "Error: refusing to search the whole filesystem ($search_path is /). Pass --path a project directory instead." >> "$LLM_OUTPUT"
+            return 0
+        fi
+
         # Use -r (not -R) so symlinks to directories are NOT followed - this avoids
         # infinite loops on pathological symlink cycles (e.g. `ln -s . loop`).
         grep_args+=(-r)

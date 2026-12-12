@@ -1192,22 +1192,42 @@ pub fn esc_cancels_the_modal(pty: &mut Pty, command: &str) {
 /// asked as the modal, not refused. Returns the pty with the modal up.
 /// The fake comes back with the pty so it outlives every later turn.
 pub fn open_session_after_a_turn(dir: &Path, name: &str) -> (Pty, FakeLlm) {
-    let fake = FakeLlm::start(vec![Reply::Text("fixture first reply xk3".to_string())]);
-    write_fake_llm_config(dir, &fake);
-    let mut pty = spawn_tui(dir, &[]);
+    open_session_after_a_turn_with(
+        dir,
+        &[],
+        "",
+        vec![Reply::Text("fixture first reply xk3".to_string())],
+        &format!(".session {name}"),
+    )
+}
+
+/// [`open_session_after_a_turn`] with command-line flags for the UI (a
+/// `-r <role>`), YAML appended to the fake-LLM config, the replies the
+/// fake serves for the turn (one of them shows `fixture first reply xk3`),
+/// and the command that starts the session (`/session`, `.session <name>`).
+pub fn open_session_after_a_turn_with(
+    dir: &Path,
+    args: &[&str],
+    extra_config: &str,
+    replies: Vec<Reply>,
+    command: &str,
+) -> (Pty, FakeLlm) {
+    let fake = FakeLlm::start(replies);
+    write_fake_llm_config_with(dir, &fake, extra_config);
+    let mut pty = spawn_tui_with_args(dir, &[], args);
 
     pty.wait_for("no session", PTY_DEADLINE).unwrap();
     pty.send(b"first question xk3\r").unwrap();
     wait_for_squeezed(&mut pty, "fixture first reply xk3", "the first reply");
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
     let asked_at = pty.raw().len();
-    pty.send(format!(".session {name}\r").as_bytes()).unwrap();
+    pty.send(format!("{command}\r").as_bytes()).unwrap();
     let asked = pty.read_until(asked_at, PTY_DEADLINE, |raw| {
         squeezed(&stripped(raw)).contains("incorporatesthelastquestionandanswer")
     });
     assert!(
         asked,
-        "`.session` after a turn did not ask about the last exchange within {PTY_DEADLINE:?}:\n{}",
+        "`{command}` after a turn did not ask about the last exchange within {PTY_DEADLINE:?}:\n{}",
         since(&pty, asked_at)
     );
     pty.read_for(HOTKEY_GAP);

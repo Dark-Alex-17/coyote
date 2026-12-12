@@ -810,6 +810,107 @@ mod binary_menus {
         answer_and_expect_session(pty, b"y", "after-turn-yk3", false);
     }
 
+    /// A `-r diagnose` turn whose answer goes out beside its last tool call,
+    /// so the round that closes the turn has no text, the way the model
+    /// closes a turn with `todo__clear`.
+    fn answer_beside_the_last_tool_call() -> Vec<Reply> {
+        vec![
+            Reply::TextAndToolCall {
+                reasoning: None,
+                text: "fixture first reply xk3".to_string(),
+                name: "todo__clear".to_string(),
+                arguments: "{}".to_string(),
+            },
+            Reply::Text(String::new()),
+        ]
+    }
+
+    fn slash_session_after_a_tool_turn(scenario: &str) -> (Pty, FakeLlm, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        let (pty, fake) = open_session_after_a_turn_with(
+            &dir,
+            &["-r", "diagnose"],
+            "command_prefix: both\n",
+            answer_beside_the_last_tool_call(),
+            "/session",
+        );
+        (pty, fake, guard)
+    }
+
+    #[test]
+    fn slash_session_after_an_answer_beside_a_tool_call_asks_and_n_seats_it_empty() {
+        let (pty, _fake, _guard) = slash_session_after_a_tool_turn("slash-session-tool-turn-n");
+        answer_and_expect_session(pty, b"n", "temp", true);
+    }
+
+    #[test]
+    fn slash_session_after_an_answer_beside_a_tool_call_asks_and_y_carries_it() {
+        let (pty, _fake, _guard) = slash_session_after_a_tool_turn("slash-session-tool-turn-y");
+        answer_and_expect_session(pty, b"y", "temp", false);
+    }
+
+    /// The plain REPL's `.session` after the same turn asks the same
+    /// question; `key` answers it and `.info session` shows the temp
+    /// session empty or holding the exchange.
+    fn repl_session_after_a_tool_turn(scenario: &str, key: &[u8], empty: bool) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(answer_beside_the_last_tool_call());
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = spawn_with_args(&dir, &[], &["--repl", "-r", "diagnose"]);
+
+        let typed_at = wait_for_repl_prompt(&mut pty, "fake-model)diagnose>", 0);
+        pty.send(b"first question xk3\r").unwrap();
+        let prompted = pty.read_until(typed_at, PTY_DEADLINE, |raw| {
+            let shown = stripped(raw);
+            shown
+                .find("fixture first reply xk3")
+                .is_some_and(|at| shown[at..].contains("fake-model)diagnose>"))
+        });
+        assert!(
+            prompted,
+            "no prompt followed the first reply:\n{}",
+            since(&pty, typed_at)
+        );
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(300));
+        let asked_at = pty.raw().len();
+        pty.send(b".session\r").unwrap();
+        pty.wait_for_after("incorporates the last question", asked_at, PTY_DEADLINE)
+            .expect("`.session` after the tool turn did not ask about the last exchange");
+        pty.read_for(HOTKEY_GAP);
+
+        let answered_at = pty.raw().len();
+        pty.send(key).unwrap();
+        pty.send(b"\r").unwrap();
+        let info_at = wait_for_repl_prompt(&mut pty, "temp/diagnose)", answered_at);
+        pty.send(b".info session\r").unwrap();
+        pty.wait_for_after("total_tokens", info_at, PTY_DEADLINE)
+            .expect("`.info session` never rendered after the question was answered");
+        pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
+        let info = strip_ansi(&String::from_utf8_lossy(&pty.raw()[info_at..]));
+        assert_eq!(
+            squeezed(&info).contains("total_tokens0"),
+            empty,
+            "the session after answering with {key:?} should be empty: {empty}\n{info}"
+        );
+
+        pty.send(b".exit\r").unwrap();
+        let transcript = pty.wait_for("tty-probe-done", PTY_DEADLINE * 2).unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+        assert_tty_restored(&transcript);
+    }
+
+    #[test]
+    fn repl_session_after_an_answer_beside_a_tool_call_asks_and_n_seats_it_empty() {
+        repl_session_after_a_tool_turn("repl-session-tool-turn-n", b"n", true);
+    }
+
+    #[test]
+    fn repl_session_after_an_answer_beside_a_tool_call_asks_and_y_carries_it() {
+        repl_session_after_a_tool_turn("repl-session-tool-turn-y", b"y", false);
+    }
+
     // ---------------------------------------------------------------------------
     // Type-ahead at the two kinds of confirm in the plain REPL, and what a run
     // with no human reports when it skips or refuses a knowledge base.
@@ -2509,6 +2610,12 @@ mod binary_menus {
             );
             let secrets = walk(&dir)
                 .into_iter()
+                // The first run installs the built-in agents, whose shipped
+                // scripts (pass_condition.py) are not secrets it wrote.
+                .filter(|p| {
+                    !p.strip_prefix(&dir)
+                        .is_ok_and(|rel| rel.starts_with("agents"))
+                })
                 .filter(|p| {
                     let text = p.to_string_lossy().to_ascii_lowercase();
                     text.contains("vault")

@@ -233,18 +233,22 @@ fn run(dir: &Path, args: &[&str]) -> Output {
     run_with_stdin(dir, args, None, &[])
 }
 
+fn scrub_coyote_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("COYOTE_")) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
+}
+
 /// Runs the binary with a scrubbed environment: every inherited `COYOTE_*`
 /// variable is dropped before the test's own are set, and a run that
 /// outlives `RUN_TIMEOUT` is killed.
 fn run_with_stdin(dir: &Path, args: &[&str], stdin: Option<&str>, envs: &[(&str, &str)]) -> Output {
     let home = dir.join("home");
     let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
-    for (key, _) in env::vars_os() {
-        if key.to_string_lossy().starts_with("COYOTE_") {
-            command.env_remove(key);
-        }
-    }
-    let mut child = command
+    let mut child = scrub_coyote_env(&mut command)
         .args(args)
         .current_dir(dir)
         .envs(envs.iter().copied())
@@ -671,13 +675,20 @@ fn reported_token_counts_land_in_usage_and_unreported_ones_are_null() {
 }
 
 #[test]
-fn a_stream_without_usage_reports_every_usage_field_as_null() {
+fn a_stream_without_usage_reports_estimated_input_and_output_and_null_cache_fields() {
     let output = json_run("stream-usage", Behaviour::Answer, true, &["--json", "hi"]);
 
     assert!(output.status.success(), "{}", combined(&output));
     let report = the_only_object(&output);
     assert_eq!(usage_keys(&report), USAGE_KEYS, "{report}");
-    for key in USAGE_KEYS {
+    assert!(
+        report["usage"]["input_tokens"]
+            .as_u64()
+            .is_some_and(|input| input > 0),
+        "{report}"
+    );
+    assert_eq!(report["usage"]["output_tokens"], json!(6), "{report}");
+    for key in ["cache_read_input_tokens", "cache_creation_input_tokens"] {
         assert_eq!(report["usage"][key], Value::Null, "{key}: {report}");
     }
 }

@@ -99,6 +99,7 @@ nodes:
       without each other's context).
     prompt: 'Research topic: {{topic}}'
     tools: []
+    can_spawn_agents: false
     output_schema:
       type: object
       properties:
@@ -112,6 +113,7 @@ nodes:
           maxItems: 6
           description: 3-5 specific, self-contained sub-questions.
       required: [research_plan, questions]
+    max_attempts: 2
     # On success plan_failure holds the node's structured JSON output; on
     # failure the engine writes "LLM node ...failed: <chain>" into it BEFORE
     # routing to the fallback (schema properties are only merged on success).
@@ -206,7 +208,9 @@ nodes:
       {{findings}}
     tools:
       - classify_source
+    can_spawn_agents: false
     max_iterations: 15
+    max_attempts: 2
     state_updates:
       source_assessment: '{{output}}'
     fallback: vet_fault
@@ -256,6 +260,8 @@ nodes:
       Source credibility assessment:
       {{source_assessment}}
     tools: []
+    can_spawn_agents: false
+    max_attempts: 2
     state_updates:
       critique: '{{output}}'
     fallback: critique_fault

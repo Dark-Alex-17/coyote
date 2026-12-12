@@ -162,7 +162,9 @@ fn violations(name: &str, source: &str) -> Vec<String> {
         out.push("is listed in HARNESS_USERS but does not import the shared harness".to_string());
     }
     let [spawn_sites, config_sites, cache_sites] = site_counts(source);
-    if spawn_sites == 0 && config_sites == 0 && cache_sites == 0 {
+    // A harness that only runs agent scripts pins the cache dir for them
+    // and spawns no binary, so it has nothing for this pin to check.
+    if spawn_sites == 0 && config_sites == 0 {
         return out;
     }
     if spawn_sites != config_sites || config_sites != cache_sites {

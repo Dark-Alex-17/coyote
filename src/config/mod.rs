@@ -8,6 +8,7 @@ pub(crate) mod child_sessions;
 mod command_prefix;
 mod config_edit;
 pub(crate) mod conflict;
+mod cost_report;
 mod input;
 mod install_remote;
 pub(crate) mod instructions;
@@ -33,6 +34,7 @@ mod tool_scope;
 pub(crate) mod ui_kind;
 mod ui_mode;
 mod update;
+pub(crate) mod usage_ledger;
 
 #[cfg(test)]
 pub(crate) use self::agent::AgentConfig;
@@ -51,7 +53,7 @@ pub(crate) use self::bundles::installed_bundle_names;
 pub use self::bundles::list_installed_bundles;
 pub use self::command_prefix::CommandPrefix;
 use self::conflict::{InstallMode, StickyMode};
-pub use self::input::{Input, vision_unsupported_message};
+pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
     DEFAULT_GIT_HOST, install_or_update, install_or_update_from_repl_args, uninstall_bundle,
@@ -74,7 +76,7 @@ pub use self::role::{
     CODE_ROLE, CREATE_TITLE_ROLE, EXPLAIN_SHELL_ROLE, INPUT_PLACEHOLDER, Role, RoleLike, SHELL_ROLE,
 };
 pub use self::round_chains::RoundChains;
-pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot};
+pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot, UsageEntry, UsageLedger};
 pub(crate) use self::session::ExitedSession;
 pub use self::session::{
     SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, TURN_INTERRUPTED_TEXT,
@@ -88,6 +90,7 @@ pub use self::skill_policy::SkillPolicy;
 pub use self::skill_registry::SkillRegistry;
 #[cfg(test)]
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
+pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;
 pub use self::tool_scope::{
@@ -140,6 +143,8 @@ use std::{
 pub const TEMP_ROLE_NAME: &str = "temp";
 pub const TEMP_RAG_NAME: &str = "temp";
 pub const TEMP_SESSION_NAME: &str = "temp";
+/// Tool result cap applied when no config layer sets one.
+pub const DEFAULT_MAX_TOOL_RESULT_CHARS: usize = 25_000;
 
 static PASSWORD_FILE_SECRET_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"vault_password_file:.*['|"]?\{\{(.+)}}['|"]?"#).unwrap());
@@ -319,10 +324,15 @@ pub struct Config {
     pub summarization_prompt: Option<String>,
     pub summary_context_prompt: Option<String>,
     pub max_tool_result_chars: Option<usize>,
+    pub max_tool_result_chars_by_tool: IndexMap<String, usize>,
     pub max_concurrent_jobs: Option<usize>,
     pub tool_timeout: Option<u64>,
     pub child_sessions: Option<bool>,
     pub prompt_cache_ttl: Option<String>,
+    pub log_token_usage: bool,
+    pub usage_ledger: bool,
+    pub usage_ledger_retention_days: u32,
+    pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
     #[serde(alias = "memory_cap_with_tools")]
@@ -354,6 +364,7 @@ pub struct Config {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_composer_markdown: bool,
+    pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -420,11 +431,16 @@ impl Default for Config {
             compression_safety_valve: 0.8,
             summarization_prompt: None,
             summary_context_prompt: None,
-            max_tool_result_chars: None,
+            max_tool_result_chars: Some(DEFAULT_MAX_TOOL_RESULT_CHARS),
+            max_tool_result_chars_by_tool: IndexMap::new(),
             max_concurrent_jobs: None,
             tool_timeout: None,
             child_sessions: None,
             prompt_cache_ttl: None,
+            log_token_usage: false,
+            usage_ledger: true,
+            usage_ledger_retention_days: 30,
+            cache_hit_warn_threshold: 0.6,
 
             memory: None,
             memory_facts_cap: None,
@@ -453,6 +469,7 @@ impl Default for Config {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_composer_markdown: true,
+            auto_expand_thinking: false,
             left_prompt: None,
             right_prompt: None,
 
@@ -910,7 +927,7 @@ impl Config {
         }
         validate_no_template_in_secrets_provider(content)?;
 
-        let config: Self = serde_yaml::from_str(content)
+        let mut config: Self = serde_yaml::from_str(content)
             .map_err(|err| {
                 let err_msg = err.to_string();
                 let err_msg = if err_msg.starts_with(&format!("{CLIENTS_FIELD}: ")) {
@@ -927,6 +944,11 @@ impl Config {
                 anyhow!("{err_msg}")
             })
             .with_context(|| "Failed to load config from str")?;
+
+        config.cache_hit_warn_threshold = match config.cache_hit_warn_threshold {
+            threshold if threshold.is_nan() => 0.0,
+            threshold => threshold.clamp(0.0, 1.0),
+        };
 
         let mut seen = HashSet::new();
         for cc in &config.clients {
@@ -1021,6 +1043,20 @@ impl LastMessage {
             output,
             continuous: true,
         }
+    }
+
+    /// Whether the exchange showed the user a reply. A tool turn can close
+    /// with an empty round once the answer went out beside its last tool
+    /// call, so the text kept on the tool rounds counts as well.
+    pub fn has_reply(&self) -> bool {
+        !self.output.is_empty()
+            || self.input.tool_calls().as_ref().is_some_and(|calls| {
+                !calls.text.is_empty()
+                    || calls
+                        .tool_results
+                        .iter()
+                        .any(|result| result.text.as_deref().is_some_and(|text| !text.is_empty()))
+            })
     }
 }
 
@@ -1839,14 +1875,88 @@ clients:
 
     #[test]
     fn config_template_documents_prompt_cache_ttl() {
-        assert!(CONFIG_TEMPLATE.contains("\nprompt_cache_ttl: null"));
-        assert!(CONFIG_TEMPLATE.contains("long-lived root session turns"));
-        assert!(CONFIG_TEMPLATE.contains("Spawned children and graph nodes always use 5m"));
         let example = include_str!("../../config.example.yaml");
-        assert!(example.contains("\nprompt_cache_ttl: null"));
-        assert!(example.contains("Spawned children and graph nodes always use 5m"));
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nprompt_cache_ttl: null"));
+            assert!(text.contains(
+                "Long-lived turns are root and spawned-agent session turns and graph llm node conversations"
+            ));
+            assert!(text.contains(
+                "null = 1h for root sessions, 5m for spawned agents and graph llm nodes"
+            ));
+            assert!(text.contains("\"5m\" = always 5m, overriding every agent and node setting"));
+            assert!(text.contains("One-shot calls"));
+        }
         let cfg = Config::load_from_str(example).unwrap();
         assert_eq!(cfg.prompt_cache_ttl, None);
+    }
+
+    #[test]
+    fn config_default_caps_tool_results_at_25000() {
+        assert_eq!(Config::default().max_tool_result_chars, Some(25_000));
+        let cfg = Config::load_from_str("model: provider:test\n").unwrap();
+        assert_eq!(cfg.max_tool_result_chars, Some(25_000));
+        assert!(cfg.max_tool_result_chars_by_tool.is_empty());
+    }
+
+    #[test]
+    fn config_template_documents_max_tool_result_chars() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nmax_tool_result_chars: 25000 "));
+            assert!(text.contains(" 25000; 0 = no cap"));
+            assert!(text.contains("0 = no cap"));
+            assert!(text.contains("\nmax_tool_result_chars_by_tool: {} "));
+            assert!(text.contains("skill__load is never capped"));
+        }
+        let cfg = Config::load_from_str(example).unwrap();
+        assert_eq!(cfg.max_tool_result_chars, Some(25_000));
+        assert!(cfg.max_tool_result_chars_by_tool.is_empty());
+        let cfg = Config::load_from_str(
+            "max_tool_result_chars_by_tool:\n  execute_command: 60000\n  fs_read: 0\n",
+        )
+        .unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert_eq!(
+            app.max_tool_result_chars_by_tool,
+            IndexMap::from([
+                ("execute_command".to_string(), 60_000),
+                ("fs_read".to_string(), 0)
+            ])
+        );
+    }
+
+    #[test]
+    fn config_template_documents_cost_visibility_keys() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nlog_token_usage: false "));
+            assert!(text.contains("\nusage_ledger: true "));
+            assert!(text.contains("\nusage_ledger_retention_days: 30 "));
+            assert!(text.contains("\ncache_hit_warn_threshold: 0.6 "));
+            assert!(text.contains("`loop_guard_exempt_tools: "));
+        }
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.log_token_usage);
+        assert!(cfg.usage_ledger);
+        assert_eq!(cfg.usage_ledger_retention_days, 30);
+        assert!((cfg.cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
+        assert!(!Config::default().log_token_usage);
+        assert!(Config::default().usage_ledger);
+        assert_eq!(Config::default().usage_ledger_retention_days, 30);
+        assert!((Config::default().cache_hit_warn_threshold - 0.6).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn cache_hit_warn_threshold_is_clamped_to_a_fraction_at_load() {
+        for (yaml, expected) in [
+            ("cache_hit_warn_threshold: 1.5\n", 1.0),
+            ("cache_hit_warn_threshold: -0.2\n", 0.0),
+            ("cache_hit_warn_threshold: .nan\n", 0.0),
+        ] {
+            let cfg = Config::load_from_str(yaml).unwrap();
+            assert_eq!(cfg.cache_hit_warn_threshold, expected, "{yaml}");
+        }
     }
 
     #[test]
@@ -1894,6 +2004,21 @@ clients:
         let cfg = Config::load_from_str("tui_composer_markdown: false\n").unwrap();
         let app = AppConfig::from_config_lenient(cfg).unwrap();
         assert!(!app.tui_composer_markdown);
+    }
+
+    #[test]
+    fn config_template_documents_auto_expand_thinking() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\nauto_expand_thinking: false "));
+            assert!(text.contains("folded behind a `Thinking` row"));
+        }
+        assert!(!Config::default().auto_expand_thinking);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(!cfg.auto_expand_thinking);
+        let cfg = Config::load_from_str("auto_expand_thinking: true\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(app.auto_expand_thinking);
     }
 
     #[test]

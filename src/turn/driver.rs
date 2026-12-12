@@ -431,8 +431,8 @@ async fn settle_turn(ctx: &mut RequestContext, app: &AppConfig) {
 }
 
 /// Names a temp session that is due for it, announcing the request on
-/// `ctx.ui` first. A failed autoname is logged and otherwise swallowed; the
-/// session keeps its temp name.
+/// `ctx.ui` first. A failed autoname is logged and not retried in this
+/// process; the session keeps its temp name.
 pub(crate) async fn autoname_with_notice(ctx: &mut RequestContext, app: &AppConfig) {
     if !ctx.maybe_autoname_session() {
         return;
@@ -448,11 +448,15 @@ pub(crate) async fn autoname_with_notice(ctx: &mut RequestContext, app: &AppConf
         ),
         Origin::from(&*ctx),
     );
-    if let Err(err) = ctx.autoname_session(app).await {
-        warn!("Failed to autoname the session: {err:#}");
-    }
+    let result = ctx.autoname_session(app).await;
     if let Some(session) = ctx.session.as_mut() {
         session.set_autonaming(false);
+        if result.is_err() {
+            session.mark_autoname_failed();
+        }
+    }
+    if let Err(err) = result {
+        warn!("Failed to autoname the session: {err:#}");
     }
 }
 
@@ -898,6 +902,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_autoname_is_not_retried_on_the_next_turn() {
+        let mut ctx = silent_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut session = Session::default();
+        session.set_name(crate::config::TEMP_SESSION_NAME.to_string());
+        session.set_save_session(Some(true));
+        session.add_message(&input, "hello").unwrap();
+        ctx.session = Some(session);
+        let app = Arc::clone(&ctx.app.config);
+        assert!(ctx.session.as_ref().unwrap().need_autoname());
+
+        autoname_with_notice(&mut ctx, &app).await;
+
+        assert_eq!(ctx.session.as_ref().unwrap().autoname(), None);
+        assert!(!ctx.maybe_autoname_session());
+    }
+
+    #[tokio::test]
     #[serial]
     async fn repl_turn_publishes_the_pause_banner_when_auto_continue_is_paused() {
         let mut ctx = silent_ctx();
@@ -1194,6 +1216,7 @@ mod tests {
                 text: String::new(),
                 tool_calls: vec![wait],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
             }],
         ));

@@ -78,10 +78,15 @@ pub struct AppConfig {
     pub summarization_prompt: Option<String>,
     pub summary_context_prompt: Option<String>,
     pub max_tool_result_chars: Option<usize>,
+    pub max_tool_result_chars_by_tool: IndexMap<String, usize>,
     pub max_concurrent_jobs: Option<usize>,
     pub tool_timeout: Option<u64>,
     pub child_sessions: Option<bool>,
     pub prompt_cache_ttl: Option<String>,
+    pub log_token_usage: bool,
+    pub usage_ledger: bool,
+    pub usage_ledger_retention_days: u32,
+    pub cache_hit_warn_threshold: f32,
 
     pub memory: Option<bool>,
     #[serde(alias = "memory_cap_with_tools")]
@@ -113,6 +118,7 @@ pub struct AppConfig {
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
     pub tui_composer_markdown: bool,
+    pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
     pub right_prompt: Option<String>,
 
@@ -194,10 +200,17 @@ impl Default for AppConfig {
             summarization_prompt: None,
             summary_context_prompt: None,
             max_tool_result_chars: None,
+            max_tool_result_chars_by_tool: IndexMap::new(),
             max_concurrent_jobs: None,
             tool_timeout: None,
             child_sessions: None,
             prompt_cache_ttl: None,
+            log_token_usage: false,
+            // Unit tests build contexts from this default; they must never append to the
+            // developer's real ledger under the unpinned cache dir.
+            usage_ledger: cfg!(not(test)),
+            usage_ledger_retention_days: 30,
+            cache_hit_warn_threshold: 0.6,
 
             memory: None,
             memory_facts_cap: None,
@@ -226,6 +239,7 @@ impl Default for AppConfig {
             tui_chart_height: 12,
             tui_chart_hint: false,
             tui_composer_markdown: true,
+            auto_expand_thinking: false,
             left_prompt: None,
             right_prompt: None,
 
@@ -310,10 +324,15 @@ impl AppConfig {
             summarization_prompt: config.summarization_prompt,
             summary_context_prompt: config.summary_context_prompt,
             max_tool_result_chars: config.max_tool_result_chars,
+            max_tool_result_chars_by_tool: config.max_tool_result_chars_by_tool,
             max_concurrent_jobs: config.max_concurrent_jobs,
             tool_timeout: config.tool_timeout,
             child_sessions: config.child_sessions,
             prompt_cache_ttl: config.prompt_cache_ttl,
+            log_token_usage: config.log_token_usage,
+            usage_ledger: config.usage_ledger,
+            usage_ledger_retention_days: config.usage_ledger_retention_days,
+            cache_hit_warn_threshold: config.cache_hit_warn_threshold,
 
             memory: config.memory,
             memory_facts_cap: config.memory_facts_cap,
@@ -342,6 +361,7 @@ impl AppConfig {
             tui_chart_height: config.tui_chart_height,
             tui_chart_hint: config.tui_chart_hint,
             tui_composer_markdown: config.tui_composer_markdown,
+            auto_expand_thinking: config.auto_expand_thinking,
             left_prompt: config.left_prompt,
             right_prompt: config.right_prompt,
 
@@ -761,6 +781,9 @@ impl AppConfig {
         }
         if *NO_COLOR {
             self.tui_composer_markdown = false;
+        }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("auto_expand_thinking")) {
+            self.auto_expand_thinking = v;
         }
         if let Some(v) = super::read_env_value::<String>(&get_env_name("left_prompt")) {
             self.left_prompt = v;
