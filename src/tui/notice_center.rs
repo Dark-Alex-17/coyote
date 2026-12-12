@@ -10,7 +10,8 @@ use super::notices::{NEEDS_YOU_MARK, age, cut, source_style};
 use super::render::{self, Renderer};
 use super::theme::{DIM, Theme};
 use super::thread_tree::window_start;
-use crate::config::notices::{Notice, NoticeStore};
+use crate::config::CommandPrefix;
+use crate::config::notices::{Notice, NoticeSource, NoticeStore};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
@@ -453,12 +454,59 @@ fn full_text(notice: &Notice) -> &str {
     }
 }
 
+fn rule(width: u16) -> String {
+    "─".repeat(usize::from(width))
+}
+
+/// What ends an opened notice's text, in the dot form: the command that
+/// answers it, or failing that the one that lists it again. A kind no
+/// command shows again has none.
+fn command_line(notice: &Notice) -> Option<String> {
+    if let Some(next_step) = notice.next_step() {
+        return Some(format!("answer with {next_step}"));
+    }
+    let listing = match notice.source() {
+        NoticeSource::Escalation => ".mesh envoy questions",
+        NoticeSource::Message | NoticeSource::Reply => ".mesh messaging inbox",
+        NoticeSource::Knock => ".mesh access requests",
+        NoticeSource::Access => ".mesh files requests",
+        NoticeSource::Propagation
+        | NoticeSource::Relay
+        | NoticeSource::Mesh
+        | NoticeSource::Job
+        | NoticeSource::JobFailed
+        | NoticeSource::Unknown => return None,
+    };
+    Some(format!("also viewable with {listing}"))
+}
+
+/// A rule and the command line under the text, spelled in `prefix`; kept
+/// apart from the cached text, which is laid out before the prefix is known.
+fn command_footer(
+    notice: &Notice,
+    width: u16,
+    prefix: CommandPrefix,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let Some(command) = command_line(notice) else {
+        return Vec::new();
+    };
+    let mut footer = vec![Line::styled(rule(width), theme.faded)];
+    footer.extend(render::plain_lines(
+        &prefix.render_hints(&command),
+        width,
+        Style::new(),
+    ));
+    footer
+}
+
 struct NoticeDetailView<'a> {
     detail: &'a mut NoticeDetail,
     notice: &'a Notice,
     side: bool,
     /// False while the list beside it has the keys.
     focused: bool,
+    prefix: CommandPrefix,
     /// Unix seconds now, for the age.
     wall: i64,
     theme: &'a Theme,
@@ -493,10 +541,11 @@ impl Widget for NoticeDetailView<'_> {
             block.render(area, buf);
             return;
         };
-        let text = match detail.text.peek(body.width) {
+        let mut text = match detail.text.peek(body.width) {
             Some(lines) => lines.to_vec(),
             None => render::plain_lines(full_text(notice), body.width, Style::new()),
         };
+        text.extend(command_footer(notice, body.width, self.prefix, theme));
         let total = text.len();
         let rows = usize::from(body.height);
         detail.page = rows.max(1);
@@ -532,7 +581,7 @@ impl Widget for NoticeDetailView<'_> {
         buf.set_stringn(
             inner.x,
             inner.y + 1,
-            "─".repeat(usize::from(inner.width)),
+            rule(inner.width),
             usize::from(inner.width),
             theme.faded,
         );
@@ -649,6 +698,8 @@ impl NoticeCenter {
 pub(super) struct NoticeCenterView<'a> {
     pub(super) center: &'a mut NoticeCenter,
     pub(super) store: &'a NoticeStore,
+    /// What the command line under an opened notice is spelled in.
+    pub(super) prefix: CommandPrefix,
     /// Unix seconds now, for the ages.
     pub(super) wall: i64,
     pub(super) theme: &'a Theme,
@@ -681,6 +732,7 @@ impl Widget for NoticeCenterView<'_> {
                 notice,
                 side,
                 focused,
+                prefix: self.prefix,
                 wall: self.wall,
                 theme: self.theme,
             }
@@ -749,5 +801,65 @@ mod tests {
         let tiny = Rect::new(0, 0, 30, 6);
         let (list, notice) = areas(tiny, true);
         assert_eq!(notice, Some(list));
+    }
+
+    #[test]
+    fn a_notice_ends_with_its_answer_or_the_command_that_lists_it_again() {
+        let notice = |source| Notice::new(source, "Sam", "hi", "", 1);
+        assert_eq!(
+            command_line(
+                &notice(NoticeSource::Escalation)
+                    .with_next_step(Some(".mesh envoy answer q-1 \"\"".to_string()))
+            )
+            .as_deref(),
+            Some("answer with .mesh envoy answer q-1 \"\"")
+        );
+        for (source, listing) in [
+            (NoticeSource::Escalation, ".mesh envoy questions"),
+            (NoticeSource::Message, ".mesh messaging inbox"),
+            (NoticeSource::Reply, ".mesh messaging inbox"),
+            (NoticeSource::Knock, ".mesh access requests"),
+            (NoticeSource::Access, ".mesh files requests"),
+        ] {
+            assert_eq!(
+                command_line(&notice(source)),
+                Some(format!("also viewable with {listing}")),
+                "{source:?}"
+            );
+        }
+        for source in [
+            NoticeSource::Propagation,
+            NoticeSource::Relay,
+            NoticeSource::Mesh,
+            NoticeSource::Job,
+            NoticeSource::JobFailed,
+            NoticeSource::Unknown,
+        ] {
+            assert_eq!(command_line(&notice(source)), None, "{source:?}");
+        }
+    }
+
+    #[test]
+    fn a_notice_with_no_command_has_no_footer() {
+        let theme = Theme::fallback(true);
+        for source in [
+            NoticeSource::Job,
+            NoticeSource::JobFailed,
+            NoticeSource::Relay,
+            NoticeSource::Mesh,
+            NoticeSource::Propagation,
+            NoticeSource::Unknown,
+        ] {
+            let notice = Notice::new(source, "Sam", "hi", "", 1);
+            assert!(
+                command_footer(&notice, 40, CommandPrefix::Dot, &theme).is_empty(),
+                "{source:?}"
+            );
+        }
+        let knock = Notice::new(NoticeSource::Knock, "Jo", "hi", "", 1);
+        assert_eq!(
+            command_footer(&knock, 80, CommandPrefix::Dot, &theme).len(),
+            2
+        );
     }
 }

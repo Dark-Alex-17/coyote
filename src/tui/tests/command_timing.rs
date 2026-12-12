@@ -27,6 +27,7 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".vault update",
     ".vault delete",
     ".vault list",
+    ".client add",
     ".clear messages",
     ".macro enable",
     ".macro disable",
@@ -395,6 +396,12 @@ fn run_now_gives_what_the_repl_prints() {
                 .await
                 .unwrap(),
             CommandOutput::Text(format!("{}\n", repl_help_text(CommandPrefix::Dot)))
+        );
+        assert_eq!(
+            run_now(&mut ctx, ".cost", create_abort_signal())
+                .await
+                .unwrap(),
+            CommandOutput::Text(ctx.cost_report())
         );
         let err = run_now(&mut ctx, ".info bogus", create_abort_signal())
             .await

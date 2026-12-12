@@ -1,5 +1,8 @@
-use super::DocumentId;
+use super::{DocumentId, reported_or_estimated};
 use crate::client::*;
+use crate::config::AppConfig;
+use crate::config::usage_ledger::{self, UsagePurpose, UsageTags};
+use crate::utils::estimate_token_length;
 
 use anyhow::{Context, Result};
 use indexmap::{IndexMap, IndexSet};
@@ -336,6 +339,7 @@ impl KnowledgeGraph {
 /// Uses chat_completions_inner directly (bypassing Input) because Rag has no
 /// RequestContext, which Input::from_str requires.
 pub async fn extract_entities(
+    app: &AppConfig,
     client: &dyn Client,
     chunk: &str,
     prompt_template: Option<&str>,
@@ -350,6 +354,7 @@ pub async fn extract_entities(
     }
     let template = prompt_template.unwrap_or(EXTRACTION_PROMPT);
     let prompt = template.replace("__CHUNK__", chunk);
+    let prompt_tokens = estimate_token_length(&prompt);
     let mut messages = vec![Message::new(
         MessageRole::User,
         MessageContent::Text(prompt),
@@ -367,11 +372,26 @@ pub async fn extract_entities(
         stream: false,
         prompt_cache_ttl: None,
         structured_output: None,
+        cache_leading_user_block: false,
+        history_uses_default_ttl: false,
     };
     let output = client
         .chat_completions_inner(&reqwest_client, data)
         .await
         .context("Entity extraction LLM call failed")?;
+    let (usage, estimated) = reported_or_estimated(output.usage, || TokenUsage {
+        input_tokens: Some(prompt_tokens as u64),
+        output_tokens: Some(estimate_token_length(&output.text) as u64),
+        ..Default::default()
+    });
+    usage_ledger::record_detached(
+        app,
+        &UsageTags::default(),
+        UsagePurpose::EntityExtraction,
+        client.model(),
+        &usage,
+        estimated,
+    );
 
     let text = output.text.trim();
     // Strip markdown code fences if the model wraps in ```json ... ```
@@ -872,5 +892,107 @@ mod tests {
             kg.document_entities.is_empty(),
             "document_entities should be empty"
         );
+    }
+
+    /// Answers every chat call with an empty extraction and the given usage.
+    struct FixedExtractionClient {
+        app: AppConfig,
+        model: Model,
+        usage: Option<TokenUsage>,
+    }
+
+    #[async_trait::async_trait]
+    impl Client for FixedExtractionClient {
+        fn app_config(&self) -> &AppConfig {
+            &self.app
+        }
+
+        fn extra_config(&self) -> Option<&ExtraConfig> {
+            None
+        }
+
+        fn patch_config(&self) -> Option<&RequestPatch> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "fixed-extraction"
+        }
+
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn chat_completions_inner(
+            &self,
+            _client: &reqwest::Client,
+            _data: ChatCompletionsData,
+        ) -> Result<ChatCompletionsOutput> {
+            Ok(ChatCompletionsOutput {
+                usage: self.usage.clone(),
+                ..ChatCompletionsOutput::new(r#"{"entities":[],"relationships":[]}"#)
+            })
+        }
+
+        async fn chat_completions_streaming_inner(
+            &self,
+            _client: &reqwest::Client,
+            _handler: &mut SseHandler,
+            _data: ChatCompletionsData,
+        ) -> Result<()> {
+            unreachable!("entity extraction never streams")
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn extraction_writes_reported_usage_or_else_an_estimate_to_the_ledger() {
+        let guard = crate::testing::CacheDirGuard::new("rag-extraction-ledger");
+        let app = AppConfig {
+            usage_ledger: true,
+            ..AppConfig::default()
+        };
+        let reported = TokenUsage {
+            input_tokens: Some(120),
+            output_tokens: Some(9),
+            ..Default::default()
+        };
+        for usage in [Some(reported), None] {
+            let client = FixedExtractionClient {
+                app: app.clone(),
+                model: Model::new("provider", "extractor"),
+                usage,
+            };
+            let result = extract_entities(&app, &client, "abcd", Some("__CHUNK__"))
+                .await
+                .unwrap();
+            assert!(result.entities.is_empty());
+        }
+
+        let file = std::fs::read_dir(guard.root.join("usage"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        for line in &lines {
+            assert_eq!(line["label"], "entity-extraction");
+            assert_eq!(line["model"], "provider:extractor");
+        }
+        assert_eq!(lines[0]["input"], 120);
+        assert_eq!(lines[0]["output"], 9);
+        assert_eq!(lines[0]["estimated"], false);
+        assert_eq!(lines[1]["input"], estimate_token_length("abcd"));
+        assert_eq!(
+            lines[1]["output"],
+            estimate_token_length(r#"{"entities":[],"relationships":[]}"#)
+        );
+        assert_eq!(lines[1]["estimated"], true);
     }
 }

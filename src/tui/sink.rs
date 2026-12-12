@@ -49,6 +49,8 @@ pub(crate) enum UiMsg {
     TurnDivider,
     ThinkingStarted,
     ThinkingStopped,
+    /// A completed thinking block's text, shown as the next reply's fold.
+    ThinkingText(String),
     UsageUpdated(String),
     /// The tool a `tool.*` hook named, or `None` once it finished.
     ToolRunning(Option<String>),
@@ -338,6 +340,9 @@ impl EventSink for TuiSink {
             }
             Event::ThinkingStopped { origin } if is_root(origin) => {
                 self.send(UiMsg::ThinkingStopped)
+            }
+            Event::ThinkingText { text, origin } if is_root(origin) => {
+                self.send(UiMsg::ThinkingText(text.clone()))
             }
             Event::UsageUpdated { right_prompt, .. } => {
                 self.send(UiMsg::UsageUpdated(right_prompt.clone()))

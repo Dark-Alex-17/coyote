@@ -1,5 +1,7 @@
 use super::{FunctionDeclaration, JsonSchema};
-use crate::config::{Agent, RequestContext, Skill, SkillPolicy, paths};
+use crate::config::{
+    ActivatedSkill, Agent, RequestContext, Skill, SkillPolicy, paths, skill_unloaded_block,
+};
 use crate::utils::muted_warning_text;
 
 use anyhow::{Result, bail};
@@ -31,9 +33,11 @@ pub fn skill_function_declarations() -> Vec<FunctionDeclaration> {
             name: format!("{SKILL_FUNCTION_PREFIX}load"),
             description:
                 "Load a skill module into the current context after confirming via `skill__list` \
-                 that it applies to the task at hand. The skill's instructions and any tools or \
-                 MCP servers it grants become active for subsequent turns. Call `skill__unload` \
-                 when the skill's work is complete to keep the context lean."
+                 that it applies to the task at hand. The result carries the skill's \
+                 instructions; follow them for the rest of the task. Any tools or MCP servers \
+                 the skill grants become callable once it is loaded. Loading a skill that is \
+                 already loaded returns a short notice, as its instructions are already in \
+                 the conversation. Call `skill__unload` when the skill's work is complete."
                     .to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
@@ -53,8 +57,9 @@ pub fn skill_function_declarations() -> Vec<FunctionDeclaration> {
         FunctionDeclaration {
             name: format!("{SKILL_FUNCTION_PREFIX}unload"),
             description:
-                "Unload a previously loaded skill, removing its instructions and granted tools \
-                 from the context. Call this when the skill's work is complete."
+                "Unload a previously loaded skill. Its instructions stop applying and the tools \
+                 and MCP servers it grants are no longer callable; the earlier load result \
+                 stays in the conversation. Call this when the skill's work is complete."
                     .to_string(),
             parameters: JsonSchema {
                 type_value: Some("object".to_string()),
@@ -159,6 +164,30 @@ async fn handle_load(
         }));
     }
 
+    if ctx.skill_registry.is_loaded(name) {
+        // Loaded outside a tool call and not yet delivered: this result is
+        // where its instructions reach the model. An llm node already has
+        // them in its system prompt.
+        let undelivered = match ctx.session.as_mut() {
+            Some(session) if !ctx.in_graph_llm_node => session.take_skill_instructions(name),
+            _ => None,
+        };
+        if let Some(instructions) = undelivered {
+            return Ok(json!({
+                "status": "ok",
+                "loaded": name,
+                "instructions": instructions,
+            }));
+        }
+        return Ok(json!({
+            "status": "ok",
+            "loaded": name,
+            "message": format!(
+                "Skill '{name}' is already loaded; its instructions are earlier in this conversation and still apply"
+            )
+        }));
+    }
+
     let skill = match Skill::load(name) {
         Ok(s) => s,
         Err(e) => {
@@ -195,29 +224,19 @@ async fn handle_load(
         }));
     }
 
-    let warnings = ctx
-        .agent_tool_gate(&ctx.app.config)
-        .map(|gate| gate.warnings(&skill))
-        .unwrap_or_default();
-    if let Err(e) = ctx.skill_registry.insert(skill) {
-        return Ok(json!({"error": e.to_string()}));
-    }
-
-    if let Err(e) = ctx.refresh_tool_scope(ctx.work_abort()).await {
-        if let Err(unload_err) = ctx.skill_registry.unload(name) {
-            warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
-        }
-
-        return Ok(json!({
-            "error": format!("Loaded skill '{name}' but failed to refresh tool scope: {e}")
-        }));
-    }
+    let ActivatedSkill {
+        instructions,
+        warnings,
+    } = match ctx.activate_skill(skill, ctx.work_abort()).await {
+        Ok(activated) => activated,
+        Err(e) => return Ok(json!({"error": e.to_string()})),
+    };
 
     report_withheld_tools(&warnings, ctx.current_depth == 0);
     let mut result = json!({
         "status": "ok",
         "loaded": name,
-        "message": format!("Skill '{name}' loaded")
+        "instructions": instructions,
     });
     if !warnings.is_empty() {
         result["message"] = json!(format!(
@@ -247,26 +266,14 @@ async fn handle_unload(ctx: &mut RequestContext, args: &Value) -> Result<Value> 
         return Ok(json!({"error": e.to_string()}));
     }
 
-    let skill = match ctx.skill_registry.unload(name) {
-        Ok(s) => s,
-        Err(e) => return Ok(json!({"error": e.to_string()})),
-    };
-
-    if let Err(e) = ctx.refresh_tool_scope(ctx.work_abort()).await {
-        if let Err(insert_err) = ctx.skill_registry.insert(skill) {
-            warn!("Failed to restore skill '{name}' after unload recovery: {insert_err}");
-        }
-
-        return Ok(json!({
-            "error": format!(
-                "Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}"
-            )
-        }));
+    if let Err(e) = ctx.deactivate_skill(name, ctx.work_abort()).await {
+        return Ok(json!({"error": e.to_string()}));
     }
 
     Ok(json!({
         "status": "ok",
-        "unloaded": name
+        "unloaded": name,
+        "message": skill_unloaded_block(name),
     }))
 }
 
@@ -369,15 +376,21 @@ mod tests {
     /// Pinned by source scrape because the refresh sits behind a live MCP
     /// acquisition.
     #[test]
-    fn both_tool_scope_refreshes_run_under_the_ctx_work_signal() {
+    fn skill_handlers_pass_the_ctx_work_signal_to_activation() {
         let source = include_str!("skill.rs").replace("\r\n", "\n");
         let production = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
-        assert_eq!(production.matches("refresh_tool_scope(").count(), 2);
+        assert!(!production.contains("refresh_tool_scope("));
         assert_eq!(
             production
-                .matches("ctx.refresh_tool_scope(ctx.work_abort())")
+                .matches("ctx.activate_skill(skill, ctx.work_abort())")
                 .count(),
-            2
+            1
+        );
+        assert_eq!(
+            production
+                .matches("ctx.deactivate_skill(name, ctx.work_abort())")
+                .count(),
+            1
         );
         assert!(!production.contains("create_abort_signal"));
     }

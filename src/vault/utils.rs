@@ -427,8 +427,40 @@ fn required_cli_preflight(label: &str, cli: &str, install_url: &str) {
 }
 
 pub fn interpolate_secrets(content: &str, vault: &Vault) -> Result<(String, Vec<String>)> {
+    interpolate_from_vault_or_sandbox(vault, |auth_hint, get_secret| {
+        interpolate_secrets_with(content, auth_hint, get_secret)
+    })
+}
+
+/// `interpolate_secrets`, except that each missing secret is replaced by
+/// what `on_missing(name, line, match_start)` returns instead of by the
+/// empty string; `match_start` is the placeholder's byte offset in `line`.
+pub fn interpolate_secrets_marking_missing<M>(
+    content: &str,
+    vault: &Vault,
+    on_missing: M,
+) -> Result<(String, Vec<String>)>
+where
+    M: FnMut(&str, &str, usize) -> String,
+{
+    interpolate_from_vault_or_sandbox(vault, |auth_hint, get_secret| {
+        interpolate_secrets_with_hook(content, auth_hint, get_secret, on_missing)
+    })
+}
+
+type SecretGetter<'a> = &'a mut dyn FnMut(&str) -> Result<String>;
+
+/// Inside a sandbox the vault is unreachable, so secrets come from the
+/// env vars provisioned at sandbox creation.
+fn interpolate_from_vault_or_sandbox<I>(
+    vault: &Vault,
+    interpolate: I,
+) -> Result<(String, Vec<String>)>
+where
+    I: FnOnce(Option<&'static str>, SecretGetter<'_>) -> Result<(String, Vec<String>)>,
+{
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
-        let (parsed, missing) = interpolate_secrets_with(content, None, |name| {
+        let (parsed, missing) = interpolate(None, &mut |name| {
             env::var(sandbox_secret_env_var(name)).map_err(|_| {
                 anyhow!(SecretError::NotFound {
                     key: name.to_string(),
@@ -455,18 +487,29 @@ pub fn interpolate_secrets(content: &str, vault: &Vault) -> Result<(String, Vec<
 
         return Ok((parsed, missing));
     }
-    interpolate_secrets_with(content, vault.auth_hint(), |name| {
-        vault.get_secret(name, false)
-    })
+    interpolate(vault.auth_hint(), &mut |name| vault.get_secret(name, false))
 }
 
 fn interpolate_secrets_with<F>(
     content: &str,
     auth_hint: Option<&'static str>,
-    mut get_secret: F,
+    get_secret: F,
 ) -> Result<(String, Vec<String>)>
 where
     F: FnMut(&str) -> Result<String>,
+{
+    interpolate_secrets_with_hook(content, auth_hint, get_secret, |_, _, _| String::new())
+}
+
+fn interpolate_secrets_with_hook<F, M>(
+    content: &str,
+    auth_hint: Option<&'static str>,
+    mut get_secret: F,
+    mut on_missing: M,
+) -> Result<(String, Vec<String>)>
+where
+    F: FnMut(&str) -> Result<String>,
+    M: FnMut(&str, &str, usize) -> String,
 {
     let mut missing_secrets = vec![];
     let mut fatal_error: Option<anyhow::Error> = None;
@@ -490,7 +533,7 @@ where
                         Err(e) => match e.downcast_ref::<SecretError>() {
                             Some(SecretError::NotFound { .. }) => {
                                 missing_secrets.push(name.to_string());
-                                String::new()
+                                on_missing(name, line, caps.get(0).map_or(0, |m| m.start()))
                             }
                             Some(SecretError::AuthFailed { .. }) => {
                                 let base =
@@ -521,6 +564,77 @@ where
     }
 
     Ok((parsed_content, missing_secrets))
+}
+
+const MISSING_SECRET_SENTINEL_PREFIX: &str = "__COYOTE_MISSING_SECRET_";
+const MISSING_SECRET_SENTINEL_SUFFIX: &str = "__";
+
+/// Stands numbered sentinels in for missing secrets in JSON text, so the
+/// parsed document still says where each one was referenced. A sentinel
+/// is always a JSON string, or part of one: placeholders outside a string
+/// literal get the quoted form, which keeps a placeholder in a number
+/// position parseable.
+#[derive(Debug, Default)]
+pub(crate) struct MissingSecretSentinels {
+    names: Vec<String>,
+}
+
+impl MissingSecretSentinels {
+    /// An `on_missing` hook for `interpolate_secrets_marking_missing`.
+    pub(crate) fn mark(&mut self, name: &str, line: &str, start: usize) -> String {
+        let sentinel = format!(
+            "{MISSING_SECRET_SENTINEL_PREFIX}{}{MISSING_SECRET_SENTINEL_SUFFIX}",
+            self.names.len()
+        );
+        self.names.push(name.to_string());
+        if inside_json_string(&line[..start]) {
+            sentinel
+        } else {
+            format!("\"{sentinel}\"")
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
+    /// The secret names behind every sentinel in `text`, in order of
+    /// appearance.
+    pub(crate) fn names_in<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        text.match_indices(MISSING_SECRET_SENTINEL_PREFIX)
+            .filter_map(move |(at, _)| {
+                let rest = &text[at + MISSING_SECRET_SENTINEL_PREFIX.len()..];
+                let digits = rest
+                    .find(|c: char| !c.is_ascii_digit())
+                    .unwrap_or(rest.len());
+                if !rest[digits..].starts_with(MISSING_SECRET_SENTINEL_SUFFIX) {
+                    return None;
+                }
+                let index: usize = rest[..digits].parse().ok()?;
+                self.names.get(index).map(String::as_str)
+            })
+    }
+}
+
+/// Whether a JSON line prefix ends inside a string literal. JSON strings
+/// cannot span lines, so counting the unescaped quotes on the line is
+/// enough; a quote is escaped when an odd run of backslashes precedes it.
+fn inside_json_string(prefix: &str) -> bool {
+    let mut inside = false;
+    let mut backslashes = 0usize;
+    for byte in prefix.bytes() {
+        match byte {
+            b'\\' => backslashes += 1,
+            b'"' => {
+                if backslashes.is_multiple_of(2) {
+                    inside = !inside;
+                }
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+    }
+    inside
 }
 
 #[cfg(unix)]
@@ -719,6 +833,128 @@ mod tests {
         assert!(
             err.contains("coyote --authenticate"),
             "expected hint contents, got: {err}"
+        );
+    }
+
+    fn mark_missing(content: &str) -> (String, MissingSecretSentinels) {
+        let mut sentinels = MissingSecretSentinels::default();
+        let (out, _) = interpolate_secrets_with_hook(
+            content,
+            None,
+            |name| match name {
+                "HAVE" => Ok("present".to_string()),
+                missing => Err(not_found(missing)),
+            },
+            |name, line, start| sentinels.mark(name, line, start),
+        )
+        .unwrap();
+        (out, sentinels)
+    }
+
+    #[test]
+    fn missing_secret_inside_a_string_becomes_a_bare_sentinel() {
+        let (out, sentinels) = mark_missing(r#"  "env": {"K": "{{X}}"}"#);
+
+        assert_eq!(out, r#"  "env": {"K": "__COYOTE_MISSING_SECRET_0__"}"#);
+        assert_eq!(sentinels.names_in(&out).collect::<Vec<_>>(), ["X"]);
+    }
+
+    #[test]
+    fn missing_secret_outside_a_string_becomes_a_quoted_sentinel() {
+        let (out, _) = mark_missing(r#"  "initializeTimeout": {{T}},"#);
+
+        assert_eq!(
+            out,
+            r#"  "initializeTimeout": "__COYOTE_MISSING_SECRET_0__","#
+        );
+    }
+
+    #[test]
+    fn escaped_quote_before_a_placeholder_stays_inside_the_string() {
+        let (out, _) = mark_missing(r#"  "args": ["a\"{{X}}"]"#);
+
+        assert_eq!(out, r#"  "args": ["a\"__COYOTE_MISSING_SECRET_0__"]"#);
+    }
+
+    #[test]
+    fn quote_after_an_escaped_backslash_closes_the_string() {
+        let (out, _) = mark_missing(r#"  "args": ["a\\", {{X}}]"#);
+
+        assert_eq!(out, r#"  "args": ["a\\", "__COYOTE_MISSING_SECRET_0__"]"#);
+    }
+
+    #[test]
+    fn several_placeholders_in_one_string_each_get_a_sentinel() {
+        let (out, sentinels) = mark_missing(r#""Bearer {{A}} {{HAVE}} {{B}}""#);
+
+        assert_eq!(
+            out,
+            r#""Bearer __COYOTE_MISSING_SECRET_0__ present __COYOTE_MISSING_SECRET_1__""#
+        );
+        assert_eq!(sentinels.names_in(&out).collect::<Vec<_>>(), ["A", "B"]);
+    }
+
+    #[test]
+    fn glued_placeholder_outside_a_string_is_quoted_as_is() {
+        let (out, _) = mark_missing(r#""initializeTimeout": {{T}}000"#);
+
+        assert_eq!(
+            out,
+            r#""initializeTimeout": "__COYOTE_MISSING_SECRET_0__"000"#
+        );
+    }
+
+    #[test]
+    fn names_in_ignores_unknown_and_unterminated_sentinels() {
+        let (_, sentinels) = mark_missing("{{X}}");
+
+        assert_eq!(
+            sentinels
+                .names_in("__COYOTE_MISSING_SECRET_1__ __COYOTE_MISSING_SECRET_0")
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn auth_failure_is_an_error_even_with_a_missing_secret_hook() {
+        let result = interpolate_secrets_with_hook(
+            "k={{K}}",
+            None,
+            |_| Err(auth_failed()),
+            |_, _, _| "unused".to_string(),
+        );
+
+        let err = result.unwrap_err().to_string();
+
+        assert!(
+            err.contains("Failed to fetch secret 'K'"),
+            "expected a fetch failure, got: {err}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn marking_missing_inside_a_sandbox_reads_env_vars() {
+        let store = crate::testing::TempLocalVault::new("marking-missing-sandbox");
+        let _flag = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _present =
+            crate::testing::EnvVarGuard::set(sandbox_secret_env_var("MARK_PRESENT"), "from-env");
+        let _absent = crate::testing::EnvVarGuard::unset(sandbox_secret_env_var("MARK_ABSENT"));
+        let mut sentinels = MissingSecretSentinels::default();
+
+        let (out, missing) = interpolate_secrets_marking_missing(
+            r#""{{MARK_PRESENT}}" "{{MARK_ABSENT}}""#,
+            &store.vault,
+            |name, line, start| sentinels.mark(name, line, start),
+        )
+        .unwrap();
+
+        assert_eq!(out, r#""from-env" "__COYOTE_MISSING_SECRET_0__""#);
+        assert_eq!(missing, ["MARK_ABSENT"]);
+        assert_eq!(
+            sentinels.names_in(&out).collect::<Vec<_>>(),
+            ["MARK_ABSENT"]
         );
     }
 

@@ -34,17 +34,22 @@ impl NotificationSink for NoticeSink {
             .is_escalation()
             .then(|| rendered.next_step(CommandPrefix::Dot))
             .flatten();
-        let _ = self.tx.send(notice_msg(&rendered, &lines, next_step));
+        let full_lines = rendered.render_full_lines(prefix);
+        let _ = self
+            .tx
+            .send(notice_msg(&rendered, &lines, &full_lines, next_step));
     }
 }
 
 /// The store's view of a rendered notification: the lines without the source
 /// prefix, which the toast's title stands in for, and the peer it names first
 /// as the sender, taken off the front of the text so the toast does not say
-/// it twice.
+/// it twice. The summary comes from the capped `lines` and the body from the
+/// uncapped `full_lines`, so an opened notice shows the whole text.
 fn notice_msg(
     rendered: &RenderedNotification,
     lines: &[String],
+    full_lines: &[String],
     next_step: Option<String>,
 ) -> UiMsg {
     let source = if rendered.is_escalation() {
@@ -60,8 +65,24 @@ fn notice_msg(
             Source::Relay => NoticeSource::Relay,
         }
     };
+    let peer = rendered.leading_peer();
+    // A notification that renders to nothing still says where it came from.
+    let summary = text_lines(rendered, lines)
+        .into_iter()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| source.label().to_string());
+    UiMsg::MeshNotice {
+        source,
+        who: peer.unwrap_or(source.label()).to_string(),
+        summary,
+        body: text_lines(rendered, full_lines).join("\n"),
+        next_step,
+    }
+}
+
+fn text_lines(rendered: &RenderedNotification, lines: &[String]) -> Vec<String> {
     let prefix = rendered.source().prefix();
-    let mut body: Vec<String> = lines
+    let mut text: Vec<String> = lines
         .iter()
         .map(|line| {
             line.strip_prefix(prefix)
@@ -69,26 +90,14 @@ fn notice_msg(
                 .to_string()
         })
         .collect();
-    let peer = rendered.leading_peer();
-    if let (Some(peer), Some(first)) = (peer, body.first_mut())
+    if let (Some(peer), Some(first)) = (rendered.leading_peer(), text.first_mut())
         && let Some(rest) = first
             .strip_prefix(peer)
             .and_then(|rest| rest.strip_prefix(' '))
     {
         *first = capitalized(rest);
     }
-    // A notification that renders to nothing still says where it came from.
-    let summary = body
-        .iter()
-        .find(|line| !line.trim().is_empty())
-        .map_or_else(|| source.label().to_string(), String::clone);
-    UiMsg::MeshNotice {
-        source,
-        who: peer.unwrap_or(source.label()).to_string(),
-        summary,
-        body: body.join("\n"),
-        next_step,
-    }
+    text
 }
 
 fn capitalized(text: &str) -> String {
@@ -124,7 +133,9 @@ impl Drop for MeshNoticeLog {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::notify::{NoticeText, Notification};
+    use crate::mesh::notify::{
+        NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, NoticeText, Notification,
+    };
     use crate::testing::{info_snapshot, install_log_collector};
     use serial_test::serial;
     use tokio::sync::mpsc::unbounded_channel;
@@ -145,6 +156,48 @@ mod tests {
                 .any(|line| line.contains("tui-log-probe-q4z")),
             "{:?}",
             info_snapshot()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn the_log_keeps_the_capped_lines_of_a_notice_past_the_caps() {
+        install_log_collector();
+        let slot = Arc::new(MeshSlot::default());
+        let (tx, _rx) = unbounded_channel();
+        let _guard = MeshNoticeLog::install(&slot, tx);
+        let first = format!(
+            "log-cap-q7 {}uncut-tail",
+            "x".repeat(NOTIFICATION_LINE_MAX_CHARS)
+        );
+        let rest: Vec<String> = (1..=NOTIFICATION_MAX_LINES + 4)
+            .map(|n| format!("log-cap-q7 line {n}"))
+            .collect();
+
+        slot.notify(Notification::new(
+            Source::Mesh,
+            format!("{first}\n{}", rest.join("\n")),
+        ));
+
+        let logged = info_snapshot();
+        let kept: Vec<&String> = logged
+            .iter()
+            .filter(|line| line.starts_with("[mesh] log-cap-q7"))
+            .collect();
+        let mut expected = vec![format!("[mesh] {}", &first[..NOTIFICATION_LINE_MAX_CHARS])];
+        expected.extend(
+            rest.iter()
+                .take(NOTIFICATION_MAX_LINES - 1)
+                .map(|line| format!("[mesh] {line}")),
+        );
+        assert_eq!(kept, expected.iter().collect::<Vec<_>>());
+        assert!(
+            logged.iter().any(|line| line == "[mesh] (+5 more lines)"),
+            "{logged:?}"
+        );
+        assert!(
+            !logged.iter().any(|line| line.contains("uncut-tail")),
+            "{logged:?}"
         );
     }
 
@@ -207,6 +260,32 @@ mod tests {
         };
         assert_eq!(who, "Sam");
         assert_eq!(summary, "Sam's build is red");
+    }
+
+    #[test]
+    fn the_body_keeps_the_whole_text_and_the_summary_stays_capped() {
+        let slot = Arc::new(MeshSlot::default());
+        let (tx, mut rx) = unbounded_channel();
+        let _guard = MeshNoticeLog::install(&slot, tx);
+        let long = "y".repeat(NOTIFICATION_LINE_MAX_CHARS + 100);
+        let rest: Vec<String> = (1..=NOTIFICATION_MAX_LINES + 4)
+            .map(|n| format!("line {n}"))
+            .collect();
+
+        slot.notify(Notification::new(
+            Source::Message,
+            NoticeText::default()
+                .peer("Sam")
+                .frame(format!(" says: {long}\n{}", rest.join("\n"))),
+        ));
+
+        let Ok(UiMsg::MeshNotice { summary, body, .. }) = rx.try_recv() else {
+            panic!("no notice for the message");
+        };
+        let kept = NOTIFICATION_LINE_MAX_CHARS - "Sam says: ".len();
+        assert_eq!(summary, format!("Says: {}", "y".repeat(kept)));
+        assert_eq!(body, format!("Says: {long}\n{}", rest.join("\n")));
+        assert!(!body.contains("more lines"), "{body}");
     }
 
     #[test]

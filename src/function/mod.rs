@@ -18,6 +18,7 @@ use crate::{
     utils::*,
 };
 
+use crate::config::DEFAULT_MAX_TOOL_RESULT_CHARS;
 use crate::config::ensure_parent_exists;
 use crate::config::mesh_snapshot::mesh_progress_point;
 use crate::config::paths;
@@ -40,6 +41,7 @@ use crate::supervisor::notification::{
 };
 use crate::turn::UiSink;
 use crate::utils::fs::TempFileGuard;
+use crate::utils::spill::spill;
 use agents::AGENT_FUNCTION_PREFIX;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future;
@@ -53,6 +55,7 @@ use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use skill::SKILL_FUNCTION_PREFIX;
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Read;
@@ -324,16 +327,32 @@ fn extract_shebang_runtime(path: &Path) -> Option<String> {
     }
 }
 
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// How many staging names `write_file_atomic` tries. A name can already
+/// exist when an earlier process with the same pid was killed mid-write.
+const STAGING_ATTEMPTS: usize = 8;
+
+fn staging_path(path: &Path, file_name: &str, counter: u64) -> PathBuf {
+    path.with_file_name(format!(".{file_name}.tmp.{}.{counter}", std::process::id()))
+}
+
 /// Writes `content` through a sibling temp file renamed over `path`. The renamed file
 /// keeps the temp file's permissions, on Windows its security descriptor, which is why the
 /// mesh identity key does not come through here: `mesh::identity::write_owner_only_file`
 /// gives a secret its final permissions in the one call that creates the file, and refuses
 /// to overwrite. `mode` is applied on unix only; on Windows the file inherits its parent
 /// directory's DACL.
-pub(crate) fn write_file_atomic(
+pub(crate) fn write_file_atomic(path: &Path, content: &str, mode: Option<u32>) -> Result<()> {
+    write_file_atomic_with(path, content, mode, &TMP_COUNTER)
+}
+
+/// [`write_file_atomic`] taking its staging names from `counter`.
+fn write_file_atomic_with(
     path: &Path,
     content: &str,
-    #[cfg_attr(not(unix), expect(unused))] mode: Option<u32>,
+    mode: Option<u32>,
+    counter: &AtomicU64,
 ) -> Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
@@ -351,26 +370,33 @@ pub(crate) fn write_file_atomic(
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| anyhow!("Unable to extract file name from path: {}", path.display()))?;
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_file_name(format!(
-        ".{file_name}.tmp.{}.{}",
-        std::process::id(),
-        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let write_synced = || -> io::Result<()> {
-        use std::io::Write;
-        let mut file = File::create(&tmp)?;
-        file.write_all(content.as_bytes())?;
-        file.sync_all()
+    let mut attempt = 1;
+    let (tmp, file) = loop {
+        let tmp = staging_path(path, file_name, counter.fetch_add(1, Ordering::Relaxed));
+        match create_staging_file(&tmp, mode) {
+            Ok(file) => break (tmp, file),
+            Err(err)
+                if err.kind() == io::ErrorKind::AlreadyExists && attempt < STAGING_ATTEMPTS =>
+            {
+                attempt += 1;
+            }
+            Err(err) => return Err(err.into()),
+        }
     };
-    if let Err(err) = write_synced() {
+    let write_synced = |mut file: File| -> io::Result<()> {
+        use std::io::Write;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        // The umask can strip bits from the creation mode, so set it exactly.
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
+        }
+        Ok(())
+    };
+    if let Err(err) = write_synced(file) {
         let _ = fs::remove_file(&tmp);
         return Err(err.into());
-    }
-
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
     }
 
     if let Err(err) = fs::rename(&tmp, path) {
@@ -379,6 +405,21 @@ pub(crate) fn write_file_atomic(
     }
 
     Ok(())
+}
+
+/// Creates `tmp`, which must not exist yet, with `mode` applied at creation
+/// on unix so the content never sits in a file readable at the umask default.
+fn create_staging_file(tmp: &Path, mode: Option<u32>) -> io::Result<File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(mode);
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    options.open(tmp)
 }
 
 fn tool_source_stems() -> Result<HashSet<String>> {
@@ -524,6 +565,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// Whether a tool's results reach the model whole under
+/// `max_tool_result_chars`: a cut skill load would hand the model half of
+/// the instructions it asked for.
+pub(crate) fn exempt_from_result_cap(name: &str) -> bool {
+    name == format!("{SKILL_FUNCTION_PREFIX}load")
+}
+
 pub async fn eval_tool_calls(
     ctx: &mut RequestContext,
     mut calls: Vec<ToolCall>,
@@ -539,7 +587,9 @@ pub async fn eval_tool_calls(
     let mut to_execute: Vec<(usize, ToolCall)> = Vec::with_capacity(calls.len());
     let mut indexed_results: Vec<(usize, ToolResult)> = vec![];
     for (idx, call) in calls.into_iter().enumerate() {
-        if let Some(msg) = ctx.tool_scope.tool_tracker.check_loop(&call.clone()) {
+        if !loop_guard_exempt(ctx, &call.name)
+            && let Some(msg) = ctx.tool_scope.tool_tracker.check_loop(&call.clone())
+        {
             let dup_msg = format!("{{\"tool_call_loop_alert\":{}}}", msg.trim());
             let plain = format!("{}: ⚠️ Tool-call loop detected! ⚠️", call.name);
             emit_tool_warning(
@@ -597,19 +647,7 @@ pub async fn eval_tool_calls(
     indexed_results.sort_unstable_by_key(|(idx, _)| *idx);
     output = indexed_results.into_iter().map(|(_, r)| r).collect();
 
-    {
-        let max_chars = ctx
-            .agent
-            .as_ref()
-            .and_then(|a| a.max_tool_result_chars())
-            .or_else(|| ctx.app.config.max_tool_result_chars);
-        if let Some(max_chars) = max_chars.filter(|&n| n > 0) {
-            output = output
-                .into_iter()
-                .map(|r| r.truncate_if_needed(max_chars))
-                .collect();
-        }
-    }
+    output = cap_tool_results(ctx, output);
 
     // User messages always land on the batch's last result; the Gemini
     // serializer, which merges a block's rounds, gives the reply instruction
@@ -641,6 +679,56 @@ pub async fn eval_tool_calls(
 
     mesh_progress_point(ctx);
     Ok(output)
+}
+
+fn cap_tool_results(ctx: &RequestContext, results: Vec<ToolResult>) -> Vec<ToolResult> {
+    let readers = spill_readers(ctx);
+    let spill_dir = (!readers.is_empty()).then(|| paths::cache_dir().join("tool-output"));
+    results
+        .into_iter()
+        .map(
+            |r| match (result_cap(ctx, &r.call.name), spill_dir.as_deref()) {
+                (Some(cap), Some(dir)) => r.truncate_with_spill(cap, dir, &readers),
+                (Some(cap), None) => r.truncate_to(cap, None),
+                (None, _) => r,
+            },
+        )
+        .collect()
+}
+
+/// The char cap for `tool_name`'s result, or `None` when it is uncapped. The
+/// most specific setting wins: a per-tool entry beats a blanket cap, and the
+/// agent's beats the global one at each level. A cap of 0 means no cap.
+fn result_cap(ctx: &RequestContext, tool_name: &str) -> Option<usize> {
+    if exempt_from_result_cap(tool_name) {
+        return None;
+    }
+    let agent = ctx.agent.as_ref();
+    let config = &ctx.app.config;
+    let cap = agent
+        .and_then(|a| a.max_tool_result_chars_by_tool())
+        .and_then(|caps| caps.get(tool_name).copied())
+        .or_else(|| config.max_tool_result_chars_by_tool.get(tool_name).copied())
+        .or_else(|| agent.and_then(|a| a.max_tool_result_chars()))
+        .or(config.max_tool_result_chars)
+        .unwrap_or(DEFAULT_MAX_TOOL_RESULT_CHARS);
+    (cap > 0).then_some(cap)
+}
+
+const FILE_READ_TOOLS: [&str; 3] = ["fs_read", "fs_cat", "fs_grep"];
+
+/// The declared tools the model in this context can open a file under the
+/// cache dir with. Built-in agents run tools confined to their own root that
+/// deny the cache dir, so pointing them at a spill file would only cost a
+/// failed call.
+fn spill_readers(ctx: &RequestContext) -> Vec<&'static str> {
+    if ctx.agent.as_ref().is_some_and(|agent| agent.is_builtin()) {
+        return vec![];
+    }
+    FILE_READ_TOOLS
+        .into_iter()
+        .filter(|tool| ctx.declared_function_names.contains(*tool))
+        .collect()
 }
 
 /// Tools that succeed silently (e.g. `mkdir -p` via execute_command) evaluate to
@@ -1088,20 +1176,86 @@ impl ToolResult {
             .collect()
     }
 
-    pub fn truncate_if_needed(mut self, max_chars: usize) -> Self {
-        let s = self.output.to_string();
-        if s.len() > max_chars {
-            let mut cut = max_chars;
-            while !s.is_char_boundary(cut) {
-                cut -= 1;
-            }
+    /// Cuts an output longer than `cap` chars down to its first and last
+    /// `cap / 2` chars around an omission line. String output is measured
+    /// as the raw string, anything else as compact JSON. With a `spill_dir`
+    /// the full text is written there and the marker names the file, to be
+    /// read with fs_read or fs_grep.
+    pub fn truncate_to(self, cap: usize, spill_dir: Option<&Path>) -> Self {
+        self.truncated(cap, spill_dir.map(|dir| (dir, &["fs_read", "fs_grep"][..])))
+    }
 
-            let prefix = &s[..cut];
-            self.output = json!(format!(
-                "[truncated: tool output exceeded {max_chars} chars]\n{prefix}"
-            ));
+    /// [`Self::truncate_to`], naming `readers` as the tools to read the spill
+    /// file with. Without readers nothing is spilled.
+    pub fn truncate_with_spill(self, cap: usize, spill_dir: &Path, readers: &[&str]) -> Self {
+        self.truncated(cap, (!readers.is_empty()).then_some((spill_dir, readers)))
+    }
+
+    fn truncated(mut self, cap: usize, spill: Option<(&Path, &[&str])>) -> Self {
+        let text = match &self.output {
+            Value::String(s) => Cow::Borrowed(s.as_str()),
+            other => Cow::Owned(other.to_string()),
+        };
+        let total = text.chars().count();
+        if total <= cap {
+            return self;
         }
+
+        let head_chars = cap / 2;
+        let tail_chars = cap - head_chars;
+        let byte_at = |char_index: usize| {
+            text.char_indices()
+                .nth(char_index)
+                .map_or(text.len(), |(byte, _)| byte)
+        };
+        let head = &text[..byte_at(head_chars)];
+        let tail = &text[byte_at(total - tail_chars)..];
+        let omitted = total - head_chars - tail_chars;
+        let full_output = spill
+            .and_then(|(dir, readers)| Some((spill_full_output(dir, &text)?, readers)))
+            .map(|(path, readers)| {
+                format!(
+                    " Full output: {} (read it with {})",
+                    path.display(),
+                    spill_reader_hint(readers)
+                )
+            })
+            .unwrap_or_default();
+        let truncated = format!(
+            "[truncated: tool output was {total} chars; showing the first {head_chars} and last {tail_chars}.{full_output}]\n\
+             {head}\n[... {omitted} chars omitted ...]\n{tail}"
+        );
+        self.output = json!(truncated);
         self
+    }
+}
+
+fn spill_full_output(dir: &Path, text: &str) -> Option<PathBuf> {
+    match spill(dir, None, "txt", text.as_bytes()) {
+        Ok(spilled) => Some(spilled.path),
+        Err(err) => {
+            warn!(
+                "Failed to spill truncated tool output to {}: {err}",
+                dir.display()
+            );
+            None
+        }
+    }
+}
+
+/// `readers` as a phrase: "fs_read offset/limit, fs_cat or fs_grep".
+fn spill_reader_hint(readers: &[&str]) -> String {
+    let named: Vec<String> = readers
+        .iter()
+        .map(|tool| match *tool {
+            "fs_read" => "fs_read offset/limit".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    match named.split_last() {
+        Some((last, [])) => last.clone(),
+        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        None => String::new(),
     }
 }
 
@@ -1223,6 +1377,7 @@ impl Functions {
         } else {
             McpServersConfig {
                 mcp_servers: IndexMap::new(),
+                ..Default::default()
             }
         };
 
@@ -2451,6 +2606,15 @@ impl ToolCall {
         if is_mcp_meta_function(&self.name) {
             return self.eval_mcp_output(ctx).await;
         }
+        if let Some(skill) = ctx.skill_required_for_tool(&self.name) {
+            return Ok(json!({
+                "error": format!(
+                    "tool {} requires skill {skill}; call {SKILL_FUNCTION_PREFIX}load first",
+                    self.name
+                )
+            })
+            .into());
+        }
         let result = self.eval_inner(ctx).await;
         if let Err(err) = &result {
             self.finish_refused_call(ctx, err);
@@ -3385,6 +3549,7 @@ pub(crate) struct ToolIo {
     depth: usize,
     origin: Origin,
     prompter: Option<prompt_channel::ToolPrompter>,
+    controlling_terminal: bool,
 }
 
 impl ToolIo {
@@ -3395,6 +3560,7 @@ impl ToolIo {
             depth,
             origin: Origin::detached(),
             prompter: None,
+            controlling_terminal: has_controlling_terminal(),
         }
     }
 
@@ -3412,6 +3578,13 @@ impl ToolIo {
         origin: Origin,
     ) -> Self {
         self.prompter = Some(prompt_channel::ToolPrompter::new(prompter, memory, origin));
+        self
+    }
+
+    /// Pins the terminal probe so a test behaves the same with or without one.
+    #[cfg(test)]
+    fn with_controlling_terminal(mut self, present: bool) -> Self {
+        self.controlling_terminal = present;
         self
     }
 }
@@ -3724,6 +3897,17 @@ pub fn run_llm_function(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group lets a timeout or abort kill the script's pipelines and
+    // background jobs too, not just the interpreter. A tool that may fall
+    // back to reading /dev/tty stays in ours: a background group reading
+    // the terminal is stopped by SIGTTIN until the timeout.
+    let own_group =
+        cfg!(unix) && tool_leads_own_group(attachment.has_reply_channel(), io.controlling_terminal);
+    #[cfg(unix)]
+    if own_group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     attachment.configure(&mut command);
     let spawned_child = command.spawn();
     attachment.spawned();
@@ -3864,8 +4048,7 @@ pub fn run_llm_function(
             );
             tool_exited.store(true, Ordering::Release);
             pump_detached.store(true, Ordering::Release);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tool_process_tree(&mut child, own_group);
             drop(stdout_thread);
             drop(stderr_thread);
             let hint = timeout_hint(hermetic);
@@ -3891,8 +4074,7 @@ pub fn run_llm_function(
             );
             tool_exited.store(true, Ordering::Release);
             pump_detached.store(true, Ordering::Release);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tool_process_tree(&mut child, own_group);
             drop(stdout_thread);
             drop(stderr_thread);
             let tool_error_message = format!("Tool call '{command_name}' aborted");
@@ -3972,6 +4154,33 @@ pub fn run_llm_function(
     })
 }
 
+/// A tool can need the controlling terminal only when it has no reply
+/// channel to prompt through and a terminal exists for it to fall back on.
+fn tool_leads_own_group(prompt_channel_open: bool, has_controlling_terminal: bool) -> bool {
+    prompt_channel_open || !has_controlling_terminal
+}
+
+/// What the prompt helpers in assets/functions/utils open when no reply channel
+/// is set, so its absence means they have no terminal to read either.
+fn has_controlling_terminal() -> bool {
+    File::open("/dev/tty").is_ok()
+}
+
+/// A child leading its own group has the group id of its pid, which stays
+/// reserved until the wait below reaps it.
+fn kill_tool_process_tree(child: &mut std::process::Child, own_group: bool) {
+    if own_group {
+        #[cfg(unix)]
+        // SAFETY: killpg only sends a signal; the pgid is our unreaped child's pid.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+}
+
 #[cfg(windows)]
 fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
     let cmd_name = cmd_name.to_string();
@@ -3996,6 +4205,17 @@ fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX)
         || name.starts_with(JOB_FUNCTION_PREFIX)
         || MeshTool::from_name(name).is_some_and(MeshTool::loop_exempt)
+}
+
+/// Whether the active agent lists `name` in `loop_guard_exempt_tools`, for
+/// long-poll tools that legitimately repeat a call with identical arguments.
+pub(crate) fn loop_guard_exempt(ctx: &RequestContext, name: &str) -> bool {
+    ctx.agent.as_ref().is_some_and(|agent| {
+        agent
+            .loop_guard_exempt_tools()
+            .iter()
+            .any(|tool| tool == name)
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -7057,6 +7277,119 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn create_staging_file_applies_mode_at_creation() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("-atomic-staging-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let tmp = dir.join(".config.yaml.tmp");
+
+        drop(create_staging_file(&tmp, Some(0o600)).unwrap());
+        assert_eq!(
+            fs::metadata(&tmp).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "the staging file must never exist with wider permissions"
+        );
+        assert!(
+            create_staging_file(&tmp, Some(0o600)).is_err(),
+            "an existing staging path must not be reused"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_atomic_restores_mode_when_content_unchanged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_file("-atomic-mode-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+
+        write_file_atomic(&path, "model: x\n", Some(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        write_file_atomic(&path, "model: x\n", Some(0o600)).unwrap();
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_removes_staging_file_when_rename_fails() {
+        let dir = temp_file("-atomic-rename-fail-", "");
+        let target = dir.join("target");
+        fs::create_dir_all(&target).unwrap();
+        fs::write(target.join("keep"), "x").unwrap();
+
+        assert!(write_file_atomic(&target, "content", Some(0o600)).is_err());
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsStr::new("target").to_os_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_skips_staging_names_left_by_a_killed_writer() {
+        let dir = temp_file("-atomic-stale-staging-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        let stale: Vec<PathBuf> = (0..STAGING_ATTEMPTS as u64 - 1)
+            .map(|counter| staging_path(&path, "config.yaml", counter))
+            .collect();
+        for name in &stale {
+            fs::write(name, "stale").unwrap();
+        }
+        let counter = AtomicU64::new(0);
+
+        write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "model: x\n");
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
+        for name in &stale {
+            assert_eq!(fs::read_to_string(name).unwrap(), "stale");
+            fs::remove_file(name).unwrap();
+        }
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![OsStr::new("config.yaml").to_os_string()]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_file_atomic_fails_when_every_staging_name_is_taken() {
+        let dir = temp_file("-atomic-staging-exhausted-", "");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        for counter in 0..STAGING_ATTEMPTS as u64 {
+            fs::write(staging_path(&path, "config.yaml", counter), "stale").unwrap();
+        }
+        let counter = AtomicU64::new(0);
+
+        let err = write_file_atomic_with(&path, "model: x\n", Some(0o600), &counter).unwrap_err();
+
+        assert_eq!(
+            err.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(counter.load(Ordering::Relaxed), STAGING_ATTEMPTS as u64);
+        assert!(!path.exists());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn write_file_atomic_concurrent_writers_to_same_target() {
         let dir = temp_file("-atomic-concurrent-", "");
@@ -7222,6 +7555,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn eval_tool_calls_skips_the_loop_alert_only_for_an_agent_exempt_tool() {
+        let is_loop_alert = |result: &ToolResult| {
+            result
+                .output
+                .as_str()
+                .is_some_and(|text| text.contains("tool_call_loop_alert"))
+        };
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "long-poll-agent".into(),
+            loop_guard_exempt_tools: vec!["long-poll-probe-x7x".into()],
+            ..Default::default()
+        }));
+
+        let exempt = call_with_args("long-poll-probe-x7x", json!({"a": 1}));
+        ctx.tool_scope.tool_tracker.record_call(exempt.clone());
+        ctx.tool_scope.tool_tracker.record_call(exempt.clone());
+        let results = run_async(eval_tool_calls(&mut ctx, vec![exempt])).unwrap();
+        assert!(!is_loop_alert(&results[0]), "{:?}", results[0].output);
+
+        let other = call_with_args("long-poll-probe-x7y", json!({"a": 1}));
+        ctx.tool_scope.tool_tracker.record_call(other.clone());
+        ctx.tool_scope.tool_tracker.record_call(other.clone());
+        let results = run_async(eval_tool_calls(&mut ctx, vec![other])).unwrap();
+        assert!(is_loop_alert(&results[0]), "{:?}", results[0].output);
+    }
+
     // The capture lock is held on this thread, so a regression that echoes
     // depth-1 output would block the pump thread on `io::stdout()` and
     // `run_llm_function` would never return from joining it. Running it on
@@ -7320,6 +7681,17 @@ mod tests {
         tool_timeout: Option<u64>,
         abort: Option<AbortSignal>,
     ) -> Option<ScriptRunOutput> {
+        run_bash_tool_with_terminal(script, envs, tool_timeout, abort, false)
+    }
+
+    #[cfg(unix)]
+    fn run_bash_tool_with_terminal(
+        script: &str,
+        envs: HashMap<String, String>,
+        tool_timeout: Option<u64>,
+        abort: Option<AbortSignal>,
+        controlling_terminal: bool,
+    ) -> Option<ScriptRunOutput> {
         if which::which("bash").is_err() {
             eprintln!("skipping: bash not available");
             return None;
@@ -7331,11 +7703,49 @@ mod tests {
                 envs,
                 None,
                 tool_timeout,
-                ToolIo::new(Arc::new(SilentSink), None, 0),
+                ToolIo::new(Arc::new(SilentSink), None, 0)
+                    .with_controlling_terminal(controlling_terminal),
                 abort,
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn a_tool_leads_its_own_group_unless_it_may_read_the_terminal() {
+        assert!(tool_leads_own_group(true, true));
+        assert!(tool_leads_own_group(true, false));
+        assert!(tool_leads_own_group(false, false));
+        assert!(!tool_leads_own_group(false, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_without_a_reply_channel_shares_the_terminal_group_only_when_one_exists() {
+        let script = "echo \"$$ $(ps -o pgid= -p $$)\" > \"$LLM_OUTPUT\"";
+        let pids = |controlling_terminal: bool| -> Option<(i32, i32)> {
+            let run = run_bash_tool_with_terminal(
+                script,
+                HashMap::new(),
+                None,
+                None,
+                controlling_terminal,
+            )?;
+            let output = run.output.expect("the tool prints its pid and pgid");
+            let mut fields = output.split_whitespace().map(|n| n.parse().unwrap());
+            Some((fields.next().unwrap(), fields.next().unwrap()))
+        };
+        let Some((pid, pgid)) = pids(false) else {
+            return;
+        };
+        assert_eq!(pgid, pid, "without a terminal the tool leads its own group");
+        let (_, pgid) = pids(true).unwrap();
+        // SAFETY: getpgrp has no preconditions and cannot fail.
+        assert_eq!(
+            pgid,
+            unsafe { libc::getpgrp() },
+            "the tool stays in our group"
+        );
     }
 
     /// The script records its `LLM_ATTACHMENTS` and `LLM_OUTPUT` paths in a
@@ -7542,6 +7952,94 @@ mod tests {
         let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
         assert_eq!(json["tool_call_error"], "Tool call 'bash' aborted");
         assert!(run.attachment_paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_timeout_kills_the_tools_descendants() {
+        let _timeout_env = crate::testing::EnvVarGuard::unset(get_env_name("tool_timeout"));
+        let probe = temp_file("-grandchild-pid-", "");
+        let envs = HashMap::from([("PROBE".to_string(), probe.display().to_string())]);
+        let Some(run) = run_bash_tool(
+            "sleep 300 & echo $! > \"$PROBE\"; wait",
+            envs,
+            Some(1),
+            None,
+        ) else {
+            return;
+        };
+        let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
+        assert!(
+            json["tool_call_error"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 1s"),
+            "{json}"
+        );
+        let pid: u32 = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        fs::remove_file(&probe).unwrap();
+        assert!(
+            pid_dies_within(pid, Duration::from_secs(5)),
+            "grandchild pid {pid} survived the timeout kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_abort_kills_the_tools_descendants() {
+        let _timeout_env = crate::testing::EnvVarGuard::unset(get_env_name("tool_timeout"));
+        let probe = temp_file("-grandchild-pid-", "");
+        let envs = HashMap::from([("PROBE".to_string(), probe.display().to_string())]);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        let watched = probe.clone();
+        let aborter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !fs::metadata(&watched).is_ok_and(|m| m.len() > 0) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            trigger.set_ctrlc();
+        });
+        let run = run_bash_tool(
+            "sleep 300 & echo $! > \"$PROBE\"; wait",
+            envs,
+            None,
+            Some(abort),
+        );
+        aborter.join().unwrap();
+        let Some(run) = run else {
+            return;
+        };
+        let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
+        assert_eq!(json["tool_call_error"], "Tool call 'bash' aborted");
+        let pid: u32 = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        fs::remove_file(&probe).unwrap();
+        assert!(
+            pid_dies_within(pid, Duration::from_secs(5)),
+            "grandchild pid {pid} survived the abort kill"
+        );
+    }
+
+    #[cfg(unix)]
+    fn pid_dies_within(pid: u32, timeout: Duration) -> bool {
+        // An orphan killed by the group signal may linger as a zombie until
+        // its new parent reaps it, and a zombie still answers kill(pid, 0).
+        let gone = |pid: u32| {
+            !crate::testing::pid_alive(pid)
+                || fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')))
+        };
+        let deadline = Instant::now() + timeout;
+        // The zombie can be reaped between the two probes inside `gone`, so the
+        // verdict that ended the loop is the one returned, never a fresh probe.
+        let mut killed = gone(pid);
+        while !killed && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+            killed = gone(pid);
+        }
+        killed
     }
 
     #[cfg(unix)]
@@ -9197,8 +9695,13 @@ mod tests {
 
         let out = results[0].output.as_str().unwrap();
         assert!(
-            out.starts_with("[truncated: tool output exceeded 50 chars]\n"),
+            out.starts_with("[truncated: tool output was ")
+                && out.contains(" chars; showing the first 25 and last 25.]\n"),
             "{out}"
+        );
+        assert!(
+            out.ends_with("\"}"),
+            "the tail of the output survives: {out}"
         );
     }
 
@@ -9226,7 +9729,7 @@ mod tests {
 
         let out = results[0].output.as_str().unwrap();
         assert!(
-            out.starts_with("[truncated: tool output exceeded 30 chars]\n"),
+            out.contains("; showing the first 15 and last 15.]\n"),
             "{out}"
         );
     }
@@ -9254,8 +9757,169 @@ mod tests {
     }
 
     #[test]
-    fn eval_tool_calls_no_max_chars_configured_never_truncates() {
+    fn eval_tool_calls_no_max_chars_configured_caps_at_code_default() {
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let calls = vec![ToolCall::new(
+            "unknown_tool".into(),
+            json!({"padding": "x".repeat(40_000)}),
+            Some("id-1".into()),
+        )];
+
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let out = results[0].output.as_str().unwrap();
+        assert!(
+            out.contains("; showing the first 12500 and last 12500.]\n"),
+            "{}",
+            &out[..200]
+        );
+    }
+
+    fn spill_test_dir(label: &str) -> PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        env::temp_dir().join(format!(
+            "coyote-{label}-{}-{}",
+            process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn spilled_path(out: &str) -> PathBuf {
+        let start = out.find("Full output: ").expect(out) + "Full output: ".len();
+        let end = out[start..].find(" (read it with").expect(out) + start;
+        PathBuf::from(&out[start..end])
+    }
+
+    #[test]
+    fn truncation_keeps_head_and_tail() {
+        let text = format!("HEAD{}TAIL", "x".repeat(100));
+        let result = ToolResult::new(call("t", Some("id-1")), json!(text));
+
+        let truncated = result.truncate_to(8, None);
+
+        assert_eq!(
+            truncated.output.as_str().unwrap(),
+            "[truncated: tool output was 108 chars; showing the first 4 and last 4.]\n\
+             HEAD\n[... 100 chars omitted ...]\nTAIL"
+        );
+    }
+
+    #[test]
+    fn truncation_cuts_on_char_boundaries() {
+        let result = ToolResult::new(call("t", Some("id-1")), json!("aééééb"));
+
+        let truncated = result.truncate_to(4, None);
+
+        assert_eq!(
+            truncated.output.as_str().unwrap(),
+            "[truncated: tool output was 6 chars; showing the first 2 and last 2.]\n\
+             aé\n[... 2 chars omitted ...]\néb"
+        );
+    }
+
+    #[test]
+    fn truncation_measures_non_string_output_as_compact_json() {
+        let result = ToolResult::new(call("t", Some("id-1")), json!({"a": "bcdef"}));
+
+        let truncated = result.truncate_to(4, None);
+
+        assert_eq!(
+            truncated.output.as_str().unwrap(),
+            "[truncated: tool output was 13 chars; showing the first 2 and last 2.]\n\
+             {\"\n[... 9 chars omitted ...]\n\"}"
+        );
+    }
+
+    #[test]
+    fn truncation_cap_at_or_above_length_leaves_output_unchanged() {
+        for cap in [2, 100] {
+            let result = ToolResult::new(call("t", Some("id-1")), json!("aé"));
+
+            let truncated = result.truncate_to(cap, None);
+
+            assert_eq!(truncated.output, json!("aé"));
+        }
+    }
+
+    #[test]
+    fn truncation_spills_full_output_to_cache_file() {
+        use crate::utils::spill::sha256_hex;
+
+        let dir = spill_test_dir("tool-output-spill");
+        let text = format!("{}{}", "a".repeat(50), "b".repeat(50));
+
+        let first =
+            ToolResult::new(call("t", Some("id-1")), json!(text)).truncate_to(10, Some(&dir));
+        let second =
+            ToolResult::new(call("t", Some("id-2")), json!(text)).truncate_to(10, Some(&dir));
+
+        let out = first.output.as_str().unwrap().to_string();
+        let path = spilled_path(&out);
+        assert!(
+            out.starts_with(&format!(
+                "[truncated: tool output was 100 chars; showing the first 5 and last 5. Full output: {} (read it with fs_read offset/limit or fs_grep)]\n",
+                path.display()
+            )),
+            "{out}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(path.parent(), Some(dir.as_path()));
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("{}.txt", sha256_hex(text.as_bytes()))
+        );
+        assert_eq!(spilled_path(second.output.as_str().unwrap()), path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spill_file_is_owner_only() {
+        let dir = spill_test_dir("tool-output-mode");
+        let result = ToolResult::new(call("t", Some("id-1")), json!("x".repeat(20)))
+            .truncate_to(4, Some(&dir));
+
+        let path = spilled_path(result.output.as_str().unwrap());
+        assert!(path.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_omits_path_when_the_spill_fails() {
+        let dir = spill_test_dir("tool-output-blocked");
+        fs::create_dir_all(&dir).unwrap();
+        let blocker = dir.join("not-a-dir");
+        fs::write(&blocker, "").unwrap();
+
+        let result = ToolResult::new(call("t", Some("id-1")), json!("x".repeat(20)))
+            .truncate_to(4, Some(&blocker.join("tool-output")));
+
+        let out = result.output.as_str().unwrap();
+        assert!(
+            out.starts_with(
+                "[truncated: tool output was 20 chars; showing the first 2 and last 2.]\n"
+            ),
+            "{out}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncation_omits_path_without_a_file_read_tool() {
+        let app = AppState {
+            config: Arc::new(AppConfig {
+                max_tool_result_chars: Some(50),
+                ..Default::default()
+            }),
+            ..AppState::test_default()
+        };
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.declared_function_names.insert("execute_command".into());
         let calls = vec![ToolCall::new(
             "unknown_tool".into(),
             json!({"padding": "x".repeat(200)}),
@@ -9264,58 +9928,144 @@ mod tests {
 
         let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
 
-        assert!(results[0].output["tool_call_error"].is_string());
-        assert!(!results[0].output.to_string().contains("[truncated"));
-    }
-
-    /// When the char cap lands inside a multi-byte UTF-8 character of the
-    /// serialized output, the cut is floored to the previous char boundary
-    /// so the output actually shrinks.
-    #[test]
-    fn truncate_if_needed_floors_cut_to_char_boundary() {
-        let serialized = json!("aé").to_string();
-        let result = ToolResult::new(call("t", Some("id-1")), json!("aé"));
-
-        let truncated = result.truncate_if_needed(3);
-
-        let out = truncated.output.as_str().unwrap();
-        assert_eq!(out, "[truncated: tool output exceeded 3 chars]\n\"a");
-        assert!(out.len() < "[truncated: tool output exceeded 3 chars]\n".len() + serialized.len());
+        let out = results[0].output.as_str().unwrap();
+        assert!(out.starts_with("[truncated: tool output was "), "{out}");
+        assert!(!out.contains("Full output"), "{out}");
     }
 
     #[test]
-    fn truncate_if_needed_cap_on_char_boundary_truncates_normally() {
-        let result = ToolResult::new(call("t", Some("id-1")), json!("aé"));
+    fn spill_readers_are_the_declared_file_read_tools_outside_built_in_agents() {
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        assert!(spill_readers(&ctx).is_empty());
 
-        let truncated = result.truncate_if_needed(2);
-
-        assert_eq!(
-            truncated.output.as_str().unwrap(),
-            "[truncated: tool output exceeded 2 chars]\n\"a"
-        );
-    }
-
-    #[test]
-    fn truncate_if_needed_cap_zero_yields_marker_and_empty_prefix() {
-        let result = ToolResult::new(call("t", Some("id-1")), json!("aé"));
-
-        let truncated = result.truncate_if_needed(0);
-
-        assert_eq!(
-            truncated.output.as_str().unwrap(),
-            "[truncated: tool output exceeded 0 chars]\n"
-        );
-    }
-
-    #[test]
-    fn truncate_if_needed_cap_at_or_above_length_leaves_output_unchanged() {
-        for cap in [5, 100] {
-            let result = ToolResult::new(call("t", Some("id-1")), json!("aé"));
-
-            let truncated = result.truncate_if_needed(cap);
-
-            assert_eq!(truncated.output, json!("aé"));
+        for tool in FILE_READ_TOOLS {
+            ctx.declared_function_names = HashSet::from([tool.to_string()]);
+            assert_eq!(spill_readers(&ctx), [tool]);
         }
+        ctx.declared_function_names = HashSet::from(["fs_grep".into(), "fs_read".into()]);
+        assert_eq!(spill_readers(&ctx), ["fs_read", "fs_grep"]);
+
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: crate::config::RESERVED_AGENT_NAMES[0].into(),
+            ..Default::default()
+        }));
+        assert!(spill_readers(&ctx).is_empty());
+    }
+
+    #[test]
+    fn spill_hint_names_only_the_given_readers() {
+        let dir = spill_test_dir("tool-output-readers");
+        let text = "x".repeat(20);
+        let truncate = |readers: &[&str]| {
+            ToolResult::new(call("t", Some("id-1")), json!(text))
+                .truncate_with_spill(4, &dir, readers)
+                .output
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let cat_only = truncate(&["fs_cat"]);
+        assert!(cat_only.contains(" (read it with fs_cat)]"), "{cat_only}");
+        let all = truncate(&FILE_READ_TOOLS);
+        assert!(
+            all.contains(" (read it with fs_read offset/limit, fs_cat or fs_grep)]"),
+            "{all}"
+        );
+        let none = truncate(&[]);
+        assert!(!none.contains("Full output"), "{none}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn ctx_with_caps(app: AppConfig, agent: Option<AgentConfig>) -> RequestContext {
+        let app = AppState {
+            config: Arc::new(app),
+            ..AppState::test_default()
+        };
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.agent = agent.map(Agent::test_new);
+        ctx
+    }
+
+    #[test]
+    fn per_tool_cap_overrides_blanket_cap() {
+        let ctx = ctx_with_caps(
+            AppConfig {
+                max_tool_result_chars: Some(100),
+                max_tool_result_chars_by_tool: IndexMap::from([
+                    ("fs_read".to_string(), 500),
+                    ("web_fetch".to_string(), 0),
+                ]),
+                ..Default::default()
+            },
+            Some(AgentConfig {
+                max_tool_result_chars: Some(200),
+                ..Default::default()
+            }),
+        );
+
+        assert_eq!(result_cap(&ctx, "fs_read"), Some(500));
+        assert_eq!(result_cap(&ctx, "web_fetch"), None);
+        assert_eq!(result_cap(&ctx, "other"), Some(200));
+    }
+
+    #[test]
+    fn agent_per_tool_cap_overrides_global_per_tool_cap() {
+        let ctx = ctx_with_caps(
+            AppConfig {
+                max_tool_result_chars_by_tool: IndexMap::from([
+                    ("fs_read".to_string(), 500),
+                    ("fs_grep".to_string(), 600),
+                ]),
+                ..Default::default()
+            },
+            Some(AgentConfig {
+                max_tool_result_chars_by_tool: Some(IndexMap::from([("fs_read".to_string(), 50)])),
+                ..Default::default()
+            }),
+        );
+
+        assert_eq!(result_cap(&ctx, "fs_read"), Some(50));
+        assert_eq!(result_cap(&ctx, "fs_grep"), Some(600));
+        assert_eq!(
+            result_cap(&ctx, "other"),
+            Some(DEFAULT_MAX_TOOL_RESULT_CHARS)
+        );
+    }
+
+    #[test]
+    fn skill_load_result_is_exempt_from_every_cap() {
+        let ctx = ctx_with_caps(
+            AppConfig {
+                max_tool_result_chars: Some(10),
+                max_tool_result_chars_by_tool: IndexMap::from([("skill__load".to_string(), 10)]),
+                ..Default::default()
+            },
+            Some(AgentConfig {
+                max_tool_result_chars: Some(10),
+                max_tool_result_chars_by_tool: Some(IndexMap::from([(
+                    "skill__load".to_string(),
+                    10,
+                )])),
+                ..Default::default()
+            }),
+        );
+        let skill = json!({"name": "big", "instructions": "s".repeat(43 * 1024)});
+        let results = vec![
+            ToolResult::new(call("skill__load", Some("id-1")), skill.clone()),
+            ToolResult::new(call("other", Some("id-2")), skill.clone()),
+        ];
+
+        let capped = cap_tool_results(&ctx, results);
+
+        assert_eq!(capped[0].output, skill);
+        assert!(
+            capped[1]
+                .output
+                .as_str()
+                .unwrap()
+                .starts_with("[truncated: ")
+        );
     }
 
     fn attachment(source: &str, data: &str) -> ImageAttachment {
@@ -9359,19 +10109,19 @@ mod tests {
     }
 
     #[test]
-    fn truncate_if_needed_keeps_attachments() {
+    fn truncation_keeps_attachments() {
         let attachments = vec![attachment("/tmp/a.png", &"A".repeat(1_000))];
         let result = ToolResult::new(call("t", Some("id-1")), json!("a long output"))
             .with_attachments(attachments.clone());
 
-        let truncated = result.truncate_if_needed(3);
+        let truncated = result.truncate_to(3, None);
 
         assert!(
             truncated
                 .output
                 .as_str()
                 .unwrap()
-                .starts_with("[truncated: tool output exceeded 3 chars]")
+                .starts_with("[truncated: tool output was 13 chars;")
         );
         assert_eq!(truncated.attachments, attachments);
     }
@@ -9466,8 +10216,9 @@ mod tests {
         assert_eq!(
             result.user_turn_text().unwrap(),
             "[The user sent you this message while you were working. Reply to it in text now, \
-             before any other tool call. Write the reply as response text; your thinking is not \
-             shown to the user. Replying does not end your turn: write the reply, then keep \
+             before any other tool call. Write the reply as its own text block before the next \
+             tool call; your thinking is not shown to the user, so a reply written in thinking \
+             never reaches them. Replying does not end your turn: write the reply, then keep \
              working in the same response.]\nsee [Image #1]\nand stop"
         );
     }
@@ -9481,7 +10232,8 @@ mod tests {
             result.user_turn_text().unwrap(),
             "[The user sent you these 2 messages while you were working, oldest first. \
              Reply to them in text now, before any other tool call. Write the reply as \
-             response text; your thinking is not shown to the user. Replying does not end \
+             its own text block before the next tool call; your thinking is not shown to the \
+             user, so a reply written in thinking never reaches them. Replying does not end \
              your turn: write the reply, then keep working in the same response.]\n\
              Message 1:\nfirst\n\nMessage 2:\nsecond [Image #2]"
         );

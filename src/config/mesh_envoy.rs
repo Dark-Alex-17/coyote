@@ -7720,6 +7720,7 @@ mod tests {
                     Some("c1".into()),
                 )],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
                 refusal: None,
             },

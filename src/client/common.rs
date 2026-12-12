@@ -5,10 +5,11 @@ use super::structured_output::{SchemaDialect, StructuredOutputSpec};
 use crate::config::{RenderMode, RunCallOutcome, paths};
 use crate::events::{Event, NoticeKind, Origin, bus};
 use crate::hooks::{self, HookEvent};
+use crate::prompt::{self, Prompter};
 use crate::turn::{BusyGuard, emit_assistant_text, emit_notice};
 use crate::{
     config::{AppConfig, Input, RequestContext},
-    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls},
+    function::{FunctionDeclaration, ToolCall, ToolResult, eval_tool_calls, loop_guard_exempt},
     render::render_stream,
     utils::*,
 };
@@ -17,13 +18,11 @@ use crate::vault::Vault;
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
 use indexmap::IndexMap;
-use inquire::{
-    MultiSelect, Select, Text, list_option::ListOption, required, validator::Validation,
-};
 use parking_lot::Mutex;
 use reqwest::{Client as ReqwestClient, RequestBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::time::{Duration, Instant};
@@ -171,7 +170,7 @@ pub trait Client: Sync + Send {
 
     /// Same retry-once-on-401 semantics as [`Self::chat_completions`]
     /// (gemini OAuth embeddings route here).
-    async fn embeddings(&self, data: &EmbeddingsData) -> Result<Vec<Vec<f32>>> {
+    async fn embeddings(&self, data: &EmbeddingsData) -> Result<EmbeddingsResponse> {
         let client = self.build_client()?;
         let err = match self.embeddings_inner(&client, data).await {
             Ok(output) => return Ok(output),
@@ -192,7 +191,7 @@ pub trait Client: Sync + Send {
         ret.context("Failed to call embeddings api")
     }
 
-    async fn rerank(&self, data: &RerankData) -> Result<RerankOutput> {
+    async fn rerank(&self, data: &RerankData) -> Result<RerankResponse> {
         let client = self.build_client()?;
         self.rerank_inner(&client, data)
             .await
@@ -216,7 +215,7 @@ pub trait Client: Sync + Send {
         &self,
         _client: &ReqwestClient,
         _data: &EmbeddingsData,
-    ) -> Result<EmbeddingsOutput> {
+    ) -> Result<EmbeddingsResponse> {
         bail!("The client doesn't support embeddings api")
     }
 
@@ -224,7 +223,7 @@ pub trait Client: Sync + Send {
         &self,
         _client: &ReqwestClient,
         _data: &RerankData,
-    ) -> Result<RerankOutput> {
+    ) -> Result<RerankResponse> {
         bail!("The client doesn't support rerank api")
     }
 
@@ -418,6 +417,13 @@ pub struct ChatCompletionsData {
     /// and the client has a native dialect: Some means this client writes it
     /// into the body. See `Client::completion_data`.
     pub structured_output: Option<StructuredOutputSpec>,
+    /// Asks the Anthropic clients for a cache breakpoint on the first block of
+    /// the first user message, which then holds a prefix shared across calls.
+    pub cache_leading_user_block: bool,
+    /// The two moving history breakpoints omit `ttl` (provider default 5m)
+    /// while the stable ones keep `prompt_cache_ttl`. Only the Anthropic
+    /// format clients read it.
+    pub history_uses_default_ttl: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -425,6 +431,10 @@ pub struct ChatCompletionsOutput {
     pub text: String,
     pub tool_calls: Vec<ToolCall>,
     pub thinking: Vec<ThinkingBlock>,
+    /// Reasoning the provider returned with no block to replay (Gemini
+    /// thought parts, Cohere thinking content). Shown only; never stored
+    /// in history or sent back.
+    pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
     /// Set when the provider stopped on a refusal after writing some of the reply. The
     /// text is still returned as the answer; the non-streaming callers raise the
@@ -519,6 +529,8 @@ impl TokenUsage {
     /// than a silent undercount. Unlike [`Self::cost_usd`], a zero total is a
     /// known cost. Cache writes are priced per TTL: 5m at the catalog's
     /// cache-write price, 1h at a multiple of the input price.
+    /// A long-context tier, chosen by [`Self::total_prompt_tokens`], reprices
+    /// every bucket (see [`Model::prices_for`]).
     pub fn billed_cost_usd(&self, model: &Model) -> Option<f64> {
         fn term(tokens: Option<u64>, price: Option<f64>) -> Option<f64> {
             match tokens.unwrap_or(0) {
@@ -526,16 +538,17 @@ impl TokenUsage {
                 tokens => Some(tokens as f64 * price? / 1_000_000.0),
             }
         }
-        let write_1h_price = model
-            .input_price()
+        let prices = model.prices_for(self.total_prompt_tokens());
+        let write_1h_price = prices
+            .input
             .map(|price| price * CACHE_WRITE_1H_INPUT_PRICE_MULTIPLIER);
         Some(
-            term(self.input_tokens, model.input_price())?
-                + term(self.output_tokens, model.output_price())?
-                + term(self.cache_read_input_tokens, model.cache_read_price())?
+            term(self.input_tokens, prices.input)?
+                + term(self.output_tokens, prices.output)?
+                + term(self.cache_read_input_tokens, prices.cache_read)?
                 + term(
                     Some(self.cache_creation_5m_input_tokens()),
-                    model.cache_write_price(),
+                    prices.cache_write,
                 )?
                 + term(self.cache_creation_1h_input_tokens, write_1h_price)?,
         )
@@ -596,9 +609,29 @@ impl EmbeddingsData {
     pub fn new(texts: Vec<String>, query: bool) -> Self {
         Self { texts, query }
     }
+
+    /// chars/4 estimate of the input tokens, for providers that report none.
+    pub fn estimated_usage(&self) -> TokenUsage {
+        let input: usize = self
+            .texts
+            .iter()
+            .map(|text| estimate_token_length(text))
+            .sum();
+        TokenUsage {
+            input_tokens: Some(input as u64),
+            ..Default::default()
+        }
+    }
 }
 
 pub type EmbeddingsOutput = Vec<Vec<f32>>;
+
+#[derive(Debug, Default)]
+pub struct EmbeddingsResponse {
+    pub vectors: EmbeddingsOutput,
+    /// `None` when the provider reports no usage.
+    pub usage: Option<TokenUsage>,
+}
 
 #[derive(Debug)]
 pub struct RerankData {
@@ -615,9 +648,31 @@ impl RerankData {
             top_n,
         }
     }
+
+    /// chars/4 estimate of the input tokens, for providers that report none.
+    /// The query is counted once per document, as rerank providers bill it.
+    pub fn estimated_usage(&self) -> TokenUsage {
+        let query = estimate_token_length(&self.query) * self.documents.len();
+        let documents: usize = self
+            .documents
+            .iter()
+            .map(|doc| estimate_token_length(doc))
+            .sum();
+        TokenUsage {
+            input_tokens: Some((query + documents) as u64),
+            ..Default::default()
+        }
+    }
 }
 
 pub type RerankOutput = Vec<RerankResult>;
+
+#[derive(Debug, Default)]
+pub struct RerankResponse {
+    pub results: RerankOutput,
+    /// `None` when the provider reports no usage.
+    pub usage: Option<TokenUsage>,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct RerankResult {
@@ -626,41 +681,147 @@ pub struct RerankResult {
 
 pub type PromptAction<'a> = (&'a str, &'a str, Option<&'a str>, bool);
 
+/// Says why a typed client name is refused, or `None` to accept it.
+pub type NameCheck<'a> = &'a (dyn Fn(&str) -> Option<String> + Sync);
+
+/// The human chose to go back and pick another client name rather than
+/// reuse a vault secret the name already maps to.
+#[derive(Debug)]
+pub(crate) struct ChooseAnotherName;
+
+impl std::fmt::Display for ChooseAnotherName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Choose a different client name")
+    }
+}
+
+impl std::error::Error for ChooseAnotherName {}
+
+/// The keys among `keys` that already exist in the vault and that the human
+/// agreed to reuse. Checked before any value is asked or written, since
+/// backends disagree on duplicates: some error, others overwrite silently.
+/// Reuse is the only offer unless the caller asked for the client name, in
+/// which case going back to that question surfaces as [`ChooseAnotherName`].
+pub(crate) fn reuse_existing_secrets(
+    vault: &Vault,
+    keys: &[String],
+    name_asked: bool,
+    prompter: &dyn Prompter,
+) -> Result<HashSet<String>> {
+    if keys.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let existing: HashSet<String> = vault.list_secrets(false)?.into_iter().collect();
+    reuse_listed_secrets(&existing, keys, name_asked, prompter)
+}
+
+fn reuse_listed_secrets(
+    existing: &HashSet<String>,
+    keys: &[String],
+    name_asked: bool,
+    prompter: &dyn Prompter,
+) -> Result<HashSet<String>> {
+    let mut reused = HashSet::new();
+    for key in keys.iter().filter(|key| existing.contains(*key)) {
+        let reuse = format!("Reuse the existing secret {key}");
+        let mut options = vec![reuse.clone()];
+        if name_asked {
+            options.push(ChooseAnotherName.to_string());
+        }
+        let question = format!("The vault already holds a secret named {key}:");
+        if prompt::select_closed(prompter, &question, options)? != reuse {
+            return Err(ChooseAnotherName.into());
+        }
+        reused.insert(key.clone());
+    }
+    Ok(reused)
+}
+
+pub(crate) fn validate_client_name(name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("Client name cannot be empty");
+    }
+
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        bail!("Invalid client name '{name}': only letters, digits, '-', and '_' are allowed");
+    }
+
+    Ok(())
+}
+
+/// `name` is the client name the caller asked for; `None` names the client
+/// after its type and offers no way back to a name question.
 pub async fn create_config(
     prompts: &[PromptAction<'static>],
     client: &str,
+    name: Option<&str>,
     vault: &Vault,
-    prompter: &dyn crate::prompt::Prompter,
+    prompter: &dyn Prompter,
 ) -> Result<(String, Value)> {
+    let name_asked = name.is_some();
+    let name = name.unwrap_or(client);
     let mut config = json!({
         "type": client,
     });
-    for (key, desc, help_message, is_secret) in prompts {
-        let env_name = format!("{client}-{key}")
+    if name != client {
+        config["name"] = name.into();
+    }
+    let env_name = |key: &str| {
+        format!("{name}-{key}")
             .to_ascii_uppercase()
-            .replace("_", "-");
+            .replace("_", "-")
+    };
+    let secret_keys: Vec<String> = prompts
+        .iter()
+        .filter(|(_, _, _, is_secret)| *is_secret)
+        .map(|(key, ..)| env_name(key))
+        .collect();
+    let reused = reuse_existing_secrets(vault, &secret_keys, name_asked, prompter)?;
+    for (key, desc, help_message, is_secret) in prompts {
+        let env_name = env_name(key);
         let required = std::env::var(&env_name).is_err();
         let value = if !is_secret {
-            prompt_input_string(desc, required, *help_message)?
+            prompt_input_string(prompter, desc, required, *help_message)?
         } else {
-            vault.add_secret(&env_name, prompter)?;
+            if !reused.contains(&env_name) {
+                vault.add_secret(&env_name, prompter)?;
+            }
             format!("{{{{{}}}}}", env_name)
         };
         if !value.is_empty() {
             config[key] = value.into();
         }
     }
-    let model = set_client_models_config(&mut config, client).await?;
+    let model = set_client_models_config(&mut config, client, name, None, prompter).await?;
     let clients = json!(vec![config]);
     Ok((model, clients))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
+/// `client` is the provider key picked from the client list. `name`, when
+/// the caller asked for it, replaces the generic provider's name question.
+/// `name_check` returns why the generic provider's typed name is refused,
+/// so it is asked again before anything reaches the vault.
 pub async fn create_openai_compatible_client_config(
     client: &str,
+    name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+) -> Result<Option<(String, Value)>> {
+    openai_compatible_client_config_with(client, name, name_check, vault, prompter, fetch_models)
+        .await
+}
+
+async fn openai_compatible_client_config_with(
+    client: &str,
+    name: Option<&str>,
+    name_check: Option<NameCheck<'_>>,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+    fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
 ) -> Result<Option<(String, Value)>> {
     let api_base = OPENAI_COMPATIBLE_PROVIDERS
         .into_iter()
@@ -668,20 +829,30 @@ pub async fn create_openai_compatible_client_config(
         .map(|(_, api_base)| api_base)
         .unwrap_or("http(s)://{API_ADDR}/v1");
 
-    let name = if client == OpenAICompatibleClient::NAME {
-        let value = prompt_input_string("Provider Name", true, None)?;
-        value.replace(' ', "-")
-    } else {
-        client.to_string()
+    // A caller that vets the typed name is one that can ask for it again.
+    let name_asked = name.is_some() || name_check.is_some();
+    let name = match name {
+        Some(name) => name.to_string(),
+        None if client == OpenAICompatibleClient::NAME => {
+            prompt_provider_name(prompter, name_check)?
+        }
+        None => client.to_string(),
     };
 
     let mut config = json!({
         "type": OpenAICompatibleClient::NAME,
-        "name": &name,
     });
+    if name != OpenAICompatibleClient::NAME {
+        config["name"] = name.as_str().into();
+    }
 
     let api_base = if api_base.contains('{') {
-        prompt_input_string("API Base", true, Some(&format!("e.g. {api_base}")))?
+        prompt_input_string(
+            prompter,
+            "API Base",
+            true,
+            Some(&format!("e.g. {api_base}")),
+        )?
     } else {
         api_base.to_string()
     };
@@ -692,24 +863,100 @@ pub async fn create_openai_compatible_client_config(
         .any(|p| p.provider == client && p.oauth.is_some());
 
     let use_oauth = if has_bundled_oauth {
-        let choice = Select::new("Authentication method:", vec!["API Key", "OAuth"]).prompt()?;
+        let choice = prompt::select_closed(
+            prompter,
+            "Authentication method:",
+            vec!["API Key".to_string(), "OAuth".to_string()],
+        )?;
         choice == "OAuth"
     } else {
         false
     };
 
+    let mut api_key = None;
     if use_oauth {
         config["auth"] = "oauth".into();
     } else {
-        let api_key = prompt_input_string("API Key", false, None)?;
-        if !api_key.is_empty() {
-            config["api_key"] = api_key.into();
+        let key_name = api_key_name(&name);
+        let placeholder = format!("{{{{{key_name}}}}}");
+        // The key is optional, so a vault that cannot list (sandbox, remote
+        // backend down) must not stop setup of a keyless server. A typed key
+        // is refused instead, since storing it could overwrite a secret the
+        // listing would have offered for reuse.
+        let listing = vault.list_secrets(false);
+        let reused = match &listing {
+            Ok(names) => {
+                let existing: HashSet<String> = names.iter().cloned().collect();
+                reuse_listed_secrets(
+                    &existing,
+                    std::slice::from_ref(&key_name),
+                    name_asked,
+                    prompter,
+                )?
+            }
+            Err(_) => HashSet::new(),
+        };
+        if reused.contains(&key_name) {
+            api_key = Some(vault.get_secret(&key_name, false)?);
+            config["api_key"] = placeholder.into();
+        } else {
+            let value = prompt::password(prompter, "API Key (optional):")?;
+            if !value.is_empty() {
+                listing.with_context(|| {
+                    format!(
+                        "{key_name} was not stored: the vault could not be checked for an existing secret"
+                    )
+                })?;
+                vault.set_secret_value(&key_name, &value)?;
+                config["api_key"] = placeholder.into();
+                api_key = Some(value);
+            }
         }
     }
 
-    let model = set_client_models_config(&mut config, &name).await?;
+    let model = set_client_models_config_with(
+        &mut config,
+        client,
+        &name,
+        api_key.as_deref(),
+        prompter,
+        fetcher,
+    )
+    .await?;
     let clients = json!(vec![config]);
     Ok(Some((model, clients)))
+}
+
+/// The name a client's API key goes by, both as the vault secret and as the
+/// environment variable read in its place.
+pub(crate) fn api_key_name(name: &str) -> String {
+    format!("{name}_API_KEY")
+        .to_ascii_uppercase()
+        .replace('-', "_")
+}
+
+/// The generic provider's name: spaces become '-', and anything else
+/// outside `[A-Za-z0-9_-]`, or refused by `name_check`, is asked again.
+/// Surrounding whitespace is dropped first.
+fn prompt_provider_name(
+    prompter: &dyn Prompter,
+    name_check: Option<NameCheck<'_>>,
+) -> Result<String> {
+    let label = "Provider Name (required):";
+    let mut question = label.to_string();
+    loop {
+        let name = prompt::required_input(prompter, &question, None, None)?
+            .trim()
+            .replace(' ', "-");
+        let refusal = match validate_client_name(&name) {
+            Ok(()) => name_check.and_then(|check| check(&name)),
+            Err(err) => Some(err.to_string()),
+        };
+        match refusal {
+            None => return Ok(name),
+            Some(reason) => question = prompt::reask(&format!("{reason}."), label),
+        }
+    }
 }
 
 fn llm_request_extras(client: &dyn Client) -> Vec<(&'static str, String)> {
@@ -760,6 +1007,35 @@ fn succeeded_call<'a>(usage: Option<&'a TokenUsage>, model: &Model) -> RunCallOu
     }
 }
 
+/// A streamed call's usage, with estimates for what the provider did not
+/// report. A stream that delivered content or ran to completion was billed;
+/// one aborted or failed before any content is charged only what the
+/// provider reported. A stream cut short keeps no reported output count
+/// below what it streamed: Claude reports a provisional output count in
+/// `message_start` that only `message_delta` finalises.
+fn streamed_usage(
+    mut usage: Option<TokenUsage>,
+    has_content: bool,
+    completed: bool,
+    output_estimate: u64,
+    prompt_tokens: impl FnOnce() -> u64,
+) -> (Option<TokenUsage>, UsageEstimate) {
+    if !completed
+        && let Some(usage) = usage.as_mut()
+        && usage
+            .output_tokens
+            .is_some_and(|output| output < output_estimate)
+    {
+        usage.output_tokens = None;
+    }
+    fill_missing_usage(
+        usage,
+        has_content || completed,
+        prompt_tokens,
+        output_estimate,
+    )
+}
+
 pub async fn call_chat_completions(
     input: &Input,
     print: bool,
@@ -802,27 +1078,42 @@ pub async fn call_chat_completions(
                 &llm_completed_extras(client, request_started_at),
                 None,
             );
+            let output_estimate = estimate_reply_output_tokens(&ret);
             let ChatCompletionsOutput {
                 mut text,
                 tool_calls,
                 thinking,
+                display_thinking,
                 usage,
                 refusal,
             } = ret;
+            let (usage, estimate) = fill_missing_usage(
+                usage,
+                true,
+                || input.estimate_prompt_tokens(client.model()),
+                output_estimate,
+            );
             ctx.record_run_call(succeeded_call(usage.as_ref(), client.model()));
             // The non-streaming transport only learns of thinking after the
             // fact; the back-to-back pair, published ahead of the text, keeps
             // bus consumers consistent with what a streamed reply would have
             // published. OpenAI-compatible replies fold `reasoning_content`
             // into the text as a `<think>` span and leave `thinking` empty.
-            let carried_thinking = !thinking.is_empty() || text.trim_start().starts_with("<think>");
+            let carried_thinking = !thinking.is_empty()
+                || !display_thinking.is_empty()
+                || text.trim_start().starts_with("<think>");
             if carried_thinking && ctx.render_mode != RenderMode::Silent {
+                let origin = Origin::from(&*ctx);
                 bus().publish(Event::ThinkingStarted {
-                    origin: Origin::from(&*ctx),
+                    origin: origin.clone(),
                 });
-                bus().publish(Event::ThinkingStopped {
-                    origin: Origin::from(&*ctx),
-                });
+                for block in &thinking {
+                    publish_thinking_text(block, &origin);
+                }
+                for text in &display_thinking {
+                    publish_display_thinking(text, &origin);
+                }
+                bus().publish(Event::ThinkingStopped { origin });
             }
             if !text.is_empty() {
                 if extract_code {
@@ -832,7 +1123,7 @@ pub async fn call_chat_completions(
                     emit_assistant_text(ui.as_ref(), &ctx.app.config, &text, Origin::from(&*ctx))?;
                 }
             }
-            ctx.record_token_usage(usage, client.model());
+            ctx.record_token_usage_estimated(usage, client.model(), estimate);
             if refusal.is_some() {
                 ctx.note_refusal_after_output();
             }
@@ -934,18 +1225,27 @@ pub async fn call_chat_completions_streaming_to(
 
     let aborted_ctrlc = handler.abort().aborted_ctrlc();
     let aborted_ctrld = handler.abort().aborted_ctrld();
+    let output_estimate = handler.output_token_estimate();
+    let has_content = handler.has_received_content();
 
     // Record usage before any early return: the provider bills an interrupted
     // call's input tokens (reported in message_start), so abort and error
     // paths must still count toward the session totals.
     let (text, tool_calls, thinking, usage) = handler.take();
+    let (usage, estimate) = streamed_usage(
+        usage,
+        has_content,
+        send_ret.is_ok() && !aborted_ctrlc && !aborted_ctrld,
+        output_estimate,
+        || input.estimate_prompt_tokens(client.model()),
+    );
     let succeeded = !aborted_ctrld && !aborted_ctrlc && render_ret.is_ok() && send_ret.is_ok();
     ctx.record_run_call(if succeeded {
         succeeded_call(usage.as_ref(), client.model())
     } else {
         RunCallOutcome::Failed
     });
-    ctx.record_token_usage(usage, client.model());
+    ctx.record_token_usage_estimated(usage, client.model(), estimate);
 
     if aborted_ctrld {
         hooks::fire(
@@ -1083,20 +1383,28 @@ pub async fn call_chat_completions_streaming_quiet(
                 bail!("Aborted.")
             }
         };
+        let output_estimate = estimate_reply_output_tokens(&output);
         let ChatCompletionsOutput {
             text,
             tool_calls,
             thinking,
+            display_thinking: _,
             usage,
             refusal,
         } = output;
+        let (usage, estimate) = fill_missing_usage(
+            usage,
+            true,
+            || input.estimate_prompt_tokens(client.model()),
+            output_estimate,
+        );
         let aborted = abort_signal.aborted();
         ctx.record_run_call(if aborted {
             RunCallOutcome::Failed
         } else {
             succeeded_call(usage.as_ref(), client.model())
         });
-        ctx.record_token_usage(usage, client.model());
+        ctx.record_token_usage_estimated(usage, client.model(), estimate);
         if refusal.is_some() {
             ctx.note_refusal_after_output();
         }
@@ -1127,14 +1435,23 @@ pub async fn call_chat_completions_streaming_quiet(
 
     let send_ret = client.chat_completions_streaming(input, &mut handler).await;
 
+    let output_estimate = handler.output_token_estimate();
+    let has_content = handler.has_received_content();
     let (text, tool_calls, thinking, usage) = handler.take();
     let aborted = abort_signal.aborted();
+    let (usage, estimate) = streamed_usage(
+        usage,
+        has_content,
+        send_ret.is_ok() && !aborted,
+        output_estimate,
+        || input.estimate_prompt_tokens(client.model()),
+    );
     ctx.record_run_call(if aborted || send_ret.is_err() {
         RunCallOutcome::Failed
     } else {
         succeeded_call(usage.as_ref(), client.model())
     });
-    ctx.record_token_usage(usage, client.model());
+    ctx.record_token_usage_estimated(usage, client.model(), estimate);
 
     if aborted {
         hooks::fire(
@@ -1176,9 +1493,11 @@ async fn finish_completion(
     if let Some(first) = tool_results.first_mut() {
         first.thinking = thinking;
     }
-    tool_results
-        .iter()
-        .for_each(|res| ctx.tool_scope.tool_tracker.record_call(res.call.clone()));
+    for res in &tool_results {
+        if !loop_guard_exempt(ctx, &res.call.name) {
+            ctx.tool_scope.tool_tracker.record_call(res.call.clone());
+        }
+    }
     Ok((text, tool_results))
 }
 
@@ -1186,7 +1505,7 @@ pub fn noop_prepare_rerank<T>(_client: &T, _data: &RerankData) -> Result<Request
     bail!("The client doesn't support rerank api")
 }
 
-pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<RerankOutput> {
+pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<RerankResponse> {
     bail!("The client doesn't support rerank api")
 }
 
@@ -1194,6 +1513,8 @@ pub async fn noop_rerank(_builder: RequestBuilder, _model: &Model) -> Result<Rer
 pub struct ApiStatusError {
     pub status: u16,
     pub message: String,
+    /// The response's `Retry-After`, when it sent a parseable one.
+    pub retry_after: Option<Duration>,
 }
 
 impl std::fmt::Display for ApiStatusError {
@@ -1203,6 +1524,34 @@ impl std::fmt::Display for ApiStatusError {
 }
 
 impl std::error::Error for ApiStatusError {}
+
+/// `Retry-After` as delta-seconds or an HTTP-date. A date already past
+/// reads as zero.
+pub(crate) fn retry_after_from(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let wait = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    Some(wait.to_std().unwrap_or(Duration::ZERO))
+}
+
+/// Attaches `retry_after` to the [`ApiStatusError`] at the root of `err`;
+/// any other error comes back unchanged.
+pub(crate) fn with_retry_after(
+    mut err: anyhow::Error,
+    retry_after: Option<Duration>,
+) -> anyhow::Error {
+    if let Some(api) = err.downcast_mut::<ApiStatusError>() {
+        api.retry_after = retry_after;
+    }
+    err
+}
 
 /// The model's provider refused the request. Claude reports this
 /// as `stop_reason: refusal`; Bedrock Converse as `stopReason:
@@ -1234,6 +1583,22 @@ impl std::fmt::Display for ProviderRefusal {
 }
 
 impl std::error::Error for ProviderRefusal {}
+
+/// An agent node's attempt outlived the node's `timeout`. A retry would
+/// get the same budget for the same work, so it is not worth repeating.
+#[derive(Debug, Clone)]
+pub struct NodeWallClockTimeout {
+    pub name: String,
+    pub secs: u64,
+}
+
+impl std::fmt::Display for NodeWallClockTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Agent '{}' timed out after {}s", self.name, self.secs)
+    }
+}
+
+impl std::error::Error for NodeWallClockTimeout {}
 
 pub fn refusal_category_label(category: Option<&str>) -> &str {
     category.unwrap_or("no category given")
@@ -1280,12 +1645,28 @@ fn should_retry_auth(err: &anyhow::Error, client_name: &str) -> bool {
     distrust_access_token(client_name, &token)
 }
 
+/// [`catch_error`] that also carries the response's `Retry-After` on the
+/// resulting [`ApiStatusError`]. Take `headers` before reading the body.
+pub(crate) fn catch_error_with_headers(
+    data: &Value,
+    status: u16,
+    headers: &reqwest::header::HeaderMap,
+) -> Result<()> {
+    catch_error(data, status).map_err(|e| with_retry_after(e, retry_after_from(headers)))
+}
+
 pub fn catch_error(data: &Value, status: u16) -> Result<()> {
     if (200..300).contains(&status) {
         return Ok(());
     }
     debug!("Invalid response, status: {status}, data: {data}");
-    let api_error = |message: String| anyhow::Error::new(ApiStatusError { status, message });
+    let api_error = |message: String| {
+        anyhow::Error::new(ApiStatusError {
+            status,
+            message,
+            retry_after: None,
+        })
+    };
     if let Some(error) = data["error"].as_object() {
         if let (Some(typ), Some(message)) = (
             json_str_from_map(error, "type"),
@@ -1355,6 +1736,45 @@ mod catch_error_tests {
         assert_eq!(line, "503 the model is overloaded");
     }
 
+    fn retry_after_headers(value: &str) -> reqwest::header::HeaderMap {
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert(reqwest::header::RETRY_AFTER, value.parse().unwrap());
+        headers
+    }
+
+    #[test]
+    fn retry_after_reads_delta_seconds_and_http_dates() {
+        assert_eq!(
+            retry_after_from(&retry_after_headers("7")),
+            Some(Duration::from_secs(7))
+        );
+        let in_a_minute = (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc2822();
+        let wait = retry_after_from(&retry_after_headers(&in_a_minute)).unwrap();
+        assert!(
+            (Duration::from_secs(55)..=Duration::from_secs(60)).contains(&wait),
+            "{wait:?}"
+        );
+        assert_eq!(
+            retry_after_from(&retry_after_headers("Wed, 21 Oct 2015 07:28:00 GMT")),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(retry_after_from(&retry_after_headers("soon")), None);
+        assert_eq!(retry_after_from(&reqwest::header::HeaderMap::new()), None);
+    }
+
+    #[test]
+    fn with_retry_after_sets_it_on_a_status_error_only() {
+        let err = with_retry_after(
+            catch_error(&json!({"error": "slow down"}), 429).unwrap_err(),
+            Some(Duration::from_secs(3)),
+        );
+        let api = err.downcast_ref::<ApiStatusError>().unwrap();
+        assert_eq!(api.retry_after, Some(Duration::from_secs(3)));
+
+        let plain = with_retry_after(anyhow::anyhow!("boom"), Some(Duration::from_secs(3)));
+        assert_eq!(plain.to_string(), "boom");
+    }
+
     #[test]
     fn credentials_and_access_get_their_own_sentences() {
         assert_eq!(
@@ -1375,37 +1795,69 @@ pub fn json_str_from_map<'a>(
     map.get(field_name).and_then(|v| v.as_str())
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-pub async fn set_client_models_config(client_config: &mut Value, client: &str) -> Result<String> {
-    if let Some(provider) = ALL_PROVIDER_MODELS.iter().find(|v| v.provider == client) {
+/// Picks the client's models and returns the default model id. The catalog
+/// is looked up by `provider_key`, while ids are prefixed with `name`.
+/// `api_key` is the real key for listing an OpenAI-compatible server's
+/// models; the config only ever holds its vault placeholder.
+pub async fn set_client_models_config(
+    client_config: &mut Value,
+    provider_key: &str,
+    name: &str,
+    api_key: Option<&str>,
+    prompter: &dyn Prompter,
+) -> Result<String> {
+    set_client_models_config_with(
+        client_config,
+        provider_key,
+        name,
+        api_key,
+        prompter,
+        fetch_models,
+    )
+    .await
+}
+
+async fn set_client_models_config_with(
+    client_config: &mut Value,
+    provider_key: &str,
+    name: &str,
+    api_key: Option<&str>,
+    prompter: &dyn Prompter,
+    fetcher: impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>>,
+) -> Result<String> {
+    const MODELS_HELP: &str = "Separated by commas, e.g. llama3.3,qwen2.5";
+    if let Some(provider) = ALL_PROVIDER_MODELS
+        .iter()
+        .find(|v| v.provider == provider_key)
+    {
         let models: Vec<String> = provider
             .models
             .iter()
             .filter(|v| v.model_type == "chat")
             .map(|v| v.name.clone())
             .collect();
-        let model_name = select_model(models)?;
-        return Ok(format!("{client}:{model_name}"));
+        let model_name = select_model(prompter, models)?;
+        return Ok(format!("{name}:{model_name}"));
     }
     let mut model_names = vec![];
+    // The fetch failure goes into the next question's help rather than to
+    // stderr, so whichever prompter asks shows the reason beside it.
+    let mut models_help = MODELS_HELP.to_string();
     if let (Some(true), Some(api_base), api_key) = (
         client_config["type"]
             .as_str()
             .map(|v| v == OpenAICompatibleClient::NAME),
         client_config["api_base"].as_str(),
-        client_config["api_key"]
-            .as_str()
-            .map(|v| v.to_string())
-            .or_else(|| {
-                let env_name = format!("{client}_api_key").to_ascii_uppercase();
-                std::env::var(&env_name).ok()
-            }),
+        api_key.map(str::to_string).or_else(|| {
+            // At runtime `config_get_fn` reads `{NAME}_API_KEY` with '-' kept.
+            let runtime_name = format!("{name}_API_KEY").to_ascii_uppercase();
+            [api_key_name(name), runtime_name]
+                .into_iter()
+                .find_map(|var| std::env::var(var).ok())
+        }),
     ) {
         match abortable_run_with_spinner(
-            fetch_models(api_base, api_key.as_deref()),
+            fetcher(api_base, api_key.as_deref()),
             "Fetching models",
             create_abort_signal(),
             UserInterrupt::Owned,
@@ -1413,39 +1865,26 @@ pub async fn set_client_models_config(client_config: &mut Value, client: &str) -
         .await
         {
             Ok(fetched_models) => {
-                model_names = MultiSelect::new("LLMs to include (required):", fetched_models)
-                    .with_validator(|list: &[ListOption<&String>]| {
-                        if list.is_empty() {
-                            Ok(Validation::Invalid(
-                                "At least one item must be selected".into(),
-                            ))
-                        } else {
-                            Ok(Validation::Valid)
-                        }
-                    })
-                    .prompt()?;
+                model_names =
+                    prompt::checkbox(prompter, "LLMs to include (required):", fetched_models)?;
             }
             Err(err) => {
-                eprintln!("✗ Fetch models failed: {err}");
+                models_help = format!("Fetch models failed: {err}. {MODELS_HELP}");
             }
         }
     }
     if model_names.is_empty() {
-        model_names = prompt_input_string(
-            "LLMs to add",
-            true,
-            Some("Separated by commas, e.g. llama3.3,qwen2.5"),
-        )?
-        .split(',')
-        .filter_map(|v| {
-            let v = v.trim();
-            if v.is_empty() {
-                None
-            } else {
-                Some(v.to_string())
-            }
-        })
-        .collect::<Vec<_>>();
+        model_names = prompt_input_string(prompter, "LLMs to add", true, Some(&models_help))?
+            .split(',')
+            .filter_map(|v| {
+                let v = v.trim();
+                if v.is_empty() {
+                    None
+                } else {
+                    Some(v.to_string())
+                }
+            })
+            .collect::<Vec<_>>();
     }
     if model_names.is_empty() {
         bail!("No models");
@@ -1479,45 +1918,33 @@ pub async fn set_client_models_config(client_config: &mut Value, client: &str) -
         })
         .collect();
     client_config["models"] = models.into();
-    let model_name = select_model(model_names)?;
-    Ok(format!("{client}:{model_name}"))
+    let model_name = select_model(prompter, model_names)?;
+    Ok(format!("{name}:{model_name}"))
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-fn select_model(model_names: Vec<String>) -> Result<String> {
+fn select_model(prompter: &dyn Prompter, model_names: Vec<String>) -> Result<String> {
     if model_names.is_empty() {
         bail!("No models");
     }
     let model = if model_names.len() == 1 {
         model_names[0].clone()
     } else {
-        Select::new("Default Model (required):", model_names).prompt()?
+        prompt::select_closed(prompter, "Default Model (required):", model_names)?
     };
     Ok(model)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "first-run config wizard; runs before any UI starts"
-)]
-fn prompt_input_string(desc: &str, required: bool, help_message: Option<&str>) -> Result<String> {
-    let desc = if required {
-        format!("{desc} (required):")
-    } else {
-        format!("{desc} (optional):")
-    };
-    let mut text = Text::new(&desc);
+fn prompt_input_string(
+    prompter: &dyn Prompter,
+    desc: &str,
+    required: bool,
+    help_message: Option<&str>,
+) -> Result<String> {
     if required {
-        text = text.with_validator(required!("This field is required"))
+        prompt::required_input(prompter, &format!("{desc} (required):"), None, help_message)
+    } else {
+        prompt::input(prompter, &format!("{desc} (optional):"), None, help_message)
     }
-    if let Some(help_message) = help_message {
-        text = text.with_help_message(help_message);
-    }
-    let text = text.prompt()?;
-    Ok(text)
 }
 
 #[cfg(test)]
@@ -1575,6 +2002,7 @@ pub(crate) mod test_fakes {
                 text: self.text.clone(),
                 tool_calls: vec![],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
                 refusal: None,
             })
@@ -1667,10 +2095,13 @@ mod tests {
     use super::*;
 
     use super::super::access_token::{is_rejected, set_access_token};
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{Agent, AgentConfig, AppState, WorkingMode};
     use crate::config::{RunStats, RunStatsSnapshot};
     use crate::events::RecordingSink;
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
+    use crate::testing::TempLocalVault;
     use anyhow::Error;
+    use serial_test::serial;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::time::Instant;
@@ -1969,6 +2400,7 @@ mod tests {
         Error::new(ApiStatusError {
             status,
             message: format!("error (status: {status})"),
+            retry_after: None,
         })
         .context("Failed to call chat-completions api")
     }
@@ -2069,6 +2501,7 @@ mod tests {
         Error::new(ApiStatusError {
             status: 401,
             message: "error (status: 401)".to_string(),
+            retry_after: None,
         })
     }
 
@@ -2117,6 +2550,7 @@ mod tests {
                 text: paced_text(),
                 tool_calls: vec![paced_tool_call()],
                 thinking: vec![paced_thinking()],
+                display_thinking: vec![],
                 usage: self.usage.clone(),
                 refusal: None,
             })
@@ -2336,6 +2770,130 @@ mod tests {
         assert_paced_reply(&text, &results);
     }
 
+    /// Output tokens of the paced reply by chars/4: ten 7-char chunks (18),
+    /// the `hmm` thinking (1), and the `lookup` call (2) with `{"q":1}` (2).
+    const PACED_OUTPUT_ESTIMATE: u64 = 23;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_without_reported_usage_records_an_estimate() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(false);
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, create_abort_signal())
+            .await
+            .unwrap();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        assert_eq!(ctx.last_prompt_token_usage, None);
+        assert_eq!(ctx.run_usage.snapshot().calls, 1);
+    }
+
+    #[tokio::test]
+    async fn a_non_streamed_reply_without_reported_usage_records_an_estimate() {
+        let mut ctx = quiet_ctx();
+        ctx.render_mode = RenderMode::Silent;
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut client = paced_client(false);
+        client.nonstream_replies = true;
+
+        call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        assert_eq!(ctx.last_prompt_token_usage, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_abort_after_streamed_text_records_an_estimate_of_that_text() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(true);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PACED_GAP * PACED_DELTAS as u32 + Duration::from_secs(30)).await;
+            trigger.set_ctrlc();
+        });
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, abort)
+            .await
+            .unwrap_err();
+
+        let usage = ctx.last_token_usage.clone().unwrap();
+        assert!(
+            usage.input_tokens.is_some_and(|input| input > 0),
+            "{usage:?}"
+        );
+        assert_eq!(usage.output_tokens, Some(18));
+    }
+
+    /// No content and no usage is no evidence the provider billed anything,
+    /// so an abort during prefill charges nothing.
+    #[tokio::test(start_paused = true)]
+    async fn an_abort_before_any_content_records_no_usage() {
+        let mut ctx = quiet_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = paced_client(true);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(PACED_GAP / 2).await;
+            trigger.set_ctrlc();
+        });
+
+        call_chat_completions_streaming_quiet(&input, &client, &mut ctx, abort)
+            .await
+            .unwrap_err();
+
+        assert_eq!(ctx.last_token_usage, None);
+        assert_eq!(ctx.run_usage.snapshot().calls, 0);
+    }
+
+    #[test]
+    fn a_stream_cut_short_replaces_a_provisional_output_count() {
+        let provisional = TokenUsage {
+            input_tokens: Some(50),
+            output_tokens: Some(1),
+            ..Default::default()
+        };
+        let no_prompt = || unreachable!("the prompt was reported");
+
+        let (usage, estimate) =
+            streamed_usage(Some(provisional.clone()), true, false, 18, no_prompt);
+        assert_eq!(usage.as_ref().unwrap().input_tokens, Some(50));
+        assert_eq!(usage.as_ref().unwrap().output_tokens, Some(18));
+        assert!(estimate.output && !estimate.prompt);
+
+        let (usage, estimate) =
+            streamed_usage(Some(provisional.clone()), true, true, 18, no_prompt);
+        assert_eq!(usage, Some(provisional));
+        assert!(!estimate.any());
+
+        assert_eq!(
+            streamed_usage(None, false, false, 0, no_prompt),
+            (None, UsageEstimate::default())
+        );
+    }
+
     /// Fake provider whose every request fails with an [`ApiStatusError`],
     /// wrapped in the same context chain the real trait defaults produce.
     struct FailingStatusClient {
@@ -2357,6 +2915,7 @@ mod tests {
             Error::new(ApiStatusError {
                 status: self.status,
                 message: format!("error (status: {})", self.status),
+                retry_after: None,
             })
         }
     }
@@ -2442,6 +3001,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finish_completion_keeps_agent_exempt_tools_off_the_loop_tracker() {
+        let mut ctx = quiet_ctx();
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "long-poll-agent".into(),
+            loop_guard_exempt_tools: vec!["long-poll-probe-x7x".into()],
+            ..Default::default()
+        }));
+        let exempt = ToolCall::new(
+            "long-poll-probe-x7x".into(),
+            json!({"a": 1}),
+            Some("id1".into()),
+        );
+        let other = ToolCall::new(
+            "long-poll-probe-x7y".into(),
+            json!({"a": 1}),
+            Some("id2".into()),
+        );
+        for _ in 0..2 {
+            for call in [&exempt, &other] {
+                finish_completion(&mut ctx, String::new(), vec![call.clone()], vec![])
+                    .await
+                    .unwrap();
+            }
+        }
+
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&exempt).is_none());
+        assert!(ctx.tool_scope.tool_tracker.check_loop(&other).is_some());
+    }
+
+    #[tokio::test]
     async fn plain_transport_records_one_succeeded_run_call() {
         let (mut ctx, stats) = run_stats_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -2509,7 +3098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_succeeded_call_without_usage_makes_the_run_cost_unknown() {
+    async fn a_succeeded_call_without_usage_is_priced_from_its_estimate() {
         let (mut ctx, stats) = run_stats_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
         let mut client = reporting_client();
@@ -2528,8 +3117,12 @@ mod tests {
 
         let snapshot = stats.snapshot();
         assert_eq!(snapshot.model_calls, 1);
-        assert_eq!(snapshot.input_tokens, None);
-        assert_eq!(snapshot.total_cost_usd, None);
+        let input = snapshot.input_tokens.expect("the prompt was estimated");
+        assert!(input > 0, "{snapshot:?}");
+        assert_eq!(snapshot.output_tokens, Some(PACED_OUTPUT_ESTIMATE));
+        let expected = (input as f64 + 2.0 * PACED_OUTPUT_ESTIMATE as f64) / 1_000_000.0;
+        let cost = snapshot.total_cost_usd.expect("the estimate was priced");
+        assert!((cost - expected).abs() < 1e-12, "{snapshot:?}");
     }
 
     /// The model has no prices at all; a zero bucket costs 0 without consulting one.
@@ -2685,6 +3278,126 @@ mod tests {
                 .billed_cost_usd(&model)
                 .is_some()
         );
+    }
+
+    fn tiered_model(tiers: Vec<PriceTier>) -> Model {
+        let mut data = ModelData::new("test");
+        data.input_price = Some(3.0);
+        data.output_price = Some(15.0);
+        data.cache_read_price = Some(0.3);
+        data.cache_write_price = Some(3.75);
+        data.price_tiers = tiers;
+        Model::from_config("provider", &[data]).remove(0)
+    }
+
+    fn long_context_tier(above_input_tokens: u64, input_price: f64) -> PriceTier {
+        PriceTier {
+            above_input_tokens,
+            input_price: Some(input_price),
+            output_price: Some(22.5),
+            cache_read_price: Some(0.6),
+            cache_write_price: Some(7.5),
+        }
+    }
+
+    fn input_only(tokens: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(tokens),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn billed_cost_usd_moves_to_a_tier_only_above_its_threshold() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let at = input_only(200_000).billed_cost_usd(&model).unwrap();
+        assert!((at - 0.6).abs() < 1e-9, "{at}");
+        let above = input_only(200_001).billed_cost_usd(&model).unwrap();
+        assert!((above - 1.200006).abs() < 1e-9, "{above}");
+    }
+
+    #[test]
+    fn billed_cost_usd_uses_the_highest_tier_exceeded() {
+        let model = tiered_model(vec![
+            long_context_tier(500_000, 9.0),
+            long_context_tier(200_000, 6.0),
+        ]);
+        let cost = input_only(600_000).billed_cost_usd(&model).unwrap();
+        assert!((cost - 5.4).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_counts_cache_reads_toward_the_tier_threshold() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let usage = TokenUsage {
+            input_tokens: Some(100_000),
+            cache_read_input_tokens: Some(100_001),
+            ..Default::default()
+        };
+        // 100k at 6.0 plus 100_001 at 0.6
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 0.6600006).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_1h_cache_writes_at_twice_the_tier_input_price() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let cost = cache_writes(1_000_000, Some(1_000_000))
+            .billed_cost_usd(&model)
+            .unwrap();
+        assert!((cost - 12.0).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_tier_without_a_price_inherits_the_base_price() {
+        let model = tiered_model(vec![PriceTier {
+            above_input_tokens: 200_000,
+            input_price: Some(6.0),
+            output_price: None,
+            cache_read_price: None,
+            cache_write_price: None,
+        }]);
+        let usage = TokenUsage {
+            input_tokens: Some(300_000),
+            output_tokens: Some(1_000_000),
+            ..Default::default()
+        };
+        // 300k at the tier's 6.0 plus 1M output at the base 15.0
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 16.8).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn billed_cost_usd_prices_every_bucket_at_the_tier_once_the_prompt_crosses_it() {
+        let model = tiered_model(vec![long_context_tier(200_000, 6.0)]);
+        let usage = TokenUsage {
+            input_tokens: Some(100_000),
+            output_tokens: Some(1_000_000),
+            cache_read_input_tokens: Some(1_000_000),
+            cache_creation_input_tokens: Some(2_000_000),
+            cache_creation_1h_input_tokens: Some(1_000_000),
+        };
+        // Input 0.6, output 22.5, cache read 0.6, 5m write 7.5 and 1h write
+        // 12.0 (twice the tier input price).
+        let cost = usage.billed_cost_usd(&model).unwrap();
+        assert!((cost - 43.2).abs() < 1e-9, "{cost}");
+    }
+
+    #[test]
+    fn embeddings_estimated_usage_sums_the_texts() {
+        let data = EmbeddingsData::new(vec!["abcd".into(), "abcdefgh".into()], false);
+        assert_eq!(data.estimated_usage(), input_only(3));
+    }
+
+    #[test]
+    fn rerank_estimated_usage_counts_the_query_once_per_document() {
+        let data = RerankData::new(
+            "abcdefgh".into(),
+            vec!["abcd".into(), "abcdefghijkl".into()],
+            1,
+        );
+        // query 2 tokens x 2 documents, plus documents of 1 and 3
+        assert_eq!(data.estimated_usage(), input_only(8));
     }
 
     #[test]
@@ -2847,7 +3560,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-plain-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2884,7 +3597,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn silent_streaming_transport_publishes_no_text_delta() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -2908,7 +3621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_fires_llm_request_failed_with_api_error_kind() {
         let marker = "llm-hooks-plain-api-err-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2953,7 +3666,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-stream-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -2973,7 +3686,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_abort_fires_llm_request_failed_aborted() {
         let marker = "llm-hooks-stream-abort-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -3004,7 +3717,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_fires_llm_request_started_and_completed() {
         let marker = "llm-hooks-quiet-ok-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -3031,7 +3744,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_abort_fires_llm_request_failed_aborted() {
         let marker = "llm-hooks-quiet-abort-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -3065,7 +3778,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn quiet_transport_fires_llm_request_failed_with_api_error_kind() {
         let marker = "llm-hooks-quiet-api-err-x7x";
         let mut ctx = llm_hooked_ctx(marker);
@@ -3100,7 +3813,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_publishes_each_text_delta() {
         let mut ctx = bus_probe_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -3152,7 +3865,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    #[serial_test::serial]
+    #[serial]
     async fn streaming_transport_stamps_the_turns_origin_on_the_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-streamed".into());
@@ -3171,7 +3884,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_a_thinking_pair_for_a_reply_that_carried_thinking() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-plain".into());
@@ -3198,7 +3911,122 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
+    async fn plain_transport_publishes_the_thinking_text_inside_the_pair() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-plain".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut client = paced_client(false);
+        client.nonstream_replies = true;
+        let sink = RecordingSink::install();
+
+        call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        let origin = Origin {
+            agent_id: Some("thinking-text-plain".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-plain")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "hmm".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    /// Reasoning with no block to replay is shown inside the pair and goes
+    /// no further: the reply text and the results carry none of it.
+    #[tokio::test]
+    #[serial]
+    async fn plain_transport_shows_display_only_thinking_and_keeps_it_out_of_the_reply() {
+        let mut ctx = bus_probe_ctx();
+        ctx.self_agent_id = Some("thinking-text-display".into());
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let client = test_fakes::RecordingChatClient::new(
+            Model::default(),
+            vec![ChatCompletionsOutput {
+                display_thinking: vec!["pondering p4d".to_string()],
+                ..ChatCompletionsOutput::new("answer!")
+            }],
+        );
+        let sink = RecordingSink::install();
+
+        let (text, results) = call_chat_completions(
+            &input,
+            false,
+            false,
+            &client,
+            &mut ctx,
+            create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "answer!");
+        assert!(results.is_empty());
+        let origin = Origin {
+            agent_id: Some("thinking-text-display".to_string()),
+            depth: 0,
+            node: None,
+        };
+        let recorded: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| match event {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
+                    origin.agent_id.as_deref() == Some("thinking-text-display")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            vec![
+                Event::ThinkingStarted {
+                    origin: origin.clone()
+                },
+                Event::ThinkingText {
+                    text: "pondering p4d".to_string(),
+                    origin: origin.clone()
+                },
+                Event::ThinkingStopped { origin },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn a_silent_plain_transport_publishes_no_thinking_pair() {
         let mut ctx = bus_probe_ctx();
         ctx.render_mode = RenderMode::Silent;
@@ -3240,8 +4068,10 @@ mod tests {
         test_fakes::FixedReplyClient::new(&output.text)
     }
 
+    /// The `<think>` span already draws the fold, so no thinking text is
+    /// published beside it and the fold is not shown twice.
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_one_thinking_pair_ahead_of_an_openai_think_span() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-think-span".into());
@@ -3264,7 +4094,9 @@ mod tests {
             .drain()
             .into_iter()
             .filter(|event| match event {
-                Event::ThinkingStarted { origin } | Event::ThinkingStopped { origin } => {
+                Event::ThinkingStarted { origin }
+                | Event::ThinkingText { origin, .. }
+                | Event::ThinkingStopped { origin } => {
                     origin.agent_id.as_deref() == Some("thinking-origin-think-span")
                 }
                 Event::AssistantText { text, .. } => text.contains("answer!"),
@@ -3281,7 +4113,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_no_thinking_pair_for_a_reply_without_thinking() {
         let mut ctx = bus_probe_ctx();
         ctx.self_agent_id = Some("thinking-origin-none".into());
@@ -3304,7 +4136,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial]
+    #[serial]
     async fn plain_transport_publishes_the_printed_reply_as_assistant_text() {
         let mut ctx = bus_probe_ctx();
         let input = Input::from_str(&ctx, "hi", None).unwrap();
@@ -4029,5 +4861,789 @@ mod tests {
                 "{label}: format pointers, body {body}"
             );
         }
+    }
+
+    fn questions(prompter: &ScriptedPrompter) -> Vec<(&'static str, String)> {
+        prompter
+            .requests()
+            .into_iter()
+            .map(|req| (req.action.name(), req.question))
+            .collect()
+    }
+
+    fn first_chat_model(provider: &str) -> String {
+        ALL_PROVIDER_MODELS
+            .iter()
+            .find(|v| v.provider == provider)
+            .and_then(|v| v.models.iter().find(|m| m.model_type == "chat"))
+            .map(|m| m.name.clone())
+            .unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn cohere_wizard_asks_the_key_then_the_default_model() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-cohere");
+        let model = first_chat_model("cohere");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("co-secret".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("cohere", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("password", "Enter the secret value:".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(model_id, format!("cohere:{model}"));
+        assert_eq!(
+            clients,
+            json!([{ "type": "cohere", "api_key": "{{COHERE-API-KEY}}" }])
+        );
+        assert_eq!(
+            store.vault.get_secret("COHERE-API-KEY", false).unwrap(),
+            "co-secret"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn claude_wizard_with_an_api_key_asks_auth_key_then_the_default_model() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-claude");
+        let model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-ant-secret".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("select", "Authentication method:".to_string()),
+                ("password", "Enter the secret value:".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let auth = &prompter.requests()[0];
+        assert!(auth.closed);
+        assert_eq!(auth.options, ["API Key", "OAuth"]);
+        assert_eq!(model_id, format!("claude:{model}"));
+        assert_eq!(
+            clients,
+            json!([{ "type": "claude", "api_key": "{{CLAUDE_API_KEY}}" }])
+        );
+        assert_eq!(
+            store.vault.get_secret("CLAUDE_API_KEY", false).unwrap(),
+            "sk-ant-secret"
+        );
+    }
+
+    /// Nothing listens on port 1, so fetching the model list fails and the
+    /// wizard falls back to asking for the model names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn generic_openai_compatible_wizard_falls_back_to_typed_models_offline() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my local".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3, qwen2.5-vision".to_string()),
+            PromptAnswer::Selected("qwen2.5-vision".to_string()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "Provider Name (required):".to_string()),
+                ("input", "API Base (required):".to_string()),
+                ("password", "API Key (optional):".to_string()),
+                ("input", "LLMs to add (required):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let requests = prompter.requests();
+        assert_eq!(
+            requests[1].help.as_deref(),
+            Some("e.g. http(s)://{API_ADDR}/v1")
+        );
+        let models_help = requests[3].help.as_deref().unwrap();
+        assert!(
+            models_help.starts_with("Fetch models failed: ")
+                && models_help.ends_with(". Separated by commas, e.g. llama3.3,qwen2.5"),
+            "{models_help}"
+        );
+        assert_eq!(requests[4].options, ["llama3.3", "qwen2.5-vision"]);
+        assert_eq!(model_id, "my-local:qwen2.5-vision");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "my-local",
+                "api_base": "http://127.0.0.1:1/v1",
+                "models": [
+                    { "name": "llama3.3" },
+                    { "name": "qwen2.5-vision", "supports_vision": true },
+                ],
+            }])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn named_native_clients_derive_vault_keys_and_model_ids_from_the_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-named-native");
+        let cohere_model = first_chat_model("cohere");
+        let claude_model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("co-secret".to_string()),
+            PromptAnswer::Selected(cohere_model.clone()),
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-ant-secret".to_string()),
+            PromptAnswer::Selected(claude_model.clone()),
+        ]);
+
+        let (cohere_id, cohere_clients) =
+            create_client_config("cohere", Some("cohere_work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+        let (claude_id, claude_clients) =
+            create_client_config("claude", Some("claude-work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(cohere_id, format!("cohere_work:{cohere_model}"));
+        assert_eq!(
+            cohere_clients,
+            json!([{
+                "type": "cohere",
+                "name": "cohere_work",
+                "api_key": "{{COHERE-WORK-API-KEY}}",
+            }])
+        );
+        assert_eq!(claude_id, format!("claude-work:{claude_model}"));
+        assert_eq!(
+            claude_clients,
+            json!([{
+                "type": "claude",
+                "name": "claude-work",
+                "api_key": "{{CLAUDE_WORK_API_KEY}}",
+            }])
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("COHERE-WORK-API-KEY", false)
+                .unwrap(),
+            "co-secret"
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("CLAUDE_WORK_API_KEY", false)
+                .unwrap(),
+            "sk-ant-secret"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_existing_key_is_reused_without_asking_for_its_value() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-reuse");
+        store
+            .vault
+            .set_secret_value("COHERE-WORK-API-KEY", "old-cohere")
+            .unwrap();
+        store
+            .vault
+            .set_secret_value("CLAUDE_API_KEY", "old-claude")
+            .unwrap();
+        let cohere_model = first_chat_model("cohere");
+        let claude_model = first_chat_model("claude");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("Reuse the existing secret COHERE-WORK-API-KEY".to_string()),
+            PromptAnswer::Selected(cohere_model.clone()),
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Selected("Reuse the existing secret CLAUDE_API_KEY".to_string()),
+            PromptAnswer::Selected(claude_model.clone()),
+        ]);
+
+        let (_, cohere_clients) =
+            create_client_config("cohere", Some("cohere-work"), None, &store.vault, &prompter)
+                .await
+                .unwrap();
+        let (_, claude_clients) =
+            create_client_config("claude", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        let reuse_question = |key: &str| {
+            (
+                "select",
+                format!("The vault already holds a secret named {key}:"),
+            )
+        };
+        assert_eq!(
+            questions(&prompter),
+            [
+                reuse_question("COHERE-WORK-API-KEY"),
+                ("select", "Default Model (required):".to_string()),
+                ("select", "Authentication method:".to_string()),
+                reuse_question("CLAUDE_API_KEY"),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        let requests = prompter.requests();
+        assert_eq!(
+            requests[0].options,
+            [
+                "Reuse the existing secret COHERE-WORK-API-KEY",
+                "Choose a different client name",
+            ]
+        );
+        assert_eq!(
+            requests[3].options,
+            ["Reuse the existing secret CLAUDE_API_KEY"]
+        );
+        assert_eq!(
+            cohere_clients[0]["api_key"],
+            json!("{{COHERE-WORK-API-KEY}}")
+        );
+        assert_eq!(claude_clients[0]["api_key"], json!("{{CLAUDE_API_KEY}}"));
+        assert_eq!(
+            store
+                .vault
+                .get_secret("COHERE-WORK-API-KEY", false)
+                .unwrap(),
+            "old-cohere"
+        );
+        assert_eq!(
+            store.vault.get_secret("CLAUDE_API_KEY", false).unwrap(),
+            "old-claude"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn choosing_another_name_returns_the_signal_before_any_write() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-choose-another");
+        store
+            .vault
+            .set_secret_value("BEDROCK-WORK-SECRET-ACCESS-KEY", "old-secret")
+            .unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Selected(
+            "Choose a different client name".to_string(),
+        )]);
+
+        let err = create_client_config(
+            "bedrock",
+            Some("bedrock-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<ChooseAnotherName>().is_some(), "{err:#}");
+        assert_eq!(prompter.requests().len(), 1);
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["BEDROCK-WORK-SECRET-ACCESS-KEY"]
+        );
+        assert_eq!(
+            store
+                .vault
+                .get_secret("BEDROCK-WORK-SECRET-ACCESS-KEY", false)
+                .unwrap(),
+            "old-secret"
+        );
+    }
+
+    /// The fetch fails like an unreachable server would, after recording
+    /// the key it was handed.
+    fn offline_fetcher(
+        seen: &std::sync::Mutex<Option<Option<String>>>,
+    ) -> impl AsyncFnOnce(&str, Option<&str>) -> Result<Vec<String>> {
+        async move |_api_base: &str, api_key: Option<&str>| -> Result<Vec<String>> {
+            *seen.lock().unwrap() = Some(api_key.map(str::to_string));
+            bail!("offline")
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_invalid_client_name_is_refused_before_any_question() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-invalid-name");
+        let prompter = ScriptedPrompter::refusing();
+
+        let err = create_client_config("cohere", Some("my/box"), None, &store.vault, &prompter)
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Invalid client name 'my/box': only letters, digits, '-', and '_' are allowed"
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(!store.has_secrets_file());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_key_goes_to_the_vault_and_the_real_key_to_the_fetch() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-key");
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my local".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-local".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            None,
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-local".to_string())));
+        assert_eq!(
+            prompter.requests()[3].help.as_deref(),
+            Some("Fetch models failed: offline. Separated by commas, e.g. llama3.3,qwen2.5")
+        );
+        assert_eq!(model_id, "my-local:llama3.3");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "my-local",
+                "api_base": "http://127.0.0.1:1/v1",
+                "api_key": "{{MY_LOCAL_API_KEY}}",
+                "models": [{ "name": "llama3.3" }],
+            }])
+        );
+        assert!(!clients.to_string().contains("sk-local"));
+        assert_eq!(
+            store.vault.get_secret("MY_LOCAL_API_KEY", false).unwrap(),
+            "sk-local"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_reuse_fetches_with_the_stored_key_and_asks_no_key() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-reuse");
+        store
+            .vault
+            .set_secret_value("LAB_BOX_API_KEY", "sk-stored")
+            .unwrap();
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Selected("Reuse the existing secret LAB_BOX_API_KEY".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "API Base (required):".to_string()),
+                (
+                    "select",
+                    "The vault already holds a secret named LAB_BOX_API_KEY:".to_string()
+                ),
+                ("input", "LLMs to add (required):".to_string()),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), Some(Some("sk-stored".to_string())));
+        assert_eq!(model_id, "lab-box:llama3.3");
+        assert_eq!(clients[0]["api_key"], json!("{{LAB_BOX_API_KEY}}"));
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "sk-stored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn openai_compatible_choose_another_name_returns_the_signal_before_any_write() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-openai-compatible-choose-another");
+        store
+            .vault
+            .set_secret_value("LAB_BOX_API_KEY", "sk-stored")
+            .unwrap();
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Selected("Choose a different client name".to_string()),
+        ]);
+
+        let err = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.downcast_ref::<ChooseAnotherName>().is_some(), "{err:#}");
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("input", "API Base (required):".to_string()),
+                (
+                    "select",
+                    "The vault already holds a secret named LAB_BOX_API_KEY:".to_string()
+                ),
+            ]
+        );
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["LAB_BOX_API_KEY"]
+        );
+        assert_eq!(
+            store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
+            "sk-stored"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_keyless_openai_compatible_client_needs_no_working_vault() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let vault = {
+            let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+            Vault::init_lenient(&crate::config::AppConfig::default())
+        };
+        assert!(vault.list_secrets(false).is_err());
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, clients) = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(questions(&prompter)[1].1, "API Key (optional):");
+        assert_eq!(*seen.lock().unwrap(), Some(None));
+        assert_eq!(model_id, "lab-box:llama3.3");
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "lab-box",
+                "api_base": "http://127.0.0.1:1/v1",
+                "models": [{ "name": "llama3.3" }],
+            }])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_typed_key_is_refused_when_the_vault_cannot_list() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let vault = {
+            let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+            Vault::init_lenient(&crate::config::AppConfig::default())
+        };
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-typed".to_string()),
+        ]);
+
+        let err = openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "LAB_BOX_API_KEY was not stored: the vault could not be checked for an existing secret"
+        );
+        assert_eq!(questions(&prompter).len(), 2);
+        assert_eq!(*seen.lock().unwrap(), None);
+        assert!(vault.get_secret("LAB_BOX_API_KEY", false).is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_named_catalog_openai_compatible_client_keeps_its_catalog_models() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-deepseek-work");
+        let model = first_chat_model("deepseek");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) = create_client_config(
+            "deepseek",
+            Some("deepseek-work"),
+            None,
+            &store.vault,
+            &prompter,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(model_id, format!("deepseek-work:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "deepseek-work",
+                "api_base": "https://api.deepseek.com",
+            }])
+        );
+        let config: openai_compatible::OpenAICompatibleConfig =
+            serde_json::from_value(clients[0].clone()).unwrap();
+        let ids: Vec<String> = OpenAICompatibleClient::list_models(&config)
+            .iter()
+            .map(Model::id)
+            .collect();
+        assert!(ids.contains(&model_id), "{ids:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_unnamed_catalog_openai_compatible_client_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-deepseek");
+        let model = first_chat_model("deepseek");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("sk-deepseek".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) =
+            create_client_config("deepseek", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(model_id, format!("deepseek:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "deepseek",
+                "api_base": "https://api.deepseek.com",
+                "api_key": "{{DEEPSEEK_API_KEY}}",
+            }])
+        );
+        assert_eq!(
+            store.vault.list_secrets(false).unwrap(),
+            ["DEEPSEEK_API_KEY"]
+        );
+        assert_eq!(
+            store.vault.get_secret("DEEPSEEK_API_KEY", false).unwrap(),
+            "sk-deepseek"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_unnamed_catalog_client_with_bundled_oauth_keeps_its_legacy_key_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-xai");
+        let model = first_chat_model("xai");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("API Key".to_string()),
+            PromptAnswer::Text("sk-xai".to_string()),
+            PromptAnswer::Selected(model.clone()),
+        ]);
+
+        let (model_id, clients) = create_client_config("xai", None, None, &store.vault, &prompter)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [
+                ("select", "Authentication method:".to_string()),
+                ("password", "API Key (optional):".to_string()),
+                ("select", "Default Model (required):".to_string()),
+            ]
+        );
+        assert_eq!(prompter.requests()[0].options, ["API Key", "OAuth"]);
+        assert_eq!(model_id, format!("xai:{model}"));
+        assert_eq!(
+            clients,
+            json!([{
+                "type": "openai-compatible",
+                "name": "xai",
+                "api_base": "https://api.x.ai/v1",
+                "api_key": "{{XAI_API_KEY}}",
+            }])
+        );
+        assert_eq!(store.vault.list_secrets(false).unwrap(), ["XAI_API_KEY"]);
+        assert_eq!(
+            store.vault.get_secret("XAI_API_KEY", false).unwrap(),
+            "sk-xai"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_generic_provider_name_is_asked_again_until_it_is_valid() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-provider-name");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("my/box".to_string()),
+            PromptAnswer::Text("my box".to_string()),
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        let (model_id, _) =
+            create_client_config("openai-compatible", None, None, &store.vault, &prompter)
+                .await
+                .unwrap();
+
+        assert_eq!(
+            questions(&prompter)[..2],
+            [
+                ("input", "Provider Name (required):".to_string()),
+                (
+                    "input",
+                    "Invalid client name 'my/box': only letters, digits, '-', and '_' are \
+                     allowed. Provider Name (required):"
+                        .to_string()
+                ),
+            ]
+        );
+        assert_eq!(model_id, "my-box:llama3.3");
+    }
+
+    #[test]
+    fn the_generic_provider_name_is_trimmed_before_spaces_become_dashes() {
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text("  my lab ".to_string())]);
+
+        assert_eq!(prompt_provider_name(&prompter, None).unwrap(), "my-lab");
+    }
+
+    async fn key_fetched_with_for_lab_box() -> Option<Option<String>> {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("wizard-env-key");
+        let seen = std::sync::Mutex::new(None);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text(String::new()),
+            PromptAnswer::Text("llama3.3".to_string()),
+        ]);
+
+        openai_compatible_client_config_with(
+            "openai-compatible",
+            Some("lab-box"),
+            None,
+            &store.vault,
+            &prompter,
+            offline_fetcher(&seen),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        seen.into_inner().unwrap()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_falls_back_to_the_env_var_named_like_the_vault_key() {
+        let _key = crate::testing::EnvVarGuard::set("LAB_BOX_API_KEY", "sk-env");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-env".to_string()))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn an_untyped_key_then_falls_back_to_the_env_var_the_client_reads() {
+        let _key = crate::testing::EnvVarGuard::unset("LAB_BOX_API_KEY");
+        let _runtime = crate::testing::EnvVarGuard::set("LAB-BOX_API_KEY", "sk-runtime");
+
+        assert_eq!(
+            key_fetched_with_for_lab_box().await,
+            Some(Some("sk-runtime".to_string()))
+        );
     }
 }

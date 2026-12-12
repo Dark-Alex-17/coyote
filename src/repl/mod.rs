@@ -30,6 +30,10 @@ use crate::client::{
     call_chat_completions_streaming, call_chat_completions_streaming_quiet, init_client, oauth,
     refusal_category_label,
 };
+use crate::config::add_client::{
+    AddClientDispatch, SANDBOX_REFUSAL, add_client_dispatch, add_client_interactive,
+    added_client_message,
+};
 use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
@@ -195,10 +199,15 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 79]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
+        ReplCommand::new(
+            ".cost",
+            "Show cost: this session, its children, per model",
+            AssertState::pass(),
+        ),
         ReplCommand::new(
             ".info tools",
             "Show the list of enabled tools to be passed to the LLM",
@@ -310,6 +319,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 79]> = LazyLock::new(|| {
             AssertState::False(StateFlags::AGENT),
         ),
         ReplCommand::new(".model", "Switch LLM model", AssertState::pass()),
+        ReplCommand::new(
+            ".client",
+            "Manage model provider clients",
+            AssertState::pass(),
+        ),
         ReplCommand::new(
             ".prompt",
             "Invoke an MCP prompt and submit the result as chat input",
@@ -1087,12 +1101,16 @@ async fn dispatch_repl_line(
                 let info = info_output(ctx, args).await?;
                 print!("{info}");
             }
+            ".cost" => print!("{}", ctx.cost_report()),
             ".model" => match args {
                 Some(name) => {
                     let app = Arc::clone(&ctx.app.config);
                     ctx.set_model_on_role_like(app.as_ref(), name)?;
                 }
-                None => println!("{}", ctx.render_hints("Usage: .model <name>")),
+                None => println!(
+                    "{}",
+                    ctx.render_hints("Usage: .model <name> (add a provider with .client add)")
+                ),
             },
             ".authenticate" => {
                 let mut words = args.unwrap_or_default().split_whitespace();
@@ -1135,68 +1153,49 @@ async fn dispatch_repl_line(
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
                                 let server_name = rest;
-                                let server_spec = ctx
-                                    .app
-                                    .mcp_config
-                                    .as_ref()
-                                    .and_then(|c| c.mcp_servers.get(server_name))
-                                    .cloned();
-                                match server_spec {
-                                    None => {
-                                        bail!("MCP server '{}' not found in mcp.json.", server_name)
-                                    }
-                                    Some(spec) if !spec.is_remote() => bail!(
+                                let spec = mcp_auth_server_spec(ctx, server_name)?;
+                                if !spec.is_remote() {
+                                    bail!(
                                         "MCP server '{}' uses stdio transport; \
                                          OAuth is only supported for http/sse servers.",
                                         server_name
-                                    ),
-                                    Some(spec) => {
-                                        let url = spec
-                                            .url
-                                            .as_deref()
-                                            .expect("validated: remote spec has url");
-                                        let client_id = spec
-                                            .oauth
-                                            .as_ref()
-                                            .and_then(|o| o.client_id.as_deref());
-                                        let callback_port =
-                                            spec.oauth.as_ref().and_then(|o| o.callback_port);
-                                        let redirect_host = spec
-                                            .oauth
-                                            .as_ref()
-                                            .and_then(|o| o.redirect_host.as_deref());
-                                        mcp::oauth::run_mcp_oauth_flow(
-                                            server_name,
-                                            url,
-                                            client_id,
-                                            callback_port,
-                                            redirect_host,
-                                            ctx.prompter.as_ref(),
-                                            &Origin::from(&*ctx),
-                                        )
+                                    );
+                                }
+                                let url = spec
+                                    .url
+                                    .as_deref()
+                                    .expect("validated: remote spec has url");
+                                let client_id =
+                                    spec.oauth.as_ref().and_then(|o| o.client_id.as_deref());
+                                let callback_port =
+                                    spec.oauth.as_ref().and_then(|o| o.callback_port);
+                                let redirect_host =
+                                    spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref());
+                                mcp::oauth::run_mcp_oauth_flow(
+                                    server_name,
+                                    url,
+                                    client_id,
+                                    callback_port,
+                                    redirect_host,
+                                    ctx.prompter.as_ref(),
+                                    &Origin::from(&*ctx),
+                                )
+                                .await?;
+                                println!("Authentication saved.");
+                                if ctx.app.config.mcp_server_support {
+                                    let app = Arc::clone(&ctx.app.config);
+                                    ctx.bootstrap_tools(app.as_ref(), true, abort_signal.clone())
                                         .await?;
-                                        println!("Authentication saved.");
-                                        if ctx.app.config.mcp_server_support {
-                                            let app = Arc::clone(&ctx.app.config);
-                                            ctx.bootstrap_tools(
-                                                app.as_ref(),
-                                                true,
-                                                abort_signal.clone(),
-                                            )
-                                            .await?;
-                                            if ctx.tool_scope.mcp_runtime.get(server_name).is_some()
-                                            {
-                                                println!(
-                                                    "✓ MCP server '{server_name}' started and attached to the current context."
-                                                );
-                                            } else {
-                                                println!(
-                                                    "MCP server '{server_name}' is not enabled in the current context. \
-                                                     Run `{} {server_name}` to attach it.",
-                                                    ctx.render_hints(".mcp enable")
-                                                );
-                                            }
-                                        }
+                                    if ctx.tool_scope.mcp_runtime.get(server_name).is_some() {
+                                        println!(
+                                            "✓ MCP server '{server_name}' started and attached to the current context."
+                                        );
+                                    } else {
+                                        println!(
+                                            "MCP server '{server_name}' is not enabled in the current context. \
+                                             Run `{} {server_name}` to attach it.",
+                                            ctx.render_hints(".mcp enable")
+                                        );
                                     }
                                 }
                             }
@@ -2058,6 +2057,10 @@ async fn dispatch_repl_line(
                     .await
                     .map_err(MeshVerbError::wrap)?;
             }
+            ".client" => match split_first_arg(args) {
+                Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
+                _ => println!("{}", ctx.render_hints("Usage: .client add")),
+            },
             _ => {
                 let name = cmd.strip_prefix('.').unwrap_or(&cmd);
                 let policy = ctx.macro_policy();
@@ -2099,6 +2102,17 @@ async fn dispatch_repl_line(
     }
 
     Ok(false)
+}
+
+fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::McpServer> {
+    let mcp_config = ctx.app.mcp_config.as_ref();
+    if let Some(spec) = mcp_config.and_then(|c| c.mcp_servers.get(server_name)) {
+        return Ok(spec.clone());
+    }
+    if let Some(secrets) = mcp_config.and_then(|c| c.blocked.get(server_name)) {
+        bail!("{}", ctx.mcp_missing_secrets_message(server_name, secrets));
+    }
+    bail!("MCP server '{}' not found in mcp.json.", server_name)
 }
 
 enum Transport {
@@ -2692,6 +2706,32 @@ async fn handle_shell_passthrough(cmd: &str, abort_signal: &AbortSignal) -> Resu
         eprintln!("[exit {status}]");
     }
 
+    Ok(())
+}
+
+/// `.client add`. The session keeps the clients it loaded; the new one is
+/// picked up on the next start.
+async fn add_client(ctx: &RequestContext, notice: &mut (dyn FnMut(&str) + Send)) -> Result<()> {
+    let config_path = paths::config_file();
+    match add_client_dispatch(&config_path) {
+        AddClientDispatch::Refuse => bail!(SANDBOX_REFUSAL),
+        // Creating the file is the first-run wizard, which draws straight on
+        // the terminal, so it is left to the CLI.
+        AddClientDispatch::FirstRun => bail!(
+            "There is no config file at {}; run `coyote --add-client` to create one",
+            config_path.display()
+        ),
+        AddClientDispatch::AddClient => {}
+    }
+    let added = add_client_interactive(
+        &config_path,
+        &ctx.app.vault,
+        ctx.prompter.as_ref(),
+        &ctx.app.config.clients,
+        notice,
+    )
+    .await?;
+    notice(&ctx.render_hints(&added_client_message(&added, &config_path)));
     Ok(())
 }
 
@@ -4117,7 +4157,11 @@ local_hello() {\n\
                     .lock()
                     .maybe_refresh_in_turn(ctx, self.now, move |_input| {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        async { Ok("- Working on the widget".to_string()) }
+                        async {
+                            Ok(crate::config::ChatText::text_only(
+                                "- Working on the widget",
+                            ))
+                        }
                     });
             }
         }
@@ -4548,6 +4592,54 @@ local_hello() {\n\
     /// state machine is far larger than a test thread's stack.
     async fn repl_command(ctx: &mut RequestContext, line: &str) -> Result<bool> {
         Box::pin(run_repl_command(ctx, create_abort_signal(), line)).await
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_reports_missing_secrets_for_a_blocked_server() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            blocked: [("github".to_string(), secrets.clone())].into(),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        let err = repl_command(&mut ctx, ".mcp auth github")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            mcp::McpMissingSecrets::new("github", &secrets).to_string()
+        );
+
+        let err = repl_command(&mut ctx, ".mcp auth ghost")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "MCP server 'ghost' not found in mcp.json.");
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_missing_secrets_hint_follows_command_prefix() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            blocked: [("github".to_string(), secrets.clone())].into(),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        with_app_config(&mut ctx, |config| {
+            config.command_prefix = CommandPrefix::Slash
+        });
+
+        let err = repl_command(&mut ctx, "/mcp auth github")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`/vault add GITHUB_TOKEN`"), "got: {err}");
+        assert!(!err.contains(".vault add"), "got: {err}");
     }
 
     fn write_config_agent(name: &str) {
@@ -5518,6 +5610,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok((r#"{"decision":"run"}"#.to_string(), vec![]))
@@ -5575,6 +5668,7 @@ local_hello() {\n\
                             Err(anyhow::Error::new(crate::client::ApiStatusError {
                                 status: 400,
                                 message: "response_format rejected".into(),
+                                retry_after: None,
                             }))
                         } else {
                             Ok(("ok".to_string(), vec![]))
@@ -9341,6 +9435,39 @@ local_hello() {\n\
     }
 
     #[test]
+    fn repl_cost_command_parses_and_is_listed_in_help() {
+        assert_eq!(
+            parse_command(".cost", CommandPrefix::Dot),
+            Some((Cow::Borrowed(".cost"), None))
+        );
+        assert_eq!(
+            parse_command("/cost", CommandPrefix::Slash),
+            Some((Cow::Owned(".cost".to_string()), None))
+        );
+        let help = repl_help_text(CommandPrefix::Dot);
+        assert!(
+            help.lines().any(|line| line.starts_with(".cost ")
+                && line.ends_with("Show cost: this session, its children, per model")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn repl_cost_command_runs_without_a_session() {
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            ctx.begin_run_stats();
+            Box::pin(run_repl_command(&mut ctx, create_abort_signal(), ".cost"))
+                .await
+                .expect(".cost needs no session");
+            assert!(
+                ctx.cost_report()
+                    .starts_with("Cost of this run (not persisted)\n")
+            );
+        });
+    }
+
+    #[test]
     fn parse_command_normalizes_slash_to_dot_under_slash_and_both() {
         for prefix in [CommandPrefix::Slash, CommandPrefix::Both] {
             assert_eq!(
@@ -9715,8 +9842,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_79_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 79);
+    fn repl_commands_has_81_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 81);
     }
 
     #[test]
@@ -10538,6 +10665,176 @@ local_hello() {\n\
             err.to_string(),
             "Client 'keyed' doesn't either support OAuth or isn't configured to use it (i.e. uses an API key instead)"
         );
+    }
+
+    fn client_add_ctx(
+        vault: &crate::vault::Vault,
+        prompter: Arc<ScriptedPrompter>,
+    ) -> RequestContext {
+        let mut app = AppState::test_default();
+        app.vault = Arc::new(vault.clone());
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        ctx.prompter = prompter;
+        ctx
+    }
+
+    /// The answers that add a generic OpenAI-compatible client on a server
+    /// nobody listens on, keeping the default model. Each of `names` is
+    /// typed in turn at the name question.
+    fn generic_client_answers(names: &[&str]) -> Vec<PromptAnswer> {
+        let mut answers = vec![PromptAnswer::Selected("openai-compatible".to_string())];
+        answers.extend(
+            names
+                .iter()
+                .map(|name| PromptAnswer::Text(name.to_string())),
+        );
+        answers.extend([
+            PromptAnswer::Text("http://127.0.0.1:1/v1".to_string()),
+            PromptAnswer::Text("sk-lab".to_string()),
+            PromptAnswer::Text("llama3.3".to_string()),
+            PromptAnswer::Confirmed(false),
+        ]);
+        answers
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_appends_to_the_config_and_leaves_the_session_alone() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add");
+        let store = crate::testing::TempLocalVault::new("repl-client-add");
+        let path = guard.path.join("config.yaml");
+        assert_eq!(paths::config_file(), path);
+        std::fs::write(&path, "clients:\n- type: openai\n").unwrap();
+        let prompter = Arc::new(ScriptedPrompter::new(generic_client_answers(&["lab box"])));
+        let ctx = client_add_ctx(&store.vault, prompter.clone());
+        let model_before = ctx.current_model().id();
+        let mut notices = Vec::new();
+
+        add_client(&ctx, &mut |line| notices.push(line.to_string()))
+            .await
+            .unwrap();
+
+        assert_eq!(prompter.requests().len(), 6);
+        assert!(
+            prompter.requests()[4]
+                .help
+                .as_deref()
+                .unwrap()
+                .starts_with("Fetch models failed: ")
+        );
+        assert_eq!(
+            notices,
+            [format!(
+                "Added client 'lab-box' to {}.\nRestart coyote for the change to take effect.",
+                path.display()
+            )]
+        );
+        let edited = std::fs::read_to_string(&path).unwrap();
+        assert!(edited.contains("  name: lab-box\n"), "{edited}");
+        assert_eq!(ctx.current_model().id(), model_before);
+        assert!(ctx.app.config.clients.is_empty());
+    }
+
+    /// The names already taken are read from the file on every run, so a
+    /// client added earlier in the session is a clash for the next one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_twice_in_a_session_asks_again_for_a_taken_name() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-twice");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-twice");
+        std::fs::write(guard.path.join("config.yaml"), "clients:\n- type: openai\n").unwrap();
+        let first = Arc::new(ScriptedPrompter::new(generic_client_answers(&["lab box"])));
+        let mut ctx = client_add_ctx(&store.vault, first);
+        add_client(&ctx, &mut |_| {}).await.unwrap();
+        let second = Arc::new(ScriptedPrompter::new(generic_client_answers(&[
+            "lab box", "lab-2",
+        ])));
+        ctx.prompter = second.clone();
+
+        add_client(&ctx, &mut |_| {}).await.unwrap();
+
+        let questions: Vec<String> = second
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(
+            questions[1..3],
+            [
+                "Provider Name (required):".to_string(),
+                crate::prompt::reask(
+                    "The name clashes with the existing client 'lab-box'.",
+                    "Provider Name (required):"
+                ),
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_without_a_config_file_points_to_the_cli() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-missing");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-missing");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client add").await.unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "There is no config file at {}; run `coyote --add-client` to create one",
+                guard.path.join("config.yaml").display()
+            )
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(!guard.path.join("config.yaml").exists());
+    }
+
+    /// Inside a sandbox the refusal comes first, even with no config file.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_add_in_a_sandbox_refuses_before_checking_for_the_file() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-add-sandbox");
+        let store = crate::testing::TempLocalVault::new("repl-client-add-sandbox");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client add").await.unwrap_err();
+
+        assert_eq!(err.to_string(), SANDBOX_REFUSAL);
+        assert!(prompter.requests().is_empty());
+        assert!(!guard.path.join("config.yaml").exists());
+    }
+
+    /// The usage line goes through `println!`, which the test harness
+    /// captures before it reaches fd 1, so only its side effects are checked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_without_exactly_add_only_prints_the_usage() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-usage");
+        let store = crate::testing::TempLocalVault::new("repl-client-usage");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        for line in [".client", ".client foo", ".client add extra"] {
+            repl_command(&mut ctx, line).await.unwrap();
+        }
+        assert!(prompter.requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
     #[test]

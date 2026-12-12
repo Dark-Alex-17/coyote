@@ -1,9 +1,11 @@
+use super::join_barrier::{ForwardReach, HopRanges};
 use super::state::{is_lone_template, template_root_keys};
 use super::types::{ConcurrencyCap, Graph, LLM_NODE_KEYS, NODE_KEYS, NextTargets, Node, NodeType};
 use crate::client::{Model, ModelType};
 use crate::config;
 use crate::config::{
-    Agent, AppConfig, RoleLike, paths, reserved_agent, reserved_agent_refusal, validate_agent_name,
+    Agent, AppConfig, PROMPT_CACHE_TTLS, RoleLike, paths, reserved_agent, reserved_agent_refusal,
+    validate_agent_name,
 };
 use crate::function::agents::is_spawn_tool;
 use crate::function::mesh::MESH_FUNCTION_PREFIX;
@@ -271,7 +273,7 @@ impl GraphValidator {
         self.validate_llm_node_todo_tools(graph, &mut result);
         self.validate_llm_node_mesh_tools(graph, &mut result);
         self.validate_llm_node_agent_tools(graph, &mut result);
-        self.validate_llm_node_unknown_keys(graph, &mut result);
+        self.validate_llm_node_unknown_keys_and_values(graph, &mut result);
         self.validate_max_concurrency(graph, &mut result);
         self.validate_max_concurrency_template(graph, &mut result);
         self.validate_orchestration_limits(graph, &mut result);
@@ -281,6 +283,7 @@ impl GraphValidator {
         self.validate_parallel_user_interaction(graph, &mut result);
         self.validate_parallel_writes(graph, &mut result);
         self.validate_parallel_reads(graph, &mut result);
+        self.validate_uneven_join_depths(graph, &mut result);
         self.validate_session_block(graph, &mut result);
         self.validate_session_chat_agent(graph, &mut result);
         self.validate_carry_without_session(graph, &mut result);
@@ -799,7 +802,11 @@ impl GraphValidator {
         }
     }
 
-    fn validate_llm_node_unknown_keys(&self, graph: &Graph, result: &mut ValidationResult) {
+    fn validate_llm_node_unknown_keys_and_values(
+        &self,
+        graph: &Graph,
+        result: &mut ValidationResult,
+    ) {
         for (node_id, node) in &graph.nodes {
             let NodeType::Llm(llm) = &node.node_type else {
                 continue;
@@ -812,6 +819,44 @@ impl GraphValidator {
                     None => format!("llm node has unknown key '{key}' (ignored)"),
                 };
                 result.warning(ValidationError::with_node(node_id, message));
+            }
+            if let Some(ttl) = llm.prompt_cache_ttl.as_deref()
+                && !PROMPT_CACHE_TTLS.contains(&ttl)
+            {
+                result.warning(ValidationError::with_node(
+                    node_id,
+                    format!(
+                        "llm node has unknown prompt_cache_ttl '{ttl}' (treated as 5m); expected one of {}",
+                        PROMPT_CACHE_TTLS.join(", ")
+                    ),
+                ));
+            }
+            if let Some(ttl) = llm.prompt_cache_history_ttl.as_deref() {
+                if !PROMPT_CACHE_TTLS.contains(&ttl) {
+                    result.warning(ValidationError::with_node(
+                        node_id,
+                        format!(
+                            "llm node has unknown prompt_cache_history_ttl '{ttl}' (treated as 5m); expected one of {}",
+                            PROMPT_CACHE_TTLS.join(", ")
+                        ),
+                    ));
+                }
+                if llm.prompt_cache_ttl.as_deref() != Some("1h") {
+                    result.warning(ValidationError::with_node(
+                        node_id,
+                        "llm node prompt_cache_history_ttl has no effect unless prompt_cache_ttl is 1h",
+                    ));
+                }
+            }
+            if llm
+                .prompt_prefix
+                .as_deref()
+                .is_some_and(|p| p.trim().is_empty())
+            {
+                result.warning(ValidationError::with_node(
+                    node_id,
+                    "llm node has an empty prompt_prefix (ignored)",
+                ));
             }
         }
     }
@@ -1417,6 +1462,83 @@ impl GraphValidator {
             }
         }
     }
+
+    /// The executor holds a node that parallel branches converge on until
+    /// no branch can still reach it, so uneven branches are legal; a branch
+    /// that arrives early still waits on the slow one.
+    fn validate_uneven_join_depths(&self, graph: &Graph, result: &mut ValidationResult) {
+        let reach = ForwardReach::new(graph);
+        let mut forks: Vec<(&String, &[String])> = graph
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| {
+                let targets = node.next.as_ref().filter(|t| t.is_fan_out())?;
+                Some((id, targets.as_slice()))
+            })
+            .collect();
+        forks.sort();
+
+        for (fork, branches) in forks {
+            let ranges: Vec<(&String, HopRanges)> = branches
+                .iter()
+                .map(|branch| (branch, reach.hop_ranges(branch)))
+                .collect();
+            let mut branch_count: HashMap<&String, usize> = HashMap::new();
+            for (_, reached) in &ranges {
+                for id in reached.keys() {
+                    *branch_count.entry(id).or_default() += 1;
+                }
+            }
+            let shared: Vec<&String> = branch_count
+                .into_iter()
+                .filter(|(_, count)| *count > 1)
+                .map(|(id, _)| id)
+                .collect();
+            let mut joins: Vec<&String> = shared
+                .iter()
+                .filter(|join| !shared.iter().any(|other| reach.reaches(other, join)))
+                .copied()
+                .collect();
+            joins.sort();
+
+            for join in joins {
+                let depths: Vec<(&String, usize, usize)> = ranges
+                    .iter()
+                    .filter_map(|(branch, reached)| {
+                        reached
+                            .get(join)
+                            .map(|&(fewest, most)| (*branch, fewest + 1, most + 1))
+                    })
+                    .collect();
+                let first = depths[0].1;
+                if depths
+                    .iter()
+                    .all(|&(_, fewest, most)| fewest == first && most == first)
+                {
+                    continue;
+                }
+                let listed: Vec<String> = depths
+                    .iter()
+                    .map(|(branch, fewest, most)| {
+                        if fewest == most {
+                            format!("'{branch}' {fewest}")
+                        } else {
+                            format!("'{branch}' {fewest}-{most}")
+                        }
+                    })
+                    .collect();
+                result.warning(ValidationError::with_node(
+                    fork.as_str(),
+                    format!(
+                        "fan-out '{fork}' reaches join '{join}' at uneven hop depths ({}); \
+                         '{join}' runs once, after every branch that can still reach it \
+                         has arrived, so the shorter branches wait on the longest",
+                        listed.join(", ")
+                    ),
+                ));
+            }
+        }
+    }
 }
 
 /// The llm node key a typo most likely meant: at most two edits away and no
@@ -1491,6 +1613,19 @@ fn outgoing_node_ids(node: &Node) -> Vec<String> {
     declared_targets(node).into_iter().map(|(t, _)| t).collect()
 }
 
+/// The edges the main-flow frontier can follow: every declared target but
+/// a map's `branch`, whose subgraph runs inside the map node's own step.
+pub(super) fn flow_edges(node: &Node) -> Vec<String> {
+    match &node.node_type {
+        NodeType::Map(_) => node
+            .next
+            .as_ref()
+            .map(|t| t.as_slice().to_vec())
+            .unwrap_or_default(),
+        _ => outgoing_node_ids(node),
+    }
+}
+
 fn find_reachable_nodes(graph: &Graph) -> HashSet<String> {
     let mut reachable: HashSet<String> = HashSet::new();
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -1533,15 +1668,7 @@ fn main_flow_reachable(graph: &Graph) -> HashSet<String> {
         let Some(node) = graph.get_node(&id) else {
             continue;
         };
-        let edges: Vec<String> = match &node.node_type {
-            NodeType::Map(_) => node
-                .next
-                .as_ref()
-                .map(|t| t.as_slice().to_vec())
-                .unwrap_or_default(),
-            _ => outgoing_node_ids(node),
-        };
-        for next in edges {
+        for next in flow_edges(node) {
             if graph.has_node(&next) && reachable.insert(next.clone()) {
                 queue.push_back(next);
             }
@@ -1665,6 +1792,9 @@ fn primary_templated_fields(node: &Node) -> Vec<String> {
             let mut v = vec![n.prompt.clone()];
             if let Some(i) = &n.instructions {
                 v.push(i.clone());
+            }
+            if let Some(p) = &n.prompt_prefix {
+                v.push(p.to_string());
             }
             v
         }
@@ -1931,11 +2061,14 @@ mod tests {
                 state_updates: None,
                 output_schema: None,
                 timeout: None,
+                prompt_cache_ttl: None,
+                prompt_cache_history_ttl: None,
                 skills_enabled: None,
                 enabled_skills: None,
                 inject_skill_instructions: None,
                 skill_instructions: None,
                 can_spawn_agents: None,
+                prompt_prefix: None,
                 unknown_keys: Default::default(),
             }),
             next: next.map(NextTargets::from),
@@ -1956,6 +2089,80 @@ mod tests {
 
         assert!(!result.is_valid());
         assert!(result.errors.iter().any(|e| e.message.contains("ghost")));
+    }
+
+    #[test]
+    fn warns_on_unknown_llm_node_prompt_cache_ttl() {
+        let graph_with_ttl = |ttl: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_cache_ttl = Some(ttl.into());
+            }
+            graph_with(vec![("l", node), ("end", end_node("end"))], "l")
+        };
+        let ttl_warnings = |ttl: &str| {
+            validator()
+                .validate(&graph_with_ttl(ttl))
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("prompt_cache_ttl"))
+                .count()
+        };
+
+        assert_eq!(ttl_warnings("10m"), 1);
+        assert_eq!(ttl_warnings("1h"), 0);
+        assert_eq!(ttl_warnings("5m"), 0);
+    }
+
+    #[test]
+    fn warns_on_unknown_or_ineffective_llm_node_prompt_cache_history_ttl() {
+        let history_warnings = |ttl: Option<&str>, history: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_cache_ttl = ttl.map(Into::into);
+                llm.prompt_cache_history_ttl = Some(history.into());
+            }
+            let graph = graph_with(vec![("l", node), ("end", end_node("end"))], "l");
+            validator()
+                .validate(&graph)
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("prompt_cache_history_ttl"))
+                .map(|w| w.message)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(history_warnings(Some("1h"), "5m").is_empty());
+        assert!(history_warnings(Some("1h"), "1h").is_empty());
+        let unknown = history_warnings(Some("1h"), "10m");
+        assert_eq!(unknown.len(), 1);
+        assert!(unknown[0].contains("unknown prompt_cache_history_ttl '10m'"));
+        for ttl in [None, Some("5m")] {
+            let ineffective = history_warnings(ttl, "5m");
+            assert_eq!(ineffective.len(), 1);
+            assert!(ineffective[0].contains("has no effect unless prompt_cache_ttl is 1h"));
+        }
+    }
+
+    #[test]
+    fn warns_on_empty_llm_node_prompt_prefix() {
+        let prefix_warnings = |prefix: &str| {
+            let mut node = llm_node("l", None, Some("end"));
+            if let NodeType::Llm(llm) = &mut node.node_type {
+                llm.prompt_prefix = Some(prefix.into());
+            }
+            let graph = graph_with(vec![("l", node), ("end", end_node("end"))], "l");
+            validator()
+                .validate(&graph)
+                .warnings
+                .into_iter()
+                .filter(|w| w.message.contains("empty prompt_prefix"))
+                .count()
+        };
+
+        assert_eq!(prefix_warnings(""), 1);
+        assert_eq!(prefix_warnings("  "), 1);
+        assert_eq!(prefix_warnings("Facts: {{summary}}"), 0);
     }
 
     #[test]
@@ -2409,8 +2616,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_runs_exactly_thirty_passes() {
-        assert_eq!(validate_pass_count(include_str!("validator.rs")), Some(30));
+    fn validate_runs_exactly_thirty_one_passes() {
+        assert_eq!(validate_pass_count(include_str!("validator.rs")), Some(31));
     }
 
     #[test]
@@ -2426,8 +2633,8 @@ mod tests {
             "CRLF fixture must present the pin's end needle with CRLF bytes"
         );
 
-        assert_eq!(validate_pass_count(&lf), Some(30));
-        assert_eq!(validate_pass_count(&crlf), Some(30));
+        assert_eq!(validate_pass_count(&lf), Some(31));
+        assert_eq!(validate_pass_count(&crlf), Some(31));
         assert_eq!(validate_pass_count(&crlf), validate_pass_count(&lf));
     }
 
@@ -3690,6 +3897,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: Some("end".into()),
         };
@@ -3718,6 +3926,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: next.map(NextTargets::from),
         }
@@ -3830,6 +4039,70 @@ mod tests {
                 .any(|e| e.message.contains("no reducer is declared")),
             "expected no collision for disjoint keys: {:?}",
             result.errors
+        );
+    }
+
+    fn fork_join_graph(b_fallback: Option<&str>) -> Graph {
+        let mut fork = script_node("fork", "fork.sh", None);
+        fork.next = Some(NextTargets::Many(vec!["a".into(), "b".into()]));
+        let mut a = script_node("a", "a.sh", None);
+        a.next = Some(NextTargets::One("join".into()));
+        let mut b = script_node("b", "b.sh", b_fallback);
+        b.next = Some(NextTargets::One("join".into()));
+        let mut b_fault = script_node("b_fault", "b_fault.sh", None);
+        b_fault.next = Some(NextTargets::One("join".into()));
+        let mut join = script_node("join", "join.sh", None);
+        join.next = Some(NextTargets::One("done".into()));
+        graph_with(
+            vec![
+                ("fork", fork),
+                ("a", a),
+                ("b", b),
+                ("b_fault", b_fault),
+                ("join", join),
+                ("done", end_node("done")),
+            ],
+            "fork",
+        )
+    }
+
+    fn uneven_join_warnings(result: &ValidationResult) -> Vec<&str> {
+        result
+            .warnings
+            .iter()
+            .filter(|w| w.message.contains("uneven hop depths"))
+            .map(|w| w.message.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn fallback_detour_into_a_join_warns_with_each_branch_depth() {
+        let result = validator().validate(&fork_join_graph(Some("b_fault")));
+
+        assert_eq!(
+            uneven_join_warnings(&result),
+            vec![
+                "fan-out 'fork' reaches join 'join' at uneven hop depths ('a' 2, 'b' 2-3); \
+                 'join' runs once, after every branch that can still reach it has arrived, \
+                 so the shorter branches wait on the longest"
+            ],
+        );
+        let warning = result
+            .warnings
+            .iter()
+            .find(|w| w.message.contains("uneven hop depths"))
+            .unwrap();
+        assert_eq!(warning.node_id.as_deref(), Some("fork"));
+    }
+
+    #[test]
+    fn equal_depth_branches_do_not_warn_about_uneven_joins() {
+        let result = validator().validate(&fork_join_graph(None));
+
+        assert!(
+            uneven_join_warnings(&result).is_empty(),
+            "{:?}",
+            result.warnings
         );
     }
 
@@ -5386,6 +5659,27 @@ mod tests {
     }
 
     #[test]
+    fn parallel_read_in_a_prompt_prefix_of_sibling_write_errors() {
+        let mut reader = llm_with_prompt("worker_a", "Hello", Some("end"));
+        if let NodeType::Llm(ref mut n) = reader.node_type {
+            n.prompt_prefix = Some("Facts: {{summary}}".into());
+        }
+        let writer = llm_with_state_updates("worker_b", &[("summary", "static")], Some("end"));
+        let graph = fan_out_graph_with_two_workers(reader, writer);
+
+        let result = validator().validate(&graph);
+
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.message.contains("reads state key(s) `summary`")),
+            "a prompt_prefix template is a state read: {:?}",
+            result.errors
+        );
+    }
+
+    #[test]
     fn parallel_read_of_upstream_key_passes() {
         let reader_a = llm_with_prompt("worker_a", "Topic is {{topic}}", Some("end"));
         let reader_b = llm_with_prompt("worker_b", "Also {{topic}}", Some("end"));
@@ -5463,6 +5757,7 @@ mod tests {
                 output_key: "output".into(),
                 collect_into: "results".into(),
                 max_concurrency: None,
+                warm_start: None,
             }),
             next: Some("end".into()),
         };

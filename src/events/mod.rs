@@ -166,6 +166,12 @@ pub enum Event {
     ThinkingStopped {
         origin: Origin,
     },
+    /// The readable text of a completed thinking block, for display only;
+    /// the block itself travels with the reply's history.
+    ThinkingText {
+        text: String,
+        origin: Origin,
+    },
     AssistantText {
         text: String,
         markdown: bool,

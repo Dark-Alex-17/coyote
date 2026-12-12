@@ -1,5 +1,7 @@
 use crate::client::TokenUsage;
+use indexmap::IndexMap;
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 
 /// Usage and cost accumulated across every model call of one run, shared by
 /// the root context, its parallel branches and its spawned children.
@@ -14,6 +16,108 @@ struct RunStatsInner {
     usage: TokenUsage,
     cost_usd: f64,
     cost_unknown: bool,
+    /// The root's own usage while it has no session to hold it.
+    sessionless_own: IndexMap<String, UsageEntry>,
+    /// Usage of every context but the root, held until the root's session
+    /// takes it.
+    descendants: UsageLedger,
+}
+
+/// Usage summed over a set of model calls that reported it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub calls: u64,
+    pub tokens: TokenUsage,
+    pub cost_usd: f64,
+    /// Calls whose cost could not be computed; `cost_usd` leaves them out.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unpriced_calls: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+impl UsageEntry {
+    pub fn record(&mut self, usage: &TokenUsage, cost: Option<f64>) {
+        self.calls = self.calls.saturating_add(1);
+        self.tokens.accumulate(usage);
+        match cost {
+            Some(cost) => self.cost_usd += cost,
+            None => self.unpriced_calls = self.unpriced_calls.saturating_add(1),
+        }
+    }
+
+    pub fn merge(&mut self, other: &UsageEntry) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.tokens.accumulate(&other.tokens);
+        self.cost_usd += other.cost_usd;
+        self.unpriced_calls = self.unpriced_calls.saturating_add(other.unpriced_calls);
+    }
+}
+
+/// The same usage keyed two ways: by model id and by the agent, graph node
+/// or macro that made the calls.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageLedger {
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    by_model: IndexMap<String, UsageEntry>,
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    by_agent: IndexMap<String, UsageEntry>,
+}
+
+impl UsageLedger {
+    pub fn is_empty(&self) -> bool {
+        self.by_model.is_empty() && self.by_agent.is_empty()
+    }
+
+    pub fn by_model(&self) -> &IndexMap<String, UsageEntry> {
+        &self.by_model
+    }
+
+    pub fn by_agent(&self) -> &IndexMap<String, UsageEntry> {
+        &self.by_agent
+    }
+
+    pub fn record(&mut self, agent: &str, model: &str, usage: &TokenUsage, cost: Option<f64>) {
+        record_by_key(&mut self.by_model, model, usage, cost);
+        record_by_key(&mut self.by_agent, agent, usage, cost);
+    }
+
+    pub fn merge(&mut self, other: &UsageLedger) {
+        merge_by_key(&mut self.by_model, &other.by_model);
+        merge_by_key(&mut self.by_agent, &other.by_agent);
+    }
+
+    /// Every call in the ledger, summed once.
+    pub fn total(&self) -> UsageEntry {
+        let mut total = UsageEntry::default();
+        for entry in self.by_agent.values() {
+            total.merge(entry);
+        }
+        total
+    }
+}
+
+pub fn record_by_key(
+    entries: &mut IndexMap<String, UsageEntry>,
+    key: &str,
+    usage: &TokenUsage,
+    cost: Option<f64>,
+) {
+    entries
+        .entry(key.to_string())
+        .or_default()
+        .record(usage, cost);
+}
+
+pub fn merge_by_key(
+    entries: &mut IndexMap<String, UsageEntry>,
+    other: &IndexMap<String, UsageEntry>,
+) {
+    for (key, entry) in other {
+        entries.entry(key.clone()).or_default().merge(entry);
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +178,36 @@ impl RunStats {
             cache_creation_input_tokens: inner.usage.cache_creation_input_tokens,
             total_cost_usd: (!inner.cost_unknown).then_some(inner.cost_usd),
         }
+    }
+
+    pub fn record_sessionless_own(&self, model: &str, usage: &TokenUsage, cost: Option<f64>) {
+        record_by_key(&mut self.inner.lock().sessionless_own, model, usage, cost);
+    }
+
+    pub fn sessionless_own(&self) -> IndexMap<String, UsageEntry> {
+        self.inner.lock().sessionless_own.clone()
+    }
+
+    pub fn record_descendant(
+        &self,
+        agent: &str,
+        model: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+    ) {
+        self.inner
+            .lock()
+            .descendants
+            .record(agent, model, usage, cost);
+    }
+
+    /// The descendant usage not yet taken, left in place.
+    pub fn descendants(&self) -> UsageLedger {
+        self.inner.lock().descendants.clone()
+    }
+
+    pub fn take_descendants(&self) -> UsageLedger {
+        std::mem::take(&mut self.inner.lock().descendants)
     }
 }
 
@@ -179,5 +313,100 @@ mod tests {
         assert_eq!(snapshot.model_calls, 1);
         assert_eq!(snapshot.input_tokens, None);
         assert_eq!(snapshot.total_cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn descendant_ledger_sums_by_model_and_agent() {
+        let stats = RunStats::default();
+        stats.record_descendant(
+            "explore",
+            "claude:haiku",
+            &usage(10, 5, Some(100)),
+            Some(0.25),
+        );
+        stats.record_descendant("explore", "claude:sonnet", &usage(3, 1, None), Some(0.5));
+        stats.record_descendant("review", "claude:haiku", &usage(7, 2, None), None);
+
+        let ledger = stats.descendants();
+        let haiku = &ledger.by_model()["claude:haiku"];
+        assert_eq!(haiku.calls, 2);
+        assert_eq!(haiku.tokens.input_tokens, Some(17));
+        assert_eq!(haiku.tokens.cache_read_input_tokens, Some(100));
+        assert!((haiku.cost_usd - 0.25).abs() < 1e-12);
+        let explore = &ledger.by_agent()["explore"];
+        assert_eq!(explore.calls, 2);
+        assert_eq!(explore.tokens.output_tokens, Some(6));
+        assert!((explore.cost_usd - 0.75).abs() < 1e-12);
+        assert_eq!(ledger.by_agent()["review"].calls, 1);
+
+        let total = ledger.total();
+        assert_eq!(total.calls, 3);
+        assert_eq!(total.tokens.input_tokens, Some(20));
+        assert!((total.cost_usd - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn descendant_usage_stays_out_of_the_run_snapshot() {
+        let stats = RunStats::default();
+        let before = stats.snapshot();
+        stats.record_descendant("explore", "m", &usage(10, 5, None), Some(0.25));
+        stats.record_sessionless_own("m", &usage(10, 5, None), Some(0.25));
+        assert_eq!(stats.snapshot(), before);
+    }
+
+    #[test]
+    fn take_descendants_drains() {
+        let stats = RunStats::default();
+        stats.record_descendant("explore", "m", &usage(10, 5, None), Some(0.25));
+
+        let taken = stats.take_descendants();
+        assert_eq!(taken.total().calls, 1);
+        assert!(stats.descendants().is_empty());
+        assert!(stats.take_descendants().is_empty());
+    }
+
+    #[test]
+    fn ledger_merge_adds_entries_key_by_key() {
+        let mut ledger = UsageLedger::default();
+        ledger.record("a", "m", &usage(1, 1, None), Some(0.1));
+        let mut other = UsageLedger::default();
+        other.record("a", "m", &usage(2, 2, None), Some(0.2));
+        other.record("b", "n", &usage(3, 3, None), Some(0.3));
+
+        ledger.merge(&other);
+
+        assert_eq!(ledger.by_model()["m"].calls, 2);
+        assert_eq!(ledger.by_model()["m"].tokens.input_tokens, Some(3));
+        assert_eq!(ledger.by_agent()["b"].calls, 1);
+        assert!((ledger.total().cost_usd - 0.6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn unpriced_calls_are_counted_merged_and_serialized_only_when_nonzero() {
+        let mut entry = UsageEntry::default();
+        entry.record(&usage(1, 1, None), Some(0.0));
+        assert_eq!(entry.unpriced_calls, 0);
+        let json = serde_json::to_value(&entry).unwrap();
+        assert!(json.get("unpriced_calls").is_none(), "{json}");
+
+        entry.record(&usage(1, 1, None), None);
+        let mut other = UsageEntry::default();
+        other.record(&usage(1, 1, None), None);
+        entry.merge(&other);
+        assert_eq!(entry.calls, 3);
+        assert_eq!(entry.unpriced_calls, 2);
+
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["unpriced_calls"], 2);
+        let back: UsageEntry = serde_json::from_value(json).unwrap();
+        assert_eq!(back, entry);
+
+        let legacy: UsageEntry = serde_json::from_value(serde_json::json!({
+            "calls": 1,
+            "tokens": {},
+            "cost_usd": 0.5,
+        }))
+        .unwrap();
+        assert_eq!(legacy.unpriced_calls, 0);
     }
 }

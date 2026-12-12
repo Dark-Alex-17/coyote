@@ -12,9 +12,13 @@ use super::request_context::{
     SUMMARIZATION_CHUNK_BUDGET_RATIO, SUMMARIZATION_WINDOW_FALLBACK_TOKENS,
     plan_summarization_chunks, render_summarization_chunk,
 };
+use super::run_stats::RunStats;
 use super::session::KeepPolicy;
 use super::todo::TodoList;
-use super::{Input, RequestContext, RoleLike, SUMMARY_CONTEXT_PROMPT, Session};
+use super::usage_ledger::{self, UsagePurpose, UsageTags};
+use super::{
+    AppConfig, ChatText, Input, RequestContext, RoleLike, SUMMARY_CONTEXT_PROMPT, Session,
+};
 use crate::client::{Message, MessageRole, Model, ModelType};
 use crate::config::mesh_config::MeshBrief;
 use crate::mesh::brief::{DIGEST_MAX_CHARS, Digest, render_todo, sanitize_block};
@@ -64,6 +68,38 @@ pub(crate) struct DigestRequest {
     pub prompt: String,
     pub covered_messages: usize,
     pub todo: Option<String>,
+    pub usage: DigestUsage,
+}
+
+/// Where a digest's model calls are accounted once the context is out of reach: the
+/// usage ledger, and the run's descendant totals the root's session absorbs.
+pub(crate) struct DigestUsage {
+    app: Arc<AppConfig>,
+    tags: UsageTags,
+    run_stats: Arc<RunStats>,
+}
+
+impl DigestUsage {
+    fn record(&self, chat: &ChatText) {
+        let Some(usage) = &chat.usage else {
+            return;
+        };
+        let purpose = UsagePurpose::MeshDigest;
+        usage_ledger::record_detached(
+            &self.app,
+            &self.tags,
+            purpose,
+            &chat.model,
+            usage,
+            chat.estimate.any(),
+        );
+        self.run_stats.record_descendant(
+            purpose.label(),
+            &chat.model.id(),
+            usage,
+            usage.billed_cost_usd(&chat.model),
+        );
+    }
 }
 
 impl RequestContext {
@@ -97,6 +133,11 @@ impl RequestContext {
             covered_messages: digest_message_count(session),
             todo: render_todo(&self.todo_list)
                 .and_then(|todo| sanitize_block(&todo, DIGEST_TODO_MAX_CHARS)),
+            usage: DigestUsage {
+                app: self.app.config.clone(),
+                tags: self.usage_tags(),
+                run_stats: self.run_stats.clone(),
+            },
         })
     }
 }
@@ -171,7 +212,7 @@ pub(crate) fn resolve_digest_model(ctx: &RequestContext) -> Option<Model> {
 pub(crate) async fn run_mesh_digest<F, Fut>(request: DigestRequest, fetch: F) -> Result<Digest>
 where
     F: Fn(Input) -> Fut,
-    Fut: Future<Output = Result<String>>,
+    Fut: Future<Output = Result<ChatText>>,
 {
     let DigestRequest {
         messages,
@@ -183,6 +224,7 @@ where
         prompt,
         covered_messages,
         todo,
+        usage,
     } = request;
     let chunks: Vec<String> = plan_summarization_chunks(&session_model, &messages, chunk_budget)
         .into_iter()
@@ -197,12 +239,12 @@ where
             chunk,
             todo.as_deref(),
         ));
-        summary = match model.as_ref() {
+        let chat = match model.as_ref() {
             Some(model) => {
                 let mut routed = input.clone();
                 routed.set_role_model(model.clone());
                 match fetch(routed).await {
-                    Ok(summary) => summary,
+                    Ok(chat) => chat,
                     Err(err) => {
                         warn!(
                             "Mesh brief model '{}' failed: {}; falling back to the session model '{}' for this digest step",
@@ -216,6 +258,8 @@ where
             }
             None => fetch(input).await?,
         };
+        usage.record(&chat);
+        summary = chat.text;
     }
     let text = sanitize_block(&summary, DIGEST_MAX_CHARS)
         .ok_or_else(|| anyhow!("The model returned an empty digest"))?;
@@ -251,13 +295,13 @@ fn compose_digest_request(
     }
 }
 
-async fn timed_fetch(input: Input) -> Result<String> {
+async fn timed_fetch(input: Input) -> Result<ChatText> {
     timed_fetch_within(MESH_DIGEST_REQUEST_TIMEOUT, input.fetch_chat_text()).await
 }
 
-async fn timed_fetch_within<Fut>(timeout: Duration, fetch: Fut) -> Result<String>
+async fn timed_fetch_within<T, Fut>(timeout: Duration, fetch: Fut) -> Result<T>
 where
-    Fut: Future<Output = Result<String>>,
+    Fut: Future<Output = Result<T>>,
 {
     tokio::time::timeout(timeout, fetch).await.map_err(|_| {
         anyhow!(
@@ -391,7 +435,7 @@ impl MeshDigestDriver {
         fetch: F,
     ) where
         F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String>> + Send,
+        Fut: Future<Output = Result<ChatText>> + Send,
     {
         if self.last_session.as_ref() != Some(&SessionFingerprint::of(ctx)) {
             debug!(
@@ -437,7 +481,7 @@ impl MeshDigestDriver {
         fetch: F,
     ) where
         F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String>> + Send,
+        Fut: Future<Output = Result<ChatText>> + Send,
     {
         let Some(ctx) = ctx.try_read() else {
             debug!("Mesh digest skipped this turn boundary: the session context is busy");
@@ -465,7 +509,7 @@ impl MeshDigestDriver {
         fetch: F,
     ) where
         F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String>> + Send,
+        Fut: Future<Output = Result<ChatText>> + Send,
     {
         if let Some(planned) = self.plan_from(ctx, now, true) {
             self.spawn_generation(planned, now, false, fetch);
@@ -480,7 +524,7 @@ impl MeshDigestDriver {
         fetch: F,
     ) where
         F: Fn(Input) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<String>> + Send,
+        Fut: Future<Output = Result<ChatText>> + Send,
     {
         let PlannedDigest {
             request,
@@ -659,7 +703,7 @@ mod tests {
     use crate::mesh::snapshot::TurnState;
     #[cfg(unix)]
     use crate::testing::TestConfigDirGuard;
-    use crate::testing::{install_log_collector, warn_snapshot};
+    use crate::testing::{CacheDirGuard, install_log_collector, warn_snapshot};
 
     /// The compression policy with no token budget, so `last` alone decides.
     fn keep(last: usize) -> KeepPolicy {
@@ -668,7 +712,6 @@ mod tests {
             tokens: usize::MAX,
         }
     }
-    #[cfg(unix)]
     use serial_test::serial;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -733,7 +776,7 @@ mod tests {
         fail_first_call: bool,
     }
 
-    type BoxedReply = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+    type BoxedReply = Pin<Box<dyn Future<Output = Result<ChatText>> + Send>>;
 
     impl FakeModel {
         fn gated() -> (Arc<Self>, Arc<Notify>) {
@@ -768,7 +811,7 @@ mod tests {
                     if model.fail_first_call && call == 0 {
                         return Err(anyhow!("the model is down"));
                     }
-                    Ok(reply.to_string())
+                    Ok(ChatText::text_only(reply))
                 })
             }
         }
@@ -907,9 +950,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_fetch_past_the_timeout_is_an_error() {
-        let err = timed_fetch_within(Duration::from_millis(10), std::future::pending())
-            .await
-            .unwrap_err();
+        let err = timed_fetch_within(
+            Duration::from_millis(10),
+            std::future::pending::<Result<()>>(),
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
     }
 
@@ -1340,7 +1386,7 @@ mod tests {
                 let seen = Arc::clone(&seen);
                 async move {
                     seen.lock().push(input.role().model().id());
-                    Ok(FIXED_DIGEST.to_string())
+                    Ok(ChatText::text_only(FIXED_DIGEST))
                 }
             }
         };
@@ -1370,7 +1416,7 @@ mod tests {
                     if calls.fetch_add(1, Ordering::SeqCst) == 0 {
                         Err(anyhow!("boom"))
                     } else {
-                        Ok(FIXED_DIGEST.to_string())
+                        Ok(ChatText::text_only(FIXED_DIGEST))
                     }
                 }
             }
@@ -1383,6 +1429,58 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert_eq!(seen[0], "openai:brief-model");
         assert_ne!(seen[1], "openai:brief-model");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn each_digest_call_is_totalled_as_a_mesh_digest_descendant_and_ledger_line() {
+        let guard = CacheDirGuard::new("mesh-digest-ledger");
+        let mut ctx = test_ctx(MeshBrief::Auto);
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .set_name("digest-session".to_string());
+        ctx.graph_node = Some("brief".to_string());
+        add_n_turns(&mut ctx, 1);
+        let request = ctx.mesh_digest_request().unwrap();
+        let fetch = |_: Input| async {
+            Ok(ChatText {
+                usage: Some(crate::client::TokenUsage {
+                    input_tokens: Some(300),
+                    output_tokens: Some(40),
+                    ..Default::default()
+                }),
+                model: named_model("digest-model"),
+                ..ChatText::text_only(FIXED_DIGEST)
+            })
+        };
+
+        run_mesh_digest(request, fetch).await.unwrap();
+
+        let descendants = ctx.run_stats.descendants();
+        let entry = &descendants.by_agent()["mesh-digest"];
+        assert_eq!(entry.calls, 1);
+        assert_eq!(entry.tokens.input_tokens, Some(300));
+        assert_eq!(entry.tokens.output_tokens, Some(40));
+        assert_eq!(descendants.by_model()["openai:digest-model"].calls, 1);
+        let usage_dir = guard.root.join("usage");
+        let files: Vec<PathBuf> = fs::read_dir(&usage_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines: Vec<serde_json::Value> = fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "mesh-digest");
+        assert_eq!(lines[0]["session"], "digest-session");
+        assert_eq!(lines[0]["node"], "brief");
+        assert_eq!(lines[0]["model"], "openai:digest-model");
+        assert_eq!(lines[0]["input"], 300);
     }
 
     fn shared(ctx: RequestContext) -> Arc<RwLock<RequestContext>> {

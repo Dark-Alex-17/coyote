@@ -14,6 +14,7 @@ mod path;
 pub(crate) mod process;
 mod render_prompt;
 mod request;
+pub(crate) mod spill;
 mod spinner;
 mod task_cancel_guard;
 pub(crate) mod untrusted_content;

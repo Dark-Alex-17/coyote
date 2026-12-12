@@ -1,11 +1,12 @@
 use super::bundles::installed_bundle_names;
 use super::child_sessions::{self, ChildSessionRoot, RootFile};
+use super::cost_report::{CacheHitWindow, cache_hit_warning, render_cost_report};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
 use super::mesh_config::{MeshBrief, render_mesh_info};
 use super::notices::{NoticeChange, NoticeStore};
 use super::rag_cache::{RagCache, RagKey};
-use super::run_stats::{RunCallOutcome, RunStats};
+use super::run_stats::{RunCallOutcome, RunStats, UsageEntry, record_by_key};
 use super::session::{
     AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession, ForkRekey,
     INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SystemPromptSplit,
@@ -14,14 +15,18 @@ use super::session::{
 };
 use super::skill::{SKILL_SCAFFOLD, Skill};
 use super::skill_policy::SkillPolicy;
-use super::skill_registry::{AgentToolGate, SkillRegistry};
+use super::skill_registry::{
+    AgentToolGate, SkillBodyMode, SkillRegistry, grants_cover_tool, skill_instructions_block,
+    strip_skill_blocks,
+};
 use super::todo::TodoList;
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
+use super::usage_ledger::{self, UsagePurpose, UsageRecord, UsageTags};
 use super::{
     AGENTS_DIR_NAME, Agent, AgentVariables, AppConfig, AppState, AssetCategory, CREATE_TITLE_ROLE,
-    CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
+    ChatText, CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
     MacroAllowlistLevel, MacroPolicy, MacroSource, MacroState, RESERVED_MACRO_NAMES, RIGHT_PROMPT,
     ResolvedMacro, Role, RoleLike, SESSIONS_DIR_NAME, SUMMARIZATION_PROMPT, SUMMARY_CONTEXT_PROMPT,
     StateFlags, TEMP_ROLE_NAME, TEMP_SESSION_NAME, UiKind, UiMode, WorkingMode, bundles,
@@ -31,9 +36,9 @@ use super::{MessageContentToolCalls, prompts};
 use crate::client::native_format::NativeFormatState;
 use crate::client::{
     Message, MessageContent, MessageRole, Model, ModelType, RunUsage, ThinkingBlock, TokenUsage,
-    list_models,
+    UsageEstimate, list_models,
 };
-use crate::events::{self, AgentOutcome, Event, Origin};
+use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
@@ -49,8 +54,8 @@ use crate::function::{
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpServerFeatures, McpServersConfig, McpTransportType, is_auth_required_error,
-    is_mcp_meta_function, mcp_meta_function_names,
+    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType,
+    is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
 };
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
@@ -78,7 +83,7 @@ use crate::supervisor::Supervisor;
 use crate::supervisor::escalation::EscalationQueue;
 use crate::supervisor::mailbox::{Inbox, PeerRegistry};
 use crate::supervisor::notification::NotificationQueue;
-use crate::turn::{StdoutSink, UiSink};
+use crate::turn::{StdoutSink, UiSink, emit_notice};
 use crate::utils::fs::refuse_symlinked_dir;
 use crate::utils::process::ProcessStamp;
 use crate::utils::{
@@ -126,24 +131,69 @@ pub(crate) fn expand_enabled_mcp_server_ids(
     mcp_config: &McpServersConfig,
     enabled_mcp_servers: &[String],
 ) -> Vec<String> {
-    if enabled_mcp_servers.iter().any(|s| s.trim() == "all") {
-        return mcp_config.mcp_servers.keys().cloned().collect();
+    requested_mcp_ids(app, mcp_config, enabled_mcp_servers)
+        .into_iter()
+        .filter(|id| mcp_config.mcp_servers.contains_key(id))
+        .collect()
+}
+
+/// The blocked servers `enabled_mcp_servers` asks for, each once with its
+/// missing secrets.
+fn blocked_requested_ids(
+    app: &AppConfig,
+    mcp_config: &McpServersConfig,
+    enabled_mcp_servers: &[String],
+) -> Vec<(String, Vec<String>)> {
+    let mut seen = HashSet::new();
+    requested_mcp_ids(app, mcp_config, enabled_mcp_servers)
+        .into_iter()
+        .filter(|id| seen.insert(id.clone()))
+        .filter_map(|id| {
+            let secrets = mcp_config.blocked.get(&id)?.clone();
+            Some((id, secrets))
+        })
+        .collect()
+}
+
+/// The ids `requested` names, in request order and possibly repeated. `all`
+/// anywhere means every configured server, loaded first. A configured server
+/// name, loaded or blocked, wins over an alias of the same name, so a blocked
+/// name never expands to that alias's members. Alias members are not checked
+/// against the configuration; callers filter.
+fn requested_mcp_ids(
+    app: &AppConfig,
+    mcp_config: &McpServersConfig,
+    requested: &[String],
+) -> Vec<String> {
+    if requested.iter().any(|s| s.trim() == "all") {
+        return configured_mcp_server_ids(mcp_config);
     }
 
-    let mut ids = Vec::new();
-    for item in enabled_mcp_servers.iter().map(|s| s.trim()) {
-        if mcp_config.mcp_servers.contains_key(item) {
-            ids.push(item.to_string());
-        } else {
-            for mapped_id in expand_mcp_server_alias(&app.mapping_mcp_servers, item) {
-                if mcp_config.mcp_servers.contains_key(&mapped_id) {
-                    ids.push(mapped_id);
-                }
+    requested
+        .iter()
+        .map(|s| s.trim())
+        .flat_map(|item| {
+            if is_configured_mcp_server(mcp_config, item) {
+                vec![item.to_string()]
+            } else {
+                expand_mcp_server_alias(&app.mapping_mcp_servers, item)
             }
-        }
-    }
+        })
+        .collect()
+}
 
-    ids
+/// Configured server ids, including the ones blocked by missing secrets.
+fn configured_mcp_server_ids(mcp_config: &McpServersConfig) -> Vec<String> {
+    mcp_config
+        .mcp_servers
+        .keys()
+        .chain(mcp_config.blocked.keys())
+        .cloned()
+        .collect()
+}
+
+fn is_configured_mcp_server(mcp_config: &McpServersConfig, id: &str) -> bool {
+    mcp_config.mcp_servers.contains_key(id) || mcp_config.blocked.contains_key(id)
 }
 
 /// The agent's declared servers followed by `additions`, each once; just
@@ -1079,6 +1129,14 @@ fn token_usage_log_line(
     line
 }
 
+fn token_usage_log_level(app: &AppConfig) -> log::Level {
+    if app.log_token_usage {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    }
+}
+
 /// Seeds a delegate's shared variables from the session block's
 /// `chat.variables`, prompting for whatever the block and the declared
 /// defaults leave unset. A no-op when the delegate declares no variables or
@@ -1377,6 +1435,12 @@ pub struct RequestContext {
     /// the handle can read the total after every context in the run is gone.
     pub run_usage: Arc<RunUsage>,
 
+    /// A child's graph-branch usage, by model, shared with its branch forks.
+    /// A branch's session is a clone that is never written back, so the child
+    /// folds this into its own session once its graph run ends. `None` on a
+    /// root context, whose branch usage reaches its session as descendants.
+    branch_usage: Option<Arc<parking_lot::Mutex<IndexMap<String, UsageEntry>>>>,
+
     /// Prompt-side tokens from the most recent request that reported usage.
     /// Unlike `last_token_usage`, this is never clobbered by requests that
     /// report nothing (e.g. a stream rejected before `message_start`), so the
@@ -1425,6 +1489,9 @@ pub struct RequestContext {
     /// the "tools unavailable" warning prints once per RequestContext; reset
     /// on use_session/exit_session (and on use_agent/exit_agent).
     pub graph_chat_fc_warned: bool,
+    /// This context's own prompt-cache hit rate; forks and children start
+    /// their own, since each sends a different prompt.
+    pub(crate) cache_hit_window: CacheHitWindow,
     /// Branch taken by the most recent graph turn and whether the caller forced it.
     pub last_graph_branch: Option<(Branch, bool)>,
     /// The config agent engaged for the session's chat turns, when
@@ -1460,8 +1527,8 @@ pub struct RequestContext {
     /// it and children start without.
     pub refused_after_output: Option<Arc<AtomicBool>>,
     /// Usage accumulator for the whole run, shared with every branch fork
-    /// and spawned child. `None` unless a caller began one on the root.
-    pub run_stats: Option<Arc<RunStats>>,
+    /// and spawned child.
+    pub run_stats: Arc<RunStats>,
     pub notification_queue: Arc<NotificationQueue>,
     pub current_depth: usize,
     pub auto_continue_count: usize,
@@ -1550,6 +1617,7 @@ impl RequestContext {
             last_token_usage: None,
             last_cost: None,
             run_usage: Arc::new(RunUsage::default()),
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -1561,6 +1629,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -1574,7 +1643,7 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: None,
             refused_after_output: None,
-            run_stats: None,
+            run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -1651,6 +1720,7 @@ impl RequestContext {
             last_token_usage: None,
             last_cost: None,
             run_usage: Arc::new(RunUsage::default()),
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -1666,6 +1736,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -1679,7 +1750,7 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: None,
             refused_after_output: None,
-            run_stats: None,
+            run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -1793,6 +1864,7 @@ impl RequestContext {
             last_token_usage: self.last_token_usage.clone(),
             last_cost: self.last_cost,
             run_usage: Arc::clone(&self.run_usage),
+            branch_usage: self.branch_usage.clone(),
             last_prompt_token_usage: self.last_prompt_token_usage,
             valve_checkpoint_floor: self.valve_checkpoint_floor,
             system_prompt_split: parking_lot::Mutex::new(*self.system_prompt_split.lock()),
@@ -1804,6 +1876,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: false,
             graph_chat_fc_warned: self.graph_chat_fc_warned,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: self.last_graph_branch,
             delegate,
             child_session_root: self.child_session_root.clone(),
@@ -1878,6 +1951,7 @@ impl RequestContext {
             last_token_usage: None,
             last_cost: None,
             run_usage: Arc::new(RunUsage::default()),
+            branch_usage: Some(Arc::default()),
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -1893,6 +1967,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: parent.child_session_root.clone(),
@@ -2061,16 +2136,12 @@ impl RequestContext {
     }
 
     pub fn begin_run_stats(&mut self) -> Arc<RunStats> {
-        self.run_stats
-            .get_or_insert_with(|| Arc::new(RunStats::default()))
-            .clone()
+        self.run_stats.clone()
     }
 
-    /// Records one attempted model call on the run's accumulator, if any.
+    /// Records one attempted model call on the run's accumulator.
     pub fn record_run_call(&self, outcome: RunCallOutcome) {
-        if let Some(stats) = &self.run_stats {
-            stats.record_outcome(outcome);
-        }
+        self.run_stats.record_outcome(outcome);
     }
 
     pub fn ensure_inbox(&mut self) -> Arc<Inbox> {
@@ -2413,6 +2484,14 @@ impl RequestContext {
     }
 
     pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
+        if let Some(secrets) = self
+            .app
+            .mcp_config
+            .as_ref()
+            .and_then(|config| config.blocked.get(name))
+        {
+            bail!("{}", self.mcp_missing_secrets_message(name, secrets));
+        }
         let Some(spec) = self
             .app
             .mcp_config
@@ -2732,6 +2811,7 @@ impl RequestContext {
                 None,
             );
         }
+        self.absorb_descendant_usage();
         let mut taken = self.session.take();
         // A built-in's sessions dir is inside its per-process temp dir, so a saved
         // file would vanish moments later; the session is discarded outright.
@@ -2832,6 +2912,7 @@ impl RequestContext {
         }
         let session_path = self.session_file_for(&session_name, scope);
         let is_repl = self.working_mode.is_repl();
+        self.absorb_descendant_usage();
         let session = self.session.as_mut().unwrap();
         session.save(&session_name, &session_path, is_repl)?;
         session.set_scope(scope);
@@ -3152,6 +3233,7 @@ impl RequestContext {
         if dry_run || !self.persists_session {
             return Ok(());
         }
+        self.absorb_descendant_usage();
         let is_child = self.self_agent_id.is_some();
         let save_default = self.app.config.save_session;
         let Some(session) = self.session.as_mut() else {
@@ -3640,9 +3722,14 @@ impl RequestContext {
         }
 
         let agent_gate = self.agent_tool_gate(app);
+        let body_mode = if self.session.is_some() {
+            SkillBodyMode::Omit
+        } else {
+            SkillBodyMode::Append
+        };
         Ok((
             self.skill_registry
-                .effective_role(&role, &policy, agent_gate.as_ref()),
+                .effective_role(&role, &policy, agent_gate.as_ref(), body_mode),
             prompt_split,
         ))
     }
@@ -4154,11 +4241,12 @@ impl RequestContext {
         }
 
         let configured_keys: Vec<String> = match &self.app.mcp_config {
-            Some(mcp_config) if !mcp_config.mcp_servers.is_empty() => {
-                mcp_config.mcp_servers.keys().cloned().collect()
-            }
-            _ => bail!("No MCP servers are configured. Please configure MCP servers first."),
+            Some(mcp_config) => configured_mcp_server_ids(mcp_config),
+            None => vec![],
         };
+        if configured_keys.is_empty() {
+            bail!("No MCP servers are configured. Please configure MCP servers first.");
+        }
         let is_alias = self.app.config.mapping_mcp_servers.contains_key(name);
         // 'all' is never an addition, so disabling it under an agent goes on
         // to the usual nothing-to-do answer.
@@ -4168,6 +4256,19 @@ impl RequestContext {
                 "MCP server '{name}' is not configured. Run `{}` to see what's available",
                 self.render_hints(".list mcp-servers")
             );
+        }
+        if enable
+            && name != "all"
+            && let Some(mcp_config) = &self.app.mcp_config
+        {
+            let blocked = blocked_requested_ids(&self.app.config, mcp_config, &[name.to_string()]);
+            if !blocked.is_empty() {
+                let messages: Vec<String> = blocked
+                    .iter()
+                    .map(|(id, secrets)| self.mcp_missing_secrets_message(id, secrets))
+                    .collect();
+                bail!("{}", messages.join("\n"));
+            }
         }
 
         if self.agent_accepting_mcp_additions().is_some() {
@@ -4838,6 +4939,7 @@ impl RequestContext {
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
             ),
+            ("auto_expand_thinking", app.auto_expand_thinking.to_string()),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),
@@ -4972,37 +5074,118 @@ impl RequestContext {
         }
     }
 
+    #[cfg(test)]
     pub fn record_token_usage(&mut self, usage: Option<TokenUsage>, model: &Model) {
+        self.record_token_usage_estimated(usage, model, UsageEstimate::default());
+    }
+
+    /// Records one chat call of this context's turn. An estimated prompt is
+    /// a guess with no cache reads in it, so it neither feeds the cache
+    /// hit-rate window nor replaces the last measured prompt size that
+    /// compression decisions read.
+    pub fn record_token_usage_estimated(
+        &mut self,
+        usage: Option<TokenUsage>,
+        model: &Model,
+        estimate: UsageEstimate,
+    ) {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
-        let billed = usage.as_ref().and_then(|u| u.billed_cost_usd(model));
         if let Some(usage) = &usage {
-            debug!(
-                "{}",
-                token_usage_log_line(
-                    self.self_agent_id.as_deref().unwrap_or("root"),
-                    &model.id(),
-                    usage,
-                    billed,
-                )
-            );
-            if let Some(session) = self.session.as_mut() {
-                session.accumulate_token_usage(usage);
-                if let Some(cost) = cost {
-                    session.accumulate_cost(cost);
+            let label = if self.records_own_usage() {
+                "root".to_string()
+            } else {
+                self.usage_label()
+            };
+            let billed = usage.billed_cost_usd(model);
+            self.account_usage(label, &model.id(), usage, cost, billed, estimate);
+            if !estimate.prompt {
+                self.observe_cache_hit_rate(usage);
+                // Partial usage from an aborted stream lands here on purpose:
+                // it is a genuine API-reported prompt measurement, not noise.
+                // Only usage-less recordings (failed requests) leave the
+                // previous measurement in place.
+                let prompt_tokens = usage.total_prompt_tokens();
+                if prompt_tokens > 0 {
+                    self.last_prompt_token_usage = Some(prompt_tokens as usize);
                 }
-            }
-            self.run_usage.record(usage, cost);
-            // Partial usage from an aborted stream lands here on purpose:
-            // it is a genuine API-reported prompt measurement, not noise.
-            // Only usage-less recordings (failed requests) leave the
-            // previous measurement in place.
-            let prompt_tokens = usage.total_prompt_tokens();
-            if prompt_tokens > 0 {
-                self.last_prompt_token_usage = Some(prompt_tokens as usize);
             }
         }
         self.last_token_usage = usage;
         self.last_cost = cost;
+        self.publish_usage_updated();
+    }
+
+    /// Records a call made on the context's behalf outside its turn, such as
+    /// a compression fold or a session title. It counts toward the session
+    /// and run cost but is not a turn: the last-call readings, the cache
+    /// window and the run's call count stay as they were.
+    pub fn record_side_call_usage(
+        &mut self,
+        purpose: UsagePurpose,
+        model: &Model,
+        usage: Option<TokenUsage>,
+        estimate: UsageEstimate,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let cost = usage.cost_usd(model);
+        let billed = usage.billed_cost_usd(model);
+        self.account_usage(
+            purpose.label().to_string(),
+            &model.id(),
+            &usage,
+            cost,
+            billed,
+            estimate,
+        );
+        self.publish_usage_updated();
+    }
+
+    /// Adds one call's usage to the log, the ledger, the session (or the
+    /// run's descendant and sessionless totals) and the run usage. Those
+    /// totals take the billed cost, so a call with no price is counted as
+    /// unpriced rather than free.
+    fn account_usage(
+        &mut self,
+        ledger_label: String,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+        billed: Option<f64>,
+        estimate: UsageEstimate,
+    ) {
+        let agent = self.self_agent_id.as_deref().unwrap_or("root");
+        log!(
+            token_usage_log_level(&self.app.config),
+            "{}",
+            token_usage_log_line(agent, model_id, usage, billed)
+        );
+        let record = UsageRecord {
+            label: ledger_label,
+            estimated: estimate.any(),
+            ..UsageRecord::new(model_id, usage, cost, billed).tagged(&self.usage_tags())
+        };
+        usage_ledger::write(&self.app.config, &record);
+        if let Some(session) = self.session.as_mut() {
+            session.accumulate_model_usage(model_id, usage, billed);
+            if !self.persists_session
+                && let Some(branch_usage) = &self.branch_usage
+            {
+                record_by_key(&mut branch_usage.lock(), model_id, usage, billed);
+            }
+        }
+        if !self.records_own_usage() {
+            self.run_stats
+                .record_descendant(&self.usage_label(), model_id, usage, billed);
+        } else if self.session.is_none() {
+            self.run_stats
+                .record_sessionless_own(model_id, usage, billed);
+        }
+        self.run_usage.record(usage, billed);
+    }
+
+    fn publish_usage_updated(&self) {
         // Only the session-owning root context feeds the footer. A child
         // agent or a graph branch (which clones the session but never writes
         // it back) would otherwise overwrite the user's totals with its own.
@@ -5010,8 +5193,122 @@ impl RequestContext {
             let right_prompt = self.render_prompt_right(&self.app.config);
             events::bus().publish(Event::UsageUpdated {
                 right_prompt,
-                origin: Origin::from(&*self),
+                origin: Origin::from(self),
             });
+        }
+    }
+
+    /// Whether this context's model calls are the root's own usage. A child,
+    /// a branch fork or the isolated macro context reports its calls to the
+    /// run's descendant ledger instead, which the root's session absorbs.
+    fn records_own_usage(&self) -> bool {
+        self.self_agent_id.is_none() && self.persists_session && !self.in_isolated_macro()
+    }
+
+    /// The name a descendant context's usage is totalled under: the graph
+    /// node it runs, else the agent it runs.
+    fn usage_label(&self) -> String {
+        if let Some(node) = &self.graph_node {
+            return node.clone();
+        }
+        if self.self_agent_id.is_none() && self.in_isolated_macro() {
+            return "macro".to_string();
+        }
+        self.agent
+            .as_ref()
+            .map(|agent| agent.name().to_string())
+            .or_else(|| self.self_agent_id.clone())
+            .unwrap_or_else(|| "branch".to_string())
+    }
+
+    pub(crate) fn usage_tags(&self) -> UsageTags {
+        UsageTags {
+            session: self
+                .session
+                .as_ref()
+                .map(|session| session.name().to_string()),
+            agent: self.agent.as_ref().map(|agent| agent.name().to_string()),
+            agent_id: self.self_agent_id.clone(),
+            node: self.graph_node.clone(),
+        }
+    }
+
+    fn observe_cache_hit_rate(&mut self, usage: &TokenUsage) {
+        let threshold = self.app.config.cache_hit_warn_threshold;
+        let Some(rate) =
+            self.cache_hit_window
+                .observe(usage, CACHE_MISS_MIN_PROMPT_TOKENS, threshold)
+        else {
+            return;
+        };
+        if self.records_own_usage() {
+            let agent = self.agent.as_ref().map_or("root", |agent| agent.name());
+            emit_notice(
+                self.ui.as_ref(),
+                NoticeKind::ToolWarning,
+                cache_hit_warning(agent, rate, threshold),
+                Origin::from(&*self),
+            );
+        } else {
+            warn!(
+                "{}",
+                cache_hit_warning(&self.usage_label(), rate, threshold)
+            );
+        }
+    }
+
+    /// Moves the usage the run's other contexts reported into the root's
+    /// session, so the session file carries it. Only the root drains: the
+    /// ledger is shared by every context in the run.
+    fn absorb_descendant_usage(&mut self) {
+        if !self.records_own_usage() {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.absorb_descendants(self.run_stats.take_descendants());
+        }
+    }
+
+    /// Folds the usage this child's graph branches recorded into its own
+    /// session. The run's descendant ledger already counts those calls, so
+    /// this only moves them into the child's session file.
+    pub(crate) fn absorb_branch_usage(&mut self) {
+        let (Some(branch_usage), Some(session)) = (&self.branch_usage, self.session.as_mut())
+        else {
+            return;
+        };
+        session.absorb_own_usage(std::mem::take(&mut *branch_usage.lock()));
+    }
+
+    /// What `.cost` prints: the session's usage and its descendants', or
+    /// this run's when no session holds it. Descendant usage not yet
+    /// absorbed into the session is counted too.
+    pub fn cost_report(&self) -> String {
+        let pending = self.run_stats.descendants();
+        match &self.session {
+            Some(session) => {
+                let mut descendants = session.descendants().clone();
+                descendants.merge(&pending);
+                let own = UsageEntry {
+                    calls: session.usage_by_model().values().map(|e| e.calls).sum(),
+                    tokens: session.token_usage().clone(),
+                    cost_usd: session.cost(),
+                    unpriced_calls: session
+                        .usage_by_model()
+                        .values()
+                        .map(|e| e.unpriced_calls)
+                        .sum(),
+                };
+                render_cost_report(&own, session.usage_by_model(), &descendants, true)
+            }
+            None => {
+                let own_by_model = self.run_stats.sessionless_own();
+                let mut own = UsageEntry::default();
+                for entry in own_by_model.values() {
+                    own.merge(entry);
+                }
+                render_cost_report(&own, &own_by_model, &pending, false)
+            }
         }
     }
 
@@ -5435,6 +5732,8 @@ impl RequestContext {
     }
 
     pub fn select_functions(&self, role: &Role) -> Option<Vec<FunctionDeclaration>> {
+        let declared = self.role_with_skill_tools_declared(role);
+        let role = declared.as_ref().unwrap_or(role);
         let mut functions = vec![];
         functions.extend(self.select_enabled_functions(role));
         functions.extend(self.select_enabled_mcp_servers(role));
@@ -5454,6 +5753,126 @@ impl RequestContext {
             None
         } else {
             Some(functions)
+        }
+    }
+
+    /// `role` with the tools of the allowed but unloaded skills declared up
+    /// front, or `None` when the skill policy does not declare them.
+    fn role_with_skill_tools_declared(&self, role: &Role) -> Option<Role> {
+        let app = self.app.config.as_ref();
+        if !app.function_calling_support || self.agent.as_ref().is_some_and(Agent::is_builtin) {
+            return None;
+        }
+        let policy = SkillPolicy::effective(
+            app,
+            self.role.as_ref(),
+            self.chat_agent(),
+            self.session.as_ref(),
+        )
+        .ok()?;
+        let gate = self.agent_tool_gate(app);
+        self.skill_registry
+            .declare_unloaded_skill_tools(role, &policy, gate.as_ref(), |name| {
+                Skill::load(name).ok()
+            })
+    }
+
+    /// The skill a call to `tool` has to wait for: the tool is declared only
+    /// because an allowed skill that is not loaded grants it. A tool no
+    /// indexed skill grants is answered without reading any skill file, and
+    /// so is one an indexed skill grants, through the index's policy.
+    pub(crate) fn skill_required_for_tool(&self, tool: &str) -> Option<String> {
+        use super::skill_registry::GrantLookup;
+
+        let app = self.app.config.as_ref();
+        let gate = self.agent_tool_gate(app);
+        let (skill, policy) = match self.skill_registry.grant_lookup(tool, &app.mapping_tools) {
+            GrantLookup::NotGranted => return None,
+            GrantLookup::Granted { skill, policy } => (skill, policy),
+            GrantLookup::NoIndex => {
+                let policy = SkillPolicy::effective(
+                    app,
+                    self.role.as_ref(),
+                    self.chat_agent(),
+                    self.session.as_ref(),
+                )
+                .ok()?;
+                let (skill, _) = self
+                    .skill_registry
+                    .unloaded_skill_grants(&policy, gate.as_ref(), |name| Skill::load(name).ok())
+                    .into_iter()
+                    .find(|(_, granted)| grants_cover_tool(granted, tool, &app.mapping_tools))?;
+                (skill, policy)
+            }
+        };
+        // An llm node runs under the role it composed, not the base role.
+        let base = match self.role.as_ref().filter(|_| self.in_graph_llm_node) {
+            Some(role) => role.clone(),
+            None => self.base_role(app),
+        };
+        let role =
+            self.skill_registry
+                .effective_role(&base, &policy, gate.as_ref(), SkillBodyMode::Omit);
+        let offered = self
+            .select_enabled_functions(&role)
+            .iter()
+            .any(|function| function.name == tool);
+        (!offered).then_some(skill)
+    }
+
+    /// Records the loaded skills on the session, so a resume restores them,
+    /// and drops the queued instructions of any skill no longer loaded.
+    pub(crate) fn sync_session_loaded_skills(&mut self) {
+        let names = self.restorable_skill_names();
+        if let Some(session) = self.session.as_mut() {
+            session.set_loaded_skills(names);
+            session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
+        }
+    }
+
+    /// An `auto_unload` skill lasts one turn and is never restored.
+    fn restorable_skill_names(&self) -> Vec<String> {
+        self.skill_registry
+            .loaded_skills()
+            .filter(|skill| !skill.auto_unload())
+            .map(|skill| skill.name().to_string())
+            .collect()
+    }
+
+    /// Loads the skills a resumed session recorded, so the tool-pool rebuild
+    /// that follows offers what they grant. A recorded skill's instructions
+    /// are already in the history, the compressed system message or the
+    /// saved queue. A session never writes skill instructions into its
+    /// prompt, so those of a skill loaded before the session was entered
+    /// are queued for the next user turn.
+    fn restore_session_skills(&mut self, app: &AppConfig, session: &mut Session) {
+        if !session.loaded_skills().is_empty() {
+            match SkillPolicy::effective(app, self.role.as_ref(), self.chat_agent(), Some(session))
+            {
+                Ok(policy) => {
+                    for name in session.loaded_skills() {
+                        if self.skill_registry.is_loaded(name) || !policy.allows(name) {
+                            continue;
+                        }
+                        if let Err(e) =
+                            Skill::load(name).and_then(|skill| self.skill_registry.insert(skill))
+                        {
+                            warn!("Failed to restore skill '{name}' for the session: {e}");
+                        }
+                    }
+                }
+                Err(e) => warn!("Failed to restore the session's skills: {e}"),
+            }
+        }
+        session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
+        for skill in self.skill_registry.loaded_skills() {
+            let recorded = session
+                .loaded_skills()
+                .iter()
+                .any(|name| name == skill.name());
+            if !skill.body().is_empty() && !recorded {
+                session.seat_skill_instructions(skill.name(), skill_instructions_block(skill));
+            }
         }
     }
 
@@ -5810,6 +6229,10 @@ impl RequestContext {
         self.macro_flag && self.macro_non_isolated
     }
 
+    fn in_isolated_macro(&self) -> bool {
+        self.macro_flag && !self.macro_non_isolated
+    }
+
     pub fn macro_policy(&self) -> MacroPolicy {
         MacroPolicy::effective(
             &self.app.config,
@@ -6109,10 +6532,32 @@ impl RequestContext {
                 .any(|id| has_layers(id))
     }
 
+    pub(crate) fn mcp_missing_secrets_message(&self, server: &str, secrets: &[String]) -> String {
+        self.render_hints(&McpMissingSecrets::new(server, secrets).to_string())
+            .into_owned()
+    }
+
+    fn blocked_server_warning_lines(
+        &self,
+        app: &AppConfig,
+        mcp_config: &McpServersConfig,
+        enabled_mcp_servers: &[String],
+    ) -> Vec<String> {
+        blocked_requested_ids(app, mcp_config, enabled_mcp_servers)
+            .into_iter()
+            .map(|(id, secrets)| {
+                format!(
+                    "Warning: {}",
+                    self.mcp_missing_secrets_message(&id, &secrets)
+                )
+            })
+            .collect()
+    }
+
     pub fn mcp_servers_listing(&self) -> Option<String> {
         let mut names: Vec<String> = vec![];
         if let Some(mcp_config) = &self.app.mcp_config {
-            names.extend(mcp_config.mcp_servers.keys().map(|v| v.to_string()));
+            names.extend(configured_mcp_server_ids(mcp_config));
         }
         names.extend(
             self.app
@@ -6148,11 +6593,21 @@ impl RequestContext {
             } else {
                 "✗".red().bold().to_string()
             };
-            let tag = if self.mcp_server_is_filtered(name) {
+            let mut tag = if self.mcp_server_is_filtered(name) {
                 " [filtered]"
             } else {
                 ""
-            };
+            }
+            .to_string();
+            if let Some(secrets) = self
+                .app
+                .mcp_config
+                .as_ref()
+                .and_then(|config| config.blocked.get(name))
+            {
+                let missing = McpMissingSecrets::new(name, secrets);
+                tag.push_str(&format!(" ({})", missing.missing_tag()));
+            }
             out.push_str(&format!("  {marker} {name}{tag}\n"));
         }
 
@@ -6690,7 +7145,7 @@ impl RequestContext {
                             "No MCP servers are configured. Please configure MCP servers first before setting 'enabled_mcp_servers'."
                         );
                     };
-                    if mcp_config.mcp_servers.is_empty() {
+                    if configured_mcp_server_ids(mcp_config).is_empty() {
                         bail!(
                             "No MCP servers are configured. Please configure MCP servers first before setting 'enabled_mcp_servers'."
                         );
@@ -6698,7 +7153,7 @@ impl RequestContext {
 
                     if !servers.iter().all(|s| {
                         let server = s.trim();
-                        server == "all" || mcp_config.mcp_servers.contains_key(server)
+                        server == "all" || is_configured_mcp_server(mcp_config, server)
                     }) {
                         bail!(
                             "Some of the specified MCP servers in 'enabled_mcp_servers' are not fully configured. Please check your MCP server configuration."
@@ -6728,7 +7183,7 @@ impl RequestContext {
                     .app
                     .mcp_config
                     .as_ref()
-                    .is_some_and(|c| c.mcp_servers.contains_key(server));
+                    .is_some_and(|c| is_configured_mcp_server(c, server));
                 let is_alias = self.app.config.mapping_mcp_servers.contains_key(server);
                 if !is_configured && !is_alias {
                     bail!(
@@ -7249,6 +7704,7 @@ impl RequestContext {
                         .map(|v| (format!("{v} "), None))
                         .collect()
                 }
+                ".client" => super::map_completion_values(vec!["add"]),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -7325,7 +7781,7 @@ impl RequestContext {
                 } else {
                     let mut candidates: Vec<String> = vec![];
                     if let Some(mcp_config) = &self.app.mcp_config {
-                        candidates.extend(mcp_config.mcp_servers.keys().cloned());
+                        candidates.extend(configured_mcp_server_ids(mcp_config));
                     }
                     candidates.extend(self.app.config.mapping_mcp_servers.keys().cloned());
                     candidates.sort_unstable();
@@ -7338,7 +7794,7 @@ impl RequestContext {
                 self.app
                     .mcp_config
                     .as_ref()
-                    .map(|c| c.mcp_servers.keys().cloned().collect())
+                    .map(configured_mcp_server_ids)
                     .unwrap_or_default()
             } else {
                 current
@@ -7532,7 +7988,7 @@ impl RequestContext {
                     }
 
                     if let Some(mcp_config) = &self.app.mcp_config {
-                        values.extend(mcp_config.mcp_servers.keys().map(|v| v.to_string()));
+                        values.extend(configured_mcp_server_ids(mcp_config));
                     }
                     values.extend(app.mapping_mcp_servers.keys().map(|v| v.to_string()));
                     values.sort();
@@ -7680,6 +8136,23 @@ impl RequestContext {
         enabled_mcp_servers: Option<Vec<String>>,
         abort_signal: AbortSignal,
     ) -> Result<()> {
+        let warnings = self
+            .rebuild_tool_scope_collecting_warnings(app, enabled_mcp_servers, abort_signal)
+            .await?;
+        for line in warnings {
+            eprintln!("{line}");
+        }
+        Ok(())
+    }
+
+    /// Does the work of `rebuild_tool_scope`, returning the blocked-server
+    /// warning lines instead of printing them.
+    async fn rebuild_tool_scope_collecting_warnings(
+        &mut self,
+        app: &AppConfig,
+        enabled_mcp_servers: Option<Vec<String>>,
+        abort_signal: AbortSignal,
+    ) -> Result<Vec<String>> {
         let policy = SkillPolicy::effective(
             app,
             self.role.as_ref(),
@@ -7712,6 +8185,7 @@ impl RequestContext {
         };
 
         let mut mcp_runtime = McpRuntime::new();
+        let mut warnings = Vec::new();
 
         if app.mcp_server_support
             && let Some(mcp_config) = &self.app.mcp_config
@@ -7765,6 +8239,10 @@ impl RequestContext {
                     );
                 }
             }
+
+            if let Some(servers) = &enabled_mcp_servers {
+                warnings = self.blocked_server_warning_lines(app, mcp_config, servers);
+            }
         }
 
         let mut functions = Functions::init(app.visible_tools.as_deref())?;
@@ -7811,7 +8289,7 @@ impl RequestContext {
             tool_tracker,
         };
         self.refresh_mcp_tool_filters();
-        Ok(())
+        Ok(warnings)
     }
 
     /// In-place full recompute of `tool_scope.mcp_runtime.tool_filters` from
@@ -9011,18 +9489,23 @@ impl RequestContext {
                 }
             }
 
+            self.restore_session_skills(app, session);
+            session.seat_loaded_skills(self.restorable_skill_names());
+
             self.rebuild_tool_scope(app, mcp_servers.clone(), abort_signal.clone())
                 .await?;
             *rebuilt = Some(SessionRebuild { mcp_servers });
 
             if session.is_empty() {
                 new_session = true;
-                if let Some(LastMessage {
-                    input,
-                    output,
-                    continuous,
-                }) = &self.last_message
-                    && (*continuous && !output.is_empty())
+                if let Some(
+                    last_message @ LastMessage {
+                        input,
+                        output,
+                        continuous,
+                    },
+                ) = &self.last_message
+                    && (*continuous && last_message.has_reply())
                     && self.agent.is_some() == input.with_agent()
                 {
                     let ans = self
@@ -9637,6 +10120,54 @@ impl RequestContext {
         Ok(format!("✓ {verb} skill at '{}'.\n", path.display()))
     }
 
+    /// Loads `skill` and rebuilds the tool scope around it, unloading it
+    /// again when the rebuild fails. Callers run their own pre-checks and
+    /// deliver the instructions.
+    pub(crate) async fn activate_skill(
+        &mut self,
+        skill: Skill,
+        abort_signal: AbortSignal,
+    ) -> Result<super::skill_registry::ActivatedSkill> {
+        let name = skill.name().to_string();
+        let warnings = self
+            .agent_tool_gate(&self.app.config)
+            .map(|gate| gate.warnings(&skill))
+            .unwrap_or_default();
+        let instructions = skill_instructions_block(&skill);
+        self.skill_registry.insert(skill)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(unload_err) = self.skill_registry.unload(&name) {
+                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
+            }
+            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(super::skill_registry::ActivatedSkill {
+            instructions,
+            warnings,
+        })
+    }
+
+    /// Unloads skill `name` and rebuilds the tool scope without it, loading
+    /// it back when the rebuild fails.
+    pub(crate) async fn deactivate_skill(
+        &mut self,
+        name: &str,
+        abort_signal: AbortSignal,
+    ) -> Result<()> {
+        let skill = self.skill_registry.unload(name)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(restore_err) = self.skill_registry.insert(skill) {
+                warn!(
+                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
+                );
+            }
+            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(())
+    }
+
     pub async fn load_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
         paths::validate_skill_name(name)?;
         if !self.app.config.function_calling_support {
@@ -9677,35 +10208,21 @@ impl RequestContext {
             bail!("Skill '{name}' requires MCP servers, which are disabled");
         }
 
-        let warnings = self
-            .agent_tool_gate(&self.app.config)
-            .map(|gate| gate.warnings(&skill))
-            .unwrap_or_default();
-        self.skill_registry.insert(skill)?;
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(unload_err) = self.skill_registry.unload(name) {
-                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
-            }
-            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        let has_body = !skill.body().is_empty();
+        let activated = self.activate_skill(skill, abort_signal).await?;
+        // A session sends its first system message for good, so the
+        // instructions ride on the next user turn instead.
+        if let Some(session) = self.session.as_mut().filter(|_| has_body) {
+            session.queue_skill_instructions(name, activated.instructions);
         }
 
         OutputSink::diagnostic().println(format_args!("✓ Loaded skill '{name}'."));
-        report_withheld_tools(&warnings, true);
+        report_withheld_tools(&activated.warnings, true);
         Ok(())
     }
 
     pub async fn unload_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
-        let skill = self.skill_registry.unload(name)?;
-
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(restore_err) = self.skill_registry.insert(skill) {
-                warn!(
-                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
-                );
-            }
-            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
-        }
-
+        self.deactivate_skill(name, abort_signal).await?;
         println!("✓ Unloaded skill '{name}'.");
         Ok(())
     }
@@ -9829,7 +10346,7 @@ impl RequestContext {
     /// for this one compression, so an operator can fold away a tail the
     /// configured policy would keep.
     pub async fn compress_session_with(&mut self, keep_last_override: Option<usize>) -> Result<()> {
-        async fn timed_fetch(input: Input) -> Result<String> {
+        async fn timed_fetch(input: Input) -> Result<ChatText> {
             tokio::time::timeout(Duration::from_secs(120), input.fetch_chat_text())
                 .await
                 .map_err(|_| anyhow!("Compression LLM call timed out after 120 s"))?
@@ -9838,7 +10355,7 @@ impl RequestContext {
         #[cfg(test)]
         if let Some(fetch) = self.test_summary_fetch.clone() {
             let fetch = move |input: Input| {
-                let summary = fetch(&input.text());
+                let summary = ChatText::text_only(fetch(&input.text()));
                 async move { Ok(summary) }
             };
             return self.compress_session_impl(keep_last_override, fetch).await;
@@ -9856,7 +10373,7 @@ impl RequestContext {
     ) -> Result<()>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(session) = self.session.as_ref() else {
             bail!("No session")
@@ -9865,13 +10382,6 @@ impl RequestContext {
             bail!("No need to compress since there are no messages in the session")
         }
         let session_window = session.model().max_input_tokens();
-
-        let prompt = self
-            .app
-            .config
-            .summarization_prompt
-            .clone()
-            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
 
         let compression_model = match self
             .compression_model()
@@ -9931,21 +10441,111 @@ impl RequestContext {
             bail!(message);
         }
 
-        // Fold forward, oldest chunk first: each call carries the summary of
-        // everything before it, and the summarization prompt instructs the
-        // model to merge that prior summary into the new one.
-        //
-        // The chunk budget is an estimate; the summarizer's tokenizer has the
-        // last word. When it rejects a chunk as too long, halve the budget
-        // and re-slice from the first message of the rejected chunk (the
-        // summary folded so far stays) rather than failing a compression
-        // that was only ever going to get harder to run.
-        //
-        // One halving may not change the slice at all: a message that fit
-        // whole at the old budget still fits whole at the new one. Such a
-        // re-render is not sent again (it can only repeat the rejection);
-        // instead the budget halves once more, until the message splits
-        // into parts or a tool result gets truncated for the summarizer.
+        let mut spent = Vec::new();
+        let folded = self
+            .fold_summary(
+                session.model(),
+                foldable,
+                chunk_budget,
+                compression_model.as_ref(),
+                &fetch,
+                &mut spent,
+            )
+            .await;
+        // Every answered chunk was billed, so its usage counts even when a
+        // later chunk fails the compression.
+        for chat in spent {
+            self.record_side_call_usage(
+                UsagePurpose::Compression,
+                &chat.model,
+                chat.usage,
+                chat.estimate,
+            );
+        }
+        let summary = folded?;
+
+        let summary_context_prompt = self
+            .app
+            .config
+            .summary_context_prompt
+            .clone()
+            .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
+
+        let todo_prefix = if self.auto_continue_config().enabled && !self.todo_list.is_empty() {
+            format!(
+                "[ACTIVE TODO LIST]\n{}\n\n",
+                self.todo_list.render_for_model()
+            )
+        } else {
+            String::new()
+        };
+
+        let loaded_before = self.skill_registry.loaded_names();
+        let skills_section = self
+            .skill_registry
+            .fit_loaded_skills_for_compression(COMPRESSED_SKILLS_MAX_CHARS)
+            .map(|section| format!("\n\n{section}"))
+            .unwrap_or_default();
+        if self.skill_registry.loaded_names() != loaded_before {
+            self.sync_session_loaded_skills();
+        }
+
+        if let Some(session) = self.session.as_mut() {
+            // The rebuilt system message carries the instructions of every
+            // loaded skill except auto_unload ones, whose queued blocks must
+            // still reach the next turn.
+            let registry = &self.skill_registry;
+            session.retain_skill_instructions(|name| {
+                registry
+                    .loaded_skills()
+                    .any(|skill| skill.name() == name && skill.auto_unload())
+            });
+            session.compress(
+                format!("{todo_prefix}{summary_context_prompt}{summary}{skills_section}"),
+                keep,
+            );
+        }
+        self.last_prompt_token_usage = None;
+        self.valve_checkpoint_floor = None;
+        self.discontinuous_last_message();
+        Ok(())
+    }
+
+    /// Folds `foldable` forward, oldest chunk first: each call carries the
+    /// summary of everything before it, and the summarization prompt
+    /// instructs the model to merge that prior summary into the new one.
+    /// Every answered call is pushed onto `spent`, whatever the outcome.
+    ///
+    /// The chunk budget is an estimate; the summarizer's tokenizer has the
+    /// last word. When it rejects a chunk as too long, halve the budget and
+    /// re-slice from the first message of the rejected chunk (the summary
+    /// folded so far stays) rather than failing a compression that was only
+    /// ever going to get harder to run.
+    ///
+    /// One halving may not change the slice at all: a message that fit whole
+    /// at the old budget still fits whole at the new one. Such a re-render is
+    /// not sent again (it can only repeat the rejection); instead the budget
+    /// halves once more, until the message splits into parts or a tool
+    /// result gets truncated for the summarizer.
+    async fn fold_summary<F, Fut>(
+        &self,
+        session_model: &Model,
+        foldable: &[Message],
+        chunk_budget: usize,
+        compression_model: Option<&Model>,
+        fetch: &F,
+        spent: &mut Vec<ChatText>,
+    ) -> Result<String>
+    where
+        F: Fn(Input) -> Fut,
+        Fut: Future<Output = Result<ChatText>>,
+    {
+        let prompt = self
+            .app
+            .config
+            .summarization_prompt
+            .clone()
+            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
         let mut summary = String::new();
         let mut budget = chunk_budget;
         let mut start = 0;
@@ -9959,9 +10559,11 @@ impl RequestContext {
             ))
         };
         'fold: loop {
-            let chunks = plan_summarization_chunks(session.model(), &foldable[start..], budget);
+            let chunks = plan_summarization_chunks(session_model, &foldable[start..], budget);
             for (first_message, units) in &chunks {
-                let chunk = render_summarization_chunk(units);
+                // Loaded skills come back whole in the rebuilt system
+                // message, so the summary need not carry their instructions.
+                let chunk = strip_skill_blocks(&render_summarization_chunk(units));
                 if let Some((rejected_chunk, err)) = rejected.take()
                     && chunk == rejected_chunk
                 {
@@ -9974,11 +10576,11 @@ impl RequestContext {
                     continue 'fold;
                 }
                 let request = compose_summarization_request(&prompt, &summary, &chunk);
-                match self
-                    .fetch_summary(compression_model.as_ref(), &request, &fetch)
-                    .await
-                {
-                    Ok(next) => summary = next,
+                match self.fetch_summary(compression_model, &request, fetch).await {
+                    Ok(next) => {
+                        summary = next.text.clone();
+                        spent.push(next);
+                    }
                     Err(err)
                         if halvings < SUMMARIZATION_BUDGET_HALVINGS
                             && graph::is_context_overflow_error(&err) =>
@@ -9999,35 +10601,8 @@ impl RequestContext {
                     Err(err) => return Err(err),
                 }
             }
-            break;
+            return Ok(summary);
         }
-
-        let summary_context_prompt = self
-            .app
-            .config
-            .summary_context_prompt
-            .clone()
-            .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
-
-        let todo_prefix = if self.auto_continue_config().enabled && !self.todo_list.is_empty() {
-            format!(
-                "[ACTIVE TODO LIST]\n{}\n\n",
-                self.todo_list.render_for_model()
-            )
-        } else {
-            String::new()
-        };
-
-        if let Some(session) = self.session.as_mut() {
-            session.compress(
-                format!("{todo_prefix}{summary_context_prompt}{summary}"),
-                keep,
-            );
-        }
-        self.last_prompt_token_usage = None;
-        self.valve_checkpoint_floor = None;
-        self.discontinuous_last_message();
-        Ok(())
     }
 
     /// One summarization request: the configured compression model first,
@@ -10044,10 +10619,10 @@ impl RequestContext {
         compression_model: Option<&Model>,
         request: &str,
         fetch: &F,
-    ) -> Result<String>
+    ) -> Result<ChatText>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(model) = compression_model else {
             return fetch(Input::detached_text(self, request)).await;
@@ -10124,9 +10699,15 @@ impl RequestContext {
         };
         let role = self.retrieve_role(app, CREATE_TITLE_ROLE)?;
         let input = Input::from_str(self, &text, Some(role))?;
-        let text = input.fetch_chat_text().await?;
+        let chat = input.fetch_chat_text().await?;
+        self.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &chat.model,
+            chat.usage,
+            chat.estimate,
+        );
         if let Some(session) = self.session.as_mut() {
-            session.set_autoname(&text);
+            session.set_autoname(&chat.text);
         }
         Ok(())
     }
@@ -10497,11 +11078,15 @@ const TOOL_LOOP_CHECKPOINT_WINDOW_RATIO: f32 = 0.25;
 /// Floor below which a mid-loop checkpoint never fires, so short tool
 /// loops on small-window models keep their single-turn shape.
 const TOOL_LOOP_CHECKPOINT_MIN_TOKENS: usize = 2_000;
+/// Ceiling on the checkpoint size, so large-window models still commit
+/// tool rounds before they grow the uncached tail of every request.
+const TOOL_LOOP_CHECKPOINT_MAX_TOKENS: usize = 40_000;
 
 /// In-flight tool-round size at which a mid-loop checkpoint commits them.
 fn tool_loop_checkpoint_tokens(window: Option<usize>) -> usize {
-    (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
-        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize
+    let share = (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
+        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+    share.min(TOOL_LOOP_CHECKPOINT_MAX_TOKENS)
 }
 
 /// Which bound the in-flight tool rounds crossed.
@@ -10527,6 +11112,10 @@ pub(super) const SUMMARIZATION_CHUNK_BUDGET_RATIO: f32 = 0.6;
 /// budget to 1/16 of its start, far below any realistic gap between the
 /// local chars/4 estimate and a provider's tokenizer.
 const SUMMARIZATION_BUDGET_HALVINGS: u32 = 4;
+
+/// Room for loaded skills' instructions in the system message a compression
+/// rebuilds, about 25k tokens.
+const COMPRESSED_SKILLS_MAX_CHARS: usize = 100_000;
 
 /// Room reserved inside a truncated result's budget for the omission marker
 /// and JSON escaping of the kept prefix.
@@ -11627,6 +12216,214 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn record_token_usage_appends_each_call_to_the_usage_ledger_unless_dry_run() {
+        let guard = TestConfigDirGuard::new("usage-ledger");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        child.record_token_usage(Some(usage_call(40)), &priced_model());
+        ctx.record_token_usage(None, &priced_model());
+        ctx.update_app_config(|app| app.dry_run = true);
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["agent_id"], serde_json::Value::Null);
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert!(
+            lines[0]["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.002).abs() < 1e-12)
+        );
+        assert_eq!(lines[1]["label"], "agent_test_1");
+        assert_eq!(lines[1]["agent_id"], "agent_test_1");
+        assert_eq!(lines[1]["cache_read"], 40);
+    }
+
+    #[test]
+    #[serial]
+    fn usage_ledger_line_names_the_session_agent_and_graph_node_it_ran_under() {
+        let guard = TestConfigDirGuard::new("usage-ledger-context");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        let mut session = Session::default();
+        session.set_name("ledger-session".to_string());
+        ctx.session = Some(session);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "ledger-agent".to_string(),
+            ..AgentConfig::default()
+        }));
+        ctx.graph_node = Some("plan".to_string());
+
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                cache_read_input_tokens: Some(40),
+                cache_creation_input_tokens: Some(50),
+                ..Default::default()
+            }),
+            &priced_model(),
+        );
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let contents = std::fs::read_to_string(&files[0]).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(line["session"], "ledger-session");
+        assert_eq!(line["agent"], "ledger-agent");
+        assert_eq!(line["node"], "plan");
+        assert_eq!(line["pid"], std::process::id());
+        assert_eq!(line["model"], priced_model().id());
+        assert_eq!(line["input"], 100);
+        assert_eq!(line["output"], 10);
+        assert_eq!(line["cache_read"], 40);
+        assert_eq!(line["cache_write_5m"], 50);
+        assert_eq!(line["cache_write_1h"], 0);
+        assert!(
+            line["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.00304).abs() < 1e-12),
+            "{line}"
+        );
+    }
+
+    fn ledger_lines(guard: &TestConfigDirGuard) -> Vec<serde_json::Value> {
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn a_side_call_adds_to_the_session_cost_and_ledger_without_counting_as_a_turn() {
+        let guard = TestConfigDirGuard::new("usage-ledger-side-call");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        ctx.last_prompt_token_usage = Some(123);
+        let calls_before = ctx.run_stats.snapshot().model_calls;
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &priced_model(),
+            Some(usage_call(0)),
+            UsageEstimate::default(),
+        );
+
+        let session = ctx.session.as_ref().unwrap();
+        // 100 input at 10/M plus 10 output at 100/M.
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert!(ctx.last_token_usage.is_none());
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.run_stats.snapshot().model_calls, calls_before);
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "autoname");
+        assert_eq!(lines[0]["estimated"], false);
+        assert_eq!(lines[0]["input"], 100);
+    }
+
+    #[test]
+    #[serial]
+    fn an_estimated_prompt_moves_neither_the_prompt_reading_nor_the_cache_window() {
+        let guard = TestConfigDirGuard::new("usage-ledger-estimated");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.last_prompt_token_usage = Some(123);
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: true,
+                output: true,
+            },
+        );
+
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.last_token_usage, Some(usage_call(0)));
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["estimated"], true);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: false,
+                output: true,
+            },
+        );
+        assert_eq!(ctx.last_prompt_token_usage, Some(100));
+        assert_ne!(format!("{:?}", ctx.cache_hit_window), window_before);
+    }
+
+    #[test]
+    fn a_free_call_is_priced_and_a_call_without_prices_is_unpriced() {
+        let mut free = ModelData::new("free");
+        free.input_price = Some(0.0);
+        free.output_price = Some(0.0);
+        let free = Model::from_config("provider", &[free]).remove(0);
+        let unpriced = Model::from_config("provider", &[ModelData::new("unpriced")]).remove(0);
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+
+        ctx.record_token_usage(Some(usage_call(0)), &free);
+        ctx.record_token_usage(Some(usage_call(0)), &unpriced);
+
+        let by_model = ctx.session.as_ref().unwrap().usage_by_model();
+        assert_eq!(by_model[&free.id()].unpriced_calls, 0);
+        assert_eq!(by_model[&unpriced.id()].unpriced_calls, 1);
+        let run = ctx.run_usage.snapshot();
+        assert_eq!((run.calls, run.unpriced_calls), (2, 1));
+        assert_eq!(run.cost_usd, Some(0.0));
+        assert!(
+            ctx.cost_report()
+                .contains("+? = 1 call(s) had no catalog price")
+        );
+    }
+
+    #[test]
     fn run_usage_is_shared_with_branches_but_not_children() {
         let ctx = create_test_ctx();
         let branch = ctx.fork_for_branch();
@@ -11750,6 +12547,203 @@ mod tests {
         });
         assert!(!published);
         assert!(branch.last_prompt_token_usage.is_some());
+    }
+
+    /// 100 input tokens at $10/1M plus 10 output tokens at $100/1M on
+    /// `priced_model`: $0.002 a call.
+    fn usage_call(cache_read: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cache_read_input_tokens: Some(cache_read),
+            ..Default::default()
+        }
+    }
+
+    fn root_with_run_stats() -> RequestContext {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.begin_run_stats();
+        ctx
+    }
+
+    #[test]
+    fn root_own_usage_stays_out_of_descendants() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        assert!(ctx.run_stats.descendants().is_empty());
+        let session = ctx.session.as_ref().unwrap();
+        let by_model = &session.usage_by_model()[&priced_model().id()];
+        assert_eq!(by_model.calls, 2);
+        assert_eq!(&by_model.tokens, session.token_usage());
+        assert!((by_model.cost_usd - session.cost()).abs() < 1e-12);
+        assert!((session.cost() - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn descendant_usage_of_a_child_a_two_branch_fork_and_a_map_sums_into_the_root_session() {
+        let mut ctx = root_with_run_stats();
+        let model = priced_model();
+        ctx.record_token_usage(Some(usage_call(0)), &model);
+        let own_tokens = ctx.session.as_ref().unwrap().token_usage().clone();
+        let own_cost = ctx.session.as_ref().unwrap().cost();
+
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        for _ in 0..3 {
+            child.record_token_usage(Some(usage_call(50)), &model);
+        }
+        for node in ["left", "right"] {
+            let mut branch = ctx.fork_for_branch();
+            branch.graph_node = Some(node.to_string());
+            branch.record_token_usage(Some(usage_call(20)), &model);
+        }
+        for _ in 0..2 {
+            let mut item = ctx.fork_for_branch();
+            item.record_token_usage(Some(usage_call(0)), &model);
+        }
+
+        ctx.absorb_descendant_usage();
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.token_usage(), &own_tokens);
+        assert_eq!(session.cost(), own_cost);
+        let descendants = session.descendants();
+        let total = descendants.total();
+        assert_eq!(total.calls, 7);
+        assert_eq!(total.tokens.input_tokens, Some(700));
+        assert_eq!(total.tokens.output_tokens, Some(70));
+        assert_eq!(total.tokens.cache_read_input_tokens, Some(190));
+        assert!((total.cost_usd - 7.0 * 0.002 - 190.0 / 1_000_000.0).abs() < 1e-12);
+        let calls: Vec<(&str, u64)> = descendants
+            .by_agent()
+            .iter()
+            .map(|(agent, entry)| (agent.as_str(), entry.calls))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("agent_test_1", 3),
+                ("left", 1),
+                ("right", 1),
+                ("branch", 2)
+            ]
+        );
+        assert_eq!(descendants.by_model()[&model.id()], total);
+        assert!(ctx.run_stats.descendants().is_empty());
+    }
+
+    #[test]
+    fn descendant_usage_reaches_a_bootstrapped_root_without_begin_run_stats() {
+        let mut ctx = RequestContext::bootstrap(default_app_state(), WorkingMode::Cmd, true)
+            .expect("an empty model_id with info_flag bootstraps on the default model");
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        ctx.absorb_descendant_usage();
+
+        let descendants = ctx.session.as_ref().unwrap().descendants();
+        assert_eq!(descendants.by_agent()["agent_test_1"].calls, 1);
+    }
+
+    #[test]
+    fn isolated_macro_usage_is_descendant_usage() {
+        let mut ctx = root_with_run_stats();
+        ctx.macro_flag = true;
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let ledger = ctx.run_stats.descendants();
+        assert_eq!(ledger.by_agent()["macro"].calls, 1);
+        ctx.absorb_descendant_usage();
+        assert!(
+            !ctx.run_stats.descendants().is_empty(),
+            "only the root drains the shared ledger"
+        );
+    }
+
+    #[test]
+    fn descendant_cost_report_counts_usage_not_yet_absorbed() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        let mut branch = ctx.fork_for_branch();
+        branch.graph_node = Some("left".to_string());
+        branch.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(report.starts_with("Cost of this session\n"), "{report}");
+        assert!(report.contains("\nchildren      1    100"), "{report}");
+        assert!(report.contains("\ntotal         2    200"), "{report}");
+        assert!(report.contains("\nleft "), "{report}");
+    }
+
+    #[test]
+    fn descendant_cost_report_without_a_session_shows_the_run_unpersisted() {
+        let mut ctx = create_test_ctx();
+        ctx.begin_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(
+            report.starts_with("Cost of this run (not persisted)\n"),
+            "{report}"
+        );
+        assert!(report.contains("\nown           1    100"), "{report}");
+    }
+
+    #[test]
+    fn log_token_usage_flag_selects_info() {
+        let mut app = AppConfig::default();
+        assert_eq!(token_usage_log_level(&app), log::Level::Debug);
+        app.log_token_usage = true;
+        assert_eq!(token_usage_log_level(&app), log::Level::Info);
+    }
+
+    #[test]
+    #[serial]
+    fn low_cache_hit_warns_once_at_the_root_and_forks_start_their_own_window() {
+        let mut ctx = root_with_run_stats();
+        let recording = crate::events::RecordingSink::install();
+        let low_hit = TokenUsage {
+            input_tokens: Some(7_000),
+            cache_read_input_tokens: Some(3_000),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            ctx.record_token_usage(Some(low_hit.clone()), &priced_model());
+        }
+
+        let warnings = recording
+            .drain()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, Event::Notice { text, .. } if text.contains("prompt-cache hit rate is 30%"))
+            })
+            .count();
+        assert_eq!(warnings, 1);
+        let mut fork = ctx.fork_for_branch();
+        let fresh = (0..12)
+            .filter_map(|_| {
+                fork.cache_hit_window
+                    .observe(&low_hit, CACHE_MISS_MIN_PROMPT_TOKENS, 0.6)
+            })
+            .count();
+        assert_eq!(fresh, 1);
     }
 
     fn todo_updates_bearing(
@@ -13175,6 +14169,31 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn compressing_a_session_writes_a_compression_ledger_line() {
+        let guard = TestConfigDirGuard::new("usage-ledger-compression");
+        let mut ctx = ctx_with_text_exchanges(1, 10);
+        ctx.update_app_config(|app| app.usage_ledger = true);
+
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText {
+                text: "summary".to_string(),
+                usage: Some(usage_call(0)),
+                estimate: UsageEstimate::default(),
+                model: priced_model(),
+            })
+        }))
+        .unwrap();
+
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "compression");
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert_eq!(lines[0]["estimated"], false);
+    }
+
+    #[test]
     fn compress_session_halves_chunk_budget_when_summarizer_rejects_a_chunk() {
         // ~8 x 150 estimated tokens: one or two chunks at the 1_200 budget,
         // several at 600.
@@ -13196,7 +14215,10 @@ mod tests {
                     if requests.len() == 1 {
                         return Err(prompt_too_long_error());
                     }
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             )
             .unwrap();
@@ -13251,7 +14273,10 @@ mod tests {
                     let mut requests = requests_ref.borrow_mut();
                     requests.push(input.text());
                     fetch_ref(&requests)?;
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             );
         outcome.map(|()| requests.into_inner())
@@ -13463,7 +14488,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -13495,7 +14520,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -13532,7 +14557,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -13543,6 +14568,40 @@ mod tests {
             "a non-overflow failure is not blamed on the budget: {err:#}"
         );
         assert_eq!(calls.get(), 1, "only an overflow earns a re-chunk");
+    }
+
+    #[test]
+    fn compression_records_the_answered_chunks_when_a_later_chunk_fails() {
+        let mut ctx = ctx_with_text_exchanges(4, 600);
+        let calls = std::cell::Cell::new(0usize);
+        let calls_ref = &calls;
+
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                ctx.compress_session_impl(Some(0), move |_: Input| async move {
+                    calls_ref.set(calls_ref.get() + 1);
+                    if calls_ref.get() > 1 {
+                        return Err(anyhow!("rate limit reached"));
+                    }
+                    Ok(ChatText {
+                        usage: Some(usage_call(0)),
+                        model: priced_model(),
+                        ..ChatText::text_only("summary of chunk 1")
+                    })
+                }),
+            )
+            .unwrap_err();
+
+        assert!(err.to_string().contains("rate limit reached"));
+        assert_eq!(calls.get(), 2, "the fold reached a second chunk");
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.compressed_messages().is_empty());
+        assert_eq!(session.usage_by_model()[&priced_model().id()].calls, 1);
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
     }
 
     #[test]
@@ -13564,7 +14623,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 },
             ))
             .unwrap_err();
@@ -13580,7 +14639,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -13605,7 +14664,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -13639,9 +14698,9 @@ mod tests {
             ..(*ctx.app).clone()
         });
         runtime
-            .block_on(
-                ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
-            )
+            .block_on(ctx.compress_session_impl(Some(0), |_: Input| async {
+                Ok(ChatText::text_only("summary"))
+            }))
             .unwrap();
 
         // ~8 x 150 estimated tokens against the 1_200-token budget; the
@@ -13658,7 +14717,7 @@ mod tests {
                     if calls_ref.get() == 1 {
                         return Err(anyhow!("{overflow_ref}"));
                     }
-                    Ok("summary".to_string())
+                    Ok(ChatText::text_only("summary"))
                 }),
             )
             .unwrap();
@@ -13669,7 +14728,7 @@ mod tests {
         runtime
             .block_on(
                 ctx.fetch_summary(Some(&failing), "request", &|_: Input| async {
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -15625,7 +16684,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         let err = runtime
             .block_on(ctx.compress_session_impl(None, fetch))
@@ -15689,7 +16748,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -15720,7 +16779,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert!(
             err.to_string()
@@ -15991,7 +17050,7 @@ mod tests {
         }
         ctx.last_prompt_token_usage = Some(90_000);
         ctx.valve_checkpoint_floor = Some(123);
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -16095,7 +17154,10 @@ mod tests {
                     // The real request pipeline, guard_max_input_tokens included.
                     input.prepare_completion_data(input.role().model(), false)?;
                     requests_ref.borrow_mut().push(input.text());
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -16196,19 +17258,42 @@ mod tests {
                 .max_input_tokens()
                 .is_none()
         );
-        let quarter = (SUMMARIZATION_WINDOW_FALLBACK_TOKENS as f32
-            * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+        // A quarter of the 200_000 fallback window is above the cap.
+        assert_eq!(tool_loop_checkpoint_tokens(None), 40_000);
 
         let small = in_flight_input(&ctx, 3, 400);
         assert!(in_flight_tokens(&small) >= TOOL_LOOP_CHECKPOINT_MIN_TOKENS);
         assert_eq!(ctx.tool_loop_checkpoint_due(&small), None);
 
         let large = in_flight_input(&ctx, 5, 4_000);
-        assert!(in_flight_tokens(&large) >= quarter);
+        assert!(in_flight_tokens(&large) >= 40_000);
         assert_eq!(
             ctx.tool_loop_checkpoint_due(&large),
             Some(CheckpointTrigger::InFlightShare)
         );
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_tokens_caps_window_share() {
+        assert_eq!(tool_loop_checkpoint_tokens(Some(100_000)), 25_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(160_000)), 40_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(1_000_000)), 40_000);
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_due_at_cap_on_million_token_window() {
+        let ctx = checkpoint_ctx(Some(1_000_000), AppConfig::default());
+        let large = in_flight_input(&ctx, 5, 4_000);
+        let tokens = in_flight_tokens(&large);
+        assert!((40_000..250_000).contains(&tokens));
+        assert_eq!(
+            ctx.tool_loop_checkpoint_due(&large),
+            Some(CheckpointTrigger::InFlightShare)
+        );
+
+        let below_cap = in_flight_input(&ctx, 3, 4_000);
+        assert!(in_flight_tokens(&below_cap) < 40_000);
+        assert_eq!(ctx.tool_loop_checkpoint_due(&below_cap), None);
     }
 
     #[test]
@@ -16398,7 +17483,7 @@ mod tests {
         // A compression folds the history and releases the latch. The next
         // request still reports a valve-level prompt: the valve branch is
         // live again.
-        let fetch = |_: Input| async { Ok("recap".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("recap")) };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -16528,7 +17613,10 @@ mod tests {
                     requests_ref
                         .borrow_mut()
                         .push((input.text(), data.messages, data.functions));
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -16584,6 +17672,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -16600,6 +17689,7 @@ mod tests {
             skills_enabled: false,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -16617,6 +17707,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: Default::default(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -16633,6 +17724,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(should_inject_skill_instructions(&app, &policy));
@@ -16867,6 +17959,16 @@ mod tests {
                 "missing '{expected}'; got: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn repl_complete_client_offers_add() {
+        let ctx = create_test_ctx();
+
+        let values = ctx.repl_complete(".client", &[""], "");
+
+        let names: Vec<&str> = values.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["add"]);
     }
 
     #[test]
@@ -18043,13 +19145,13 @@ mod tests {
     }
 
     #[test]
-    fn begin_run_stats_is_idempotent_on_the_root() {
+    fn begin_run_stats_hands_out_the_contexts_own_stats() {
         let mut ctx = create_test_ctx();
-        assert!(ctx.run_stats.is_none());
 
         let first = ctx.begin_run_stats();
         let second = ctx.begin_run_stats();
 
+        assert!(Arc::ptr_eq(&ctx.run_stats, &first));
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -18066,8 +19168,8 @@ mod tests {
             "agent_test_1".to_string(),
         );
 
-        assert!(Arc::ptr_eq(&stats, branch.run_stats.as_ref().unwrap()));
-        assert!(Arc::ptr_eq(&stats, child.run_stats.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&stats, &branch.run_stats));
+        assert!(Arc::ptr_eq(&stats, &child.run_stats));
 
         let usage = TokenUsage {
             input_tokens: Some(1),
@@ -18080,25 +19182,10 @@ mod tests {
             });
         }
 
-        let snapshot = parent.run_stats.as_ref().unwrap().snapshot();
+        let snapshot = parent.run_stats.snapshot();
         assert_eq!(snapshot.model_calls, 3);
         assert_eq!(snapshot.input_tokens, Some(3));
         assert_eq!(snapshot.total_cost_usd, Some(1.5));
-    }
-
-    #[test]
-    fn record_run_call_without_run_stats_is_a_no_op() {
-        let ctx = create_test_ctx();
-
-        ctx.record_run_call(RunCallOutcome::Failed);
-        ctx.record_run_call(RunCallOutcome::Succeeded {
-            usage: None,
-            cost: None,
-        });
-
-        assert!(ctx.run_stats.is_none());
-        assert!(ctx.last_token_usage.is_none());
-        assert!(ctx.last_cost.is_none());
     }
 
     #[test]
@@ -18878,6 +19965,7 @@ mod tests {
             }
             Some(McpServersConfig {
                 mcp_servers: servers,
+                ..Default::default()
             })
         };
 
@@ -20208,6 +21296,59 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn an_enabled_skill_granting_a_subset_keeps_the_agents_own_and_global_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        write_global_tool_stubs(&["fs_read", "execute_command"]);
+        let skill_file = paths::skill_file("reads-only");
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            "---\ndescription: D\nenabled_tools: fs_read\n---\nRead.\n",
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        let agent_name = unique_name("test_skill_subset_agent");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\ninstructions: hi\nskills_enabled: true\nenabled_skills:\n  - reads-only\nglobal_tools:\n  - fs_read.sh\n  - execute_command.sh\n"
+            ),
+        )
+        .unwrap();
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+        ctx.agent
+            .as_mut()
+            .unwrap()
+            .functions_mut()
+            .append_declaration(test_decl("get_diff"));
+        let assert_all_offered = |ctx: &RequestContext, when: &str| {
+            let offered = offered_tool_names(ctx);
+            for tool in ["get_diff", "fs_read", "execute_command"] {
+                assert!(
+                    offered.iter().any(|name| name == tool),
+                    "{when}: {tool}: {offered:?}"
+                );
+                assert_eq!(ctx.skill_required_for_tool(tool), None, "{when}: {tool}");
+            }
+        };
+
+        assert_all_offered(&ctx, "before the load");
+        let result = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__load",
+            &json!({"name": "reads-only"}),
+        ))
+        .unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_all_offered(&ctx, "after the load");
+    }
+
+    #[test]
     fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
         let app_state = AppState::test_with(|config| config.mcp_server_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
@@ -20743,6 +21884,531 @@ mod tests {
         );
     }
 
+    const ECHO_SKILL_BODY: &str = "Answer through echo_tool every time.";
+    const ECHO_SKILL_REFUSAL: &str =
+        "tool echo_tool requires skill grants-echo; call skill__load first";
+
+    fn write_skill(name: &str, frontmatter: &str, body: &str) {
+        let skill_file = paths::skill_file(name);
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            format!("---\ndescription: D\n{frontmatter}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A session-backed context whose policy allowlists `grants-echo`, the
+    /// skill that grants `echo_tool`.
+    fn allowlisted_skill_session_ctx() -> RequestContext {
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            enabled_skills: Some(vec!["grants-echo".to_string()]),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.model = fc_model("skill-model");
+        run_async(ctx.refresh_tool_scope(utils::create_abort_signal())).unwrap();
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        let app = ctx.app.config.clone();
+        ctx.session = Some(Session::new_from_ctx(&ctx, &app, "skills").unwrap());
+        ctx
+    }
+
+    fn claude_body(input: &Input) -> serde_json::Value {
+        let model = input.role().model().clone();
+        let data = input.prepare_completion_data(&model, false).unwrap();
+        crate::client::claude_build_chat_completions_body(data, &model, false).unwrap()
+    }
+
+    fn load_skill_tool_result(ctx: &mut RequestContext, name: &str) -> ToolResult {
+        let args = json!({"name": name});
+        let result = run_async(skill::handle_skill_tool(ctx, "skill__load", &args)).unwrap();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            args,
+            Some(format!("call-{name}")),
+        );
+        ToolResult::new(call, result)
+    }
+
+    /// Loads `grants-echo` into an `allowlisted_skill_session_ctx`. The load
+    /// rebuilds the tool pool from disk, where `echo_tool` is not installed,
+    /// so its declaration is put back the way an installed tool would be.
+    fn load_echo_skill(ctx: &mut RequestContext) -> ToolResult {
+        let load = load_skill_tool_result(ctx, "grants-echo");
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        load
+    }
+
+    fn echo_tool_call() -> Vec<crate::function::ToolCall> {
+        vec![crate::function::ToolCall::new(
+            "echo_tool".to_string(),
+            json!({}),
+            Some("call-echo".to_string()),
+        )]
+    }
+
+    #[test]
+    #[serial]
+    fn session_skill_load_on_turn_three_arrives_as_the_tool_result_with_system_and_tools_unchanged()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let mut first_turn = None;
+        for text in ["turn one", "turn two"] {
+            let input = Input::from_str(&ctx, text, None).unwrap();
+            first_turn.get_or_insert_with(|| claude_body(&input));
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "reply")
+                .unwrap();
+        }
+        let first_turn = first_turn.unwrap();
+        assert!(
+            first_turn["tools"].to_string().contains("\"echo_tool\""),
+            "an allowlisted skill's tools are declared before it loads: {}",
+            first_turn["tools"]
+        );
+
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        let before_load = claude_body(&turn_three);
+        let load = load_echo_skill(&mut ctx);
+        let next = turn_three.merge_tool_results(String::new(), vec![load]);
+        let after_load = claude_body(&next);
+
+        assert_eq!(
+            after_load["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert!(!after_load["system"].to_string().contains(ECHO_SKILL_BODY));
+        assert_eq!(
+            after_load["tools"].to_string(),
+            before_load["tools"].to_string()
+        );
+        assert_eq!(
+            before_load["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+        assert_eq!(
+            after_load["messages"]
+                .to_string()
+                .matches(ECHO_SKILL_BODY)
+                .count(),
+            1,
+            "{}",
+            after_load["messages"]
+        );
+
+        let turn_four = Input::from_str(&ctx, "turn four", None).unwrap();
+        let turn_four = claude_body(&turn_four);
+        assert_eq!(
+            turn_four["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert_eq!(
+            turn_four["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_only_tool_is_refused_until_its_skill_loads_and_again_after_unload() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+        assert!(refused[0].output.get("tool_call_error").is_none());
+
+        load_echo_skill(&mut ctx);
+        assert_eq!(ctx.skill_required_for_tool("echo_tool"), None);
+
+        let unloaded = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "grants-echo"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            unloaded["message"],
+            "<skill name=\"grants-echo\"> unloaded: its instructions no longer apply </skill>"
+        );
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_required_for_tool_answers_from_the_grant_index_without_reading_skill_files() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = allowlisted_skill_session_ctx();
+        let role = ctx.extract_role(&ctx.app.config).unwrap();
+        let declared = ctx.select_functions(&role).unwrap();
+        assert!(declared.iter().any(|function| function.name == "echo_tool"));
+
+        remove_dir_all(paths::skill_dir("grants-echo")).unwrap();
+
+        assert_eq!(ctx.skill_required_for_tool("fs_cat"), None);
+        assert_eq!(
+            ctx.skill_required_for_tool("echo_tool").as_deref(),
+            Some("grants-echo")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_twice_returns_already_loaded_without_a_second_copy_of_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let first = load_echo_skill(&mut ctx).output;
+        let second = load_skill_tool_result(&mut ctx, "grants-echo").output;
+
+        let instructions = first["instructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with("<skill name=\"grants-echo\">\nInstructions you loaded."),
+            "{instructions}"
+        );
+        assert!(instructions.contains(ECHO_SKILL_BODY));
+        assert_eq!(second["status"], "ok");
+        assert!(second.get("instructions").is_none(), "{second}");
+        assert!(!second.to_string().contains(ECHO_SKILL_BODY), "{second}");
+        assert!(
+            second["message"]
+                .as_str()
+                .unwrap()
+                .contains("already loaded")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_result_keeps_a_43_kb_body_under_a_25000_char_result_cap() {
+        let _guard = HelperConfigDirGuard::new();
+        let body = "Follow this line exactly.\n".repeat(1654);
+        assert!(body.len() > 43_000);
+        write_skill("big-skill", "", &body);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            max_tool_result_chars: Some(25_000),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.tool_scope.functions.append_skill_functions();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            json!({"name": "big-skill"}),
+            Some("call-big".to_string()),
+        );
+
+        let results = run_async(crate::function::eval_tool_calls(&mut ctx, vec![call])).unwrap();
+
+        let instructions = results[0].output["instructions"].as_str().unwrap();
+        assert!(instructions.contains(body.trim()));
+    }
+
+    #[test]
+    #[serial]
+    fn sessionless_skill_load_appends_the_body_to_the_next_system_prompt() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo");
+
+        assert!(
+            load.output["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(ECHO_SKILL_BODY)
+        );
+        let app = ctx.app.config.clone();
+        assert!(
+            ctx.extract_role(&app)
+                .unwrap()
+                .prompt()
+                .contains(ECHO_SKILL_BODY)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn session_compression_carries_loaded_skills_and_keeps_them_out_of_the_summary_input() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("kept-skill", "", "KEPT-SKILL-BODY");
+        write_skill("dropped-skill", "", "DROPPED-SKILL-BODY");
+        write_skill("brief-skill", "auto_unload: true", "BRIEF-SKILL-BODY");
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        for name in ["kept-skill", "dropped-skill", "brief-skill"] {
+            let input =
+                Input::from_str(&ctx, &format!("load {name}"), Some(Role::new("", ""))).unwrap();
+            let load = load_skill_tool_result(&mut ctx, name);
+            let input = input.merge_tool_results(String::new(), vec![load]);
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "loaded")
+                .unwrap();
+        }
+        run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "dropped-skill"}),
+        ))
+        .unwrap();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let requests_ref = &requests;
+
+        run_async(
+            ctx.compress_session_impl(Some(0), move |input: Input| async move {
+                requests_ref.borrow_mut().push(input.text());
+                Ok(ChatText::text_only("summary"))
+            }),
+        )
+        .unwrap();
+
+        let requests = requests.into_inner();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert!(!request.contains("<skill name="), "{request}");
+            assert!(!request.contains("KEPT-SKILL-BODY"), "{request}");
+        }
+        let system = ctx.session.as_ref().unwrap().messages()[0]
+            .content
+            .to_text();
+        assert!(system.contains("<skill name=\"kept-skill\">"), "{system}");
+        assert!(system.contains("KEPT-SKILL-BODY"), "{system}");
+        assert!(!system.contains("DROPPED-SKILL-BODY"), "{system}");
+        assert!(!system.contains("BRIEF-SKILL-BODY"), "{system}");
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_a_session_restores_its_loaded_skills_without_writing_their_bodies_into_the_prompt()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+        write_session_file(
+            &ctx,
+            "resumed",
+            SessionScope::Global,
+            "loaded_skills:\n- grants-echo\nmessages: []\n",
+        );
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        assert_eq!(
+            ctx.session.as_ref().unwrap().loaded_skills(),
+            ["grants-echo"]
+        );
+        let role = ctx.extract_role(&app).unwrap();
+        assert!(
+            role.enabled_tools()
+                .unwrap_or_default()
+                .contains(&"echo_tool".to_string())
+        );
+        assert!(!role.prompt().contains(ECHO_SKILL_BODY));
+    }
+
+    fn body_copies(body: &serde_json::Value) -> usize {
+        body["messages"]
+            .to_string()
+            .matches(ECHO_SKILL_BODY)
+            .count()
+    }
+
+    fn add_turn(ctx: &mut RequestContext, input: &Input) {
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .add_message(input, "reply")
+            .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn repl_skill_load_in_a_session_carries_the_body_once_on_the_next_turn() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn_one = Input::from_str(&ctx, "turn one", None).unwrap();
+        let system = claude_body(&turn_one)["system"].to_string();
+        add_turn(&mut ctx, &turn_one);
+
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        let turn_two = Input::from_str(&ctx, "turn two", None).unwrap();
+        let sent = claude_body(&turn_two);
+        assert_eq!(body_copies(&sent), 1, "{}", sent["messages"]);
+        assert_eq!(sent["system"].to_string(), system);
+        add_turn(&mut ctx, &turn_two);
+
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&turn_three)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_after_an_undelivered_repl_load_returns_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(
+            load["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains(ECHO_SKILL_BODY)),
+            "{load}"
+        );
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
+
+        let again = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(again.get("instructions").is_none(), "{again}");
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_the_queued_body_of_a_repl_loaded_auto_unload_skill() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        write_skill("grants-echo", "auto_unload: true", ECHO_SKILL_BODY);
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
+        .unwrap();
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
+    /// Saves the session to a file, leaves it, and resumes it from the file.
+    /// The model line is dropped for the one `write_session_file` writes.
+    fn save_and_resume(ctx: &mut RequestContext) {
+        let yaml = serde_yaml::to_string(ctx.session.as_ref().unwrap())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("model: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.session = None;
+        write_session_file(ctx, "resumed", SessionScope::Global, &yaml);
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_a_delivered_skill_body_across_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let input = Input::from_str(&ctx, "load it", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &input.merge_tool_results(String::new(), vec![load]),
+        );
+        let later = Input::from_str(&ctx, "later", None).unwrap();
+        add_turn(&mut ctx, &later);
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
+        .unwrap();
+
+        save_and_resume(&mut ctx);
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        let session = ctx.session.as_ref().unwrap();
+        let system = session.messages()[0].content.to_text();
+        assert!(system.contains("<skill name=\"grants-echo\">"), "{system}");
+        assert!(system.contains(ECHO_SKILL_BODY), "{system}");
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        let sent = claude_body(&next).to_string();
+        assert_eq!(sent.matches(ECHO_SKILL_BODY).count(), 1, "{sent}");
+    }
+
+    #[test]
+    #[serial]
+    fn an_undelivered_repl_skill_load_reaches_the_model_after_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        save_and_resume(&mut ctx);
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+        add_turn(&mut ctx, &next);
+
+        save_and_resume(&mut ctx);
+
+        let after = Input::from_str(&ctx, "after", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&after)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_drops_the_queued_body_of_a_skill_the_policy_no_longer_allows() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        ctx.skill_registry = SkillRegistry::default();
+        ctx.update_app_config(|app| app.enabled_skills = Some(Vec::new()));
+
+        save_and_resume(&mut ctx);
+
+        assert!(!ctx.skill_registry.is_loaded("grants-echo"));
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn restoring_skills_queues_only_a_body_the_history_lacks() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let app = ctx.app.config.clone();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &turn.merge_tool_results(String::new(), vec![load]),
+        );
+
+        let mut session = ctx.session.take().unwrap();
+        ctx.restore_session_skills(&app, &mut session);
+        ctx.session = Some(session);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+
+        let mut fresh = Session::new_from_ctx(&ctx, &app, "fresh").unwrap();
+        ctx.restore_session_skills(&app, &mut fresh);
+        ctx.session = Some(fresh);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
     #[test]
     fn role_like_mut_returns_none_when_empty() {
         let mut ctx = create_test_ctx();
@@ -21231,6 +22897,33 @@ mod tests {
 
         assert!(read_to_string(&path).unwrap().contains("reply"));
         assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn drain_before_checkpoint_persists_descendants() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-descendants");
+        ctx.session.as_mut().unwrap().set_save_session(Some(true));
+        ctx.begin_run_stats();
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent-descendant-x7x".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("descendants:"), "{saved}");
+        assert!(saved.contains("agent-descendant-x7x"), "{saved}");
+        let reloaded: Session = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.descendants().total().calls, 1);
+        assert_eq!(reloaded.cost(), 0.0);
+        assert!(ctx.run_stats.descendants().is_empty());
     }
 
     fn flushed_sessions(recording: &crate::events::RecordingSink) -> Vec<String> {
@@ -24785,7 +26478,7 @@ mod tests {
         assert!(row("compression_keep_last").ends_with('7'));
         assert!(row("compression_valve_limit").ends_with("160000"));
         assert!(row("compression_keep_tokens").ends_with("40000"));
-        assert!(row("compression_checkpoint_tokens").ends_with("50000"));
+        assert!(row("compression_checkpoint_tokens").ends_with("40000"));
         assert!(row("compression_min_reclaim").ends_with("24691"));
         for key in [
             "system_prompt_role_tokens",
@@ -24880,7 +26573,7 @@ mod tests {
         assert_eq!(info.model, None);
         assert_eq!(info.valve_limit, Some(160_000));
         assert_eq!(info.keep_tokens, 40_000);
-        assert_eq!(info.checkpoint_tokens, 50_000);
+        assert_eq!(info.checkpoint_tokens, 40_000);
         assert_eq!(info.min_reclaim, Some(20_000));
         assert_eq!(info.last_prompt_tokens, None);
         assert_eq!(info.reclaimable_tokens, None);
@@ -28064,6 +29757,41 @@ mod tests {
         run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
 
         assert_eq!(ctx.session.as_ref().map(|s| s.name()), Some("inherited"));
+    }
+
+    #[test]
+    #[serial]
+    fn use_agent_with_a_temp_agent_session_answers_with_the_agents_own_model() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_agent_own_model");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\nmodel: test-seeded:agent-own\ninstructions: hi\nagent_session: temp\nauto_continue: true\n"
+            ),
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        assert_ne!(ctx.model.id(), "test-seeded:agent-own");
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+
+        assert_eq!(
+            ctx.session.as_ref().map(|s| s.name()),
+            Some(TEMP_SESSION_NAME)
+        );
+        assert_eq!(ctx.current_model().id(), "test-seeded:agent-own");
+        assert_eq!(
+            ctx.session.as_ref().unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
+        assert_eq!(
+            ctx.extract_role(&app).unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
     }
 
     fn fc_model(name: &str) -> Model {
@@ -32291,12 +34019,22 @@ mod tests {
 
         // Warning baseline for the shipped graphs: `_next`-routed unreachable
         // nodes, plus variable-shadowing on `coder` and `step-runner` (they
-        // declare variables whose names are also `initial_state` keys). A
-        // new rule that fires on a shipped asset (or a new bundled graph)
-        // must be recorded here deliberately.
+        // declare variables whose names are also `initial_state` keys), plus
+        // an uneven-depth join on `code-reviewer`. A new rule that fires on a
+        // shipped asset (or a new bundled graph) must be recorded here
+        // deliberately.
         let expected_warnings = BTreeMap::from([
             ("adversary".to_string(), Vec::new()),
-            ("code-reviewer".to_string(), Vec::new()),
+            (
+                "code-reviewer".to_string(),
+                vec![
+                    "cover_gate: fan-out 'cover_gate' reaches join 'synthesize' at uneven hop \
+                     depths ('map_domains' 2, 'aux_lanes' 2-3, 'downstream_sweep' 2); \
+                     'synthesize' runs once, after every branch that can still reach it has \
+                     arrived, so the shorter branches wait on the longest"
+                        .to_string(),
+                ],
+            ),
             (
                 "coder".to_string(),
                 [
@@ -41815,6 +43553,12 @@ mod tests {
     }
 
     fn mcp_app_state(servers: &[&str]) -> Arc<AppState> {
+        mcp_app_state_with_blocked(servers, &[])
+    }
+
+    /// `servers` start normally; each `blocked` entry is a server left out
+    /// for the listed missing secrets.
+    fn mcp_app_state_with_blocked(servers: &[&str], blocked: &[(&str, &[&str])]) -> Arc<AppState> {
         let mcp_servers = servers
             .iter()
             .map(|name| {
@@ -41840,7 +43584,13 @@ mod tests {
             vault: Arc::new(Vault::default()),
             mcp_factory: Arc::new(McpFactory::default()),
             rag_cache: Arc::new(RagCache::default()),
-            mcp_config: Some(McpServersConfig { mcp_servers }),
+            mcp_config: Some(McpServersConfig {
+                mcp_servers,
+                blocked: blocked
+                    .iter()
+                    .map(|(name, secrets)| (name.to_string(), strings(secrets)))
+                    .collect(),
+            }),
             mcp_log_path: None,
             mcp_registry: None,
             functions: Functions::default(),
@@ -47815,6 +49565,340 @@ mod tests {
 
         let hub_line = listing.lines().find(|line| line.contains("hub")).unwrap();
         assert!(hub_line.contains("[filtered]"), "got:\n{listing}");
+    }
+
+    /// `gh` starts; `lacks` and `twice` are blocked; the alias `hub` maps
+    /// to `gh` and `lacks`. MCP support is off so no toggle spawns `gh`.
+    fn blocked_mcp_ctx() -> RequestContext {
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(
+                &["gh"],
+                &[("lacks", &["LACKS_TOKEN"]), ("twice", &["KEY_A", "KEY_B"])],
+            ),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| {
+            app.mcp_server_support = false;
+            app.mapping_mcp_servers
+                .insert("hub".to_string(), "gh,lacks".to_string());
+        });
+        ctx
+    }
+
+    fn lacks_message(ctx: &RequestContext) -> String {
+        ctx.mcp_missing_secrets_message("lacks", &strings(&["LACKS_TOKEN"]))
+    }
+
+    #[test]
+    fn blocked_requested_ids_resolves_names_aliases_and_all_once() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let lacks = ("lacks".to_string(), strings(&["LACKS_TOKEN"]));
+        let twice = ("twice".to_string(), strings(&["KEY_A", "KEY_B"]));
+
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &strings(&["lacks", "hub", " lacks "])),
+            vec![lacks.clone()]
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &strings(&["lacks", "all"])),
+            vec![lacks, twice]
+        );
+        assert!(blocked_requested_ids(app, mcp_config, &strings(&["gh", "nope"])).is_empty());
+    }
+
+    #[test]
+    fn mixed_alias_splits_between_loaded_and_blocked_ids() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["hub"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["gh"])
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![("lacks".to_string(), strings(&["LACKS_TOKEN"]))]
+        );
+    }
+
+    /// `blocked_mcp_ctx` with `jira` also loaded and `mapping_mcp_servers`
+    /// replaced by `aliases`.
+    fn blocked_mcp_ctx_with_aliases(aliases: &[(&str, &str)]) -> RequestContext {
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(
+                &["gh", "jira"],
+                &[("lacks", &["LACKS_TOKEN"]), ("twice", &["KEY_A", "KEY_B"])],
+            ),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| {
+            app.mcp_server_support = false;
+            app.mapping_mcp_servers = aliases
+                .iter()
+                .map(|(alias, members)| (alias.to_string(), members.to_string()))
+                .collect();
+        });
+        ctx
+    }
+
+    #[test]
+    fn mixed_request_keeps_request_order_in_both_resolvers() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("hub", "gh,lacks")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["twice", "jira", "hub", "lacks", "gh", "jira"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["jira", "gh", "gh", "jira"])
+        );
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![
+                ("twice".to_string(), strings(&["KEY_A", "KEY_B"])),
+                ("lacks".to_string(), strings(&["LACKS_TOKEN"])),
+            ]
+        );
+    }
+
+    #[test]
+    fn loaded_server_name_wins_over_an_alias_of_the_same_name() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("gh", "jira,lacks")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["gh"]);
+
+        assert_eq!(
+            expand_enabled_mcp_server_ids(app, mcp_config, &requested),
+            strings(&["gh"])
+        );
+        assert!(blocked_requested_ids(app, mcp_config, &requested).is_empty());
+    }
+
+    #[test]
+    fn blocked_server_name_wins_over_an_alias_of_the_same_name() {
+        let ctx = blocked_mcp_ctx_with_aliases(&[("lacks", "gh,jira")]);
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let requested = strings(&["lacks"]);
+
+        assert!(expand_enabled_mcp_server_ids(app, mcp_config, &requested).is_empty());
+        assert_eq!(
+            blocked_requested_ids(app, mcp_config, &requested),
+            vec![("lacks".to_string(), strings(&["LACKS_TOKEN"]))]
+        );
+    }
+
+    #[test]
+    fn blocked_server_warning_lines_warn_once_per_requested_blocked_server() {
+        let ctx = blocked_mcp_ctx();
+        let app = &ctx.app.config;
+        let mcp_config = ctx.app.mcp_config.as_ref().unwrap();
+        let lacks = format!("Warning: {}", lacks_message(&ctx));
+        let twice = format!(
+            "Warning: {}",
+            ctx.mcp_missing_secrets_message("twice", &strings(&["KEY_A", "KEY_B"]))
+        );
+
+        assert_eq!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["gh", "lacks", "all"])),
+            vec![lacks.clone(), twice.clone()]
+        );
+        assert_eq!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["twice"])),
+            vec![twice]
+        );
+        assert!(
+            ctx.blocked_server_warning_lines(app, mcp_config, &strings(&["gh", "nope"]))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn rebuild_tool_scope_with_blocked_servers_succeeds_and_offers_them_no_functions() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(&[], &[("lacks", &["LACKS_TOKEN"])]),
+            WorkingMode::Cmd,
+        );
+        let app = ctx.app.config.clone();
+        assert!(app.mcp_server_support);
+        let requested = strings(&["lacks", "nope", "all"]);
+
+        let warnings = run_async(ctx.rebuild_tool_scope_collecting_warnings(
+            &app,
+            Some(requested),
+            utils::create_abort_signal(),
+        ))
+        .unwrap();
+
+        assert_eq!(warnings, vec![format!("Warning: {}", lacks_message(&ctx))]);
+        assert!(ctx.tool_scope.mcp_runtime.is_empty());
+        let meta: Vec<&str> = ctx
+            .tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| is_mcp_meta_function(name))
+            .collect();
+        assert!(meta.is_empty(), "got: {meta:?}");
+    }
+
+    #[test]
+    fn info_mcp_server_reports_missing_secrets_for_a_blocked_server() {
+        let ctx = blocked_mcp_ctx();
+
+        let err = run_async(ctx.mcp_server_info("lacks")).unwrap_err();
+
+        assert_eq!(err.to_string(), lacks_message(&ctx));
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_enable_of_a_blocked_server_or_its_alias_reports_missing_secrets() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+
+        for name in ["lacks", "hub"] {
+            let err =
+                run_async(ctx.toggle_mcp_server("enable", name, utils::create_abort_signal()))
+                    .unwrap_err();
+
+            assert_eq!(err.to_string(), lacks_message(&ctx), "enabling {name}");
+            assert_eq!(ctx.app.config.enabled_mcp_servers, None, "enabling {name}");
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_of_a_blocked_server_removes_it() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["gh", "lacks"])));
+
+        run_async(ctx.toggle_mcp_server("disable", "lacks", utils::create_abort_signal())).unwrap();
+
+        assert_eq!(ctx.app.config.enabled_mcp_servers, Some(strings(&["gh"])));
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_disable_under_all_keeps_the_blocked_servers() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["all"])));
+
+        run_async(ctx.toggle_mcp_server("disable", "gh", utils::create_abort_signal())).unwrap();
+
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["lacks", "twice"]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn every_server_blocked_still_counts_as_configured() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(
+            mcp_app_state_with_blocked(&[], &[("lacks", &["LACKS_TOKEN"])]),
+            WorkingMode::Cmd,
+        );
+        ctx.update_app_config(|app| app.mcp_server_support = false);
+
+        let err = run_async(ctx.toggle_mcp_server("enable", "lacks", utils::create_abort_signal()))
+            .unwrap_err();
+        assert_eq!(err.to_string(), lacks_message(&ctx));
+
+        run_async(ctx.update("enabled_mcp_servers lacks", utils::create_abort_signal())).unwrap();
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["lacks"]))
+        );
+
+        run_async(ctx.toggle_mcp_server("disable", "lacks", utils::create_abort_signal())).unwrap();
+        assert_eq!(ctx.app.config.enabled_mcp_servers, Some(vec![]));
+
+        let listing = ctx.mcp_servers_listing().unwrap();
+        assert!(listing.contains("lacks"), "got:\n{listing}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_enabled_mcp_servers_accepts_a_blocked_server() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+
+        run_async(ctx.update("enabled_mcp_servers gh,lacks", utils::create_abort_signal()))
+            .unwrap();
+
+        assert_eq!(
+            ctx.app.config.enabled_mcp_servers,
+            Some(strings(&["gh", "lacks"]))
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn set_mcp_tools_accepts_a_blocked_server() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = blocked_mcp_ctx();
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["lacks"])));
+
+        run_async(ctx.update("mcp_tools.lacks get_*", utils::create_abort_signal())).unwrap();
+
+        let map = ctx.app.config.mcp_tools.as_ref().unwrap();
+        assert_eq!(map.get("lacks"), Some(&strings(&["get_*"])));
+    }
+
+    #[test]
+    fn mcp_servers_listing_tags_blocked_servers_with_their_missing_secrets() {
+        let ctx = blocked_mcp_ctx();
+
+        let listing = ctx.mcp_servers_listing().unwrap();
+
+        let line = |name: &str| {
+            listing
+                .lines()
+                .find(|line| line.contains(&format!(" {name}")))
+                .unwrap_or_else(|| panic!("no {name} line in:\n{listing}"))
+                .to_string()
+        };
+        assert!(line("gh").ends_with(" gh"), "got:\n{listing}");
+        assert!(
+            line("lacks").ends_with(" lacks (missing secret: LACKS_TOKEN)"),
+            "got:\n{listing}"
+        );
+        assert!(
+            line("twice").ends_with(" twice (missing secrets: KEY_A and KEY_B)"),
+            "got:\n{listing}"
+        );
+    }
+
+    #[test]
+    fn mcp_completion_offers_blocked_servers() {
+        let mut ctx = blocked_mcp_ctx();
+        let offered = |ctx: &RequestContext, cmd: &str, args: &[&str]| -> Vec<String> {
+            ctx.repl_complete(cmd, args, "")
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect()
+        };
+
+        let enable = offered(&ctx, ".mcp", &["enable", ""]);
+        assert!(enable.contains(&"lacks".to_string()), "got: {enable:?}");
+        let set = offered(&ctx, ".set", &["enabled_mcp_servers", ""]);
+        assert!(set.contains(&"lacks".to_string()), "got: {set:?}");
+
+        ctx.update_app_config(|app| app.enabled_mcp_servers = Some(strings(&["all"])));
+        let disable = offered(&ctx, ".mcp", &["disable", ""]);
+        assert!(disable.contains(&"lacks".to_string()), "got: {disable:?}");
     }
 
     #[test]

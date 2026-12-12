@@ -575,6 +575,27 @@ fn a_password_modal_masks_its_field() {
     );
 }
 
+/// Enter on an empty password field sends the empty text, so an optional
+/// secret such as an OpenAI-compatible API key can be left blank.
+#[test]
+fn an_empty_password_modal_sends_empty_text() {
+    let mut harness = Harness::standalone(80, 24);
+    let req = PromptRequest::new(
+        PromptAction::Password,
+        "API Key (optional):",
+        Origin::detached(),
+    );
+    let asker = ask_on_a_thread(&mut harness, req);
+    let frame = harness.draw();
+    assert!(frame.contains("API Key (optional):"), "{frame}");
+    harness.clock.advance(debug_timing::hotkey_idle());
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert_eq!(
+        asker.join().unwrap().unwrap(),
+        PromptAnswer::Text(String::new())
+    );
+}
+
 /// A confirm's and a password's help ride along into the modal under
 /// the question, the way an input's does.
 #[test]

@@ -20,7 +20,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 pub(super) const TOAST_WIDTH: u16 = 38;
 /// Narrowest transcript area a toast is drawn over.
 pub(super) const TOAST_MIN_COLUMNS: u16 = 60;
-const TOAST_TEXT_LINES: usize = 2;
+pub(super) const TOAST_TEXT_LINES: usize = 2;
 /// The top border carrying the title, the sender, the text and the bottom
 /// border.
 const TOAST_MAX_ROWS: u16 = 3 + TOAST_TEXT_LINES as u16;

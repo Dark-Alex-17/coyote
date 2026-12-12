@@ -275,7 +275,8 @@ fn ids(page: &Value) -> Vec<&str> {
 }
 
 /// Every path under `root` with its bytes (directories map to `None`), so
-/// two snapshots compare by both the entry set and the file contents.
+/// two snapshots compare by both the entry set and the file contents. The
+/// top-level `usage/` ledger is left out: it is append-only measurement.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -284,6 +285,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         for entry in entries.flatten() {
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == Path::new("usage") {
+                continue;
+            }
             if path.is_dir() {
                 out.insert(relative, None);
                 walk(&path, root, out);

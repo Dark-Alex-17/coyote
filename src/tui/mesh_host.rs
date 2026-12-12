@@ -159,7 +159,7 @@ impl MeshHost {
         fetch: F,
     ) where
         F: Fn(crate::config::Input) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = anyhow::Result<String>> + Send,
+        Fut: std::future::Future<Output = anyhow::Result<crate::config::ChatText>> + Send,
     {
         self.after_line_then(ctx, exiting, |digest| {
             digest.maybe_refresh_at_boundary_with(ctx, now, fetch);
