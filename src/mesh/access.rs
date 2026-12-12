@@ -1668,6 +1668,7 @@ fn path_set(paths: &[String]) -> BTreeSet<&str> {
 /// notification caps never reach the verbs.
 /// The label, the path rows and the reason are peer runs; only the frame around them,
 /// the grant and refuse hints included, is spelled in the command prefix.
+/// A cut reason is carried whole as the text's full form.
 fn access_text(label: &str, request: &ValidAccess, root: Option<&Path>) -> NoticeText {
     let who = label.replace('"', "'");
     let count = request.paths.len();
@@ -1691,11 +1692,20 @@ fn access_text(label: &str, request: &ValidAccess, root: Option<&Path>) -> Notic
         text = text.frame("\n").peer(format!("  {}", pair.join(", ")));
     }
     text = text.frame("\n");
-    if let Some(reason) = capped_peer_text(
-        &request.reason.replace('"', "'"),
-        ACCESS_REASON_DISPLAY_MAX_CHARS,
-    ) {
-        text = text.frame("reason: \"").peer(reason.text).frame("\"; ");
+    let reason = request.reason.replace('"', "'");
+    let quoted = |reason: String| {
+        NoticeText::default()
+            .frame("reason: \"")
+            .peer(reason)
+            .frame("\"; ")
+    };
+    if let Some(shown) = capped_peer_text(&reason, ACCESS_REASON_DISPLAY_MAX_CHARS) {
+        let mut reason_text = quoted(shown.text);
+        if shown.cut {
+            let whole = capped_peer_text(&reason, usize::MAX).unwrap_or_default();
+            reason_text = reason_text.with_full(quoted(whole.text));
+        }
+        text = text.then(reason_text);
     }
     text.frame("grant: .mesh files grant ")
         .peer(request.id.as_str())
@@ -1750,6 +1760,30 @@ mod peer_text_prefix_tests {
             )),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn a_cut_reason_is_whole_in_the_full_lines() {
+        let reason = "r".repeat(ACCESS_REASON_MAX_CHARS);
+        let request = ValidAccess {
+            id: "a-1".to_string(),
+            paths: vec!["docs/a.md".to_string()],
+            reason: reason.clone(),
+        };
+        let rendered =
+            Notification::new(Source::Access, access_text("Bea", &request, None)).render();
+        let tail = "\"; grant: .mesh files grant a-1 [--standing] | refuse: .mesh files refuse a-1";
+        let lines = rendered.render_notification_lines(CommandPrefix::Dot);
+        assert_eq!(
+            lines[2],
+            format!(
+                "[mesh:access] reason: \"{}...{tail}",
+                "r".repeat(ACCESS_REASON_DISPLAY_MAX_CHARS)
+            )
+        );
+        let full = rendered.render_full_lines(CommandPrefix::Dot);
+        assert_eq!(full[..2], lines[..2]);
+        assert_eq!(full[2], format!("[mesh:access] reason: \"{reason}{tail}"));
     }
 }
 

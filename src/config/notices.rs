@@ -7,12 +7,15 @@ use std::collections::HashSet;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::mesh::display_chars;
+use crate::mesh::message::PEER_CONTENT_MAX_CHARS;
 
 /// The same bound as the mesh's inbound store.
 pub const NOTICES_MAX: usize = 256;
 /// Job errors are filed verbatim, so the text a notice keeps is bounded.
 pub const SUMMARY_MAX_CHARS: usize = 512;
-pub const BODY_MAX_BYTES: usize = 8 * 1024;
+/// The longest body the mesh files is an envoy exchange quoting two peer texts
+/// at the content maximum, each char up to four bytes, plus the line framing them.
+pub const BODY_MAX_BYTES: usize = 2 * 4 * PEER_CONTENT_MAX_CHARS + 1024;
 pub const ELLIPSIS: char = '\u{2026}'; // debris-exempt: the cut marker is the ellipsis glyph
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

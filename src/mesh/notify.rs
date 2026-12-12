@@ -91,24 +91,50 @@ impl NoticeSpan {
 }
 
 /// A notification's text as runs of frame and peer text, in order. A `\n` inside any run
-/// ends the line, so one run may span lines.
+/// ends the line, so one run may span lines. A text whose peer words were cut for the
+/// line may also carry `full`, the same text with those words whole, for a sink that
+/// shows the notification in full; every run added after `with_full` goes to both.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct NoticeText(Vec<NoticeSpan>);
+pub(crate) struct NoticeText {
+    spans: Vec<NoticeSpan>,
+    full: Option<Vec<NoticeSpan>>,
+}
 
 impl NoticeText {
-    pub(crate) fn frame(mut self, text: impl Into<String>) -> Self {
-        self.0.push(NoticeSpan::Frame(text.into()));
+    fn push(mut self, span: NoticeSpan) -> Self {
+        if let Some(full) = &mut self.full {
+            full.push(span.clone());
+        }
+        self.spans.push(span);
         self
     }
 
-    pub(crate) fn peer(mut self, text: impl Into<String>) -> Self {
-        self.0.push(NoticeSpan::Peer(text.into()));
-        self
+    pub(crate) fn frame(self, text: impl Into<String>) -> Self {
+        self.push(NoticeSpan::Frame(text.into()))
+    }
+
+    pub(crate) fn peer(self, text: impl Into<String>) -> Self {
+        self.push(NoticeSpan::Peer(text.into()))
     }
 
     pub(crate) fn then(mut self, rest: NoticeText) -> Self {
-        self.0.extend(rest.0);
+        if self.full.is_some() || rest.full.is_some() {
+            let mut full = self.full.take().unwrap_or_else(|| self.spans.clone());
+            full.extend(rest.full_spans().iter().cloned());
+            self.full = Some(full);
+        }
+        self.spans.extend(rest.spans);
         self
+    }
+
+    /// `full` as the whole form of this text, for a text whose peer words were cut.
+    pub(crate) fn with_full(mut self, full: NoticeText) -> Self {
+        self.full = Some(full.full.unwrap_or(full.spans));
+        self
+    }
+
+    fn full_spans(&self) -> &[NoticeSpan] {
+        self.full.as_deref().unwrap_or(&self.spans)
     }
 
     /// `template` with each `{name}` in it filled, from `frames` as this node's own text
@@ -143,30 +169,33 @@ impl NoticeText {
 
     /// The text with every run joined, as the terminal shows it under the dot prefix.
     pub(crate) fn plain(&self) -> String {
-        self.0.iter().map(NoticeSpan::text).collect()
+        self.spans.iter().map(NoticeSpan::text).collect()
     }
 
     /// The text with only its frame runs spelled in `prefix`.
     pub(crate) fn render(&self, prefix: CommandPrefix) -> String {
-        self.0.iter().map(|span| span.render_span(prefix)).collect()
+        self.spans
+            .iter()
+            .map(|span| span.render_span(prefix))
+            .collect()
     }
+}
 
-    fn lines(&self) -> Vec<Vec<NoticeSpan>> {
-        let mut lines = vec![Vec::new()];
-        for span in &self.0 {
-            for (index, piece) in span.text().split('\n').enumerate() {
-                if index > 0 {
-                    lines.push(Vec::new());
-                }
-                if !piece.is_empty()
-                    && let Some(line) = lines.last_mut()
-                {
-                    line.push(span.with_text(piece.to_string()));
-                }
+fn split_lines(spans: &[NoticeSpan]) -> Vec<Vec<NoticeSpan>> {
+    let mut lines = vec![Vec::new()];
+    for span in spans {
+        for (index, piece) in span.text().split('\n').enumerate() {
+            if index > 0 {
+                lines.push(Vec::new());
+            }
+            if !piece.is_empty()
+                && let Some(line) = lines.last_mut()
+            {
+                line.push(span.with_text(piece.to_string()));
             }
         }
-        lines
     }
+    lines
 }
 
 impl From<String> for NoticeText {
@@ -297,18 +326,25 @@ impl Notification {
     /// prefix so the event is never silent.
     #[cfg(test)]
     pub(crate) fn render_lines(&self) -> Vec<String> {
-        self.render_spans(NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES)
-            .iter()
-            .map(|line| joined(line))
-            .collect()
+        self.render_spans(
+            &self.text.spans,
+            NOTIFICATION_LINE_MAX_CHARS,
+            NOTIFICATION_MAX_LINES,
+        )
+        .iter()
+        .map(|line| joined(line))
+        .collect()
     }
 
-    fn render_spans(&self, max_chars: usize, max_lines: usize) -> Vec<Vec<NoticeSpan>> {
+    fn render_spans(
+        &self,
+        spans: &[NoticeSpan],
+        max_chars: usize,
+        max_lines: usize,
+    ) -> Vec<Vec<NoticeSpan>> {
         let prefix = self.source.prefix();
         // Split before sanitising: `sanitize_display_text` maps `\n` to a space.
-        let mut lines: Vec<Vec<NoticeSpan>> = self
-            .text
-            .lines()
+        let mut lines: Vec<Vec<NoticeSpan>> = split_lines(spans)
             .iter()
             .filter_map(|spans| clean_line(spans, max_chars))
             .map(|spans| {
@@ -333,13 +369,17 @@ impl Notification {
     pub(crate) fn render(self) -> RenderedNotification {
         RenderedNotification {
             source: self.source,
-            lines: self.render_spans(NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES),
-            full_lines: self.render_spans(usize::MAX, usize::MAX),
+            lines: self.render_spans(
+                &self.text.spans,
+                NOTIFICATION_LINE_MAX_CHARS,
+                NOTIFICATION_MAX_LINES,
+            ),
+            full_lines: self.render_spans(self.text.full_spans(), usize::MAX, usize::MAX),
             escalation: self.escalation,
             log_only: self.log_only,
             next_step: self
                 .next_step
-                .and_then(|command| clean_line(&command.0, NOTIFICATION_LINE_MAX_CHARS)),
+                .and_then(|command| clean_line(&command.spans, NOTIFICATION_LINE_MAX_CHARS)),
         }
     }
 }
@@ -357,7 +397,8 @@ pub(crate) struct RenderedNotification {
     source: Source,
     lines: Vec<Vec<NoticeSpan>>,
     /// The lines cleaned as `lines` are but neither cut nor counted, for a sink
-    /// that keeps the whole text to show on request.
+    /// that keeps the whole text to show on request, built from the text's full
+    /// form when it has one.
     full_lines: Vec<Vec<NoticeSpan>>,
     escalation: bool,
     log_only: bool,
@@ -544,6 +585,53 @@ mod tests {
             )
         );
         assert_eq!(rendered.lines().len(), NOTIFICATION_MAX_LINES + 1);
+    }
+
+    #[test]
+    fn the_full_form_of_a_text_feeds_only_the_full_lines() {
+        let line = |words: &str, pointer: &str| {
+            NoticeText::default()
+                .peer("Sam")
+                .frame(" says: ")
+                .peer(words)
+                .frame(pointer)
+        };
+        let text = NoticeText::default()
+            .frame("envoy timed out; ")
+            .then(line("short...", " (see inbox)").with_full(line("short and whole", "")))
+            .frame("\nnext line");
+        assert_eq!(
+            text.plain(),
+            "envoy timed out; Sam says: short... (see inbox)\nnext line"
+        );
+        let rendered = Notification::new(Source::Message, text).render();
+        assert_eq!(
+            rendered.render_notification_lines(CommandPrefix::Dot),
+            [
+                "[mesh:message] envoy timed out; Sam says: short... (see inbox)",
+                "[mesh:message] next line",
+            ]
+        );
+        assert_eq!(
+            rendered.render_full_lines(CommandPrefix::Dot),
+            [
+                "[mesh:message] envoy timed out; Sam says: short and whole",
+                "[mesh:message] next line",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_text_with_no_full_form_renders_the_same_lines_in_full() {
+        let rendered = Notification::new(
+            Source::Message,
+            NoticeText::default().peer("Sam").frame(" says: hi"),
+        )
+        .render();
+        assert_eq!(
+            rendered.render_full_lines(CommandPrefix::Dot),
+            rendered.render_notification_lines(CommandPrefix::Dot)
+        );
     }
 
     #[test]

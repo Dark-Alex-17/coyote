@@ -405,7 +405,8 @@ impl PeerMessage {
     }
 
     /// `summary_line` with `tail` between the words and the pointer, so a line that goes
-    /// on after the summary still names `.mesh inbox` once and last.
+    /// on after the summary still names `.mesh inbox` once and last. A cut line carries
+    /// the whole words, with no pointer, as its full form.
     pub(crate) fn summary_line_with_tail(
         &self,
         display_name: Option<&str>,
@@ -415,15 +416,18 @@ impl PeerMessage {
             Some(name) => NoticeText::default().peer(name),
             None => NoticeText::default().frame(short(&self.source_destination)),
         };
-        let words = self.capped_words(PEER_LINE_MAX_CHARS);
-        let pointer = if words.cut {
-            format!(" {INBOX_FULL_TEXT_POINTER}")
-        } else {
-            String::new()
+        let line = |words: String, pointer: &str| {
+            who.clone()
+                .frame(format!(" {}: ", self.kind.verb()))
+                .peer(words)
+                .frame(format!("{tail}{pointer}"))
         };
-        who.frame(format!(" {}: ", self.kind.verb()))
-            .peer(words.text)
-            .frame(format!("{tail}{pointer}"))
+        let words = self.capped_words(PEER_LINE_MAX_CHARS);
+        if !words.cut {
+            return line(words.text, "");
+        }
+        line(words.text, &format!(" {INBOX_FULL_TEXT_POINTER}"))
+            .with_full(line(self.capped_words(usize::MAX).text, ""))
     }
 
     /// The words an idle line shows for this message, cut for `budget` characters: the
@@ -5113,6 +5117,33 @@ mod tests {
         let line = message.summary_line(Some("Bea")).plain();
         assert_eq!(line, format!("Bea says: {exact}x"));
         assert!(!line.contains("..."));
+    }
+
+    #[test]
+    fn a_cut_summary_line_carries_the_whole_words_and_no_pointer_in_full() {
+        use crate::config::CommandPrefix;
+        use crate::mesh::notify::{Notification, Source};
+
+        let long = (0..30)
+            .map(|i| format!("word{i:07}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let message = PeerMessage::new(RawPeerMessage {
+            content: format!("{long}\u{1b}[2J"),
+            ..raw("")
+        });
+        let text = message.summary_line_with_tail(Some("Bea"), " is in the inbox");
+        assert!(
+            text.plain()
+                .ends_with("... is in the inbox (full text: .mesh messaging inbox)"),
+            "{}",
+            text.plain()
+        );
+        let rendered = Notification::new(Source::Message, text).render();
+        assert_eq!(
+            rendered.render_full_lines(CommandPrefix::Dot),
+            [format!("[mesh:message] Bea says: {long} is in the inbox")]
+        );
     }
 
     /// A message with no content shows its title; admission already holds a title to

@@ -71,29 +71,30 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
         },
         answer_command("q-1"),
     );
-    slot.record_envoy_escalated(
-        PeerMessage {
-            source_identity: "ab".repeat(16),
-            source_destination: "cd".repeat(16),
-            destination: "01".repeat(16),
-            title: None,
-            content: question.to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "q-1".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Ask,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        },
-        "q-1",
-    );
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question), "q-1");
     while let Ok(msg) = rx.try_recv() {
         harness.app.handle_msg(msg);
+    }
+}
+
+fn peer_message(kind: PeerKind, content: &str) -> PeerMessage {
+    PeerMessage {
+        source_identity: "ab".repeat(16),
+        source_destination: "cd".repeat(16),
+        destination: "01".repeat(16),
+        title: None,
+        content: content.to_string(),
+        fields: None,
+        timestamp: 1_700_000_000.0,
+        message_id: "q-1".to_string(),
+        in_reply_to: None,
+        kind,
+        via: PeerVia::Direct,
+        thread: None,
+        disposition: None,
+        retry_after: None,
+        parts: Vec::new(),
+        dropped_parts: 0,
     }
 }
 
@@ -1447,6 +1448,156 @@ fn a_peer_message_at_the_content_maximum_opens_whole() {
     assert!(
         frame.contains("also viewable with .mesh messaging inbox"),
         "{frame}"
+    );
+}
+
+fn file_from_the_slot(harness: &mut Harness, send: impl FnOnce(&MeshSlot)) {
+    let slot = Arc::new(MeshSlot::default());
+    let (tx, mut rx) = unbounded_channel();
+    let _log = MeshNoticeLog::install(&slot, tx);
+    send(&slot);
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+}
+
+/// Words past the one-line budget, ending on a word no cut line keeps.
+fn long_words(letter: char) -> String {
+    let words: Vec<String> = (0..40).map(|i| format!("{letter}{i:03}")).collect();
+    format!("{} {letter}-last-word", words.join(" "))
+}
+
+/// A peer message past the one-line budget lists cut, with the pointer to
+/// the inbox, and opens whole, with no pointer since nothing is missing.
+#[test]
+fn an_opened_long_message_shows_every_word_and_no_pointer() {
+    let mut harness = Harness::standalone(80, 24);
+    let content = long_words('m');
+    file_from_the_slot(&mut harness, |slot| {
+        slot.deliver_peer(peer_message(PeerKind::Message, &content));
+    });
+    let notice = harness.app.notices.store().newest_first()[0].clone();
+    assert!(
+        notice
+            .summary()
+            .ends_with("... (full text: .mesh messaging inbox)"),
+        "{}",
+        notice.summary()
+    );
+    assert!(!notice.summary().contains("m-last-word"));
+    assert!(notice.body().ends_with(&content), "{}", notice.body());
+    assert!(!notice.body().contains("(full text:"), "{}", notice.body());
+
+    let frame = harness.draw();
+    let last_text_row = 1 + u16::try_from(TOAST_TEXT_LINES).unwrap();
+    assert_eq!(
+        harness.terminal.backend().buffer()[(TOAST_X, last_text_row + 1)].symbol(),
+        "└", // debris-exempt: the toast border's corner glyph
+        "{frame}"
+    );
+    assert!(!frame.contains("m-last-word"), "{frame}");
+
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = scroll_to_the_bottom(&mut harness);
+    assert!(frame.contains("m-last-word"), "{frame}");
+    assert!(!frame.contains("(full text:"), "{frame}");
+}
+
+/// An escalated question opens whole and keeps the command that answers it,
+/// with no pointer to the pending list.
+#[test]
+fn an_opened_long_escalation_shows_the_whole_question_and_its_answer_command() {
+    let mut harness = Harness::standalone(80, 24);
+    let question = long_words('q');
+    escalate_through_the_slot(&mut harness, "Bea", &question);
+    let notice = harness
+        .app
+        .notices
+        .store()
+        .newest_first()
+        .into_iter()
+        .find(|notice| notice.source() == NoticeSource::Escalation)
+        .expect("the escalation was filed")
+        .clone();
+    assert!(
+        notice
+            .summary()
+            .contains("... (full text: .mesh envoy questions); answer with"),
+        "{}",
+        notice.summary()
+    );
+    assert!(
+        notice.body().ends_with(&format!(
+            "{question}; answer with `.mesh envoy answer q-1 \"<text>\"`"
+        )),
+        "{}",
+        notice.body()
+    );
+    assert!(!notice.body().contains("(full text:"), "{}", notice.body());
+}
+
+/// The envoy's exchange names both sides, so at the peer content maximum on
+/// each side it is the longest body the mesh files; it still fits the store.
+#[test]
+fn an_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let asked = format!("{}ask-end!", "ask ".repeat(998));
+    let replied = format!("{}rep-end!", "rep ".repeat(998));
+    assert_eq!(asked.len(), PEER_CONTENT_MAX_CHARS);
+    assert_eq!(replied.len(), PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+    });
+    let notice = harness.app.notices.store().newest_first()[0].clone();
+    assert!(
+        notice.summary().contains("(full text:"),
+        "{}",
+        notice.summary()
+    );
+    let body = notice.body();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() < BODY_MAX_BYTES, "{}", body.len());
+    assert!(
+        body.ends_with(&format!("{asked}; envoy replied: {replied}")),
+        "{body}"
+    );
+}
+
+/// The content maximum counts chars, so four-byte text at that maximum is
+/// the most bytes a peer can send; it still opens whole.
+#[test]
+fn a_four_byte_peer_message_at_the_content_maximum_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let content = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.deliver_peer(peer_message(PeerKind::Message, &content));
+    });
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() <= BODY_MAX_BYTES, "{}", body.len());
+    assert!(body.ends_with(&content), "{}", body.len());
+}
+
+#[test]
+fn a_four_byte_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let asked = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    let replied = "\u{10001}".repeat(PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+    });
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() <= BODY_MAX_BYTES, "{}", body.len());
+    assert!(
+        body.ends_with(&format!("{asked}; envoy replied: {replied}")),
+        "{}",
+        body.len()
     );
 }
 

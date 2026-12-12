@@ -38,8 +38,8 @@ use crate::mesh::pending::{
     PENDING_QUESTION_MAX_CHARS,
 };
 use crate::mesh::{
-    age_text, canonical_hash, capped_peer_text, display_text, redact_hashes, refusal_reply,
-    rfc3339_utc, short,
+    CappedText, age_text, canonical_hash, capped_peer_text, display_text, redact_hashes,
+    refusal_reply, rfc3339_utc, short,
 };
 use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
 use crate::utils::{AbortSignal, create_abort_signal};
@@ -1476,6 +1476,7 @@ fn strip_tool_tag(question: &str) -> &str {
 /// `.mesh envoy questions` is the surface: the record is filed there before this line prints,
 /// while the inbox copy lands only once the envoy run ends.
 /// The name and the question are peer runs, printed as the peer wrote them.
+/// A cut line carries the whole question, with no pointer, as its full form.
 pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> NoticeText {
     let words = capped_peer_text(question, PEER_LINE_MAX_CHARS).unwrap_or_default();
     let pointer = if words.cut {
@@ -1483,13 +1484,24 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
     } else {
         String::new()
     };
-    NoticeText::default()
-        .peer(who)
-        .frame(" asks: ")
-        .peer(words.text)
-        .frame(format!("{pointer}; answer with `.mesh envoy answer "))
-        .peer(message_id)
-        .frame(" \"<text>\"`")
+    let line = |words: CappedText, pointer: &str| {
+        NoticeText::default()
+            .peer(who)
+            .frame(" asks: ")
+            .peer(words.text)
+            .frame(format!("{pointer}; answer with `.mesh envoy answer "))
+            .peer(message_id)
+            .frame(" \"<text>\"`")
+    };
+    let cut = words.cut;
+    let text = line(words, &pointer);
+    if !cut {
+        return text;
+    }
+    text.with_full(line(
+        capped_peer_text(question, usize::MAX).unwrap_or_default(),
+        "",
+    ))
 }
 
 /// The command that answers the escalated question `message_id`, with the
@@ -1551,6 +1563,30 @@ mod peer_text_prefix_tests {
             [
                 "[mesh:message] Bea asks: may I?; answer with `/mesh envoy answer .session \"<text>\"`"
             ]
+        );
+    }
+
+    #[test]
+    fn a_cut_question_is_whole_in_the_full_lines_and_keeps_its_answer_tail() {
+        let question = (0..30)
+            .map(|i| format!("word{i:07}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(question.chars().count() > PEER_LINE_MAX_CHARS);
+        let text = escalation_line("alice", &question, "q-1");
+        assert!(
+            text.plain().contains(PENDING_FULL_TEXT_POINTER),
+            "{}",
+            text.plain()
+        );
+        let full = Notification::new(Source::Message, text)
+            .render()
+            .render_full_lines(CommandPrefix::Dot);
+        assert_eq!(
+            full,
+            [format!(
+                "[mesh:message] alice asks: {question}; answer with `.mesh envoy answer q-1 \"<text>\"`"
+            )]
         );
     }
 }

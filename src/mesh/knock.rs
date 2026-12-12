@@ -929,7 +929,8 @@ impl KnockGate {
 /// `(full text: .mesh access requests)` follows the closing quote; when the cache refused
 /// the request, `.mesh access requests` has nothing to show, so the quote is followed by a
 /// note that the rest is gone instead. The names and the intro are peer runs, printed as
-/// the peer wrote them.
+/// the peer wrote them. A cut intro is carried whole, with no pointer or note, as the
+/// text's full form.
 fn knock_text(
     knock: &InboundKnock,
     namer: &Namer,
@@ -942,20 +943,26 @@ fn knock_text(
         text = text.frame(" (\"").peer(name.replace('"', "'")).frame("\")");
     }
     text = text.frame(" asks you to trust them");
-    if let Some(intro) = knock
-        .intro
-        .as_deref()
-        .and_then(|intro| capped_peer_text(intro, PEER_LINE_MAX_CHARS))
+    let quoted = |intro: &str, pointer: &str| {
+        NoticeText::default()
+            .frame(": \"")
+            .peer(intro.replace('"', "'"))
+            .frame(format!("\"{pointer}"))
+    };
+    if let Some(raw) = knock.intro.as_deref()
+        && let Some(intro) = capped_peer_text(raw, PEER_LINE_MAX_CHARS)
     {
         let pointer = match (intro.cut, cached) {
             (false, _) => String::new(),
             (true, true) => format!(" {KNOCKS_FULL_TEXT_POINTER}"),
             (true, false) => format!(" {KNOCKS_NOT_KEPT_NOTE}"),
         };
-        text = text
-            .frame(": \"")
-            .peer(intro.text.replace('"', "'"))
-            .frame(format!("\"{pointer}"));
+        let mut intro_text = quoted(&intro.text, &pointer);
+        if intro.cut {
+            let whole = capped_peer_text(raw, usize::MAX).unwrap_or_default();
+            intro_text = intro_text.with_full(quoted(&whole.text, ""));
+        }
+        text = text.then(intro_text);
     }
     text.frame(format!(
         "\ntrust: .mesh access trust session {destination} | who: .mesh people info {destination} | block: .mesh access block user {identity}",
@@ -1018,6 +1025,48 @@ mod peer_text_prefix_tests {
             lines[0],
             "[mesh:request] you / review asks you to trust them"
         );
+    }
+
+    #[test]
+    fn a_cut_intro_is_whole_and_unpointed_in_the_full_lines() {
+        let identity = "cd".repeat(16);
+        let destination = "ab".repeat(16);
+        let intro = (0..40)
+            .map(|i| format!("w{i:03}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(intro.chars().count() > PEER_LINE_MAX_CHARS);
+        let knock = InboundKnock {
+            identity_hash: identity.clone(),
+            destination_hash: destination.clone(),
+            name_hash: "ef".repeat(16),
+            via: KnockVia::Direct,
+            intro: Some(intro.replacen("w001", "w\"01", 1)),
+        };
+        for cached in [true, false] {
+            let text = knock_text(&knock, &Namer::default(), None, cached);
+            let pointer = if cached {
+                KNOCKS_FULL_TEXT_POINTER
+            } else {
+                KNOCKS_NOT_KEPT_NOTE
+            };
+            assert!(text.plain().contains(pointer), "{}", text.plain());
+            let full = Notification::new(Source::Knock, text)
+                .render()
+                .render_full_lines(CommandPrefix::Dot);
+            assert_eq!(
+                full,
+                [
+                    format!(
+                        "[mesh:request] cdcdcdcd / abababab asks you to trust them: \"{}\"",
+                        intro.replacen("w001", "w'01", 1)
+                    ),
+                    format!(
+                        "[mesh:request] trust: .mesh access trust session {destination} | who: .mesh people info {destination} | block: .mesh access block user {identity}"
+                    ),
+                ]
+            );
+        }
     }
 }
 

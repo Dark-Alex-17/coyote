@@ -7307,15 +7307,23 @@ impl MeshSlot {
         let half = PEER_LINE_MAX_CHARS / 2;
         let asked_words = original.capped_words(half);
         let replied_words = reply.capped_words(half);
+        let line = |asked_words: String, replied_words: String| {
+            NoticeText::default()
+                .peer(who.as_str())
+                .frame(format!(" {asked}: "))
+                .peer(asked_words)
+                .frame("; envoy replied: ")
+                .peer(replied_words)
+        };
         let cut = asked_words.cut || replied_words.cut;
-        let mut text = NoticeText::default()
-            .peer(who)
-            .frame(format!(" {asked}: "))
-            .peer(asked_words.text)
-            .frame("; envoy replied: ")
-            .peer(replied_words.text);
+        let mut text = line(asked_words.text, replied_words.text);
         if cut {
-            text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
+            text = text
+                .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
+                .with_full(line(
+                    original.capped_words(usize::MAX).text,
+                    reply.capped_words(usize::MAX).text,
+                ));
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
@@ -7679,14 +7687,19 @@ impl MeshSlot {
                 "the human declined via `.mesh envoy dismiss`; nothing to do",
             ),
             HumanReply::Answered => {
+                let line = |words: String| {
+                    NoticeText::default()
+                        .frame("you answered ")
+                        .peer(who.as_str())
+                        .frame(format!("{hash}: "))
+                        .peer(words)
+                };
                 let words = reply.capped_words(PEER_LINE_MAX_CHARS);
-                let mut text = NoticeText::default()
-                    .frame("you answered ")
-                    .peer(who.as_str())
-                    .frame(format!("{hash}: "))
-                    .peer(words.text);
+                let mut text = line(words.text);
                 if words.cut {
-                    text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
+                    text = text
+                        .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
+                        .with_full(line(reply.capped_words(usize::MAX).text));
                 }
                 (
                     text,
@@ -9534,6 +9547,39 @@ mod tests {
             EnvelopePayload::Peer(message) => message,
             other => panic!("not a peer envelope: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_long_message_keeps_its_cut_line_and_pointer_everywhere_but_the_full_lines() {
+        let slot = MeshSlot::default();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let mut message = peer_message(PeerKind::Message, "m-1", None);
+        message.content = format!("{}tail-word", "word ".repeat(60));
+
+        slot.deliver_peer(message.clone());
+
+        let notes = slot.take_model_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(!format!("{notes:?}").contains("tail-word"), "{notes:?}");
+        let pushed = idle.pushed.lock();
+        let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+        let line = pushed[0].text.plain();
+        assert!(
+            line.starts_with(&format!("cdcdcdcd / {dest8} says: word word"))
+                && line.ends_with("... (full text: .mesh messaging inbox)"),
+            "{line}"
+        );
+        assert!(!line.contains("tail-word"), "{line}");
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!(
+                "[mesh:message] cdcdcdcd / {dest8} says: {}",
+                message.content
+            )]
+        );
     }
 
     #[test]
@@ -11447,6 +11493,18 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!(
+                "[mesh:message] {} / {} said: {}; envoy replied: {}",
+                &hex_lower(&PEER_IDENTITY)[..8],
+                &hex_lower(&PEER_INSTANCE)[..8],
+                words('q', 30),
+                words('r', 30)
+            )]
+        );
     }
 
     #[test]
@@ -13308,6 +13366,12 @@ mod tests {
         assert_eq!(
             pushed[0].text.plain(),
             format!("you answered {who}: {kept}... (full text: .mesh messaging inbox)")
+        );
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!("[mesh:message] you answered {who}: {answer}")]
         );
     }
 

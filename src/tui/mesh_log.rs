@@ -133,6 +133,8 @@ impl Drop for MeshNoticeLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::mesh_envoy::escalation_line;
+    use crate::mesh::message::PENDING_FULL_TEXT_POINTER;
     use crate::mesh::notify::{
         NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, NoticeText, Notification,
     };
@@ -301,6 +303,38 @@ mod tests {
         };
         assert_eq!(source, NoticeSource::Escalation);
         assert!(source.needs_you());
+    }
+
+    #[test]
+    #[serial]
+    fn a_cut_line_logs_and_sums_up_cut_while_the_body_takes_its_full_form() {
+        install_log_collector();
+        let slot = Arc::new(MeshSlot::default());
+        let (tx, mut rx) = unbounded_channel();
+        let _guard = MeshNoticeLog::install(&slot, tx);
+        let question = format!("log-full-q8 {}tail-word", "ask ".repeat(60));
+
+        slot.notify(
+            Notification::new(Source::Message, escalation_line("Priya", &question, "q-1"))
+                .escalated(),
+        );
+
+        let logged: Vec<String> = info_snapshot()
+            .into_iter()
+            .filter(|line| line.contains("log-full-q8"))
+            .collect();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(logged[0].contains(PENDING_FULL_TEXT_POINTER), "{logged:?}");
+        assert!(!logged[0].contains("tail-word"), "{logged:?}");
+        let Ok(UiMsg::MeshNotice { summary, body, .. }) = rx.try_recv() else {
+            panic!("no notice for the escalation");
+        };
+        assert!(summary.contains(PENDING_FULL_TEXT_POINTER), "{summary}");
+        assert!(!summary.contains("tail-word"), "{summary}");
+        assert_eq!(
+            body,
+            format!("Asks: {question}; answer with `.mesh envoy answer q-1 \"<text>\"`")
+        );
     }
 
     #[test]
