@@ -2104,6 +2104,19 @@ fn access_lxmf_rows() -> Vec<Vector> {
             good_access(),
         ),
         lxmf(
+            "lxmf-access-reason-slot-is-lxmf-bytes-read-as-text",
+            Valid,
+            fetched(
+                None,
+                Some(vec![0xff, b'h', b'i']),
+                Some(lxmf_fields(Value::from(ACCESS_TYPE), good_data())),
+            ),
+            AccessMessage::Access {
+                name_hash: origin().0,
+                request: validate_access(SENT_ID, strings(&["src/x.rs"]), "\u{FFFD}hi").unwrap(),
+            },
+        ),
+        lxmf(
             "lxmf-message-without-fields-is-not-an-access",
             Invalid,
             fetched(None, Some(b"hi".to_vec()), None),

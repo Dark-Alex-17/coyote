@@ -5167,6 +5167,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_reason_slot_is_lxmf_bytes_read_as_lossy_text() {
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        let mut message = typed(
+            Value::from(ACCESS_TYPE),
+            map(vec![
+                ("name_hash", Value::Binary(origin.0.to_vec())),
+                ("id", Value::from("a-1")),
+                ("paths", list(&["src/x.rs"])),
+            ]),
+        );
+        message.content = vec![0xff, b'h', b'i'];
+        assert_eq!(
+            decode_access_message(&fetched(&message, &identity())),
+            AccessMessage::Access {
+                name_hash: origin.0,
+                request: validate_access("a-1", strings(&["src/x.rs"]), "\u{FFFD}hi").unwrap(),
+            }
+        );
+    }
+
     /// The type gate runs before the data gate and the data gate before the name hash;
     /// at every level a repeated key is read as its first occurrence.
     #[test]
