@@ -13923,6 +13923,82 @@ mod tests {
         stub.stop().await;
     }
 
+    /// A store-and-forward sender left without a slot, because every identity the limits
+    /// track has a run in flight, is told `budget_exhausted` for every body it sends, not
+    /// once an hour: nothing can remember it was told.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slotless_store_and_forward_sender_is_told_budget_exhausted_for_every_body() {
+        use crate::mesh::limits::PEER_LIMITS_MAX_IDENTITIES;
+        use crate::mesh::trust::TrustOptions;
+
+        let stub = PeerStub::listen("node-slotless-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-slotless", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        stub.announce(Some("Stub")).await;
+        let to = stub.destination_hex();
+        let peers = runtime.peers();
+        stub.wait_to_be_filed(&peers, &to).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &to,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        stub.wait_until_reachable(&runtime).await;
+        let identity = stub.identity_hex();
+        let _held: Vec<_> = (0..PEER_LIMITS_MAX_IDENTITIES)
+            .map(|n| {
+                slot.limits()
+                    .try_reserve(&format!("busy-{n}"), Instant::now())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(slot.limits().window_of(&identity, Instant::now()), None);
+        let ids = ["stored-0", "stored-1", "stored-2"];
+
+        // One body at a time: three refusal replies spawned at once race for the same
+        // link and the last can take a link timeout to land.
+        for (n, id) in ids.into_iter().enumerate() {
+            let refusal = PeerSurface::admit_peer_message(
+                slot.as_ref(),
+                &PeerAdmission {
+                    source_identity: &identity,
+                    source_destination: &to,
+                    message_id: id,
+                    kind: PeerKind::Message,
+                    in_reply_to: None,
+                    thread: None,
+                    disposition: None,
+                    via: PeerVia::StoreAndForward,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(refusal.reason, RefusalReason::PeerConcurrency, "{id}");
+            wait_until("the stub to receive the refusal", || stub.seen().len() > n).await;
+        }
+
+        let seen = stub.seen();
+        assert_eq!(seen.len(), ids.len(), "{seen:?}");
+        for (reply, id) in seen.iter().zip(ids) {
+            assert_eq!(reply.kind, PeerKind::Reply, "{id}");
+            assert_eq!(reply.in_reply_to.as_deref(), Some(id));
+            assert_eq!(
+                reply.disposition,
+                Some(Disposition::BudgetExhausted),
+                "{id}"
+            );
+        }
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+    }
+
     #[test]
     fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
         let slot = MeshSlot::default();

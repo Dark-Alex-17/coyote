@@ -1319,6 +1319,37 @@ mod tests {
     }
 
     #[test]
+    fn a_slotless_newcomer_is_refused_on_every_message_and_never_grows_the_table() {
+        let limits = default_limits();
+        let start = now();
+        let mut held: Vec<Reservation> = (0..PEER_LIMITS_MAX_IDENTITIES)
+            .map(|n| limits.try_reserve(&format!("id-{n}"), start).unwrap())
+            .collect();
+        for n in 1..=3 {
+            let at = start + Duration::from_secs(n);
+            assert_eq!(
+                reason_of(limits.admit_message("newcomer", at)),
+                RefusalReason::PeerConcurrency,
+                "message {n}"
+            );
+            assert_eq!(limits.window_of("newcomer", at), None, "message {n}");
+            assert_eq!(
+                limits.state.lock().identities.len(),
+                PEER_LIMITS_MAX_IDENTITIES
+            );
+        }
+
+        drop(held.pop());
+        let at = start + Duration::from_secs(4);
+        assert!(limits.admit_message("newcomer", at).is_ok());
+        assert_eq!(limits.window_of("newcomer", at).unwrap().messages, 1);
+        assert_eq!(
+            limits.state.lock().identities.len(),
+            PEER_LIMITS_MAX_IDENTITIES
+        );
+    }
+
+    #[test]
     fn window_of_reports_the_current_window_only_for_known_identities() {
         let limits = default_limits();
         let start = now();

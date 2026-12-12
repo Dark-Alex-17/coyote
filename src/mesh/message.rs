@@ -5489,7 +5489,7 @@ mod tests {
     use crate::mesh::knock::{
         KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
     };
-    use crate::mesh::limits::RefusalReason;
+    use crate::mesh::limits::{PeerLimitConfig, PeerLimits, RefusalReason};
     use crate::mesh::propagation::{build_signed_message, lxmf_delivery_hash};
     use crate::mesh::request::{PathHash, RequestId};
     use crate::mesh::test_support::{TempDir, TrustList};
@@ -5504,6 +5504,7 @@ mod tests {
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
     use std::io::Cursor;
+    use std::time::Instant;
 
     fn hash_of(seed: &str) -> String {
         let mut bytes = [0u8; 16];
@@ -7650,13 +7651,15 @@ mod tests {
 
     /// Records what the routing asks and hands over, standing in for the slot; admits
     /// every sender until `admit_up_to` messages have been offered, whoever sent them,
-    /// and stages inline files under `staging_root` when one is set.
+    /// or asks `limits` instead when they are set, and stages inline files under
+    /// `staging_root` when one is set.
     struct RecordingSurface {
         delivered: Mutex<Vec<PeerMessage>>,
         filed: Mutex<Vec<PeerMessage>>,
         farewells: Mutex<Vec<Farewell>>,
         offered: Mutex<Vec<(String, String, String, PeerVia)>>,
         admit_up_to: usize,
+        limits: Option<Arc<PeerLimits>>,
         staging_root: Option<PathBuf>,
     }
 
@@ -7674,8 +7677,14 @@ mod tests {
                 farewells: Mutex::new(Vec::new()),
                 offered: Mutex::new(Vec::new()),
                 admit_up_to,
+                limits: None,
                 staging_root: None,
             }
+        }
+
+        fn with_limits(mut self, limits: Arc<PeerLimits>) -> Self {
+            self.limits = Some(limits);
+            self
         }
 
         fn with_staging(mut self, root: PathBuf) -> Self {
@@ -7697,6 +7706,9 @@ mod tests {
                 request.message_id.to_string(),
                 request.via,
             ));
+            if let Some(limits) = &self.limits {
+                return limits.admit_message(request.source_identity, Instant::now());
+            }
             if offered.len() > self.admit_up_to {
                 return Err(PeerRefusal {
                     reason: RefusalReason::RateLimited,
@@ -9124,6 +9136,101 @@ mod tests {
         assert!(surface.filed.lock().is_empty());
     }
 
+    /// A farewell from a sender already at 60 of its 60 messages this hour is presence
+    /// on both routes, against a real limiter: noted, neither refused nor filed, and the
+    /// window still reads 60. A plain message on each route is then refused, so the
+    /// limiter is shown to be the one asked.
+    #[tokio::test]
+    async fn a_farewell_at_the_hourly_limit_is_presence_on_both_routes_and_never_counted() {
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let identity_hex = identity.address_hash().to_hex_string();
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let (trust, _tmp) = TrustList::default()
+            .destination(&destination, &identity_hex)
+            .open("peer-routing-farewell-at-limit");
+        let limits = Arc::new(PeerLimits::new(PeerLimitConfig {
+            messages_per_hour: 60,
+            ..PeerLimitConfig::default()
+        }));
+        for n in 0..60 {
+            assert!(
+                limits.admit_message(&identity_hex, Instant::now()).is_ok(),
+                "message {n}"
+            );
+        }
+        let messages = || {
+            limits
+                .window_of(&identity_hex, Instant::now())
+                .unwrap()
+                .messages
+        };
+        assert_eq!(messages(), 60);
+        let surface = Arc::new(RecordingSurface::default().with_limits(limits.clone()));
+        let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+        let over_link = |out: &OutboundPeer| AdmittedRequest {
+            link_id: LinkId::new_from_rand(OsRng),
+            identity: *identity.as_identity(),
+            destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
+            request_id: RequestId::from([1u8; 16]),
+            path_hash: PathHash::of(MESSAGE_PATH),
+            body: to_request_body(out, 1_700_000_000.0),
+        };
+        let inner = CountingSink::default();
+        let routing = PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: &inner,
+        };
+        let stored = |out: &OutboundPeer| {
+            let lxmf = peer_lxmf_message(out, &origin);
+            routing.deliver(inbound(
+                lxmf.fields,
+                None,
+                Some(lxmf.content),
+                &identity_hex,
+            ))
+        };
+
+        let link_farewell = farewell_message().unwrap();
+        match handler.handle(over_link(&link_farewell)).await {
+            Reply::Value(value) | Reply::Settled { value, .. } => {
+                assert!(is_received_reply(&value, &link_farewell.id), "{value}")
+            }
+            Reply::Code(code) => panic!("a farewell at the limit is refused: {code:?}"),
+            Reply::Silent => panic!("a farewell at the limit is not acknowledged"),
+        }
+        let stored_farewell = farewell_message().unwrap();
+        assert!(matches!(stored(&stored_farewell), Delivery::Presence));
+
+        let farewells = surface.farewells.lock().clone();
+        assert_eq!(
+            farewells
+                .iter()
+                .map(|farewell| (farewell.message_id.as_str(), farewell.via))
+                .collect::<Vec<_>>(),
+            [
+                (link_farewell.id.as_str(), PeerVia::Direct),
+                (stored_farewell.id.as_str(), PeerVia::StoreAndForward),
+            ]
+        );
+        assert_eq!(surface.offered(), 0, "neither farewell reaches the limiter");
+        assert!(surface.delivered.lock().is_empty());
+        assert!(surface.filed.lock().is_empty());
+        assert_eq!(messages(), 60);
+
+        let plain = outbound(PeerKind::Message, "over the limit");
+        assert!(matches!(
+            handler.handle(over_link(&plain)).await,
+            Reply::Code(RefusalCode::Throttled)
+        ));
+        stored(&plain);
+        assert_eq!(surface.offered(), 2);
+        assert!(surface.delivered.lock().is_empty());
+        assert_eq!(surface.filed.lock().len(), 1);
+        assert_eq!(messages(), 60);
+    }
+
     /// `out` as a `/message` request from a fresh identity's instance under `origin`.
     fn link_request(out: &OutboundPeer, origin: &OriginName) -> AdmittedRequest {
         let identity = PrivateIdentity::new_from_rand(OsRng);
@@ -9610,6 +9717,91 @@ mod tests {
                 ..
             }] if staged.starts_with(dunce::canonicalize(&root).unwrap())
         ));
+    }
+
+    /// A throttled propagated message loses only its inline files: both are counted as
+    /// dropped and nothing is staged, while its title, content, fields, thread and the
+    /// parts that are not inline are filed as sent. Nothing is delivered, so no envoy
+    /// run is started.
+    #[test]
+    fn a_throttled_propagated_message_drops_every_inline_file_and_files_the_rest_as_sent() {
+        let tmp = TempDir::new("message-throttled-mixed-parts");
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let identity_hex = identity.address_hash().to_hex_string();
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let (trust, _trust_tmp) = TrustList::default()
+            .destination(&destination, &identity_hex)
+            .open("peer-routing-throttled-mixed-parts");
+        let inner = CountingSink::default();
+        let mut out = OutboundPeer::with_parts(
+            PeerKind::Message,
+            "stored words",
+            Some("Weekly notes"),
+            None,
+            Some(serde_json::json!({ "topic": "release" })),
+            vec![
+                inline_file("docs/notes.md", b"# notes\n".to_vec()),
+                text_part("see the notes and the report"),
+                inline_file("docs/plan.md", b"# plan\n".to_vec()),
+                RawPart::File {
+                    name: "report.pdf".into(),
+                    size: 2048,
+                    sha256: [9; 32],
+                    bytes: None,
+                    reference: Some("shared/report.pdf".into()),
+                },
+            ],
+            &PartLimits::default(),
+        )
+        .unwrap();
+        out.thread = Some("t-7".into());
+        let stored = peer_lxmf_message(&out, &origin);
+        let root = tmp.path.join("inbox");
+        let throttled = Arc::new(RecordingSurface::admitting(0).with_staging(root.clone()));
+
+        PeerRouting {
+            trust: &trust,
+            surface: Some(throttled.clone() as Arc<dyn PeerSurface>),
+            inner: &inner,
+        }
+        .deliver(inbound(
+            stored.fields.clone(),
+            stored.title.clone(),
+            Some(stored.content.clone()),
+            &identity_hex,
+        ));
+
+        assert!(throttled.delivered.lock().is_empty());
+        assert!(inner.messages.lock().is_empty());
+        let filed = throttled.filed.lock();
+        assert_eq!(filed.len(), 1, "{filed:#?}");
+        assert_eq!(filed[0].message_id, out.id);
+        assert_eq!(filed[0].title.as_deref(), Some("Weekly notes"));
+        assert_eq!(filed[0].content, "stored words");
+        assert_eq!(
+            filed[0].fields,
+            Some(serde_json::json!({ "topic": "release" }))
+        );
+        assert_eq!(filed[0].thread.as_deref(), Some("t-7"));
+        assert_eq!(filed[0].dropped_parts, 2);
+        assert_eq!(
+            filed[0].parts,
+            [
+                Part::Text {
+                    text: "see the notes and the report".into(),
+                },
+                Part::File {
+                    name: "report.pdf".into(),
+                    size: 2048,
+                    sha256: hex_lower(&[9; 32]),
+                    staged: None,
+                    reference: Some("shared/report.pdf".into()),
+                },
+            ]
+        );
+        drop(filed);
+        assert!(!root.exists(), "{}", root.display());
     }
 
     fn pack(value: &Value) -> Vec<u8> {
