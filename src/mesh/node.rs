@@ -24953,6 +24953,69 @@ mod tests {
             started.relay_handle.abort();
         }
 
+        /// With the mesh on, a slot names a session the way its running node does, here
+        /// by the names the peer advertised; a message that names no session is unnamed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_slot_names_a_session_as_its_running_node_does() {
+            let started = started_runtime("node-slot-who-on").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let identity = hex_lower(&[0x32; 16]);
+            let origin = [4u8; NAME_HASH_LEN];
+            let destination =
+                destination_address(&origin, &parse_hash(&identity).unwrap()).to_hex_string();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: destination.clone(),
+                    identity_hash: identity.clone(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                },
+                SystemTime::now(),
+            );
+            assert!(
+                runtime
+                    .trust()
+                    .record_advertised(&identity, &destination, Some("Ada"), Some("lab-desk"))
+                    .unwrap()
+            );
+
+            let named = slot.who(&identity, &destination);
+
+            assert_eq!(named, runtime.who(&identity, &destination).to_string());
+            assert_eq!(named, "Ada / lab-desk");
+            assert_eq!(slot.who(&identity, ""), "");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// With the mesh off, a slot falls back to the short hashes of the identity and
+        /// the session; a message that names no session is unnamed.
+        #[test]
+        fn a_slot_with_the_mesh_off_names_a_session_by_its_short_hashes() {
+            let slot = MeshSlot::default();
+            let identity = hex_lower(&[0x33; 16]);
+            let destination = hex_lower(&[0x34; 16]);
+
+            let named = slot.who(&identity, &destination);
+
+            assert_eq!(
+                named,
+                Namer::default()
+                    .who(Some(&identity), &destination)
+                    .to_string()
+            );
+            assert_eq!(
+                named,
+                format!("{} / {}", short(&identity), short(&destination))
+            );
+            assert_eq!(slot.who(&identity, ""), "");
+        }
+
         /// Your named sessions come first in destination order, then `you`, then each
         /// user's and session's name; a user carries every session the peer table proves
         /// is theirs and every one the trust list bound to them, even once its row aged

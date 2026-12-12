@@ -12908,4 +12908,238 @@ mod tests {
         bea.stop().await;
         cee.stop().await;
     }
+
+    /// Files a peer row at `destination` under `identity`, with no key and no path.
+    #[cfg(unix)]
+    fn file_peer(runtime: &MeshRuntime, destination: &str, identity: &str) {
+        use crate::mesh::peers::PeerSighting;
+
+        runtime.peers().observe(
+            PeerSighting {
+                destination_hash: destination.to_string(),
+                identity_hash: identity.to_string(),
+                name_hash: hex_lower(&[7u8; NAME_HASH_LEN]),
+                public_key: None,
+                display_name: None,
+                protocol_version: 1,
+                hops: 1,
+            },
+            SystemTime::now(),
+        );
+    }
+
+    /// Says `destination` left, at a time later than anything the row has heard.
+    #[cfg(unix)]
+    fn mark_peer_left(runtime: &MeshRuntime, destination: &str) {
+        use crate::mesh::peers::{FarewellTime, LeftMark};
+
+        assert_eq!(
+            runtime.peers().mark_left(
+                destination,
+                FarewellTime::Arrived(SystemTime::now() + Duration::from_secs(60))
+            ),
+            LeftMark::Marked
+        );
+    }
+
+    /// Four pathless peers in destination order, under identities trusted or not before
+    /// any row is filed: one trusted that said it left, one trusted, one untrusted, and
+    /// one whose identity is trusted for every destination but whose destination is not
+    /// a hash. Returns the left and the trusted peer's destinations.
+    #[cfg(unix)]
+    fn file_audience_fixture(
+        runtime: &MeshRuntime,
+        slot: &crate::mesh::MeshSlot,
+    ) -> (String, String) {
+        use crate::mesh::trust::TrustOptions;
+
+        let trusted_identity = hex_lower(&[0x51; 16]);
+        runtime
+            .trust()
+            .trust_identity(
+                slot,
+                &trusted_identity,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        let left = hex_lower(&[0xa1; 16]);
+        let trusted = hex_lower(&[0xb2; 16]);
+        file_peer(runtime, &left, &trusted_identity);
+        file_peer(runtime, &trusted, &trusted_identity);
+        file_peer(runtime, &hex_lower(&[0xc3; 16]), &hex_lower(&[0x52; 16]));
+        file_peer(runtime, "not-a-destination-hash", &trusted_identity);
+        mark_peer_left(runtime, &left);
+        (left, trusted)
+    }
+
+    /// The trusted peers are judged one listed peer at a time, in listing order, and
+    /// come back with their parsed hashes; an untrusted peer and one whose destination
+    /// does not parse are left out. With `exclude_left` a peer that said it left is
+    /// skipped before the trust list is asked about it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn trusted_peers_judges_each_peer_in_order_and_skips_a_left_one_unjudged() {
+        use crate::mesh::MeshSlot;
+        use crate::mesh::test_support::started_runtime;
+
+        let started = started_runtime("message-trusted-peers").await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        let (left, trusted) = file_audience_fixture(&runtime, &slot);
+        let trust = runtime.trust();
+
+        let before = trust.authorize_count();
+        let mut lazy = runtime.trusted_peers(false);
+        let first = lazy.next().map(|(peer, _)| peer.destination_hash);
+        assert_eq!(first.as_deref(), Some(left.as_str()));
+        assert_eq!(
+            trust.authorize_count() - before,
+            1,
+            "only the first peer is judged before it is yielded"
+        );
+        drop(lazy);
+
+        let before = trust.authorize_count();
+        let everyone: Vec<(String, String)> = runtime
+            .trusted_peers(false)
+            .map(|(peer, hash)| (peer.destination_hash, hash.to_hex_string()))
+            .collect();
+        assert_eq!(
+            everyone,
+            [
+                (left.clone(), left.clone()),
+                (trusted.clone(), trusted.clone())
+            ]
+        );
+        assert_eq!(trust.authorize_count() - before, 4);
+
+        let before = trust.authorize_count();
+        let staying: Vec<String> = runtime
+            .trusted_peers(true)
+            .map(|(peer, _)| peer.destination_hash)
+            .collect();
+        assert_eq!(staying, [trusted]);
+        assert_eq!(
+            trust.authorize_count() - before,
+            3,
+            "the peer that left is never judged"
+        );
+
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A farewell asks the trust list about every listed peer that has not said it
+    /// left, once each, and about the one that left not at all; only the trusted peer
+    /// with a parseable destination is in its audience.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_judges_only_the_peers_that_have_not_left() {
+        use crate::mesh::MeshSlot;
+        use crate::mesh::test_support::started_runtime;
+
+        let started = started_runtime("message-farewell-judged").await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        file_audience_fixture(&runtime, &slot);
+        let trust = runtime.trust();
+        let before = trust.authorize_count();
+
+        let outcome = runtime.send_farewell().await;
+
+        assert_eq!(outcome.audience, 1, "{outcome:?}");
+        assert_eq!(
+            trust.authorize_count() - before,
+            3,
+            "TrustStore::authorize calls during the farewell"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A bulletin goes to every trusted peer this node holds a path to, in listing
+    /// order, one that said it left included; a reachable untrusted peer and a trusted
+    /// identity's row whose destination does not parse are not in its audience.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulletin_audience_is_the_reachable_trusted_peers_in_listing_order() {
+        use crate::config::mesh_config::MeshInterface;
+        use crate::mesh::MeshSlot;
+        use crate::mesh::test_support::{PeerStub, started_runtime_on_with};
+        use crate::mesh::trust::TrustOptions;
+        use rns_transport::iface::tcp_server::TcpServer;
+
+        let mut stubs = Vec::new();
+        for tag in ["bea", "cee", "dee"] {
+            stubs.push(
+                PeerStub::listen(
+                    &format!("message-bulletin-audience-{tag}"),
+                    TcpServer::DEFAULT_CLIENT_MTU,
+                )
+                .await,
+            );
+        }
+        let started =
+            started_runtime_on_with("message-bulletin-audience", stubs[0].port(), |config| {
+                for stub in &stubs[1..] {
+                    config.interfaces.push(MeshInterface::Private {
+                        host: "127.0.0.1".to_string(),
+                        port: stub.port(),
+                    });
+                }
+            })
+            .await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        let trust = runtime.trust();
+        let trusted_identity = hex_lower(&[0x53; 16]);
+        trust
+            .trust_identity(
+                slot.as_ref(),
+                &trusted_identity,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        let peers = runtime.peers();
+        for (index, stub) in stubs.iter().enumerate() {
+            stub.announce(None).await;
+            let destination = stub.destination_hex();
+            stub.wait_to_be_filed(&peers, &destination).await;
+            if index < 2 {
+                trust
+                    .trust_destination(
+                        slot.as_ref(),
+                        &destination,
+                        TrustOptions::default(),
+                        SystemTime::now(),
+                    )
+                    .unwrap();
+            }
+            stub.wait_until_reachable(&runtime).await;
+        }
+        file_peer(&runtime, "not-a-destination-hash", &trusted_identity);
+        let (bea, cee) = (stubs[0].destination_hex(), stubs[1].destination_hex());
+        mark_peer_left(&runtime, &bea);
+        let mut expected = vec![bea, cee];
+        expected.sort();
+
+        let audience: Vec<String> = runtime
+            .bulletin_audience()
+            .await
+            .expect("the node is running")
+            .into_iter()
+            .map(|peer| peer.destination_hash)
+            .collect();
+
+        assert_eq!(audience, expected);
+        assert!(slot.stop().await.unwrap());
+        for stub in stubs {
+            stub.stop().await;
+        }
+    }
 }
