@@ -175,8 +175,9 @@ pub(in crate::config) const DEFAULT_SPAWN_INSTRUCTIONS: &str = indoc! {"
     `agent__collect`/`agent__wait` return early with `status: user_message`. Answer it in text
     in your very next response, then keep working in that same response (for example, call
     `agent__collect` again). Your thinking is not shown to the user, so the answer must be
-    response text. Text written alongside tool calls is shown to the user and does not end
-    your turn, so replying never abandons your agents.
+    its own text block before the next tool call, never inside thinking.
+    Text written alongside tool calls is shown to the user and does not end your turn, so
+    replying never abandons your agents.
 
     ### Parallel Spawning (DEFAULT for multi-agent work)
 
@@ -248,9 +249,8 @@ pub(in crate::config) const DEFAULT_JOB_INSTRUCTIONS: &str = indoc! {"
     alone: it blocks until any of them (default: every job you started) finishes or `timeout_secs`
     passes, and names the ids to collect, consuming nothing. It does not reclaim anything, so you
     must still collect or cancel every job; after a timeout, wait again or do other work.
-    If a collect or wait returns `status: user_message`, reply to the user in response text
-    (your thinking is not shown) and call it again in the same response; replying does not end
-    your turn.
+    If a collect or wait returns `status: user_message`, reply to the user in its own text block
+    before calling it again (your thinking is not shown); replying does not end your turn.
     Collected results over 50,000 chars are tail-capped; collecting is consume-once, so when you
     need the complete output pass `full_result: true` (or have the command write to a file).
     Collect or cancel every job you started before ending your turn. In graph LLM nodes, jobs are
@@ -365,9 +365,9 @@ mod tests {
             "consuming nothing",
             "still collect or cancel every job",
             "after a timeout, wait again or do other work",
-            "If a collect or wait returns `status: user_message`, reply to the user in response \
-             text (your thinking is not shown) and call it again in the same response; replying \
-             does not end your turn.",
+            "If a collect or wait returns `status: user_message`, reply to the user in its own \
+             text block before calling it again (your thinking is not shown); replying does not \
+             end your turn.",
         ] {
             assert!(
                 job_wait.contains(clause),
@@ -419,7 +419,8 @@ mod tests {
             "`status: user_message`",
             "Answer it in text in your very next response, then keep working in that same \
              response (for example, call `agent__collect` again).",
-            "Your thinking is not shown to the user, so the answer must be response text.",
+            "Your thinking is not shown to the user, so the answer must be its own text block \
+             before the next tool call, never inside thinking.",
             "replying never abandons your agents",
         ] {
             assert!(section.contains(clause), "{section}");

@@ -3552,6 +3552,7 @@ pub(crate) struct ToolIo {
     depth: usize,
     origin: Origin,
     prompter: Option<prompt_channel::ToolPrompter>,
+    controlling_terminal: bool,
 }
 
 impl ToolIo {
@@ -3562,6 +3563,7 @@ impl ToolIo {
             depth,
             origin: Origin::detached(),
             prompter: None,
+            controlling_terminal: has_controlling_terminal(),
         }
     }
 
@@ -3579,6 +3581,13 @@ impl ToolIo {
         origin: Origin,
     ) -> Self {
         self.prompter = Some(prompt_channel::ToolPrompter::new(prompter, memory, origin));
+        self
+    }
+
+    /// Pins the terminal probe so a test behaves the same with or without one.
+    #[cfg(test)]
+    fn with_controlling_terminal(mut self, present: bool) -> Self {
+        self.controlling_terminal = present;
         self
     }
 }
@@ -3891,6 +3900,17 @@ pub fn run_llm_function(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    // Its own group lets a timeout or abort kill the script's pipelines and
+    // background jobs too, not just the interpreter. A tool that may fall
+    // back to reading /dev/tty stays in ours: a background group reading
+    // the terminal is stopped by SIGTTIN until the timeout.
+    let own_group =
+        cfg!(unix) && tool_leads_own_group(attachment.has_reply_channel(), io.controlling_terminal);
+    #[cfg(unix)]
+    if own_group {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     attachment.configure(&mut command);
     let spawned_child = command.spawn();
     attachment.spawned();
@@ -4031,8 +4051,7 @@ pub fn run_llm_function(
             );
             tool_exited.store(true, Ordering::Release);
             pump_detached.store(true, Ordering::Release);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tool_process_tree(&mut child, own_group);
             drop(stdout_thread);
             drop(stderr_thread);
             let hint = timeout_hint(hermetic);
@@ -4058,8 +4077,7 @@ pub fn run_llm_function(
             );
             tool_exited.store(true, Ordering::Release);
             pump_detached.store(true, Ordering::Release);
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_tool_process_tree(&mut child, own_group);
             drop(stdout_thread);
             drop(stderr_thread);
             let tool_error_message = format!("Tool call '{command_name}' aborted");
@@ -4137,6 +4155,33 @@ pub fn run_llm_function(
         attachment_paths,
         dropped_attachments,
     })
+}
+
+/// A tool can need the controlling terminal only when it has no reply
+/// channel to prompt through and a terminal exists for it to fall back on.
+fn tool_leads_own_group(prompt_channel_open: bool, has_controlling_terminal: bool) -> bool {
+    prompt_channel_open || !has_controlling_terminal
+}
+
+/// What the prompt helpers in assets/functions/utils open when no reply channel
+/// is set, so its absence means they have no terminal to read either.
+fn has_controlling_terminal() -> bool {
+    File::open("/dev/tty").is_ok()
+}
+
+/// A child leading its own group has the group id of its pid, which stays
+/// reserved until the wait below reaps it.
+fn kill_tool_process_tree(child: &mut std::process::Child, own_group: bool) {
+    if own_group {
+        #[cfg(unix)]
+        // SAFETY: killpg only sends a signal; the pgid is our unreaped child's pid.
+        unsafe {
+            libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+        }
+    } else {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
 }
 
 #[cfg(windows)]
@@ -7631,6 +7676,17 @@ mod tests {
         tool_timeout: Option<u64>,
         abort: Option<AbortSignal>,
     ) -> Option<ScriptRunOutput> {
+        run_bash_tool_with_terminal(script, envs, tool_timeout, abort, false)
+    }
+
+    #[cfg(unix)]
+    fn run_bash_tool_with_terminal(
+        script: &str,
+        envs: HashMap<String, String>,
+        tool_timeout: Option<u64>,
+        abort: Option<AbortSignal>,
+        controlling_terminal: bool,
+    ) -> Option<ScriptRunOutput> {
         if which::which("bash").is_err() {
             eprintln!("skipping: bash not available");
             return None;
@@ -7642,11 +7698,49 @@ mod tests {
                 envs,
                 None,
                 tool_timeout,
-                ToolIo::new(Arc::new(SilentSink), None, 0),
+                ToolIo::new(Arc::new(SilentSink), None, 0)
+                    .with_controlling_terminal(controlling_terminal),
                 abort,
             )
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn a_tool_leads_its_own_group_unless_it_may_read_the_terminal() {
+        assert!(tool_leads_own_group(true, true));
+        assert!(tool_leads_own_group(true, false));
+        assert!(tool_leads_own_group(false, false));
+        assert!(!tool_leads_own_group(false, true));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tool_without_a_reply_channel_shares_the_terminal_group_only_when_one_exists() {
+        let script = "echo \"$$ $(ps -o pgid= -p $$)\" > \"$LLM_OUTPUT\"";
+        let pids = |controlling_terminal: bool| -> Option<(i32, i32)> {
+            let run = run_bash_tool_with_terminal(
+                script,
+                HashMap::new(),
+                None,
+                None,
+                controlling_terminal,
+            )?;
+            let output = run.output.expect("the tool prints its pid and pgid");
+            let mut fields = output.split_whitespace().map(|n| n.parse().unwrap());
+            Some((fields.next().unwrap(), fields.next().unwrap()))
+        };
+        let Some((pid, pgid)) = pids(false) else {
+            return;
+        };
+        assert_eq!(pgid, pid, "without a terminal the tool leads its own group");
+        let (_, pgid) = pids(true).unwrap();
+        // SAFETY: getpgrp has no preconditions and cannot fail.
+        assert_eq!(
+            pgid,
+            unsafe { libc::getpgrp() },
+            "the tool stays in our group"
+        );
     }
 
     /// The script records its `LLM_ATTACHMENTS` and `LLM_OUTPUT` paths in a
@@ -7853,6 +7947,94 @@ mod tests {
         let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
         assert_eq!(json["tool_call_error"], "Tool call 'bash' aborted");
         assert!(run.attachment_paths.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_timeout_kills_the_tools_descendants() {
+        let _timeout_env = crate::testing::EnvVarGuard::unset(get_env_name("tool_timeout"));
+        let probe = temp_file("-grandchild-pid-", "");
+        let envs = HashMap::from([("PROBE".to_string(), probe.display().to_string())]);
+        let Some(run) = run_bash_tool(
+            "sleep 300 & echo $! > \"$PROBE\"; wait",
+            envs,
+            Some(1),
+            None,
+        ) else {
+            return;
+        };
+        let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
+        assert!(
+            json["tool_call_error"]
+                .as_str()
+                .unwrap()
+                .contains("timed out after 1s"),
+            "{json}"
+        );
+        let pid: u32 = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        fs::remove_file(&probe).unwrap();
+        assert!(
+            pid_dies_within(pid, Duration::from_secs(5)),
+            "grandchild pid {pid} survived the timeout kill"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_abort_kills_the_tools_descendants() {
+        let _timeout_env = crate::testing::EnvVarGuard::unset(get_env_name("tool_timeout"));
+        let probe = temp_file("-grandchild-pid-", "");
+        let envs = HashMap::from([("PROBE".to_string(), probe.display().to_string())]);
+        let abort = create_abort_signal();
+        let trigger = abort.clone();
+        let watched = probe.clone();
+        let aborter = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !fs::metadata(&watched).is_ok_and(|m| m.len() > 0) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+            }
+            trigger.set_ctrlc();
+        });
+        let run = run_bash_tool(
+            "sleep 300 & echo $! > \"$PROBE\"; wait",
+            envs,
+            None,
+            Some(abort),
+        );
+        aborter.join().unwrap();
+        let Some(run) = run else {
+            return;
+        };
+        let json: Value = serde_json::from_str(run.output.as_deref().unwrap()).unwrap();
+        assert_eq!(json["tool_call_error"], "Tool call 'bash' aborted");
+        let pid: u32 = fs::read_to_string(&probe).unwrap().trim().parse().unwrap();
+        fs::remove_file(&probe).unwrap();
+        assert!(
+            pid_dies_within(pid, Duration::from_secs(5)),
+            "grandchild pid {pid} survived the abort kill"
+        );
+    }
+
+    #[cfg(unix)]
+    fn pid_dies_within(pid: u32, timeout: Duration) -> bool {
+        // An orphan killed by the group signal may linger as a zombie until
+        // its new parent reaps it, and a zombie still answers kill(pid, 0).
+        let gone = |pid: u32| {
+            !crate::testing::pid_alive(pid)
+                || fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .is_ok_and(|stat| stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')))
+        };
+        let deadline = Instant::now() + timeout;
+        // The zombie can be reaped between the two probes inside `gone`, so the
+        // verdict that ended the loop is the one returned, never a fresh probe.
+        let mut killed = gone(pid);
+        while !killed && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+            killed = gone(pid);
+        }
+        killed
     }
 
     #[cfg(unix)]
@@ -10029,8 +10211,9 @@ mod tests {
         assert_eq!(
             result.user_turn_text().unwrap(),
             "[The user sent you this message while you were working. Reply to it in text now, \
-             before any other tool call. Write the reply as response text; your thinking is not \
-             shown to the user. Replying does not end your turn: write the reply, then keep \
+             before any other tool call. Write the reply as its own text block before the next \
+             tool call; your thinking is not shown to the user, so a reply written in thinking \
+             never reaches them. Replying does not end your turn: write the reply, then keep \
              working in the same response.]\nsee [Image #1]\nand stop"
         );
     }
@@ -10044,7 +10227,8 @@ mod tests {
             result.user_turn_text().unwrap(),
             "[The user sent you these 2 messages while you were working, oldest first. \
              Reply to them in text now, before any other tool call. Write the reply as \
-             response text; your thinking is not shown to the user. Replying does not end \
+             its own text block before the next tool call; your thinking is not shown to the \
+             user, so a reply written in thinking never reaches them. Replying does not end \
              your turn: write the reply, then keep working in the same response.]\n\
              Message 1:\nfirst\n\nMessage 2:\nsecond [Image #2]"
         );

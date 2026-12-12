@@ -42,7 +42,10 @@ macro_rules! replying_keeps_the_turn {
 
 macro_rules! thinking_is_hidden {
     () => {
-        "Write the reply as response text; your thinking is not shown to the user. "
+        concat!(
+            "Write the reply as its own text block before the next tool call; your thinking is ",
+            "not shown to the user, so a reply written in thinking never reaches them. "
+        )
     };
 }
 
@@ -610,8 +613,9 @@ mod tests {
     fn user_message_instructions_end_with_the_mid_turn_reply_rule() {
         assert_eq!(
             MID_TURN_REPLY_RULE,
-            "Reply to it in text now, before any other tool call. Write the reply as response \
-             text; your thinking is not shown to the user. Replying does not end your turn: \
+            "Reply to it in text now, before any other tool call. Write the reply as its own \
+             text block before the next tool call; your thinking is not shown to the user, so \
+             a reply written in thinking never reaches them. Replying does not end your turn: \
              write the reply, then keep working in the same response."
         );
         assert!(MID_TURN_REPLY_RULE.contains("your thinking is not shown to the user"));
@@ -633,9 +637,10 @@ mod tests {
         assert_eq!(
             user_turn_header_plural(2),
             "[The user sent you these 2 messages while you were working, oldest first. Reply \
-             to them in text now, before any other tool call. Write the reply as response text; \
-             your thinking is not shown to the user. Replying does not end your turn: write the \
-             reply, then keep working in the same response.]"
+             to them in text now, before any other tool call. Write the reply as its own text \
+             block before the next tool call; your thinking is not shown to the user, so a \
+             reply written in thinking never reaches them. Replying does not end your turn: \
+             write the reply, then keep working in the same response.]"
         );
         assert_eq!(
             user_turn_record_header_plural(3),
