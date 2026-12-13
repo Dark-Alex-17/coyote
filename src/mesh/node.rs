@@ -147,16 +147,20 @@ use tokio_util::sync::CancellationToken;
 /// transport's own stop, the TCP client joins and the request handler drain together,
 /// except that the joins and the drain always keep `POST_STOP_GRACE` after the stop
 /// returns (the library's stop has its own budget of the same length, so it can use the
-/// whole window); `start` gives registering and first announcing the destination one, and
-/// `abandon_start` and the `join_lan` failure cleanup bound their unwinding with it. The
-/// request-layer tests bound their own teardown with it too.
+/// whole window); `start` gives registering the destination one, and `abandon_start` and
+/// the `join_lan` failure cleanup bound their unwinding with it. The request-layer tests
+/// bound their own teardown with it too.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
 pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(2);
-/// Budget for each step `rekey` and `announce_now` take under the `destination` lock:
-/// registering and releasing a destination, attaching announce data, announcing.
+/// Budget for each step `rekey` takes under the `destination` lock: registering and
+/// releasing a destination, attaching announce data, announcing.
 pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
+/// Budget for the announce `start`, `announce_now` and `announce_on_connect` send: a
+/// destination's first announce waits on its stamp being ground locally before it goes
+/// out, which a debug build or a busy host can stretch past a few seconds.
+pub(crate) const ANNOUNCE_STAMP_GRACE: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for a TCP relay to report itself connected.
 const CONNECT_POLL: Duration = Duration::from_millis(50);
 /// How long a request the user typed waits on the path request sent to a peer that had
@@ -243,6 +247,10 @@ pub(crate) struct NodeOptions {
     /// Where the node looks for the local rnsd's config when it reads that rnsd's LAN
     /// host count.
     pub rnsd: RnsdLocator,
+    /// The stamps the node's transport emits and requires. Only tests choose it;
+    /// everything else runs `production_stamp_policy`.
+    #[cfg(test)]
+    pub stamp_policy: StampPolicy,
 }
 
 impl Default for NodeOptions {
@@ -253,7 +261,21 @@ impl Default for NodeOptions {
             translate_inbox_dir: Arc::new(paths::translate_sandboxed_home_dir),
             agent: None,
             rnsd: RnsdLocator::default(),
+            #[cfg(test)]
+            stamp_policy: test_stamp_policy(),
         }
+    }
+}
+
+impl NodeOptions {
+    #[cfg(test)]
+    fn stamp_policy(&self) -> StampPolicy {
+        self.stamp_policy.clone()
+    }
+
+    #[cfg(not(test))]
+    fn stamp_policy(&self) -> StampPolicy {
+        production_stamp_policy()
     }
 }
 
@@ -1090,8 +1112,12 @@ impl MeshRuntime {
             options.hooks.clone(),
         ));
 
-        let transport =
-            Transport::new(transport_config(SCOPE_APP_NAME, &transport_identity, false));
+        let transport = Transport::new(transport_config_with(
+            SCOPE_APP_NAME,
+            &transport_identity,
+            false,
+            options.stamp_policy(),
+        ));
         // Every stream is subscribed before an interface is joined so nothing is missed.
         let announces = transport.recv_announces().await;
         let interface_events = transport.interface_events();
@@ -1191,8 +1217,8 @@ impl MeshRuntime {
         let mut last_announce = None;
         let last_announce_at = ArcSwapOption::empty();
         if config.announce {
-            match timeout_at(
-                deadline,
+            match timeout(
+                ANNOUNCE_STAMP_GRACE,
                 announce_destination(&transport, &dest, &hash, &app_data, &last_announce_at),
             )
             .await
@@ -1207,7 +1233,7 @@ impl MeshRuntime {
                     bail!(
                         "The mesh session's first announce for destination {} was not sent within {}s",
                         hash.to_hex_string(),
-                        SHUTDOWN_GRACE.as_secs()
+                        ANNOUNCE_STAMP_GRACE.as_secs()
                     );
                 }
             }
@@ -3267,13 +3293,13 @@ impl MeshRuntime {
             return Ok(false);
         }
         let transport = self.running_transport().await?;
-        timeout(REKEY_GRACE, self.send_announce(&mut state, &transport))
+        timeout(ANNOUNCE_STAMP_GRACE, self.send_announce(&mut state, &transport))
             .await
             .map_err(|_| {
                 anyhow!(
                     "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                     state.hash.to_hex_string(),
-                    REKEY_GRACE.as_secs()
+                    ANNOUNCE_STAMP_GRACE.as_secs()
                 )
             })??;
         Ok(true)
@@ -3295,7 +3321,7 @@ impl MeshRuntime {
         let state = self.destination.lock().await;
         let transport = self.running_transport().await?;
         timeout(
-            REKEY_GRACE,
+            ANNOUNCE_STAMP_GRACE,
             announce_destination(
                 &transport,
                 &state.dest,
@@ -3309,7 +3335,7 @@ impl MeshRuntime {
             anyhow!(
                 "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                 state.hash.to_hex_string(),
-                REKEY_GRACE.as_secs()
+                ANNOUNCE_STAMP_GRACE.as_secs()
             )
         })??;
         Ok(())
@@ -3521,17 +3547,42 @@ pub(crate) fn session_destination_name(instance_id: &str) -> DestinationName {
     DestinationName::new(SCOPE_APP_NAME, &format!("session.{instance_id}"))
 }
 
-/// Every transport this program builds. Stamps stay off (`StampPolicy::disabled()`), the
-/// wire behaviour of coyote-rns-transport 0.18.x; 0.19.0 made the default emit and enforce
-/// Python 1.6.2 stamps.
+/// The stamps a node's transport emits and requires outside tests: Python RNS 1.6.2's, so
+/// announces and link requests are stamped and unstamped ones are refused, as a 1.6.2
+/// peer refuses ours without them.
+pub(crate) fn production_stamp_policy() -> StampPolicy {
+    StampPolicy::python_1_6_2()
+}
+
+/// The stamp policy of transports built in tests. Nothing is stamped or required: an
+/// emitting policy grinds every announce stamp to at least value 25 (the transport clamps a
+/// destination's target value there), which unit tests cannot afford per node. Tests that
+/// talk to the Python reference start their nodes with `production_stamp_policy`.
+#[cfg(test)]
+pub(crate) fn test_stamp_policy() -> StampPolicy {
+    StampPolicy::disabled()
+}
+
+/// Every transport this program builds, stamping as `policy` says.
+pub(crate) fn transport_config_with(
+    name: &str,
+    identity: &TransportIdentity,
+    broadcast: bool,
+    policy: StampPolicy,
+) -> TransportConfig {
+    let mut config = TransportConfig::new(name, identity, broadcast);
+    config.set_stamp_policy(policy);
+    config
+}
+
+/// `transport_config_with` under `test_stamp_policy`.
+#[cfg(test)]
 pub(crate) fn transport_config(
     name: &str,
     identity: &TransportIdentity,
     broadcast: bool,
 ) -> TransportConfig {
-    let mut config = TransportConfig::new(name, identity, broadcast);
-    config.set_stamp_policy(StampPolicy::disabled());
-    config
+    transport_config_with(name, identity, broadcast, test_stamp_policy())
 }
 
 /// Arms a session destination with the responder's caps on what it accepts and what it
@@ -5295,7 +5346,7 @@ async fn watch_interfaces(
             };
             let index = *index;
             // Awaiting an announce here can hold back another client's line by up to
-            // `REKEY_GRACE`; accepted, as its event waits in the stream.
+            // `ANNOUNCE_STAMP_GRACE`; accepted, as its event waits in the stream.
             match transition {
                 Transition::FirstConnect => {
                     let Some(label) = runtime.mark_interface_connected(index) else {
@@ -26904,6 +26955,35 @@ mod tests {
         let outcome = await_local_start(&mut events, deadline, false, &endpoint).await;
 
         assert_eq!(outcome, LocalStart::StoppedReporting);
+    }
+
+    /// A stopped transport refuses an announce with `StampUnavailable`, the error an
+    /// announce whose stamp could not be ground gets too; it reads as any other announce
+    /// that could not be built.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_announce_without_a_stamp_fails_as_an_unbuilt_announce() {
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let transport = Transport::new(transport_config(SCOPE_APP_NAME, &identity, false));
+        let dest = transport
+            .register_destination(SingleInputDestination::new(
+                identity,
+                session_destination_name("unstamped"),
+            ))
+            .await;
+        let hash = dest.lock().await.desc.address_hash;
+        transport.stop().await;
+
+        let err = announce_destination(&transport, &dest, &hash, b"", &ArcSwapOption::empty())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Failed to build the mesh announce for destination {}: stamp unavailable",
+                hash.to_hex_string()
+            )
+        );
     }
 
     /// Attaching a second shared instance is refused by the transport, so nothing is

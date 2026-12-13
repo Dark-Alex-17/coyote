@@ -29,6 +29,7 @@ import traceback
 import RNS
 import LXMF
 from LXMF.LXStamper import STAMP_SIZE
+from RNS.Stamps import quantize_cost, stamp_value, stamp_workblock
 
 MESH_APP = "scope"
 ANNOUNCE_MAGIC = b"SCOPE"
@@ -246,6 +247,31 @@ class ReferencePeer:
             "enforced": RNS.Transport.LR_STAMPS_ENFORCED,
         }
 
+    def _stamped_destination(self, args):
+        which = args.get("destination", "peer")
+        if which == "peer":
+            return self.destination
+        if which == "pn" and self.router is not None:
+            return self.router.propagation_destination
+        raise ValueError(f"no {which!r} destination to stamp")
+
+    def cmd_stamp_material(self, args):
+        return {"stamp_material": self._stamped_destination(args).stamp_material().hex()}
+
+    def cmd_set_stamp(self, args):
+        """Gives the peer or propagation node destination an announce stamp ground by the
+        caller, checked here first, so its announces go out without RNS grinding one. RNS
+        grinds before the first announce (RNS/Destination.py:313-317), on a single core on
+        macOS and Windows (RNS/Stamps.py:344-346)."""
+        destination = self._stamped_destination(args)
+        stamp = bytes.fromhex(args["stamp"])
+        value = stamp_value(stamp_workblock(destination.stamp_material(), expand_rounds=0), stamp)
+        if value < quantize_cost(destination.target_value):
+            raise ValueError(f"stamp value {value} is below {destination.target_value}")
+        destination.stamp = stamp
+        destination.stamp_value = value
+        return {"stamp_value": value}
+
     def _envelope_from(self, args):
         if "raw_envelope" in args:
             return args["raw_envelope"]
@@ -319,10 +345,7 @@ class ReferencePeer:
         )
         self.router.enable_propagation()
         # `enable_propagation` schedules the node announce `NODE_ANNOUNCE_DELAY` (20 s) out;
-        # the same announce is sent now so the test does not wait for it.
-        self.router.propagation_destination.announce(
-            app_data=self.router.get_propagation_node_app_data()
-        )
+        # the test sends it sooner with `pn_announce`, after `set_stamp`.
         return {
             "destination_hash": self.router.propagation_destination.hash.hex(),
             "stamp_cost": self.router.propagation_stamp_cost,
@@ -330,7 +353,7 @@ class ReferencePeer:
         }
 
     def cmd_pn_announce(self, args):
-        """Re-announces the propagation node, for a peer that restarted after `pn_start`."""
+        """Announces the propagation node."""
         if self.router is None:
             raise RuntimeError("no propagation node is running")
         self.router.propagation_destination.announce(

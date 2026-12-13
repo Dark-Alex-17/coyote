@@ -942,15 +942,64 @@ mod tests {
     }
 
     #[test]
-    fn transport_config_keeps_stamps_off() {
+    fn production_stamps_as_python_rns_1_6_2() {
+        assert_eq!(
+            node::production_stamp_policy(),
+            rns_transport::stamp::StampPolicy::python_1_6_2()
+        );
+    }
+
+    #[test]
+    fn test_transports_and_nodes_stamp_nothing_unless_told_to() {
         let identity = rns_transport::identity::PrivateIdentity::new_from_rand(
             rns_transport::rand_core::OsRng,
         );
         let config = node::transport_config("t", &identity, false);
+        assert_eq!(config.stamp_policy(), &node::test_stamp_policy());
         assert_eq!(
-            config.stamp_policy(),
-            &rns_transport::stamp::StampPolicy::disabled()
+            node::test_stamp_policy(),
+            rns_transport::stamp::StampPolicy::disabled()
         );
+        assert_eq!(
+            node::NodeOptions::default().stamp_policy,
+            node::test_stamp_policy()
+        );
+
+        let config =
+            node::transport_config_with("t", &identity, false, node::production_stamp_policy());
+        assert_eq!(config.stamp_policy(), &node::production_stamp_policy());
+    }
+
+    /// Python RNS 1.6.2 drops the unstamped announces and link requests of the test
+    /// policy, so every node the interop and netns suites start stamps as production does,
+    /// grind threads aside.
+    #[test]
+    fn interop_and_netns_nodes_start_with_the_production_stamp_policy() {
+        assert_eq!(
+            conformance::interop_node_options().stamp_policy,
+            node::production_stamp_policy().with_max_workers(conformance::INTEROP_GRIND_WORKERS)
+        );
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/mesh/conformance");
+        for file in ["interop.rs", "netns.rs"] {
+            let code = source_scan::code(&dir.join(file));
+            let defaulted: Vec<&String> = code
+                .iter()
+                .filter(|line| {
+                    line.contains("NodeOptions::default()")
+                        && !line.contains("NodeOptions::default().connect_timeout")
+                })
+                .collect();
+            assert!(
+                defaulted.is_empty(),
+                "{file} builds node options without interop_node_options: {defaulted:?}"
+            );
+            let count = |needle: &str| code.iter().filter(|line| line.contains(needle)).count();
+            let starts = count("MeshRuntime::start(");
+            assert!(
+                starts > 0 && count("interop_node_options()") >= starts,
+                "{file} has {starts} node starts and fewer interop_node_options()"
+            );
+        }
     }
 
     /// The wire identifiers before the SCOPE rename (announce magic, destination

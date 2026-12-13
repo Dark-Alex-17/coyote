@@ -8,6 +8,7 @@ use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, MeshConfig, MeshIn
 use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
+use crate::mesh::conformance::interop_node_options;
 use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
@@ -31,6 +32,9 @@ use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
 
 use rns_transport::rand_core::{OsRng, RngCore};
+use rns_transport::stamp::{
+    DESTINATION_VALUE, GrindOptions, GrindOutcome, StampLength, generate_stamp,
+};
 use serde_json::{Value, json};
 use serial_test::serial;
 use sha2::{Digest, Sha256};
@@ -84,6 +88,10 @@ const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
 const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
 /// How long a node waits on a relay that never answers before it joins without it.
 const UNANSWERED_RELAY_CONNECT: Duration = Duration::from_secs(1);
+/// How long rnsd may take to exit on SIGTERM. Since RNS 1.6.2 an AutoInterface's detach
+/// shuts its UDP listeners down one network interface after another
+/// (RNS/Interfaces/AutoInterface.py:619-632), about a second each on a host with several.
+const RNSD_EXIT_GRACE: Duration = Duration::from_secs(30);
 
 const NO_ACCESS: u64 = 0xf1;
 const INVALID_DATA: u64 = 0xf4;
@@ -216,9 +224,17 @@ pub(super) fn require_reference() -> (PathBuf, PathBuf) {
 }
 
 impl Reference {
-    /// `None` when the suite is not switched on; see `require_reference` for what happens
-    /// once it is.
+    /// `spawn_grinding_its_own_stamps` with the peer destination stamped from here, so
+    /// its announces go out at once; see `stamp`.
     async fn spawn() -> Option<Self> {
+        let mut reference = Self::spawn_grinding_its_own_stamps().await?;
+        reference.stamp("peer").await;
+        Some(reference)
+    }
+
+    /// `None` when the suite is not switched on; see `require_reference` for what happens
+    /// once it is. The reference grinds its announce stamps itself, as RNS does.
+    async fn spawn_grinding_its_own_stamps() -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -286,6 +302,53 @@ impl Reference {
             instance_id: text("instance_id"),
         };
         Some(reference)
+    }
+
+    /// Gives the reference's `destination`, `peer` or `pn`, an announce stamp ground here.
+    /// RNS 1.6.2 grinds one before a destination's first announce, on a single core on
+    /// macOS, which takes longer on average than this suite waits for an announce.
+    async fn stamp(&mut self, destination: &str) {
+        let reply = self
+            .send(
+                "stamp_material",
+                json!({ "destination": destination }),
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        let material = decode_hex(reply["stamp_material"].as_str().unwrap()).unwrap();
+        let options = GrindOptions::default().with_deadline(Instant::now() + REQUEST_TIMEOUT);
+        let outcome = tokio::task::spawn_blocking(move || {
+            generate_stamp(
+                &material,
+                DESTINATION_VALUE,
+                0,
+                StampLength::Network,
+                &options,
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        let GrindOutcome::Found((stamp, _)) = outcome else {
+            panic!("no stamp for the reference's {destination} destination: {outcome:?}");
+        };
+        self.send(
+            "set_stamp",
+            json!({ "destination": destination, "stamp": hex_lower(&stamp) }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    }
+
+    /// Starts the reference's propagation node at stamp `cost`, stamps it and announces
+    /// it; the `pn_start` reply.
+    async fn start_propagation_node(&mut self, cost: u32) -> Value {
+        let pn = self
+            .send("pn_start", json!({ "cost": cost }), REQUEST_TIMEOUT)
+            .await;
+        self.stamp("pn").await;
+        self.send("pn_announce", json!({}), REQUEST_TIMEOUT).await;
+        pn
     }
 
     async fn next_line(&mut self, deadline: Instant) -> String {
@@ -642,13 +705,14 @@ impl Rnsd {
         self.entry.clone()
     }
 
-    /// SIGTERM, then the exit status; a child still running five seconds later is killed.
+    /// SIGTERM, then the exit status; a child still running `RNSD_EXIT_GRACE` later is
+    /// killed.
     fn terminate(&mut self) -> ExitStatus {
         let _ = Command::new("kill")
             .arg("-TERM")
             .arg(self.child.id().to_string())
             .status();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + RNSD_EXIT_GRACE;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return status;
@@ -817,7 +881,7 @@ impl Node {
                 rnsd: RnsdLocator {
                     dir_override: Some(rnsd.config_dir.path.clone()),
                 },
-                ..NodeOptions::default()
+                ..interop_node_options()
             },
         )
         .await
@@ -867,7 +931,7 @@ impl Node {
             true,
             &mut session,
             mesh_paths(&tmp),
-            NodeOptions::default(),
+            interop_node_options(),
         )
         .await
         .unwrap();
@@ -1327,6 +1391,54 @@ async fn the_reference_takes_our_announce_for_its_stamp() {
     drop(reference);
 }
 
+/// The one reference here that grinds its own announce stamp, as RNS 1.6.2 does: on a
+/// single core on macOS that averages about 47 s at value 25, hence the long wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn an_announce_the_reference_stamped_itself_is_filed_and_the_reference_answers() {
+    const PYTHON_GRIND_TIMEOUT: Duration = Duration::from_secs(180);
+    let Some(mut reference) = Reference::spawn_grinding_its_own_stamps().await else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-python-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    reference.announce(Some("Reference")).await;
+
+    let destination = reference.ready.destination_hash.clone();
+    let peers = node.runtime.peers();
+    let deadline = Instant::now() + PYTHON_GRIND_TIMEOUT;
+    while peers.get(&destination).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the node did not file the reference's own stamped announce within {PYTHON_GRIND_TIMEOUT:?}"
+        );
+        sleep(POLL).await;
+    }
+    node.trust_reference(&reference).await;
+    let desc = node
+        .runtime
+        .resolve_destination(&destination)
+        .await
+        .expect("the reference's announce gives the node a description");
+    let card = node
+        .runtime
+        .request_status(crate::mesh::message::Route::unasked(desc))
+        .await
+        .unwrap();
+    assert_eq!(card.state.code, 1);
+    let heard = reference.next_event("request", REQUEST_TIMEOUT).await;
+    assert_eq!(heard["path"], json!("/status"), "{heard}");
+
+    node.stop().await;
+    drop(reference);
+}
+
 /// Ceiling on the automatic fetch after a rejoin: the join-time sync finds no node yet and
 /// asks again after `PROPAGATION_SYNC_SHORT_RETRY`, by when the node is filed.
 const AUTOMATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1497,9 +1609,7 @@ async fn spooled_message_is_delivered_after_the_rejoin(table: NodeTableAtRejoin)
     // the receiver's.
     trust_peer(&sender, &receiver_destination).await;
 
-    let pn = reference
-        .send("pn_start", json!({ "cost": 0 }), REQUEST_TIMEOUT)
-        .await;
+    let pn = reference.start_propagation_node(0).await;
     let pn_hash = pn["destination_hash"].as_str().unwrap().to_string();
     wait_for_propagation_node(&sender, &pn_hash).await;
     wait_for_propagation_node(&receiver, &pn_hash).await;
@@ -2256,9 +2366,7 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
     reference.announce(Some("Reference")).await;
     node.trust_reference(&reference).await;
 
-    let pn = reference
-        .send("pn_start", json!({ "cost": COST }), REQUEST_TIMEOUT)
-        .await;
+    let pn = reference.start_propagation_node(COST).await;
     assert_eq!(
         pn["stamp_cost"],
         json!(COST),
@@ -2314,10 +2422,12 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
     let held = &messages[0];
     assert_eq!(held["content"], json!("words for later"), "{held}");
     assert_eq!(held["title"], json!("held"), "{held}");
+    // LXMF 1.3.2 values a stamp with RNS 1.6.2's fractional `stamp_value`
+    // (LXMF/LXStamper.py:50, RNS/Stamps.py:181), not a whole number of bits.
     assert!(
         held["stamp_value"]
-            .as_u64()
-            .is_some_and(|value| value >= u64::from(COST)),
+            .as_f64()
+            .is_some_and(|value| value >= f64::from(COST)),
         "{held}"
     );
     assert_eq!(
@@ -2342,6 +2452,10 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
 /// renders it from the client's `PeerClosed` reason; a drift there fails this suite
 /// rather than passing it quietly.
 const RNSD_DROP_REASON: &str = "rnsd closed the socket";
+/// The other reason a dying rnsd leaves: it shuts each client socket down and closes it
+/// (RNS/Interfaces/LocalInterface.py:300-317), and a close with bytes it has not read
+/// yet resets the connection instead.
+const RNSD_RESET_REASON: &str = "the connection was reset";
 /// How long after SIGTERM both `local` rows must read lost: the client sees the socket
 /// close as soon as rnsd detaches its interfaces.
 const RNSD_LOST_DEADLINE: Duration = Duration::from_secs(3);
@@ -2442,24 +2556,21 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     let killed = Instant::now();
     let status = rnsd.terminate();
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
-    let lost = InterfaceState::Disconnected {
-        reason: RNSD_DROP_REASON.to_string(),
+    let lost = |state: &InterfaceState| {
+        matches!(state, InterfaceState::Disconnected { reason }
+            if reason == RNSD_DROP_REASON || reason == RNSD_RESET_REASON)
     };
     for (node, what) in [
         (&a, "A's local row to read lost"),
         (&b, "B's local row to read lost"),
     ] {
-        wait_for_state(
-            &node.runtime,
-            0,
-            what,
-            killed + RNSD_LOST_DEADLINE,
-            |state| *state == lost,
-        )
-        .await;
+        wait_for_state(&node.runtime, 0, what, killed + RNSD_LOST_DEADLINE, lost).await;
         let state = node.runtime.interface_states()[0].state.to_string();
-        assert!(state.starts_with("lost, retrying:"), "{state}");
-        assert_eq!(state, "lost, retrying: rnsd closed the socket");
+        assert!(
+            state == "lost, retrying: rnsd closed the socket"
+                || state == "lost, retrying: the connection was reset",
+            "{state}"
+        );
     }
     eprintln!(
         "both local rows read lost {:?} after SIGTERM",
@@ -2786,9 +2897,10 @@ async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
 
 /// How soon after the second of two sessions of one user begins to start a third client
 /// of the same rnsd must have filed both of their announces; the bound covers the
-/// session's own start, which sends the announce. A shared-instance client used to hold
-/// the second of two local announces sent less than about 0.6 s apart for 360 s.
-const SECOND_SESSION_FILED_WITHIN: Duration = Duration::from_secs(1);
+/// session's own start, which grinds the announce's stamp and sends the announce. A
+/// shared-instance client used to hold the second of two local announces sent less than
+/// about 0.6 s apart for 360 s.
+const SECOND_SESSION_FILED_WITHIN: Duration = Duration::from_secs(5);
 
 /// Whether the nodes of `OneUserTwoSessions` keep the transport's announce ingress
 /// control on.
@@ -3105,7 +3217,7 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
             rnsd: RnsdLocator {
                 dir_override: Some(rnsd_dir.clone()),
             },
-            ..NodeOptions::default()
+            ..interop_node_options()
         },
     )
     .await

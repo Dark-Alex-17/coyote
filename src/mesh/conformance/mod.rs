@@ -64,6 +64,8 @@ mod interop;
 #[cfg(target_os = "linux")]
 mod netns;
 
+use crate::mesh::node::{NodeOptions, production_stamp_policy};
+
 /// Which side of a requirement a vector probes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -109,6 +111,21 @@ pub(super) fn golden_inputs() -> Vec<(String, Vec<u8>)> {
     })
     .collect()
 }
+
+/// Options for a node that shares a network with Python RNS (the reference, rnsd, lxmd).
+/// RNS 1.6.2 drops unstamped announces and link requests, so such a node stamps as it
+/// would outside tests, on fewer grind threads: the suite starts dozens of nodes at once,
+/// and each grinding on every core starves the Python processes and the nodes' own
+/// runtimes past the suite's timeouts.
+pub(crate) fn interop_node_options() -> NodeOptions {
+    NodeOptions {
+        stamp_policy: production_stamp_policy().with_max_workers(INTEROP_GRIND_WORKERS),
+        ..NodeOptions::default()
+    }
+}
+
+/// Grind threads per stamp for a node of `interop_node_options`.
+pub(crate) const INTEROP_GRIND_WORKERS: usize = 4;
 
 #[cfg(test)]
 mod tests {

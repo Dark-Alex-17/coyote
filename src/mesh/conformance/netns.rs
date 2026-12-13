@@ -59,6 +59,7 @@ use super::interop::{interop_enabled, off_switch_skip_line, require_reference};
 use crate::config::Session;
 use crate::config::mesh_config::{MeshConfig, MeshInterface};
 use crate::mesh::card::STATE_IDLE;
+use crate::mesh::conformance::interop_node_options;
 use crate::mesh::node::{MeshRuntime, MeshSlot, NodeOptions};
 use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
 use crate::mesh::test_support::{
@@ -1003,7 +1004,7 @@ async fn serve_node() {
         attempts += 1;
         let options = NodeOptions {
             connect_timeout: CHILD_CONNECT_TIMEOUT,
-            ..NodeOptions::default()
+            ..interop_node_options()
         };
         match MeshRuntime::start(&config, true, &mut session, mesh_paths(&tmp), options).await {
             Ok(runtime) => break runtime,
@@ -1157,7 +1158,7 @@ async fn lan_collision() {
         true,
         &mut first_session,
         mesh_paths(&first_tmp),
-        NodeOptions::default(),
+        interop_node_options(),
     )
     .await
     {
@@ -1179,7 +1180,7 @@ async fn lan_collision() {
         true,
         &mut second_session,
         mesh_paths(&second_tmp),
-        NodeOptions::default(),
+        interop_node_options(),
     )
     .await
     {
@@ -1213,7 +1214,7 @@ async fn lan_collision() {
         true,
         &mut partial_session,
         mesh_paths(&partial_tmp),
-        NodeOptions::default(),
+        interop_node_options(),
     )
     .await
     {
