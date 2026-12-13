@@ -316,7 +316,12 @@ impl Reference {
                 REQUEST_TIMEOUT,
             )
             .await;
-        let material = decode_hex(reply["stamp_material"].as_str().unwrap()).unwrap();
+        let material = reply["stamp_material"]
+            .as_str()
+            .and_then(decode_hex)
+            .unwrap_or_else(|| {
+                panic!("the reference's stamp_material reply carries no hex material: {reply}")
+            });
         let options = GrindOptions::default().with_deadline(Instant::now() + REQUEST_TIMEOUT);
         let outcome = tokio::task::spawn_blocking(move || {
             generate_stamp(
@@ -328,8 +333,8 @@ impl Reference {
             )
         })
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the stamp grind does not panic")
+        .expect("the stamp grind accepts the destination value");
         let GrindOutcome::Found((stamp, _)) = outcome else {
             panic!("no stamp for the reference's {destination} destination: {outcome:?}");
         };

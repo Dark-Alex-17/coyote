@@ -155,11 +155,14 @@ pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
 pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(2);
 /// Budget for each step `rekey` takes under the `destination` lock: registering and
-/// releasing a destination, attaching announce data, announcing.
+/// releasing a destination, attaching announce data. The fork's announce has
+/// `ANNOUNCE_STAMP_GRACE` instead.
 pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
-/// Budget for the announce `start`, `announce_now` and `announce_on_connect` send: a
-/// destination's first announce waits on its stamp being ground locally before it goes
-/// out, which a debug build or a busy host can stretch past a few seconds.
+/// Budget for the announce `start`, `announce_now`, `announce_on_connect` and `rekey`
+/// send: a destination's first announce waits on its stamp being ground locally before
+/// it goes out, which a debug build or a busy host can stretch past a few seconds. An
+/// announce that runs out of it is dropped with its stamp half ground; nothing finishes
+/// it later.
 pub(crate) const ANNOUNCE_STAMP_GRACE: Duration = Duration::from_secs(30);
 /// Poll interval while waiting for a TCP relay to report itself connected.
 const CONNECT_POLL: Duration = Duration::from_millis(50);
@@ -3447,7 +3450,12 @@ impl MeshRuntime {
         }
         if self.announce {
             // With `last_announce` still `None`, the next heartbeat tick announces the fork.
-            match timeout_at(deadline, self.send_announce(&mut state, &transport)).await {
+            match timeout(
+                ANNOUNCE_STAMP_GRACE,
+                self.send_announce(&mut state, &transport),
+            )
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => warn!(
                     "Failed to announce mesh node {} for fork instance {} after re-keying; the heartbeat will announce it: {}",
@@ -3459,7 +3467,7 @@ impl MeshRuntime {
                     "Mesh node {} did not announce fork instance {} within {}s of re-keying; the heartbeat will announce it",
                     short(&self.fingerprint),
                     state.instance_id,
-                    REKEY_GRACE.as_secs()
+                    ANNOUNCE_STAMP_GRACE.as_secs()
                 ),
             }
         }
@@ -27335,6 +27343,69 @@ mod tests {
             "the carry hands adopt_from the same reading"
         );
         assert_eq!(before_grants.matches("carry();").count(), 2);
+    }
+
+    /// Every announce bounded by `ANNOUNCE_STAMP_GRACE` names it as the budget it ran out
+    /// of. No seam holds the real transport's announce for 30 s, so the pin is on the shape:
+    /// each timeout message formats `ANNOUNCE_STAMP_GRACE.as_secs()` and nothing else.
+    #[test]
+    fn the_announce_timeouts_print_the_announce_stamp_grace() {
+        assert_eq!(ANNOUNCE_STAMP_GRACE, Duration::from_secs(30));
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let restart = "\"The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh\"";
+        for (function, template) in [
+            (
+                "start",
+                "\"The mesh session's first announce for destination {} was not sent within {}s\"",
+            ),
+            ("announce_now", restart),
+            ("announce_on_connect", restart),
+            (
+                "rekey",
+                "\"Mesh node {} did not announce fork instance {} within {}s of re-keying; the heartbeat will announce it\"",
+            ),
+        ] {
+            let printing: Vec<source_scan::Function> =
+                source_scan::function_definitions_named(function, &roots)
+                    .into_iter()
+                    .filter(|found| found.text.contains(template))
+                    .collect();
+            assert_eq!(
+                printing.len(),
+                1,
+                "exactly one `{function}` in the node prints {template}"
+            );
+            let (_, after) = printing[0].text.split_once(template).unwrap();
+            let arguments = macro_arguments(after);
+            assert!(
+                arguments
+                    .trim_end()
+                    .trim_end_matches(',')
+                    .ends_with("ANNOUNCE_STAMP_GRACE.as_secs()"),
+                "`{function}` prints {template} with the arguments {arguments}"
+            );
+            assert_eq!(arguments.matches(".as_secs()").count(), 1, "{arguments}");
+        }
+    }
+
+    /// The rest of a macro call after its template: everything up to the parenthesis
+    /// that closes the call.
+    fn macro_arguments(after_template: &str) -> &str {
+        let mut depth = 1;
+        for (at, c) in after_template.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after_template[..at];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("the macro call never closes: {after_template}");
     }
 
     #[cfg(unix)]
