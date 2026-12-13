@@ -3710,6 +3710,13 @@ async fn announce_destination(
             hash.to_hex_string()
         );
     }
+    #[cfg(all(test, unix))]
+    {
+        let delay = DELAY_NEXT_ANNOUNCE_OF.lock().remove(hash);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
     match transport.try_send_announce(dest, Some(app_data)).await {
         Ok(()) => {}
         // The transport defers an announce made in the same second as the last one and
@@ -3748,6 +3755,19 @@ static FAIL_NEXT_ANNOUNCE_OF: std::sync::LazyLock<parking_lot::Mutex<HashSet<Add
 #[cfg(all(test, unix))]
 pub(crate) fn fail_next_announce_of(hash: AddressHash) {
     FAIL_NEXT_ANNOUNCE_OF.lock().insert(hash);
+}
+
+/// How long the next announce of each destination waits before it is built, standing in
+/// for a stamp that takes that long to grind; that announce consumes its own entry.
+#[cfg(all(test, unix))]
+static DELAY_NEXT_ANNOUNCE_OF: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<AddressHash, Duration>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Makes the next announce of destination `hash` wait `delay` before it is built.
+#[cfg(all(test, unix))]
+pub(crate) fn delay_next_announce_of(hash: AddressHash, delay: Duration) {
+    DELAY_NEXT_ANNOUNCE_OF.lock().insert(hash, delay);
 }
 
 /// How many abandoned starts saw their request handlers drained before the grace window
@@ -26407,6 +26427,43 @@ mod tests {
         assert!(runtime.has_destination(&new_hash).await);
         let _original_lock = InstanceLock::acquire(&runtime.cache_dir, &original_id)
             .expect("re-keying must release the original instance lock");
+
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
+    }
+
+    /// The fork's first announce has `ANNOUNCE_STAMP_GRACE` of its own, as every other
+    /// first announce does: one whose stamp takes longer than `REKEY_GRACE` still goes out
+    /// during the re-key rather than at the next heartbeat, an hour away.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rekey_whose_announce_outlasts_the_rekey_grace_still_announces_the_fork() {
+        let started = started_runtime("node-rekey-slow-announce").await;
+        let runtime = &started.runtime;
+        let fork_id = fresh_instance_id();
+        let fork_hash = SingleInputDestination::new(
+            runtime.transport_identity.clone(),
+            session_destination_name(&fork_id),
+        )
+        .desc
+        .address_hash;
+        delay_next_announce_of(fork_hash, REKEY_GRACE + Duration::from_secs(1));
+        let before = runtime.last_announce_at();
+
+        runtime
+            .rekey(ForkRekey {
+                original_instance_id: Some(runtime.instance_id().await),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.destination_hash().await, fork_hash.to_hex_string());
+        assert!(
+            runtime.destination.lock().await.last_announce.is_some(),
+            "the fork was announced during the re-key"
+        );
+        assert_ne!(runtime.last_announce_at(), before);
 
         runtime.shutdown().await.unwrap();
         started.relay_handle.abort();
