@@ -343,8 +343,10 @@ pub(crate) async fn open_link(
     let no_link = |err: RnsError| {
         RequestError::LinkNotOpened(format!("no link to destination {destination_hex}: {err}"))
     };
+    // Boxed because the transport's link future is near 10 KB in a debug build; held
+    // inline it makes this future about 30 KB, and every caller carries that on its stack.
     let link = match deadline
-        .bound_activation(path, transport.link(*destination))
+        .bound_activation(path, Box::pin(transport.link(*destination)))
         .await?
     {
         Ok(link) => link,
@@ -371,7 +373,7 @@ pub(crate) async fn open_link(
             }
             // The retry runs under the same deadline, and its expiry still reads as the
             // missing path it was waiting on rather than a link that never came up.
-            match timeout_at(deadline.at, transport.link(*destination)).await {
+            match timeout_at(deadline.at, Box::pin(transport.link(*destination))).await {
                 Ok(Ok(link)) => link,
                 Ok(Err(RnsError::NoPath)) | Err(_) => return Err(no_path()),
                 Ok(Err(err)) => return Err(no_link(err)),

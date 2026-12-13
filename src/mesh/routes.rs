@@ -1213,13 +1213,13 @@ impl Routes<'_> {
 mod rnsd_tests {
     use super::*;
     use crate::mesh::lan_count::RnsdLocator;
+    use crate::mesh::node::transport_config;
     use crate::mesh::test_support::{TempDir, map, routes_over};
     use crate::mesh::upstream::TransitionKind;
     use hmac::{Hmac, Mac};
     use rmpv::Value;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
-    use rns_transport::transport::TransportConfig;
     use sha2::Sha256;
     use std::collections::VecDeque;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -1393,7 +1393,7 @@ mod rnsd_tests {
     }
 
     fn transport() -> Transport {
-        Transport::new(TransportConfig::new(
+        Transport::new(transport_config(
             "routes",
             &PrivateIdentity::new_from_rand(OsRng),
             false,

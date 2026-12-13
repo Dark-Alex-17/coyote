@@ -384,6 +384,7 @@ impl BareSlot {
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(ACCESS_PATH),
+            body_bytes: packed(&body),
             body,
         }
     }

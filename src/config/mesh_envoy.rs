@@ -4653,13 +4653,15 @@ mod tests {
         destination: &str,
         message: &OutboundPeer,
     ) -> AdmittedRequest {
+        let body = to_request_body(message, 1_700_000_000.0);
         AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(message, 1_700_000_000.0),
+            body_bytes: crate::mesh::test_support::packed(&body),
+            body,
         }
     }
 

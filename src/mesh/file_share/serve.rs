@@ -874,6 +874,7 @@ mod tests {
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(path),
+            body_bytes: crate::mesh::test_support::packed(&body),
             body,
         }
     }

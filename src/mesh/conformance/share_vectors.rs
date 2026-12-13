@@ -1926,6 +1926,7 @@ impl Serve {
             destination_hash: AddressHash::new_from_hex_string(&self.destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(path),
+            body_bytes: packed(&body),
             body,
         }
     }
@@ -1983,12 +1984,14 @@ impl Serve {
                 dispatcher.register(FETCH_PATH, Arc::new(FetchHandler::new(weak(&self.source))))
             });
         assert!(registered.is_ok(), "the list and fetch paths register");
+        let data = Envelope::new(OriginName(ORIGIN), body).into_value();
         let request = InboundRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: Some(*identity.as_identity()),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(path),
-            data: Envelope::new(OriginName(ORIGIN), body).into_value(),
+            data_bytes: packed(&data),
+            data,
         };
         block_on(RequestHandler::handle(&dispatcher, request))
     }

@@ -6,9 +6,7 @@
 //! Every row carries a descriptive name and the receiver action expected of it.
 //! A row written faithfully from the spec that the code does not honour is
 //! kept as written and flagged with `known_divergence`; the executor prints such a row
-//! instead of asserting it, and fails when the flag goes stale. The only flagged rows are
-//! the link route's non-minimal encodings one byte past a cap: the transport hands the
-//! handler a decoded body, so it can measure only a re-encoding of it.
+//! instead of asserting it, and fails when the flag goes stale.
 
 use super::{Kind, Listed};
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
@@ -602,7 +600,7 @@ fn run(case: &Case) -> Result<(), String> {
         }
         Case::ReceivedBody { bytes, expect } => {
             let value = unpacked(bytes);
-            let (body, sizes) = from_received_body(&ReceivedBody::from_value(&value))?;
+            let (body, sizes) = from_received_body(&ReceivedBody::received(&value, bytes))?;
             same(
                 "admission",
                 &admitted_as_received(body.fields, body.parts, body.dropped_parts, &sizes),
@@ -10181,10 +10179,6 @@ fn part_vectors() -> Vec<Vector> {
 // Caps measured on the bytes as received
 // ---------------------------------------------------------------------------------------
 
-/// Why a link row with a non-minimal encoding is not honoured: the transport hands over
-/// only the decoded body, which the handler encodes again to measure.
-const LINK_NEEDS_RAW_BYTES: &str = "needs transport raw request bytes";
-
 /// `text` behind a str8 header, which a minimal encoder spends only past 31 bytes.
 fn str8(text: &str) -> Vec<u8> {
     let mut out = vec![0xd9, u8::try_from(text.len()).unwrap()];
@@ -10426,14 +10420,6 @@ fn received_peer(
     )
 }
 
-/// A link row the spec mandates but the link route cannot yet honour.
-fn on_reencoded_link(vector: Vector) -> Vector {
-    Vector {
-        known_divergence: Some(LINK_NEEDS_RAW_BYTES),
-        ..vector
-    }
-}
-
 fn fields_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
     ("fields", map_of_len(len, non_minimal))
 }
@@ -10495,12 +10481,12 @@ fn received_cap_vectors() -> Vec<Vector> {
             fields_of(fields, true),
             fields_kept(true),
         ),
-        on_reencoded_link(received_body(
+        received_body(
             "body-fields-one-byte-over-4096-received-bytes-with-non-minimal-ints-are-dropped",
             Kind::Invalid,
             fields_of(fields + 1, true),
             fields_kept(false),
-        )),
+        ),
         received_peer(
             "lxmf-peer-fields-at-4096-received-bytes-are-kept",
             Kind::Boundary,
@@ -10543,12 +10529,12 @@ fn received_cap_vectors() -> Vec<Vector> {
             data_part_of(fields, true),
             parts_kept(1, 0),
         ),
-        on_reencoded_link(received_body(
+        received_body(
             "body-data-part-one-byte-over-4096-received-bytes-with-non-minimal-ints-is-dropped",
             Kind::Invalid,
             data_part_of(fields + 1, true),
             parts_kept(0, 1),
-        )),
+        ),
         received_peer(
             "lxmf-peer-data-part-at-4096-received-bytes-is-kept",
             Kind::Boundary,
@@ -10591,12 +10577,12 @@ fn received_cap_vectors() -> Vec<Vector> {
             bin32_inline_parts_of(parts),
             parts_kept(3, 0),
         ),
-        on_reencoded_link(received_body(
+        received_body(
             "body-parts-array-with-bin32-inline-headers-one-byte-over-106496-received-bytes-sheds-the-last-part",
             Kind::Invalid,
             bin32_inline_parts_of(parts + 1),
             parts_kept(2, 1),
-        )),
+        ),
         received_peer(
             "lxmf-peer-inline-payloads-at-98304-are-kept",
             Kind::Boundary,
@@ -10639,12 +10625,12 @@ fn received_cap_vectors() -> Vec<Vector> {
             parts_of(parts, true),
             parts_kept(7, 0),
         ),
-        on_reencoded_link(received_body(
+        received_body(
             "body-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
             Kind::Invalid,
             parts_of(parts + 1, true),
             parts_kept(6, 1),
-        )),
+        ),
         received_peer(
             "lxmf-peer-parts-array-at-106496-received-bytes-is-kept",
             Kind::Boundary,

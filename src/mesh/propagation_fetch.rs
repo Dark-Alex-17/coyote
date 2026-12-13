@@ -2125,7 +2125,7 @@ mod tests {
         OutboundPeer, PeerKind, PeerRouting, PeerSurface, farewell_message, left_mesh_hint_when,
         peer_lxmf_message, unix_now,
     };
-    use crate::mesh::node::MeshSlot;
+    use crate::mesh::node::{MeshSlot, transport_config};
     use crate::mesh::peers::PeerSighting;
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
@@ -2142,7 +2142,6 @@ mod tests {
     use parking_lot::Mutex;
     use rns_transport::identity_bridge::to_transport_identity;
     use rns_transport::rand_core::OsRng;
-    use rns_transport::transport::TransportConfig;
     use std::sync::{Arc, Weak};
 
     fn packed(value: &Value) -> Vec<u8> {
@@ -4346,7 +4345,7 @@ mod tests {
         let tmp = TempDir::new("fetch-keys-guard");
         let peers = PeerTable::load(tmp.path.join("peers.json"), SystemTime::now()).unwrap();
         let identity = TransportIdentity::new_from_rand(OsRng);
-        let transport = Transport::new(TransportConfig::new("t", &identity, false));
+        let transport = Transport::new(transport_config("t", &identity, false));
         // 32 bytes whose first two are one character: upstream's parser slices the string
         // by byte and panics on it, as it does on 32 ASCII non-hex bytes.
         let non_ascii = format!("\u{e9}{}", "0".repeat(30));

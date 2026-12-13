@@ -29,6 +29,8 @@ pub(crate) mod needles {
     ];
     /// The REPL completion file under `src/config` that hosts the `.mesh` completion helpers.
     pub(crate) const REQUEST_CTX_FILE: &str = "request_context.rs";
+    /// The transport config constructor, which only the stamp-pinning helper calls.
+    pub(crate) const TRANSPORT_CONFIG_NEW: &str = "TransportConfig::new(";
     /// The announce magic from before the SCOPE rename.
     pub(crate) const PRE_SCOPE_MAGIC: &str = "COYM";
     /// The program name as a quoted string, as the old destination application spelled it.

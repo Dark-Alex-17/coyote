@@ -1,5 +1,6 @@
 use crate::mesh::protocol::{MESH_PROTOCOL_VERSION, protocol_supported};
 use crate::mesh::wire::{Dupes, MapReader};
+use crate::mesh::wire_extent::map_get;
 
 use rmpv::Value;
 pub(crate) use rns_transport::destination::request::{PathHash, RequestId};
@@ -12,6 +13,7 @@ pub(crate) const NAME_HASH_LEN: usize = NAME_HASH_LENGTH;
 const NAME_HASH_KEY: &str = "name_hash";
 const BODY_KEY: &str = "body";
 const VERSION_KEY: &str = "v";
+const ENVELOPE_DUPES: Dupes = Dupes::LastWins;
 
 /// The name hash of the instance a requester speaks for. It names nothing on its own: the
 /// dispatcher derives the destination from it and the identity proven on the link, so a
@@ -76,7 +78,7 @@ impl Envelope {
             return Err(EnvelopeError::Malformed);
         };
         let (version, origin, body_at) = {
-            let reader = MapReader::new(&entries, Dupes::LastWins);
+            let reader = MapReader::new(&entries, ENVELOPE_DUPES);
             let version = reader
                 .u64(VERSION_KEY)
                 .and_then(Result::ok)
@@ -97,6 +99,17 @@ impl Envelope {
             origin,
             body: entries.swap_remove(body_at).1,
         })
+    }
+
+    /// `from_value` over a request as received, with the bytes its `body` arrived as,
+    /// picked as `from_value` picks the body.
+    pub(crate) fn from_received(
+        value: Value,
+        bytes: &[u8],
+    ) -> Result<(Self, Vec<u8>), EnvelopeError> {
+        let envelope = Self::from_value(value)?;
+        let body = map_get(bytes, BODY_KEY, ENVELOPE_DUPES).ok_or(EnvelopeError::Malformed)?;
+        Ok((envelope, body.to_vec()))
     }
 }
 
@@ -245,5 +258,36 @@ mod tests {
         let envelope = decoded(after_current);
         assert_eq!(envelope.version, MESH_PROTOCOL_VERSION);
         assert_eq!(envelope.body, Value::from("kept"));
+    }
+
+    fn packed(value: &Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn from_received_returns_the_last_body_as_it_arrived() {
+        let bin32_body = [0xc6, 0, 0, 0, 3, 1, 2, 3];
+        let mut bytes = vec![0x84];
+        for (key, value) in [
+            current(),
+            origin(7, NAME_HASH_LEN),
+            body(Value::from("first")),
+        ] {
+            bytes.extend(packed(&key));
+            bytes.extend(packed(&value));
+        }
+        bytes.extend(packed(&Value::from(BODY_KEY)));
+        bytes.extend(bin32_body);
+        let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+
+        let (envelope, body_bytes) = Envelope::from_received(value, &bytes).unwrap();
+        assert_eq!(body_bytes, bin32_body);
+        assert_eq!(
+            rmpv::decode::read_value(&mut &body_bytes[..]).unwrap(),
+            envelope.body
+        );
+        assert_eq!(envelope.body, Value::Binary(vec![1, 2, 3]));
     }
 }

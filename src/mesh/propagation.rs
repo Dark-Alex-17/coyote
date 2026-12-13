@@ -998,6 +998,8 @@ pub(crate) mod test_support {
     use super::*;
 
     #[cfg(unix)]
+    use crate::mesh::node::transport_config;
+    #[cfg(unix)]
     use crate::mesh::test_support::{INTEROP_TIMEOUT, closed_port, wait_until};
     #[cfg(unix)]
     use rns_transport::destination::SingleInputDestination;
@@ -1007,8 +1009,6 @@ pub(crate) mod test_support {
     use rns_transport::iface::tcp_server::TcpServer;
     #[cfg(unix)]
     use rns_transport::resource::{ResourceComplete, ResourceEvent, ResourceEventKind};
-    #[cfg(unix)]
-    use rns_transport::transport::TransportConfig;
     #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(unix)]
@@ -1090,7 +1090,7 @@ pub(crate) mod test_support {
         /// must match.
         pub(crate) async fn listen(client_mtu: usize) -> Self {
             let port = closed_port().await;
-            let transport = Arc::new(Transport::new(TransportConfig::new(
+            let transport = Arc::new(Transport::new(transport_config(
                 "pn",
                 &TransportIdentity::new_from_rand(OsRng),
                 false,
@@ -2378,13 +2378,13 @@ mod tests {
     #[cfg(unix)]
     mod network {
         use super::*;
-        use crate::mesh::node::SHUTDOWN_GRACE;
+        use crate::mesh::node::{SHUTDOWN_GRACE, transport_config};
         use crate::mesh::propagation::test_support::{FakeNode, Received};
 
         use rns_transport::destination::link::LinkStatus;
         use rns_transport::iface::tcp_client::TcpClient;
         use rns_transport::resource::{LINK_PACKET_MDU, ResourceEvent, ResourceEventKind};
-        use rns_transport::transport::{AnnounceEvent, TransportConfig};
+        use rns_transport::transport::AnnounceEvent;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
         use tokio::task::JoinHandle;
@@ -2413,7 +2413,7 @@ mod tests {
 
         impl Client {
             async fn connect(port: u16) -> Self {
-                let transport = Arc::new(Transport::new(TransportConfig::new(
+                let transport = Arc::new(Transport::new(transport_config(
                     "client",
                     &TransportIdentity::new_from_rand(OsRng),
                     false,

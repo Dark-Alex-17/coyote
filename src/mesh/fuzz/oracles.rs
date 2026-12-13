@@ -918,6 +918,7 @@ fn check_tier(
         request_id: RequestId::from([1u8; ADDRESS_HASH_SIZE]),
         path_hash,
         data: data.clone(),
+        data_bytes: packed(data),
     };
     let reply = fx
         .rt

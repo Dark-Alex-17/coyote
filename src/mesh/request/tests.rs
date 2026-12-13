@@ -4116,12 +4116,14 @@ pub(crate) mod network {
     /// A `/knock` request from `identity` as `handle` receives it once `admit` has let the
     /// identity through, naming the instance under `origin`.
     fn admitted_knock(identity: Identity, origin: OriginName) -> InboundRequest {
+        let data = Envelope::new(origin, Value::Nil).into_value();
         InboundRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: Some(identity),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(KNOCK_PATH),
-            data: Envelope::new(origin, Value::Nil).into_value(),
+            data_bytes: super::packed(data.clone()),
+            data,
         }
     }
 

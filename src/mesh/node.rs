@@ -112,6 +112,7 @@ use parking_lot::RwLock;
 use rns_transport::destination::DestinationDesc;
 use rns_transport::destination::request::RequestAllow;
 use rns_transport::destination::{DestinationName, SingleInputDestination};
+use rns_transport::error::RnsError;
 use rns_transport::hash::AddressHash;
 use rns_transport::identity::Identity;
 use rns_transport::identity::PrivateIdentity as TransportIdentity;
@@ -124,6 +125,7 @@ use rns_transport::iface::auto_runtime::{
 use rns_transport::iface::local::LocalUnixEndpoint;
 use rns_transport::iface::tcp_client::{TcpClient, TcpRuntimeStatusHandle};
 use rns_transport::iface::{IfaceRole, InterfaceMode};
+use rns_transport::stamp::StampPolicy;
 use rns_transport::transport::{
     AnnounceEvent, DialFailureKind, DisconnectReason, InterfaceEvent, InterfaceEventKind,
     SharedInstanceEndpoint, SharedInstanceEvent, SharedInstanceOptions, Transport, TransportConfig,
@@ -1088,11 +1090,8 @@ impl MeshRuntime {
             options.hooks.clone(),
         ));
 
-        let transport = Transport::new(TransportConfig::new(
-            SCOPE_APP_NAME,
-            &transport_identity,
-            false,
-        ));
+        let transport =
+            Transport::new(transport_config(SCOPE_APP_NAME, &transport_identity, false));
         // Every stream is subscribed before an interface is joined so nothing is missed.
         let announces = transport.recv_announces().await;
         let interface_events = transport.interface_events();
@@ -3522,8 +3521,21 @@ pub(crate) fn session_destination_name(instance_id: &str) -> DestinationName {
     DestinationName::new(SCOPE_APP_NAME, &format!("session.{instance_id}"))
 }
 
+/// Every transport this program builds. Stamps stay off (`StampPolicy::disabled()`), the
+/// wire behaviour of coyote-rns-transport 0.18.x; 0.19.0 made the default emit and enforce
+/// Python 1.6.2 stamps.
+pub(crate) fn transport_config(
+    name: &str,
+    identity: &TransportIdentity,
+    broadcast: bool,
+) -> TransportConfig {
+    let mut config = TransportConfig::new(name, identity, broadcast);
+    config.set_stamp_policy(StampPolicy::disabled());
+    config
+}
+
 /// Arms a session destination with the responder's caps on what it accepts and what it
-/// sends. With `MAX_REQUEST_PAYLOAD_BYTES`, coyote-rns-transport 0.18.5 refuses an oversize
+/// sends. With `MAX_REQUEST_PAYLOAD_BYTES`, coyote-rns-transport 0.19.1 refuses an oversize
 /// request at the advertisement, before it reaches a handler (a request that travels as a
 /// resource; a packet-form one over the cap is dropped). With `MAX_FETCH_RESPONSE_BYTES`,
 /// the widest bound any requester accepts, a reply no peer could take is refused before it
@@ -3647,15 +3659,24 @@ async fn announce_destination(
             hash.to_hex_string()
         );
     }
-    transport
-        .try_send_announce(dest, Some(app_data))
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "Failed to build the mesh announce for destination {}: {err}",
-                hash.to_hex_string()
-            )
-        })?;
+    match transport.try_send_announce(dest, Some(app_data)).await {
+        Ok(()) => {}
+        // The transport defers an announce made in the same second as the last one and
+        // throttles any other while that one waits; the waiting one carries the same
+        // app data, so this request is met by it rather than failed. It is not stored in
+        // `last_announce_at`, which then still holds the moment the pending one was made.
+        Err(RnsError::AnnounceThrottled) => {
+            debug!(
+                "Mesh announce for destination {} coalesced into the one already pending",
+                short(&hash.to_hex_string())
+            );
+            return Ok(Instant::now());
+        }
+        Err(err) => bail!(
+            "Failed to build the mesh announce for destination {}: {err}",
+            hash.to_hex_string()
+        ),
+    }
     last_announce_at.store(Some(Arc::new(SystemTime::now())));
     debug!(
         "Sent mesh announce for destination {}",
@@ -10984,6 +11005,7 @@ mod tests {
 
         let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
         let direct = OutboundPeer::new(PeerKind::Ask, "over the link", None, None, None).unwrap();
+        let body = to_request_body(&direct, 1_700_000_000.0);
         let reply = handler
             .handle(AdmittedRequest {
                 link_id: LinkId::new_from_rand(OsRng),
@@ -10991,7 +11013,8 @@ mod tests {
                 destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
                 request_id: RequestId::from([1u8; 16]),
                 path_hash: PathHash::of(MESSAGE_PATH),
-                body: to_request_body(&direct, 1_700_000_000.0),
+                body_bytes: crate::mesh::test_support::packed(&body),
+                body,
             })
             .await;
         match reply {
@@ -11054,13 +11077,15 @@ mod tests {
         destination: &str,
         message: &OutboundPeer,
     ) -> AdmittedRequest {
+        let body = to_request_body(message, 1_700_000_000.0);
         AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(message, 1_700_000_000.0),
+            body_bytes: crate::mesh::test_support::packed(&body),
+            body,
         }
     }
 
@@ -20187,6 +20212,7 @@ mod tests {
             let farewell = crate::mesh::message::farewell_message().unwrap();
             let before = SystemTime::now();
 
+            let body = to_request_body(&farewell, unix_now() - 3600.0);
             let reply = handler
                 .handle(AdmittedRequest {
                     link_id: LinkId::new_from_rand(OsRng),
@@ -20194,7 +20220,8 @@ mod tests {
                     destination_hash: AddressHash::new_from_hex_string(&to_b).unwrap(),
                     request_id: RequestId::from([1u8; 16]),
                     path_hash: PathHash::of(MESSAGE_PATH),
-                    body: to_request_body(&farewell, unix_now() - 3600.0),
+                    body_bytes: crate::mesh::test_support::packed(&body),
+                    body,
                 })
                 .await;
 
@@ -20661,16 +20688,36 @@ mod tests {
         .await;
     }
 
-    /// The "Sent mesh announce" debug lines for `hash8` logged since `before`; the debug
-    /// buffer is shared by every node in the suite, so the count is scoped to one node.
+    /// The announces of `hash8` handed to the transport since `before`, read from the
+    /// debug lines: one sent and one coalesced into the announce already pending both
+    /// count, since which of the two the transport's same-second throttle makes of a
+    /// burst depends on the clock. The debug buffer is shared by every node in the suite,
+    /// so the count is scoped to one node.
     #[cfg(unix)]
     fn announces_since(before: usize, hash8: &str) -> usize {
-        let needle = format!("Sent mesh announce for destination {hash8}");
+        let sent = format!("Sent mesh announce for destination {hash8}");
+        let coalesced = coalesced_line(hash8);
         crate::testing::debug_snapshot()
             .into_iter()
             .skip(before)
-            .filter(|line| *line == needle)
+            .filter(|line| *line == sent || *line == coalesced)
             .count()
+    }
+
+    #[cfg(unix)]
+    fn coalesced_line(hash8: &str) -> String {
+        format!("Mesh announce for destination {hash8} coalesced into the one already pending")
+    }
+
+    /// Sleeps into the next whole wall-clock second, past the transport's same-second
+    /// throttle, so the next announce goes out at once rather than being deferred.
+    #[cfg(unix)]
+    async fn sleep_into_the_next_second() {
+        let into = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        sleep(Duration::from_nanos(u64::from(1_000_000_000 - into))).await;
     }
 
     /// The connect announce is a floor exception, not a floor reset: `last_announce` still
@@ -20785,7 +20832,7 @@ mod tests {
             .expect("the start announce is recorded");
         let floor = runtime.destination.lock().await.last_announce;
         assert!(floor.is_some());
-        sleep(Duration::from_millis(20)).await;
+        sleep_into_the_next_second().await;
 
         runtime.announce_on_connect().await.unwrap();
 
@@ -20803,7 +20850,7 @@ mod tests {
         // The heartbeat finds the floor aged out and announces through `announce_now`.
         runtime.destination.lock().await.last_announce =
             Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
-        sleep(Duration::from_millis(20)).await;
+        sleep_into_the_next_second().await;
         assert!(runtime.announce_now().await.unwrap());
         let after_heartbeat = runtime.last_announce_at().unwrap();
         assert!(
@@ -20811,6 +20858,39 @@ mod tests {
             "the heartbeat announce moves the mirror: {after_connect:?} then {after_heartbeat:?}"
         );
 
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
+    }
+
+    /// Within one second the transport sends the first announce, defers the second and
+    /// throttles the third. The third is not an error: it is coalesced into the deferred
+    /// one, says so in a debug line, and leaves `last_announce_at` at the deferred one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_throttled_announce_is_coalesced_and_leaves_last_announce_at_alone() {
+        install_log_collector();
+        let started = started_runtime("node-announce-coalesced").await;
+        let runtime = &started.runtime;
+        let hash8 = short(&runtime.current_destination_hash()).to_string();
+        sleep_into_the_next_second().await;
+        runtime.announce_on_connect().await.unwrap();
+        runtime.announce_on_connect().await.unwrap();
+        let deferred_at = runtime.last_announce_at().unwrap();
+        let before = crate::testing::debug_snapshot().len();
+        sleep(Duration::from_millis(20)).await;
+
+        runtime.announce_on_connect().await.unwrap();
+
+        assert_eq!(runtime.last_announce_at(), Some(deferred_at));
+        let coalesced = coalesced_line(&hash8);
+        assert_eq!(
+            crate::testing::debug_snapshot()
+                .into_iter()
+                .skip(before)
+                .filter(|line| *line == coalesced)
+                .count(),
+            1
+        );
         runtime.shutdown().await.unwrap();
         started.relay_handle.abort();
     }
@@ -21087,7 +21167,7 @@ mod tests {
     async fn a_lagged_watcher_reconciles_each_tcp_client_from_its_status() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let transport = Transport::new(TransportConfig::new(
+        let transport = Transport::new(transport_config(
             SCOPE_APP_NAME,
             &TransportIdentity::new_from_rand(OsRng),
             false,
@@ -21160,7 +21240,7 @@ mod tests {
         const DROPS: u64 = 400;
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transport = Transport::new(TransportConfig::new(
+        let transport = Transport::new(transport_config(
             SCOPE_APP_NAME,
             &TransportIdentity::new_from_rand(OsRng),
             false,
@@ -21274,7 +21354,7 @@ mod tests {
         }
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transport = Transport::new(TransportConfig::new(
+        let transport = Transport::new(transport_config(
             SCOPE_APP_NAME,
             &TransportIdentity::new_from_rand(OsRng),
             false,
@@ -22678,7 +22758,7 @@ mod tests {
         /// `Unknown`, then the count, for the `.mesh status` LAN row.
         #[tokio::test]
         async fn the_in_process_lan_count_is_read_off_the_transport() {
-            let transport = Transport::new(TransportConfig::new(
+            let transport = Transport::new(transport_config(
                 SCOPE_APP_NAME,
                 &TransportIdentity::new_from_rand(OsRng),
                 false,
@@ -26826,7 +26906,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_local_rnsd_the_transport_cannot_attach_reads_unreachable_and_not_retrying() {
         let identity = TransportIdentity::new_from_rand(OsRng);
-        let transport = Transport::new(TransportConfig::new(SCOPE_APP_NAME, &identity, false));
+        let transport = Transport::new(transport_config(SCOPE_APP_NAME, &identity, false));
         let first = LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
         let _held = attach_local(&transport, &first).await.unwrap();
         let endpoint = LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 2)));
@@ -28377,7 +28457,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_nodes_exchange_announces_over_tcp() {
         let port = closed_port().await;
-        let node_b = Transport::new(TransportConfig::new(
+        let node_b = Transport::new(transport_config(
             "b",
             &TransportIdentity::new_from_rand(OsRng),
             false,

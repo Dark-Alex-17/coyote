@@ -35,17 +35,17 @@ spec.
 
 ### Verification record
 
-Last verified 2026-11-24, on macOS (the netns rows do not exist on this host; they and the
+Last verified 2026-12-12, on macOS (the netns rows do not exist on this host; they and the
 Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side at
-[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.18.5`
+[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.1`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
 `0.14.0`, and the Python side at RNS `1.5.2` / LXMF `0.9.6` (the two commits pinned above):
 
 | Invocation | Result |
 |---|---|
-| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 85 passed, 0 ignored |
-| `cargo test --all mesh::fuzz` | 21 passed |
-| `cargo test --all --no-fail-fast` | 9293 passed, 0 failed, 21 ignored in the unit binary; 718 passed, 0 failed, 1 ignored across the integration and doc binaries |
+| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 86 passed, 0 ignored |
+| `cargo test --all mesh::fuzz` | 20 passed |
+| `cargo test --all --no-fail-fast` | 12793 passed, 0 failed, 31 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.

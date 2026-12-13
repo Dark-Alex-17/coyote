@@ -926,6 +926,33 @@ mod tests {
         }
     }
 
+    /// Every transport goes through `node::transport_config`, so none is built with the
+    /// transport's default stamp policy.
+    #[test]
+    fn only_the_node_helper_builds_a_transport_config() {
+        let mut builders = Vec::new();
+        for path in rust_sources() {
+            for line in source_scan::code(&path) {
+                if line.contains(needles::TRANSPORT_CONFIG_NEW) {
+                    builders.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        assert_eq!(builders, ["node.rs"]);
+    }
+
+    #[test]
+    fn transport_config_keeps_stamps_off() {
+        let identity = rns_transport::identity::PrivateIdentity::new_from_rand(
+            rns_transport::rand_core::OsRng,
+        );
+        let config = node::transport_config("t", &identity, false);
+        assert_eq!(
+            config.stamp_policy(),
+            &rns_transport::stamp::StampPolicy::disabled()
+        );
+    }
+
     /// The wire identifiers before the SCOPE rename (announce magic, destination
     /// application and aspect, LXMF type tags) must not survive anywhere under `src/mesh`
     /// nor in the mesh-facing files outside it that the redaction scan covers, the one

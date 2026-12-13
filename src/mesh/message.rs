@@ -1567,17 +1567,26 @@ fn extent_of(raw: &[u8], key: &str, value: Option<&Value>) -> usize {
 
 /// A `/message` body as the transport decoded it, beside the bytes it was decoded from.
 pub(crate) struct ReceivedBody<'a> {
-    pub value: &'a Value,
-    pub bytes: Vec<u8>,
+    value: &'a Value,
+    bytes: Cow<'a, [u8]>,
 }
 
 impl<'a> ReceivedBody<'a> {
-    /// `value` encoded once, before anything reads it. The transport hands the handler
-    /// only the decoded body, so this counts a non-minimal encoding at its minimal size.
+    /// A body off the wire, with the bytes it arrived as.
+    pub(crate) fn received(value: &'a Value, bytes: &'a [u8]) -> Self {
+        Self {
+            value,
+            bytes: Cow::Borrowed(bytes),
+        }
+    }
+
+    /// `value` encoded once, before anything reads it, for a caller that holds no received
+    /// bytes (the allow observer, the fuzz oracle). A non-minimal encoding is counted at its
+    /// minimal size.
     pub(crate) fn from_value(value: &'a Value) -> Self {
         Self {
             value,
-            bytes: encoded(value),
+            bytes: Cow::Owned(encoded(value)),
         }
     }
 }
@@ -1596,7 +1605,7 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
 pub(crate) fn from_received_body(
     received: &ReceivedBody<'_>,
 ) -> Result<(PeerBody, WireSizes), &'static str> {
-    let raw = &received.bytes;
+    let raw: &[u8] = &received.bytes;
     let body = MapReader::of(received.value, Dupes::FirstWins).ok_or("the body is not a map")?;
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
         return Err("v is missing or not the supported version");
@@ -4824,7 +4833,8 @@ impl Handler for PeerMessageHandler {
         let destination_hex = request.destination_hash.to_hex_string();
         let (id8, dest8) = (short(&identity_hex), short(&destination_hex));
         let link = request.link_id.to_hex_string();
-        let (mut body, sizes) = match from_received_body(&ReceivedBody::from_value(&request.body)) {
+        let received = ReceivedBody::received(&request.body, &request.body_bytes);
+        let (mut body, sizes) = match from_received_body(&received) {
             Ok(read) => read,
             Err(why) => {
                 debug!(
@@ -8943,6 +8953,7 @@ mod tests {
         let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
         let request = |content: &str| {
             let out = OutboundPeer::new(PeerKind::Ask, content, None, None, None).unwrap();
+            let body = to_request_body(&out, 1_700_000_000.0);
             (
                 out.id.clone(),
                 AdmittedRequest {
@@ -8951,7 +8962,8 @@ mod tests {
                     destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
                     request_id: RequestId::from([1u8; 16]),
                     path_hash: PathHash::of(MESSAGE_PATH),
-                    body: to_request_body(&out, 1_700_000_000.0),
+                    body_bytes: pack(&body),
+                    body,
                 },
             )
         };
@@ -9063,13 +9075,15 @@ mod tests {
             unreachable!()
         };
         entries.retain(|(key, _)| key.as_str() != Some("ts"));
+        let body = Value::Map(entries);
         let request = AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: Value::Map(entries),
+            body_bytes: pack(&body),
+            body,
         };
 
         match handler.handle(request).await {
@@ -9097,13 +9111,15 @@ mod tests {
         let surface = Arc::new(RecordingSurface::admitting(0));
         let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
         let out = farewell_message().unwrap();
+        let body = to_request_body(&out, 1_700_000_000.0);
         let request = AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(&out, 1_700_000_000.0),
+            body_bytes: pack(&body),
+            body,
         };
         let before = SystemTime::now();
 
@@ -9165,13 +9181,17 @@ mod tests {
         assert_eq!(messages(), 60);
         let surface = Arc::new(RecordingSurface::default().with_limits(limits.clone()));
         let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
-        let over_link = |out: &OutboundPeer| AdmittedRequest {
-            link_id: LinkId::new_from_rand(OsRng),
-            identity: *identity.as_identity(),
-            destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
-            request_id: RequestId::from([1u8; 16]),
-            path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(out, 1_700_000_000.0),
+        let over_link = |out: &OutboundPeer| {
+            let body = to_request_body(out, 1_700_000_000.0);
+            AdmittedRequest {
+                link_id: LinkId::new_from_rand(OsRng),
+                identity: *identity.as_identity(),
+                destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
+                request_id: RequestId::from([1u8; 16]),
+                path_hash: PathHash::of(MESSAGE_PATH),
+                body_bytes: pack(&body),
+                body,
+            }
         };
         let inner = CountingSink::default();
         let routing = PeerRouting {
@@ -9232,13 +9252,15 @@ mod tests {
     fn link_request(out: &OutboundPeer, origin: &OriginName) -> AdmittedRequest {
         let identity = PrivateIdentity::new_from_rand(OsRng);
         let destination = destination_address(&origin.0, identity.address_hash());
+        let body = to_request_body(out, 1_700_000_000.0);
         AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: destination,
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(out, 1_700_000_000.0),
+            body_bytes: pack(&body),
+            body,
         }
     }
 
@@ -9270,6 +9292,48 @@ mod tests {
             assert_eq!(delivered[0].fields, None, "{case}: the fields are dropped");
             assert!(surface.filed.lock().is_empty(), "{case}");
         }
+    }
+
+    /// The link handler measures a body on the bytes it arrived as: fields one byte over
+    /// the cap only because an int was sent as a uint32 are dropped, though their minimal
+    /// encoding would fit.
+    #[tokio::test]
+    async fn a_link_body_is_measured_on_the_bytes_it_arrived_as() {
+        let origin = OriginName([6u8; NAME_HASH_LEN]);
+        let surface = Arc::new(RecordingSurface::admitting(1));
+        let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+        let out = outbound(PeerKind::Message, "measured as sent");
+        let mut request = link_request(&out, &origin);
+        let Value::Map(entries) = &request.body else {
+            unreachable!()
+        };
+        let mut fields = vec![0x82, 0xa1, b'n', 0xce, 0, 0, 0, 5];
+        fields.extend(pack(&Value::from("blob")));
+        fields.extend(pack(&Value::from("b".repeat(PEER_FIELDS_MAX_BYTES - 15))));
+        assert_eq!(fields.len(), PEER_FIELDS_MAX_BYTES + 1);
+        let mut sent = vec![0x80 | u8::try_from(entries.len() + 1).unwrap()];
+        for (key, value) in entries {
+            sent.extend(pack(key));
+            sent.extend(pack(value));
+        }
+        sent.extend(pack(&Value::from("fields")));
+        sent.extend(fields);
+        let decoded = rmpv::decode::read_value(&mut Cursor::new(&sent)).unwrap();
+        let (re_encoded, _) = from_received_body(&ReceivedBody::from_value(&decoded)).unwrap();
+        assert!(re_encoded.fields.is_some(), "a re-encoding fits the cap");
+        request.body = decoded;
+        request.body_bytes = sent;
+
+        match handler.handle(request).await {
+            Reply::Value(value) | Reply::Settled { value, .. } => {
+                assert!(is_received_reply(&value, &out.id), "{value}")
+            }
+            Reply::Code(code) => panic!("refused with {code:?}"),
+            Reply::Silent => panic!("not acknowledged"),
+        }
+        let delivered = surface.delivered.lock();
+        assert_eq!(delivered.len(), 1);
+        assert_eq!(delivered[0].fields, None, "the fields are dropped");
     }
 
     /// A link bulletin whose fields say `presence: leaving` only once cleaned is an
@@ -9344,13 +9408,15 @@ mod tests {
             unreachable!()
         };
         entries.retain(|(key, _)| key.as_str() != Some("in_reply_to"));
+        let body = Value::Map(entries);
         let request = AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: Value::Map(entries),
+            body_bytes: pack(&body),
+            body,
         };
 
         assert!(matches!(
@@ -9475,13 +9541,15 @@ mod tests {
             let mut entries = sent.clone();
             entries.retain(|(key, _)| key.as_str() != Some("ts"));
             entries.push((Value::from("ts"), ts));
+            let body = Value::Map(entries);
             let request = AdmittedRequest {
                 link_id: LinkId::new_from_rand(OsRng),
                 identity: *identity.as_identity(),
                 destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
                 request_id: RequestId::from([1u8; 16]),
                 path_hash: PathHash::of(MESSAGE_PATH),
-                body: Value::Map(entries),
+                body_bytes: pack(&body),
+                body,
             };
             match handler.handle(request).await {
                 Reply::Value(value) | Reply::Settled { value, .. } => {
@@ -10013,13 +10081,15 @@ mod tests {
         let surface = Arc::new(RecordingSurface::admitting(1));
         let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
         let out = every_optional_key_reply();
+        let body = to_request_body(&out, 1_700_000_000.25);
         let request = AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(&out, 1_700_000_000.25),
+            body_bytes: pack(&body),
+            body,
         };
 
         match handler.handle(request).await {
@@ -12027,11 +12097,7 @@ mod tests {
 
         let sent = pack(&to_request_body(&out, 1.5));
         let decoded = rmpv::decode::read_value(&mut Cursor::new(&sent)).unwrap();
-        let (_, link) = from_received_body(&ReceivedBody {
-            value: &decoded,
-            bytes: sent.clone(),
-        })
-        .unwrap();
+        let (_, link) = from_received_body(&ReceivedBody::received(&decoded, &sent)).unwrap();
         assert_eq!(link, emitted, "the link body as sent");
 
         let sender = LxmfIdentity::new_from_rand(OsRng);
@@ -12060,8 +12126,8 @@ mod tests {
     }
 
     /// A link body whose bytes are the ones the peer sent counts a non-minimal encoding at
-    /// the size the peer spent on it. The handler only ever has the decoded body, so its
-    /// `from_value` re-encoding counts the minimal size instead.
+    /// the size the peer spent on it, where a `from_value` re-encoding counts the minimal
+    /// size instead.
     #[test]
     fn a_received_body_counts_a_non_minimal_encoding_at_the_size_sent() {
         let mut sent = vec![0x85];
@@ -12078,11 +12144,7 @@ mod tests {
         sent.extend([0x81, 0xd9, 0x01, b'n', 0xce, 0, 0, 0, 5]);
         let decoded = rmpv::decode::read_value(&mut Cursor::new(&sent)).unwrap();
 
-        let (body, as_sent) = from_received_body(&ReceivedBody {
-            value: &decoded,
-            bytes: sent,
-        })
-        .unwrap();
+        let (body, as_sent) = from_received_body(&ReceivedBody::received(&decoded, &sent)).unwrap();
         assert_eq!(body.fields, Some(serde_json::json!({ "n": 5 })));
         assert_eq!(as_sent.fields, 1 + 3 + 5);
         let (_, re_encoded) = from_received_body(&ReceivedBody::from_value(&decoded)).unwrap();

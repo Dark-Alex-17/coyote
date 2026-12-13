@@ -311,6 +311,7 @@ async fn run_dispatch(
         identity,
         request_id: RequestId::from([1u8; 16]),
         path_hash: PathHash::of(path),
+        data_bytes: packed(&data),
         data,
     };
     let observed = match RequestHandler::handle(&dispatcher, request).await {

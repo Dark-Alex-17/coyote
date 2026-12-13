@@ -26,6 +26,8 @@ use super::node::MeshSlot;
 pub(crate) use super::node::RecordingEnvoy;
 #[cfg(unix)]
 use super::node::arm_destination_caps;
+#[cfg(unix)]
+use super::node::transport_config;
 use super::node::{MeshRuntime, NodeOptions};
 use super::notify::{NotificationSink, RenderedNotification};
 use super::peers::PeerTable;
@@ -98,7 +100,7 @@ use rns_transport::iface::tcp_client::TcpClient;
 use rns_transport::iface::tcp_server::TcpServer;
 use rns_transport::rand_core::OsRng;
 #[cfg(unix)]
-use rns_transport::transport::{AnnounceEvent, Transport, TransportConfig};
+use rns_transport::transport::{AnnounceEvent, Transport};
 #[cfg(unix)]
 use sha2::Digest as _;
 #[cfg(unix)]
@@ -236,6 +238,13 @@ pub(crate) fn map(entries: Vec<(&str, Value)>) -> Value {
             .map(|(key, value)| (Value::from(key), value))
             .collect(),
     )
+}
+
+/// `value` as msgpack, the bytes a request built in a test arrives as.
+pub(crate) fn packed(value: &Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, value).unwrap();
+    bytes
 }
 
 /// A msgpack str whose bytes are not UTF-8, as a decoder reads one off the wire: no
@@ -443,8 +452,7 @@ impl TransportRelay {
         port: u16,
         retries: u8,
     ) -> (Self, broadcast::Receiver<AnnounceEvent>) {
-        let mut config =
-            TransportConfig::new("relay", &TransportIdentity::new_from_rand(OsRng), false);
+        let mut config = transport_config("relay", &TransportIdentity::new_from_rand(OsRng), false);
         config.set_transport_enabled(true);
         config.set_announce_retry_limit(retries);
         let transport = Arc::new(Transport::new(config));
@@ -1168,7 +1176,7 @@ impl Listener {
         handler_timeout: Duration,
     ) -> Self {
         let port = closed_port().await;
-        let transport = Arc::new(Transport::new(TransportConfig::new(
+        let transport = Arc::new(Transport::new(transport_config(
             "b",
             &TransportIdentity::new_from_rand(OsRng),
             false,
@@ -1624,7 +1632,7 @@ pub(crate) struct Connector {
 impl Connector {
     pub(crate) async fn connect(port: u16, mtu: usize) -> Self {
         let identity = TransportIdentity::new_from_rand(OsRng);
-        let transport = Arc::new(Transport::new(TransportConfig::new("a", &identity, false)));
+        let transport = Arc::new(Transport::new(transport_config("a", &identity, false)));
         let announces = transport.recv_announces().await;
         let tcp = TcpClient::new(format!("127.0.0.1:{port}")).with_mtu(mtu);
         let status = tcp.runtime_status_handle();

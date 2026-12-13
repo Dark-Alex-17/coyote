@@ -694,13 +694,15 @@ fn share_records() -> Vec<(String, Vec<u8>)> {
             body.into_iter()
                 .map(|(key, value)| (Value::from(key), value)),
         );
+        let body = Value::Map(entries);
         AdmittedRequest {
             link_id: AddressHash::new([0x11; 16]),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new([0x22; 16]),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(path),
-            body: Value::Map(entries),
+            body_bytes: packed(&body),
+            body,
         }
     };
     let weak: Weak<dyn ShareSource> = Arc::downgrade(&source);

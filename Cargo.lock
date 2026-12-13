@@ -1943,9 +1943,9 @@ dependencies = [
 
 [[package]]
 name = "coyote-rns-transport"
-version = "0.18.5"
+version = "0.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e03e43f93e2ed80d8155d9f0204f26af56a89dcc10629e64e4bf9b46d637cb07"
+checksum = "433fe19594fff9eccfbd2da7146aa034eb295eb0eab65bf090fcc0521a5f9bae"
 dependencies = [
  "aes",
  "base64 0.22.1",

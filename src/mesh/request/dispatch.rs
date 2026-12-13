@@ -78,6 +78,8 @@ pub(crate) struct AdmittedRequest {
     #[cfg(test)]
     pub path_hash: PathHash,
     pub body: Value,
+    /// The bytes `body` arrived as inside the request data.
+    pub body_bytes: Vec<u8>,
 }
 
 /// Everything about who may ask has been settled before a handler runs.
@@ -379,23 +381,24 @@ impl Dispatcher {
             log(short(&identity_hex), outcome);
             return Reply::Silent;
         }
-        let envelope = match Envelope::from_value(request.data) {
-            Ok(envelope) => envelope,
-            Err(EnvelopeError::UnsupportedVersion { found }) => {
-                log(
-                    short(&identity_hex),
-                    &format!(
-                        "refused: unsupported protocol version {}",
-                        describe_version(found)
-                    ),
-                );
-                return Reply::Value(VersionRefusal::current(found).to_value());
-            }
-            Err(EnvelopeError::Malformed) => {
-                log(short(&identity_hex), "refused: unverifiable origin");
-                return self.refuse();
-            }
-        };
+        let (envelope, body_bytes) =
+            match Envelope::from_received(request.data, &request.data_bytes) {
+                Ok(received) => received,
+                Err(EnvelopeError::UnsupportedVersion { found }) => {
+                    log(
+                        short(&identity_hex),
+                        &format!(
+                            "refused: unsupported protocol version {}",
+                            describe_version(found)
+                        ),
+                    );
+                    return Reply::Value(VersionRefusal::current(found).to_value());
+                }
+                Err(EnvelopeError::Malformed) => {
+                    log(short(&identity_hex), "refused: unverifiable origin");
+                    return self.refuse();
+                }
+            };
         let judgement = self.trust.judge_origin(
             &identity.address_hash,
             &envelope.origin.0,
@@ -458,6 +461,7 @@ impl Dispatcher {
                                 #[cfg(test)]
                                 path_hash: request.path_hash,
                                 body: envelope.body,
+                                body_bytes,
                             })
                             .await
                     }
@@ -721,6 +725,49 @@ mod tests {
         }
     }
 
+    fn packed(value: &Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
+        bytes
+    }
+
+    /// The handler is given the body's bytes as the peer sent them, so a body behind a
+    /// wider header than a re-encoding would pick still arrives at its received size.
+    #[tokio::test]
+    async fn a_served_request_carries_the_body_bytes_as_received() {
+        const ORIGIN: [u8; NAME_HASH_LEN] = [8; NAME_HASH_LEN];
+        let identity = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let (store, _tmp) = TrustList::default()
+            .identity(&identity.address_hash.to_hex_string(), true)
+            .open("dispatch-body-bytes");
+        let dispatcher = Dispatcher::new(store, Arc::new(NoKnocks));
+        let recorder = Arc::new(Recorder::default());
+        dispatcher.register(STATUS_PATH, recorder.clone()).unwrap();
+
+        let bin32_body = [0xc6, 0, 0, 0, 3, 1, 2, 3];
+        let mut data_bytes = packed(&Envelope::new(OriginName(ORIGIN), Value::Nil).into_value());
+        assert_eq!(data_bytes.pop(), Some(0xc0), "the body is the last value");
+        data_bytes.extend(bin32_body);
+        let data = rmpv::decode::read_value(&mut &data_bytes[..]).unwrap();
+        let reply = RequestHandler::handle(
+            &dispatcher,
+            InboundRequest {
+                link_id: LinkId::new_from_rand(OsRng),
+                identity: Some(identity),
+                request_id: RequestId::from([8u8; 16]),
+                path_hash: PathHash::of(STATUS_PATH),
+                data,
+                data_bytes,
+            },
+        )
+        .await;
+
+        assert!(matches!(reply, Reply::Value(Value::Nil)));
+        let admitted = recorder.0.lock().unwrap().take().unwrap();
+        assert_eq!(admitted.body, Value::Binary(vec![1, 2, 3]));
+        assert_eq!(admitted.body_bytes, bin32_body);
+    }
+
     /// A served request reaches its handler as it arrived: the request id and the path
     /// hash are the inbound request's own, the body is the envelope's and the identity is
     /// the one proven on the link.
@@ -740,6 +787,7 @@ mod tests {
         let link_id = LinkId::new_from_rand(OsRng);
         let request_id = RequestId::from([7u8; 16]);
         let body = Value::from("body");
+        let data = Envelope::new(OriginName(ORIGIN), body.clone()).into_value();
         let reply = RequestHandler::handle(
             &dispatcher,
             InboundRequest {
@@ -747,7 +795,8 @@ mod tests {
                 identity: Some(identity),
                 request_id,
                 path_hash: PathHash::of(STATUS_PATH),
-                data: Envelope::new(OriginName(ORIGIN), body.clone()).into_value(),
+                data_bytes: packed(&data),
+                data,
             },
         )
         .await;
@@ -779,6 +828,7 @@ mod tests {
         let link_id = LinkId::new_from_rand(OsRng);
         let request_id = RequestId::from([9u8; 16]);
         let path_hash = PathHash::of("/shares");
+        let data = Envelope::new(OriginName(ORIGIN), Value::Nil).into_value();
         let reply = RequestHandler::handle(
             &dispatcher,
             InboundRequest {
@@ -786,7 +836,8 @@ mod tests {
                 identity: Some(identity),
                 request_id,
                 path_hash,
-                data: Envelope::new(OriginName(ORIGIN), Value::Nil).into_value(),
+                data_bytes: packed(&data),
+                data,
             },
         )
         .await;
@@ -834,6 +885,7 @@ mod tests {
         let knocks = Arc::new(CountedKnocks::default());
         let dispatcher = Dispatcher::new(store, knocks.clone());
 
+        let data = envelope_at_version(ORIGIN, 2);
         let reply = RequestHandler::handle(
             &dispatcher,
             InboundRequest {
@@ -841,7 +893,8 @@ mod tests {
                 identity: Some(identity),
                 request_id: RequestId::from([12u8; 16]),
                 path_hash: PathHash::of("/shares"),
-                data: envelope_at_version(ORIGIN, 2),
+                data_bytes: packed(&data),
+                data,
             },
         )
         .await;
@@ -900,6 +953,7 @@ mod tests {
                         identity,
                         request_id: RequestId::from([13u8; 16]),
                         path_hash: PathHash::of("/shares"),
+                        data_bytes: packed(data),
                         data: data.clone(),
                     },
                 )
@@ -953,12 +1007,16 @@ mod tests {
         );
         let recorder = Arc::new(Recorder::default());
         dispatcher.register(STATUS_PATH, recorder.clone()).unwrap();
-        let ask = |identity: Option<Identity>, path: &str, body: Value| InboundRequest {
-            link_id: LinkId::new_from_rand(OsRng),
-            identity,
-            request_id: RequestId::from([11u8; 16]),
-            path_hash: PathHash::of(path),
-            data: Envelope::new(OriginName(ORIGIN), body).into_value(),
+        let ask = |identity: Option<Identity>, path: &str, body: Value| {
+            let data = Envelope::new(OriginName(ORIGIN), body).into_value();
+            InboundRequest {
+                link_id: LinkId::new_from_rand(OsRng),
+                identity,
+                request_id: RequestId::from([11u8; 16]),
+                path_hash: PathHash::of(path),
+                data_bytes: packed(&data),
+                data,
+            }
         };
 
         for refused in [
