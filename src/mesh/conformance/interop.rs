@@ -624,7 +624,29 @@ impl Rnsd {
                 .await
                 .is_ok();
         }
-        self.shared_instance_answers().await
+        self.shared_instance_answers().await && self.rpc_answers().await
+    }
+
+    /// Whether rnsd's RPC listener answers an `interface_stats` call. The shared
+    /// instance's port listens from inside its constructor
+    /// (RNS/Interfaces/LocalInterface.py:399-403), before rnsd sets the instance's `OUT`
+    /// flag (RNS/Reticulum.py:443-444), and a client accepted in between is spawned with
+    /// `OUT` still false (LocalInterface.py:422 and :447). rnsd never writes to such a
+    /// client (RNS/Transport.py:1752), so it hears no announce rnsd relays. The RPC
+    /// listener is bound only after that (Reticulum.py:407).
+    async fn rpc_answers(&self) -> bool {
+        let MeshInterface::Local { instance, .. } = &self.entry else {
+            unreachable!("only a shared instance is joined with a local entry")
+        };
+        RnsdLanReader::new(
+            RnsdLocator {
+                dir_override: Some(self.config_dir.path.clone()),
+            },
+            instance.as_deref().unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE),
+        )
+        .interface_states()
+        .await
+        .is_some()
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]

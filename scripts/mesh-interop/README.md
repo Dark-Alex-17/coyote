@@ -45,16 +45,18 @@ Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side
 |---|---|
 | `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 89 passed, 0 ignored |
 | `cargo test --all mesh::fuzz` | 20 passed |
-| `cargo test --all --no-fail-fast` | 12793 passed, 0 failed, 31 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
+| `cargo test --all --no-fail-fast` | 12790 passed, 2 failed, 31 ignored in the unit binary; 1547 passed, 2 failed, 1 ignored across the integration binaries |
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
-Rows 1 and 2 were taken on 2026-12-13 at the pins above; row 3 is from 2026-11-24, at
-the previous Python pins (RNS 1.5.2 / LXMF 0.9.6), and predates the held path cases and the stamp cases, so its
-counts do not include them.
-Row 1 is not yet steady at these pins: in one of three runs on 2026-12-13
-`the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_second_attached`
-timed out in `wait_until` (`src/mesh/test_support/mod.rs`); the other two runs passed all 89.
+All three rows were taken on 2026-12-13 at the pins above; row 1 passed all 89 in each of
+five consecutive runs. Row 3's four failures read this host rather than the change under
+test: `hygiene_pins::the_attributed_set_is_the_three_dot_diff_minus_docs_and_examples`
+compares against the local `origin/main`,
+`function::prompt_channel::tests::bash_contract::shipped_fs_patch_and_fs_write_diffs_ignore_the_users_git_config`
+reads the user's git config, and the two `mesh_autostart_repl` failures
+(`a_dialing_local_entry_logs_its_unchanged_dial_failure_once_not_every_redial`,
+`a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed`) passed when rerun alone.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip
