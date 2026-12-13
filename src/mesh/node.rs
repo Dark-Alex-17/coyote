@@ -69,6 +69,7 @@ use crate::mesh::pending::{
     PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
 };
 use crate::mesh::people::{Namer, People, Who, YOU, hash_after};
+use crate::mesh::periodic::{FirstTick, run_periodic, spawn_periodic};
 use crate::mesh::propagation::{
     self, OutboundMessage, PropagationError, PropagationNode, PropagationNodeError,
     PropagationOptions,
@@ -133,13 +134,14 @@ use rns_transport::transport::{
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, sleep, timeout, timeout_at};
+use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 /// Budget for each join and lock wait around the node's lifecycle: `stop` gives the node's
@@ -1416,7 +1418,7 @@ impl MeshRuntime {
         }
         if config.announce {
             runtime.register_task(tokio::spawn(announce_periodically(
-                runtime.clone(),
+                Arc::downgrade(&runtime),
                 runtime.cancellation_token(),
             )));
         }
@@ -3513,30 +3515,9 @@ impl MeshRuntime {
         *self.identity_lock.lock() = None;
         let instance_id = state.instance_id.clone();
         let destination_hex = state.hash.to_hex_string();
-        // The tables' writes may wait on another process's file lock, so they run off
-        // the async workers; nothing past this point needs the destination.
+        // Nothing past this point needs the destination.
         drop(state);
-        let persisted = tokio::task::spawn_blocking({
-            let peers = Arc::clone(&self.peers);
-            let propagation_nodes = Arc::clone(&self.propagation_nodes);
-            move || {
-                let persisted = peers.persist_if_dirty();
-                propagation_nodes.persist_if_dirty_or_warn(PersistTrigger::Stop);
-                persisted
-            }
-        })
-        .await;
-        match persisted {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!(
-                "Failed to persist the mesh peer table on stop: {}",
-                redact_hashes(&format!("{err:#}"))
-            ),
-            Err(err) => warn!(
-                "Mesh peer table write on stop did not finish: {}",
-                redact_hashes(&err.to_string())
-            ),
-        }
+        persist_tables(&self.peers, &self.propagation_nodes, PersistTrigger::Stop).await;
         debug!(
             "Stopped mesh node {} (instance {instance_id}, destination {})",
             short(&self.fingerprint),
@@ -4886,18 +4867,17 @@ fn log_aged_out_peers(aged_out: &[String]) {
 }
 
 async fn sweep_peers(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately; the table was already swept on load.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(runtime) = runtime.upgrade() else { break };
-                sweep_peers_once(&runtime.peers, &runtime.card_cadence, SystemTime::now());
-            }
-        }
-    }
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately; the table was already swept on load.
+        FirstTick::Skip,
+        runtime,
+        cancel,
+        |runtime| async move {
+            sweep_peers_once(&runtime.peers, &runtime.card_cadence, SystemTime::now());
+        },
+    )
+    .await;
 }
 
 /// One heartbeat's sweep of the peer table, then of the card-fetch stops of the sessions
@@ -5761,17 +5741,19 @@ async fn sweep_envoy_memory(
     current: impl Fn() -> Option<Arc<EnvoySessions>> + Send + 'static,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately; the store was already pruned at start.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => if let Some(store) = current() {
+    run_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately; the store was already pruned at start.
+        FirstTick::Skip,
+        cancel,
+        || {
+            if let Some(store) = current() {
                 prune_envoy_memory(&store);
-            },
-        }
-    }
+            }
+            std::future::ready(ControlFlow::Continue(()))
+        },
+    )
+    .await;
 }
 
 /// Deletes every instance's envoy memory store left unused for `days` days, once at join
@@ -5788,31 +5770,32 @@ async fn sweep_unused_envoy_stores(
     now: impl Fn() -> SystemTime + Send + 'static,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(ENVOY_STORE_SWEEP_SECS));
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(instance_id) = current() else { break };
+    run_periodic(
+        Duration::from_secs(ENVOY_STORE_SWEEP_SECS),
+        FirstTick::Run,
+        cancel.clone(),
+        move || {
+            let sweep = current().map(|instance_id| {
                 let cache_dir = cache_dir.clone();
                 let config = config.clone();
                 let now = now();
                 let stopping = cancel.clone();
-                let swept = tokio::task::spawn_blocking(move || {
-                    prune_unused_envoy_stores(
-                        &cache_dir,
-                        &config,
-                        days,
-                        now,
-                        instance_id,
-                        &|| stopping.is_cancelled(),
-                    )
+                tokio::task::spawn_blocking(move || {
+                    prune_unused_envoy_stores(&cache_dir, &config, days, now, instance_id, &|| {
+                        stopping.is_cancelled()
+                    })
                 })
-                .await;
-                log_unused_envoy_stores(swept, days);
-            },
-        }
-    }
+            });
+            async move {
+                let Some(sweep) = sweep else {
+                    return ControlFlow::Break(());
+                };
+                log_unused_envoy_stores(sweep.await, days);
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await;
 }
 
 struct UnusedStoreSweep {
@@ -5899,19 +5882,16 @@ fn log_unused_envoy_stores(swept: Result<UnusedStoreSweep, tokio::task::JoinErro
 /// answers is reported while the node runs and not only when `.mesh envoy questions` is next
 /// typed. The slot is held weakly, since it owns the node that owns this task.
 async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately, which would put expiry lines in
-    // the middle of `.mesh on`'s output; the first heartbeat or `.mesh envoy questions` sweeps.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(slot) = slot.upgrade() else { break };
-                slot.sweep_expired_pending(SystemTime::now());
-            }
-        }
-    }
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately, which would put expiry lines in
+        // the middle of `.mesh on`'s output; the first heartbeat or `.mesh envoy questions` sweeps.
+        FirstTick::Skip,
+        slot,
+        cancel,
+        |slot| async move { slot.sweep_expired_pending(SystemTime::now()) },
+    )
+    .await;
 }
 
 /// A node loaded from the persisted table may have no path yet, and a link needs one: this
@@ -6104,62 +6084,83 @@ async fn resolve_configured_nodes(
     filed
 }
 
+/// Writes both tables, peers first, on a blocking thread, since a write may wait on
+/// another process's file lock.
+async fn persist_tables(
+    peers: &Arc<PeerTable>,
+    propagation_nodes: &Arc<PropagationNodeTable>,
+    trigger: PersistTrigger,
+) {
+    let persisted = tokio::task::spawn_blocking({
+        let peers = Arc::clone(peers);
+        let propagation_nodes = Arc::clone(propagation_nodes);
+        move || {
+            let persisted = peers.persist_if_dirty();
+            propagation_nodes.persist_if_dirty_or_warn(trigger);
+            persisted
+        }
+    })
+    .await;
+    match (persisted, trigger) {
+        (Ok(Ok(())), _) => {}
+        (Ok(Err(err)), PersistTrigger::Timer) => warn!(
+            "Failed to persist the mesh peer table: {}",
+            redact_hashes(&format!("{err:#}"))
+        ),
+        (Ok(Err(err)), PersistTrigger::Stop) => warn!(
+            "Failed to persist the mesh peer table on stop: {}",
+            redact_hashes(&format!("{err:#}"))
+        ),
+        (Err(err), PersistTrigger::Timer) => warn!(
+            "Mesh peer table write did not finish: {}",
+            redact_hashes(&err.to_string())
+        ),
+        (Err(err), PersistTrigger::Stop) => warn!(
+            "Mesh peer table write on stop did not finish: {}",
+            redact_hashes(&err.to_string())
+        ),
+    }
+}
+
 async fn persist_tables_periodically(
     peers: Arc<PeerTable>,
     propagation_nodes: Arc<PropagationNodeTable>,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(PEER_PERSIST_INTERVAL_SECS));
-    // The first tick of an interval fires immediately; nothing has changed since load.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                // The writes wait up to the file lock's bound on another process.
-                let persisted = tokio::task::spawn_blocking({
-                    let peers = Arc::clone(&peers);
-                    let propagation_nodes = Arc::clone(&propagation_nodes);
-                    move || {
-                        let persisted = peers.persist_if_dirty();
-                        propagation_nodes.persist_if_dirty_or_warn(PersistTrigger::Timer);
-                        persisted
-                    }
-                })
-                .await;
-                match persisted {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => warn!(
-                        "Failed to persist the mesh peer table: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    ),
-                    Err(err) => warn!(
-                        "Mesh peer table write did not finish: {}",
-                        redact_hashes(&err.to_string())
-                    ),
-                }
+    run_periodic(
+        Duration::from_secs(PEER_PERSIST_INTERVAL_SECS),
+        // The first tick of an interval fires immediately; nothing has changed since load.
+        FirstTick::Skip,
+        cancel,
+        move || {
+            let peers = Arc::clone(&peers);
+            let propagation_nodes = Arc::clone(&propagation_nodes);
+            async move {
+                persist_tables(&peers, &propagation_nodes, PersistTrigger::Timer).await;
+                ControlFlow::Continue(())
             }
-        }
-    }
+        },
+    )
+    .await;
 }
 
-async fn announce_periodically(runtime: Arc<MeshRuntime>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS));
-    // The first tick fires immediately; `start` already sent that announce.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                if let Err(err) = runtime.announce_now().await {
-                    warn!(
-                        "Failed to send the mesh heartbeat announce: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    );
-                }
+async fn announce_periodically(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_PERIOD_SECS),
+        // The first tick fires immediately; `start` already sent that announce.
+        FirstTick::Skip,
+        runtime,
+        cancel,
+        |runtime| async move {
+            if let Err(err) = runtime.announce_now().await {
+                warn!(
+                    "Failed to send the mesh heartbeat announce: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
             }
-        }
-    }
+        },
+    )
+    .await;
 }
 
 /// The (sending identity, message id) pairs handed to the envoy within
@@ -15241,6 +15242,25 @@ mod tests {
         started.relay_handle.abort();
 
         assert_eq!(*free.lock(), [true]);
+    }
+
+    /// Only weak handles reach the node's background tasks, so dropping the last outside
+    /// Arc frees the runtime with announcing on and no stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_runtime_arc_frees_the_runtime() {
+        let StartedRuntime {
+            runtime,
+            session,
+            relay_handle,
+            tmp,
+        } = started_runtime("node-drop-frees-runtime").await;
+        assert!(runtime.announce);
+        let freed = Arc::downgrade(&runtime);
+        drop(runtime);
+        wait_until("the runtime to be freed", || freed.strong_count() == 0).await;
+        relay_handle.abort();
+        drop((session, tmp));
     }
 
     #[test]

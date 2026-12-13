@@ -285,20 +285,33 @@ mod tests {
         let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh");
+        let code = source_scan::module_code(&mesh, "node");
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let body = |name: &str| {
+            source_scan::functions_named(name, &roots)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .text
+        };
+        assert!(
+            body("announce_periodically").contains("Duration::from_secs(HEARTBEAT_PERIOD_SECS)"),
+            "announce_periodically ticks on the period, slack included"
+        );
+        for sweep in ["sweep_peers", "sweep_envoy_memory", "sweep_pending"] {
+            let text = body(sweep);
+            assert!(
+                text.contains("Duration::from_secs(HEARTBEAT_SECS)")
+                    && !text.contains("HEARTBEAT_PERIOD_SECS"),
+                "{sweep} polls on the bare heartbeat, so a window derived from the period is \
+                 swept within an hour of elapsing"
+            );
+        }
         let production = source_scan::module_text(&mesh, "node");
         assert_eq!(
             production
-                .matches("interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS))")
+                .matches("Duration::from_secs(HEARTBEAT_PERIOD_SECS)")
                 .count(),
             1,
             "announce_periodically is the one ticker on the period"
-        );
-        assert_eq!(
-            production
-                .matches("interval(Duration::from_secs(HEARTBEAT_SECS))")
-                .count(),
-            3,
-            "sweep_peers, sweep_envoy_memory and sweep_pending tick on the bare heartbeat"
         );
     }
 
