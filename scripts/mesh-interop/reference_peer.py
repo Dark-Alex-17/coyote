@@ -11,10 +11,15 @@ TCPServerInterface on a free loopback port, starts Reticulum, creates a Coyote-s
 destination (``scope.session.<instance_id>``) serving ``/status`` and ``/message``, and prints
 ``READY {json}`` once the Rust side may connect.
 
+With ``--announce-at-required-cost`` the destinations announce at the stamp cost RNS
+requires of an announce (``Transport.DESTINATION_COST``) instead of the higher value it
+targets by default, so a stamp the reference grinds itself takes about a third as long.
+
 This peer is an interop test fixture that sends deliberately dirty data; it is NOT a
 SCOPE-conformant peer and must not be used as a reference for the spec.
 """
 
+import argparse
 import json
 import os
 import secrets
@@ -121,21 +126,24 @@ class AnnounceWatch:
 
 
 class ReferencePeer:
-    def __init__(self):
+    def __init__(self, announce_at_required_cost=False):
         self.tmp = tempfile.mkdtemp(prefix="coyote-mesh-reference-")
         try:
-            self._start()
+            self._start(announce_at_required_cost)
         except Exception:
             shutil.rmtree(self.tmp, ignore_errors=True)
             raise
 
-    def _start(self):
+    def _start(self, announce_at_required_cost):
         self.relay_port = free_port()
         config_dir = os.path.join(self.tmp, "reticulum")
         os.makedirs(config_dir)
         write_config(config_dir, self.relay_port)
         level = RNS.LOG_DEBUG if os.environ.get("COYOTE_MESH_INTEROP_DEBUG") else RNS.LOG_CRITICAL
         self.reticulum = RNS.Reticulum(configdir=config_dir, loglevel=level, logdest=log)
+        if announce_at_required_cost:
+            # A destination copies this target when it is built (RNS/Destination.py:175).
+            RNS.Transport.DESTINATION_VALUE = RNS.Transport.DESTINATION_COST
 
         self.identity = RNS.Identity()
         self.instance_id = secrets.token_hex(16)
@@ -236,6 +244,14 @@ class ReferencePeer:
         destination_hash = bytes.fromhex(args["destination_hash"])
         return {
             "stamp_value": RNS.Identity.recall_stamp_value(destination_hash),
+            "destination_cost": RNS.Transport.DESTINATION_COST,
+        }
+
+    def cmd_own_stamp_value(self, args):
+        """The value of the announce stamp the peer or propagation node destination holds,
+        None until one is ground or set, with the announce cost RNS requires."""
+        return {
+            "stamp_value": self._stamped_destination(args).stamp_value,
             "destination_cost": RNS.Transport.DESTINATION_COST,
         }
 
@@ -447,10 +463,13 @@ def serve(peer):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--announce-at-required-cost", action="store_true")
+    options = parser.parse_args()
     peer = None
     exit_code = 0
     try:
-        peer = ReferencePeer()
+        peer = ReferencePeer(announce_at_required_cost=options.announce_at_required_cost)
         print("READY " + json.dumps(peer.ready()), flush=True)
         serve(peer)
     except Exception:

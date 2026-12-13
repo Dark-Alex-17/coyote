@@ -224,8 +224,8 @@ impl std::error::Error for RequestError {}
 /// The refusal sentinels a Reticulum responder returns as the bare response value instead
 /// of a body. They are LXMF's `LXMPeer.ERROR_*` constants (`LXMPeer.py`, lines 24-31;
 /// `ERROR_NO_IDENTITY = 0xf0`, `ERROR_NO_ACCESS = 0xf1`): a propagation node returns them
-/// from its request handlers (`LXMRouter.py:1428-1429`) and the requesting router compares
-/// the response against them before looking for a body (`LXMRouter.py:1508,1514`). On the
+/// from its request handlers (`LXMRouter.py:1705-1706`) and the requesting router compares
+/// the response against them before looking for a body (`LXMRouter.py:1785,1791`). On the
 /// wire each is a msgpack unsigned integer (`0xcc` + one byte, since all are above 127).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

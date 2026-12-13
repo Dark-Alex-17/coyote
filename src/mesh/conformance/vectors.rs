@@ -755,8 +755,10 @@ fn lxmf_desc(aspect: &str) -> DestinationDesc {
     .desc
 }
 
+/// The seven slots every reference version announces; the rows that add slots past them
+/// say so in their names.
 fn slots() -> Vec<Value> {
-    pn_announce_slots(true, 20, 128)
+    pn_announce_slots(true, 20, 128)[..7].to_vec()
 }
 
 fn slots_with(index: usize, value: Value) -> Vec<Value> {

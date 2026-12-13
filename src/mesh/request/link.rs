@@ -188,7 +188,7 @@ pub(crate) async fn request(
 /// Sends `data` as the request body verbatim, with no envelope, over an already active
 /// link. Coyote-to-Coyote requests wrap the envelope first. The LXMF `/get` conversation
 /// does not: a propagation node reads the body as the bare `[wants, haves, limit]` arrays
-/// of `LXMRouter.message_get_request` (`LXMRouter.py:1436-1475`), so wrapping it in the
+/// of `LXMRouter.message_get_request` (`LXMRouter.py:1713-1752`), so wrapping it in the
 /// envelope would make every round unreadable to it. Tests use the same path to put a body
 /// of their own choosing, malformed ones included, in front of a responder.
 ///
@@ -308,7 +308,7 @@ fn unanswered(receipt: &RequestReceipt, path: &str, after: Duration) -> RequestE
 
 /// Opens (or reuses) the link to `destination` and proves `identity` on it, both within
 /// `deadline`. Exposed so a multi-round exchange can identify once and run every round
-/// on the one link, as `LXMRouter` does with `request_receipt.link` (`LXMRouter.py:1535`).
+/// on the one link, as `LXMRouter` does with `request_receipt.link` (`LXMRouter.py:1812`).
 pub(crate) async fn link_to(
     transport: &Transport,
     identity: &TransportIdentity,

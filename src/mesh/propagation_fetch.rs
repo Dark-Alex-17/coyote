@@ -1,6 +1,6 @@
 //! Inbound LXMF store-and-forward: fetching the messages a propagation node holds for this
 //! node's `lxmf.delivery` destination. This is the client side of
-//! `LXMRouter.request_messages_from_propagation_node` (`LXMRouter.py:495-501, 1507-1589`):
+//! `LXMRouter.request_messages_from_propagation_node` (`LXMRouter.py:592-598, 1784-1866`):
 //! identify on the link, ask for the list, ask for the bodies, acknowledge them so the
 //! node deletes them. Every fetched body is bounded, deduplicated, decrypted, verified
 //! against the key its claimed source announced and checked against the trust list, in
@@ -62,20 +62,20 @@ pub(crate) const GET_PATH: &str = "/get";
 pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many transient ids of the node's list are considered at all. The reference client
-/// walks the whole list (`LXMRouter.py:1526-1531`); a node can list any number, so the
+/// walks the whole list (`LXMRouter.py:1803-1808`); a node can list any number, so the
 /// rest of a longer list is left for the next fetch, once the acknowledged ones are gone.
 pub(crate) const MAX_LISTED_IDS: usize = 1024;
 
 /// How many bodies one round 2 asks for, walking the list in the node's order (smallest
-/// stored size first, `LXMRouter.py:1447`). The reference caps this with
-/// `propagation_transfer_max_messages` (`LXMRouter.py:1530`); the cap here also bounds
+/// stored size first, `LXMRouter.py:1722`). The reference caps this with
+/// `propagation_transfer_max_messages` (`LXMRouter.py:1807`); the cap here also bounds
 /// the id arrays in the request and the bodies accepted in the reply.
 pub(crate) const MAX_WANTS_PER_FETCH: usize = 64;
 
 /// The transfer limit sent in round 2, in the reference's kilobytes of 1000 bytes
-/// (`LXMRouter.py:1471`, default `DELIVERY_LIMIT = 1000`, `:57`). The node skips any body
+/// (`LXMRouter.py:1748`, default `DELIVERY_LIMIT = 1000`, `:73`). The node skips any body
 /// that would take the cumulative size over `limit * 1000`, counting 24 bytes of structure
-/// and 16 per body (`:1476-1489`), so the reply it builds is at most
+/// and 16 per body (`:1753-1766`), so the reply it builds is at most
 /// `FETCH_TRANSFER_LIMIT_KB * 1000 + 24 + 16 * MAX_WANTS_PER_FETCH` bytes, which must stay
 /// under `MAX_REQUEST_PAYLOAD_BYTES`: a node honouring our limit then never trips the response
 /// cap that drops the whole reply. 240 * 1000 + 24 + 16 * 64 = 241048 <= 262144.
@@ -94,9 +94,9 @@ const _: () = assert!(
 /// The reference has no per-body maximum; its per-transfer limit is the only one.
 pub(crate) const MAX_FETCHED_MESSAGE_BYTES: usize = 128 * 1024;
 
-/// Smallest body that can be a message: `LXMessage.LXMF_OVERHEAD` (`LXMessage.py:55-62`,
+/// Smallest body that can be a message: `LXMessage.LXMF_OVERHEAD` (`LXMessage.py:56-63`,
 /// two 16-byte hashes, a 64-byte signature, an 8-byte timestamp and 8 bytes of msgpack
-/// structure), the same floor `LXMRouter.lxmf_propagation` applies (`LXMRouter.py:2316`).
+/// structure), the same floor `LXMRouter.lxmf_propagation` applies (`LXMRouter.py:2836`).
 pub(crate) const MIN_FETCHED_MESSAGE_BYTES: usize = 112;
 
 /// How many transient ids the dedup store keeps, and separately how many delivered message
@@ -106,7 +106,7 @@ pub(crate) const MIN_FETCHED_MESSAGE_BYTES: usize = 112;
 pub(crate) const DEDUP_CAPACITY: usize = 4096;
 
 /// How long a transient or message id is remembered: `MESSAGE_EXPIRY * 6`, 180 days
-/// (`LXMRouter.py:38, 962`). Entries older than this are dropped on load and on insert.
+/// (`LXMRouter.py:48, 1131`). Entries older than this are dropped on load and on insert.
 pub(crate) const DEDUP_HORIZON: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 
 /// How many sightings of a body whose claimed source has no known key are left on the
@@ -145,7 +145,7 @@ const PROPAGATION_STORE: Store = Store {
 /// The delivery stamp cost this node demands of a fetched message. It announces no
 /// delivery stamp cost, so nothing is demanded and the supplied value is only logged. The
 /// propagation stamp cannot be observed here at all: the node strips it before serving
-/// (`LXMRouter.py:1494`).
+/// (`LXMRouter.py:1771`).
 pub(crate) const REQUIRED_DELIVERY_STAMP_COST: u32 = 0;
 
 type TransientId = [u8; 32];
@@ -213,7 +213,7 @@ pub(crate) enum SyncError {
         node: String,
     },
     /// `ERROR_NO_ACCESS` (`LXMPeer.py:25`): the node has `auth_required` set and our
-    /// identity is not on its `allowed_list` (`LXMRouter.py:1417-1429`).
+    /// identity is not on its `allowed_list` (`LXMRouter.py:1698-1706`).
     NodeRefusedAccess {
         node: String,
         identity_hash: String,
@@ -436,7 +436,7 @@ impl FetchLock {
 }
 
 /// A link request failure as the fetch reports it: the two refusals the reference
-/// distinguishes (`LXMRouter.py:1508-1518`) become their own errors with their remedies,
+/// distinguishes (`LXMRouter.py:1785-1795`) become their own errors with their remedies,
 /// as does a link that never came up, which names the node and when the sync retries.
 fn link_error(
     err: RequestError,
@@ -664,13 +664,13 @@ impl FetchReport {
     }
 }
 
-/// Round 1: `[None, None]` asks for the list (`LXMRouter.py:497-498`).
+/// Round 1: `[None, None]` asks for the list (`LXMRouter.py:594-595`).
 pub(crate) fn list_request() -> Value {
     Value::Array(vec![Value::Nil, Value::Nil])
 }
 
-/// Round 2: `[wants, haves, limit]` (`LXMRouter.py:1535-1537`). `haves` are purged on the
-/// node (`:1453-1459`), `wants` are served up to `limit` kilobytes (`:1471-1495`).
+/// Round 2: `[wants, haves, limit]` (`LXMRouter.py:1812-1814`). `haves` are purged on the
+/// node (`:1730-1736`), `wants` are served up to `limit` kilobytes (`:1748-1772`).
 pub(crate) fn get_request(wants: &[TransientId], haves: &[TransientId]) -> Value {
     Value::Array(vec![
         ids_value(wants),
@@ -679,7 +679,7 @@ pub(crate) fn get_request(wants: &[TransientId], haves: &[TransientId]) -> Value
     ])
 }
 
-/// Round 3: `[None, haves]` (`LXMRouter.py:1577-1579`), which deletes `haves` on the node.
+/// Round 3: `[None, haves]` (`LXMRouter.py:1854-1856`), which deletes `haves` on the node.
 pub(crate) fn ack_request(haves: &[TransientId]) -> Value {
     Value::Array(vec![Value::Nil, ids_value(haves)])
 }
@@ -688,9 +688,9 @@ fn ids_value(ids: &[TransientId]) -> Value {
     Value::Array(ids.iter().map(|id| Value::Binary(id.to_vec())).collect())
 }
 
-/// The round 1 reply: a flat array of 32-byte binaries (`LXMRouter.py:1447-1449`), of
+/// The round 1 reply: a flat array of 32-byte binaries (`LXMRouter.py:1724-1726`), of
 /// which at most `MAX_LISTED_IDS` are considered. Anything else is malformed, as the
-/// reference treats a non-list (`:1547-1550`).
+/// reference treats a non-list (`:1824-1827`).
 pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, SyncError> {
     let items = match value {
         Value::Array(items) => items,
@@ -726,7 +726,7 @@ pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, SyncErr
         .collect()
 }
 
-/// The round 2 reply: a flat array of binary bodies (`LXMRouter.py:1494, 1499`), each
+/// The round 2 reply: a flat array of binary bodies (`LXMRouter.py:1771, 1778`), each
 /// `destination hash || encrypted message` with the propagation stamp already stripped.
 /// At most `MAX_WANTS_PER_FETCH` are considered, since that is all that was asked for.
 pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, SyncError> {
@@ -1020,7 +1020,7 @@ impl FetchStore {
 
     /// Records `id` as processed at `now`, ending any deferral of it; `false` when it was
     /// already there, in which case its original `seen_at` stands, as the reference's cache
-    /// keeps first sight (`LXMRouter.py:2323`).
+    /// keeps first sight (`LXMRouter.py:2849-2853`).
     pub(crate) fn insert(&mut self, id: TransientId, now: SystemTime) -> bool {
         self.deferred.remove(&id);
         self.seen.insert_at(id, now, now)
@@ -1554,9 +1554,9 @@ pub(crate) fn check_bounds(body: &[u8]) -> Result<(), Discard> {
 impl BodyPipeline<'_> {
     /// Bounds, dedups, decrypts, resolves and verifies the signer, consults the trust list,
     /// asks the hold policy, then delivers. Dedup runs before decryption as in the
-    /// reference (`LXMRouter.py:2319`) on the transient id, and again on the message id
-    /// once decrypted (`:1799-1803`). The verdict decides what the store remembers: a
-    /// delivered or discarded body's transient id is recorded (`:2323`) so it is not
+    /// reference (`LXMRouter.py:2849-2853`) on the transient id, and again on the message
+    /// id once decrypted (`:2239-2250`). The verdict decides what the store remembers: a
+    /// delivered or discarded body's transient id is recorded (`:2851-2853`) so it is not
     /// tried again, except one refused on length, which was never read; a body whose
     /// source has no known key is deferred instead and left unrecorded, so the node keeps
     /// serving it until a key turns up or the deferral budget is spent. A body the hold

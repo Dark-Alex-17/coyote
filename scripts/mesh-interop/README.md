@@ -52,10 +52,9 @@ Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in
 Rows 1 and 2 were taken on 2026-12-13 at the pins above; row 3 is from 2026-11-24, at
 the previous Python pins (RNS 1.5.2 / LXMF 0.9.6), and predates the held path cases and the stamp cases, so its
 counts do not include them.
-Row 1 is not yet steady at these pins: in one of six runs that day
-`an_announce_the_reference_stamped_itself_is_filed_and_the_reference_answers` failed
-because the reference, which grinds its announce stamp on one core on macOS
-(`RNS/Stamps.py:344-347`), took longer than the test's 180 s.
+Row 1 is not yet steady at these pins: in one of three runs on 2026-12-13
+`the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_second_attached`
+timed out in `wait_until` (`src/mesh/test_support/mod.rs`); the other two runs passed all 89.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip

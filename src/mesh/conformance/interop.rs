@@ -33,7 +33,7 @@ use crate::supervisor::mailbox::EnvelopePayload;
 
 use rns_transport::rand_core::{OsRng, RngCore};
 use rns_transport::stamp::{
-    DESTINATION_VALUE, GrindOptions, GrindOutcome, StampLength, generate_stamp,
+    DESTINATION_COST, DESTINATION_VALUE, GrindOptions, GrindOutcome, StampLength, generate_stamp,
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -227,14 +227,14 @@ impl Reference {
     /// `spawn_grinding_its_own_stamps` with the peer destination stamped from here, so
     /// its announces go out at once; see `stamp`.
     async fn spawn() -> Option<Self> {
-        let mut reference = Self::spawn_grinding_its_own_stamps().await?;
+        let mut reference = Self::spawn_grinding_its_own_stamps(&[]).await?;
         reference.stamp("peer").await;
         Some(reference)
     }
 
     /// `None` when the suite is not switched on; see `require_reference` for what happens
     /// once it is. The reference grinds its announce stamps itself, as RNS does.
-    async fn spawn_grinding_its_own_stamps() -> Option<Self> {
+    async fn spawn_grinding_its_own_stamps(args: &[&str]) -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -250,6 +250,7 @@ impl Reference {
         );
         let mut child = Command::new(&python)
             .arg(SCRIPT)
+            .args(args)
             .env("PYTHONPATH", pythonpath)
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
@@ -1391,13 +1392,19 @@ async fn the_reference_takes_our_announce_for_its_stamp() {
     drop(reference);
 }
 
-/// The one reference here that grinds its own announce stamp, as RNS 1.6.2 does: on a
-/// single core on macOS that averages about 47 s at value 25, hence the long wait.
+/// The one reference here that grinds its own announce stamp, as RNS 1.6.2 does, while the
+/// node runs its production stamp policy. The reference targets exactly the 23.5 that RNS
+/// 1.6.2 requires of an announce rather than its default 25, so the stamp sits on the
+/// boundary that policy enforces. On a single core on macOS (RNS/Stamps.py:344-347) that
+/// grind averages about 16 s, against about 47 s at 25, which put one run in fifty past
+/// the wait below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
 async fn an_announce_the_reference_stamped_itself_is_filed_and_the_reference_answers() {
     const PYTHON_GRIND_TIMEOUT: Duration = Duration::from_secs(180);
-    let Some(mut reference) = Reference::spawn_grinding_its_own_stamps().await else {
+    let Some(mut reference) =
+        Reference::spawn_grinding_its_own_stamps(&["--announce-at-required-cost"]).await
+    else {
         return;
     };
     let (session, _) = session_with_instance_id();
@@ -1420,6 +1427,25 @@ async fn an_announce_the_reference_stamped_itself_is_filed_and_the_reference_ans
         );
         sleep(POLL).await;
     }
+    let stamp = reference
+        .send(
+            "own_stamp_value",
+            json!({ "destination": "peer" }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    assert_eq!(
+        stamp["destination_cost"].as_f64(),
+        Some(DESTINATION_COST),
+        "{stamp}"
+    );
+    let value = stamp["stamp_value"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the reference holds no announce stamp: {stamp}"));
+    assert!(
+        value >= DESTINATION_COST,
+        "the reference's own announce stamp is worth {value}, below {DESTINATION_COST}: {stamp}"
+    );
     node.trust_reference(&reference).await;
     let desc = node
         .runtime

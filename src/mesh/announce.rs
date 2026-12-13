@@ -51,7 +51,7 @@ pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;
 /// ticker runs `HEARTBEAT_SLACK_SECS` late rather than exactly on this.
 pub(crate) const HEARTBEAT_SECS: u64 = 3600;
 /// How much longer than `HEARTBEAT_SECS` the heartbeat ticker waits between announces.
-/// Transport.py:2319 counts a violation when `now - last < announce_rate_target`, a strict
+/// Storage.py:95 counts a violation when `now - last < announce_rate_target`, a strict
 /// compare, so a heartbeat ticked at exactly 3600 s lands at the relay at 3600 s give or
 /// take jitter and about half of them would count. With the slack every steady-state
 /// heartbeat measures at or above the target, and since each accepted on-time announce
