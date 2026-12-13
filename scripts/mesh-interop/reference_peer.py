@@ -153,6 +153,8 @@ class ReferencePeer:
         self.destination.register_request_handler(
             "/message", response_generator=self.serve_message, allow=RNS.Destination.ALLOW_ALL
         )
+        self.accepted_links = []
+        self.destination.set_link_established_callback(self._link_accepted)
         self.watches = []
         self.router = None
         self.router_identity = None
@@ -167,6 +169,10 @@ class ReferencePeer:
         }
 
     # Request handlers on the peer destination.
+
+    def _link_accepted(self, link):
+        # `Link.validate_request` sets `stamp_cost` to the value of the request's stamp.
+        self.accepted_links.append({"link_id": link.link_id.hex(), "stamp_cost": link.stamp_cost})
 
     def _note_request(self, path, data, remote_identity):
         emit(
@@ -222,6 +228,23 @@ class ReferencePeer:
                 return {"hops": RNS.Transport.hops_to(destination_hash)}
             time.sleep(0.05)
         raise TimeoutError(f"no path to {destination_hash.hex()}")
+
+    def cmd_stamp_value(self, args):
+        """The validated stamp value of the last announce heard for a destination, with the
+        announce cost this reference requires."""
+        destination_hash = bytes.fromhex(args["destination_hash"])
+        return {
+            "stamp_value": RNS.Identity.recall_stamp_value(destination_hash),
+            "destination_cost": RNS.Transport.DESTINATION_COST,
+        }
+
+    def cmd_accepted_links(self, args):
+        """Every link this peer's destination accepted, with the link cost it enforces."""
+        return {
+            "links": list(self.accepted_links),
+            "link_cost": self.destination.get_link_cost(),
+            "enforced": RNS.Transport.LR_STAMPS_ENFORCED,
+        }
 
     def _envelope_from(self, args):
         if "raw_envelope" in args:

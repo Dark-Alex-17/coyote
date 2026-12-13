@@ -47,8 +47,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, str};
 use tokio::time::sleep;
 
-const RETICULUM_PIN: &str = "ea98db4f53dcf0defc0e71a16e60d28b1229c4e6";
-const LXMF_PIN: &str = "727830cefda83d9c6e3982b48675425f3f988f9c";
+const RETICULUM_PIN: &str = "88bbf939a8e2a3b61f2504d011cfd685c9de290c";
+const LXMF_PIN: &str = "15ca16fc37e7992cbc6c18cc936479befebad91c";
 const SETUP_SH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/scripts/mesh-interop/setup.sh"
@@ -1281,6 +1281,52 @@ async fn the_reference_announce_is_filed_and_it_derives_our_destination_from_our
     drop(reference);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn the_reference_takes_our_announce_for_its_stamp() {
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-announce-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    let destination = node.runtime.current_destination_hash();
+    reference
+        .send(
+            "wait_path",
+            json!({
+                "destination_hash": destination,
+                "timeout_secs": LINK_TIMEOUT.as_secs(),
+            }),
+            LINK_TIMEOUT + POLL,
+        )
+        .await;
+
+    let stamp = reference
+        .send(
+            "stamp_value",
+            json!({ "destination_hash": destination }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    let required = stamp["destination_cost"].as_f64().unwrap();
+    let value = stamp["stamp_value"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the reference kept no stamp value: {stamp}"));
+    assert!(
+        value >= required,
+        "the announce stamp is worth {value}, below the reference's {required}: {stamp}"
+    );
+
+    node.stop().await;
+    drop(reference);
+}
+
 /// Ceiling on the automatic fetch after a rejoin: the join-time sync finds no node yet and
 /// asks again after `PROPAGATION_SYNC_SHORT_RETRY`, by when the node is filed.
 const AUTOMATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -2043,6 +2089,73 @@ async fn our_requests_are_decoded_by_the_reference() {
         "the farewell never holds the leave up: {:?}",
         stopping.elapsed()
     );
+    drop(reference);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn our_link_request_meets_the_link_cost_the_reference_enforces() {
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-link-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    reference.announce(Some("Reference")).await;
+    node.trust_reference(&reference).await;
+
+    let message = OutboundPeer {
+        kind: PeerKind::Message,
+        id: "m-stamped".to_string(),
+        in_reply_to: None,
+        title: None,
+        content: "over a stamped link".to_string(),
+        fields: None,
+        parts: Vec::new(),
+        thread: None,
+        disposition: None,
+        retry_after: None,
+    };
+    let sent = node
+        .runtime
+        .send_peer(&reference.ready.destination_hash, &message)
+        .await
+        .unwrap();
+    assert_eq!(sent.via, PeerVia::Direct, "the message went direct");
+    let heard = reference.next_event("request", REQUEST_TIMEOUT).await;
+    assert_eq!(heard["path"], json!("/message"), "{heard}");
+    assert_eq!(
+        heard["envelope"]["body"]["id"],
+        json!("m-stamped"),
+        "{heard}"
+    );
+
+    let accepted = reference
+        .send("accepted_links", json!({}), REQUEST_TIMEOUT)
+        .await;
+    assert_eq!(accepted["enforced"], json!(true), "{accepted}");
+    let link_cost = accepted["link_cost"].as_f64().unwrap();
+    let links = accepted["links"].as_array().unwrap();
+    assert!(
+        !links.is_empty(),
+        "the reference accepted no link: {accepted}"
+    );
+    for link in links {
+        let stamp_cost = link["stamp_cost"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("an accepted link has no stamp cost: {accepted}"));
+        assert!(
+            stamp_cost >= link_cost,
+            "a link stamp worth {stamp_cost} is below the link cost {link_cost}: {accepted}"
+        );
+    }
+
+    node.stop().await;
     drop(reference);
 }
 

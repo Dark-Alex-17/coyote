@@ -30,8 +30,8 @@ spec.
 
 | Repository | Commit |
 |---|---|
-| https://github.com/markqvist/Reticulum | `ea98db4f53dcf0defc0e71a16e60d28b1229c4e6` |
-| https://github.com/markqvist/LXMF | `727830cefda83d9c6e3982b48675425f3f988f9c` |
+| https://github.com/markqvist/Reticulum | `88bbf939a8e2a3b61f2504d011cfd685c9de290c` |
+| https://github.com/markqvist/LXMF | `15ca16fc37e7992cbc6c18cc936479befebad91c` |
 
 ### Verification record
 
