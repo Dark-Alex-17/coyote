@@ -13007,12 +13007,15 @@ mod tests {
     /// Four pathless peers in destination order, under identities trusted or not before
     /// any row is filed: one trusted that said it left, one trusted, one untrusted, and
     /// one whose identity is trusted for every destination but whose destination is not
-    /// a hash. Returns the left and the trusted peer's destinations.
+    /// a hash. Returns the left and the trusted peer's destinations once the card
+    /// cadence has handled the grant, since it judges the grantee's rows off-thread and
+    /// would otherwise land in a caller's `authorize_count` window.
     #[cfg(unix)]
-    fn file_audience_fixture(
+    async fn file_audience_fixture(
         runtime: &MeshRuntime,
         slot: &crate::mesh::MeshSlot,
     ) -> (String, String) {
+        use crate::mesh::test_support::wait_until;
         use crate::mesh::trust::TrustOptions;
 
         let trusted_identity = hex_lower(&[0x51; 16]);
@@ -13032,6 +13035,10 @@ mod tests {
         file_peer(runtime, &hex_lower(&[0xc3; 16]), &hex_lower(&[0x52; 16]));
         file_peer(runtime, "not-a-destination-hash", &trusted_identity);
         mark_peer_left(runtime, &left);
+        wait_until("the card cadence to handle the grant", || {
+            !runtime.card_cadence().fetch_running(&trusted)
+        })
+        .await;
         (left, trusted)
     }
 
@@ -13049,7 +13056,7 @@ mod tests {
         let runtime = started.runtime.clone();
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
-        let (left, trusted) = file_audience_fixture(&runtime, &slot);
+        let (left, trusted) = file_audience_fixture(&runtime, &slot).await;
         let trust = runtime.trust();
 
         let before = trust.authorize_count();
@@ -13106,7 +13113,7 @@ mod tests {
         let runtime = started.runtime.clone();
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
-        file_audience_fixture(&runtime, &slot);
+        file_audience_fixture(&runtime, &slot).await;
         let trust = runtime.trust();
         let before = trust.authorize_count();
 
