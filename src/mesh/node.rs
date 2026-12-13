@@ -15263,6 +15263,122 @@ mod tests {
         drop((session, tmp));
     }
 
+    /// With announcing off the runtime is freed too, which isolates the announce loop as
+    /// the strong holder `dropping_the_last_runtime_arc_frees_the_runtime` guards against.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_runtime_arc_frees_the_runtime_with_announcing_off() {
+        let StartedRuntime {
+            runtime,
+            session,
+            relay_handle,
+            tmp,
+        } = started_runtime_with("node-drop-frees-runtime-quiet", |c| c.announce = false).await;
+        assert!(!runtime.announce);
+        let freed = Arc::downgrade(&runtime);
+        drop(runtime);
+        wait_until("the runtime to be freed", || freed.strong_count() == 0).await;
+        relay_handle.abort();
+        drop((session, tmp));
+    }
+
+    #[tokio::test]
+    async fn persist_tables_writes_the_peer_table_before_the_propagation_node_table() {
+        for trigger in [PersistTrigger::Stop, PersistTrigger::Timer] {
+            let tmp = TempDir::new("node-persist-order");
+            let now = SystemTime::now();
+            let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), now).unwrap());
+            let propagation_nodes = Arc::new(
+                PropagationNodeTable::load(tmp.path.join(PROPAGATION_NODE_TABLE_FILE), now)
+                    .unwrap(),
+            );
+            let written = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            peers.set_persist_hook({
+                let written = Arc::clone(&written);
+                move || written.lock().push("peers")
+            });
+            propagation_nodes.set_persist_hook({
+                let written = Arc::clone(&written);
+                move || written.lock().push("nodes")
+            });
+            heard_at(&peers, &"a1".repeat(16), now);
+            propagation_nodes.observe(crate::mesh::test_support::node(true), 1, now);
+
+            persist_tables(&peers, &propagation_nodes, trigger).await;
+
+            assert_eq!(*written.lock(), ["peers", "nodes"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_tables_warns_of_a_failed_peer_table_write_in_the_triggers_words() {
+        install_log_collector();
+        for (trigger, prefix) in [
+            (
+                PersistTrigger::Stop,
+                "Failed to persist the mesh peer table on stop: ",
+            ),
+            (
+                PersistTrigger::Timer,
+                "Failed to persist the mesh peer table: ",
+            ),
+        ] {
+            let tmp = TempDir::new("node-persist-refused");
+            let now = SystemTime::now();
+            let path = tmp.path.join("peers.json");
+            let peers = Arc::new(PeerTable::load(path.clone(), now).unwrap());
+            heard_at(&peers, &"a1".repeat(16), now);
+            let newer = crate::mesh::peers::PEER_TABLE_VERSION + 1;
+            std::fs::write(&path, format!("{{\"version\": {newer}, \"peers\": []}}")).unwrap();
+
+            persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
+
+            let expected = format!(
+                "{prefix}Mesh table of heard sessions '{}' is version {newer} ",
+                path.display()
+            );
+            let warned = warn_snapshot();
+            assert!(
+                warned.iter().any(|message| message.starts_with(&expected)),
+                "no warning starts {expected:?}: {warned:#?}"
+            );
+        }
+    }
+
+    /// A write that panics is reported as unfinished rather than taking the caller down.
+    #[tokio::test]
+    async fn persist_tables_warns_of_an_unfinished_peer_table_write_in_the_triggers_words() {
+        install_log_collector();
+        for (trigger, prefix, cause) in [
+            (
+                PersistTrigger::Stop,
+                "Mesh peer table write on stop did not finish: ",
+                "the peer table write broke during a stop",
+            ),
+            (
+                PersistTrigger::Timer,
+                "Mesh peer table write did not finish: ",
+                "the peer table write broke on the timer",
+            ),
+        ] {
+            let tmp = TempDir::new("node-persist-unfinished");
+            let now = SystemTime::now();
+            let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), now).unwrap());
+            peers.set_persist_hook(move || panic!("{cause}"));
+            heard_at(&peers, &"a1".repeat(16), now);
+
+            persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
+
+            let warned = warn_snapshot();
+            assert!(
+                warned
+                    .iter()
+                    .any(|message| message.starts_with(prefix) && message.contains(cause)),
+                "no warning starts {prefix:?} naming {cause:?}: {warned:#?}"
+            );
+        }
+    }
+
     #[test]
     fn record_announce_and_sweep_log_peer_lifecycle() {
         install_log_collector();

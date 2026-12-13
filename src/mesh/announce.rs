@@ -313,6 +313,33 @@ mod tests {
             1,
             "announce_periodically is the one ticker on the period"
         );
+        assert_eq!(
+            production
+                .matches("Duration::from_secs(HEARTBEAT_SECS)")
+                .count(),
+            3,
+            "sweep_peers, sweep_envoy_memory and sweep_pending are the only tickers on the bare heartbeat"
+        );
+        // Whole tokens outside `use` items, since an import names the constant without reading it.
+        let mut in_use = false;
+        let uses: usize = production
+            .lines()
+            .filter(|line| {
+                in_use |= line.trim_start().starts_with("use ");
+                let counted = !in_use;
+                in_use &= !line.contains(';');
+                counted
+            })
+            .map(|line| {
+                line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|word| *word == "HEARTBEAT_SECS")
+                    .count()
+            })
+            .sum();
+        assert_eq!(
+            uses, 4,
+            "node reads HEARTBEAT_SECS only in the three bare-heartbeat tickers and the hooks' refire check"
+        );
     }
 
     #[test]

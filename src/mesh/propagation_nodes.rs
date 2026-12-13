@@ -181,6 +181,9 @@ pub(crate) struct PropagationNodeTable {
     pinned: Mutex<Vec<String>>,
     /// Which pinned node the next fetch asks, modulo how many are filed.
     fetch_turn: AtomicUsize,
+    /// Runs as each write of a changed table begins.
+    #[cfg(test)]
+    persist_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl PropagationNodeTable {
@@ -197,7 +200,14 @@ impl PropagationNodeTable {
             dirty: AtomicBool::new(false),
             pinned: Mutex::new(Vec::new()),
             fetch_turn: AtomicUsize::new(0),
+            #[cfg(test)]
+            persist_hook: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_persist_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.persist_hook.lock() = Some(Box::new(hook));
     }
 
     /// `load_pinned` with nothing pinned.
@@ -264,6 +274,10 @@ impl PropagationNodeTable {
     pub(crate) fn persist_if_dirty(&self) -> Result<()> {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return Ok(());
+        }
+        #[cfg(test)]
+        if let Some(hook) = &*self.persist_hook.lock() {
+            hook();
         }
         self.persist()
             .inspect_err(|_| self.dirty.store(true, Ordering::Release))
