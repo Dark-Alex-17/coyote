@@ -1580,9 +1580,9 @@ impl<'a> ReceivedBody<'a> {
         }
     }
 
-    /// `value` encoded once, before anything reads it, for a caller that holds no received
-    /// bytes (the allow observer, the fuzz oracle). A non-minimal encoding is counted at its
-    /// minimal size.
+    /// `value` encoded once, before anything reads it, for the tests and the fuzz oracle,
+    /// which hold no received bytes. A non-minimal encoding is counted at its minimal size.
+    #[cfg(test)]
     pub(crate) fn from_value(value: &'a Value) -> Self {
         Self {
             value,

@@ -4770,12 +4770,18 @@ struct AllowedRequestHook {
 }
 
 impl AllowObserver for AllowedRequestHook {
-    fn allowed(&self, destination: &AddressHash, path_hash: PathHash, body: &rmpv::Value) {
+    fn allowed(
+        &self,
+        destination: &AddressHash,
+        path_hash: PathHash,
+        body: &rmpv::Value,
+        body_bytes: &[u8],
+    ) {
         let destination = destination.to_hex_string();
         let farewell = path_hash == PathHash::of(MESSAGE_PATH)
-            && from_received_body(&ReceivedBody::from_value(body)).is_ok_and(|(body, sizes)| {
-                is_farewell_as_kept(body.kind, body.fields, sizes.fields)
-            });
+            && from_received_body(&ReceivedBody::received(body, body_bytes)).is_ok_and(
+                |(body, sizes)| is_farewell_as_kept(body.kind, body.fields, sizes.fields),
+            );
         if !farewell {
             self.peers.note_presence(&destination, SystemTime::now());
             if self.peers.clear_left(&destination) {
@@ -28938,6 +28944,7 @@ mod tests {
                 fields: Some(fields),
                 ..farewell_message().unwrap()
             };
+            let body = to_request_body(&farewell, unix_now());
             AllowedRequestHook {
                 peers: peers.clone(),
                 runtime: Weak::new(),
@@ -28945,12 +28952,128 @@ mod tests {
             .allowed(
                 &AddressHash::new_from_hex_string(&hash).unwrap(),
                 PathHash::of(MESSAGE_PATH),
-                &to_request_body(&farewell, unix_now()),
+                &body,
+                &crate::mesh::test_support::packed(&body),
             );
             assert_eq!(
                 peers.get(&hash).unwrap().left_at.is_some(),
                 still_left,
                 "{case}"
+            );
+        }
+    }
+
+    /// A farewell whose fields fit the cap only once re-encoded, here because an int was
+    /// sent as a uint32, is measured as sent by the allowed-request hook as by the
+    /// `/message` handler: both read it as an ordinary bulletin, so the hook lifts the
+    /// sender's left mark and the handler files it. Sent minimally, the same fields are a
+    /// farewell to both.
+    #[tokio::test]
+    async fn a_link_farewell_over_the_field_cap_only_as_sent_is_a_bulletin_to_hook_and_handler() {
+        use crate::mesh::message::{
+            OutboundPeer, PEER_FIELDS_MAX_BYTES, PRESENCE_LEAVING, farewell_message,
+        };
+        use crate::mesh::peers::FarewellTime;
+        use crate::mesh::test_support::packed;
+
+        let farewell_padded = |pad: usize| OutboundPeer {
+            fields: Some(serde_json::json!({
+                "presence": PRESENCE_LEAVING,
+                "n": 5,
+                "pad": "x".repeat(pad),
+            })),
+            ..farewell_message().unwrap()
+        };
+        let fields_of = |body: &rmpv::Value| {
+            body.as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_str() == Some("fields"))
+                .map(|(_, value)| packed(value))
+                .unwrap()
+        };
+        let overhead =
+            fields_of(&to_request_body(&farewell_padded(1_000), unix_now())).len() - 1_000;
+        let farewell = farewell_padded(PEER_FIELDS_MAX_BYTES - overhead);
+        let body = to_request_body(&farewell, unix_now());
+        let minimal_body = packed(&body);
+        let minimal_fields = fields_of(&body);
+        assert_eq!(minimal_fields.len(), PEER_FIELDS_MAX_BYTES);
+
+        let splice = |haystack: &[u8], needle: &[u8], with: &[u8]| {
+            let at = haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap();
+            [&haystack[..at], with, &haystack[at + needle.len()..]].concat()
+        };
+        let wide_fields = splice(
+            &minimal_fields,
+            &[0xa1, b'n', 0x05],
+            &[0xa1, b'n', 0xce, 0, 0, 0, 5],
+        );
+        let wide_body = splice(&minimal_body, &minimal_fields, &wide_fields);
+        assert_eq!(
+            rmpv::decode::read_value(&mut wide_body.as_slice()).unwrap(),
+            body,
+            "the uint32 decodes to the same body"
+        );
+
+        for (case, body_bytes, is_farewell) in [
+            ("non-minimal, over the cap as sent", wide_body, false),
+            ("minimal, at the cap", minimal_body, true),
+        ] {
+            let (_tmp, peers, hash) = compatible_peer_table("node-hook-farewell-as-sent");
+            let peers = Arc::new(peers);
+            assert_eq!(
+                peers.mark_left(
+                    &hash,
+                    FarewellTime::Arrived(SystemTime::now() + Duration::from_secs(1))
+                ),
+                LeftMark::Marked,
+                "{case}"
+            );
+            let destination = AddressHash::new_from_hex_string(&hash).unwrap();
+            AllowedRequestHook {
+                peers: peers.clone(),
+                runtime: Weak::new(),
+            }
+            .allowed(&destination, PathHash::of(MESSAGE_PATH), &body, &body_bytes);
+            assert_eq!(
+                peers.get(&hash).unwrap().left_at.is_some(),
+                is_farewell,
+                "{case}: the hook"
+            );
+
+            let slot = Arc::new(MeshSlot::default());
+            let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
+            let reply = handler
+                .handle(AdmittedRequest {
+                    link_id: LinkId::new_from_rand(OsRng),
+                    identity: *TransportIdentity::new_from_rand(OsRng).as_identity(),
+                    destination_hash: destination,
+                    request_id: RequestId::from([1u8; 16]),
+                    path_hash: PathHash::of(MESSAGE_PATH),
+                    body: body.clone(),
+                    body_bytes,
+                })
+                .await;
+            match reply {
+                Reply::Value(value) | Reply::Settled { value, .. } => {
+                    assert!(is_received_reply(&value, &farewell.id), "{case}: {value}")
+                }
+                Reply::Code(code) => panic!("{case}: refused with {code:?}"),
+                Reply::Silent => panic!("{case}: not acknowledged"),
+            }
+            let (filed, _) = slot.peer_inbox().drain();
+            assert_eq!(
+                peer_ids(&filed),
+                if is_farewell {
+                    vec![]
+                } else {
+                    vec![farewell.id.as_str()]
+                },
+                "{case}: the handler"
             );
         }
     }

@@ -96,9 +96,16 @@ pub(crate) trait KnockSink: Send + Sync {
 
 /// Told of every request the trust gate let through, before it is routed: `destination`
 /// is the requester's own instance, proven on a live link, and `body` is the envelope's,
-/// not yet read by any handler. Runs on the request path, so it must not block.
+/// not yet read by any handler, with `body_bytes` the bytes it arrived as. Runs on the
+/// request path, so it must not block.
 pub(crate) trait AllowObserver: Send + Sync {
-    fn allowed(&self, destination: &AddressHash, path_hash: PathHash, body: &Value);
+    fn allowed(
+        &self,
+        destination: &AddressHash,
+        path_hash: PathHash,
+        body: &Value,
+        body_bytes: &[u8],
+    );
 }
 
 pub(crate) struct KnockEvent {
@@ -432,7 +439,12 @@ impl Dispatcher {
                 // table. A served request pays nothing more here.
                 judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
-                    observer.allowed(&destination_hash, request.path_hash, &envelope.body);
+                    observer.allowed(
+                        &destination_hash,
+                        request.path_hash,
+                        &envelope.body,
+                        &body_bytes,
+                    );
                 }
                 match route {
                     Route::NoProvider(path) => {
@@ -976,7 +988,13 @@ mod tests {
     struct SeenAllowed(Mutex<Vec<(AddressHash, PathHash, Value)>>);
 
     impl AllowObserver for SeenAllowed {
-        fn allowed(&self, destination: &AddressHash, path_hash: PathHash, body: &Value) {
+        fn allowed(
+            &self,
+            destination: &AddressHash,
+            path_hash: PathHash,
+            body: &Value,
+            _body_bytes: &[u8],
+        ) {
             self.0
                 .lock()
                 .unwrap()
