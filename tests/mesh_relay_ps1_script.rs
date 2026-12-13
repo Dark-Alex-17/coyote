@@ -520,7 +520,7 @@ fn run_case(pwsh: &Path, case: &'static RelayCase) -> Outcome {
     let filled = |text: &str| fill(text, &tokens);
     if case.seed_rnsd {
         fs::create_dir_all(&bin_dir).unwrap();
-        write_echo_command(&bin_dir.join("rnsd.cmd"), &["rnsd 1.5.2"]);
+        write_echo_command(&bin_dir.join("rnsd.cmd"), &["rnsd 1.6.2"]);
     }
     if let Some(text) = &case.seed_config {
         write_with_parents(&config, &text.render());
@@ -1728,7 +1728,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
             "reuse" => {
                 let home = outcome.profile.home();
                 let seeded = outcome.profile.root.join("rnsd-as-seeded.cmd");
-                write_echo_command(&seeded, &["rnsd 1.5.2"]);
+                write_echo_command(&seeded, &["rnsd 1.6.2"]);
                 assert_eq!(
                     fs::read(home.join("bin").join("rnsd.cmd")).unwrap(),
                     fs::read(&seeded).unwrap(),

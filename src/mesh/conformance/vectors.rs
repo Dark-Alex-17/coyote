@@ -4335,7 +4335,7 @@ fn code_vectors() -> Vec<Vector> {
 // Timing, where a pure function exists
 // ---------------------------------------------------------------------------------------
 
-/// Reticulum's `DEFAULT_AR_TARGET` (RNS 1.5.2 Interfaces/Interface.py:90), the per-destination
+/// Reticulum's `DEFAULT_AR_TARGET` (RNS 1.6.2 Interfaces/Interface.py:89), the per-destination
 /// announce interval below which a transport node counts a violation.
 const ANNOUNCE_RATE_TARGET_SECS: u64 = 3600;
 

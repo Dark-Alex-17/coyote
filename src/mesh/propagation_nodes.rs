@@ -463,8 +463,8 @@ impl PropagationNodeTable {
     /// the most recently heard breaking a tie, among nodes heard within
     /// `PROPAGATION_NODE_TTL`. Neither the enabled flag nor the announced cost is
     /// consulted: slot `[2]` is `propagation_node and not from_static_only`
-    /// (`LXMRouter.py:309`), which gates posting only, since `message_get_request` never
-    /// reads it (`LXMRouter.py:1427-1429`), and a fetch mines no stamp. Both stay on the
+    /// (`LXMRouter.py:389`), which gates posting only, since `message_get_request` never
+    /// reads it (`LXMRouter.py:1704-1706`), and a fetch mines no stamp. Both stay on the
     /// record for the posting picker.
     pub(crate) fn select(&self) -> Result<PropagationNode, NodeSelectionError> {
         let now = SystemTime::now();

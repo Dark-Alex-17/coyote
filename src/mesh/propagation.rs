@@ -128,12 +128,12 @@ pub(crate) struct PropagationNode {
     /// The stamp cost every posted message must meet, slot `[5][0]` of the announce
     /// (`LXMRouter.py:404-410`).
     pub stamp_cost: u32,
-    /// The node's per-transfer limit in its kilobytes, slot `[3]` (`LXMRouter.py:314`).
+    /// The node's per-transfer limit in its kilobytes, slot `[3]` (`LXMRouter.py:395`).
     pub per_transfer_limit_kb: u64,
-    /// Slot `[2]`, `propagation_node and not from_static_only` (`LXMRouter.py:309`):
+    /// Slot `[2]`, `propagation_node and not from_static_only` (`LXMRouter.py:389`):
     /// whether the node takes posted messages from anyone. It does not gate fetching:
-    /// `from_static_only` only guards inbound propagation resources (`LXMRouter.py:2089,
-    /// 2157`) and `message_get_request` never reads it (`LXMRouter.py:1427-1429`), so a
+    /// `from_static_only` only guards inbound propagation resources (`LXMRouter.py:2546,
+    /// 2629`) and `message_get_request` never reads it (`LXMRouter.py:1704-1706`), so a
     /// node announcing `false` here still serves `/get`.
     pub propagation_enabled: bool,
 }

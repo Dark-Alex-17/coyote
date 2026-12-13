@@ -35,23 +35,27 @@ spec.
 
 ### Verification record
 
-Last verified 2026-12-12, on macOS (the netns rows do not exist on this host; they and the
+Last verified 2026-12-13, on macOS (the netns rows do not exist on this host; they and the
 Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side at
 [`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.1`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
-`0.14.0`, and the Python side at RNS `1.5.2` / LXMF `0.9.6` (the two commits pinned above):
+`0.14.0`, and the Python side at RNS `1.6.2` / LXMF `1.3.2` (the two commits pinned above):
 
 | Invocation | Result |
 |---|---|
-| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 86 passed, 0 ignored |
+| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 89 passed, 0 ignored |
 | `cargo test --all mesh::fuzz` | 20 passed |
 | `cargo test --all --no-fail-fast` | 12793 passed, 0 failed, 31 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
-Row 1 was taken again on 2026-12-06, on the same host and pins, once the held path cases
-had joined the suite; rows 2 and 3 are from 2026-11-24 and predate those cases, so row 3's
+Rows 1 and 2 were taken on 2026-12-13 at the pins above; row 3 is from 2026-11-24, at
+the previous Python pins (RNS 1.5.2 / LXMF 0.9.6), and predates the held path cases and the stamp cases, so its
 counts do not include them.
+Row 1 is not yet steady at these pins: in one of six runs that day
+`an_announce_the_reference_stamped_itself_is_filed_and_the_reference_answers` failed
+because the reference, which grinds its announce stamp on one core on macOS
+(`RNS/Stamps.py:344-347`), took longer than the test's 180 s.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip

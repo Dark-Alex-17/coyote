@@ -1428,7 +1428,7 @@ fn the_image_dockerfile_installs_the_propagation_node_rns_version() {
 /// which `rnsd -v` is ignored, and the entrypoint must start rnsd unbuffered
 /// (`RNS.log` is a bare `print()`) under `env -i` in its own session (neither a TTY
 /// SIGINT nor tini's group signal may reach it: rnsd exits on SIGINT,
-/// `Reticulum.py:375`), run the main command in its foreground (a dash `&` child
+/// `Reticulum.py:418`), run the main command in its foreground (a dash `&` child
 /// inherits SIGINT ignored and `/dev/null` on fd 0) without ever `exec`ing it, and
 /// trap every signal tini -g forwards with a command rather than `''` (an ignored
 /// signal would be inherited by the main command).
@@ -1482,9 +1482,9 @@ fn the_image_template_and_entrypoint_carry_the_rnsd_logging_contract() {
         "COYOTE_MESH_LAN",
         "trap ':' HUP INT QUIT TERM USR1 USR2",
         "[ ! -e \"$config_dir/config\" ]",
-        "Reticulum.py:459-467",
-        "RNS/__init__.py:129-134",
-        "Reticulum.py:375",
+        "Reticulum.py:502-510",
+        "RNS/__init__.py:130-135",
+        "Reticulum.py:418",
     ] {
         assert!(
             entrypoint.contains(needle),
@@ -1546,10 +1546,10 @@ fn the_image_smoke_asserts_the_post_connect_relay_line() {
         "image-smoke.sh must match the post-connect line (`] established`) or the reconnect line: a bare `TCP connection for TCPInterface[Team Relay` matches the pre-connect line and could never fail"
     );
     for needle in [
-        "TCPInterface.py:233",
-        ":247 logs",
-        "gate at :290",
-        ":291",
+        "TCPInterface.py:248",
+        ":269 logs",
+        "gate at :310",
+        ":311",
         "rnstatus",
         "COYOTE_MESH_RNSD=0",
         "/dev/tcp/127.0.0.1/4242",

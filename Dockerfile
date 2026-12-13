@@ -69,7 +69,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
 
 # The rns version the mesh interop harness is verified against; the propagation-node
 # Dockerfile declares the same value and tests/scripts_pins.rs holds the two together.
-ARG RNS_VERSION=1.5.2
+ARG RNS_VERSION=1.6.2
 
 # rnsd for the entrypoint. A uv-managed CPython 3.12 (the pinned rns is interop-verified on 3.12)
 # lands under ~/.local/share/uv/python and rides the flatten below with the tool venv;

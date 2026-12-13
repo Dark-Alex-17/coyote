@@ -42,7 +42,7 @@ pub(crate) const RECONNECT_GREETINGS_PER_HOUR: usize = 4;
 pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;
 /// How often a running node re-announces so peers can tell it is still there.
 /// An hour matches the Reticulum announce-rate default: a transport node rate-limits
-/// announces per destination (RNS 1.5.2 Interfaces/Interface.py:90-92, DEFAULT_AR_TARGET
+/// announces per destination (RNS 1.6.2 Interfaces/Interface.py:89-91, DEFAULT_AR_TARGET
 /// = 3600 s, DEFAULT_AR_GRACE = 5) and, once a destination has exceeded the grace count,
 /// Transport.py blocks its rebroadcast until an hour after the last accepted announce. A
 /// heartbeat shorter than that is still recorded by rnsd after a few violations, but no

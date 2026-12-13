@@ -482,34 +482,34 @@ exit 1"#;
 /// names.
 const PIPX_INSTALLING: &str = r#"case "$1" in
   environment) echo "{home}/.local/bin"; exit 0 ;;
-  install) mkdir -p "{home}/.local/bin"; printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/bin/rnsd"; chmod 755 "{home}/.local/bin/rnsd"; exit 0 ;;
+  install) mkdir -p "{home}/.local/bin"; printf '#!/bin/sh\necho rnsd 1.6.2\n' > "{home}/.local/bin/rnsd"; chmod 755 "{home}/.local/bin/rnsd"; exit 0 ;;
 esac
 exit 1"#;
 
 /// A `uv` whose tool tree holds the 1.3.5 rnsd `UV_OWNED` seeds and whose `tool install`
-/// bumps it to 1.5.2.
+/// bumps it to 1.6.2.
 const UV_OWNING_AN_OLDER_RNSD: &str = r#"case "$1 $2" in
-  "tool install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/share/uv/tools/rns/bin/rnsd"; exit 0 ;;
+  "tool install") printf '#!/bin/sh\necho rnsd 1.6.2\n' > "{home}/.local/share/uv/tools/rns/bin/rnsd"; exit 0 ;;
   "tool list") echo 'rns v1.3.5'; exit 0 ;;
   "tool dir") echo "{home}/.local/bin"; exit 0 ;;
 esac
 exit 1"#;
 
 /// A `pipx` whose `list` names the 1.3.5 rnsd `PIPX_OWNED` seeds and whose
-/// `install --force` bumps it to 1.5.2.
+/// `install --force` bumps it to 1.6.2.
 const PIPX_OWNING_AN_OLDER_RNSD: &str = r#"case "$1 $2" in
-  "install --force") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.local/share/pipx/venvs/rns/bin/rnsd"; exit 0 ;;
+  "install --force") printf '#!/bin/sh\necho rnsd 1.6.2\n' > "{home}/.local/share/pipx/venvs/rns/bin/rnsd"; exit 0 ;;
   "list ") echo '   package rns 1.3.5, installed using Python 3.12.3'; echo '    - rnsd'; exit 0 ;;
   "environment --value") echo "{home}/.local/bin"; exit 0 ;;
 esac
 exit 1"#;
 
 /// The venv's own `python`, which logs its call and whose `-m pip install` bumps the
-/// venv's 1.3.5 rnsd to 1.5.2.
+/// venv's 1.3.5 rnsd to 1.6.2.
 const VENV_PYTHON_UPGRADING: &str = r#"#!/bin/sh
 printf '%s\n' "python $*" >> "{home}/calls.log"
 case "$1 $2 $3" in
-  "-m pip install") printf '#!/bin/sh\necho rnsd 1.5.2\n' > "{home}/.config/coyote/mesh/rns-venv/bin/rnsd"; exit 0 ;;
+  "-m pip install") printf '#!/bin/sh\necho rnsd 1.6.2\n' > "{home}/.config/coyote/mesh/rns-venv/bin/rnsd"; exit 0 ;;
 esac
 exit 1
 "#;
@@ -541,7 +541,7 @@ const RNSD_ON_PATH_FAKES: &[Fake] = &[
     },
     Fake {
         name: "rnsd",
-        body: "echo 'rnsd 1.5.2'",
+        body: "echo 'rnsd 1.6.2'",
     },
 ];
 
@@ -552,7 +552,7 @@ const NEWER_RNSD_FAKES: &[Fake] = &[
     },
     Fake {
         name: "rnsd",
-        body: "echo 'rnsd 1.6.0'",
+        body: "echo 'rnsd 1.7.0'",
     },
 ];
 
@@ -1518,7 +1518,7 @@ pub const CASES: &[RelayCase] = &[
         },
         env: &[("COYOTE_CONFIG_DIR", "{home}/elsewhere/coyote-config")],
         stdout_substrings: &[
-            "Install: {tools}/python3 -m venv \"{home}/elsewhere/coyote-config/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
+            "Install: {tools}/python3 -m venv \"{home}/elsewhere/coyote-config/mesh/rns-venv\" && pip install \"rns==1.6.2\"",
         ],
         ..VENV_DIR_ROW
     },
@@ -1530,7 +1530,7 @@ pub const CASES: &[RelayCase] = &[
         },
         env_remove: &["XDG_CONFIG_HOME"],
         stdout_substrings: &[
-            "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
+            "Install: {tools}/python3 -m venv \"{home}/.config/coyote/mesh/rns-venv\" && pip install \"rns==1.6.2\"",
         ],
         flags_ps1: Ps1Flags::NotSupported {
             reason: SH_STAND_INS_FOR_UNIX_CONFIG_DIR,
@@ -1545,7 +1545,7 @@ pub const CASES: &[RelayCase] = &[
         },
         env_remove: &["XDG_CONFIG_HOME"],
         stdout_substrings: &[
-            "Install: {tools}/python3 -m venv \"{home}/Library/Application Support/coyote/mesh/rns-venv\" && pip install \"rns==1.5.2\"",
+            "Install: {tools}/python3 -m venv \"{home}/Library/Application Support/coyote/mesh/rns-venv\" && pip install \"rns==1.6.2\"",
         ],
         flags_ps1: Ps1Flags::NotSupported {
             reason: SH_STAND_INS_FOR_UNIX_CONFIG_DIR,
@@ -1821,7 +1821,7 @@ pub const CASES: &[RelayCase] = &[
     RelayCase {
         name: "pipx-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
-        stdout_substrings: &["Install: pipx install \"rns==1.5.2\""],
+        stdout_substrings: &["Install: pipx install \"rns==1.6.2\""],
         ..PIPX_ROW
     },
     RelayCase {
@@ -1835,7 +1835,7 @@ pub const CASES: &[RelayCase] = &[
     RelayCase {
         name: "uv-fails-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
-        stdout_substrings: &["Install: uv tool install --python 3.12 \"rns==1.5.2\""],
+        stdout_substrings: &["Install: uv tool install --python 3.12 \"rns==1.6.2\""],
         ..UV_FAILS_ROW
     },
     RelayCase {
@@ -2102,7 +2102,7 @@ pub const CASES: &[RelayCase] = &[
         name: "uv-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via uv tool install --force --python 3.12 \"rns==1.5.2\"",
+            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via uv tool install --force --python 3.12 \"rns==1.6.2\"",
         ],
         ..UV_OWNED
     },
@@ -2111,8 +2111,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.5.2 with uv",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+            "Upgrading rnsd 1.3.5 -> 1.6.2 with uv",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
         ],
         stdout_absent: &["WARNING"],
         ..UV_OWNED
@@ -2122,7 +2122,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
             "rnsd ready:",
             "(rnsd 1.3.5)",
         ],
@@ -2132,7 +2132,7 @@ pub const CASES: &[RelayCase] = &[
         name: "pipx-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via pipx install --force \"rns==1.5.2\"",
+            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via pipx install --force \"rns==1.6.2\"",
         ],
         ..PIPX_OWNED
     },
@@ -2141,8 +2141,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.5.2 with pipx",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+            "Upgrading rnsd 1.3.5 -> 1.6.2 with pipx",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
         ],
         stdout_absent: &["WARNING"],
         ..PIPX_OWNED
@@ -2152,7 +2152,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
             "rnsd ready:",
             "(rnsd 1.3.5)",
         ],
@@ -2162,7 +2162,7 @@ pub const CASES: &[RelayCase] = &[
         name: "venv-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.5.2 via \"{home}/.config/coyote/mesh/rns-venv/bin/python\" -m pip install --quiet \"rns==1.5.2\"",
+            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via \"{home}/.config/coyote/mesh/rns-venv/bin/python\" -m pip install --quiet \"rns==1.6.2\"",
         ],
         ..VENV_OWNED
     },
@@ -2171,8 +2171,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.5.2 with venv",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.5.2)",
+            "Upgrading rnsd 1.3.5 -> 1.6.2 with venv",
+            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
         ],
         stdout_absent: &["WARNING"],
         ..VENV_OWNED
@@ -2182,7 +2182,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.5.2)",
+            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
             "rnsd ready:",
             "(rnsd 1.3.5)",
         ],
@@ -2205,9 +2205,9 @@ pub const CASES: &[RelayCase] = &[
         },
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Install: reuse {tools}/rnsd (already works; rnsd 1.3.5 is older than the pin 1.5.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
-            "WARNING: rnsd 1.3.5 at {tools}/rnsd is older than the pinned 1.5.2 and this script cannot tell what installed it",
-            "uv tool install --force --python 3.12 \"rns==1.5.2\" or pipx install --force \"rns==1.5.2\"",
+            "Install: reuse {tools}/rnsd (already works; rnsd 1.3.5 is older than the pin 1.6.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
+            "WARNING: rnsd 1.3.5 at {tools}/rnsd is older than the pinned 1.6.2 and this script cannot tell what installed it",
+            "uv tool install --force --python 3.12 \"rns==1.6.2\" or pipx install --force \"rns==1.6.2\"",
             "or pass --keep-rnsd",
         ],
         ..UNKNOWN_OWNER_ROW
@@ -2221,7 +2221,7 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE],
         flags_sh: NO_SERVICE,
         stdout_counts: &[(
-            "WARNING: rnsd 1.6.0 is newer than the version this script was tested with (1.5.2); continuing",
+            "WARNING: rnsd 1.7.0 is newer than the version this script was tested with (1.6.2); continuing",
             1,
         )],
         stdout_absent: &["Upgrading"],
@@ -2236,7 +2236,7 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE],
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.6.0 is newer than the version this script was tested with, 1.5.2)",
+            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.7.0 is newer than the version this script was tested with, 1.6.2)",
         ],
         stdout_absent: &["WARNING"],
         ..UNKNOWN_OWNER_ROW

@@ -31,7 +31,7 @@ set -euo pipefail
 # loaded for 5 s, or the new service failed to start after the old one was stopped.
 
 # Must track `ARG RNS_VERSION` in deployment/propagation-node/Dockerfile (the interop-verified version).
-DEFAULT_RNS_SPEC="rns==1.5.2"
+DEFAULT_RNS_SPEC="rns==1.6.2"
 
 SERVICE_NAME="coyote-rnsd"
 LAUNCHD_LABEL="com.coyote.rnsd"
@@ -550,7 +550,7 @@ instance_name = default
 
 [logging]
 
-# rnsd applies its -v flags only when this section exists (Reticulum.py:459-467).
+# rnsd applies its -v flags only when this section exists (Reticulum.py:502-510).
 # 4 = LOG_INFO, the value RNS's own default config ships.
 loglevel = 4
 

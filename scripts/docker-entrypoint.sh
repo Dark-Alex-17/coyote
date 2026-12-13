@@ -149,8 +149,8 @@ start_rnsd() {
     note_existing_config
   fi
   # rnsd reads ~/.reticulum by default, so no --config. `-vv` only takes effect
-  # because the template has a [logging] section (Reticulum.py:459-467), and
-  # RNS.log is a bare print() (RNS/__init__.py:129-134): without PYTHONUNBUFFERED=1
+  # because the template has a [logging] section (Reticulum.py:502-510), and
+  # RNS.log is a bare print() (RNS/__init__.py:130-135): without PYTHONUNBUFFERED=1
   # the lines sit in CPython's block buffer while fd 2 is a pipe and `docker logs`
   # never shows them. Output stays raw on the container's stderr; a prefixing pipe
   # would hide the pid needed to stop it. `env -i` keeps the container's
@@ -192,7 +192,7 @@ rnsd_alive() {
 # before rnsd is spawned: a TERM landing between the spawn and the trap would kill
 # this script and leave rnsd running. Forwarding INT here would be wrong twice
 # over: the command already has it, and rnsd installs a SIGINT handler that exits
-# (Reticulum.py:375), so a Ctrl-C that coyote survives would take the daemon down.
+# (Reticulum.py:418), so a Ctrl-C that coyote survives would take the daemon down.
 # rnsd handles INT and TERM itself and sits in its own session, so widening the
 # trap changes nothing for it.
 trap ':' HUP INT QUIT TERM USR1 USR2

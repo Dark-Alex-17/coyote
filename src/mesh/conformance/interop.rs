@@ -15,8 +15,8 @@ use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
 use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
 use crate::mesh::message::{OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
-    FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions, RecordingEnvoy,
-    session_destination_name,
+    ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
+    RecordingEnvoy, session_destination_name,
 };
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
@@ -2896,11 +2896,13 @@ async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
 }
 
 /// How soon after the second of two sessions of one user begins to start a third client
-/// of the same rnsd must have filed both of their announces; the bound covers the
-/// session's own start, which grinds the announce's stamp and sends the announce. A
-/// shared-instance client used to hold the second of two local announces sent less than
-/// about 0.6 s apart for 360 s.
-const SECOND_SESSION_FILED_WITHIN: Duration = Duration::from_secs(5);
+/// of the same rnsd must have filed both of their announces: the session's own start,
+/// which may spend up to `ANNOUNCE_STAMP_GRACE` grinding the announce's stamp and sending
+/// it, plus 5 s to file it. The stamp grind runs long in a debug build while the rest of
+/// the suite grinds too. A shared-instance client used to hold the second of two local
+/// announces sent less than about 0.6 s apart for 360 s, far past this bound.
+const SECOND_SESSION_FILED_WITHIN: Duration =
+    Duration::from_secs(ANNOUNCE_STAMP_GRACE.as_secs() + 5);
 
 /// Whether the nodes of `OneUserTwoSessions` keep the transport's announce ingress
 /// control on.

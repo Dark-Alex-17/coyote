@@ -979,7 +979,7 @@ fn a_present_rnsd_is_reused_and_the_config_is_written_once_owner_only() {
     let home = &outcome.home;
     assert_eq!(
         fs::metadata(home.bin_dir().join("rnsd")).unwrap().len(),
-        "#!/bin/sh\necho 'rnsd 1.5.2'\n".len() as u64,
+        "#!/bin/sh\necho 'rnsd 1.6.2'\n".len() as u64,
         "the seeded rnsd was replaced"
     );
 
@@ -1192,7 +1192,7 @@ fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits
         }
         match outcome.case.name {
             "pipx" => {
-                assert!(calls.contains("pipx install rns==1.5.2"), "{calls}");
+                assert!(calls.contains("pipx install rns==1.6.2"), "{calls}");
                 assert_eq!(
                     fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
                     outcome.home.path().join(".local/bin/rnsd"),
@@ -1203,7 +1203,7 @@ fn pipx_is_the_second_rung_its_ensurepath_is_only_printed_and_a_failing_uv_exits
             // run stops at exit 2 with nothing written, so a half-install never gets a
             // config.
             "uv-fails" => assert!(
-                calls.contains("uv tool install --python 3.12 rns==1.5.2"),
+                calls.contains("uv tool install --python 3.12 rns==1.6.2"),
                 "{calls}"
             ),
             "pipx-dry" | "uv-fails-dry" => {}
@@ -1732,7 +1732,7 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
     let bin2 = home.path().join("bin2");
     fs::create_dir_all(&bin2).unwrap();
     let rnsd2 = bin2.join("rnsd");
-    fs::write(&rnsd2, "#!/bin/sh\necho 'rnsd 1.5.2'\n").unwrap();
+    fs::write(&rnsd2, "#!/bin/sh\necho 'rnsd 1.6.2'\n").unwrap();
     fs::set_permissions(&rnsd2, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&log, "").unwrap();
     let (code, out, err) = run(home
@@ -2239,7 +2239,7 @@ fn an_older_rnsd_owned_by_uv_is_upgraded_through_uv_and_keep_rnsd_skips_it() {
             ),
             "uv-upgrade" => {
                 assert!(
-                    calls.contains("uv tool install --force --python 3.12 rns==1.5.2"),
+                    calls.contains("uv tool install --force --python 3.12 rns==1.6.2"),
                     "{calls}"
                 );
                 assert_eq!(
@@ -2268,7 +2268,7 @@ fn an_older_rnsd_owned_by_pipx_is_upgraded_through_pipx_and_keep_rnsd_skips_it()
                 "a dry run must not upgrade:\n{calls}"
             ),
             "pipx-upgrade" => {
-                assert!(calls.contains("pipx install --force rns==1.5.2"), "{calls}");
+                assert!(calls.contains("pipx install --force rns==1.6.2"), "{calls}");
                 assert_eq!(
                     fs::read_link(outcome.home.bin_dir().join("rnsd")).unwrap(),
                     outcome.home.path().join(".local/bin/rnsd")
@@ -2298,7 +2298,7 @@ fn an_older_rnsd_behind_the_scripts_own_venv_shim_is_upgraded_through_pip_and_ke
             ),
             "venv-upgrade" => {
                 assert!(
-                    calls.contains("python -m pip install --quiet rns==1.5.2"),
+                    calls.contains("python -m pip install --quiet rns==1.6.2"),
                     "{calls}"
                 );
                 assert!(

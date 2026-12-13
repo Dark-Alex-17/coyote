@@ -177,7 +177,7 @@ impl Home {
         let bin = self.bin_dir();
         fs::create_dir_all(&bin).unwrap();
         let rnsd = bin.join("rnsd");
-        fs::write(&rnsd, "#!/bin/sh\necho 'rnsd 1.5.2'\n").unwrap();
+        fs::write(&rnsd, "#!/bin/sh\necho 'rnsd 1.6.2'\n").unwrap();
         fs::set_permissions(&rnsd, fs::Permissions::from_mode(0o755)).unwrap();
         rnsd
     }

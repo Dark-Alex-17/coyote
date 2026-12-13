@@ -97,7 +97,7 @@ if ($Scenario -in @('present-rerun', 'present-no-rnstatus')) {
   # shim, and on Windows an empty rnsd.exe would be launched as a program and can hang.
   # The rnstatus.exe beside it is only looked for, never run.
   $realRnsd = Join-Path $real 'rnsd.bat'
-  [IO.File]::WriteAllText($realRnsd, "@echo rnsd 1.5.2`r`n")
+  [IO.File]::WriteAllText($realRnsd, "@echo rnsd 1.6.2`r`n")
   if ($Scenario -eq 'present-rerun') { [IO.File]::WriteAllText((Join-Path $real 'rnstatus.exe'), '') }
   # The rnsd.cmd an earlier run (before rnstatus.cmd) wrote.
   $old = "@rem Written by scripts/mesh-relay.ps1 for Coyote mesh; runs the installed rnsd.`r`n@`"$realRnsd`" %*`r`n"
