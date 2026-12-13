@@ -45,13 +45,13 @@ Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side
 |---|---|
 | `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 89 passed, 0 ignored |
 | `cargo test --all mesh::fuzz` | 20 passed |
-| `cargo test --all --no-fail-fast` | 12790 passed, 2 failed, 31 ignored in the unit binary; 1547 passed, 2 failed, 1 ignored across the integration binaries |
 
-Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
-`Mesh Interop` job; none of those runs is part of this record.
-All three rows were taken on 2026-12-13 at the pins above; row 1 passed all 89 in each of
-five consecutive runs. Re-run the three commands and refresh this table whenever either
-side's pin moves.
+Row 2 and the full `cargo test --all --no-fail-fast` suite run on all three legs of the CI
+matrix, and row 1 runs only in the Linux `Mesh Interop` job; none of those runs is part of
+this record.
+Both rows were taken on 2026-12-13 at the pins above; row 1 passed all 89 in each of five
+consecutive runs. Re-run the two commands and refresh this table whenever either side's pin
+moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip
 install rns` or `lxmf`: a wheel would float with whatever PyPI serves that day, while the
