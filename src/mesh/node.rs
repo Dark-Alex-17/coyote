@@ -774,6 +774,24 @@ struct InstanceQuestions {
     pending: Vec<PendingRecord>,
 }
 
+/// The stores a fork rebind took off the runtime, kept so a re-key that fails can
+/// put the original's back.
+struct Displaced {
+    grants: Arc<GrantStore>,
+    sent_threads: Arc<SentThreads>,
+    envoy_memory: Option<Arc<EnvoySessions>>,
+}
+
+impl Displaced {
+    /// Puts the stores back in the order they were rebound: grants, sent threads, envoy
+    /// memory.
+    fn restore(self, runtime: &MeshRuntime) {
+        runtime.serving().restore_grants(self.grants);
+        runtime.restore_sent_threads(self.sent_threads);
+        runtime.restore_envoy_memory(self.envoy_memory);
+    }
+}
+
 impl InstanceScope {
     fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
@@ -827,6 +845,50 @@ impl InstanceScope {
             store,
             inbound,
             pending,
+        }
+    }
+
+    /// Serves the runtime's file shares from this instance's grant store, handing back
+    /// the store it displaces.
+    fn rebind_grants(&self, runtime: &MeshRuntime, now: SystemTime) -> Result<Arc<GrantStore>> {
+        runtime
+            .serving()
+            .rebind_grants(&self.instance_id, now)
+            .context(
+                "The fork's grant store could not be opened, so the session still serves the original instance",
+            )
+    }
+
+    /// Records the runtime's threads into this instance's sent-threads list. A list
+    /// that cannot be opened puts `grants`, the store `rebind_grants` displaced, back
+    /// before the error is returned.
+    fn rebind_sent_threads(
+        &self,
+        runtime: &MeshRuntime,
+        grants: Arc<GrantStore>,
+    ) -> Result<(Arc<GrantStore>, Arc<SentThreads>)> {
+        match runtime.rebind_sent_threads(&self.instance_id) {
+            Ok(sent_threads) => Ok((grants, sent_threads)),
+            Err(err) => {
+                runtime.serving().restore_grants(grants);
+                Err(err.context(
+                    "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
+                ))
+            }
+        }
+    }
+
+    /// Remembers the runtime's envoy conversations into this instance's memory, the
+    /// last rebind, which cannot fail.
+    fn rebind_envoy_memory(
+        &self,
+        runtime: &MeshRuntime,
+        (grants, sent_threads): (Arc<GrantStore>, Arc<SentThreads>),
+    ) -> Displaced {
+        Displaced {
+            grants,
+            sent_threads,
+            envoy_memory: runtime.rebind_envoy_memory(&self.instance_id),
         }
     }
 
@@ -6649,13 +6711,14 @@ impl MeshSlot {
         // the carries share one reading of the clock so no row can cross `PENDING_TTL`
         // between them and be neither pruned nor carried.
         self.sweep_expired_pending(now);
-        let fork_store = PendingStore::new(runtime.cache_dir(), &rekey.fork_instance_id);
-        let pending = reopen_pending(&fork_store);
-        self.correlations.adopt(fork_store, pending);
-        let fork_inbound = Arc::new(InboundStore::new(
-            runtime.cache_dir(),
-            &rekey.fork_instance_id,
-        ));
+        let fork = InstanceScope::new(runtime.cache_dir(), &rekey.fork_instance_id);
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = fork.open_questions();
+        self.correlations.adopt(store, pending);
+        let fork_inbound = Arc::new(inbound);
         let current_inbound = self.inbound.lock().clone();
         let carry = || {
             let Some(current) = &current_inbound else {
@@ -6674,48 +6737,28 @@ impl MeshSlot {
         // A record filed into the old store between the first carry and the swap would
         // otherwise be lost; adoption is by id, so repeating it is harmless.
         carry();
-        let grants_rebound = runtime
-            .serving()
-            .rebind_grants(&rekey.fork_instance_id, SystemTime::now())
-            .context(
-                "The fork's grant store could not be opened, so the session still serves the original instance",
-            );
-        let rebound = grants_rebound.and_then(|displaced_grants| {
-            match runtime.rebind_sent_threads(&rekey.fork_instance_id) {
-                Ok(displaced_threads) => Ok((displaced_grants, displaced_threads)),
-                Err(err) => {
-                    runtime.serving().restore_grants(displaced_grants);
-                    Err(err.context(
-                        "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
-                    ))
-                }
-            }
-        });
+        let rebound = fork
+            .rebind_grants(&runtime, SystemTime::now())
+            .and_then(|grants| fork.rebind_sent_threads(&runtime, grants));
         let (rekeyed, displaced) = match rebound {
-            Ok((displaced_grants, displaced_threads)) => {
-                let displaced_envoy_memory = runtime.rebind_envoy_memory(&rekey.fork_instance_id);
-                let rekeyed = runtime.rekey(rekey).await;
-                (
-                    rekeyed,
-                    Some((displaced_grants, displaced_threads, displaced_envoy_memory)),
-                )
+            Ok(rebound) => {
+                let displaced = fork.rebind_envoy_memory(&runtime, rebound);
+                (runtime.rekey(rekey).await, Some(displaced))
             }
             Err(err) => (Err(err), None),
         };
         if rekeyed.is_err() {
-            let instance_id = runtime.current_instance_id();
-            let original = PendingStore::new(runtime.cache_dir(), &instance_id);
-            let pending = reopen_pending(&original);
-            self.correlations.adopt(original, pending);
-            *self.inbound.lock() = Some(Arc::new(InboundStore::new(
-                runtime.cache_dir(),
-                &instance_id,
-            )));
+            let InstanceQuestions {
+                store,
+                inbound,
+                pending,
+            } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
+                .open_questions();
+            self.correlations.adopt(store, pending);
+            *self.inbound.lock() = Some(Arc::new(inbound));
             // The original's stores were never closed, so putting them back cannot fail.
-            if let Some((original_grants, original_threads, original_envoy_memory)) = displaced {
-                runtime.serving().restore_grants(original_grants);
-                runtime.restore_sent_threads(original_threads);
-                runtime.restore_envoy_memory(original_envoy_memory);
+            if let Some(displaced) = displaced {
+                displaced.restore(&runtime);
             }
         } else {
             // Only a re-key that took hands the node to the fork; after a failed one the
