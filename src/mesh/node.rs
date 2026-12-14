@@ -68,7 +68,7 @@ use crate::mesh::pending::{
     InboundStore, OtherSessionAsk, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
     PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
 };
-use crate::mesh::people::{Namer, People, Who, YOU, hash_after};
+use crate::mesh::people::{Namer, Who, hash_after};
 use crate::mesh::periodic::{FirstTick, run_periodic, spawn_periodic};
 use crate::mesh::propagation::{
     self, OutboundMessage, PropagationError, PropagationNode, PropagationNodeError,
@@ -90,6 +90,7 @@ use crate::mesh::request::{
 };
 use crate::mesh::routes::{Affected, LanId, LinkTry, RNSD_LAN, RouteBook, Routes};
 use crate::mesh::sent_threads::SentThreads;
+use crate::mesh::session_directory::SessionDirectory;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::tcp_client_state::TcpClientState;
@@ -1604,40 +1605,14 @@ impl MeshRuntime {
         }
     }
 
-    /// What every human-facing line names peers from: the people section judged against
-    /// your running sessions' names, your identity and your sessions on this config dir
-    /// (the running ones over the gone ones the registry still keeps).
+    /// What every human-facing line names peers from; see `SessionDirectory::namer`.
     pub(crate) fn namer(&self) -> Namer {
-        self.namer_from(|trust, running| trust.people(running))
+        SessionDirectory::of(self).namer()
     }
 
-    /// `namer` without the names peers advertised: for a sentence that reaches a model
-    /// outside a fence, such as a peer's refusal, which may only name a peer by your own
-    /// aliases or its hashes.
+    /// `namer` without the names peers advertised; see `SessionDirectory::owner_namer`.
     pub(crate) fn owner_namer(&self) -> Namer {
-        self.namer_from(|trust, running| trust.owner_people(running))
-    }
-
-    fn namer_from(&self, people_of: impl FnOnce(&TrustStore, &[&str]) -> People) -> Namer {
-        let sessions = self.registered_sessions();
-        let running: Vec<&str> = sessions
-            .running
-            .values()
-            .map(|row| row.session.as_str())
-            .collect();
-        let people = people_of(&self.trust(), &running);
-        let mut own: HashMap<String, String> = sessions
-            .gone
-            .iter()
-            .map(|(destination, row)| (destination.clone(), row.session.clone()))
-            .collect();
-        own.extend(
-            sessions
-                .running
-                .iter()
-                .map(|(destination, row)| (destination.clone(), row.session.clone())),
-        );
-        Namer::new(people, Some(&self.fingerprint), own)
+        SessionDirectory::of(self).owner_namer()
     }
 
     /// The identity the session at `destination` belongs to, for display: the one the
@@ -1671,138 +1646,14 @@ impl MeshRuntime {
         self.namer().who(Some(identity), destination)
     }
 
-    /// Every session whose user is proven, as (identity, destination): your own sessions
-    /// on this config dir, the peer rows whose destination re-derives from the identity,
-    /// and the destination records the trust list bound to an identity when it trusted
-    /// them. What `<user>/<session>` picks a session from.
+    /// Every session whose user is proven; see `SessionDirectory::known_sessions`.
     pub(crate) fn known_sessions(&self) -> Vec<(String, String)> {
-        let mut sessions: Vec<(String, String)> = self
-            .registered_sessions()
-            .running
-            .into_keys()
-            .map(|destination| (self.fingerprint.clone(), destination))
-            .collect();
-        sessions.extend(
-            self.listed_peers()
-                .into_iter()
-                .filter(row_derives)
-                .map(|peer| (peer.identity_hash, peer.destination_hash)),
-        );
-        sessions.extend(self.trust().records().into_iter().filter_map(|record| {
-            (record.tier == Tier::Destination)
-                .then_some(record.identity.map(|identity| (identity, record.hash)))
-                .flatten()
-        }));
-        sessions.sort_unstable();
-        sessions.dedup();
-        sessions
+        SessionDirectory::of(self).known_sessions()
     }
 
-    /// Every name the human verbs resolve: your running sessions in destination order,
-    /// then the ended ones the registry keeps whose name nothing else on this list goes
-    /// by, `you`, then each user's and session's addressable name in hash order, the labels
-    /// you gave your own sessions among them. An unnamed session names nothing. A user's
-    /// sessions are the ones `known_sessions` proves, the same set `<user>/<session>` picks
-    /// from, never a row's identity column on its word.
+    /// Every name the human verbs resolve; see `SessionDirectory::address_names`.
     pub(crate) fn address_names(&self) -> Vec<AddressName> {
-        let mut sessions: Vec<(String, String)> = self
-            .own_sessions()
-            .into_iter()
-            .filter(|(_, session)| !session.trim().is_empty())
-            .collect();
-        sessions.sort_unstable();
-        let mut ended: Vec<(String, String)> = self
-            .registered_sessions()
-            .gone
-            .into_iter()
-            .map(|(destination, row)| (destination, row.session))
-            .filter(|(destination, session)| {
-                !session.trim().is_empty()
-                    && !sessions.iter().any(|(running, _)| running == destination)
-            })
-            .collect();
-        ended.sort_unstable();
-        let known = self.known_sessions();
-        // `you` stands for the same sessions `you/<session>` picks from: the ones running
-        // here and every proven session of this identity heard elsewhere.
-        let mut own_destinations: Vec<String> = self.own_sessions().into_keys().collect();
-        own_destinations.extend(
-            known
-                .iter()
-                .filter(|(identity, _)| identity.eq_ignore_ascii_case(&self.fingerprint))
-                .map(|(_, destination)| destination.clone()),
-        );
-        own_destinations.sort_unstable();
-        own_destinations.dedup();
-        let mut names: Vec<AddressName> = sessions
-            .into_iter()
-            .map(|(destination, session)| AddressName {
-                name: session,
-                target: NameTarget::Session {
-                    destination,
-                    identity: self.fingerprint.clone(),
-                },
-            })
-            .collect();
-        names.push(AddressName {
-            name: YOU.to_string(),
-            target: NameTarget::User {
-                identity: self.fingerprint.clone(),
-                sessions: own_destinations,
-            },
-        });
-        let namer = self.namer();
-        let mut people: Vec<(&str, Option<&str>, &str)> = namer
-            .people()
-            .addressable()
-            .filter(|(identity, destination, _)| destination.is_some() || !namer.is_you(identity))
-            .collect();
-        people.sort_unstable_by_key(|(identity, destination, _)| (*identity, *destination));
-        for (identity, destination, name) in people {
-            let target = match destination {
-                Some(destination) if namer.is_you(identity) => NameTarget::Session {
-                    destination: destination.to_string(),
-                    identity: identity.to_string(),
-                },
-                Some(destination) => NameTarget::UserSession {
-                    destination: destination.to_string(),
-                    identity: identity.to_string(),
-                },
-                None => {
-                    let mut sessions: Vec<String> = known
-                        .iter()
-                        .filter(|(at, _)| at.eq_ignore_ascii_case(identity))
-                        .map(|(_, destination)| destination.clone())
-                        .collect();
-                    sessions.sort_unstable();
-                    sessions.dedup();
-                    NameTarget::User {
-                        identity: identity.to_string(),
-                        sessions,
-                    }
-                }
-            };
-            names.push(AddressName {
-                name: name.to_string(),
-                target,
-            });
-        }
-        // An ended session's name stands for it only while no live name reads the same, so
-        // a tombstone never makes a name ambiguous.
-        let live: HashSet<String> = names.iter().map(|name| name.name.to_lowercase()).collect();
-        names.extend(
-            ended
-                .into_iter()
-                .filter(|(_, session)| !live.contains(&session.to_lowercase()))
-                .map(|(destination, session)| AddressName {
-                    name: session,
-                    target: NameTarget::Session {
-                        destination,
-                        identity: self.fingerprint.clone(),
-                    },
-                }),
-        );
-        names
+        SessionDirectory::of(self).address_names()
     }
 
     /// A peer's `NoAccess`, or its silence after the link came up, as every request path
@@ -25224,6 +25075,7 @@ mod tests {
     #[cfg(unix)]
     mod name_addressing_tests {
         use super::*;
+        use crate::mesh::people::YOU;
         use crate::mesh::trust::IdentityStanding;
 
         /// A silence is worded for a line that reaches the model outside a fence, so it
@@ -25691,6 +25543,31 @@ mod tests {
                 expected_namer(format!("{} / {}", short(&carol), short(&quiet)))
             );
             assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// The running sessions, the ended ones, `you` and the namer behind the user
+        /// names all come from one registry read, so they judge the same sessions alive.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn address_names_reads_the_instance_registry_once() {
+            let started = started_runtime("node-address-names-one-read").await;
+            let runtime = started.runtime.clone();
+            let desk = hex_lower(&[0x10; 16]);
+            instances::register(
+                &runtime.cache_dir,
+                "desk-id",
+                InstanceRow::started_now(desk.clone(), "desk".to_string(), None),
+            );
+
+            let before = instances::registry_reads();
+            let names = runtime.address_names();
+            assert_eq!(
+                instances::registry_reads() - before,
+                1,
+                "address_names must read the registry exactly once: {names:?}"
+            );
+            assert!(names.iter().any(|name| name.name == "desk"), "{names:?}");
+            runtime.shutdown().await.unwrap();
             started.relay_handle.abort();
         }
     }

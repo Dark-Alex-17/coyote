@@ -50,6 +50,7 @@ mod routes;
 // pub(crate): the REPL pins the shared refusal wording in its tests.
 pub(crate) mod schema;
 mod sent_threads;
+mod session_directory;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
 mod tcp_client_state;

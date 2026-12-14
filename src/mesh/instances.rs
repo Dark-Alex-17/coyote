@@ -95,22 +95,36 @@ pub(crate) struct Sessions {
     pub gone: HashMap<String, InstanceRow>,
 }
 
+impl Sessions {
+    /// The name each session runs under, by the destination it serves: a running
+    /// session's over a gone one's.
+    pub(crate) fn names(&self) -> HashMap<String, String> {
+        let mut names: HashMap<String, String> = self
+            .gone
+            .iter()
+            .map(|(destination, row)| (destination.clone(), row.session.clone()))
+            .collect();
+        names.extend(
+            self.running
+                .iter()
+                .map(|(destination, row)| (destination.clone(), row.session.clone())),
+        );
+        names
+    }
+
+    /// The names the running sessions go by, in no particular order.
+    pub(crate) fn running_names(&self) -> Vec<&str> {
+        self.running
+            .values()
+            .map(|row| row.session.as_str())
+            .collect()
+    }
+}
+
 /// The name each of your sessions on this cache dir runs under, by the destination it
 /// serves: a running session's over a gone one's.
 pub(crate) fn session_names(cache_dir: &Path) -> HashMap<String, String> {
-    let sessions = by_destination(cache_dir);
-    let mut names: HashMap<String, String> = sessions
-        .gone
-        .into_iter()
-        .map(|(destination, row)| (destination, row.session))
-        .collect();
-    names.extend(
-        sessions
-            .running
-            .into_iter()
-            .map(|(destination, row)| (destination, row.session)),
-    );
-    names
+    by_destination(cache_dir).names()
 }
 
 /// The rows whose node still runs, by the destination each serves. A tombstone is never
@@ -124,6 +138,8 @@ pub(crate) fn live(cache_dir: &Path) -> HashMap<String, InstanceRow> {
 /// an older Coyote wrote is cache this build replaces, so it reads as empty with a debug
 /// line only.
 pub(crate) fn by_destination(cache_dir: &Path) -> Sessions {
+    #[cfg(test)]
+    REGISTRY_READS.with(|reads| reads.set(reads.get() + 1));
     let path = registry_path(cache_dir);
     match read_judged_rows(&path, SystemTime::now()) {
         Ok(rows) => {
@@ -168,6 +184,20 @@ pub(crate) fn by_destination(cache_dir: &Path) -> Sessions {
             Sessions::default()
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many registry reads `by_destination` has made on this thread, so a test can
+    /// pin how many one caller costs. Counted per thread because tests running beside
+    /// the one counting read registries of their own. The code being counted must
+    /// therefore run on the calling thread, not on a spawned one.
+    static REGISTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn registry_reads() -> usize {
+    REGISTRY_READS.with(std::cell::Cell::get)
 }
 
 /// What the registry says of the session that runs, or ran, an instance.
