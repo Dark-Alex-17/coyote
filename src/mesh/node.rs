@@ -29149,6 +29149,7 @@ mod tests {
 
     /// A fork grants file the store cannot read, so a re-key to `fork_id` fails opening
     /// the fork's grants.
+    #[cfg(unix)]
     fn write_unreadable_fork_grants(cache_dir: &Path, fork_id: &str) {
         let fork_store = GrantStore::new(cache_dir, fork_id);
         std::fs::create_dir_all(fork_store.path().parent().unwrap()).unwrap();
@@ -29157,6 +29158,7 @@ mod tests {
 
     /// A fork sent-threads list at a version this build does not write, so a re-key to
     /// `fork_id` opens the fork's grants and then fails on its threads.
+    #[cfg(unix)]
     fn write_newer_fork_sent_threads(cache_dir: &Path, fork_id: &str) {
         let fork_path = SentThreads::open(cache_dir, fork_id)
             .unwrap()
@@ -29170,10 +29172,12 @@ mod tests {
         .unwrap();
     }
 
+    #[cfg(unix)]
     type WriteRefusingFile = fn(&Path, &str);
 
     /// The two fork files a re-key opens that can refuse it: the grants first, then the
     /// sent-threads list once the grants were rebound.
+    #[cfg(unix)]
     const REFUSING_FORK_FILES: [(&str, WriteRefusingFile); 2] = [
         ("grants", write_unreadable_fork_grants),
         ("sent-threads", write_newer_fork_sent_threads),
