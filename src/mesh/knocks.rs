@@ -2,7 +2,7 @@ use crate::mesh::announce::{MAX_DISPLAY_NAME_BYTES, is_control_or_invisible};
 use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::request::NAME_HASH_LEN;
 use crate::mesh::schema::{Remedy, Store};
-use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
+use crate::mesh::{Rfc3339, canonical_hash, mesh_cache_dir};
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
@@ -45,7 +45,7 @@ fn is_lower_hex(text: &str, len: usize) -> bool {
 pub(crate) struct KnockRecord {
     pub version: u64,
     /// RFC 3339 UTC seconds.
-    pub received_at: String,
+    pub received_at: Rfc3339,
     /// Lower-hex, the identity the knocker proved over the link.
     pub identity_hash: String,
     /// Lower-hex, the knocking instance.
@@ -82,7 +82,11 @@ impl StoreRecord for KnockRecord {
     const SERIALIZE_NOUN: &'static str = "knock";
 
     fn stamp(&self) -> (&'static str, &str) {
-        ("received_at", &self.received_at)
+        ("received_at", self.received_at.raw())
+    }
+
+    fn stamp_time(&self) -> Option<SystemTime> {
+        self.received_at.time()
     }
 
     /// Refuses anything the reader would refuse on the way back, so no caller can write
@@ -94,7 +98,7 @@ impl StoreRecord for KnockRecord {
                 self.version
             );
         }
-        if parse_rfc3339(&self.received_at).is_none() {
+        if self.received_at.time().is_none() {
             bail!("A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.");
         }
         for (field, hash) in [
@@ -268,7 +272,7 @@ impl KnockCache {
         };
         // The reader already refused a `received_at` that does not parse; a timestamp in
         // the future (clock stepped back) reads as just received.
-        parse_rfc3339(&record.received_at).is_some_and(|received_at| {
+        record.received_at.time().is_some_and(|received_at| {
             now.duration_since(received_at).unwrap_or_default() >= retention
         })
     }
@@ -292,7 +296,7 @@ mod tests {
         }
         KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(received_at),
+            received_at: Rfc3339::at(received_at),
             identity_hash: hex_lower(&seed),
             destination_hash: hex_lower(&seed.map(|byte| !byte)),
             name_hash: hex_lower(&seed[..NAME_HASH_LEN]),
@@ -530,7 +534,7 @@ mod tests {
             ..knock("version", t_epoch(1_000))
         };
         let bad_stamp = KnockRecord {
-            received_at: "yesterday".to_string(),
+            received_at: "yesterday".into(),
             ..knock("stamp", t_epoch(1_000))
         };
         let upper_identity = KnockRecord {
@@ -586,7 +590,7 @@ mod tests {
         let err = cache
             .append(
                 KnockRecord {
-                    received_at: "yesterday".to_string(),
+                    received_at: "yesterday".into(),
                     ..knock("late", t_epoch(1_000))
                 },
                 t_epoch(1_000),
@@ -1099,7 +1103,7 @@ mod tests {
         let cache = KnockCache::new(&tmp.path, 1);
         let old = KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(t_epoch(1_000)),
+            received_at: Rfc3339::at(t_epoch(1_000)),
             identity_hash: fake_hash(0x11),
             destination_hash: fake_hash(0x22),
             name_hash: "33".repeat(NAME_HASH_LEN),
@@ -1109,7 +1113,7 @@ mod tests {
         };
         let mid = KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(t_epoch(4_000)),
+            received_at: Rfc3339::at(t_epoch(4_000)),
             identity_hash: fake_hash(0x44),
             destination_hash: fake_hash(0x55),
             name_hash: String::new(),
@@ -1119,7 +1123,7 @@ mod tests {
         };
         let new = KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(t_epoch(4_700)),
+            received_at: Rfc3339::at(t_epoch(4_700)),
             identity_hash: fake_hash(0x66),
             destination_hash: fake_hash(0x77),
             name_hash: "88".repeat(NAME_HASH_LEN),
@@ -1249,7 +1253,7 @@ mod tests {
     fn append_refusals(cache: &KnockCache) -> Vec<String> {
         let mut record = KnockRecord {
             version: KNOCK_RECORD_VERSION + 1,
-            received_at: "yesterday".to_string(),
+            received_at: "yesterday".into(),
             identity_hash: "AB".repeat(16),
             destination_hash: "abc".to_string(),
             name_hash: "a".repeat(NAME_HASH_HEX_LEN - 1),
@@ -1260,7 +1264,7 @@ mod tests {
         let fixes: [fn(&mut KnockRecord); 9] = [
             |_| {},
             |record| record.version = KNOCK_RECORD_VERSION,
-            |record| record.received_at = rfc3339_utc(t_epoch(1_000)),
+            |record| record.received_at = Rfc3339::at(t_epoch(1_000)),
             |record| record.identity_hash = fake_hash(0x11),
             |record| record.destination_hash = fake_hash(0x22),
             |record| record.name_hash = String::new(),

@@ -102,6 +102,7 @@ pub(crate) use propagation_nodes::{
 };
 pub(crate) use protocol::MESH_PROTOCOL_VERSION;
 pub(crate) use request::{RequestOptions, redact_hashes, short};
+pub(crate) use rfc3339::Rfc3339;
 pub(crate) use routes::with_progress;
 
 use crate::config::sanitize_display_text;

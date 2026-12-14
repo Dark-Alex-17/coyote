@@ -70,9 +70,9 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
 use crate::mesh::{
-    AddressName, MeshPaths, MeshRuntime, MeshSlot, NameTarget, PeerRecord, age_text,
-    canonical_hash, capped_peer_text, display_text, parse_rfc3339, peer_session_name,
-    redact_hashes, rfc3339_utc, short,
+    AddressName, MeshPaths, MeshRuntime, MeshSlot, NameTarget, PeerRecord, Rfc3339, age_text,
+    canonical_hash, capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc,
+    short,
 };
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
@@ -791,7 +791,9 @@ impl Sighting<'_> {
                 label.or_else(|| cut(knock.display_name.as_deref())),
                 Some((
                     knock.hops,
-                    parse_rfc3339(&knock.received_at)
+                    knock
+                        .received_at
+                        .time()
                         .map(|then| age_text(now, then))
                         .unwrap_or_else(|| "unknown".to_string()),
                 )),
@@ -8721,11 +8723,12 @@ impl RequestContext {
         id: &str,
         destination: &str,
         identity: &str,
-        stamp: &str,
+        stamp: &Rfc3339,
         question: &str,
     ) -> String {
         let name = self.app.mesh.who(identity, destination);
-        let age = parse_rfc3339(stamp)
+        let age = stamp
+            .time()
             .map(|then| age_text(now, then))
             .unwrap_or_default();
         let question = capped_peer_text(question, ANSWER_COMPLETION_QUESTION_CHARS)
@@ -8799,7 +8802,9 @@ impl RequestContext {
             .into_iter()
             .filter(|record| record.kind == InboundKind::Access)
             .map(|record| {
-                let age = parse_rfc3339(&record.received_at)
+                let age = record
+                    .received_at
+                    .time()
                     .map(|then| age_text(now, then))
                     .unwrap_or_default();
                 let description = format!(
@@ -29116,13 +29121,13 @@ mod tests {
     #[serial]
     async fn mesh_tool_handlers_run_against_an_installed_node() {
         use crate::function::mesh::{PEER_TEXT_IS_DATA, handle_mesh_tool};
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
             PendingState,
         };
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::PeerSighting;
         use crate::utils::untrusted_content::wrap_short;
 
@@ -29190,8 +29195,8 @@ mod tests {
                 peer_identity: b_identity.clone(),
                 thread: "q1".into(),
                 question: "what now?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -44860,9 +44865,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_info_reads_the_peer_table_and_the_knock_cache_in_one_row_shape() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::{KNOCK_RECORD_VERSION, KnockRecord};
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
 
@@ -44994,7 +44999,7 @@ mod tests {
         // reads the same however long the assertions take. The bare one knocked four
         // times over the minutes before, newest appended last, so its one row must carry
         // the newest knock's age.
-        let knocked_at = |minutes: u64| rfc3339_utc(now - Duration::from_secs(minutes * 60));
+        let knocked_at = |minutes: u64| Rfc3339::at(now - Duration::from_secs(minutes * 60));
         let received_at = knocked_at(5);
         let long_intro = "x".repeat(crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS);
         let kim = hex_lower(&[0xdd; 16]);
@@ -45196,9 +45201,9 @@ mod tests {
         tag: &str,
         adjust: impl FnOnce(&mut MeshConfig),
     ) -> MeshCompletionFixture {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting, started_runtime_with};
         use crate::mesh::trust::TrustOptions;
 
@@ -45237,7 +45242,7 @@ mod tests {
         // Knocked minutes apart, oldest appended first, so "newest first" is a real order.
         // Kim's knock derives like a real one, so `trust` can prove it as the completion
         // promises; the other two are refused for reasons the hashes do not reach.
-        let knocked_at = |minutes: u64| rfc3339_utc(now - Duration::from_secs(minutes * 60));
+        let knocked_at = |minutes: u64| Rfc3339::at(now - Duration::from_secs(minutes * 60));
         let kim = derived_sighting(&format!("{tag}-kim"), Some("Kim"));
         let provable_knock = KnockRecord {
             version: KNOCK_RECORD_VERSION,
@@ -45356,8 +45361,8 @@ mod tests {
         fixture: &MeshCompletionFixture,
         tag: &str,
     ) -> String {
+        use crate::mesh::Rfc3339;
         use crate::mesh::knocks::{KNOCK_RECORD_VERSION, KnockRecord};
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::derived_sighting;
 
         let now = SystemTime::now();
@@ -45378,7 +45383,7 @@ mod tests {
             .append(
                 KnockRecord {
                     version: KNOCK_RECORD_VERSION,
-                    received_at: rfc3339_utc(now - Duration::from_secs(2 * 60)),
+                    received_at: Rfc3339::at(now - Duration::from_secs(2 * 60)),
                     identity_hash: identity,
                     destination_hash: destination.clone(),
                     name_hash: gus_name_hash,
@@ -46549,9 +46554,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_trust_offers_a_destination_with_four_cached_knocks_once() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-four-knocks").await;
@@ -46569,7 +46574,7 @@ mod tests {
                 .append(
                     KnockRecord {
                         version: KNOCK_RECORD_VERSION,
-                        received_at: rfc3339_utc(now - Duration::from_secs(minutes * 60)),
+                        received_at: Rfc3339::at(now - Duration::from_secs(minutes * 60)),
                         identity_hash: identity.clone(),
                         destination_hash: destination.clone(),
                         name_hash: hex_lower(&[0xf3; 10]),
@@ -46619,9 +46624,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_trust_drops_a_knocker_whose_newest_knock_lacks_its_name_hash() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-newest-knock").await;
@@ -46641,7 +46646,7 @@ mod tests {
                 .append(
                     KnockRecord {
                         version: KNOCK_RECORD_VERSION,
-                        received_at: rfc3339_utc(now - Duration::from_secs(minutes * 60)),
+                        received_at: Rfc3339::at(now - Duration::from_secs(minutes * 60)),
                         identity_hash: identity.clone(),
                         destination_hash: destination.clone(),
                         name_hash,
@@ -46960,12 +46965,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_offers_heard_peers_and_open_questions_from_the_cache() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
             PENDING_RECORD_VERSION, PendingRecord, PendingState,
         };
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
 
@@ -47065,8 +47070,8 @@ mod tests {
                 peer_identity: hex_lower(&[0xab; 16]),
                 thread: "q1".to_string(),
                 question: "what now?".to_string(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -47085,7 +47090,7 @@ mod tests {
                     thread: "p1".to_string(),
                     question: "may I read the plan?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47154,7 +47159,7 @@ mod tests {
                     thread: "p3".to_string(),
                     question: long.to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47191,7 +47196,7 @@ mod tests {
                     thread: "p2".to_string(),
                     question: "line one\nline two\x1b[31m\x07 tail".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47231,7 +47236,7 @@ mod tests {
                     thread: "acc-1".to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".to_string()],
                     reason: String::new(),
@@ -47310,11 +47315,11 @@ mod tests {
     #[test]
     #[serial]
     fn mesh_completion_judges_expiry_and_age_by_the_callers_clock() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_TTL,
         };
-        use crate::mesh::rfc3339_utc;
         use std::time::Duration;
 
         let _guard = HelperConfigDirGuard::new();
@@ -47339,7 +47344,7 @@ mod tests {
                             String::new()
                         },
                         envoy_question: String::new(),
-                        received_at: rfc3339_utc(received_at),
+                        received_at: Rfc3339::at(received_at),
                         kind,
                         paths: if kind == InboundKind::Access {
                             vec!["src/x.rs".to_string()]
@@ -48396,9 +48401,9 @@ mod tests {
         reason: &str,
         now: SystemTime,
     ) {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::INBOUND_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         ctx.app
             .mesh
@@ -48413,7 +48418,7 @@ mod tests {
                     thread: id.to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind,
                     paths: paths.iter().map(|path| (*path).to_string()).collect(),
                     reason: reason.to_string(),

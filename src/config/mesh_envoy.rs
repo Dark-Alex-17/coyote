@@ -38,8 +38,8 @@ use crate::mesh::pending::{
     PENDING_QUESTION_MAX_CHARS,
 };
 use crate::mesh::{
-    age_text, canonical_hash, capped_peer_text, display_text, redact_hashes, refusal_reply,
-    rfc3339_utc, short,
+    Rfc3339, age_text, canonical_hash, capped_peer_text, display_text, redact_hashes,
+    refusal_reply, short,
 };
 use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
 use crate::utils::{AbortSignal, create_abort_signal};
@@ -992,7 +992,7 @@ impl EnvoyRunner {
                 .unwrap_or_default(),
             envoy_question: display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS)
                 .unwrap_or_default(),
-            received_at: rfc3339_utc(now),
+            received_at: Rfc3339::at(now),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -4298,7 +4298,7 @@ mod tests {
             thread: id.to_string(),
             question: "an earlier question".to_string(),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(SystemTime::now()),
+            received_at: Rfc3339::at(SystemTime::now()),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -4379,7 +4379,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..other_peer_record("msg-x")
                 },
                 then,
@@ -9906,8 +9906,8 @@ mod tests {
                 peer_identity: identity_a,
                 thread: "q-1".into(),
                 question: "how far along?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -10021,8 +10021,8 @@ mod tests {
                 peer_identity: identity_a,
                 thread: "q-2".into(),
                 question: "any news?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,

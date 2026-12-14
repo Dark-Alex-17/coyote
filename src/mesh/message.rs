@@ -10246,11 +10246,11 @@ mod tests {
     /// asked of and one nobody owns.
     #[test]
     fn only_a_reply_another_session_owns_is_left_on_the_node() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::access::{access_message, validate_access};
         use crate::mesh::pending::{
             CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore,
         };
-        use crate::mesh::rfc3339_utc;
 
         let tmp = TempDir::new("message-hold-replies");
         let signer = hash_of("s");
@@ -10265,8 +10265,8 @@ mod tests {
                         peer_identity: signer.clone(),
                         thread: format!("t-{id}"),
                         question: "what time is it".to_string(),
-                        sent_at: rfc3339_utc(now),
-                        timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                        sent_at: Rfc3339::at(now),
+                        timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,

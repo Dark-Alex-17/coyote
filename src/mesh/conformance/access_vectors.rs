@@ -40,7 +40,7 @@ use crate::mesh::test_support::{
     AdmittedRequest, Delivery, Handler, InboundMessage, InboundSink, NAME_HASH_LEN, OriginName,
     PathHash, RefusalCode, Reply, RequestId, TempDir, TrustList, snapshot_fixture,
 };
-use crate::mesh::{destination_address, hex_lower, rfc3339_utc};
+use crate::mesh::{Rfc3339, destination_address, hex_lower};
 
 use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
@@ -467,7 +467,7 @@ impl BareSlot {
                     thread: id.to_string(),
                     question: "may I?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(SystemTime::now()),
+                    received_at: Rfc3339::at(SystemTime::now()),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -1418,8 +1418,8 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             peer_identity: identity(),
             thread: SENT_ID.to_string(),
             question: "access to src/x.rs".to_string(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + Duration::from_secs(60)),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + Duration::from_secs(60)),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,

@@ -2115,7 +2115,6 @@ async fn process_bodies(
 mod tests {
     use super::*;
     use crate::mesh::access::{AccessRouting, AccessSurface, access_message, validate_access};
-    use crate::mesh::destination_address;
     use crate::mesh::events::MeshHooks;
     use crate::mesh::knock::{
         KnockGate, KnockIntro, KnockRouting, KnockSurface, RecordingSurface, knock_message,
@@ -2134,6 +2133,7 @@ mod tests {
     use crate::mesh::test_support::{
         TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch, warning_naming,
     };
+    use crate::mesh::{Rfc3339, destination_address};
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -6502,8 +6502,8 @@ mod tests {
                     peer_identity: identity_hex(&b_id),
                     thread: "t-a".to_string(),
                     question: "what time is it".to_string(),
-                    sent_at: rfc3339_utc(now),
-                    timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                    sent_at: Rfc3339::at(now),
+                    timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,

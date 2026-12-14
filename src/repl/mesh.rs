@@ -57,7 +57,7 @@ use crate::mesh::{
     InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
     MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
     PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord,
-    ReadEffort, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
+    ReadEffort, Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
     human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
     rfc3339_utc, session_tail, short, span_text,
@@ -2710,7 +2710,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let mut lines: Vec<NoticeText> = questions
         .iter()
         .map(|record| {
-            let asked = match parse_rfc3339(&record.received_at) {
+            let asked = match record.received_at.time() {
                 Some(when) => age_text(now, when),
                 None => PENDING_UNKNOWN_AGE.to_string(),
             };
@@ -14491,7 +14491,9 @@ fn render_knocks(
     } else {
         let mut table = mesh_table(&KNOCKS_TABLE_HEADER);
         for knock in records {
-            let age = parse_rfc3339(&knock.received_at)
+            let age = knock
+                .received_at
+                .time()
                 .map(|then| age_text(now, then))
                 .unwrap_or_else(|| "unknown".to_string());
             table.add_row([
@@ -14825,7 +14827,9 @@ fn render_peer_detail(
                     format!("trust: {trust} (seen only in its request to be trusted)").into(),
                 );
             }
-            let age = parse_rfc3339(&knock.received_at)
+            let age = knock
+                .received_at
+                .time()
                 .map(|then| age_text(now, then))
                 .unwrap_or_else(|| "unknown".to_string());
             lines.push(
@@ -15154,7 +15158,7 @@ impl QuestionRow {
             name,
             destination: record.peer_destination.clone(),
             when_label: SENT_LABEL,
-            when: parse_rfc3339(&record.sent_at),
+            when: record.sent_at.time(),
             id: record.id.clone(),
             body: record.question.clone(),
             envoy_question: String::new(),
@@ -15172,7 +15176,7 @@ impl QuestionRow {
             name,
             destination: record.peer_destination.clone(),
             when_label: ASKED_LABEL,
-            when: parse_rfc3339(&record.received_at),
+            when: record.received_at.time(),
             id: record.id.clone(),
             body: record.question.clone(),
             envoy_question: record.envoy_question.clone(),
@@ -15190,7 +15194,7 @@ impl QuestionRow {
             name,
             destination: record.peer_destination.clone(),
             when_label: ASKED_LABEL,
-            when: parse_rfc3339(&record.received_at),
+            when: record.received_at.time(),
             id: record.id.clone(),
             body: String::new(),
             envoy_question: String::new(),
@@ -15216,8 +15220,9 @@ pub(crate) const SENT_LABEL: &str = "sent";
 /// What is left of `PENDING_TTL` for a record that arrived at `received_at`, zero once
 /// it has run out; `None` for a stamp that does not parse or that sits within
 /// `PENDING_TTL` of the platform's latest representable time.
-fn time_left(received_at: &str, now: SystemTime) -> Option<Duration> {
-    parse_rfc3339(received_at)
+fn time_left(received_at: &Rfc3339, now: SystemTime) -> Option<Duration> {
+    received_at
+        .time()
         .and_then(|arrived| arrived.checked_add(PENDING_TTL))
         .map(|end| end.duration_since(now).unwrap_or_default())
 }
@@ -16269,8 +16274,8 @@ mod tests {
                 peer_identity: DEST.to_string(),
                 thread: ID.to_string(),
                 question: "still there?".to_string(),
-                sent_at: rfc3339_utc(now - Duration::from_secs(2 * 86_400)),
-                timeout_at: rfc3339_utc(now),
+                sent_at: Rfc3339::at(now - Duration::from_secs(2 * 86_400)),
+                timeout_at: Rfc3339::at(now),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -16414,7 +16419,7 @@ mod tests {
     fn knock(name: Option<&str>, intro: Option<&str>, received_at: &str) -> KnockRecord {
         KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: received_at.to_string(),
+            received_at: received_at.into(),
             identity_hash: "ef".repeat(16),
             destination_hash: "12".repeat(16),
             name_hash: String::new(),
@@ -20341,8 +20346,8 @@ mod tests {
                 peer_identity: "cd".repeat(16),
                 thread: id.to_string(),
                 question: "what now?".to_string(),
-                sent_at: "2026-09-21T14:13:20Z".to_string(),
-                timeout_at: "2026-09-21T14:23:20Z".to_string(),
+                sent_at: "2026-09-21T14:13:20Z".into(),
+                timeout_at: "2026-09-21T14:23:20Z".into(),
                 state,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -20360,7 +20365,7 @@ mod tests {
             thread: id.to_string(),
             question: "may I read the plan?".to_string(),
             envoy_question: envoy_question.to_string(),
-            received_at: "2026-09-21T14:13:20Z".to_string(),
+            received_at: "2026-09-21T14:13:20Z".into(),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -20538,7 +20543,7 @@ mod tests {
         let now = pending_now();
         let day = Duration::from_secs(86_400);
         let mut record = inbound("p1", "");
-        record.received_at = rfc3339_utc(now - day);
+        record.received_at = Rfc3339::at(now - day);
         let row = QuestionRow::inbound(&record, "alice".to_string(), now);
         assert_eq!(row.expires_in, Some(PENDING_TTL - day));
         assert_eq!(
@@ -20547,7 +20552,7 @@ mod tests {
         );
 
         let mut access = access_record("acc-1");
-        access.received_at = rfc3339_utc(now - day);
+        access.received_at = Rfc3339::at(now - day);
         let row = QuestionRow::access(&access, "carol".to_string(), now);
         assert_eq!(
             question_header(&row, now).plain(),
@@ -20555,7 +20560,7 @@ mod tests {
         );
 
         for past in [PENDING_TTL, PENDING_TTL + day] {
-            record.received_at = rfc3339_utc(now - past);
+            record.received_at = Rfc3339::at(now - past);
             let row = QuestionRow::inbound(&record, "alice".to_string(), now);
             assert_eq!(row.expires_in, Some(Duration::ZERO), "{past:?}");
             assert!(
@@ -20566,7 +20571,7 @@ mod tests {
             );
         }
 
-        record.received_at = "not a stamp".to_string();
+        record.received_at = "not a stamp".into();
         let row = QuestionRow::inbound(&record, "alice".to_string(), now);
         assert_eq!(row.expires_in, None);
         assert!(question_header(&row, now).plain().ends_with(" . id p1"));
@@ -26567,7 +26572,7 @@ mod tests {
                                     thread: "q-1".to_string(),
                                     question: "Which branch?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -26853,8 +26858,8 @@ mod tests {
                                 peer_identity: hex_lower(&[0x6f; 16]),
                                 thread: "q-temp-0001".to_string(),
                                 question: "Which branch?".to_string(),
-                                sent_at: rfc3339_utc(now),
-                                timeout_at: rfc3339_utc(now + Duration::from_secs(30)),
+                                sent_at: Rfc3339::at(now),
+                                timeout_at: Rfc3339::at(now + Duration::from_secs(30)),
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
@@ -27001,8 +27006,8 @@ mod tests {
                             peer_identity: hex_lower(&[0x6f; 16]),
                             thread: id.to_string(),
                             question: format!("Question {id}?"),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + Duration::from_secs(30)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + Duration::from_secs(30)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -27167,7 +27172,7 @@ mod tests {
                                             thread: id.to_string(),
                                             question: "Which branch?".to_string(),
                                             envoy_question: String::new(),
-                                            received_at: rfc3339_utc(now),
+                                            received_at: Rfc3339::at(now),
                                             kind: InboundKind::Question,
                                             paths: Vec::new(),
                                             reason: String::new(),
@@ -31294,7 +31299,6 @@ mod tests {
                 use crate::mesh::pending::{
                     INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
                 };
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer");
                 let _capture = capture::install();
@@ -31316,8 +31320,8 @@ mod tests {
                             peer_identity: "cd".repeat(16),
                             thread: "q1".to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -31338,7 +31342,7 @@ mod tests {
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -31415,7 +31419,6 @@ mod tests {
             #[serial]
             fn a_follow_up_says_sending_your_follow_up_not_your_answer() {
                 use crate::mesh::pending::PENDING_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-follow-up-notice");
                 let _capture = capture::install();
@@ -31436,8 +31439,8 @@ mod tests {
                             peer_identity: asked_identity.clone(),
                             thread: "q1".to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -31484,7 +31487,6 @@ mod tests {
             #[serial]
             fn grant_and_refuse_name_the_session_by_the_user_the_request_was_filed_under() {
                 use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundRecord};
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-grant-refuse-names");
                 let _capture = capture::install();
@@ -31518,7 +31520,7 @@ mod tests {
                                     thread: id.to_string(),
                                     question: String::new(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
@@ -31560,7 +31562,6 @@ mod tests {
                 use crate::mesh::pending::{
                     INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
                 };
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-block");
                 let _capture = capture::install();
@@ -31581,8 +31582,8 @@ mod tests {
                             peer_identity: "cd".repeat(16),
                             thread: "q1".to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -31601,7 +31602,7 @@ mod tests {
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -31758,7 +31759,6 @@ mod tests {
                 use crate::mesh::pending::{
                     INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
                 };
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-empty-quoted");
                 let _capture = capture::install();
@@ -31779,8 +31779,8 @@ mod tests {
                             peer_identity: "cd".repeat(16),
                             thread: "q1".to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -31799,7 +31799,7 @@ mod tests {
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -31945,7 +31945,6 @@ mod tests {
             #[serial]
             fn answer_refuses_an_access_id_and_pending_lists_it_without_paths() {
                 use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind};
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-access");
                 let _capture = capture::install();
@@ -31970,7 +31969,7 @@ mod tests {
                                 thread: "acc-1".to_string(),
                                 question: String::new(),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 kind: InboundKind::Access,
                                 paths: vec![
                                     "secret/probe-leak-plan.md".to_string(),
@@ -32071,7 +32070,7 @@ mod tests {
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -33080,7 +33079,6 @@ mod tests {
             fn info_on_a_knock_only_destination_renders_the_knock() {
                 use crate::mesh::hex_lower;
                 use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-info-knock-only");
                 let _capture = capture::install();
@@ -33105,7 +33103,7 @@ mod tests {
                             .append(
                                 KnockRecord {
                                     version: KNOCK_RECORD_VERSION,
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     identity_hash: identity,
                                     destination_hash: destination.clone(),
                                     name_hash: String::new(),
@@ -33158,7 +33156,6 @@ mod tests {
                 use crate::config::mesh_config::DEFAULT_KNOCK_RETENTION_HOURS;
                 use crate::mesh::hex_lower;
                 use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-requests-expired-knock");
                 let _capture = capture::install();
@@ -33184,7 +33181,7 @@ mod tests {
                             .append(
                                 KnockRecord {
                                     version: KNOCK_RECORD_VERSION,
-                                    received_at: rfc3339_utc(at),
+                                    received_at: Rfc3339::at(at),
                                     identity_hash: identity,
                                     destination_hash: destination.clone(),
                                     name_hash: String::new(),
@@ -34739,7 +34736,6 @@ mod tests {
             #[serial]
             fn trust_accepts_a_destination_that_only_knocked() {
                 use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-trust-knock-only");
                 let _capture = capture::install();
@@ -34758,7 +34754,7 @@ mod tests {
                         .append(
                             KnockRecord {
                                 version: KNOCK_RECORD_VERSION,
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 identity_hash: id.clone(),
                                 destination_hash: dest.clone(),
                                 name_hash,
@@ -36354,8 +36350,8 @@ mod tests {
                                 peer_identity: id.clone(),
                                 thread: request.to_string(),
                                 question: "access: docs/p.md".to_string(),
-                                sent_at: rfc3339_utc(now),
-                                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                                sent_at: Rfc3339::at(now),
+                                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
@@ -36619,7 +36615,7 @@ mod tests {
                             .append(
                                 KnockRecord {
                                     version: KNOCK_RECORD_VERSION,
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     identity_hash: id.to_string(),
                                     destination_hash: dest.to_string(),
                                     name_hash,
@@ -36979,7 +36975,6 @@ mod tests {
             #[serial]
             fn trust_user_by_a_session_known_only_from_a_knock_leaves_the_knocks_user_alone() {
                 use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-trust-user-by-knock");
                 let _capture = capture::install();
@@ -36998,7 +36993,7 @@ mod tests {
                         .append(
                             KnockRecord {
                                 version: KNOCK_RECORD_VERSION,
-                                received_at: rfc3339_utc(now),
+                                received_at: Rfc3339::at(now),
                                 identity_hash: id.clone(),
                                 destination_hash: dest.clone(),
                                 name_hash,
@@ -40355,7 +40350,6 @@ mod tests {
             #[serial]
             fn trust_refuses_a_knock_without_proof_through_the_repl() {
                 use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                use crate::mesh::rfc3339_utc;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-trust-knock-proof");
                 let _capture = capture::install();
@@ -40380,7 +40374,7 @@ mod tests {
                             .append(
                                 KnockRecord {
                                     version: KNOCK_RECORD_VERSION,
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     identity_hash: id.clone(),
                                     destination_hash: dest.clone(),
                                     name_hash,
@@ -41243,8 +41237,8 @@ mod tests {
                             peer_identity: stub.identity_hex(),
                             thread: "q".repeat(32),
                             question: "still there?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -41778,8 +41772,8 @@ mod tests {
                             peer_identity: stub.identity_hex(),
                             thread: "q".repeat(32),
                             question: "still there?".to_string(),
-                            sent_at: rfc3339_utc(asked),
-                            timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(asked),
+                            timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -43260,7 +43254,6 @@ mod tests {
                 #[serial]
                 fn a_filed_own_row_or_knock_does_not_take_a_verb_typed_with_the_own_hash_on() {
                     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-                    use crate::mesh::rfc3339_utc;
 
                     let _guard = TestConfigDirGuard::new("repl-mesh-own-row");
                     let _capture = capture::install();
@@ -43280,7 +43273,7 @@ mod tests {
                             .append(
                                 KnockRecord {
                                     version: KNOCK_RECORD_VERSION,
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     identity_hash: sighting.identity_hash.clone(),
                                     destination_hash: own.clone(),
                                     name_hash: sighting.name_hash.clone(),
@@ -43852,8 +43845,6 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_knocks_surfaces_a_pre_scope_knock_line_by_file_and_line() {
-                use crate::mesh::rfc3339_utc;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-knocks-pre-scope");
                 let _capture = capture::install();
                 run_async(async {
@@ -43864,7 +43855,7 @@ mod tests {
                     let (dest, id, name_hash) = announced_peer();
                     let mut old = serde_json::to_value(KnockRecord {
                         version: 1,
-                        received_at: rfc3339_utc(SystemTime::now()),
+                        received_at: Rfc3339::at(SystemTime::now()),
                         identity_hash: id,
                         destination_hash: dest,
                         name_hash,
@@ -44685,7 +44676,7 @@ mod tests {
                                 thread: id.to_string(),
                                 question: question.to_string(),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(received_at),
+                                received_at: Rfc3339::at(received_at),
                                 kind,
                                 paths: paths.iter().map(|path| path.to_string()).collect(),
                                 reason: reason.to_string(),
@@ -54107,7 +54098,7 @@ mod tests {
                                     thread: "a-1".to_string(),
                                     question: String::new(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
@@ -54536,8 +54527,8 @@ mod tests {
                             peer_identity: fx.stub.identity_hex(),
                             thread: thread.to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -54787,8 +54778,8 @@ mod tests {
                         peer_identity: "fd".repeat(16),
                         thread: SECOND.to_string(),
                         question: "still there?".to_string(),
-                        sent_at: rfc3339_utc(now),
-                        timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                        sent_at: Rfc3339::at(now),
+                        timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
@@ -54832,8 +54823,8 @@ mod tests {
                             peer_identity: fx.stub.identity_hex(),
                             thread: id.to_string(),
                             question: "what now?".to_string(),
-                            sent_at: rfc3339_utc(now),
-                            timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                            sent_at: Rfc3339::at(now),
+                            timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
@@ -55297,7 +55288,7 @@ mod tests {
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -55372,7 +55363,7 @@ mod tests {
                                 thread: id.to_string(),
                                 question: "x".repeat(PENDING_QUESTION_MAX_CHARS + 1),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(SystemTime::now()),
+                                received_at: Rfc3339::at(SystemTime::now()),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -55467,7 +55458,7 @@ mod tests {
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -55552,7 +55543,7 @@ mod tests {
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -55782,7 +55773,7 @@ mod tests {
                                 InboundKind::Access => String::new(),
                             },
                             envoy_question: String::new(),
-                            received_at: rfc3339_utc(long_ago),
+                            received_at: Rfc3339::at(long_ago),
                             kind,
                             paths: match kind {
                                 InboundKind::Question => Vec::new(),
@@ -55859,7 +55850,7 @@ mod tests {
                                             InboundKind::Access => String::new(),
                                         },
                                         envoy_question: String::new(),
-                                        received_at: rfc3339_utc(long_ago),
+                                        received_at: Rfc3339::at(long_ago),
                                         kind,
                                         paths: match kind {
                                             InboundKind::Question => Vec::new(),
@@ -56357,7 +56348,7 @@ mod tests {
                                 thread: id.to_string(),
                                 question: text.to_string(),
                                 envoy_question: String::new(),
-                                received_at: rfc3339_utc(received_at),
+                                received_at: Rfc3339::at(received_at),
                                 kind: InboundKind::Question,
                                 paths: Vec::new(),
                                 reason: String::new(),
@@ -56822,8 +56813,8 @@ mod tests {
                                     peer_identity: fx.stub.identity_hex(),
                                     thread: id.repeat(16),
                                     question: format!("question {id}?"),
-                                    sent_at: rfc3339_utc(now),
-                                    timeout_at: rfc3339_utc(now + Duration::from_secs(3_600)),
+                                    sent_at: Rfc3339::at(now),
+                                    timeout_at: Rfc3339::at(now + Duration::from_secs(3_600)),
                                     state: PendingState::Open,
                                     reply: None,
                                     kind: CorrelationKind::Ask,
@@ -57006,7 +56997,7 @@ mod tests {
                                     thread: stayed_id.to_string(),
                                     question: "anyone there?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(now),
+                                    received_at: Rfc3339::at(now),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -57343,7 +57334,7 @@ mod tests {
                                     thread: "old-q".to_string(),
                                     question: "still there?".to_string(),
                                     envoy_question: String::new(),
-                                    received_at: rfc3339_utc(long_ago),
+                                    received_at: Rfc3339::at(long_ago),
                                     kind: InboundKind::Question,
                                     paths: Vec::new(),
                                     reason: String::new(),
@@ -57412,7 +57403,7 @@ mod tests {
                         let mut again = store.get("p1").unwrap().unwrap();
                         again.id = "old-r".to_string();
                         again.thread = "old-r".to_string();
-                        again.received_at = rfc3339_utc(long_ago);
+                        again.received_at = Rfc3339::at(long_ago);
                         store.upsert(again, long_ago).unwrap();
                         let script = prompt_script::install(&[true]);
                         let out = out_of(&mut fx.ctx, ".mesh envoy dismiss --all")
@@ -57850,8 +57841,8 @@ mod tests {
                             peer_identity: identity.clone(),
                             thread: sent_in.to_string(),
                             question: "and the docs?".to_string(),
-                            sent_at: crate::mesh::rfc3339_utc(now),
-                            timeout_at: crate::mesh::rfc3339_utc(
+                            sent_at: crate::mesh::Rfc3339::at(now),
+                            timeout_at: crate::mesh::Rfc3339::at(
                                 now + std::time::Duration::from_secs(600),
                             ),
                             state: crate::mesh::pending::PendingState::Open,
@@ -58378,8 +58369,8 @@ mod tests {
                                 peer_identity: fx.stub.identity_hex(),
                                 thread: "q1".to_string(),
                                 question: "what now?".to_string(),
-                                sent_at: rfc3339_utc(now),
-                                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                                sent_at: Rfc3339::at(now),
+                                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
@@ -58556,8 +58547,8 @@ mod tests {
                                 peer_identity: fx.stub.identity_hex(),
                                 thread: "q1".to_string(),
                                 question: "what now?".to_string(),
-                                sent_at: rfc3339_utc(now),
-                                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                                sent_at: Rfc3339::at(now),
+                                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
@@ -58650,8 +58641,8 @@ mod tests {
                                 peer_identity: fx.stub.identity_hex(),
                                 thread: "q1".to_string(),
                                 question: "what now?".to_string(),
-                                sent_at: rfc3339_utc(now),
-                                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                                sent_at: Rfc3339::at(now),
+                                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,

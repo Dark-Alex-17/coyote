@@ -539,7 +539,7 @@ pub(crate) mod network {
         IdentityStanding, InstancePresence, KeyChange, Mark, Rule, ServedBy, TRUST_FILE_VERSION,
         TrustChange, TrustOptions, TrustRecord, TrustStore,
     };
-    use crate::mesh::{destination_address, hex_lower, mesh_config_dir, rfc3339_utc, short};
+    use crate::mesh::{Rfc3339, destination_address, hex_lower, mesh_config_dir, short};
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -10426,8 +10426,8 @@ pub(crate) mod network {
             peer_identity: responder.desc.identity.address_hash.to_hex_string(),
             thread: ask.id.clone(),
             question: ask.content.clone(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + Duration::from_secs(30)),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + Duration::from_secs(30)),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -13373,8 +13373,8 @@ pub(crate) mod network {
                 peer_identity: pair.a_desc.identity.address_hash.to_hex_string(),
                 thread: "acc-sf".to_string(),
                 question: "access: src/secret.rs".to_string(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -15022,7 +15022,7 @@ pub(crate) mod network {
                     thread: "q-same".to_string(),
                     question: "may I?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -15041,7 +15041,7 @@ pub(crate) mod network {
                     thread: "acc-other".to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["docs/theirs.md".to_string()],
                     reason: "theirs".to_string(),

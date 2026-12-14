@@ -32,7 +32,7 @@ use crate::mesh::trust::{
     parse_hash,
 };
 use crate::mesh::wire::{Dupes, MapReader};
-use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
+use crate::mesh::{Rfc3339, capped_peer_text, destination_address, display_text, hex_lower};
 
 use parking_lot::Mutex;
 use rmpv::Value;
@@ -647,7 +647,7 @@ impl KnockGate {
         let (display_name, hops) = self.knocker_name_and_hops(&knock);
         let record = KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(received_at),
+            received_at: Rfc3339::at(received_at),
             identity_hash: knock.identity_hash.clone(),
             destination_hash: knock.destination_hash.clone(),
             name_hash: knock.name_hash.clone(),

@@ -114,8 +114,8 @@ use crate::mesh::request::NAME_HASH_LEN;
 #[cfg(test)]
 use crate::mesh::short;
 use crate::mesh::{
-    canonical_hash, decode_hex, destination_address, hex_lower, mesh_config_dir, parse_rfc3339,
-    redact_hashes, write_atomically,
+    canonical_hash, decode_hex, destination_address, hex_lower, mesh_config_dir, redact_hashes,
+    write_atomically,
 };
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock};
 
@@ -191,7 +191,7 @@ impl LiveMesh for MeshSlot {
             .map(|knock| KnockProof {
                 identity_hash: knock.identity_hash,
                 name_hash: knock.name_hash,
-                last_seen: parse_rfc3339(&knock.received_at).unwrap_or(now),
+                last_seen: knock.received_at.time().unwrap_or(now),
             })
     }
 }
@@ -2673,7 +2673,7 @@ mod tests {
     };
     use crate::mesh::knock::RecordingSurface;
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
-    use crate::mesh::{rfc3339_utc, session_destination_name};
+    use crate::mesh::{parse_rfc3339, rfc3339_utc, session_destination_name};
     use crate::source_scan;
     use crate::testing::{install_log_collector, warn_snapshot};
     use crate::utils::fs::EXCLUSIVE_LOCK_RETRY;

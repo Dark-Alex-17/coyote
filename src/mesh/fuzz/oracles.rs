@@ -46,7 +46,7 @@ use crate::mesh::shares::LIST_PAGE_SIZE;
 use crate::mesh::test_support::{TempDir, TrustList};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WIRE_PATH_MAX_SEGMENTS, WirePath};
-use crate::mesh::{destination_address, display_text, hex_lower, parse_rfc3339, rfc3339_utc};
+use crate::mesh::{Rfc3339, destination_address, display_text, hex_lower};
 
 use arbitrary::{Arbitrary, Unstructured};
 use async_trait::async_trait;
@@ -4474,8 +4474,8 @@ impl RecordGen {
             peer_identity: "0a".repeat(ADDRESS_HASH_SIZE),
             thread: id,
             question: self.question.chars().take(40).collect(),
-            sent_at: rfc3339_utc(sent_at),
-            timeout_at: rfc3339_utc(sent_at + Duration::from_secs(u64::from(self.timeout_secs))),
+            sent_at: Rfc3339::at(sent_at),
+            timeout_at: Rfc3339::at(sent_at + Duration::from_secs(u64::from(self.timeout_secs))),
             state: if self.answered {
                 PendingState::Answered
             } else {
@@ -4561,8 +4561,7 @@ fn expect_pending(text: &str) -> Result<Vec<PendingRecord>, usize> {
             serde_json::from_str::<PendingRecord>(line)
                 .ok()
                 .filter(|record| {
-                    record.version == PENDING_RECORD_VERSION
-                        && parse_rfc3339(&record.sent_at).is_some()
+                    record.version == PENDING_RECORD_VERSION && record.sent_at.time().is_some()
                 })
                 .ok_or(index + 1)
         })

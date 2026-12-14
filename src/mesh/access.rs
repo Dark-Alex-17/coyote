@@ -49,7 +49,7 @@ use crate::mesh::trust::{Decision, StoredOrigin, TrustStore, same_hash};
 use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{
-    already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
+    Rfc3339, already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
     redact_hashes, rfc3339_utc, short,
 };
 use crate::render::{QuotingError, error_notice};
@@ -715,8 +715,8 @@ impl MeshSlot {
                     PENDING_QUESTION_MAX_CHARS,
                 )
                 .unwrap_or_default(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -1027,7 +1027,7 @@ impl AccessSurface for MeshSlot {
             thread: request.id.clone(),
             question: String::new(),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(now),
+            received_at: Rfc3339::at(now),
             kind: InboundKind::Access,
             paths: request.paths.clone(),
             reason: request.reason.clone(),
@@ -2275,7 +2275,7 @@ mod tests {
             thread: id.to_string(),
             question: "may I?".to_string(),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(SystemTime::now()),
+            received_at: Rfc3339::at(SystemTime::now()),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -2547,7 +2547,7 @@ mod tests {
             peer_identity: other_asker.clone(),
             question: String::new(),
             paths: strings(&["src/old.rs"]),
-            received_at: rfc3339_utc(then),
+            received_at: Rfc3339::at(then),
             ..question_record("a-1")
         };
         store_of(&fixture.slot).upsert(stale, then).unwrap();
@@ -2597,7 +2597,7 @@ mod tests {
         let other_asker = hex_lower(&[0x77; 16]);
         let stale_question = InboundRecord {
             peer_identity: other_asker.clone(),
-            received_at: rfc3339_utc(then),
+            received_at: Rfc3339::at(then),
             ..question_record("a-1")
         };
         store_of(&fixture.slot)
@@ -3424,8 +3424,8 @@ mod tests {
                 peer_identity: identity(),
                 thread: "a-1".to_string(),
                 question: "access to src/x.rs".to_string(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + Duration::from_secs(60)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + Duration::from_secs(60)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -3474,8 +3474,8 @@ mod tests {
                 peer_identity: identity(),
                 thread: id.to_string(),
                 question: format!("access: {}", paths.join(", ")),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + Duration::from_secs(60)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + Duration::from_secs(60)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -3916,7 +3916,7 @@ mod tests {
             question: String::new(),
             paths: strings(&["src/x.rs"]),
             reason: "why".to_string(),
-            received_at: rfc3339_utc(eight_days_ago),
+            received_at: Rfc3339::at(eight_days_ago),
             ..question_record("a-1")
         };
         store_of(&fixture.slot)

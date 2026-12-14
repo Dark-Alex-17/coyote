@@ -15,6 +15,7 @@ use std::fs::{self, File};
 use std::io;
 use std::marker::PhantomData;
 use std::path::PathBuf;
+use std::time::SystemTime;
 
 /// One line of a `JsonlStore`.
 pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
@@ -28,6 +29,11 @@ pub(crate) trait StoreRecord: Serialize + DeserializeOwned {
     /// The timestamp field's name and its text. A record whose time does not parse is
     /// refused on read rather than read as never expiring.
     fn stamp(&self) -> (&'static str, &str);
+
+    /// The time `stamp` names, `None` when its text is not RFC 3339.
+    fn stamp_time(&self) -> Option<SystemTime> {
+        parse_rfc3339(self.stamp().1)
+    }
 
     /// The refusals a write makes before the record reaches the file.
     fn validate(&self) -> Result<()>;
@@ -119,8 +125,8 @@ impl<R: StoreRecord> JsonlStore<R> {
                     R::NAMES.remedy.sentence()
                 )
             })?;
-            let (field, at) = record.stamp();
-            if parse_rfc3339(at).is_none() {
+            if record.stamp_time().is_none() {
+                let (field, _) = record.stamp();
                 bail!(
                     "Mesh {} '{}' line {} has {} `{field}` that is not an RFC 3339 timestamp. {}",
                     R::NAMES.store,

@@ -131,7 +131,9 @@ mod tests {
     #[test]
     fn a_non_string_value_is_refused_as_a_string_field_would_be() {
         let as_string = serde_json::from_str::<String>("7").unwrap_err().to_string();
-        let as_stamp = serde_json::from_str::<Rfc3339>("7").unwrap_err().to_string();
+        let as_stamp = serde_json::from_str::<Rfc3339>("7")
+            .unwrap_err()
+            .to_string();
         assert_eq!(as_stamp, as_string);
     }
 

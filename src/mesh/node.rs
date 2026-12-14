@@ -102,8 +102,8 @@ use crate::mesh::upstream::{
     TransitionSettle, UpstreamChange, UpstreamPoll, host_addresses,
 };
 use crate::mesh::{
-    PATH_REQUEST_TIMEOUT, age_text, canonical_hash, display_text, hex_lower, identity,
-    mesh_cache_dir, parse_rfc3339, rfc3339_utc,
+    PATH_REQUEST_TIMEOUT, Rfc3339, age_text, canonical_hash, display_text, hex_lower, identity,
+    mesh_cache_dir,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::supervisor::notification::{SystemNotification, mesh_notification};
@@ -7270,8 +7270,8 @@ impl MeshSlot {
             peer_identity: open.identity.to_string(),
             thread: open.thread.to_string(),
             question: display_text(open.question, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
-            sent_at: rfc3339_utc(open.now),
-            timeout_at: rfc3339_utc(open.now + open.timeout),
+            sent_at: Rfc3339::at(open.now),
+            timeout_at: Rfc3339::at(open.now + open.timeout),
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
@@ -9036,10 +9036,7 @@ impl KnockSurface for MeshSlot {
 /// oldest was asked.
 /// `None` with nothing open. The name is quoted as it stands, since the peer chose it.
 fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<NoticeText> {
-    let oldest = open
-        .iter()
-        .filter_map(|record| parse_rfc3339(&record.sent_at))
-        .min();
+    let oldest = open.iter().filter_map(|record| record.sent_at.time()).min();
     let from = match oldest {
         Some(sent) => format!("{RETURN_LINE_FROM}{}", age_text(now, sent)),
         None => format!("{RETURN_LINE_FROM}an unknown time"),
@@ -9465,7 +9462,6 @@ mod tests {
     use crate::mesh::access::{AccessOptions, access_message, validate_access};
     #[cfg(unix)]
     use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
-    use crate::mesh::destination_address;
     use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
     use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
     use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
@@ -9496,6 +9492,7 @@ mod tests {
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
     use crate::mesh::trust::{KeyChangeOutcome, TrustOptions};
+    use crate::mesh::{destination_address, rfc3339_utc};
     use crate::source_scan;
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
@@ -10082,8 +10079,8 @@ mod tests {
             peer_identity: hex_lower(&PEER_IDENTITY),
             thread: id.to_string(),
             question: "what now".to_string(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -10096,7 +10093,7 @@ mod tests {
     fn the_is_back_line_counts_the_open_questions_and_dates_the_oldest() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 86_400);
         let asked = |id: &str, secs_ago: u64| PendingRecord {
-            sent_at: rfc3339_utc(now - Duration::from_secs(secs_ago)),
+            sent_at: Rfc3339::at(now - Duration::from_secs(secs_ago)),
             ..pending(id)
         };
         assert_eq!(return_line("bob", &[], now), None);
@@ -12697,7 +12694,7 @@ mod tests {
             thread: id.to_string(),
             question: format!("words of {id}"),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(SystemTime::now()),
+            received_at: Rfc3339::at(SystemTime::now()),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -26312,7 +26309,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -26324,7 +26321,7 @@ mod tests {
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".into()],
                     question: String::new(),
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-a")
                 },
                 then,
@@ -26397,7 +26394,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -26445,7 +26442,7 @@ mod tests {
         let store = slot.inbound_store().unwrap();
         let then = SystemTime::now() - Duration::from_secs(8 * 86_400);
         let stale = InboundRecord {
-            received_at: rfc3339_utc(then),
+            received_at: Rfc3339::at(then),
             ..inbound_record("stale-q")
         };
         store.upsert(stale.clone(), then).unwrap();
@@ -27396,7 +27393,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -27408,7 +27405,7 @@ mod tests {
             .upsert(
                 InboundRecord {
                     question: "an earlier asking".to_string(),
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("fresh")
                 },
                 then,

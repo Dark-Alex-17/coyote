@@ -3034,7 +3034,6 @@ mod tests {
         CardRepo, CardState, CardTodo, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING,
     };
     use crate::mesh::decline::PeerDecline;
-    use crate::mesh::hex_lower;
     use crate::mesh::message::{
         Disposition, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
         to_request_body,
@@ -3046,6 +3045,7 @@ mod tests {
     };
     use crate::mesh::test_support::TempDir;
     use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_label};
+    use crate::mesh::{Rfc3339, hex_lower};
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
     use crate::supervisor::notification::{
@@ -3302,8 +3302,8 @@ mod tests {
                 peer_identity: hex_lower(&[0xcd; 16]),
                 thread: thread.to_string(),
                 question: "what now?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind,
@@ -4190,7 +4190,7 @@ mod tests {
                     thread: "t-root".into(),
                     question: "may I?".into(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(SystemTime::now()),
+                    received_at: Rfc3339::at(SystemTime::now()),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -4236,8 +4236,8 @@ mod tests {
                 peer_identity: hex_lower(&[0xcd; 16]),
                 thread: "t-ours".into(),
                 question: "what now?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -5144,8 +5144,8 @@ mod tests {
             peer_identity: identity.clone(),
             thread: thread.to_string(),
             question: display_text(&out.content, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Message,
@@ -5241,7 +5241,7 @@ mod tests {
                     thread: "t-filed".into(),
                     question: "may I?".into(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(SystemTime::now()),
+                    received_at: Rfc3339::at(SystemTime::now()),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -8332,7 +8332,6 @@ mod tests {
         use super::*;
         use crate::mesh::access::access_reply;
         use crate::mesh::file_share::versioned_reader;
-        use crate::mesh::parse_rfc3339;
         use crate::mesh::test_support::{
             ACCESS_PATH, AdmittedRequest, Compatibility, FETCH_PATH, Handler, LIST_PATH,
             PeerSighting, PeerStub, RecordingIdleSink, RefusalCode, Reply, ScriptedAccess,
@@ -9877,8 +9876,8 @@ mod tests {
                         peer_identity: hex_lower(&[0xcd; 16]),
                         thread: "t-sibling".into(),
                         question: "fyi".into(),
-                        sent_at: rfc3339_utc(now),
-                        timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                        sent_at: Rfc3339::at(now),
+                        timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Message,
@@ -10492,7 +10491,7 @@ mod tests {
                 assert_eq!(asked["status"], "asked", "{asked}");
                 let id = asked["id"].as_str().unwrap();
                 let filed = ctx.app.mesh.correlations().get(id).unwrap();
-                let sent_at = parse_rfc3339(&filed.record.sent_at).unwrap();
+                let sent_at = filed.record.sent_at.time().unwrap();
                 assert_eq!(
                     filed.record,
                     PendingRecord {
@@ -10504,7 +10503,7 @@ mod tests {
                         question: display_text(message, PENDING_QUESTION_MAX_CHARS)
                             .unwrap_or_default(),
                         sent_at: filed.record.sent_at.clone(),
-                        timeout_at: rfc3339_utc(sent_at + timeout),
+                        timeout_at: Rfc3339::at(sent_at + timeout),
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
@@ -11017,7 +11016,7 @@ mod tests {
                         thread: "t-root".into(),
                         question: "may I?".into(),
                         envoy_question: String::new(),
-                        received_at: rfc3339_utc(SystemTime::now()),
+                        received_at: Rfc3339::at(SystemTime::now()),
                         kind: InboundKind::Question,
                         paths: Vec::new(),
                         reason: String::new(),
@@ -11318,7 +11317,7 @@ mod tests {
                         thread: "t-root".into(),
                         question: "may I?".into(),
                         envoy_question: String::new(),
-                        received_at: rfc3339_utc(SystemTime::now()),
+                        received_at: Rfc3339::at(SystemTime::now()),
                         kind: InboundKind::Question,
                         paths: Vec::new(),
                         reason: String::new(),
@@ -11962,7 +11961,7 @@ mod tests {
                             thread: "t-x".into(),
                             question: "may I?".into(),
                             envoy_question: String::new(),
-                            received_at: rfc3339_utc(SystemTime::now()),
+                            received_at: Rfc3339::at(SystemTime::now()),
                             kind: InboundKind::Question,
                             paths: Vec::new(),
                             reason: String::new(),
@@ -12013,7 +12012,7 @@ mod tests {
                             thread: "t-x".into(),
                             question: "may I?".into(),
                             envoy_question: String::new(),
-                            received_at: rfc3339_utc(SystemTime::now()),
+                            received_at: Rfc3339::at(SystemTime::now()),
                             kind: InboundKind::Question,
                             paths: Vec::new(),
                             reason: String::new(),

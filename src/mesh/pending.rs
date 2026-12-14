@@ -13,7 +13,7 @@ use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::{canonical_hash, mesh_cache_dir, parse_rfc3339};
+use crate::mesh::{Rfc3339, canonical_hash, mesh_cache_dir};
 use crate::render::QuotingError;
 
 use anyhow::{Context, Result, bail};
@@ -115,9 +115,9 @@ pub(crate) struct PendingRecord {
     /// The question's first words, at most `PENDING_QUESTION_MAX_CHARS`.
     pub question: String,
     /// RFC 3339 UTC seconds.
-    pub sent_at: String,
+    pub sent_at: Rfc3339,
     /// RFC 3339 UTC seconds: when the asker stopped waiting for the first answer.
-    pub timeout_at: String,
+    pub timeout_at: Rfc3339,
     pub state: PendingState,
     /// The answer, once it has come and until it is collected, so a reply nobody read
     /// before the process ended is still there for the next one.
@@ -149,7 +149,11 @@ impl StoreRecord for PendingRecord {
     const NAMES: crate::mesh::schema::Store = PENDING_STORE;
 
     fn stamp(&self) -> (&'static str, &str) {
-        ("sent_at", &self.sent_at)
+        ("sent_at", self.sent_at.raw())
+    }
+
+    fn stamp_time(&self) -> Option<SystemTime> {
+        self.sent_at.time()
     }
 
     /// Refuses anything the reader would refuse on the way back.
@@ -165,8 +169,8 @@ impl StoreRecord for PendingRecord {
                 "A pending question's id is empty or longer than {PEER_ID_MAX_CHARS} characters; refusing to store it."
             );
         }
-        for (field, text) in [("sent_at", &self.sent_at), ("timeout_at", &self.timeout_at)] {
-            if parse_rfc3339(text).is_none() {
+        for (field, stamp) in [("sent_at", &self.sent_at), ("timeout_at", &self.timeout_at)] {
+            if stamp.time().is_none() {
                 bail!(
                     "A pending question's `{field}` is not an RFC 3339 timestamp; refusing to store it."
                 );
@@ -316,7 +320,8 @@ pub(crate) fn other_sessions_asked(
     asks.sort_by(|a, b| {
         b.record
             .sent_at
-            .cmp(&a.record.sent_at)
+            .raw()
+            .cmp(a.record.sent_at.raw())
             .then_with(|| a.record.id.cmp(&b.record.id))
     });
     asks
@@ -400,8 +405,9 @@ fn evict_entries(entries: &mut HashMap<String, Correlation>, now: SystemTime) {
     let mut records: Vec<PendingRecord> =
         entries.values().map(|entry| entry.record.clone()).collect();
     records.sort_by(|a, b| {
-        parse_rfc3339(&b.sent_at)
-            .cmp(&parse_rfc3339(&a.sent_at))
+        b.sent_at
+            .time()
+            .cmp(&a.sent_at.time())
             .then_with(|| b.id.cmp(&a.id))
     });
     if evict(&mut records, now) == 0 {
@@ -499,7 +505,7 @@ pub(crate) struct InboundRecord {
     /// nothing of its own.
     pub envoy_question: String,
     /// RFC 3339 UTC seconds.
-    pub received_at: String,
+    pub received_at: Rfc3339,
     #[serde(default)]
     pub kind: InboundKind,
     /// The paths an access request names; empty for a question.
@@ -533,7 +539,7 @@ mod session_thread_serde_tests {
             thread: "t-1".to_string(),
             question: "may I?".to_string(),
             envoy_question: String::new(),
-            received_at: "2026-11-02T00:00:00Z".to_string(),
+            received_at: "2026-11-02T00:00:00Z".into(),
             kind: InboundKind::default(),
             paths: Vec::new(),
             reason: String::new(),
@@ -574,7 +580,11 @@ impl StoreRecord for InboundRecord {
     const NAMES: crate::mesh::schema::Store = INBOUND_STORE;
 
     fn stamp(&self) -> (&'static str, &str) {
-        ("received_at", &self.received_at)
+        ("received_at", self.received_at.raw())
+    }
+
+    fn stamp_time(&self) -> Option<SystemTime> {
+        self.received_at.time()
     }
 
     fn validate(&self) -> Result<()> {
@@ -589,7 +599,7 @@ impl StoreRecord for InboundRecord {
                 "An inbound question's id is empty or longer than {PEER_ID_MAX_CHARS} characters; refusing to store it."
             );
         }
-        if parse_rfc3339(&self.received_at).is_none() {
+        if self.received_at.time().is_none() {
             bail!(
                 "An inbound question's `received_at` is not an RFC 3339 timestamp; refusing to store it."
             );
@@ -804,7 +814,7 @@ impl InboundStore {
                 .into_iter()
                 .partition(|existing| adopted.iter().any(|record| record.id == existing.id));
             records.extend(adopted);
-            records.sort_by(|a, b| b.received_at.cmp(&a.received_at));
+            records.sort_by(|a, b| b.received_at.raw().cmp(a.received_at.raw()));
             records.truncate(INBOUND_MAX_ENTRIES);
             self.file.write_all(&records)?;
             Ok(Adopted { count, displaced })
@@ -858,8 +868,10 @@ fn validate_kind_shape(record: &InboundRecord) -> Result<()> {
 
 /// Whether `stamp`, an RFC 3339 time the reader has already accepted, is `PENDING_TTL`
 /// or more before `now`. A stamp in the future (clock stepped back) reads as just made.
-fn is_stale(stamp: &str, now: SystemTime) -> bool {
-    parse_rfc3339(stamp).is_some_and(|at| now.duration_since(at).unwrap_or_default() >= PENDING_TTL)
+fn is_stale(stamp: &Rfc3339, now: SystemTime) -> bool {
+    stamp
+        .time()
+        .is_some_and(|at| now.duration_since(at).unwrap_or_default() >= PENDING_TTL)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1208,7 +1220,7 @@ impl Correlations {
     /// Every correlation in flight, newest first by `sent_at`.
     pub(crate) fn list(&self) -> Vec<Correlation> {
         let mut entries: Vec<Correlation> = self.state.lock().entries.values().cloned().collect();
-        entries.sort_by(|a, b| b.record.sent_at.cmp(&a.record.sent_at));
+        entries.sort_by(|a, b| b.record.sent_at.raw().cmp(a.record.sent_at.raw()));
         entries
     }
 }
@@ -1216,10 +1228,10 @@ impl Correlations {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::hex_lower;
     use crate::mesh::jsonl::lock_waits;
     use crate::mesh::message::PeerKind;
     use crate::mesh::test_support::{TempDir, t_epoch};
-    use crate::mesh::{hex_lower, rfc3339_utc};
     use std::path::PathBuf;
 
     fn record(id: &str, sent_at: SystemTime, state: PendingState) -> PendingRecord {
@@ -1230,8 +1242,8 @@ mod tests {
             peer_identity: hex_lower(&[0xcd; 16]),
             thread: id.to_string(),
             question: format!("question {id}"),
-            sent_at: rfc3339_utc(sent_at),
-            timeout_at: rfc3339_utc(sent_at + DEFAULT_COLLECT_TIMEOUT),
+            sent_at: Rfc3339::at(sent_at),
+            timeout_at: Rfc3339::at(sent_at + DEFAULT_COLLECT_TIMEOUT),
             state,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -1904,7 +1916,7 @@ mod tests {
             thread: id.to_string(),
             question: format!("question {id}"),
             envoy_question: format!("proposal {id}"),
-            received_at: rfc3339_utc(received_at),
+            received_at: Rfc3339::at(received_at),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -2627,7 +2639,7 @@ mod tests {
 
         let swapped = InboundRecord {
             paths: vec!["src/secrets.rs".to_string()],
-            received_at: rfc3339_utc(t_epoch(1_001)),
+            received_at: Rfc3339::at(t_epoch(1_001)),
             ..access.clone()
         };
         let err = store
@@ -3748,7 +3760,7 @@ mod tests {
         let mut unknown = serde_json::to_value(record("q2", now, PendingState::Open)).unwrap();
         unknown["added_later"] = serde_json::json!(1);
         let bad_stamp = serde_json::to_string(&PendingRecord {
-            sent_at: "yesterday".to_string(),
+            sent_at: "yesterday".into(),
             ..record("q2", now, PendingState::Open)
         })
         .unwrap();
@@ -3853,7 +3865,7 @@ mod tests {
         let mut unknown = serde_json::to_value(inbound("p2", now)).unwrap();
         unknown["added_later"] = serde_json::json!(1);
         let bad_stamp = serde_json::to_string(&InboundRecord {
-            received_at: "yesterday".to_string(),
+            received_at: "yesterday".into(),
             ..inbound("p2", now)
         })
         .unwrap();
@@ -4005,14 +4017,14 @@ mod tests {
             ),
             (
                 PendingRecord {
-                    sent_at: "yesterday".to_string(),
+                    sent_at: "yesterday".into(),
                     ..base.clone()
                 },
                 "A pending question's `sent_at` is not an RFC 3339 timestamp; refusing to store it.",
             ),
             (
                 PendingRecord {
-                    timeout_at: "tomorrow".to_string(),
+                    timeout_at: "tomorrow".into(),
                     ..base.clone()
                 },
                 "A pending question's `timeout_at` is not an RFC 3339 timestamp; refusing to store it.",
@@ -4079,7 +4091,7 @@ mod tests {
             ),
             (
                 InboundRecord {
-                    received_at: "yesterday".to_string(),
+                    received_at: "yesterday".into(),
                     ..question.clone()
                 },
                 "An inbound question's `received_at` is not an RFC 3339 timestamp; refusing to store it.",
@@ -4358,6 +4370,33 @@ mod tests {
         assert_eq!(
             inbound_ids(&target.list(now).unwrap()),
             ["s5", "t4", "t3", "s3", "t2", "s1"]
+        );
+    }
+
+    /// The merge orders by the `received_at` text, not the time it names: across
+    /// offsets the two disagree, and the text order is what the file has always had.
+    #[test]
+    fn adopt_from_orders_offset_stamps_by_their_text() {
+        let tmp = TempDir::new("inbound-adopt-offset-order");
+        let now = Rfc3339::from("2026-01-01T07:00:00Z").time().unwrap();
+        let target = InboundStore::new(&tmp.path, "target");
+        let later_in_time = InboundRecord {
+            received_at: "2026-01-01T06:00:00Z".into(),
+            ..inbound("t-utc", now)
+        };
+        target.upsert(later_in_time, now).unwrap();
+        let source = InboundStore::new(&tmp.path, "source");
+        let later_in_text = InboundRecord {
+            received_at: "2026-01-01T10:00:00+05:00".into(),
+            ..inbound("s-offset", now)
+        };
+        source.upsert(later_in_text, now).unwrap();
+
+        assert_eq!(target.adopt_from(&source, now).unwrap().count, 1);
+
+        assert_eq!(
+            inbound_ids(&target.list(now).unwrap()),
+            ["s-offset", "t-utc"]
         );
     }
 }
