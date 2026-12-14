@@ -774,21 +774,76 @@ struct InstanceQuestions {
     pending: Vec<PendingRecord>,
 }
 
-/// The stores a fork rebind took off the runtime, kept so a re-key that fails can
-/// put the original's back.
-struct Displaced {
-    grants: Arc<GrantStore>,
-    sent_threads: Arc<SentThreads>,
-    envoy_memory: Option<Arc<EnvoySessions>>,
+/// The stores a fork rebind has taken off the runtime so far, in the order taken: a
+/// re-key that fails puts back exactly these.
+struct Rebinding<'a> {
+    scope: &'a InstanceScope,
+    runtime: &'a MeshRuntime,
+    grants: Option<Arc<GrantStore>>,
+    sent_threads: Option<Arc<SentThreads>>,
+    /// The outer `None` means the envoy memory was not rebound; the inner one is the
+    /// runtime's memory while `mesh.envoy_memory` is off.
+    envoy_memory: Option<Option<Arc<EnvoySessions>>>,
 }
 
-impl Displaced {
-    /// Puts the stores back in the order they were rebound: grants, sent threads, envoy
-    /// memory.
-    fn restore(self, runtime: &MeshRuntime) {
-        runtime.serving().restore_grants(self.grants);
-        runtime.restore_sent_threads(self.sent_threads);
-        runtime.restore_envoy_memory(self.envoy_memory);
+impl Rebinding<'_> {
+    /// Serves the runtime's file shares from the scope's grant store, so a fork honours
+    /// its own grants; a store that cannot be opened leaves the current one in place.
+    fn rebind_grants(&mut self, now: SystemTime) -> Result<()> {
+        let grants = GrantStore::open(&self.scope.cache_dir, &self.scope.instance_id, now)
+            .context(
+                "The fork's grant store could not be opened, so the session still serves the original instance",
+            )?;
+        self.grants = Some(self.runtime.serving().swap_grants(Arc::new(grants)));
+        Ok(())
+    }
+
+    /// Records the runtime's threads into the scope's sent-threads list, so a fork
+    /// continues only the threads it sends or receives itself. A list that cannot be
+    /// opened puts back what was taken so far before the error is returned.
+    fn rebind_sent_threads(&mut self) -> Result<()> {
+        match SentThreads::open(&self.scope.cache_dir, &self.scope.instance_id) {
+            Ok(threads) => {
+                self.sent_threads = Some(self.runtime.sent_threads.swap(Arc::new(threads)));
+                Ok(())
+            }
+            Err(err) => {
+                self.restore();
+                Err(err.context(
+                    "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
+                ))
+            }
+        }
+    }
+
+    /// Remembers the runtime's envoy conversations into the scope's memory, pruned as
+    /// `start` would; the last rebind, which cannot fail. The displaced store's directory
+    /// is left as it is: the fork never reads it. A no-op while `mesh.envoy_memory` is off.
+    fn rebind_envoy_memory(&mut self) {
+        let store = EnvoySessions::open(
+            &self.scope.cache_dir,
+            &self.scope.instance_id,
+            &self.runtime.envoy_memory_config,
+        )
+        .map(Arc::new);
+        if let Some(store) = &store {
+            prune_envoy_memory(store);
+        }
+        self.envoy_memory = Some(self.runtime.envoy_memory.swap(store));
+    }
+
+    /// Puts back what was taken, in the order it was taken, without touching the disk.
+    /// Each store goes back once, so a later call puts back nothing.
+    fn restore(&mut self) {
+        if let Some(grants) = self.grants.take() {
+            self.runtime.serving().swap_grants(grants);
+        }
+        if let Some(threads) = self.sent_threads.take() {
+            self.runtime.sent_threads.store(threads);
+        }
+        if let Some(store) = self.envoy_memory.take() {
+            self.runtime.envoy_memory.store(store);
+        }
     }
 }
 
@@ -848,47 +903,14 @@ impl InstanceScope {
         }
     }
 
-    /// Serves the runtime's file shares from this instance's grant store, handing back
-    /// the store it displaces.
-    fn rebind_grants(&self, runtime: &MeshRuntime, now: SystemTime) -> Result<Arc<GrantStore>> {
-        runtime
-            .serving()
-            .rebind_grants(&self.instance_id, now)
-            .context(
-                "The fork's grant store could not be opened, so the session still serves the original instance",
-            )
-    }
-
-    /// Records the runtime's threads into this instance's sent-threads list. A list
-    /// that cannot be opened puts `grants`, the store `rebind_grants` displaced, back
-    /// before the error is returned.
-    fn rebind_sent_threads(
-        &self,
-        runtime: &MeshRuntime,
-        grants: Arc<GrantStore>,
-    ) -> Result<(Arc<GrantStore>, Arc<SentThreads>)> {
-        match runtime.rebind_sent_threads(&self.instance_id) {
-            Ok(sent_threads) => Ok((grants, sent_threads)),
-            Err(err) => {
-                runtime.serving().restore_grants(grants);
-                Err(err.context(
-                    "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
-                ))
-            }
-        }
-    }
-
-    /// Remembers the runtime's envoy conversations into this instance's memory, the
-    /// last rebind, which cannot fail.
-    fn rebind_envoy_memory(
-        &self,
-        runtime: &MeshRuntime,
-        (grants, sent_threads): (Arc<GrantStore>, Arc<SentThreads>),
-    ) -> Displaced {
-        Displaced {
-            grants,
-            sent_threads,
-            envoy_memory: runtime.rebind_envoy_memory(&self.instance_id),
+    /// Starts moving `runtime`'s stores onto this instance, with nothing taken yet.
+    fn rebinding<'a>(&'a self, runtime: &'a MeshRuntime) -> Rebinding<'a> {
+        Rebinding {
+            scope: self,
+            runtime,
+            grants: None,
+            sent_threads: None,
+            envoy_memory: None,
         }
     }
 
@@ -1083,13 +1105,13 @@ pub(crate) struct MeshRuntime {
     cache_dir: PathBuf,
     serving: Arc<FetchServing>,
     /// What the envoy remembers of each peer thread; `None` while `mesh.envoy_memory`
-    /// is off. Bound to the instance the node currently serves: `rebind_envoy_memory`
-    /// re-points it at the fork's store on a re-key.
+    /// is off. Bound to the instance the node currently serves: a re-key's `Rebinding`
+    /// re-points it at the fork's store.
     envoy_memory: ArcSwapOption<EnvoySessions>,
     envoy_memory_config: EnvoyMemoryConfig,
     /// The threads this instance has sent or received, which the tools accept as a
     /// thread to continue. Bound to the instance the node currently serves, like the
-    /// grants: `rebind_sent_threads` re-points it at the fork's file on a re-key.
+    /// grants: a re-key's `Rebinding` re-points it at the fork's file.
     sent_threads: ArcSwap<SentThreads>,
     memory: PeerMemory,
     card_memory: CardMemory,
@@ -1835,39 +1857,8 @@ impl MeshRuntime {
         self.envoy_memory.load_full()
     }
 
-    /// Opens the envoy memory of `instance_id`, prunes it as `start` would, and remembers
-    /// into it, handing back the store it displaces so a caller that has to undo the
-    /// switch can put it back without touching the disk. The displaced store's directory
-    /// is left as it is: the fork never reads it. A no-op while `mesh.envoy_memory` is off.
-    pub(crate) fn rebind_envoy_memory(&self, instance_id: &str) -> Option<Arc<EnvoySessions>> {
-        let store = EnvoySessions::open(&self.cache_dir, instance_id, &self.envoy_memory_config)
-            .map(Arc::new);
-        if let Some(store) = &store {
-            prune_envoy_memory(store);
-        }
-        self.envoy_memory.swap(store)
-    }
-
-    /// Remembers into `store` again: the infallible half of `rebind_envoy_memory`.
-    pub(crate) fn restore_envoy_memory(&self, store: Option<Arc<EnvoySessions>>) {
-        self.envoy_memory.store(store);
-    }
-
     pub(crate) fn sent_threads(&self) -> Arc<SentThreads> {
         self.sent_threads.load_full()
-    }
-
-    /// Opens the sent-threads list of `instance_id` and records into it, handing back
-    /// the list it displaces so a re-key that fails can put it back. A fork starts from
-    /// its own file, so it continues only the threads it sends or receives itself.
-    pub(crate) fn rebind_sent_threads(&self, instance_id: &str) -> Result<Arc<SentThreads>> {
-        let threads = SentThreads::open(&self.cache_dir, instance_id)?;
-        Ok(self.sent_threads.swap(Arc::new(threads)))
-    }
-
-    /// Records into `threads` again: the infallible half of `rebind_sent_threads`.
-    pub(crate) fn restore_sent_threads(&self, threads: Arc<SentThreads>) {
-        self.sent_threads.store(threads);
     }
 
     /// The share root's serving state: the local size limit, the grant store and the
@@ -6737,35 +6728,41 @@ impl MeshSlot {
         // A record filed into the old store between the first carry and the swap would
         // otherwise be lost; adoption is by id, so repeating it is harmless.
         carry();
-        let rebound = fork
-            .rebind_grants(&runtime, SystemTime::now())
-            .and_then(|grants| fork.rebind_sent_threads(&runtime, grants));
-        let (rekeyed, displaced) = match rebound {
-            Ok(rebound) => {
-                let displaced = fork.rebind_envoy_memory(&runtime, rebound);
-                (runtime.rekey(rekey).await, Some(displaced))
+        let mut rebinding = fork.rebinding(&runtime);
+        let rekeyed = match rebinding
+            .rebind_grants(SystemTime::now())
+            .and_then(|()| rebinding.rebind_sent_threads())
+        {
+            Ok(()) => {
+                rebinding.rebind_envoy_memory();
+                runtime.rekey(rekey).await
             }
-            Err(err) => (Err(err), None),
+            Err(err) => Err(err),
         };
         if rekeyed.is_err() {
-            let InstanceQuestions {
-                store,
-                inbound,
-                pending,
-            } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
-                .open_questions();
-            self.correlations.adopt(store, pending);
-            *self.inbound.lock() = Some(Arc::new(inbound));
-            // The original's stores were never closed, so putting them back cannot fail.
-            if let Some(displaced) = displaced {
-                displaced.restore(&runtime);
-            }
+            self.roll_back_rekey(&runtime, rebinding);
         } else {
             // Only a re-key that took hands the node to the fork; after a failed one the
             // original still serves and its parked messages run as before.
             self.file_held(HeldEnd::Rekeyed);
         }
         rekeyed
+    }
+
+    /// Puts the slot back on the instance the runtime still serves after a refused
+    /// re-key: its questions re-read from disk first, then the stores the fork rebind
+    /// took.
+    fn roll_back_rekey(&self, runtime: &MeshRuntime, mut rebinding: Rebinding<'_>) {
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
+            .open_questions();
+        self.correlations.adopt(store, pending);
+        *self.inbound.lock() = Some(Arc::new(inbound));
+        // The original's stores were never closed, so putting them back cannot fail.
+        rebinding.restore();
     }
 
     pub(crate) fn publish(&self, snapshot: MeshSnapshot) {
@@ -29618,6 +29615,57 @@ mod tests {
                 .split(',')
                 .any(|argument| argument.trim() == "now"),
             "the grants are not opened at the shared reading: {arguments}"
+        );
+    }
+
+    /// A refused re-key puts the original's stores back only after its pending and
+    /// inbound stores were re-read from disk, and does so from one place: the rollback.
+    /// The stores go back in the order the fork rebind took them.
+    #[test]
+    fn a_refused_rekey_restores_the_stores_once_after_the_questions_are_reread() {
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let only = |name: &str, marker: &str| {
+            let mut found: Vec<source_scan::Function> =
+                source_scan::function_definitions_named(name, &roots)
+                    .into_iter()
+                    .filter(|function| function.text.contains(marker))
+                    .collect();
+            assert_eq!(found.len(), 1, "exactly one `{name}` holding `{marker}`");
+            found.remove(0).text
+        };
+        let rekey = only("rekey", "adopt_from(");
+        let roll_back = only("roll_back_rekey", "open_questions()");
+        let restore = only("restore", "self.envoy_memory.take()");
+
+        let at = |body: &str, needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in:\n{body}"))
+        };
+        let reread = at(&roll_back, ".open_questions()");
+        let adopt = at(&roll_back, ".adopt(");
+        let inbound = at(&roll_back, "inbound.lock()");
+        let put_back = at(&roll_back, ".restore()");
+        assert!(
+            reread < adopt && adopt < inbound && inbound < put_back,
+            "the stores are put back after the original's questions are re-read and adopted:\n{roll_back}"
+        );
+        assert_eq!(
+            rekey.matches(".restore()").count(),
+            0,
+            "the re-key leaves putting the stores back to its rollback:\n{rekey}"
+        );
+        assert_eq!(
+            roll_back.matches(".restore()").count(),
+            1,
+            "the rollback puts the stores back once:\n{roll_back}"
+        );
+        let grants = at(&restore, "self.grants.take()");
+        let sent_threads = at(&restore, "self.sent_threads.take()");
+        let envoy_memory = at(&restore, "self.envoy_memory.take()");
+        assert!(
+            grants < sent_threads && sent_threads < envoy_memory,
+            "grants, then sent threads, then envoy memory go back:\n{restore}"
         );
     }
 

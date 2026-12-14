@@ -30,7 +30,7 @@ pub(crate) const CURSOR_MAX_BYTES: usize = 64;
 /// `max_bytes` is `mesh.fetch.max_bytes`, never a peer's number, and is the size every
 /// served file is held to (`serving_limit`). `inbox_dir` is protected from serving along
 /// with the cache dir so a peer cannot fetch what another peer sent. The grant store is
-/// swapped by `rebind_grants` when the node re-keys, so a fork honours its own grants and
+/// swapped by `swap_grants` when the node re-keys, so a fork honours its own grants and
 /// not the original's.
 pub(crate) struct FetchServing {
     config_dir: PathBuf,
@@ -68,21 +68,9 @@ impl FetchServing {
         }
     }
 
-    /// Opens the grant store of `instance_id` and serves from it, handing back the store it
-    /// displaces so a caller that has to undo the switch can put it back without touching
-    /// the disk; a store that cannot be opened leaves the current one in place.
-    pub(crate) fn rebind_grants(
-        &self,
-        instance_id: &str,
-        now: SystemTime,
-    ) -> anyhow::Result<Arc<GrantStore>> {
-        let grants = GrantStore::open(&self.cache_dir, instance_id, now)?;
-        Ok(self.grants.swap(Arc::new(grants)))
-    }
-
-    /// Serves from `grants` again: the infallible half of `rebind_grants`.
-    pub(crate) fn restore_grants(&self, grants: Arc<GrantStore>) {
-        self.grants.store(grants);
+    /// Serves from `grants`, handing back the store it displaces.
+    pub(crate) fn swap_grants(&self, grants: Arc<GrantStore>) -> Arc<GrantStore> {
+        self.grants.swap(grants)
     }
 
     pub(crate) fn grants(&self) -> Arc<GrantStore> {
@@ -1640,7 +1628,9 @@ mod tests {
         path: &str,
         now: SystemTime,
     ) -> Arc<GrantStore> {
-        fx.serving.rebind_grants("fork", now).unwrap();
+        let cache_dir = fx._tmp.path.join("cache");
+        fx.serving
+            .swap_grants(Arc::new(GrantStore::open(&cache_dir, "fork", now).unwrap()));
         let fork = fx.serving.grants();
         fork.grant(GRANT_ID, &fx.destination, &[path.to_string()], None, now)
             .unwrap();
@@ -1750,7 +1740,9 @@ mod tests {
 
         // Re-keyed back to the original instance (a store over the same file), the
         // restored use serves one more fetch; a reply that goes out keeps it spent.
-        fx.serving.rebind_grants("inst", now).unwrap();
+        let cache_dir = fx._tmp.path.join("cache");
+        fx.serving
+            .swap_grants(Arc::new(GrantStore::open(&cache_dir, "inst", now).unwrap()));
         let reply = fx.fetch("src/secret.rs", None).await;
         assert_eq!(
             status_of(&reply),
