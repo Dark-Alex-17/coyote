@@ -4373,8 +4373,8 @@ mod tests {
         );
     }
 
-    /// The merge orders by the `received_at` text, not the time it names: across
-    /// offsets the two disagree, and the text order is what the file has always had.
+    /// The merge orders by the `received_at` text, not the time it names; across
+    /// offsets the two disagree.
     #[test]
     fn adopt_from_orders_offset_stamps_by_their_text() {
         let tmp = TempDir::new("inbound-adopt-offset-order");
