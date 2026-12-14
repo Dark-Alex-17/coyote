@@ -2728,32 +2728,42 @@ mod tests {
     }
 
     #[test]
-    fn shipped_catalog_o_series_selects_responses_sub_patches() {
-        let bundled: Vec<ProviderModels> = serde_yaml::from_str(MODELS_YAML).unwrap();
-        let openai = bundled
-            .iter()
-            .find(|p| p.provider == "openai")
-            .expect("bundled models.yaml must carry an openai provider");
+    fn shipped_quirks_o_series_select_responses_sub_patches() {
+        let quirks = crate::client::catalog::quirks_for(&crate::client::catalog::ALL_QUIRKS, "openai")
+            .expect("quirks.yaml must carry an openai provider");
 
         let is_o_series = |name: &str| {
             let mut chars = name.chars();
             chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit())
         };
-        let patched_o_series: Vec<_> = openai
-            .models
+        // Base o-series models come from models.dev at generation time, so the
+        // generated catalog may not list them; build them from the rules instead.
+        let from_rules = quirks
+            .rules
             .iter()
+            .filter(|rule| is_o_series(&rule.r#match) && !rule.r#match.contains('*'))
+            .map(|rule| {
+                let mut data = ModelData {
+                    name: rule.r#match.clone(),
+                    ..Default::default()
+                };
+                crate::client::catalog::apply_rules(quirks, &mut data);
+                data
+            });
+        let patched_o_series: Vec<ModelData> = from_rules
+            .chain(quirks.models.iter().cloned())
             .filter(|m| m.patch.is_some() && is_o_series(&m.name))
             .collect();
         assert!(
             patched_o_series.iter().any(|m| !m.name.ends_with("-high")),
-            "bundled models.yaml must carry a patched o-series base model"
+            "quirks.yaml must patch an o-series base model"
         );
         assert!(
             patched_o_series.iter().any(|m| m.name.ends_with("-high")),
-            "bundled models.yaml must carry a patched o-series -high alias"
+            "quirks.yaml must carry a patched o-series -high alias"
         );
 
-        for data in patched_o_series {
+        for data in &patched_o_series {
             let name = data.name.as_str();
             let effort = name.ends_with("-high").then_some("high");
             let config = api_key_config("openai", None);
