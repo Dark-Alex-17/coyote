@@ -9,6 +9,7 @@
 
 use crate::mesh::lan_count::{RnsdLanReader, RnsdTcpInterface};
 use crate::mesh::redact_hashes;
+use crate::mesh::routes::LanId;
 use log::debug;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -183,8 +184,8 @@ pub(crate) struct SettleStep {
 /// and the routes the long way round may have a shorter one over it.
 #[derive(Debug, Default)]
 pub(crate) struct LanPresence {
-    seen: BTreeMap<String, u64>,
-    lost: Vec<String>,
+    seen: BTreeMap<LanId, u64>,
+    lost: Vec<LanId>,
 }
 
 impl LanPresence {
@@ -192,13 +193,13 @@ impl LanPresence {
     /// returns the interfaces that reach someone now and reached nobody at the last
     /// reading; one that went the other way is kept for `take_lost`. An interface's first
     /// reading is no transition, and an unread one keeps the last count.
-    pub(crate) fn observe(&mut self, counts: &[(String, Option<u64>)]) -> Vec<String> {
+    pub(crate) fn observe(&mut self, counts: &[(LanId, Option<u64>)]) -> Vec<LanId> {
         let mut gained = Vec::new();
-        for (name, count) in counts {
+        for (lan, count) in counts {
             let Some(count) = count else { continue };
-            match self.seen.insert(name.clone(), *count) {
-                Some(0) if *count > 0 => gained.push(name.clone()),
-                Some(before) if before > 0 && *count == 0 => self.lost.push(name.clone()),
+            match self.seen.insert(*lan, *count) {
+                Some(0) if *count > 0 => gained.push(*lan),
+                Some(before) if before > 0 && *count == 0 => self.lost.push(*lan),
                 _ => {}
             }
         }
@@ -207,7 +208,7 @@ impl LanPresence {
 
     /// The interfaces that went from reaching someone to reaching nobody since this was
     /// last taken.
-    pub(crate) fn take_lost(&mut self) -> Vec<String> {
+    pub(crate) fn take_lost(&mut self) -> Vec<LanId> {
         std::mem::take(&mut self.lost)
     }
 }
@@ -1109,24 +1110,24 @@ mod tests {
     #[test]
     fn a_lan_that_reaches_hosts_again_is_seen_once() {
         let mut presence = LanPresence::default();
-        let read = |count: Option<u64>| vec![("AutoInterface".to_string(), count)];
+        let read = |count: Option<u64>| vec![(LanId::RnsdAuto, count)];
         assert!(
             presence.observe(&read(Some(0))).is_empty(),
             "the first reading"
         );
         assert!(presence.observe(&read(None)).is_empty(), "unread");
-        assert_eq!(presence.observe(&read(Some(2))), ["AutoInterface"]);
+        assert_eq!(presence.observe(&read(Some(2))), [LanId::RnsdAuto]);
         assert!(
             presence.observe(&read(Some(3))).is_empty(),
             "still reaching hosts"
         );
         assert!(presence.take_lost().is_empty(), "nothing lost yet");
         assert!(presence.observe(&read(Some(0))).is_empty(), "lost them");
-        assert_eq!(presence.take_lost(), ["AutoInterface"], "the loss is kept");
+        assert_eq!(presence.take_lost(), [LanId::RnsdAuto], "the loss is kept");
         assert!(presence.take_lost().is_empty(), "and taken once");
         assert_eq!(
             presence.observe(&read(Some(1))),
-            ["AutoInterface"],
+            [LanId::RnsdAuto],
             "back again"
         );
         let mut fresh = LanPresence::default();

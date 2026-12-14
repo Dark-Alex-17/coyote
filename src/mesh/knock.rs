@@ -26,6 +26,7 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, KnockEvent, KnockSink, NAME_HASH_LEN, OriginName, RequestError,
     describe_path, redact_hashes, request_remedy, short,
 };
+use crate::mesh::token_bucket::TokenBucket;
 use crate::mesh::trust::{
     Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore, Verdict, decode_name_hash,
     parse_hash,
@@ -468,8 +469,7 @@ struct IdentityState {
     last_seen: Instant,
     /// The instances whose knock earned its line this session, oldest first.
     surfaced: BoundedFifo<String, (), KNOCK_SURFACED_DESTINATIONS_MAX>,
-    tokens: u32,
-    last_refill: Instant,
+    bucket: TokenBucket,
     drops: VecDeque<Instant>,
 }
 
@@ -478,28 +478,9 @@ impl IdentityState {
         Self {
             last_seen: now,
             surfaced: BoundedFifo::default(),
-            tokens: KNOCK_BUCKET_BURST,
-            last_refill: now,
+            bucket: TokenBucket::anchored_at(KNOCK_BUCKET_BURST, KNOCK_BUCKET_REFILL_INTERVAL, now),
             drops: VecDeque::new(),
         }
-    }
-
-    /// Credits the whole refill intervals elapsed since the last credit.
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        let intervals = elapsed.as_nanos() / KNOCK_BUCKET_REFILL_INTERVAL.as_nanos();
-        if intervals == 0 {
-            return;
-        }
-        let intervals = u32::try_from(intervals).unwrap_or(u32::MAX);
-        self.tokens = self
-            .tokens
-            .saturating_add(intervals)
-            .min(KNOCK_BUCKET_BURST);
-        self.last_refill = self
-            .last_refill
-            .checked_add(KNOCK_BUCKET_REFILL_INTERVAL.saturating_mul(intervals))
-            .unwrap_or(now);
     }
 
     fn was_surfaced(&self, destination: &str) -> bool {
@@ -515,15 +496,13 @@ impl IdentityState {
     /// counts as seeing the identity, so a flooder cannot hold its slot past the cap by
     /// knocking on an empty bucket.
     fn admit(&mut self, now: Instant) -> bool {
-        self.refill(now);
-        if self.tokens == 0 {
+        if !self.bucket.try_take(now) {
             if self.drops.len() >= KNOCK_DROPS_REMEMBERED {
                 self.drops.pop_front();
             }
             self.drops.push_back(now);
             return false;
         }
-        self.tokens -= 1;
         self.last_seen = now;
         true
     }
@@ -533,15 +512,6 @@ impl IdentityState {
     fn prune_drops(&mut self, now: Instant) {
         self.drops
             .retain(|at| now.saturating_duration_since(*at) <= KNOCK_BUCKET_REFILL_INTERVAL);
-    }
-
-    fn next_token_in(&self, now: Instant) -> Duration {
-        if self.tokens > 0 {
-            return Duration::ZERO;
-        }
-        self.last_refill
-            .checked_add(KNOCK_BUCKET_REFILL_INTERVAL)
-            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
     }
 }
 
@@ -834,11 +804,11 @@ impl KnockGate {
                 if identity_state.drops.is_empty() {
                     return None;
                 }
-                identity_state.refill(now);
+                identity_state.bucket.refill(now);
                 Some(DroppedKnocks {
                     identity_hash: identity.clone(),
                     count: identity_state.drops.len(),
-                    next_token_in: identity_state.next_token_in(now),
+                    next_token_in: identity_state.bucket.next_token_in(now),
                 })
             })
             .collect();

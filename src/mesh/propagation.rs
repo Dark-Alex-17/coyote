@@ -2414,6 +2414,7 @@ mod tests {
         use super::*;
         use crate::mesh::node::{SHUTDOWN_GRACE, transport_config};
         use crate::mesh::propagation::test_support::{FakeNode, Received};
+        use crate::mesh::tcp_client_state::TcpClientState;
 
         use rns_transport::destination::link::LinkStatus;
         use rns_transport::iface::tcp_client::TcpClient;
@@ -2459,7 +2460,7 @@ mod tests {
                 let iface = *context.channel.address();
                 let iface_task = tokio::spawn(TcpClient::spawn(context));
                 wait_until("the client to connect", || {
-                    status.to_json()["stream_state"].as_str() == Some("connected")
+                    TcpClientState::of(&status) == TcpClientState::Connected
                 })
                 .await;
                 Self {

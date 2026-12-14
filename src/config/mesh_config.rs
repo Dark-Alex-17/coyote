@@ -521,6 +521,38 @@ impl fmt::Display for MeshInterface {
     }
 }
 
+impl MeshInterface {
+    pub fn kind(&self) -> InterfaceKind {
+        match self {
+            Self::Lan => InterfaceKind::Lan,
+            Self::Local { .. } => InterfaceKind::Local,
+            Self::Private { .. } => InterfaceKind::Private,
+            Self::Public { .. } => InterfaceKind::Public,
+        }
+    }
+}
+
+/// Which kind of `mesh.interfaces` entry an interface is, without its endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InterfaceKind {
+    Lan,
+    Local,
+    Private,
+    Public,
+}
+
+impl InterfaceKind {
+    /// The entry's `type` word, as status lines, labels and hook env print it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Local => "local",
+            Self::Private => "private",
+            Self::Public => "public",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(
     deny_unknown_fields,

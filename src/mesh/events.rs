@@ -5,6 +5,7 @@
 //! allow-list `fire` applies before a value leaves: hashes are full lower-hex, peer text
 //! goes through `display_text`, and message, bulletin and brief content never appear.
 
+use crate::config::mesh_config::InterfaceKind;
 use crate::hooks::HookEvent;
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::knock::KnockVia;
@@ -67,7 +68,7 @@ pub(crate) struct NodeFacts {
     pub destination: String,
     pub identity: String,
     /// Kinds of the interfaces connected when the event fired; a later connect refires nothing.
-    pub interfaces: Vec<&'static str>,
+    pub interfaces: Vec<InterfaceKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,7 +396,8 @@ impl MeshEvent {
                 envs.push((INSTANCE_ID, node.instance_id.clone()));
                 envs.push((DESTINATION, node.destination.clone()));
                 envs.push((IDENTITY, node.identity.clone()));
-                envs.push((INTERFACES, node.interfaces.join(",")));
+                let kinds: Vec<&str> = node.interfaces.iter().map(|kind| kind.as_str()).collect();
+                envs.push((INTERFACES, kinds.join(",")));
             }
             Self::PeerDiscovered {
                 destination,
@@ -692,7 +694,7 @@ mod tests {
             instance_id: "inst-1".to_string(),
             destination: destination.clone(),
             identity: fingerprint.clone(),
-            interfaces: vec!["lan", "private"],
+            interfaces: vec![InterfaceKind::Lan, InterfaceKind::Private],
         };
         vec![
             MeshEvent::Started(node()),

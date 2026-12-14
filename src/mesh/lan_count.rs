@@ -377,12 +377,18 @@ pub(crate) struct RnsdLanReader {
     resolved: parking_lot::Mutex<Option<(RpcEndpoint, RpcKey)>>,
     /// What the latest read that reached rnsd returned, for a quick read that finds
     /// another read under way.
-    last: parking_lot::Mutex<RnsdReading>,
-    /// The TCP client interfaces the latest read that reached rnsd listed, from the same
-    /// answer as `last`; `None` before any read reached rnsd.
-    last_tcp: parking_lot::Mutex<Option<Vec<RnsdTcpInterface>>>,
+    last: parking_lot::Mutex<LastAnswer>,
+}
+
+/// The latest answer from rnsd, written as one so no reader sees half of it.
+#[derive(Default)]
+struct LastAnswer {
+    reading: RnsdReading,
+    /// The TCP client interfaces from the same answer as `reading`; `None` before any
+    /// read reached rnsd.
+    tcp: Option<Vec<RnsdTcpInterface>>,
     /// How many reads have reached rnsd, so a caller can tell its own read did.
-    answered: std::sync::atomic::AtomicU64,
+    answered: u64,
 }
 
 impl RnsdLanReader {
@@ -410,9 +416,7 @@ impl RnsdLanReader {
             retry_wait,
             target: Mutex::new(RpcTarget::Unresolved),
             resolved: parking_lot::Mutex::new(None),
-            last: parking_lot::Mutex::new(RnsdReading::default()),
-            last_tcp: parking_lot::Mutex::new(None),
-            answered: std::sync::atomic::AtomicU64::new(0),
+            last: parking_lot::Mutex::new(LastAnswer::default()),
         }
     }
 
@@ -488,8 +492,7 @@ impl RnsdLanReader {
                             .iter()
                             .any(|entry| is_upstream(entry) && entry.online),
                     };
-                    *self.last.lock() = reading;
-                    *self.last_tcp.lock() = Some(
+                    let tcp = Some(
                         entries
                             .into_iter()
                             .filter(is_upstream)
@@ -499,8 +502,10 @@ impl RnsdLanReader {
                             })
                             .collect(),
                     );
-                    self.answered
-                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let mut last = self.last.lock();
+                    last.reading = reading;
+                    last.tcp = tcp;
+                    last.answered += 1;
                     return reading;
                 }
                 Err(err) if attempt < attempts && (retryable(&err) || not_listening_yet(&err)) => {
@@ -594,31 +599,32 @@ impl RnsdLanReader {
     /// did not reach rnsd (it failed, or rnsd refused the key for the run, in which case
     /// no call is made).
     pub(crate) async fn read_tcp_interfaces(&self) -> Option<Vec<RnsdTcpInterface>> {
-        use std::sync::atomic::Ordering;
-        let before = self.answered.load(Ordering::Acquire);
+        let before = self.reads_answered();
         self.read().await;
-        if self.answered.load(Ordering::Acquire) == before {
+        let last = self.last.lock();
+        if last.answered == before {
             return None;
         }
-        self.last_tcp.lock().clone()
+        last.tcp.clone()
     }
 
     /// The TCP client interfaces the latest read that reached rnsd listed, with no call;
     /// `None` before any read reached it.
     pub(crate) fn tcp_interfaces_seen(&self) -> Option<Vec<RnsdTcpInterface>> {
-        self.last_tcp.lock().clone()
+        self.last.lock().tcp.clone()
     }
 
     /// The latest reading that reached rnsd, with no call; `None` before any read has. A
     /// read that fails leaves the one before it standing, so this is never a default that
     /// stands in for a reading.
     pub(crate) fn reading_seen(&self) -> Option<RnsdReading> {
-        (self.answered.load(std::sync::atomic::Ordering::Acquire) > 0).then(|| *self.last.lock())
+        let last = self.last.lock();
+        (last.answered > 0).then_some(last.reading)
     }
 
     /// How many reads have reached rnsd, so a caller can tell whether its own read did.
     pub(crate) fn reads_answered(&self) -> u64 {
-        self.answered.load(std::sync::atomic::Ordering::Acquire)
+        self.last.lock().answered
     }
 
     #[cfg(test)]

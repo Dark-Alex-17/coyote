@@ -68,6 +68,8 @@ use super::routes::{RouteBook, Routes};
 use super::session_destination_name;
 use super::snapshot::{BriefState, MeshSnapshot, TurnState};
 #[cfg(unix)]
+use super::tcp_client_state::TcpClientState;
+#[cfg(unix)]
 use super::trust::TrustOptions;
 use super::trust::{KnockProof, LiveMesh, TrustStore};
 #[cfg(unix)]
@@ -1640,7 +1642,7 @@ impl Connector {
         let iface = *context.channel.address();
         let iface_task = tokio::spawn(TcpClient::spawn(context));
         wait_until("the connector to connect", || {
-            status.to_json()["stream_state"].as_str() == Some("connected")
+            TcpClientState::of(&status) == TcpClientState::Connected
         })
         .await;
         Self {

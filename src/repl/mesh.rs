@@ -1,4 +1,4 @@
-use crate::config::mesh_config::{MeshBrief, MeshInterface, mesh_settings_rows};
+use crate::config::mesh_config::{InterfaceKind, MeshBrief, MeshInterface, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
@@ -13169,7 +13169,7 @@ fn is_public(config: &MeshConfig) -> bool {
 
 /// One interface as `reach_line` reads it: its kind (`lan`, `private` or `public`) and,
 /// for a relay, its `host:port`.
-type ReachFact = (&'static str, Option<String>);
+type ReachFact = (InterfaceKind, Option<String>);
 
 /// The `reach` row of a running node none of whose interfaces is connected: nothing is
 /// reachable through them yet.
@@ -13201,13 +13201,17 @@ fn reach_facts_of_config(config: &MeshConfig) -> Vec<ReachFact> {
         .interfaces
         .iter()
         .map(|interface| match interface {
-            MeshInterface::Lan => ("lan", None),
+            MeshInterface::Lan => (InterfaceKind::Lan, None),
             MeshInterface::Local { port, instance } => (
-                "local",
+                InterfaceKind::Local,
                 Some(LocalEndpoint::of(*port, instance.as_deref()).to_string()),
             ),
-            MeshInterface::Private { host, port } => ("private", Some(format!("{host}:{port}"))),
-            MeshInterface::Public { host, port } => ("public", Some(format!("{host}:{port}"))),
+            MeshInterface::Private { host, port } => {
+                (InterfaceKind::Private, Some(format!("{host}:{port}")))
+            }
+            MeshInterface::Public { host, port } => {
+                (InterfaceKind::Public, Some(format!("{host}:{port}")))
+            }
         })
         .collect()
 }
@@ -13217,10 +13221,12 @@ fn reach_facts_of_config(config: &MeshConfig) -> Vec<ReachFact> {
 /// socket) are the local rnsd, whose own `rnstatus` is the only thing that knows what
 /// lies beyond it.
 fn reach_line(interfaces: &[ReachFact]) -> String {
-    let public = interfaces.iter().any(|(kind, _)| *kind == "public");
+    let public = interfaces
+        .iter()
+        .any(|(kind, _)| *kind == InterfaceKind::Public);
     let relays: Vec<&str> = interfaces
         .iter()
-        .filter(|(kind, _)| matches!(*kind, "private" | "local"))
+        .filter(|(kind, _)| matches!(*kind, InterfaceKind::Private | InterfaceKind::Local))
         .filter_map(|(_, endpoint)| endpoint.as_deref())
         .collect();
     let all_loopback = relays.iter().all(|endpoint| loopback_endpoint(endpoint));
@@ -13471,7 +13477,7 @@ pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                 // A `local` rnsd is only unreachable when the attach failed or its client
                 // stopped reporting before it connected (a down rnsd reads `Connecting`),
                 // and nothing retries it: whatever the fix, the node must start again.
-                InterfaceState::Unreachable { reason, .. } if status.kind == "local" => format!(
+                InterfaceState::Unreachable { reason, .. } if status.kind == InterfaceKind::Local => format!(
                     "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOCAL_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
@@ -13479,7 +13485,7 @@ pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
                         "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
                     )
                 }
-                InterfaceState::Unreachable { reason, .. } if status.kind == "lan" => format!(
+                InterfaceState::Unreachable { reason, .. } if status.kind == InterfaceKind::Lan => format!(
                     "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LAN_UNREACHABLE_WARNING_TAIL}"
                 ),
                 InterfaceState::Unreachable { reason, .. } => format!(
@@ -17423,7 +17429,7 @@ mod tests {
 
         let status = |endpoint: &str| InterfaceStatus {
             label: format!("private {endpoint}"),
-            kind: "private",
+            kind: InterfaceKind::Private,
             endpoint: Some(endpoint.to_string()),
             state: InterfaceState::Connected,
         };
@@ -17444,7 +17450,7 @@ mod tests {
                 status("[::1]:4243"),
                 InterfaceStatus {
                     label: "lan".into(),
-                    kind: "lan",
+                    kind: InterfaceKind::Lan,
                     endpoint: None,
                     state: InterfaceState::Connected,
                 },
@@ -17455,7 +17461,7 @@ mod tests {
         for endpoint in ["@rns/default", "127.0.0.1:37428"] {
             let local = InterfaceStatus {
                 label: format!("local rnsd at {endpoint}"),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some(endpoint.to_string()),
                 state: InterfaceState::Connected,
             };
@@ -17474,7 +17480,7 @@ mod tests {
         assert_eq!(
             reach_facts_of_config(&local_config(Some(37429), Some("lab"))),
             vec![(
-                "local",
+                InterfaceKind::Local,
                 Some(LocalEndpoint::of(Some(37429), Some("lab")).to_string())
             )]
         );
@@ -17487,7 +17493,7 @@ mod tests {
     fn reach_row_of_states_reads_connected_interfaces_only_and_says_nothing_reachable_otherwise() {
         let retrying_relay = InterfaceStatus {
             label: "private 127.0.0.1:4242".into(),
-            kind: "private",
+            kind: InterfaceKind::Private,
             endpoint: Some("127.0.0.1:4242".into()),
             state: InterfaceState::Unreachable {
                 reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
@@ -17496,7 +17502,7 @@ mod tests {
         };
         let lan = InterfaceStatus {
             label: "lan".into(),
-            kind: "lan",
+            kind: InterfaceKind::Lan,
             endpoint: None,
             state: InterfaceState::Connected,
         };
@@ -17525,7 +17531,7 @@ mod tests {
         let states = [
             InterfaceStatus {
                 label: "lan".into(),
-                kind: "lan",
+                kind: InterfaceKind::Lan,
                 endpoint: None,
                 state: InterfaceState::Unreachable {
                     reason: "address in use".into(),
@@ -17534,7 +17540,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "private relay.example:4965".into(),
-                kind: "private",
+                kind: InterfaceKind::Private,
                 endpoint: Some("relay.example:4965".into()),
                 state: InterfaceState::Unreachable {
                     reason: "tcp connect failed endpoint=relay.example:4965".into(),
@@ -17543,13 +17549,13 @@ mod tests {
             },
             InterfaceStatus {
                 label: "public 127.0.0.1:4242".into(),
-                kind: "public",
+                kind: InterfaceKind::Public,
                 endpoint: Some("127.0.0.1:4242".into()),
                 state: InterfaceState::Connected,
             },
             InterfaceStatus {
                 label: "private 127.0.0.1:4242".into(),
-                kind: "private",
+                kind: InterfaceKind::Private,
                 endpoint: Some("127.0.0.1:4242".into()),
                 state: InterfaceState::Unreachable {
                     reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
@@ -17558,7 +17564,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".into()),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17569,7 +17575,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".into()),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17580,13 +17586,13 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Connecting { dial_failure: None },
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Disconnected {
                     reason: "rnsd closed the socket".into(),
@@ -17594,7 +17600,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Disconnected {
                     reason: "the connection ended".into(),
@@ -17602,7 +17608,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".into()),
                 state: InterfaceState::Unreachable {
                     reason: "attach to the shared instance failed: InvalidArgument".into(),
@@ -17631,7 +17637,7 @@ mod tests {
     fn interface_rows_show_a_failed_lan_as_unreachable_and_a_relay_as_connected() {
         let lan_failed = InterfaceStatus {
             label: "lan".into(),
-            kind: "lan",
+            kind: InterfaceKind::Lan,
             endpoint: None,
             state: InterfaceState::Unreachable {
                 reason: "address in use".into(),
@@ -17640,7 +17646,7 @@ mod tests {
         };
         let retrying_relay = InterfaceStatus {
             label: "private 127.0.0.1:4242".into(),
-            kind: "private",
+            kind: InterfaceKind::Private,
             endpoint: Some("127.0.0.1:4242".into()),
             state: InterfaceState::Unreachable {
                 reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
@@ -17649,7 +17655,7 @@ mod tests {
         };
         let connected_relay = InterfaceStatus {
             label: "public relay.example:4965".into(),
-            kind: "public",
+            kind: InterfaceKind::Public,
             endpoint: Some("relay.example:4965".into()),
             state: InterfaceState::Connected,
         };
@@ -30632,7 +30638,7 @@ mod tests {
                         format!("{label}  connecting, retrying: {reason}"),
                         "{info}"
                     );
-                    assert_eq!(runtime.interface_kinds(), vec!["private"]);
+                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
 
                     // rnsd (stood in for) starts answering at the endpoint.
                     let stub = serve_local_rnsd(&endpoint).await;
@@ -30648,7 +30654,10 @@ mod tests {
                         format!("{relay_label}  connected"),
                         "{info}"
                     );
-                    assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+                    assert_eq!(
+                        runtime.interface_kinds(),
+                        vec![InterfaceKind::Private, InterfaceKind::Local]
+                    );
 
                     // ... goes away again ...
                     stub.abort();
@@ -30664,7 +30673,7 @@ mod tests {
                         format!("{relay_label}  connected"),
                         "{info}"
                     );
-                    assert_eq!(runtime.interface_kinds(), vec!["private"]);
+                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
 
                     // ... and comes back on the same endpoint.
                     let stub = serve_local_rnsd(&endpoint).await;
@@ -30675,7 +30684,10 @@ mod tests {
                         "the local row to connect again",
                     )
                     .await;
-                    assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+                    assert_eq!(
+                        runtime.interface_kinds(),
+                        vec![InterfaceKind::Private, InterfaceKind::Local]
+                    );
 
                     let told = || -> Vec<String> {
                         idle.texts()
@@ -30792,7 +30804,7 @@ mod tests {
                         format!("{relay_label}  connected"),
                         "{info}"
                     );
-                    assert_eq!(runtime.interface_kinds(), vec!["private"]);
+                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
                     let connected_line = format!("Mesh interface {label} connected");
                     assert!(
                         !info_snapshot().iter().any(|line| line == &connected_line),
@@ -30809,7 +30821,10 @@ mod tests {
                         "the dialing local row to connect",
                     )
                     .await;
-                    assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+                    assert_eq!(
+                        runtime.interface_kinds(),
+                        vec![InterfaceKind::Private, InterfaceKind::Local]
+                    );
                     assert_eq!(
                         info_snapshot()
                             .iter()

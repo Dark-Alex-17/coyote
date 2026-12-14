@@ -51,6 +51,8 @@ pub(crate) mod schema;
 mod sent_threads;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
+mod tcp_client_state;
+mod token_bucket;
 pub(crate) mod trust;
 mod upstream;
 mod wire;

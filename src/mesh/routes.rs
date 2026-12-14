@@ -27,6 +27,7 @@ use rns_transport::hash::AddressHash;
 use rns_transport::transport::shared_instance_rpc::{self, PathRow};
 use rns_transport::transport::{InterfaceEventKind, Transport};
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -266,6 +267,33 @@ pub(crate) fn paths_over(rows: &[(String, String)], affected: &Affected) -> Vec<
 /// theirs (`AutoInterfacePeer[...]`) into it.
 pub(crate) const RNSD_LAN: &str = "rnsd AutoInterfaces";
 
+/// One LAN `LanPresence` follows: the local rnsd's AutoInterfaces together, or an
+/// in-process `lan` channel by its host hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum LanId {
+    RnsdAuto,
+    InProcess(AddressHash),
+}
+
+/// `RNSD_LAN`, or the bare hex of the hash; `AddressHash`'s own `Display` wraps it in
+/// slashes.
+impl fmt::Display for LanId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RnsdAuto => f.write_str(RNSD_LAN),
+            Self::InProcess(host) => f.write_str(&host.to_hex_string()),
+        }
+    }
+}
+
+/// The interface `RouteBook` remembers offers under: an rnsd one by its `interface_key`,
+/// or one of this node's own in-process interfaces by its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum OfferKey {
+    Rnsd(String),
+    InProcess(AddressHash),
+}
+
 /// The name a path over rnsd's `interface` is remembered and compared under: every one of
 /// rnsd's AutoInterfaces is the one LAN, `RNSD_LAN`.
 fn interface_key(interface: &str) -> &str {
@@ -338,8 +366,8 @@ pub(crate) struct RouteBook {
     /// When each in-process interface last came back after a disconnect.
     back_at: Mutex<HashMap<AddressHash, SystemTime>>,
     /// What each interface offered when it last went down: the hops of every path over it
-    /// then, by destination, under its `interface_key` (an in-process one by its hash).
-    offers: Mutex<HashMap<String, HashMap<String, u8>>>,
+    /// then, by destination.
+    offers: Mutex<HashMap<OfferKey, HashMap<String, u8>>>,
     /// Destinations whose path a transition made suspect; the next request to each asks
     /// the network first.
     marked: Mutex<HashSet<String>>,
@@ -420,17 +448,17 @@ impl RouteBook {
     /// in place of anything it offered before.
     pub(crate) fn remember_offers(
         &self,
-        interface: &str,
+        interface: OfferKey,
         paths: impl IntoIterator<Item = (String, u8)>,
     ) {
         self.offers
             .lock()
-            .insert(interface.to_string(), paths.into_iter().collect());
+            .insert(interface, paths.into_iter().collect());
     }
 
     /// What `interface` offered when it last went down; empty when it has not gone down
     /// this run.
-    pub(crate) fn offers_of(&self, interface: &str) -> HashMap<String, u8> {
+    pub(crate) fn offers_of(&self, interface: &OfferKey) -> HashMap<String, u8> {
         self.offers
             .lock()
             .get(interface)
@@ -884,21 +912,22 @@ impl Routes<'_> {
                 "Mesh remembered {} path(s) over {interface}, which went down",
                 paths.len()
             );
-            self.book.remember_offers(interface, paths);
+            self.book
+                .remember_offers(OfferKey::Rnsd(interface.clone()), paths);
         }
     }
 
     /// `remember_rnsd_offers` for this node's own in-process interface `iface`.
     pub(crate) async fn remember_own_offers(&self, iface: AddressHash) {
-        let iface = iface.to_hex_string();
+        let hex = iface.to_hex_string();
         let paths: Vec<(String, u8)> = self
             .own_rows()
             .await
             .into_iter()
-            .filter(|(_, interface, _)| *interface == iface)
+            .filter(|(_, interface, _)| *interface == hex)
             .map(|(destination, _, hops)| (destination, hops))
             .collect();
-        self.book.remember_offers(&iface, paths);
+        self.book.remember_offers(OfferKey::InProcess(iface), paths);
     }
 
     /// After the rnsd interface `returned` came back: each of `wanted` whose path is worse
@@ -912,7 +941,7 @@ impl Routes<'_> {
         wanted: &HashSet<String>,
         asked_before: &Mutex<HashSet<String>>,
     ) -> usize {
-        let offers = self.book.offers_of(returned);
+        let offers = self.book.offers_of(&OfferKey::Rnsd(returned.to_string()));
         if offers.is_empty() {
             return 0;
         }
@@ -964,7 +993,7 @@ impl Routes<'_> {
         asked_before: &Mutex<HashSet<String>>,
     ) -> usize {
         let returned = iface.to_hex_string();
-        let offers = self.book.offers_of(&returned);
+        let offers = self.book.offers_of(&OfferKey::InProcess(iface));
         if offers.is_empty() {
             return 0;
         }
@@ -1939,9 +1968,12 @@ mod rnsd_tests {
         // Before each went down, Team Relay and the propagation node reached the
         // destination in fewer hops than the hub's 3, and the hub in 3.
         let dest = destination().to_hex_string();
-        book.remember_offers(TEAM_RELAY, [(dest.clone(), 1)]);
-        book.remember_offers("TCPInterface[Propagation Node]", [(dest.clone(), 2)]);
-        book.remember_offers(PUBLIC_HUB, [(dest, 3)]);
+        book.remember_offers(OfferKey::Rnsd(TEAM_RELAY.into()), [(dest.clone(), 1)]);
+        book.remember_offers(
+            OfferKey::Rnsd("TCPInterface[Propagation Node]".into()),
+            [(dest.clone(), 2)],
+        );
+        book.remember_offers(OfferKey::Rnsd(PUBLIC_HUB.into()), [(dest, 3)]);
         let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         let drops = || {
             rnsd.asked()
@@ -2048,7 +2080,10 @@ mod rnsd_tests {
         let wanted: HashSet<String> = [dest.clone()].into();
         let before = crate::testing::debug_snapshot().len();
         for offered in [Some(3), Some(2), None] {
-            book.remember_offers(PUBLIC_HUB, offered.map(|hops| (dest.clone(), hops)));
+            book.remember_offers(
+                OfferKey::Rnsd(PUBLIC_HUB.into()),
+                offered.map(|hops| (dest.clone(), hops)),
+            );
             let asked = Mutex::new(HashSet::new());
             assert_eq!(
                 routes.return_home_rnsd(PUBLIC_HUB, &wanted, &asked).await,
@@ -2082,7 +2117,10 @@ mod rnsd_tests {
         let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         routes.remember_rnsd_offers(&[TEAM_RELAY.to_string()]).await;
         let dest = destination().to_hex_string();
-        assert_eq!(book.offers_of(TEAM_RELAY), [(dest.clone(), 2)].into());
+        assert_eq!(
+            book.offers_of(&OfferKey::Rnsd(TEAM_RELAY.into())),
+            [(dest.clone(), 2)].into()
+        );
 
         let away = TempDir::new("routes-return-home-relay-back-away");
         let rnsd = rnsd_routing(PUBLIC_HUB, 3, vec![(TEAM_RELAY, true), (PUBLIC_HUB, true)]).await;
@@ -2118,7 +2156,7 @@ mod rnsd_tests {
             let transport = transport();
             let transitions = InterfaceTransitions::default();
             let book = RouteBook::default();
-            book.remember_offers(TEAM_RELAY, [(dest.clone(), 2)]);
+            book.remember_offers(OfferKey::Rnsd(TEAM_RELAY.into()), [(dest.clone(), 2)]);
             let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
             let asked = Mutex::new(HashSet::new());
             assert_eq!(
@@ -2165,7 +2203,7 @@ mod rnsd_tests {
         let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
         routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
         assert_eq!(
-            book.offers_of(RNSD_LAN),
+            book.offers_of(&OfferKey::Rnsd(RNSD_LAN.into())),
             [(destination().to_hex_string(), 1)].into()
         );
     }

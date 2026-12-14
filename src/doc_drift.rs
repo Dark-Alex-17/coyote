@@ -22,8 +22,9 @@ use crate::config::memory::{
 use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
-    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, LOCAL_LISTED_TWICE,
-    LOCAL_TAKES_NO_HOST, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig, MeshInterface,
+    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, InterfaceKind, LOCAL_EMPTY_INSTANCE,
+    LOCAL_LISTED_TWICE, LOCAL_TAKES_NO_HOST, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig,
+    MeshInterface,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -2586,7 +2587,7 @@ fn interface_warning_lines() -> Vec<String> {
 fn interface_warning_statuses() -> Vec<InterfaceStatus> {
     let reason = || "<reason>".to_string();
     let status =
-        |kind: &'static str, endpoint: Option<&str>, state: InterfaceState| InterfaceStatus {
+        |kind: InterfaceKind, endpoint: Option<&str>, state: InterfaceState| InterfaceStatus {
             label: "<label>".to_string(),
             kind,
             endpoint: endpoint.map(str::to_string),
@@ -2603,19 +2604,35 @@ fn interface_warning_statuses() -> Vec<InterfaceStatus> {
         }),
     };
     let statuses = vec![
-        status("local", Some("127.0.0.1:37428"), unreachable()),
-        status("private", Some("127.0.0.1:4242"), unreachable()),
-        status("lan", None, unreachable()),
-        status("private", Some("relay.example.net:4242"), unreachable()),
-        status("local", None, dial_failed(DialAdvice::StartRnsd)),
-        status("local", None, dial_failed(DialAdvice::Redialing)),
+        status(InterfaceKind::Local, Some("127.0.0.1:37428"), unreachable()),
         status(
-            "private",
+            InterfaceKind::Private,
+            Some("127.0.0.1:4242"),
+            unreachable(),
+        ),
+        status(InterfaceKind::Lan, None, unreachable()),
+        status(
+            InterfaceKind::Private,
+            Some("relay.example.net:4242"),
+            unreachable(),
+        ),
+        status(
+            InterfaceKind::Local,
+            None,
+            dial_failed(DialAdvice::StartRnsd),
+        ),
+        status(
+            InterfaceKind::Local,
+            None,
+            dial_failed(DialAdvice::Redialing),
+        ),
+        status(
+            InterfaceKind::Private,
             None,
             InterfaceState::Connecting { dial_failure: None },
         ),
         status(
-            "private",
+            InterfaceKind::Private,
             None,
             InterfaceState::Disconnected { reason: reason() },
         ),
@@ -2641,7 +2658,7 @@ fn interface_warning_statuses() -> Vec<InterfaceStatus> {
 }
 
 /// The `InterfaceStatus.kind` each configured interface type runs under.
-fn interface_kinds() -> Vec<&'static str> {
+fn interface_kinds() -> Vec<InterfaceKind> {
     [
         MeshInterface::Lan,
         MeshInterface::Local {
@@ -2661,10 +2678,10 @@ fn interface_kinds() -> Vec<&'static str> {
     // Every type spelt out with no `_` arm, so a new one stops this compiling until the
     // list above builds it too.
     .map(|interface| match interface {
-        MeshInterface::Lan => "lan",
-        MeshInterface::Local { .. } => "local",
-        MeshInterface::Private { .. } => "private",
-        MeshInterface::Public { .. } => "public",
+        MeshInterface::Lan => InterfaceKind::Lan,
+        MeshInterface::Local { .. } => InterfaceKind::Local,
+        MeshInterface::Private { .. } => InterfaceKind::Private,
+        MeshInterface::Public { .. } => InterfaceKind::Public,
     })
     .collect()
 }

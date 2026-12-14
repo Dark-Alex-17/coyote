@@ -7,6 +7,7 @@ use crate::config::mesh_config::propagation_sync_every;
 use crate::mesh::notify::{NoticeText, Notification, Source};
 use crate::mesh::propagation_fetch::{ASKED_FOR_SOURCE, FetchReport, SyncError};
 use crate::mesh::request::{RequestError, redact_hashes, short};
+use crate::mesh::token_bucket::TokenBucket;
 use crate::supervisor::notification::SystemNotification;
 
 use log::info;
@@ -103,22 +104,17 @@ pub(crate) trait IdleSink: Send + Sync {
 /// the calls made so far and the instants passed in. The driver consults it only for
 /// sources that are not exempt from folding.
 pub(crate) struct RateLimiter {
-    buckets: [Bucket; Source::ALL.len()],
-}
-
-struct Bucket {
-    source: Source,
-    tokens: u32,
-    last_refill: Option<Instant>,
+    buckets: [(Source, TokenBucket); Source::ALL.len()],
 }
 
 impl RateLimiter {
     pub(crate) fn new() -> Self {
         Self {
-            buckets: Source::ALL.map(|source| Bucket {
-                source,
-                tokens: IDLE_NOTIFY_BURST,
-                last_refill: None,
+            buckets: Source::ALL.map(|source| {
+                (
+                    source,
+                    TokenBucket::new(IDLE_NOTIFY_BURST, IDLE_NOTIFY_REFILL_INTERVAL),
+                )
             }),
         }
     }
@@ -127,35 +123,12 @@ impl RateLimiter {
     /// `IDLE_NOTIFY_REFILL_INTERVAL` since the bucket was last credited, capped at
     /// `IDLE_NOTIFY_BURST`.
     pub(crate) fn admit(&mut self, source: Source, now: Instant) -> bool {
-        let bucket = self
+        let (_, bucket) = self
             .buckets
             .iter_mut()
-            .find(|bucket| bucket.source == source)
+            .find(|(bucket_source, _)| *bucket_source == source)
             .expect("every Source has a bucket");
-        match bucket.last_refill {
-            None => bucket.last_refill = Some(now),
-            Some(last) => {
-                let elapsed = now.saturating_duration_since(last);
-                let intervals = elapsed.as_nanos() / IDLE_NOTIFY_REFILL_INTERVAL.as_nanos();
-                if intervals > 0 {
-                    let intervals = u32::try_from(intervals).unwrap_or(u32::MAX);
-                    bucket.tokens = bucket
-                        .tokens
-                        .saturating_add(intervals)
-                        .min(IDLE_NOTIFY_BURST);
-                    // Credit whole intervals only, so the remainder of a partial one
-                    // still counts towards the next token.
-                    bucket.last_refill = last
-                        .checked_add(IDLE_NOTIFY_REFILL_INTERVAL.saturating_mul(intervals))
-                        .or(Some(now));
-                }
-            }
-        }
-        if bucket.tokens == 0 {
-            return false;
-        }
-        bucket.tokens -= 1;
-        true
+        bucket.try_take(now)
     }
 }
 

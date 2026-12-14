@@ -1,6 +1,6 @@
 use crate::config::mesh_config::{
-    DEFAULT_LOCAL_RNSD_INSTANCE, DEFAULT_LOCAL_RNSD_PORT, EnvoyMemoryConfig, MeshConfig,
-    MeshInterface,
+    DEFAULT_LOCAL_RNSD_INSTANCE, DEFAULT_LOCAL_RNSD_PORT, EnvoyMemoryConfig, InterfaceKind,
+    MeshConfig, MeshInterface,
 };
 use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::mesh_envoy::{ENVOY_QUEUE_MAX, LEFT_BEFORE_ENVOY_RAN};
@@ -88,10 +88,11 @@ use crate::mesh::request::{
     OriginName, PathHash, RefusalCode, RequestError, RequestOptions, STATUS_PATH, redact_hashes,
     request as link_request, short,
 };
-use crate::mesh::routes::{Affected, LinkTry, RNSD_LAN, RouteBook, Routes};
+use crate::mesh::routes::{Affected, LanId, LinkTry, RNSD_LAN, RouteBook, Routes};
 use crate::mesh::sent_threads::SentThreads;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
+use crate::mesh::tcp_client_state::TcpClientState;
 use crate::mesh::trust::{
     Decision, InstancePresence, Mark, Rule, Tier, TrustStore, Verdict, decode_name_hash,
     parse_hash, row_derives,
@@ -348,7 +349,7 @@ enum InterfacePlan {
         endpoint: LocalEndpoint,
     },
     Tcp {
-        kind: &'static str,
+        kind: InterfaceKind,
         endpoint: String,
     },
 }
@@ -358,15 +359,15 @@ impl InterfacePlan {
         match self {
             Self::Lan => "lan".to_string(),
             Self::Local { endpoint } => local_label(endpoint),
-            Self::Tcp { kind, endpoint } => format!("{kind} {endpoint}"),
+            Self::Tcp { kind, endpoint } => format!("{} {endpoint}", kind.as_str()),
         }
     }
 
-    fn kind(&self) -> &'static str {
+    fn kind(&self) -> InterfaceKind {
         match self {
-            Self::Lan => "lan",
-            Self::Local { .. } => "local",
-            Self::Tcp { kind, .. } => kind,
+            Self::Lan => InterfaceKind::Lan,
+            Self::Local { .. } => InterfaceKind::Local,
+            Self::Tcp { kind, .. } => *kind,
         }
     }
 
@@ -502,7 +503,7 @@ impl fmt::Display for InterfaceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceStatus {
     pub label: String,
-    pub kind: &'static str,
+    pub kind: InterfaceKind,
     /// `host:port` for a relay, the rnsd endpoint for `local`; `None` for `lan`.
     pub endpoint: Option<String>,
     pub state: InterfaceState,
@@ -586,14 +587,12 @@ fn plan_interfaces(interfaces: &[MeshInterface]) -> Vec<InterfacePlan> {
             MeshInterface::Local { port, instance } => InterfacePlan::Local {
                 endpoint: LocalEndpoint::of(*port, instance.as_deref()),
             },
-            MeshInterface::Private { host, port } => InterfacePlan::Tcp {
-                kind: "private",
-                endpoint: format!("{host}:{port}"),
-            },
-            MeshInterface::Public { host, port } => InterfacePlan::Tcp {
-                kind: "public",
-                endpoint: format!("{host}:{port}"),
-            },
+            MeshInterface::Private { host, port } | MeshInterface::Public { host, port } => {
+                InterfacePlan::Tcp {
+                    kind: interface.kind(),
+                    endpoint: format!("{host}:{port}"),
+                }
+            }
         })
         .collect()
 }
@@ -1189,7 +1188,9 @@ impl MeshRuntime {
             let mut text = failures[0].clone();
             // A `local` refusal already names its one fix (start rnsd or fix
             // mesh.interfaces); the relay hint would stack a second next step on it.
-            if states[0].kind != "local" && states.iter().all(InterfaceStatus::is_loopback) {
+            if states[0].kind != InterfaceKind::Local
+                && states.iter().all(InterfaceStatus::is_loopback)
+            {
                 text.push_str(&loopback_hint(
                     states[0].endpoint.as_deref().unwrap_or_default(),
                 ));
@@ -2074,7 +2075,7 @@ impl MeshRuntime {
 
     /// The connected interfaces by kind only (`lan`, `local`, `private`, `public`), in
     /// config order; a later connect updates it the same way as `interfaces`.
-    pub(crate) fn interface_kinds(&self) -> Vec<&'static str> {
+    pub(crate) fn interface_kinds(&self) -> Vec<InterfaceKind> {
         self.connected_interfaces()
             .map(|status| status.kind)
             .collect()
@@ -2260,17 +2261,18 @@ impl MeshRuntime {
 
     /// `after_upstream_down` for LAN interfaces that went from reaching someone to reaching
     /// nobody (`lost`, as `lan_presence` names them).
-    fn after_lan_lost(self: &Arc<Self>, lost: Vec<String>) {
+    fn after_lan_lost(self: &Arc<Self>, lost: Vec<LanId>) {
         self.spawn_route_work(move |runtime| async move {
             let Some(transport) = runtime.transport_handle().await else {
                 return;
             };
             let routes = runtime.routes(&transport);
-            for lan in &lost {
-                if lan == RNSD_LAN {
-                    routes.remember_rnsd_offers(std::slice::from_ref(lan)).await;
-                } else if let Ok(host) = AddressHash::new_from_hex_string(lan) {
-                    routes.remember_own_offers(host).await;
+            for lan in lost {
+                match lan {
+                    LanId::RnsdAuto => {
+                        routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
+                    }
+                    LanId::InProcess(host) => routes.remember_own_offers(host).await,
                 }
             }
         });
@@ -2280,7 +2282,7 @@ impl MeshRuntime {
     /// `lan_presence` names them): the trusted sessions and filed nodes routed the long
     /// way round are asked for over it, each once per transition; `first_sighting` starts
     /// a new one.
-    fn after_lan_gained(self: &Arc<Self>, gained: Vec<String>, first_sighting: bool) {
+    fn after_lan_gained(self: &Arc<Self>, gained: Vec<LanId>, first_sighting: bool) {
         if first_sighting {
             self.begin_return_home_transition();
         }
@@ -2290,16 +2292,19 @@ impl MeshRuntime {
             };
             let routes = runtime.routes(&transport);
             let wanted = runtime.return_home_wanted();
-            for lan in &gained {
+            for lan in gained {
                 debug!("Mesh LAN interface {lan} reaches hosts again");
-                if lan == RNSD_LAN {
-                    routes
-                        .return_home_rnsd(lan, &wanted, &runtime.return_home_asked)
-                        .await;
-                } else if let Ok(host) = AddressHash::new_from_hex_string(lan) {
-                    routes
-                        .return_home_in_process(host, &wanted, &runtime.return_home_asked)
-                        .await;
+                match lan {
+                    LanId::RnsdAuto => {
+                        routes
+                            .return_home_rnsd(RNSD_LAN, &wanted, &runtime.return_home_asked)
+                            .await;
+                    }
+                    LanId::InProcess(host) => {
+                        routes
+                            .return_home_in_process(host, &wanted, &runtime.return_home_asked)
+                            .await;
+                    }
                 }
             }
         });
@@ -2308,7 +2313,7 @@ impl MeshRuntime {
     /// What each LAN interface reaches now, for `LanPresence`: every in-process `lan`
     /// channel by its hash, and the local rnsd's AutoInterfaces (`RNSD_LAN`) as its latest
     /// reading had them, with no call. `None` for a count that could not be read.
-    pub(crate) async fn lan_presence(&self) -> Vec<(String, Option<u64>)> {
+    pub(crate) async fn lan_presence(&self) -> Vec<(LanId, Option<u64>)> {
         let hosts: Vec<AddressHash> = self
             .interfaces
             .lock()
@@ -2323,7 +2328,7 @@ impl MeshRuntime {
         if let Some(transport) = self.transport_handle().await {
             for host in hosts {
                 counts.push((
-                    host.to_hex_string(),
+                    LanId::InProcess(host),
                     transport.interface_peer_count(&host).await,
                 ));
             }
@@ -2334,7 +2339,7 @@ impl MeshRuntime {
             .and_then(|reading| reading.lan)
         {
             counts.push((
-                RNSD_LAN.to_string(),
+                LanId::RnsdAuto,
                 match lan {
                     LanReading::Count(hosts) => Some(hosts),
                     LanReading::Unknown => None,
@@ -2431,7 +2436,7 @@ impl MeshRuntime {
     pub(crate) fn add_lan_row(&self) {
         self.interface_states.write().push(InterfaceStatus {
             label: "lan".to_string(),
-            kind: "lan",
+            kind: InterfaceKind::Lan,
             endpoint: None,
             state: InterfaceState::Connected,
         });
@@ -2493,7 +2498,10 @@ impl MeshRuntime {
         let interfaces = self.interface_states();
         let reading = self.rnsd_known().map(RnsdLanReader::reading_seen);
         let (rnsd_relay, rnsd_lan) = reading.map_or((false, false), rnsd_note_inputs);
-        let has_lan = rnsd_lan || interfaces.iter().any(|status| status.kind == "lan");
+        let has_lan = rnsd_lan
+            || interfaces
+                .iter()
+                .any(|status| status.kind == InterfaceKind::Lan);
         let known = knows_peers(self.listed_peers().iter().map(|peer| peer.last_seen), now);
         let relayed = on_relay(&interfaces, rnsd_relay);
         let note = lan_silent_note(known, relayed, has_lan);
@@ -3833,7 +3841,7 @@ async fn join_interface(
             join_local(transport, endpoint, options.connect_timeout, alone).await
         }
         InterfacePlan::Tcp { kind, endpoint } => {
-            join_tcp(transport, kind, endpoint, options.connect_timeout).await
+            join_tcp(transport, *kind, endpoint, options.connect_timeout).await
         }
     };
     match &joined {
@@ -4087,7 +4095,7 @@ fn dial_failure_sentence(kind: DialFailureKind, endpoint: &LocalEndpoint) -> Str
 /// the row.
 async fn join_tcp(
     transport: &Transport,
-    kind: &'static str,
+    kind: InterfaceKind,
     endpoint: &str,
     connect_timeout: Duration,
 ) -> Joined {
@@ -4096,13 +4104,14 @@ async fn join_tcp(
     let context = transport.iface_manager().lock().await.new_context(client);
     let hash = *context.channel.address();
     let handle = tokio::spawn(TcpClient::spawn(context));
+    let kind = kind.as_str();
     let label = format!("{kind} {endpoint}");
 
     let deadline = Instant::now() + connect_timeout + Duration::from_secs(1);
     let reason = loop {
-        let snapshot = status.to_json();
-        match snapshot["stream_state"].as_str() {
-            Some("connected") => {
+        let (state, last_error) = TcpClientState::with_last_error(&status);
+        match state {
+            TcpClientState::Connected => {
                 return Joined::Connected(JoinedInterface::Tcp {
                     hash,
                     handle,
@@ -4111,11 +4120,8 @@ async fn join_tcp(
                 });
             }
             // The client's first connect failed; it now retries forever on its own.
-            Some("reconnecting" | "closed") => {
-                break snapshot["last_error"]
-                    .as_str()
-                    .unwrap_or("connection refused")
-                    .to_string();
+            TcpClientState::Reconnecting | TcpClientState::Closed => {
+                break last_error.unwrap_or_else(|| "connection refused".to_string());
             }
             _ if Instant::now() >= deadline => break "connection timed out".to_string(),
             _ => sleep(CONNECT_POLL).await,
@@ -5151,7 +5157,7 @@ fn reconcile_tcp_after_lag(
             // Read before the state: the client marks a stream up before it counts it,
             // so every stream this count includes was up before the state is read.
             let streams = watch.status.connected_streams();
-            if watch.status.to_json()["stream_state"].as_str() == Some("connected") {
+            if TcpClientState::of(&watch.status) == TcpClientState::Connected {
                 if watch.recount(streams) && watch.connected {
                     return Some((watch.hash, Transition::Reconnect));
                 }
@@ -5552,7 +5558,8 @@ fn knows_peers(last_seen: impl IntoIterator<Item = SystemTime>, now: SystemTime)
 fn on_relay(interfaces: &[InterfaceStatus], rnsd_relay_online: bool) -> bool {
     rnsd_relay_online
         || interfaces.iter().any(|status| {
-            matches!(status.kind, "private" | "public") && status.state == InterfaceState::Connected
+            matches!(status.kind, InterfaceKind::Private | InterfaceKind::Public)
+                && status.state == InterfaceState::Connected
         })
 }
 
@@ -6604,7 +6611,7 @@ impl MeshSlot {
             || runtime
                 .interface_states()
                 .iter()
-                .any(|status| status.kind == "lan")
+                .any(|status| status.kind == InterfaceKind::Lan)
         {
             runtime.register_task(tokio::spawn(watch_interfaces(
                 Arc::downgrade(self),
@@ -18122,11 +18129,11 @@ mod tests {
             vec![
                 InterfacePlan::Lan,
                 InterfacePlan::Tcp {
-                    kind: "private",
+                    kind: InterfaceKind::Private,
                     endpoint: "127.0.0.1:4242".to_string(),
                 },
                 InterfacePlan::Tcp {
-                    kind: "public",
+                    kind: InterfaceKind::Public,
                     endpoint: "relay.example:4965".to_string(),
                 },
             ]
@@ -18570,7 +18577,7 @@ mod tests {
         fn relay(endpoint: &str) -> InterfaceStatus {
             InterfaceStatus {
                 label: format!("private {endpoint}"),
-                kind: "private",
+                kind: InterfaceKind::Private,
                 endpoint: Some(endpoint.to_string()),
                 state: InterfaceState::Connected,
             }
@@ -18590,7 +18597,7 @@ mod tests {
         assert!(
             !InterfaceStatus {
                 label: "lan".to_string(),
-                kind: "lan",
+                kind: InterfaceKind::Lan,
                 endpoint: None,
                 state: InterfaceState::Connected,
             }
@@ -18600,7 +18607,7 @@ mod tests {
             assert!(
                 InterfaceStatus {
                     label: format!("local rnsd at {endpoint}"),
-                    kind: "local",
+                    kind: InterfaceKind::Local,
                     endpoint: Some(endpoint.to_string()),
                     state: InterfaceState::Connected,
                 }
@@ -18640,7 +18647,7 @@ mod tests {
             }]
         );
         let status = plans[0].status(InterfaceState::Connecting { dial_failure: None });
-        assert_eq!(status.kind, "local");
+        assert_eq!(status.kind, InterfaceKind::Local);
         assert_eq!(status.label, format!("local rnsd at {endpoint}"));
         assert_eq!(status.endpoint, Some(endpoint.to_string()));
         assert!(status.is_loopback());
@@ -18900,7 +18907,7 @@ mod tests {
             (private_label(relay.port), InterfaceState::Connected)
         );
         assert_eq!(runtime.interfaces(), vec![private_label(relay.port)]);
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
 
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime).unwrap();
@@ -19195,7 +19202,7 @@ mod tests {
             matches!(&states[1].1, InterfaceState::Connecting { dial_failure: Some(DialFailure { reason, advice: DialAdvice::StartRnsd }) } if names_nothing_listening(reason, &endpoint)),
             "{states:?}"
         );
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
         let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
@@ -19204,7 +19211,10 @@ mod tests {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+        assert_eq!(
+            runtime.interface_kinds(),
+            vec![InterfaceKind::Private, InterfaceKind::Local]
+        );
         assert_eq!(
             runtime.interfaces(),
             vec![private_label(relay.port()), label.clone()]
@@ -19220,7 +19230,7 @@ mod tests {
             *state == lost
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
         // The client's `Connecting` follows the drop at once; the row keeps the drop
         // through it and through the redials the held port refuses.
         sleep(LOCAL_RECONNECT_WAIT + WATCH_SETTLE).await;
@@ -19233,7 +19243,10 @@ mod tests {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+        assert_eq!(
+            runtime.interface_kinds(),
+            vec![InterfaceKind::Private, InterfaceKind::Local]
+        );
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(connects_told(), 2, "{:?}", info_snapshot());
         let told: Vec<String> = notifier
@@ -19295,7 +19308,7 @@ mod tests {
             vec![(label.clone(), InterfaceState::Connected)],
             "the client's first Connected arrived within the start wait"
         );
-        assert_eq!(runtime.interface_kinds(), vec!["local"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Local]);
         assert_eq!(runtime.interfaces(), vec![label.clone()]);
         let transport = runtime.transport_handle().await.unwrap();
         assert!(
@@ -19390,7 +19403,7 @@ mod tests {
             "{:?}",
             states_of(&runtime)
         );
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
         assert_eq!(
             debug_snapshot()
                 .iter()
@@ -19414,7 +19427,10 @@ mod tests {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+        assert_eq!(
+            runtime.interface_kinds(),
+            vec![InterfaceKind::Private, InterfaceKind::Local]
+        );
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(
             info_snapshot()
@@ -19494,7 +19510,7 @@ mod tests {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["local"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Local]);
         sleep(WATCH_SETTLE * 2).await;
         let lost_line = format!("Mesh interface {label} lost rnsd; the transport is redialing it");
         let losses_told = warn_snapshot()
@@ -20698,7 +20714,7 @@ mod tests {
             .options(short_connect())
             .start()
             .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
+        assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
         let (slot, notifier) = notified_slot();
         let hooks = RecordingHookSink::attach(&slot.hooks());
         slot.install(runtime.clone()).unwrap();
@@ -20710,7 +20726,10 @@ mod tests {
         let (sink_handle, _) = serve_as_sink(listener).await;
         wait_for_mesh_line(&notifier, &format!("{} connected", private_label(held))).await;
 
-        assert_eq!(runtime.interface_kinds(), vec!["private", "private"]);
+        assert_eq!(
+            runtime.interface_kinds(),
+            vec![InterfaceKind::Private, InterfaceKind::Private]
+        );
         let refired = hooks.snapshot();
         assert!(
             !refired
@@ -21399,7 +21418,7 @@ mod tests {
         let handle = tokio::spawn(TcpClient::spawn(context));
         let (_stream, _) = listener.accept().await.unwrap();
         wait_until("the client to connect", || {
-            up.to_json()["stream_state"].as_str() == Some("connected")
+            TcpClientState::of(&up) == TcpClientState::Connected
         })
         .await;
         let watch = |status: &TcpRuntimeStatusHandle, connected_at_start| {
@@ -21507,7 +21526,7 @@ mod tests {
         }
         wait_until("every redial to be counted", || {
             status.connected_streams() == 1 + DROPS
-                && status.to_json()["stream_state"].as_str() == Some("connected")
+                && TcpClientState::of(&status) == TcpClientState::Connected
         })
         .await;
         let missed = match next_interface_event(&mut events).await {
@@ -22297,7 +22316,7 @@ mod tests {
             json["closed_events"].as_u64().unwrap_or_default()
                 + json["error_events"].as_u64().unwrap_or_default()
                 >= 1
-                && json["stream_state"].as_str() == Some("connected")
+                && TcpClientState::from_json(&json) == TcpClientState::Connected
         })
         .await;
         sleep(WATCH_SETTLE * 3).await;
@@ -22904,7 +22923,7 @@ mod tests {
         fn the_windows_vm_shape_gets_the_note_read_or_not_yet_read() {
             let local = InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".to_string(),
-                kind: "local",
+                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".to_string()),
                 state: InterfaceState::Connected,
             };
@@ -23054,8 +23073,8 @@ mod tests {
         /// client online counts by itself.
         #[test]
         fn a_connected_relay_or_an_online_rnsd_tcp_client_counts_as_on_a_relay() {
-            let status = |kind: &'static str, state: InterfaceState| InterfaceStatus {
-                label: kind.to_string(),
+            let status = |kind: InterfaceKind, state: InterfaceState| InterfaceStatus {
+                label: kind.as_str().to_string(),
                 kind,
                 endpoint: None,
                 state,
@@ -23066,16 +23085,23 @@ mod tests {
             };
             assert!(!on_relay(&[], false));
             assert!(on_relay(&[], true));
-            for kind in ["private", "public"] {
+            for kind in [InterfaceKind::Private, InterfaceKind::Public] {
                 assert!(on_relay(&[status(kind, InterfaceState::Connected)], false));
-                assert!(!on_relay(&[status(kind, down())], false), "{kind}");
-                assert!(on_relay(&[status(kind, down())], true), "{kind}");
+                assert!(
+                    !on_relay(&[status(kind, down())], false),
+                    "{}",
+                    kind.as_str()
+                );
+                assert!(on_relay(&[status(kind, down())], true), "{}", kind.as_str());
             }
             assert!(!on_relay(
                 &[
-                    status("lan", InterfaceState::Connected),
-                    status("local", InterfaceState::Connected),
-                    status("private", InterfaceState::Connecting { dial_failure: None }),
+                    status(InterfaceKind::Lan, InterfaceState::Connected),
+                    status(InterfaceKind::Local, InterfaceState::Connected),
+                    status(
+                        InterfaceKind::Private,
+                        InterfaceState::Connecting { dial_failure: None }
+                    ),
                 ],
                 false
             ));
@@ -23184,7 +23210,7 @@ mod tests {
             json["closed_events"].as_u64().unwrap_or_default()
                 + json["error_events"].as_u64().unwrap_or_default()
                 >= 1
-                && json["stream_state"].as_str() != Some("connected")
+                && TcpClientState::from_json(&json) != TcpClientState::Connected
         })
         .await;
         sleep(WATCH_SETTLE * 2).await;

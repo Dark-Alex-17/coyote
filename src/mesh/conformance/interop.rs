@@ -4,7 +4,9 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, MeshConfig, MeshInterface};
+use crate::config::mesh_config::{
+    DEFAULT_LOCAL_RNSD_INSTANCE, InterfaceKind, MeshConfig, MeshInterface,
+};
 use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
@@ -2564,7 +2566,7 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     )
     .await;
     for node in [&a, &b] {
-        assert_eq!(node.runtime.interface_kinds(), ["local"]);
+        assert_eq!(node.runtime.interface_kinds(), [InterfaceKind::Local]);
         assert_eq!(
             node.runtime.interface_states()[0].state,
             InterfaceState::Connected
