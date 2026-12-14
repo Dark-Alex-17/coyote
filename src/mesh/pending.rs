@@ -1287,6 +1287,34 @@ mod tests {
         assert!(open.contains(&format!("q{PENDING_MAX_ENTRIES:04}")));
     }
 
+    /// `list` orders by the `sent_at` text, not the time it names; across offsets the
+    /// two disagree. `adopt` files the records without evicting against the wall clock.
+    #[test]
+    fn correlations_list_orders_offset_stamps_by_their_text() {
+        let tmp = TempDir::new("pending-list-offset-order");
+        let now = Rfc3339::from("2026-01-01T07:00:00Z").time().unwrap();
+        let later_in_time = PendingRecord {
+            sent_at: "2026-01-01T06:00:00Z".into(),
+            ..record("q-utc", now, PendingState::Open)
+        };
+        let later_in_text = PendingRecord {
+            sent_at: "2026-01-01T10:00:00+05:00".into(),
+            ..record("q-offset", now, PendingState::Open)
+        };
+        let correlations = Correlations::new();
+        correlations.adopt(
+            PendingStore::new(&tmp.path, "own"),
+            vec![later_in_time, later_in_text],
+        );
+
+        let listed: Vec<String> = correlations
+            .list()
+            .into_iter()
+            .map(|correlation| correlation.record.id)
+            .collect();
+        assert_eq!(listed, ["q-offset", "q-utc"]);
+    }
+
     fn reply_to(id: &str) -> PeerMessage {
         PeerMessage::fixture()
             .with_content(format!("answer to {id}"))
@@ -1449,6 +1477,37 @@ mod tests {
             );
         }
         assert!(other_sessions_asked(&tmp.path.join("nowhere"), "own", now).is_empty());
+    }
+
+    /// The other sessions' questions are ordered by the `sent_at` text, not the time it
+    /// names; across offsets the two disagree.
+    #[test]
+    fn other_sessions_asked_orders_offset_stamps_by_their_text() {
+        let tmp = TempDir::new("pending-other-sessions-offset-order");
+        let now = Rfc3339::from("2026-01-01T07:00:00Z").time().unwrap();
+        PendingStore::new(&tmp.path, "a")
+            .upsert(
+                PendingRecord {
+                    sent_at: "2026-01-01T06:00:00Z".into(),
+                    ..record("a-utc", now, PendingState::Open)
+                },
+                now,
+            )
+            .unwrap();
+        PendingStore::new(&tmp.path, "b")
+            .upsert(
+                PendingRecord {
+                    sent_at: "2026-01-01T10:00:00+05:00".into(),
+                    ..record("b-offset", now, PendingState::Open)
+                },
+                now,
+            )
+            .unwrap();
+
+        let asks = other_sessions_asked(&tmp.path, "own", now);
+
+        let listed: Vec<&str> = asks.iter().map(|ask| ask.record.id.as_str()).collect();
+        assert_eq!(listed, ["b-offset", "a-utc"]);
     }
 
     /// A reply belongs to the session whose store lists its question asked of the signer,
