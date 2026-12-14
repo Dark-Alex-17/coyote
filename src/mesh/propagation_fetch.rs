@@ -2115,6 +2115,7 @@ async fn process_bodies(
 mod tests {
     use super::*;
     use crate::mesh::access::{AccessRouting, AccessSurface, access_message, validate_access};
+    use crate::mesh::destination_address;
     use crate::mesh::events::MeshHooks;
     use crate::mesh::knock::{
         KnockGate, KnockIntro, KnockRouting, KnockSurface, RecordingSurface, knock_message,
@@ -2133,7 +2134,6 @@ mod tests {
     use crate::mesh::test_support::{
         TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch, warning_naming,
     };
-    use crate::mesh::{Rfc3339, destination_address};
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -6430,6 +6430,7 @@ mod tests {
         /// again. A's sync then takes them, the first answering A's open question.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_held_reply_is_left_for_the_session_that_asked_and_answers_it_there() {
+            use crate::mesh::Rfc3339;
             use crate::mesh::pending::{
                 CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
             };
