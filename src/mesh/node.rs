@@ -18553,6 +18553,171 @@ mod tests {
         assert_eq!(session.mesh_instance_id(), None);
     }
 
+    /// Starts a node for a session already holding `instance_id`, so a test can plant
+    /// that instance's files before the start opens them.
+    async fn start_as_instance(
+        tmp: &TempDir,
+        config: &MeshConfig,
+        instance_id: &str,
+    ) -> Result<Arc<MeshRuntime>> {
+        let mut session = Session::default();
+        session.set_mesh_instance_id(instance_id.to_string());
+        MeshRuntime::start(
+            config,
+            true,
+            &mut session,
+            mesh_paths(tmp),
+            NodeOptions::default(),
+        )
+        .await
+    }
+
+    fn plant(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_opens_grants_before_sent_threads_and_files_no_row_when_grants_fail() {
+        let tmp = TempDir::new("node-start-grants-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let grants = GrantStore::new(&paths.cache_dir, &instance_id);
+        plant(grants.path(), "not a grant record\n");
+        let shared_sent_threads = mesh_cache_dir(&paths.cache_dir).join("sent-threads.json");
+        plant(
+            &shared_sent_threads,
+            r#"{"version":1,"sent":[],"received":[]}"#,
+        );
+
+        let err = start_as_instance(&tmp, &private_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a corrupt grants file must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!("Mesh grant store '{}'", grants.path().display())),
+            "{err}"
+        );
+        assert!(
+            shared_sent_threads.exists(),
+            "the sent-threads open, which deletes the shared leftover, never ran"
+        );
+        assert!(
+            !instances::sessions_by_instance(&paths.cache_dir).contains_key(&instance_id),
+            "a failed start files no registry row"
+        );
+        assert!(
+            InstanceLock::acquire(&paths.cache_dir, &instance_id).is_ok(),
+            "a failed start releases its instance lock"
+        );
+        assert!(
+            paths.identity_path.exists(),
+            "the stores open after the identity is minted"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_opens_sent_threads_before_the_card_refusals() {
+        let tmp = TempDir::new("node-start-sent-threads-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let sent_threads =
+            mesh_cache_dir(&paths.cache_dir).join(format!("sent-threads-{instance_id}.json"));
+        plant(&sent_threads, r#"{"version":99,"sent":[],"received":[]}"#);
+        plant(
+            &card_refusals_path(&paths.cache_dir, &instance_id),
+            "not json",
+        );
+
+        let err = start_as_instance(&tmp, &private_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a sent-threads list of another version must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!(
+                "Mesh sent-threads list '{}' is version 99",
+                sent_threads.display()
+            )),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_opens_the_card_refusals_before_it_prunes_the_envoy_memory() {
+        let tmp = TempDir::new("node-start-card-refusals-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let card_refusals = card_refusals_path(&paths.cache_dir, &instance_id);
+        let config = MeshConfig {
+            envoy_memory: EnvoyMemoryConfig {
+                enabled: true,
+                ttl_hours: 1,
+                ..EnvoyMemoryConfig::default()
+            },
+            ..private_config(1)
+        };
+        let planted =
+            EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).unwrap();
+        planted
+            .save(
+                REMEMBERED_PEER,
+                &remembered_from(),
+                "stale",
+                peer_turns(),
+                two_hours_ago(),
+            )
+            .unwrap();
+        plant(&card_refusals, "not json");
+
+        let err = start_as_instance(&tmp, &config, &instance_id)
+            .await
+            .err()
+            .expect("a corrupt card-refusal list must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!(
+                "Mesh card-refusal list '{}'",
+                card_refusals.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            remembered_record(&planted, "stale").exists(),
+            "the envoy memory is pruned only after the card refusals open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_refused_by_a_held_instance_lock_touches_neither_identity_nor_stores() {
+        let tmp = TempDir::new("node-start-lock-held");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let _held = InstanceLock::acquire(&paths.cache_dir, &instance_id).unwrap();
+        let shared_sent_threads = mesh_cache_dir(&paths.cache_dir).join("sent-threads.json");
+        plant(
+            &shared_sent_threads,
+            r#"{"version":1,"sent":[],"received":[]}"#,
+        );
+
+        let err = start_as_instance(&tmp, &private_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a held instance lock must refuse the start");
+
+        assert_eq!(
+            err.to_string(),
+            "This session already has mesh enabled in this Coyote process. Run `.mesh off` first, then `.mesh on` to start it again."
+        );
+        assert!(shared_sent_threads.exists());
+        assert!(!paths.identity_path.exists());
+    }
+
     #[tokio::test]
     async fn start_with_function_calling_disabled_is_refused() {
         let TestNodeAttempt {
@@ -27450,6 +27615,46 @@ mod tests {
             .to_string();
 
         assert!(err.contains(".mesh off"), "{err}");
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// The answered question has no reply, so reopening the pending file would drop it
+    /// and rewrite the file; a refused install must not get that far.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_second_install_leaves_the_pending_file_unread() {
+        let started = started_runtime("node-install-twice-pending").await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let store = PendingStore::new(
+            started.runtime.cache_dir(),
+            &started.runtime.current_instance_id(),
+        );
+        store
+            .upsert(
+                PendingRecord {
+                    state: PendingState::Answered,
+                    ..pending("q-answered")
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+
+        let err = slot
+            .install(started.runtime.clone())
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, MESH_ALREADY_ON);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        reopen_pending(&store);
+        assert_ne!(
+            std::fs::read(store.path()).unwrap(),
+            before,
+            "a reopen would have rewritten the file"
+        );
         assert!(slot.stop().await.unwrap());
         started.relay_handle.abort();
     }
