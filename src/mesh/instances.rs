@@ -138,7 +138,7 @@ pub(crate) fn live(cache_dir: &Path) -> HashMap<String, InstanceRow> {
 /// an older Coyote wrote is cache this build replaces, so it reads as empty with a debug
 /// line only.
 pub(crate) fn by_destination(cache_dir: &Path) -> Sessions {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     REGISTRY_READS.with(|reads| reads.set(reads.get() + 1));
     let path = registry_path(cache_dir);
     match read_judged_rows(&path, SystemTime::now()) {
@@ -186,7 +186,7 @@ pub(crate) fn by_destination(cache_dir: &Path) -> Sessions {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 thread_local! {
     /// How many registry reads `by_destination` has made on this thread, so a test can
     /// pin how many one caller costs. Counted per thread because tests running beside
@@ -195,7 +195,7 @@ thread_local! {
     static REGISTRY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn registry_reads() -> usize {
     REGISTRY_READS.with(std::cell::Cell::get)
 }
