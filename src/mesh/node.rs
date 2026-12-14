@@ -25546,6 +25546,103 @@ mod tests {
             started.relay_handle.abort();
         }
 
+        /// A person name that reads as one of your running sessions' names, whether your
+        /// own alias or one the peer advertised, is left out of both namers and of the
+        /// address list, so the name only ever means your session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn both_namers_hide_a_person_name_that_reads_as_a_running_session_name() {
+            let started = started_runtime("node-names-hide-running").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            runtime.rename_session("main");
+            let [build, review] = [0x10, 0x11].map(|byte| hex_lower(&[byte; 16]));
+            let cache_dir = &runtime.cache_dir;
+            for (id, destination, session) in [
+                ("build-id", &build, "build"),
+                ("review-id", &review, "Review"),
+            ] {
+                let row =
+                    InstanceRow::started_now(destination.to_string(), session.to_string(), None);
+                instances::register(cache_dir, id, row);
+            }
+
+            let [a, b, c] = [0x31, 0x32, 0x33].map(|byte| hex_lower(&[byte; 16]));
+            let derived = |identity: &str, origin: [u8; NAME_HASH_LEN]| {
+                destination_address(&origin, &parse_hash(identity).unwrap()).to_hex_string()
+            };
+            let sighting =
+                |destination: &str, identity: &str, origin: [u8; NAME_HASH_LEN]| PeerSighting {
+                    destination_hash: destination.to_string(),
+                    identity_hash: identity.to_string(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                };
+            let [a_dest, b_dest, c_dest] = [(&a, 1), (&b, 2), (&c, 3)].map(|(identity, byte)| {
+                let destination = derived(identity, [byte; NAME_HASH_LEN]);
+                runtime
+                    .peers()
+                    .observe(sighting(&destination, identity, [byte; NAME_HASH_LEN]), now);
+                destination
+            });
+            let trust = runtime.trust();
+            trust.set_person_alias(&a, Some("build"), &[]).unwrap();
+            trust
+                .trust_destination(slot.as_ref(), &b_dest, TrustOptions::default(), now)
+                .unwrap();
+            assert!(
+                trust
+                    .record_advertised(&b, &b_dest, Some("review"), Some("b-box"))
+                    .unwrap()
+            );
+            trust.set_person_alias(&c, Some("carol"), &[]).unwrap();
+
+            let hashes = |identity: &str, destination: &str| {
+                format!("{} / {}", short(identity), short(destination))
+            };
+            for namer in [runtime.namer(), runtime.owner_namer()] {
+                assert_eq!(
+                    namer.who(Some(&a), &a_dest).to_string(),
+                    hashes(&a, &a_dest)
+                );
+                assert_eq!(
+                    namer.who(Some(&c), &c_dest).to_string(),
+                    format!("carol / {}", short(&c_dest))
+                );
+            }
+            assert_eq!(
+                runtime.namer().who(Some(&b), &b_dest).to_string(),
+                format!("{} / b-box", short(&b))
+            );
+            assert_eq!(
+                runtime.owner_namer().who(Some(&b), &b_dest).to_string(),
+                hashes(&b, &b_dest)
+            );
+
+            let names = runtime.address_names();
+            let you = runtime.fingerprint.clone();
+            let identity_of = |target: &NameTarget| match target {
+                NameTarget::Session { identity, .. }
+                | NameTarget::User { identity, .. }
+                | NameTarget::UserSession { identity, .. } => identity.clone(),
+            };
+            let build_not_yours = |name: &AddressName| {
+                name.name == "build"
+                    && !matches!(&name.target, NameTarget::Session { identity, .. } if *identity == you)
+            };
+            let review_of_b = |name: &AddressName| {
+                name.name.eq_ignore_ascii_case("review") && identity_of(&name.target) == b
+            };
+            assert!(!names.iter().any(build_not_yours), "{names:?}");
+            assert!(!names.iter().any(review_of_b), "{names:?}");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
         /// The running sessions, the ended ones, `you` and the namer behind the user
         /// names all come from one registry read, so they judge the same sessions alive.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
