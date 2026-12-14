@@ -29444,6 +29444,149 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// A re-key one refused row asks for, with the fork lock it holds until the re-key
+    /// has been refused.
+    #[cfg(unix)]
+    type RefusedRekey = (ForkRekey, Option<InstanceLock>);
+
+    #[cfg(unix)]
+    type RefuseRekey = fn(&Path, &str, &str) -> RefusedRekey;
+
+    #[cfg(unix)]
+    fn rekey_from_to(original_id: &str, fork_id: &str) -> ForkRekey {
+        ForkRekey {
+            original_instance_id: Some(original_id.to_string()),
+            fork_instance_id: fork_id.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused_by_unreadable_fork_grants(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_unreadable_fork_grants(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_newer_fork_sent_threads(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_newer_fork_sent_threads(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_the_wrong_original(_: &Path, _: &str, fork_id: &str) -> RefusedRekey {
+        (rekey_from_to(&fresh_instance_id(), fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_the_held_fork_lock(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        let held = InstanceLock::acquire(cache_dir, fork_id).unwrap();
+        (rekey_from_to(original_id, fork_id), Some(held))
+    }
+
+    /// Every step of a re-key that can refuse it: the two fork files, opened before the
+    /// node re-keys, and the runtime's own re-key after every store was rebound.
+    #[cfg(unix)]
+    const REFUSED_REKEYS: [(&str, RefuseRekey); 4] = [
+        ("fork grants unreadable", refused_by_unreadable_fork_grants),
+        (
+            "fork sent-threads newer",
+            refused_by_newer_fork_sent_threads,
+        ),
+        ("wrong original", refused_by_the_wrong_original),
+        ("fork lock held", refused_by_the_held_fork_lock),
+    ];
+
+    /// Wherever a re-key is refused, the slot is left on the original exactly as it was:
+    /// the same instance, the very grant store, sent-threads list and envoy memory it
+    /// served, its open questions, its inbound file, and its parked messages still parked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ttl_hours: 1,
+            ..EnvoyMemoryConfig::default()
+        };
+        for (refused, refuse) in REFUSED_REKEYS {
+            let started = started_runtime_with(
+                &format!("node-rekey-scope-kept-{}", refused.replace(' ', "-")),
+                |c| c.envoy_memory = config.clone(),
+            )
+            .await;
+            let runtime = &started.runtime;
+            let cache_dir = runtime.cache_dir().to_path_buf();
+            let original_id = runtime.current_instance_id();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            slot.correlations().open(pending("q-original")).unwrap();
+            let message = peer_message(PeerKind::Message, "m-parked", None);
+            let received = ReceivedFacts::of(&message);
+            slot.held
+                .lock()
+                .entry(message.source_identity.clone())
+                .or_default()
+                .push_back(HeldMessage { message, received });
+            slot.held_count.fetch_add(1, Ordering::SeqCst);
+            let grants_before = runtime.serving().grants();
+            let sent_threads_before = runtime.sent_threads();
+            let envoy_memory_before = runtime
+                .envoy_memory()
+                .expect("an enabled store is opened at start");
+            let inbound_path_before = slot.inbound_store().unwrap().path().to_path_buf();
+            let (rekey, held_lock) = refuse(&cache_dir, &original_id, &fresh_instance_id());
+
+            slot.rekey(rekey).await.unwrap_err();
+            drop(held_lock);
+
+            assert_eq!(
+                runtime.current_instance_id(),
+                original_id,
+                "{refused}: the original instance is still served"
+            );
+            assert!(
+                Arc::ptr_eq(&grants_before, &runtime.serving().grants()),
+                "{refused}: the original's grant store itself is served"
+            );
+            assert!(
+                Arc::ptr_eq(&sent_threads_before, &runtime.sent_threads()),
+                "{refused}: the original's sent-threads list itself records"
+            );
+            assert!(
+                Arc::ptr_eq(&envoy_memory_before, &runtime.envoy_memory().unwrap()),
+                "{refused}: the original's envoy memory itself is bound"
+            );
+            assert!(
+                slot.correlations().is_open("q-original"),
+                "{refused}: the original's question is still open"
+            );
+            assert_eq!(
+                slot.inbound_store().unwrap().path(),
+                inbound_path_before,
+                "{refused}: the inbound store is the original's file"
+            );
+            assert_eq!(
+                slot.held_count.load(Ordering::SeqCst),
+                1,
+                "{refused}: still parked"
+            );
+            assert_eq!(slot.peer_inbox().len(), 0, "{refused}: nothing filed");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
     /// The fork's grant store is opened at its own reading of the clock, taken when the
     /// grants are rebound, not the `now` the sweep and the carries share.
     #[test]
