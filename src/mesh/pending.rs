@@ -4260,6 +4260,38 @@ mod tests {
         assert_eq!(inbound_store.list(now).unwrap(), inbound_records);
     }
 
+    /// A file read and written straight back is byte-identical, a stamp with an offset
+    /// and a fraction included.
+    #[test]
+    fn hand_written_version_2_lines_write_back_byte_for_byte() {
+        let tmp = TempDir::new("pending-golden-rewrite");
+        let pending = PendingStore::new(&tmp.path, "inst");
+        let inbound_store = InboundStore::new(&tmp.path, "inst");
+        fs::create_dir_all(pending.path().parent().unwrap()).unwrap();
+        let offset = "1970-01-01T05:16:40.5+05:00";
+        let pending_text = GOLDEN_PENDING.replace("1970-01-01T00:16:40Z", offset);
+        let inbound_text = GOLDEN_INBOUND.replace("1970-01-01T00:16:40Z", offset);
+        for (golden, text) in [
+            (GOLDEN_PENDING, &pending_text),
+            (GOLDEN_INBOUND, &inbound_text),
+        ] {
+            assert_ne!(golden, text.as_str(), "the offset stamp is in the file");
+        }
+
+        for text in [GOLDEN_PENDING, &pending_text] {
+            fs::write(pending.path(), text).unwrap();
+            let records = pending.file.list().unwrap();
+            pending.file.write_all(&records).unwrap();
+            assert_eq!(fs::read_to_string(pending.path()).unwrap(), text);
+        }
+        for text in [GOLDEN_INBOUND, &inbound_text] {
+            fs::write(inbound_store.path(), text).unwrap();
+            let records = inbound_store.file.list().unwrap();
+            inbound_store.file.write_all(&records).unwrap();
+            assert_eq!(fs::read_to_string(inbound_store.path()).unwrap(), text);
+        }
+    }
+
     /// A new id goes to the head of the file and a known one is replaced where it stands.
     #[test]
     fn a_new_record_goes_first_and_a_known_one_keeps_its_place() {

@@ -1136,6 +1136,24 @@ mod tests {
         assert_eq!(fs::read_to_string(cache.path()).unwrap(), GOLDEN_KNOCKS);
     }
 
+    /// A file read and written straight back is byte-identical, a stamp with an offset
+    /// and a fraction included.
+    #[test]
+    fn the_knock_cache_writes_back_what_it_read_byte_for_byte() {
+        let tmp = TempDir::new("knocks-golden-rewrite");
+        let cache = KnockCache::new(&tmp.path, 24);
+        fs::create_dir_all(cache.path().parent().unwrap()).unwrap();
+        let offset = GOLDEN_KNOCKS.replace("1970-01-01T01:06:40Z", "1970-01-01T06:06:40.5+05:00");
+        assert_ne!(offset, GOLDEN_KNOCKS, "the offset stamp is in the file");
+
+        for text in [GOLDEN_KNOCKS, &offset] {
+            fs::write(cache.path(), text).unwrap();
+            let records = cache.file.list().unwrap();
+            cache.file.write_all(&records).unwrap();
+            assert_eq!(fs::read_to_string(cache.path()).unwrap(), text);
+        }
+    }
+
     /// Each line the reader refuses, by the whole text of its refusal.
     #[test]
     fn every_load_refusal_is_pinned_word_for_word() {
