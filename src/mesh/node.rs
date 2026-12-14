@@ -752,6 +752,93 @@ struct DestinationState {
     last_announce: Option<Instant>,
 }
 
+/// The files one mesh instance id owns under the cache dir: its lock, its stores, its
+/// pending questions and its registry row. A key, not an owner: what it opens is handed
+/// back to the caller, which holds it.
+#[derive(Debug, Clone)]
+struct InstanceScope {
+    cache_dir: PathBuf,
+    instance_id: String,
+}
+
+struct InstanceStores {
+    grants: GrantStore,
+    sent_threads: SentThreads,
+    card_cadence: CardCadence,
+    envoy_memory: Option<Arc<EnvoySessions>>,
+}
+
+struct InstanceQuestions {
+    store: PendingStore,
+    inbound: InboundStore,
+    pending: Vec<PendingRecord>,
+}
+
+impl InstanceScope {
+    fn new(cache_dir: &Path, instance_id: &str) -> Self {
+        Self {
+            cache_dir: cache_dir.to_path_buf(),
+            instance_id: instance_id.to_string(),
+        }
+    }
+
+    fn acquire_lock(&self) -> Result<InstanceLock> {
+        InstanceLock::acquire(&self.cache_dir, &self.instance_id)
+    }
+
+    /// Opens the stores a start serves from. The order is load-bearing: a store that
+    /// refuses ends the start with every later one unopened, so the disk changes a later
+    /// open makes (the shared sent-threads leftover deleted, the envoy memory pruned)
+    /// never happen. `known_peer` says which card refusals are kept.
+    fn open_stores(
+        &self,
+        config: &MeshConfig,
+        known_peer: impl Fn(&str) -> bool,
+        #[cfg(all(test, unix))] pending_grants: PendingGrants,
+    ) -> Result<InstanceStores> {
+        let grants = GrantStore::open(&self.cache_dir, &self.instance_id, SystemTime::now())?;
+        let sent_threads = SentThreads::open(&self.cache_dir, &self.instance_id)?;
+        let card_cadence =
+            CardCadence::persisted(card_refusals_path(&self.cache_dir, &self.instance_id))?;
+        #[cfg(all(test, unix))]
+        let card_cadence = card_cadence.with_pending_grants(pending_grants);
+        card_cadence.prune_refusals(known_peer);
+        let envoy_memory =
+            EnvoySessions::open(&self.cache_dir, &self.instance_id, &config.envoy_memory)
+                .map(Arc::new);
+        if let Some(store) = &envoy_memory {
+            prune_envoy_memory(store);
+        }
+        Ok(InstanceStores {
+            grants,
+            sent_threads,
+            card_cadence,
+            envoy_memory,
+        })
+    }
+
+    /// The instance's pending and inbound stores, with the questions the pending file
+    /// holds reopened as `reopen_pending` says.
+    fn open_questions(&self) -> InstanceQuestions {
+        let store = PendingStore::new(&self.cache_dir, &self.instance_id);
+        let inbound = InboundStore::new(&self.cache_dir, &self.instance_id);
+        let pending = reopen_pending(&store);
+        InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        }
+    }
+
+    fn register(&self, row: InstanceRow) {
+        instances::register(&self.cache_dir, &self.instance_id, row);
+    }
+
+    fn unregister(&self) {
+        instances::unregister(&self.cache_dir, &self.instance_id);
+    }
+}
+
 /// The instance and destination the node speaks for, readable without waiting on the
 /// `destination` mutex: the peer surface and the pending store are asked for them on
 /// paths that cannot `.await`.
@@ -1066,7 +1153,8 @@ impl MeshRuntime {
         trust.set_collision_protection(config.collision_protection);
 
         let instance_id = session.ensure_mesh_instance_id().to_string();
-        let lock = InstanceLock::acquire(&paths.cache_dir, &instance_id)?;
+        let scope = InstanceScope::new(&paths.cache_dir, &instance_id);
+        let lock = scope.acquire_lock()?;
         let identity_lock = IdentityLock::share(&paths.identity_path)?;
         let minted = !paths.identity_path.exists();
         let core_identity = identity::load_or_mint_identity(&paths.identity_path)?;
@@ -1083,18 +1171,17 @@ impl MeshRuntime {
             SystemTime::now(),
             &config.propagation_node_hashes(),
         )?);
-        let grants = GrantStore::open(&paths.cache_dir, &instance_id, SystemTime::now())?;
-        let sent_threads = SentThreads::open(&paths.cache_dir, &instance_id)?;
-        let card_cadence =
-            CardCadence::persisted(card_refusals_path(&paths.cache_dir, &instance_id))?;
-        #[cfg(all(test, unix))]
-        let card_cadence = card_cadence.with_pending_grants(pending_grants);
-        card_cadence.prune_refusals(|destination| peers.get(destination).is_some());
-        let envoy_memory =
-            EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).map(Arc::new);
-        if let Some(store) = &envoy_memory {
-            prune_envoy_memory(store);
-        }
+        let InstanceStores {
+            grants,
+            sent_threads,
+            card_cadence,
+            envoy_memory,
+        } = scope.open_stores(
+            config,
+            |destination| peers.get(destination).is_some(),
+            #[cfg(all(test, unix))]
+            pending_grants,
+        )?;
         let inbox_dir = config
             .fetch
             .inbox_dir_with(|configured| (options.translate_inbox_dir)(configured));
@@ -1264,7 +1351,7 @@ impl MeshRuntime {
             session.name().to_string(),
             options.agent.clone(),
         );
-        instances::register(&paths.cache_dir, &instance_id, instance_row.clone());
+        scope.register(instance_row.clone());
 
         // Nothing fallible may follow: a failure once the tasks exist would leak them.
         let knock_gate = Arc::new(KnockGate::new(
@@ -3369,7 +3456,7 @@ impl MeshRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         let deadline = stop_transport(transport, interfaces, deadline).await;
         drain_request_handlers(&self.request_handler, deadline).await;
-        instances::unregister(&self.cache_dir, &state.instance_id);
+        InstanceScope::new(&self.cache_dir, &state.instance_id).unregister();
         state.lock = None;
         *self.identity_lock.lock() = None;
         let instance_id = state.instance_id.clone();
@@ -6401,9 +6488,12 @@ impl MeshSlot {
         if self.get().is_some() {
             bail!(MESH_ALREADY_ON);
         }
-        let store = PendingStore::new(runtime.cache_dir(), &runtime.current_instance_id());
-        let inbound = InboundStore::new(runtime.cache_dir(), &runtime.current_instance_id());
-        let pending = reopen_pending(&store);
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
+            .open_questions();
         // Nothing may `.await` while this guard is held: the status handler reads the same
         // lock for the display name.
         let mut slot = self.inner.write();
