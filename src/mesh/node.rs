@@ -29104,6 +29104,333 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// A fork grants file the store cannot read, so a re-key to `fork_id` fails opening
+    /// the fork's grants.
+    fn write_unreadable_fork_grants(cache_dir: &Path, fork_id: &str) {
+        let fork_store = GrantStore::new(cache_dir, fork_id);
+        std::fs::create_dir_all(fork_store.path().parent().unwrap()).unwrap();
+        std::fs::write(fork_store.path(), "not a grant record\n").unwrap();
+    }
+
+    /// A fork sent-threads list at a version this build does not write, so a re-key to
+    /// `fork_id` opens the fork's grants and then fails on its threads.
+    fn write_newer_fork_sent_threads(cache_dir: &Path, fork_id: &str) {
+        let fork_path = SentThreads::open(cache_dir, fork_id)
+            .unwrap()
+            .path()
+            .to_path_buf();
+        std::fs::create_dir_all(fork_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fork_path,
+            br#"{"version": 2, "sent": ["m-fork"], "received": []}"#,
+        )
+        .unwrap();
+    }
+
+    type WriteRefusingFile = fn(&Path, &str);
+
+    /// The two fork files a re-key opens that can refuse it: the grants first, then the
+    /// sent-threads list once the grants were rebound.
+    const REFUSING_FORK_FILES: [(&str, WriteRefusingFile); 2] = [
+        ("grants", write_unreadable_fork_grants),
+        ("sent-threads", write_newer_fork_sent_threads),
+    ];
+
+    /// A re-key refused by the fork's grant store says so first: the outermost message is
+    /// the sentence telling the user the original is still served, with the store's own
+    /// error chained beneath it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_grants_refusal_leads_with_the_original_still_served() {
+        let started = started_runtime("node-rekey-grants-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        write_unreadable_fork_grants(&cache_dir, &fork_id);
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's grant store could not be opened, so the session still serves the original instance";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| !cause.is_empty()),
+            "the store's error is chained beneath: {chain}"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by the fork's sent-threads list says so first, with what to do,
+    /// and serves the very grant store it displaced rather than one reopened from disk.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_sent_threads_refusal_leads_with_the_fix_and_restores_the_same_grants() {
+        let started = started_runtime("node-rekey-sent-threads-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let grants_before = started.runtime.serving().grants();
+        write_newer_fork_sent_threads(&cache_dir, &fork_id);
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| !cause.is_empty()),
+            "the list's error is chained beneath: {chain}"
+        );
+        assert!(
+            Arc::ptr_eq(&grants_before, &started.runtime.serving().grants()),
+            "the displaced grant store itself is served again"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by a fork file puts back the original's pending and inbound
+    /// stores as they are on disk, not as the slot last held them: a question only the
+    /// original's pending file holds is open afterwards, and the inbound store is a new
+    /// one on the original's file that sees what was filed there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_fork_rereads_the_original_pending_and_inbound_from_disk() {
+        for (refusing, write_refusing_file) in REFUSING_FORK_FILES {
+            let started = started_runtime(&format!("node-rekey-reread-{refusing}")).await;
+            let cache_dir = started.runtime.cache_dir().to_path_buf();
+            let original_id = started.runtime.current_instance_id();
+            let fork_id = fresh_instance_id();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(started.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            PendingStore::new(&cache_dir, &original_id)
+                .upsert(pending("q-on-disk"), now)
+                .unwrap();
+            assert!(
+                !slot.correlations().is_open("q-on-disk"),
+                "the slot does not hold the question written behind its back"
+            );
+            let inbound_before = slot.inbound_store().unwrap();
+            InboundStore::new(&cache_dir, &original_id)
+                .upsert(inbound_record("in-on-disk"), now)
+                .unwrap();
+            write_refusing_file(&cache_dir, &fork_id);
+
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(original_id.clone()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert!(
+                slot.correlations().is_open("q-on-disk"),
+                "{refusing}: the original's pending file was read again"
+            );
+            let inbound_after = slot.inbound_store().unwrap();
+            assert!(
+                !Arc::ptr_eq(&inbound_before, &inbound_after),
+                "{refusing}: the inbound store was opened again"
+            );
+            assert_eq!(
+                inbound_after.path(),
+                InboundStore::new(&cache_dir, &original_id).path(),
+                "{refusing}"
+            );
+            assert!(
+                inbound_after.get("in-on-disk").unwrap().is_some(),
+                "{refusing}: the reopened store reads the original's file"
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
+    /// A re-key refused by a fork file never touches the envoy memory: the original's
+    /// store stays bound and the fork's store is not pruned, since rebinding it would
+    /// have pruned it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_fork_keeps_the_original_envoy_memory_and_leaves_the_fork_unpruned() {
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ttl_hours: 1,
+            ..EnvoyMemoryConfig::default()
+        };
+        for (refusing, write_refusing_file) in REFUSING_FORK_FILES {
+            let started =
+                started_runtime_with(&format!("node-rekey-envoy-memory-kept-{refusing}"), |c| {
+                    c.envoy_memory = config.clone();
+                })
+                .await;
+            let cache_dir = started.runtime.cache_dir().to_path_buf();
+            let fork_id = fresh_instance_id();
+            let bound_before = started
+                .runtime
+                .envoy_memory()
+                .expect("an enabled store is opened at start");
+            let fork_store = EnvoySessions::open(&cache_dir, &fork_id, &config).unwrap();
+            fork_store
+                .save(
+                    REMEMBERED_PEER,
+                    &remembered_from(),
+                    "stale",
+                    peer_turns(),
+                    two_hours_ago(),
+                )
+                .unwrap();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(started.runtime.clone()).unwrap();
+            write_refusing_file(&cache_dir, &fork_id);
+
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert!(
+                Arc::ptr_eq(&bound_before, &started.runtime.envoy_memory().unwrap()),
+                "{refusing}: the original's store is still the one bound"
+            );
+            assert!(
+                remembered_record(&fork_store, "stale").exists(),
+                "{refusing}: the fork's store was never rebound, so never pruned"
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
+    /// Messages parked for the envoy are filed as left behind by the fork only once a
+    /// re-key takes: after a refused one the original still serves and they stay parked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_rekey_that_takes_files_the_parked_messages() {
+        let started = started_runtime("node-rekey-files-held").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let original_id = started.runtime.current_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let message = peer_message(PeerKind::Message, "m-parked", None);
+        let received = ReceivedFacts::of(&message);
+        slot.held
+            .lock()
+            .entry(message.source_identity.clone())
+            .or_default()
+            .push_back(HeldMessage { message, received });
+        slot.held_count.fetch_add(1, Ordering::SeqCst);
+        let unreadable_grants_fork = fresh_instance_id();
+        write_unreadable_fork_grants(&cache_dir, &unreadable_grants_fork);
+
+        for (refused, original_instance_id, fork_instance_id) in [
+            (
+                "the wrong original",
+                fresh_instance_id(),
+                fresh_instance_id(),
+            ),
+            (
+                "an unreadable fork grants file",
+                original_id.clone(),
+                unreadable_grants_fork,
+            ),
+        ] {
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(original_instance_id),
+                fork_instance_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                slot.held_count.load(Ordering::SeqCst),
+                1,
+                "{refused}: still parked"
+            );
+            assert_eq!(slot.peer_inbox().len(), 0, "{refused}: nothing filed");
+        }
+
+        slot.rekey(ForkRekey {
+            original_instance_id: Some(original_id),
+            fork_instance_id: fresh_instance_id(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
+        assert!(slot.held.lock().is_empty());
+        let (envelopes, _) = slot.peer_inbox().drain();
+        assert_eq!(peer_ids(&envelopes), ["m-parked"]);
+        assert!(
+            idle.texts()
+                .iter()
+                .any(|text| text.starts_with("the session forked before the envoy could run; ")),
+            "{:?}",
+            idle.texts()
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// The fork's grant store is opened at its own reading of the clock, taken when the
+    /// grants are rebound, not the `now` the sweep and the carries share.
+    #[test]
+    fn the_rekey_opens_the_fork_grants_at_its_own_reading_of_the_clock() {
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let carrying: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("rekey", &roots)
+                .into_iter()
+                .filter(|rekey| rekey.text.contains("adopt_from("))
+                .collect();
+        assert_eq!(
+            carrying.len(),
+            1,
+            "exactly one `rekey` in the node carries the inbound rows"
+        );
+        let (_, after) = carrying[0]
+            .text
+            .split_once("rebind_grants(")
+            .expect("the re-key rebinds the grants");
+        let arguments = macro_arguments(after);
+
+        assert!(
+            arguments.contains("SystemTime::now()"),
+            "the grants are opened at a fresh reading: {arguments}"
+        );
+        assert!(
+            !arguments
+                .split(',')
+                .any(|argument| argument.trim() == "now"),
+            "the grants are not opened at the shared reading: {arguments}"
+        );
+    }
+
     /// After a re-key the tools read the fork's own sent-threads list: a thread in the
     /// fork's file is known, one the original sent is not, and a new send records into
     /// the fork's file. The original's list stays on disk for a resume of the original.
