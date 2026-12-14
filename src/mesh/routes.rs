@@ -2607,8 +2607,8 @@ mod rnsd_tests {
 mod tests {
     use super::*;
 
-    /// A LAN prints as the strings it was named by before it had a type: the rnsd
-    /// AutoInterfaces as `RNSD_LAN`, an in-process channel as its bare hash hex.
+    /// A LAN prints as `RNSD_LAN` for the rnsd AutoInterfaces and as the bare hash hex
+    /// for an in-process channel.
     #[test]
     fn a_lan_id_prints_as_its_name() {
         assert_eq!(LanId::RnsdAuto.to_string(), RNSD_LAN);
