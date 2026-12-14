@@ -805,6 +805,46 @@ mod tests {
     }
 
     #[test]
+    fn each_interface_kind_prints_its_type_word() {
+        assert_eq!(
+            [
+                InterfaceKind::Lan,
+                InterfaceKind::Local,
+                InterfaceKind::Private,
+                InterfaceKind::Public,
+            ]
+            .map(InterfaceKind::as_str),
+            ["lan", "local", "private", "public"]
+        );
+    }
+
+    #[test]
+    fn each_mesh_interface_has_its_kind() {
+        let host = "relay.example.net".to_string();
+        assert_eq!(MeshInterface::Lan.kind(), InterfaceKind::Lan);
+        assert_eq!(
+            MeshInterface::Local {
+                port: Some(37428),
+                instance: Some("team".to_string()),
+            }
+            .kind(),
+            InterfaceKind::Local
+        );
+        assert_eq!(
+            MeshInterface::Private {
+                host: host.clone(),
+                port: 4242,
+            }
+            .kind(),
+            InterfaceKind::Private
+        );
+        assert_eq!(
+            MeshInterface::Public { host, port: 4242 }.kind(),
+            InterfaceKind::Public
+        );
+    }
+
+    #[test]
     fn mesh_defaults_match_documented_values() {
         let mesh = MeshConfig::default();
         assert!(!mesh.enabled);

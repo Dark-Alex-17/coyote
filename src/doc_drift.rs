@@ -2678,10 +2678,10 @@ fn interface_kinds() -> Vec<InterfaceKind> {
     // Every type spelt out with no `_` arm, so a new one stops this compiling until the
     // list above builds it too.
     .map(|interface| match interface {
-        MeshInterface::Lan => InterfaceKind::Lan,
-        MeshInterface::Local { .. } => InterfaceKind::Local,
-        MeshInterface::Private { .. } => InterfaceKind::Private,
-        MeshInterface::Public { .. } => InterfaceKind::Public,
+        MeshInterface::Lan
+        | MeshInterface::Local { .. }
+        | MeshInterface::Private { .. }
+        | MeshInterface::Public { .. } => interface.kind(),
     })
     .collect()
 }

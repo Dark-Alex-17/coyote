@@ -2607,6 +2607,16 @@ mod rnsd_tests {
 mod tests {
     use super::*;
 
+    /// A LAN prints as the strings it was named by before it had a type: the rnsd
+    /// AutoInterfaces as `RNSD_LAN`, an in-process channel as its bare hash hex.
+    #[test]
+    fn a_lan_id_prints_as_its_name() {
+        assert_eq!(LanId::RnsdAuto.to_string(), RNSD_LAN);
+        let host = AddressHash::new_from_hex_string(&"ab".repeat(16)).unwrap();
+        assert_eq!(LanId::InProcess(host).to_string(), "ab".repeat(16));
+        assert_eq!(LanId::InProcess(host).to_string(), host.to_hex_string());
+    }
+
     /// The live hub flap: the hub's interface came back, and a minute later the announce
     /// for a session arrived. rnsd kept the row under the time it first learned it, before
     /// the flap, but this node heard the announce after it, so the path is fresh: no

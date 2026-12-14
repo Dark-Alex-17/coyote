@@ -935,6 +935,34 @@ mod tests {
         assert_eq!(reader.reads_answered(), 1);
     }
 
+    /// The TCP clients and the reading held for a call-free look appear with the first
+    /// read that reaches rnsd, and a failed read after it leaves both standing.
+    #[tokio::test]
+    async fn the_held_tcp_clients_and_reading_appear_with_the_first_answer() {
+        let dir = keyed_dir("lan-count-held-answer");
+        let source = Scripted::new([
+            Err(RpcError::Timeout),
+            Ok(vec![auto(0), tcp_client(true)]),
+            Err(RpcError::Timeout),
+        ]);
+        let reader = reader_at(&dir.path, source);
+        reader.read_quick().await;
+        assert_eq!(reader.reading_seen(), None);
+        assert_eq!(reader.tcp_interfaces_seen(), None);
+
+        let reading = reader.read_quick().await;
+        let clients = vec![RnsdTcpInterface {
+            name: format!("{TCP_CLIENT_INTERFACE_KIND}[test]"),
+            online: true,
+        }];
+        assert_eq!(reader.reading_seen(), Some(reading));
+        assert_eq!(reader.tcp_interfaces_seen(), Some(clients.clone()));
+
+        reader.read_quick().await;
+        assert_eq!(reader.reading_seen(), Some(reading));
+        assert_eq!(reader.tcp_interfaces_seen(), Some(clients));
+    }
+
     /// A TCP server's child for one client that dialled in (rnsd gives it a parent
     /// interface), as the relay script's `[[Coyote Sessions]]` server spawns one per
     /// session, is no relay: it neither counts as one nor is watched as an upstream. A
