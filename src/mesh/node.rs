@@ -25496,6 +25496,203 @@ mod tests {
             assert!(slot.stop().await.unwrap());
             started.relay_handle.abort();
         }
+
+        /// What the address list, the proven sessions and both namers make of one fixed
+        /// registry, peer table and trust list, pinned whole so a change to how they read
+        /// those sources cannot move a name, a target or the order they come in.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn address_names_known_sessions_and_both_namers_on_a_static_registry() {
+            let started = started_runtime("node-names-static-registry").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            let you = runtime.fingerprint.clone();
+            let own = runtime.current_destination_hash();
+            runtime.rename_session("main");
+            let [desk, shared, twice, empty, blank, case, retired] =
+                [0x10, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17].map(|byte| hex_lower(&[byte; 16]));
+            let row = |destination: &str, session: &str| {
+                InstanceRow::started_now(destination.to_string(), session.to_string(), None)
+            };
+            let tombstone = |destination: &str, session: &str, ago: u64| InstanceRow {
+                gone_at: Some(now - Duration::from_secs(ago)),
+                ..row(destination, session)
+            };
+            let cache_dir = &runtime.cache_dir;
+            instances::register(cache_dir, "desk-id", row(&desk, "desk"));
+            instances::register(cache_dir, "old-id", row(&shared, "old"));
+            instances::unregister(cache_dir, "old-id");
+            instances::register(cache_dir, "new-id", row(&shared, "new"));
+            instances::register(cache_dir, "twice-1", tombstone(&twice, "second", 1));
+            instances::register(cache_dir, "twice-2", tombstone(&twice, "first", 2));
+            instances::register(cache_dir, "empty-id", row(&empty, ""));
+            instances::register(cache_dir, "blank-id", tombstone(&blank, "  ", 1));
+            instances::register(cache_dir, "case-id", tombstone(&case, "Laptop", 1));
+            instances::register(cache_dir, "retired-id", tombstone(&retired, "retired", 1));
+
+            let [alice, bob, carol] = [0x21, 0x22, 0x23].map(|byte| hex_lower(&[byte; 16]));
+            let derived = |identity: &str, origin: [u8; NAME_HASH_LEN]| {
+                destination_address(&origin, &parse_hash(identity).unwrap()).to_hex_string()
+            };
+            let sighting =
+                |destination: &str, identity: &str, origin: [u8; NAME_HASH_LEN]| PeerSighting {
+                    destination_hash: destination.to_string(),
+                    identity_hash: identity.to_string(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                };
+            let heard = derived(&alice, [1; NAME_HASH_LEN]);
+            runtime
+                .peers()
+                .observe(sighting(&heard, &alice, [1; NAME_HASH_LEN]), now);
+            let forged = hex_lower(&[0x44; 16]);
+            runtime
+                .peers()
+                .observe(sighting(&forged, &bob, [9; NAME_HASH_LEN]), now);
+            let quiet = derived(&carol, [7; NAME_HASH_LEN]);
+            runtime.peers().observe(
+                sighting(&quiet, &carol, [7; NAME_HASH_LEN]),
+                now - PEER_TTL - Duration::from_secs(60),
+            );
+            let trust = runtime.trust();
+            trust
+                .trust_destination(slot.as_ref(), &quiet, TrustOptions::default(), now)
+                .unwrap();
+            assert_eq!(runtime.peers().sweep(now), vec![quiet.clone()]);
+            trust.set_person_alias(&alice, Some("alice"), &[]).unwrap();
+            trust
+                .set_session_alias(&alice, &heard, Some("laptop"), &[])
+                .unwrap();
+            trust.set_person_alias(&bob, Some("desk"), &[]).unwrap();
+            trust
+                .set_session_alias(&you, &own, Some("home"), &[])
+                .unwrap();
+            assert!(
+                trust
+                    .record_advertised(&carol, &quiet, Some("carol-adv"), Some("carol-box"))
+                    .unwrap()
+            );
+
+            let session = |name: &str, destination: &str| AddressName {
+                name: name.to_string(),
+                target: NameTarget::Session {
+                    destination: destination.to_string(),
+                    identity: you.clone(),
+                },
+            };
+            let user = |name: &str, identity: &str, sessions: &[&String]| AddressName {
+                name: name.to_string(),
+                target: NameTarget::User {
+                    identity: identity.to_string(),
+                    sessions: sessions.iter().map(|at| at.to_string()).collect(),
+                },
+            };
+            let user_session = |name: &str, identity: &str, destination: &str| AddressName {
+                name: name.to_string(),
+                target: NameTarget::UserSession {
+                    destination: destination.to_string(),
+                    identity: identity.to_string(),
+                },
+            };
+            let mut running = vec![(&own, "main"), (&desk, "desk"), (&shared, "new")];
+            running.sort_unstable();
+            let mut yours = vec![&own, &desk, &shared, &empty];
+            yours.sort_unstable();
+            let mut people = vec![
+                ((&alice, None), user("alice", &alice, &[&heard])),
+                (
+                    (&alice, Some(&heard)),
+                    user_session("laptop", &alice, &heard),
+                ),
+                ((&carol, None), user("carol-adv", &carol, &[&quiet])),
+                (
+                    (&carol, Some(&quiet)),
+                    user_session("carol-box", &carol, &quiet),
+                ),
+                ((&you, Some(&own)), session("home", &own)),
+            ];
+            people.sort_unstable_by_key(|(key, _)| *key);
+            let mut expected: Vec<AddressName> = running
+                .into_iter()
+                .map(|(destination, name)| session(name, destination))
+                .collect();
+            expected.push(user(YOU, &you, &yours));
+            expected.extend(people.into_iter().map(|(_, name)| name));
+            expected.push(session("second", &twice));
+            expected.push(session("retired", &retired));
+            assert_eq!(runtime.address_names(), expected);
+
+            let mut known = vec![
+                (you.clone(), own.clone()),
+                (you.clone(), desk.clone()),
+                (you.clone(), shared.clone()),
+                (you.clone(), empty.clone()),
+                (alice.clone(), heard.clone()),
+                (carol.clone(), quiet.clone()),
+            ];
+            known.sort_unstable();
+            assert_eq!(runtime.known_sessions(), known);
+
+            let asked = [
+                (&you, &own),
+                (&you, &desk),
+                (&you, &shared),
+                (&you, &twice),
+                (&you, &empty),
+                (&you, &blank),
+                (&you, &case),
+                (&you, &retired),
+                (&alice, &heard),
+                (&bob, &forged),
+                (&carol, &quiet),
+            ];
+            let named = |namer: Namer| -> Vec<(String, String)> {
+                assert_eq!(namer.own_label(&own).as_deref(), Some("home"));
+                asked
+                    .iter()
+                    .map(|(identity, destination)| {
+                        (
+                            namer.who(Some(identity), destination).to_string(),
+                            namer.who(None, destination).to_string(),
+                        )
+                    })
+                    .collect()
+            };
+            let both = |who: String| (who.clone(), who);
+            let unnamed = |destination: &str| format!("unnamed / {}", short(destination));
+            let expected_namer = |quiet_who: String| {
+                vec![
+                    both("you / home".to_string()),
+                    both("you / desk".to_string()),
+                    both("you / new".to_string()),
+                    both("you / second".to_string()),
+                    both(format!("you / {}", short(&empty))),
+                    both(format!("you / {}", short(&blank))),
+                    both("you / Laptop".to_string()),
+                    both("you / retired".to_string()),
+                    ("alice / laptop".to_string(), unnamed(&heard)),
+                    (
+                        format!("{} / {}", short(&bob), short(&forged)),
+                        unnamed(&forged),
+                    ),
+                    (quiet_who, unnamed(&quiet)),
+                ]
+            };
+            assert_eq!(
+                named(runtime.namer()),
+                expected_namer("carol-adv / carol-box".to_string())
+            );
+            assert_eq!(
+                named(runtime.owner_namer()),
+                expected_namer(format!("{} / {}", short(&carol), short(&quiet)))
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
     }
 
     const REMEMBERED_PEER: &str = "0123456789abcdef0123456789abcdef";
