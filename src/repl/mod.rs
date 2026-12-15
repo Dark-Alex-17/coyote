@@ -130,6 +130,8 @@ pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
 const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
 const MODEL_USAGE: &str = "Usage: .model <name> (add a provider with .client add)";
 const MCP_USAGE: &str = r#"Usage:
+    .mcp add <name> -- <cmd> [args] # Add a stdio MCP server to mcp.json
+    .mcp add <name> --url <url>     # Add an http MCP server to mcp.json
     .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
     .mcp enable <server_name>       # Enable a single MCP server in the current context
     .mcp disable <server_name>      # Disable a single MCP server in the current context"#;
@@ -226,7 +228,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 82]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -248,6 +250,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
         ReplCommand::new(
             ".authenticate",
             "Authenticate a client via OAuth: the current model's, or the one named",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mcp add",
+            "Add an MCP server to the MCP config",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -1173,6 +1180,38 @@ async fn dispatch_repl_line(
                     let sub = parts.next().unwrap_or("").trim();
                     let rest = parts.next().map(str::trim).unwrap_or("");
                     match sub {
+                        "add" => {
+                            let usage = crate::cli::McpAddLine::usage();
+                            let (words, command) = split_args_text(rest, cfg!(windows));
+                            if rest.is_empty() || words.iter().any(|w| w == "-h" || w == "--help") {
+                                println!("{}", ctx.render_hints(&usage));
+                            } else {
+                                let line = match crate::cli::McpAddLine::parse_words(&words) {
+                                    Ok(line) => line,
+                                    Err(reason) => {
+                                        bail!("{reason}\n{}", ctx.render_hints(&usage))
+                                    }
+                                };
+                                let (mut command, mut tail) =
+                                    split_args_text(command, cfg!(windows));
+                                while !tail.is_empty() {
+                                    let (words, next) = split_args_text(tail, cfg!(windows));
+                                    command.push("--".to_string());
+                                    command.extend(words);
+                                    tail = next;
+                                }
+                                let spec = mcp::manage::McpAddSpec::from_line(line, command);
+                                let outcome = mcp::manage::add_server(
+                                    &spec,
+                                    &ctx.app.vault,
+                                    ctx.prompter.as_ref(),
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!("{}", ctx.render_hints(&format!("{e:#}")))
+                                })?;
+                                println!("{}", mcp_add_outcome_message(&spec.name, &outcome));
+                            }
+                        }
                         "auth" => {
                             if rest.is_empty() {
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
@@ -2071,6 +2110,18 @@ async fn dispatch_repl_line(
     }
 
     Ok(false)
+}
+
+fn mcp_add_outcome_message(name: &str, outcome: &mcp::manage::AddOutcome) -> String {
+    match outcome {
+        mcp::manage::AddOutcome::Added(path) => format!(
+            "✓ Added MCP server '{name}' to {}\nRestart coyote to load it.",
+            path.display()
+        ),
+        mcp::manage::AddOutcome::Declined => {
+            "Aborted. Use --force to overwrite without prompting.".to_string()
+        }
+    }
 }
 
 fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::McpServer> {
@@ -4657,6 +4708,210 @@ local_hello() {\n\
 
         assert!(err.contains("`/vault add GITHUB_TOKEN`"), "got: {err}");
         assert!(!err.contains(".vault add"), "got: {err}");
+    }
+
+    fn user_mcp_servers() -> mcp::McpServersConfig {
+        let raw = std::fs::read_to_string(paths::mcp_config_file()).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_a_stdio_server_to_the_user_mcp_json() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Stdio);
+            assert_eq!(server.command.as_deref(), Some("python3"));
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_an_inner_double_dash_in_the_command() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- npx server -- --flag")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("npx"));
+            assert_eq!(
+                server.args,
+                Some(vec![
+                    "server".to_string(),
+                    "--".to_string(),
+                    "--flag".to_string()
+                ])
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_an_http_server_with_its_header() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(
+                &mut ctx,
+                r#".mcp add docs --url https://docs.example.test/mcp --header "X-Team: docs""#,
+            )
+            .await
+            .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["docs"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Http);
+            assert_eq!(server.url.as_deref(), Some("https://docs.example.test/mcp"));
+            assert_eq!(server.headers.as_ref().unwrap()["X-Team"], "docs");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_of_an_existing_name_asks_and_force_overwrites() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = crate::config::conflict::prompt_script::install(&[]);
+        run_async(async {
+            let mut ctx = repl_ctx();
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+            let declining = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]));
+            ctx.prompter = declining.clone();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 y.py")
+                .await
+                .unwrap();
+
+            assert_eq!(declining.requests().len(), 1);
+            assert_eq!(declining.requests()[0].action, PromptAction::Confirm);
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+
+            ctx.prompter = Arc::new(ScriptedPrompter::refusing());
+            repl_command(&mut ctx, ".mcp add notes --force -- python3 y.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["y.py".to_string()]));
+        });
+    }
+
+    #[tokio::test]
+    async fn mcp_add_with_an_unknown_flag_names_it_and_shows_the_usage() {
+        let mut ctx = repl_ctx();
+
+        let err = repl_command(&mut ctx, ".mcp add notes --mcp-force")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let (reason, usage) = err.split_once('\n').unwrap();
+        assert_eq!(reason, "unexpected argument '--mcp-force' found");
+        assert!(usage.starts_with("Usage: .mcp add <name> "), "{usage}");
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_help_flags_show_the_usage_and_write_nothing() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            for line in [
+                ".mcp add --help",
+                ".mcp add -h",
+                ".mcp add notes --help -- python3 x.py",
+            ] {
+                repl_command(&mut ctx, line)
+                    .await
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+            }
+
+            assert!(!paths::mcp_config_file().exists());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_a_help_flag_after_the_double_dash_for_the_server() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- tool --help")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("tool"));
+            assert_eq!(server.args, Some(vec!["--help".to_string()]));
+        });
+    }
+
+    #[tokio::test]
+    async fn mcp_add_hints_follow_command_prefix() {
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| {
+            config.command_prefix = CommandPrefix::Slash
+        });
+
+        let err = repl_command(&mut ctx, "/mcp add srv --transport stdio")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`/mcp add NAME -- "), "got: {err}");
+        assert!(!err.contains(".mcp add"), "got: {err}");
+    }
+
+    #[test]
+    fn mcp_add_outcome_message_names_the_file_or_the_force_flag() {
+        let added =
+            mcp::manage::AddOutcome::Added(PathBuf::from("/home/me/.config/coyote/mcp.json"));
+        assert_eq!(
+            mcp_add_outcome_message("notes", &added),
+            "✓ Added MCP server 'notes' to /home/me/.config/coyote/mcp.json\n\
+             Restart coyote to load it."
+        );
+        assert_eq!(
+            mcp_add_outcome_message("notes", &mcp::manage::AddOutcome::Declined),
+            "Aborted. Use --force to overwrite without prompting."
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_errors_keep_their_cause() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let path = paths::mcp_config_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            let err = repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("failed to parse MCP config at"), "got: {err}");
+            assert!(err.contains("line 1 column"), "got: {err}");
+        });
     }
 
     fn write_config_agent(name: &str) {
@@ -9859,8 +10114,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_81_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 81);
+    fn repl_commands_has_82_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 82);
     }
 
     #[test]
