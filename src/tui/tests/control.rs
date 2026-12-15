@@ -1,12 +1,18 @@
 use super::*;
+use crate::config::CommandPrefix;
 use crate::config::child_sessions::{ChildMeta, ChildStatus};
 use crate::tui::control::{
     cancel_context, catch_cancel, catch_child_load, settle_control_tasks, spawn_exit,
+    spawn_popup_run,
 };
 use crate::tui::mesh_host::MeshHost;
+use crate::tui::popups::run::{PopupJob, PopupRun, RunId, TypedJob};
+use crate::tui::rewind::rewind_barrier;
 use crate::tui::run_loop::{EXIT_TEARDOWN_WAIT, Join, join_unattended};
+use crate::tui::sink::PopupPrompter;
 use crate::utils::AbortSignal;
 use chrono::{TimeZone, Utc};
+use std::io::Write;
 
 /// The exit waits for control tasks only up to its bound: one that
 /// finishes in time is joined, one that never does is aborted, and
@@ -1090,5 +1096,115 @@ fn a_return_settles_the_rows_of_tasks_the_supervisor_dropped() {
         assert!(frame.contains("job-v1d  cancelled"), "{frame}");
         harness.app.frame_drawn();
         assert_eq!(harness.app.frames.due_at(), None);
+    });
+}
+
+/// A typed job asks in the pop-up that ran it, its text lands after
+/// what it printed, and the context comes back with the prompter it
+/// went out with.
+#[test]
+#[serial]
+fn a_popup_call_asks_in_the_popup_and_adds_its_text_to_what_it_printed() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-popup-call");
+        let mut ctx = chat_ctx();
+        let (tx, mut rx) = seat_tui(&mut ctx);
+        let call: TypedJob = Box::new(|ctx| {
+            Box::pin(async move {
+                let req = PromptRequest::new(
+                    crate::prompt::PromptAction::Confirm,
+                    "Remove 'docs'?",
+                    Origin::detached(),
+                );
+                let answer = ctx.prompter.prompt(req)?;
+                {
+                    let mut out = std::io::stdout().lock();
+                    out.write_all(b"popup-call-printed\n")?;
+                    out.flush()?;
+                }
+                Ok(format!("Answered {answer:?}"))
+            })
+        });
+        let run = PopupRun {
+            id: RunId(3),
+            job: PopupJob::Call(call),
+        };
+        let handle = spawn_popup_run(ctx, create_abort_signal(), run, tx);
+        let reply = loop {
+            match rx.recv().await {
+                Some(UiMsg::PopupPrompt { run, reply, .. }) => {
+                    assert_eq!(run, RunId(3));
+                    break reply;
+                }
+                Some(_) => {}
+                None => panic!("the run asked nothing"),
+            }
+        };
+        reply
+            .send(crate::prompt::PromptAnswer::Confirmed(true))
+            .unwrap();
+        let (returned, outcome) = handle.await.unwrap();
+        assert_eq!(outcome.error, None);
+        assert!(!outcome.exit);
+        assert!(
+            outcome.captured.contains("popup-call-printed\n"),
+            "{:?}",
+            outcome.captured
+        );
+        assert!(
+            outcome.captured.ends_with("Answered Confirmed(true)"),
+            "{:?}",
+            outcome.captured
+        );
+        assert!(returned.prompter.as_any().is::<TuiPrompter>());
+        assert!(!returned.prompter.as_any().is::<PopupPrompter>());
+    });
+}
+
+/// A typed job's error comes back in the REPL's shape, with nothing
+/// added to the capture.
+#[test]
+#[serial]
+fn a_failing_popup_call_reports_its_error() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-popup-call-err");
+        let mut ctx = chat_ctx();
+        let (tx, _rx) = seat_tui(&mut ctx);
+        let call: TypedJob =
+            Box::new(|_| Box::pin(async { Err(anyhow::anyhow!("Server 'docs' is gone")) }));
+        let run = PopupRun {
+            id: RunId(4),
+            job: PopupJob::Call(call),
+        };
+        let (_, outcome) = spawn_popup_run(ctx, create_abort_signal(), run, tx)
+            .await
+            .unwrap();
+        let error = outcome.error.expect("the failed call reports it");
+        assert!(error.contains("Server 'docs' is gone"), "{error}");
+        assert!(!outcome.captured.contains("Server 'docs' is gone"));
+    });
+}
+
+/// A line runs through the REPL's dispatcher: an unknown command fails
+/// the run with the REPL's error.
+#[test]
+#[serial]
+fn a_popup_line_runs_as_a_repl_command() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-popup-line");
+        let mut ctx = chat_ctx();
+        let (tx, _rx) = seat_tui(&mut ctx);
+        let line = ".no-such-popup-command";
+        assert!(rewind_barrier(line, CommandPrefix::default(), &[], false).is_none());
+        let run = PopupRun {
+            id: RunId(5),
+            job: PopupJob::Line(line.to_string()),
+        };
+        let (returned, outcome) = spawn_popup_run(ctx, create_abort_signal(), run, tx)
+            .await
+            .unwrap();
+        let error = outcome.error.expect("an unknown command fails the run");
+        assert!(error.contains("Unknown command"), "{error}");
+        assert!(returned.prompter.as_any().is::<TuiPrompter>());
     });
 }
