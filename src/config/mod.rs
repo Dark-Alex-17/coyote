@@ -30,6 +30,7 @@ pub(crate) mod notices;
 pub(crate) mod paths;
 pub(crate) mod prompts;
 mod rag_cache;
+pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
 mod role;
