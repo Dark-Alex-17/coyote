@@ -1749,11 +1749,12 @@ mod hidden_verbs_history_and_barriers {
         assert_formerly_hidden_verbs_are_listed("", '.', "listed-warm-dot");
     }
 
-    /// A formerly hidden verb typed in full still runs: `.rag`, `.vault` and
+    /// A formerly hidden verb typed in full still runs: `.rag` and
     /// `.uninstall` under the TUI end in the command's own error or usage
     /// (`.rag` with no embedding model configured fails before it has
-    /// anything to ask), never a hang or a crash, and the composer takes
-    /// keys afterwards. (`.install`/`.update` reach the network.)
+    /// anything to ask), and `.vault` opens the vault pop-up, which Esc
+    /// closes. None of them hangs or crashes, and the composer takes keys
+    /// afterwards. (`.install`/`.update` reach the network.)
     #[test]
     fn a_formerly_hidden_verb_typed_in_full_still_runs_and_the_ui_survives() {
         let dir = fresh_config_dir("listed-typed");
@@ -1766,7 +1767,6 @@ mod hidden_verbs_history_and_barriers {
 
         for (verb, outcome) in [
             ("rag", "No available embedding model"),
-            ("vault", "Usage: .vault"),
             ("uninstall", "Usage: .uninstall"),
         ] {
             let at = pty.raw().len();
@@ -1790,6 +1790,13 @@ mod hidden_verbs_history_and_barriers {
                 since(&pty, at)
             );
         }
+
+        let at = pty.raw().len();
+        pty.send(b".vault\r").unwrap();
+        wait_for_painted_after(&mut pty, "/vault · Alt+O v", at, "`.vault` typed in full");
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\x1b").unwrap();
+        assert_composer_takes_keys(&mut pty, at, "Esc on the vault pop-up");
         quit_and_check(&mut pty);
     }
 

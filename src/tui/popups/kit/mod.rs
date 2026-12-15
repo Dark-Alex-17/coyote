@@ -10,7 +10,11 @@ mod frame;
 mod list;
 
 #[cfg(test)]
-pub(crate) use actions::{Action, ActionList, ActionListView};
+pub(crate) use actions::ActionListView;
+pub(crate) use actions::{Action, ActionList};
 pub(crate) use detail::{Banner, BannerKind};
-#[cfg(test)]
-pub(crate) use detail::{DetailPane, DetailView};
+pub(crate) use detail::{DetailPane, DetailView, Section};
+pub(crate) use dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
+pub(crate) use form::{Field, FormState, FormView, Secret, Value};
+pub(crate) use frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_panes};
+pub(crate) use list::{Column, FilterList, FilterListView, ListItem, ListRow};
