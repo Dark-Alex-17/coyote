@@ -1,4 +1,4 @@
-use crate::config::mesh_config::{InterfaceKind, MeshBrief, MeshInterface, mesh_settings_rows};
+use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
@@ -54,13 +54,13 @@ use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
     AddressName, AlreadyClosed, AskPolicy, AskRefusal, DialAdvice, DialFailure, FetchReport,
     ForegroundLending, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession,
-    InterfaceState, InterfaceStatus, LocalEndpoint, LoggingInboundSink, MAX_WANTS_PER_FETCH,
-    MESH_ALREADY_ON, MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT,
-    PEER_STALE_AFTER, PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord,
-    ReadEffort, Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
+    InterfaceState, InterfaceStatus, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
+    MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
+    PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord, ReadEffort,
+    Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, loopback_endpoint, parse_rfc3339, redact_hashes, refuse_symlink,
-    rfc3339_utc, session_tail, short, span_text,
+    human_size, known_host_total, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc,
+    session_tail, short, span_text,
 };
 use crate::prompt::Prompter;
 use crate::render::{QuotingError, error_notice};
@@ -1202,9 +1202,7 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 fn show_config(ctx: &RequestContext) {
     let node = ctx.app.mesh.get();
-    // A running node lists every interface itself, with its state, under the same
-    // row names the settings would use.
-    let mut rows = mesh_settings_rows(&ctx.app.config.mesh, node.is_none());
+    let mut rows = mesh_settings_rows(&ctx.app.config.mesh);
     match node {
         Some(runtime) => {
             rows.push((
@@ -13160,28 +13158,17 @@ fn render_verb_help(group: &str, verb: &str) -> String {
 
 pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
 
-fn is_public(config: &MeshConfig) -> bool {
-    config
-        .interfaces
-        .iter()
-        .any(|interface| matches!(interface, MeshInterface::Public { .. }))
-}
-
-/// One interface as `reach_line` reads it: its kind (`lan`, `private` or `public`) and,
-/// for a relay, its `host:port`.
-type ReachFact = (InterfaceKind, Option<String>);
-
 /// The `reach` row of a running node none of whose interfaces is connected: nothing is
 /// reachable through them yet.
 const NOTHING_REACHABLE_YET_LINE: &str = "nothing reachable yet (every interface is unreachable or still retrying; the interface rows below say which)";
 
-/// The interfaces a running node is connected through; an unreachable one, retrying or
-/// not, reaches nothing, so it is not counted.
-fn reach_facts_of_states(states: &[InterfaceStatus]) -> Vec<ReachFact> {
+/// The rnsd endpoints a running node is connected through; an unreachable one, retrying
+/// or not, reaches nothing, so it is not counted.
+fn reach_facts_of_states(states: &[InterfaceStatus]) -> Vec<String> {
     states
         .iter()
         .filter(|status| status.state == InterfaceState::Connected)
-        .map(|status| (status.kind, status.endpoint.clone()))
+        .filter_map(|status| status.endpoint.clone())
         .collect()
 }
 
@@ -13195,57 +13182,18 @@ fn reach_row_of_states(states: &[InterfaceStatus]) -> String {
     reach_line(&connected)
 }
 
-/// The configured interfaces, for a node that is off.
-fn reach_facts_of_config(config: &MeshConfig) -> Vec<ReachFact> {
-    config
-        .interfaces
-        .iter()
-        .map(|interface| match interface {
-            MeshInterface::Lan => (InterfaceKind::Lan, None),
-            MeshInterface::Local { port, instance } => (
-                InterfaceKind::Local,
-                Some(LocalEndpoint::of(*port, instance.as_deref()).to_string()),
-            ),
-            MeshInterface::Private { host, port } => {
-                (InterfaceKind::Private, Some(format!("{host}:{port}")))
-            }
-            MeshInterface::Public { host, port } => {
-                (InterfaceKind::Public, Some(format!("{host}:{port}")))
-            }
-        })
-        .collect()
+/// The local rnsd the config names, for a node that is off.
+fn reach_facts_of_config(config: &MeshConfig) -> Vec<String> {
+    vec![config.rnsd.endpoint().to_string()]
 }
 
-/// How far this node is visible. A public interface decides it; else the private relays
-/// and the local rnsd do, and relays that are all on this host (loopback, or rnsd's own
-/// socket) are the local rnsd, whose own `rnstatus` is the only thing that knows what
-/// lies beyond it.
-fn reach_line(interfaces: &[ReachFact]) -> String {
-    let public = interfaces
-        .iter()
-        .any(|(kind, _)| *kind == InterfaceKind::Public);
-    let relays: Vec<&str> = interfaces
-        .iter()
-        .filter(|(kind, _)| matches!(*kind, InterfaceKind::Private | InterfaceKind::Local))
-        .filter_map(|(_, endpoint)| endpoint.as_deref())
-        .collect();
-    let all_loopback = relays.iter().all(|endpoint| loopback_endpoint(endpoint));
-    match (public, relays.as_slice()) {
-        (true, []) => "world-visible via a public community interface".to_string(),
-        (true, _) => {
-            "world-visible via a public community interface, plus the configured relay and the sessions it reaches".to_string()
-        }
-        (false, []) => "this link-local segment only".to_string(),
-        (false, relays) if all_loopback => format!(
-            "{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}",
-            relays.join(", ")
-        ),
-        (false, [relay]) => format!("the configured relay {relay} and the sessions it reaches"),
-        (false, relays) => format!(
-            "the configured relays {} and the sessions they reach",
-            relays.join(", ")
-        ),
-    }
+/// How far this node is visible: as far as the local rnsd reaches, which only its own
+/// `rnstatus` knows.
+fn reach_line(endpoints: &[String]) -> String {
+    format!(
+        "{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}",
+        endpoints.join(", ")
+    )
 }
 
 pub(crate) const LOOPBACK_REACH_LEAD: &str = "via rnsd at ";
@@ -13271,19 +13219,7 @@ fn untrusted_line(who: &str, verdict: Verdict, standing: IdentityStanding, only:
     )
 }
 
-fn audience(interface: &MeshInterface) -> &'static str {
-    match interface {
-        MeshInterface::Lan => LAN_AUDIENCE,
-        MeshInterface::Private { .. } => PRIVATE_RELAY_AUDIENCE,
-        MeshInterface::Local { .. } => LOCAL_RNSD_AUDIENCE,
-        MeshInterface::Public { .. } => PUBLIC_RELAY_AUDIENCE,
-    }
-}
-
-pub(crate) const LAN_AUDIENCE: &str = "everyone on this LAN";
-pub(crate) const PRIVATE_RELAY_AUDIENCE: &str = "everyone joined to that relay";
 pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through this host's rnsd";
-pub(crate) const PUBLIC_RELAY_AUDIENCE: &str = "anyone on the internet who reaches that relay";
 
 /// How many paths the share files already hand every trusted session, for the `.mesh on`
 /// preview: the peer-less entries only, after the built-in and user denies, so a
@@ -13375,12 +13311,10 @@ fn render_on_preview(
         );
     }
     lines.push("To whom:".to_string());
-    for interface in &config.interfaces {
-        lines.push(format!(
-            "{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}",
-            audience(interface)
-        ));
-    }
+    lines.push(format!(
+        "{AUDIENCE_ROW_INDENT}local rnsd at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}",
+        config.rnsd.endpoint()
+    ));
     lines.push("Turn it off again with `.mesh off`.".to_string());
     lines.join("\n")
 }
@@ -13393,23 +13327,10 @@ pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answ
 pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
 
 fn on_question(config: &MeshConfig) -> String {
-    if is_public(config) {
-        let relays: Vec<String> = config
-            .interfaces
-            .iter()
-            .filter(|interface| matches!(interface, MeshInterface::Public { .. }))
-            .map(ToString::to_string)
-            .collect();
-        format!(
-            "Your session will be WORLD-VISIBLE through {}: anyone reaching that relay can see its announce and ask you to trust them. Join anyway?",
-            relays.join(", ")
-        )
-    } else {
-        format!(
-            "Join the mesh on {} interface(s), visible to everyone there?",
-            config.interfaces.len()
-        )
-    }
+    format!(
+        "Join the mesh through the local rnsd at {}, visible to everyone it reaches?",
+        config.rnsd.endpoint()
+    )
 }
 
 /// The envoy's read-only tools are confined to the working directory, so joining from
@@ -13469,23 +13390,6 @@ pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
             let label = &status.label;
             Some(match &status.state {
                 InterfaceState::Connected => return None,
-                // A `local` rnsd is only unreachable when the attach failed or its client
-                // stopped reporting before it connected (a down rnsd reads `Connecting`),
-                // and nothing retries it: whatever the fix, the node must start again.
-                InterfaceState::Unreachable { reason, .. } if status.kind == InterfaceKind::Local => format!(
-                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOCAL_UNREACHABLE_WARNING_TAIL}"
-                ),
-                InterfaceState::Unreachable { reason, .. } if status.is_loopback() => {
-                    format!(
-                        "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LOOPBACK_UNREACHABLE_WARNING_TAIL}"
-                    )
-                }
-                InterfaceState::Unreachable { reason, .. } if status.kind == InterfaceKind::Lan => format!(
-                    "{WARNING_LEAD}{LAN_WARNING_LABEL}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{LAN_UNREACHABLE_WARNING_TAIL}"
-                ),
-                InterfaceState::Unreachable { reason, .. } => format!(
-                    "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}{reason}{UNREACHABLE_WARNING_CLOSE}{RELAY_UNREACHABLE_WARNING_TAIL}"
-                ),
                 InterfaceState::Connecting {
                     dial_failure:
                         Some(DialFailure {
@@ -13516,17 +13420,8 @@ pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
 }
 
 pub(crate) const WARNING_LEAD: &str = "WARNING: ";
-pub(crate) const LAN_WARNING_LABEL: &str = "lan";
-pub(crate) const UNREACHABLE_WARNING_LEAD: &str = " is unreachable (";
-pub(crate) const UNREACHABLE_WARNING_CLOSE: &str = ")";
 pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
 pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
-pub(crate) const LOCAL_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.";
-pub(crate) const LOOPBACK_UNREACHABLE_WARNING_TAIL: &str = "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.";
-pub(crate) const LAN_UNREACHABLE_WARNING_TAIL: &str =
-    "; sessions on this link-local segment are out of reach.";
-pub(crate) const RELAY_UNREACHABLE_WARNING_TAIL: &str =
-    "; sessions behind that relay are out of reach.";
 pub(crate) const START_RNSD_WARNING_TAIL: &str =
     "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects";
 pub(crate) const REDIALING_WARNING_TAIL: &str =
@@ -15905,6 +15800,7 @@ mod broadcast_row_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::mesh_config::MeshRnsd;
     use crate::mesh::decline::PeerDecline;
     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
     use crate::mesh::message::{RawPeerMessage, RecipientReport};
@@ -16426,19 +16322,6 @@ mod tests {
             display_name: name.map(str::to_string),
             intro: intro.map(str::to_string),
             hops: 1,
-        }
-    }
-
-    fn public_config() -> MeshConfig {
-        MeshConfig {
-            interfaces: vec![
-                MeshInterface::Lan,
-                MeshInterface::Public {
-                    host: "relay.example.com".into(),
-                    port: 4242,
-                },
-            ],
-            ..MeshConfig::default()
         }
     }
 
@@ -17266,20 +17149,25 @@ mod tests {
     }
 
     #[test]
-    fn public_and_private_confirmations_are_worded_apart() {
-        let public = on_question(&public_config());
-        let private = on_question(&MeshConfig::default());
-        assert!(public.contains("WORLD-VISIBLE"), "{public}");
-        assert!(public.contains("relay.example.com:4242"), "{public}");
-        assert!(!private.contains("WORLD-VISIBLE"), "{private}");
-        assert_ne!(public, private);
+    fn the_confirmation_names_the_local_rnsd_it_joins_through() {
+        let config = MeshConfig {
+            rnsd: MeshRnsd {
+                port: Some(37429),
+                instance: None,
+            },
+            ..MeshConfig::default()
+        };
+        assert_eq!(
+            on_question(&config),
+            "Join the mesh through the local rnsd at 127.0.0.1:37429, visible to everyone it reaches?"
+        );
     }
 
     #[test]
     fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
         let config = MeshConfig {
             display_name: Some("Ann".into()),
-            ..public_config()
+            ..MeshConfig::default()
         };
         let text = render_on_preview(&config, "work", false, None);
         assert!(text.contains("session 'work'"), "{text}");
@@ -17295,9 +17183,13 @@ mod tests {
             text.contains("\n  display name: 'Ann', in every announce\n"),
             "{text}"
         );
-        assert!(text.contains("lan: everyone on this LAN"), "{text}");
-        assert!(text.contains("world-visible"), "{text}");
-        assert!(text.contains("anyone on the internet"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "\n  local rnsd at {}: {LOCAL_RNSD_AUDIENCE}\n",
+                config.rnsd.endpoint()
+            )),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "\n  status card: this session's objective, state, repo and todo, served to trusted sessions on request\n  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such\n"
@@ -17379,92 +17271,18 @@ mod tests {
         assert!(!text.contains("never sent as such"), "{text}");
     }
 
+    /// The config arm names the endpoint `mesh.rnsd` resolves to, and the live arm the
+    /// endpoint of the node's connected rnsd row.
     #[test]
-    fn reach_line_keeps_the_public_and_lan_texts() {
-        let lan_only = reach_line(&reach_facts_of_config(&MeshConfig {
-            interfaces: vec![MeshInterface::Lan],
-            ..Default::default()
-        }));
-        assert_eq!(lan_only, "this link-local segment only");
-
-        let public = reach_line(&reach_facts_of_config(&public_config()));
-        assert_eq!(public, "world-visible via a public community interface");
-
-        let mut both = public_config();
-        both.interfaces.push(MeshInterface::Private {
-            host: "relay.internal".into(),
-            port: 4242,
-        });
-        let both = reach_line(&reach_facts_of_config(&both));
-        assert_eq!(
-            both,
-            "world-visible via a public community interface, plus the configured relay and the sessions it reaches"
-        );
-    }
-
-    /// Relays all on this host's loopback are the local rnsd, named with the endpoint;
-    /// one relay elsewhere makes the list the configured relays, and the live arm reads
-    /// the node's own interfaces the same way the config arm reads the settings.
-    #[test]
-    fn reach_line_names_the_local_rnsd_for_loopback_relays() {
-        let relay = |host: &str| MeshConfig {
-            interfaces: vec![MeshInterface::Private {
-                host: host.to_string(),
-                port: 4242,
-            }],
-            ..MeshConfig::default()
-        };
-        let default_endpoint = LocalEndpoint::of(None, None);
+    fn reach_line_names_the_local_rnsd_endpoint() {
+        let default_endpoint = MeshConfig::default().rnsd.endpoint();
         assert_eq!(
             reach_line(&reach_facts_of_config(&MeshConfig::default())),
             format!("via rnsd at {default_endpoint} - rnstatus shows what it reaches")
         );
-        for host in ["127.0.0.1", "localhost", "[::1]"] {
-            assert_eq!(
-                reach_line(&reach_facts_of_config(&relay(host))),
-                format!("via rnsd at {host}:4242 - rnstatus shows what it reaches")
-            );
-        }
-        assert_eq!(
-            reach_line(&reach_facts_of_config(&relay("relay.internal"))),
-            "the configured relay relay.internal:4242 and the sessions it reaches"
-        );
-
-        let status = |endpoint: &str| InterfaceStatus {
-            label: format!("private {endpoint}"),
-            kind: InterfaceKind::Private,
-            endpoint: Some(endpoint.to_string()),
-            state: InterfaceState::Connected,
-        };
-        assert_eq!(
-            reach_line(&reach_facts_of_states(&[status("127.0.0.1:50123")])),
-            "via rnsd at 127.0.0.1:50123 - rnstatus shows what it reaches"
-        );
-        assert_eq!(
-            reach_line(&reach_facts_of_states(&[
-                status("127.0.0.1:4242"),
-                status("relay.internal:4242"),
-            ])),
-            "the configured relays 127.0.0.1:4242, relay.internal:4242 and the sessions they reach"
-        );
-        assert_eq!(
-            reach_line(&reach_facts_of_states(&[
-                status("127.0.0.1:4242"),
-                status("[::1]:4243"),
-                InterfaceStatus {
-                    label: "lan".into(),
-                    kind: InterfaceKind::Lan,
-                    endpoint: None,
-                    state: InterfaceState::Connected,
-                },
-            ])),
-            "via rnsd at 127.0.0.1:4242, [::1]:4243 - rnstatus shows what it reaches",
-            "a lan interface beside the relays changes nothing"
-        );
         for endpoint in ["@rns/default", "127.0.0.1:37428"] {
             let local = InterfaceStatus {
                 label: format!("local rnsd at {endpoint}"),
-                kind: InterfaceKind::Local,
                 endpoint: Some(endpoint.to_string()),
                 state: InterfaceState::Connected,
             };
@@ -17473,48 +17291,34 @@ mod tests {
                 format!("via rnsd at {endpoint} - rnstatus shows what it reaches")
             );
         }
-        let local_config = |port: Option<u16>, instance: Option<&str>| MeshConfig {
-            interfaces: vec![MeshInterface::Local {
-                port,
-                instance: instance.map(str::to_string),
-            }],
+        let lab = MeshConfig {
+            rnsd: MeshRnsd {
+                port: Some(37429),
+                instance: Some("lab".to_string()),
+            },
             ..MeshConfig::default()
         };
         assert_eq!(
-            reach_facts_of_config(&local_config(Some(37429), Some("lab"))),
-            vec![(
-                InterfaceKind::Local,
-                Some(LocalEndpoint::of(Some(37429), Some("lab")).to_string())
-            )]
+            reach_facts_of_config(&lab),
+            vec!["127.0.0.1:37429".to_string()]
         );
     }
 
-    /// Only a connected interface reaches anything: a relay still retrying beside a
-    /// connected `lan` leaves the lan text, and with nothing connected the row `info`
+    /// Only a connected rnsd reaches anything: with nothing connected the row `info`
     /// shows is the nothing-reachable line, worded in the states' own vocabulary.
     #[test]
     fn reach_row_of_states_reads_connected_interfaces_only_and_says_nothing_reachable_otherwise() {
-        let retrying_relay = InterfaceStatus {
-            label: "private 127.0.0.1:4242".into(),
-            kind: InterfaceKind::Private,
+        let local = |state: InterfaceState| InterfaceStatus {
+            label: "local rnsd at 127.0.0.1:4242".into(),
             endpoint: Some("127.0.0.1:4242".into()),
-            state: InterfaceState::Unreachable {
-                reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
-                retrying: true,
-            },
-        };
-        let lan = InterfaceStatus {
-            label: "lan".into(),
-            kind: InterfaceKind::Lan,
-            endpoint: None,
-            state: InterfaceState::Connected,
+            state,
         };
         assert_eq!(
-            reach_row_of_states(&[retrying_relay.clone(), lan]),
-            "this link-local segment only"
+            reach_row_of_states(&[local(InterfaceState::Connected)]),
+            "via rnsd at 127.0.0.1:4242 - rnstatus shows what it reaches"
         );
         assert_eq!(
-            reach_row_of_states(&[retrying_relay]),
+            reach_row_of_states(&[local(InterfaceState::Connecting { dial_failure: None })]),
             NOTHING_REACHABLE_YET_LINE
         );
         assert_eq!(
@@ -17523,51 +17327,21 @@ mod tests {
         );
     }
 
-    /// The `local` rows cover every shape of `Connecting`: a dial failure whose kind says
-    /// nothing listens (start rnsd), one the client's redials may get past (no answer in
-    /// time), and no reason while the attached client has neither connected nor failed a
-    /// dial (neither tells the user to start rnsd); `Disconnected` carries the sentence
-    /// for the client's drop; an unreachable `local`, which nothing retries, asks for the
-    /// restart, never for the relay tail.
+    /// The rows cover every shape of `Connecting`: a dial failure whose kind says nothing
+    /// listens (start rnsd), one the client's redials may get past (no answer in time),
+    /// and no reason while the attached client has neither connected nor failed a dial
+    /// (neither tells the user to start rnsd); `Disconnected` carries the sentence for the
+    /// client's drop, and a connected rnsd warns of nothing.
     #[test]
-    fn interface_warnings_name_the_tail_for_lan_a_remote_relay_and_a_loopback_relay() {
+    fn interface_warnings_name_the_tail_for_each_rnsd_state() {
         let states = [
             InterfaceStatus {
-                label: "lan".into(),
-                kind: InterfaceKind::Lan,
-                endpoint: None,
-                state: InterfaceState::Unreachable {
-                    reason: "address in use".into(),
-                    retrying: false,
-                },
-            },
-            InterfaceStatus {
-                label: "private relay.example:4965".into(),
-                kind: InterfaceKind::Private,
-                endpoint: Some("relay.example:4965".into()),
-                state: InterfaceState::Unreachable {
-                    reason: "tcp connect failed endpoint=relay.example:4965".into(),
-                    retrying: true,
-                },
-            },
-            InterfaceStatus {
-                label: "public 127.0.0.1:4242".into(),
-                kind: InterfaceKind::Public,
+                label: "local rnsd at 127.0.0.1:4242".into(),
                 endpoint: Some("127.0.0.1:4242".into()),
                 state: InterfaceState::Connected,
             },
             InterfaceStatus {
-                label: "private 127.0.0.1:4242".into(),
-                kind: InterfaceKind::Private,
-                endpoint: Some("127.0.0.1:4242".into()),
-                state: InterfaceState::Unreachable {
-                    reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
-                    retrying: true,
-                },
-            },
-            InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".into()),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17578,7 +17352,6 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: InterfaceKind::Local,
                 endpoint: Some("127.0.0.1:37428".into()),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17589,13 +17362,11 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Connecting { dial_failure: None },
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Disconnected {
                     reason: "rnsd closed the socket".into(),
@@ -17603,19 +17374,9 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                kind: InterfaceKind::Local,
                 endpoint: Some("@rns/default".into()),
                 state: InterfaceState::Disconnected {
                     reason: "the connection ended".into(),
-                },
-            },
-            InterfaceStatus {
-                label: "local rnsd at 127.0.0.1:37428".into(),
-                kind: InterfaceKind::Local,
-                endpoint: Some("127.0.0.1:37428".into()),
-                state: InterfaceState::Unreachable {
-                    reason: "attach to the shared instance failed: InvalidArgument".into(),
-                    retrying: false,
                 },
             },
         ];
@@ -17623,65 +17384,41 @@ mod tests {
         assert_eq!(
             interface_warnings(&states),
             vec![
-                "WARNING: lan is unreachable (address in use); sessions on this link-local segment are out of reach.".to_string(),
-                "WARNING: private relay.example:4965 is unreachable (tcp connect failed endpoint=relay.example:4965); sessions behind that relay are out of reach.".to_string(),
-                "WARNING: private 127.0.0.1:4242 is unreachable (tcp connect failed endpoint=127.0.0.1:4242); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.".to_string(),
                 "WARNING: local rnsd at 127.0.0.1:37428 is not reachable yet: nothing is listening at 127.0.0.1:37428; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects".to_string(),
                 "WARNING: local rnsd at 127.0.0.1:37428 is not reachable yet: rnsd did not answer; the transport keeps redialing it, and `.mesh config show` shows when it connects".to_string(),
                 "WARNING: local rnsd at @rns/default has not finished connecting; mesh traffic through it waits until it does".to_string(),
                 "WARNING: local rnsd at @rns/default lost its connection: rnsd closed the socket; the transport is redialing it, and `.mesh config show` shows when it reconnects".to_string(),
                 "WARNING: local rnsd at @rns/default lost its connection: the connection ended; the transport is redialing it, and `.mesh config show` shows when it reconnects".to_string(),
-                "WARNING: local rnsd at 127.0.0.1:37428 is unreachable (attach to the shared instance failed: InvalidArgument); sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.".to_string(),
             ]
         );
     }
 
     #[test]
-    fn interface_rows_show_a_failed_lan_as_unreachable_and_a_relay_as_connected() {
-        let lan_failed = InterfaceStatus {
-            label: "lan".into(),
-            kind: InterfaceKind::Lan,
-            endpoint: None,
-            state: InterfaceState::Unreachable {
-                reason: "address in use".into(),
-                retrying: false,
-            },
-        };
-        let retrying_relay = InterfaceStatus {
-            label: "private 127.0.0.1:4242".into(),
-            kind: InterfaceKind::Private,
+    fn interface_rows_show_the_rnsd_label_and_its_state() {
+        let lost = InterfaceStatus {
+            label: "local rnsd at 127.0.0.1:4242".into(),
             endpoint: Some("127.0.0.1:4242".into()),
-            state: InterfaceState::Unreachable {
-                reason: "tcp connect failed endpoint=127.0.0.1:4242".into(),
-                retrying: true,
+            state: InterfaceState::Disconnected {
+                reason: "rnsd closed the socket".into(),
             },
         };
-        let connected_relay = InterfaceStatus {
-            label: "public relay.example:4965".into(),
-            kind: InterfaceKind::Public,
-            endpoint: Some("relay.example:4965".into()),
+        let connected = InterfaceStatus {
             state: InterfaceState::Connected,
+            ..lost.clone()
         };
 
         assert_eq!(
-            interface_row(0, &lan_failed),
+            interface_row(0, &lost),
             (
                 "interfaces[0]".to_string(),
-                "lan  unreachable: address in use".to_string()
+                "local rnsd at 127.0.0.1:4242  lost, retrying: rnsd closed the socket".to_string()
             )
         );
         assert_eq!(
-            interface_row(1, &retrying_relay),
+            interface_row(0, &connected),
             (
-                "interfaces[1]".into(),
-                "private 127.0.0.1:4242  unreachable, retrying: tcp connect failed endpoint=127.0.0.1:4242".into()
-            )
-        );
-        assert_eq!(
-            interface_row(2, &connected_relay),
-            (
-                "interfaces[2]".into(),
-                "public relay.example:4965  connected".into()
+                "interfaces[0]".into(),
+                "local rnsd at 127.0.0.1:4242  connected".into()
             )
         );
     }
@@ -22749,8 +22486,8 @@ mod tests {
         }
 
         /// With the node off the first line says so and names the command that joins;
-        /// the table under it holds the settings, the configured interfaces and `reach`,
-        /// and none of the rows only a running node has.
+        /// the table under it holds the settings, the configured rnsd and `reach`, and
+        /// none of the rows only a running node has.
         #[test]
         #[serial]
         fn info_says_how_to_join_when_off() {
@@ -22761,15 +22498,17 @@ mod tests {
             let out = lines.join("\n");
             assert_eq!(lines[0], "mesh: off - .mesh on joins", "{out}");
             assert!(lines[1].starts_with('┌'), "{out}");
-            for present in ["enabled", "reach", "interfaces[0]"] {
+            for present in ["enabled", "reach", "rnsd.instance", "rnsd.port"] {
                 assert!(has_info_row(&out, present), "no {present} row: {out}");
             }
-            assert_eq!(
-                info_row(&out, "interfaces[0]"),
-                ctx.app.config.mesh.interfaces[0].to_string(),
-                "{out}"
-            );
-            for absent in ["node", "joined", "last announce", "selection"] {
+            assert_eq!(info_row(&out, "rnsd.instance"), "default", "{out}");
+            for absent in [
+                "node",
+                "joined",
+                "last announce",
+                "selection",
+                "interfaces[0]",
+            ] {
                 assert!(
                     !has_info_row(&out, absent),
                     "a {absent} row while off: {out}"
@@ -22777,21 +22516,20 @@ mod tests {
             }
         }
 
-        /// With the node off `reach` is read from the configured interfaces, so a relay
-        /// elsewhere names that relay, a public interface says world-visible, and the
-        /// node-off line still comes first; the settings rows list every configured
-        /// interface and nothing else.
+        /// With the node off `reach` is read from `mesh.rnsd`, so a configured port names
+        /// that loopback endpoint, and the node-off line still comes first; the settings
+        /// rows precede `reach` and nothing follows it.
         #[test]
         #[serial]
-        fn info_while_off_keys_reach_on_the_configured_interfaces() {
+        fn info_while_off_keys_reach_on_the_configured_rnsd() {
             let _capture = capture::install();
             let mut ctx = test_ctx(
                 CtxMode::Tools,
                 MeshConfig {
-                    interfaces: vec![MeshInterface::Private {
-                        host: "relay.example".into(),
-                        port: 4242,
-                    }],
+                    rnsd: crate::config::mesh_config::MeshRnsd {
+                        port: Some(4242),
+                        instance: None,
+                    },
                     ..MeshConfig::default()
                 },
             );
@@ -22801,48 +22539,11 @@ mod tests {
             assert_eq!(lines[0], "mesh: off - .mesh on joins", "{out}");
             assert_eq!(
                 info_row(&out, "reach"),
-                "the configured relay relay.example:4242 and the sessions it reaches",
+                "via rnsd at 127.0.0.1:4242 - rnstatus shows what it reaches",
                 "{out}"
             );
-            assert_eq!(
-                info_row(&out, "interfaces[0]"),
-                "private relay.example:4242",
-                "{out}"
-            );
-            assert!(!has_info_row(&out, "interfaces[1]"), "{out}");
-            assert!(!out.contains("via rnsd"), "{out}");
+            assert_eq!(info_row(&out, "rnsd.port"), "4242", "{out}");
 
-            let _capture = capture::install();
-            // `public_config` is lan + public; a loopback relay beside them changes nothing.
-            let mut both = super::public_config();
-            both.interfaces.push(MeshInterface::Private {
-                host: "127.0.0.1".into(),
-                port: 4242,
-            });
-            let mut ctx = test_ctx(CtxMode::Tools, both);
-            run_async(run(&mut ctx, ".mesh config show")).unwrap();
-            let lines = stdout_lines();
-            let out = lines.join("\n");
-            assert_eq!(lines[0], "mesh: off - .mesh on joins", "{out}");
-            assert_eq!(
-                info_row(&out, "reach"),
-                "world-visible via a public community interface, plus the configured relay and the sessions it reaches",
-                "the public interface decides, the lan is ignored and the relay is appended: {out}"
-            );
-            assert_eq!(info_row(&out, "interfaces[0]"), "lan", "{out}");
-            assert_eq!(
-                info_row(&out, "interfaces[1]"),
-                "public relay.example.com:4242 (world-visible)",
-                "{out}"
-            );
-            assert_eq!(
-                info_row(&out, "interfaces[2]"),
-                "private 127.0.0.1:4242",
-                "{out}"
-            );
-
-            // The table is the settings rows with the configured interfaces in their
-            // place, then `reach` as the last row and nothing after it.
             let rows = info_rows(&out);
             assert_eq!(
                 rows.last().map(|(key, _)| key.as_str()),
@@ -22851,8 +22552,8 @@ mod tests {
             );
             assert_eq!(
                 rows[..rows.len() - 1].to_vec(),
-                mesh_settings_rows(&ctx.app.config.mesh, true),
-                "the settings rows, interfaces included, precede `reach`: {out}"
+                mesh_settings_rows(&ctx.app.config.mesh),
+                "the settings rows precede `reach`: {out}"
             );
         }
 
@@ -23468,11 +23169,7 @@ mod tests {
         #[serial]
         fn mesh_on_without_a_tty_and_without_yes_refuses_before_any_effect() {
             let _script = prompt_script::install_non_interactive();
-            let mesh = MeshConfig {
-                interfaces: vec![MeshInterface::Lan],
-                ..MeshConfig::default()
-            };
-            let mut ctx = test_ctx(CtxMode::Tools, mesh);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.session = Some(Session::default());
             let err = err_of(&mut ctx, ".mesh on");
             assert!(err.contains("--yes"), "{err}");
@@ -23485,11 +23182,7 @@ mod tests {
         fn mesh_on_declined_at_the_prompt_starts_nothing() {
             let _script = prompt_script::install(&[false]);
             let _capture = capture::install();
-            let mesh = MeshConfig {
-                interfaces: vec![MeshInterface::Lan],
-                ..MeshConfig::default()
-            };
-            let mut ctx = test_ctx(CtxMode::Tools, mesh);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.session = Some(Session::default());
 
             run_async(run(&mut ctx, ".mesh on")).unwrap();
@@ -23527,47 +23220,31 @@ mod tests {
         }
 
         /// Without a terminal the refusal carries the question that would have been asked,
-        /// so the public wording (`WORLD-VISIBLE`) is visible there and absent for a
-        /// LAN-only node; declined at the prompt from `$HOME`, the stdout preview names the
-        /// world-visible reach before the decline, the `$HOME` warning lands on stderr
-        /// (never stdout), and nothing starts. From a project directory the same command
-        /// warns about nothing.
+        /// naming the local rnsd; declined at the prompt from `$HOME`, the stdout preview
+        /// names the rnsd's audience before the decline, the `$HOME` warning lands on
+        /// stderr (never stdout), and nothing starts. From a project directory the same
+        /// command warns about nothing.
         #[cfg(unix)]
         #[test]
         #[serial]
-        fn public_on_confirmation_reaches_the_human_and_a_home_cwd_warns_on_stderr() {
-            let public = || {
-                let mut ctx = test_ctx(CtxMode::Tools, super::public_config());
-                ctx.session = Some(Session::default());
-                ctx
-            };
-            let lan = || {
-                let mesh = MeshConfig {
-                    interfaces: vec![MeshInterface::Lan],
-                    ..MeshConfig::default()
-                };
-                let mut ctx = test_ctx(CtxMode::Tools, mesh);
+        fn on_confirmation_reaches_the_human_and_a_home_cwd_warns_on_stderr() {
+            let fresh = || {
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 ctx.session = Some(Session::default());
                 ctx
             };
 
             {
                 let _script = prompt_script::install_non_interactive();
-                let mut ctx = public();
+                let mut ctx = fresh();
                 let err = err_of(&mut ctx, ".mesh on");
                 assert!(
-                    err.contains("WORLD-VISIBLE"),
-                    "public wording missing: {err}"
+                    err.contains("through the local rnsd at "),
+                    "the question is missing: {err}"
                 );
                 assert!(err.contains("--yes"), "{err}");
                 assert!(ctx.app.mesh.get().is_none());
                 assert!(!ctx.app.config.mesh.enabled);
-
-                let mut ctx = lan();
-                let err = err_of(&mut ctx, ".mesh on");
-                assert!(!err.contains("WORLD-VISIBLE"), "lan must not shout: {err}");
-                assert!(err.contains("--yes"), "{err}");
-                assert!(ctx.app.mesh.get().is_none());
             }
 
             let cwd = env::current_dir().unwrap();
@@ -23580,7 +23257,7 @@ mod tests {
                 let _home = EnvVarGuard::set("HOME", &cwd);
                 let _script = prompt_script::install(&[false]);
                 let _capture = capture::install();
-                let mut ctx = public();
+                let mut ctx = fresh();
 
                 run_async(run(&mut ctx, ".mesh on")).unwrap();
 
@@ -23588,7 +23265,7 @@ mod tests {
                 assert!(ctx.app.mesh.get().is_none(), "declined must start nothing");
                 assert!(!ctx.app.config.mesh.enabled);
                 let out = stdout_lines();
-                let preview = index_of(&out, "world-visible");
+                let preview = index_of(&out, LOCAL_RNSD_AUDIENCE);
                 let declined = index_of(&out, "Mesh stays off");
                 assert!(preview < declined, "{out:?}");
                 assert!(
@@ -23607,7 +23284,7 @@ mod tests {
                 let _home = EnvVarGuard::set("HOME", &parent);
                 let _script = prompt_script::install(&[false]);
                 let _capture = capture::install();
-                let mut ctx = lan();
+                let mut ctx = fresh();
 
                 run_async(run(&mut ctx, ".mesh on")).unwrap();
 
@@ -24859,11 +24536,7 @@ mod tests {
             let _guard = TestConfigDirGuard::new("repl-mesh-probe-preview-brief-mode");
             let _capture = capture::install();
             let _script = prompt_script::install(&[false, false, false]);
-            let mesh = MeshConfig {
-                interfaces: vec![MeshInterface::Lan],
-                ..MeshConfig::default()
-            };
-            let mut ctx = test_ctx(CtxMode::Tools, mesh);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             ctx.session = Some(Session::default());
             const CARD_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
             const AUTO_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
@@ -25367,14 +25040,14 @@ mod tests {
             #[test]
             #[serial]
             fn mesh_on_tells_an_existing_identity_once_and_a_fresh_one_never() {
-                use crate::mesh::test_support::{loopback_relay, private_config};
+                use crate::mesh::test_support::{loopback_relay, rnsd_config};
 
                 let env = MeshTestEnv::new("repl-mesh-on-self-trust").with_capture();
                 let (_, _, identity) = minted_key(&env.config);
                 let notice = self_trust_notice(&identity);
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on --yes").await.unwrap();
@@ -25681,10 +25354,10 @@ mod tests {
             use crate::mesh::rfc3339_utc;
             use crate::mesh::test_support::{
                 FakeNode, PEER_TTL, PeerSighting, PeerStub, RecordingIdleSink, RecordingSink,
-                StartedRuntime, TempDir, TransportRelay, closed_port, held_port, loopback_relay,
-                mesh_paths, private_config, serve_as_daemon, serve_as_sink, snapshot_fixture,
-                started_runtime, started_runtime_on, started_runtime_on_with, started_runtime_with,
-                started_runtime_with_options, status_round_trip, wait_until,
+                StartedRuntime, TempDir, TransportRelay, closed_port, loopback_relay, mesh_paths,
+                rnsd_config, snapshot_fixture, started_runtime, started_runtime_on,
+                started_runtime_on_with, started_runtime_with, started_runtime_with_options,
+                status_round_trip, wait_until,
             };
             use crate::mesh::trust::{KeyChangeOutcome, LiveMesh, TrustOptions};
             use parking_lot::Mutex;
@@ -25914,7 +25587,7 @@ mod tests {
                         CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
-                            ..private_config(addr.port())
+                            ..rnsd_config(addr.port())
                         },
                     );
                     ctx.agent = Some(Agent::test_new(AgentConfig {
@@ -25994,7 +25667,7 @@ mod tests {
                             MeshConfig {
                                 enabled: true,
                                 display_name: Some("alice".to_string()),
-                                ..private_config(addr.port())
+                                ..rnsd_config(addr.port())
                             },
                         );
                         ctx.agent = Some(pr_reviewer());
@@ -26232,29 +25905,23 @@ mod tests {
                     });
                 }
 
-                /// A node that heard nobody, holds no peer on disk and sits on no relay
-                /// (its one relay went away), with a LAN interface, answers an empty
-                /// `.mesh people list` with
-                /// the silent-LAN note in place of the empty-list line, and ends a name
-                /// that resolves to nobody with it on its own line. A peer row takes it
-                /// away from both.
+                /// A node that heard nobody, holds no peer on disk and has no read of its
+                /// rnsd yet, which reads as no relay and a LAN, answers an empty
+                /// `.mesh people list` with the silent-LAN note in place of the empty-list
+                /// line, and ends a name that resolves to nobody with it on its own line. A
+                /// peer row takes it away from both.
                 #[test]
                 #[serial]
                 fn an_empty_answer_on_a_node_alone_carries_the_silent_lan_note() {
-                    use crate::mesh::test_support::{
-                        LAN_SILENT_NOTE, leave_relay, started_runtime_on_doomed_relay,
-                    };
+                    use crate::mesh::test_support::LAN_SILENT_NOTE;
 
                     let _guard = TestConfigDirGuard::new("repl-mesh-peers-alone");
                     let _capture = capture::install();
                     run_async(async {
-                        let (started, relay) =
-                            started_runtime_on_doomed_relay("repl-mesh-peers-alone").await;
+                        let started = started_runtime("repl-mesh-peers-alone").await;
                         let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let runtime = started.runtime.clone();
-                        leave_relay(relay, &runtime).await;
-                        runtime.add_lan_row();
 
                         let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
                         assert_eq!(out.trim(), LAN_SILENT_NOTE, "{out}");
@@ -26470,7 +26137,7 @@ mod tests {
                     let mut session = Session::default();
                     session.set_name(name.to_string());
                     MeshRuntime::start(
-                        &private_config(port),
+                        &rnsd_config(port),
                         true,
                         &mut session,
                         mesh_paths(tmp),
@@ -27608,7 +27275,7 @@ mod tests {
                 let env = MeshTestEnv::new("repl-mesh-on");
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
                     ctx.session = Some(Session::default());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
                     assert!(mesh_tool_names(&ctx).is_empty());
@@ -27733,7 +27400,7 @@ mod tests {
                 .unwrap();
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
                     let mut data = ModelData::new("fc-model");
                     data.supports_function_calling = true;
                     ctx.model = Model::from_config("openai", &[data]).remove(0);
@@ -27785,7 +27452,7 @@ mod tests {
                         CtxMode::Tools,
                         MeshConfig {
                             enabled: true,
-                            ..private_config(addr.port())
+                            ..rnsd_config(addr.port())
                         },
                     );
                     ctx.session = Some(Session::default());
@@ -27921,7 +27588,7 @@ mod tests {
                 let env = MeshTestEnv::new("repl-mesh-objective").with_capture();
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on --yes").await.unwrap();
@@ -28146,8 +27813,8 @@ mod tests {
 
                     // The node's rows, with the values only this run knows replaced by
                     // the placeholders the snapshot carries, are the snapshot's rows. The
-                    // live node sits on a private loopback relay; the snapshot shows the
-                    // shipped default's label in the same `<label>  <state>` shape.
+                    // live node joins a loopback relay on its own port; the snapshot shows
+                    // the shipped default's port in the same `<label>  <state>` shape.
                     let snapshot: Vec<(String, String)> = table_rows(INFO_SNAPSHOT)
                         .into_iter()
                         .map(|row| (row[0].clone(), row[1].clone()))
@@ -28157,7 +27824,7 @@ mod tests {
                         .iter()
                         .rposition(|(key, _)| key.starts_with("propagation_nodes"))
                         .unwrap();
-                    let live_label = format!("private 127.0.0.1:{port}");
+                    let live_label = format!("local rnsd at 127.0.0.1:{port}");
                     let facts: Vec<(String, String)> = rows[first..=last]
                         .iter()
                         .map(|(key, value)| {
@@ -28190,63 +27857,6 @@ mod tests {
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
-                });
-            }
-
-            #[test]
-            #[serial]
-            fn info_lists_an_unreachable_interface_as_retrying() {
-                let _guard = TestConfigDirGuard::new("repl-mesh-info-retrying");
-                let _capture = capture::install();
-                run_async(async {
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let closed = closed_port().await;
-                    let tmp = TempDir::new("repl-mesh-info-retrying");
-                    let mut session = Session::default();
-                    let runtime = MeshRuntime::start(
-                        &MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: closed,
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                        true,
-                        &mut session,
-                        mesh_paths(&tmp),
-                        NodeOptions {
-                            connect_timeout: Duration::from_millis(300),
-                            ..NodeOptions::default()
-                        },
-                    )
-                    .await
-                    .unwrap();
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                    ctx.app.mesh.install(Arc::clone(&runtime)).unwrap();
-                    let label = format!("private 127.0.0.1:{closed}");
-
-                    let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-
-                    assert_eq!(
-                        info_row(&out, "interfaces[0]"),
-                        format!("private 127.0.0.1:{}  connected", addr.port()),
-                        "{out}"
-                    );
-                    let reason = recorded_reason(&runtime, &label);
-                    assert_eq!(
-                        info_row(&out, "interfaces[1]"),
-                        format!("{label}  unreachable, retrying: {reason}"),
-                        "{out}"
-                    );
-
-                    assert!(ctx.app.mesh.stop().await.unwrap());
-                    relay_handle.abort();
                 });
             }
 
@@ -28614,7 +28224,7 @@ mod tests {
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
                     let keys: Vec<String> =
                         info_rows(&out).into_iter().map(|(key, _)| key).collect();
-                    let settings: Vec<String> = mesh_settings_rows(&ctx.app.config.mesh, false)
+                    let settings: Vec<String> = mesh_settings_rows(&ctx.app.config.mesh)
                         .into_iter()
                         .map(|(key, _)| key)
                         .collect();
@@ -29975,7 +29585,7 @@ mod tests {
                     .with_capture();
                 env.run(async {
                     let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(addr.port()));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
                     ctx.session = Some(Session::default());
 
                     run(&mut ctx, ".mesh on").await.unwrap();
@@ -29994,258 +29604,37 @@ mod tests {
                 });
             }
 
-            /// The reason the node recorded for the unreachable interface `label`; the
-            /// wording is the transport's, so tests read it back rather than spell it.
-            fn recorded_reason(runtime: &MeshRuntime, label: &str) -> String {
-                let states = runtime.interface_states();
-                let status = states
-                    .iter()
-                    .find(|status| status.label == label)
-                    .unwrap_or_else(|| panic!("no {label} in {states:?}"));
-                let InterfaceState::Unreachable { reason, .. } = &status.state else {
-                    panic!("{label} is {}, not unreachable", status.state);
-                };
-                assert!(!reason.is_empty(), "{status:?}");
-                reason.clone()
-            }
-
-            fn loopback_warning(port: u16, reason: &str) -> String {
-                assert!(reason.contains(&format!("127.0.0.1:{port}")), "{reason}");
-                format!(
-                    "WARNING: private 127.0.0.1:{port} is unreachable ({reason}); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there."
-                )
-            }
-
-            fn warnings() -> Vec<String> {
-                stderr_lines()
-                    .into_iter()
-                    .filter(|line| line.starts_with("WARNING:"))
-                    .collect()
-            }
-
+            /// An rnsd that does not answer is a refusal, not a warning: `.mesh on` fails
+            /// naming the endpoint and `mesh.rnsd`, prints no WARNING line, and leaves the
+            /// mesh off.
             #[test]
             #[serial]
-            fn mesh_on_prints_one_warning_per_unreachable_interface_and_the_node_serves() {
-                let env = MeshTestEnv::new("repl-mesh-on-partial")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let closed = closed_port().await;
-                    let relay = TransportRelay::start().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: closed,
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: relay.port,
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-
-                    assert!(ctx.app.mesh.get().is_some());
-                    let out = stdout_lines();
-                    index_of(&out, "Joined the mesh as ");
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    assert_eq!(
-                        runtime.interfaces(),
-                        vec![format!("private 127.0.0.1:{}", relay.port)],
-                        "the node came up on the reachable relay only"
-                    );
-                    let reason = recorded_reason(&runtime, &format!("private 127.0.0.1:{closed}"));
-                    assert_eq!(
-                        warnings(),
-                        vec![loopback_warning(closed, &reason)],
-                        "{:?}",
-                        stderr_lines()
-                    );
-
-                    let peer_tmp = TempDir::new("repl-mesh-on-partial-peer");
-                    let mut peer_session = Session::default();
-                    let peer = MeshRuntime::start(
-                        &private_config(relay.port),
-                        true,
-                        &mut peer_session,
-                        mesh_paths(&peer_tmp),
-                        NodeOptions::default(),
-                    )
-                    .await
-                    .unwrap();
-                    let peer_slot = Arc::new(MeshSlot::default());
-                    peer_slot.install(peer).unwrap();
-
-                    let card = status_round_trip(&ctx.app.mesh, &peer_slot).await;
-                    assert!(card.served_at_secs > 0);
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    assert!(peer_slot.stop().await.unwrap());
-                    relay.stop().await;
-                });
-            }
-
-            #[test]
-            #[serial]
-            fn autostart_prints_the_warning_for_an_unreachable_interface() {
-                let env = MeshTestEnv::new("repl-mesh-autostart-partial")
-                    .with_script(prompt_script::install_non_interactive())
-                    .with_capture();
-                env.run(async {
-                    let closed = closed_port().await;
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            enabled: true,
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: closed,
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-
-                    autostart(&mut ctx).await.unwrap();
-
-                    assert!(ctx.app.mesh.get().is_some());
-                    assert_eq!(prompt_script::prompts_asked(), 0);
-                    let out = stdout_lines();
-                    index_of(&out, "Joined the mesh as ");
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let reason = recorded_reason(&runtime, &format!("private 127.0.0.1:{closed}"));
-                    assert_eq!(
-                        warnings(),
-                        vec![loopback_warning(closed, &reason)],
-                        "{:?}",
-                        stderr_lines()
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    relay_handle.abort();
-                });
-            }
-
-            /// A relay off this host that cannot be reached beside one that can: the
-            /// WARNING takes the relay tail, not the local-daemon one, and the summary's
-            /// `interfaces:` line names the connected relay alone.
-            #[test]
-            #[serial]
-            fn mesh_on_warns_with_the_relay_tail_for_a_non_loopback_interface() {
-                let env = MeshTestEnv::new("repl-mesh-on-partial-remote")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Public {
-                                    host: "relay.invalid".to_string(),
-                                    port: 4242,
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-
-                    assert!(ctx.app.mesh.get().is_some());
-                    let out = stdout_lines();
-                    index_of(&out, "Joined the mesh as ");
-                    assert_eq!(
-                        ctx.app.mesh.get().unwrap().interfaces(),
-                        vec![format!("private 127.0.0.1:{}", addr.port())],
-                        "the node came up on the reachable relay only"
-                    );
-                    let warnings = warnings();
-                    assert_eq!(warnings.len(), 1, "{:?}", stderr_lines());
-                    assert!(
-                        warnings[0]
-                            .starts_with("WARNING: public relay.invalid:4242 is unreachable ("),
-                        "{}",
-                        warnings[0]
-                    );
-                    assert!(
-                        warnings[0].ends_with("); sessions behind that relay are out of reach."),
-                        "{}",
-                        warnings[0]
-                    );
-                    assert!(!warnings[0].contains("rnsd"), "{}", warnings[0]);
-                    let info = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(
-                        info_row(&info, "interfaces[0]")
-                            .starts_with("public relay.invalid:4242  unreachable, retrying: "),
-                        "{info}"
-                    );
-                    assert_eq!(
-                        info_row(&info, "interfaces[1]"),
-                        format!("private 127.0.0.1:{}  connected", addr.port()),
-                        "{info}"
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    relay_handle.abort();
-                });
-            }
-
-            /// Nothing connected is a refusal, not a warning: `.mesh on` fails with the
-            /// local-daemon hint in the error itself, prints no WARNING line, and leaves
-            /// the mesh off.
-            #[test]
-            #[serial]
-            fn mesh_on_with_every_relay_refused_fails_with_the_hint_and_no_warning() {
+            fn mesh_on_with_the_rnsd_refused_fails_with_the_hint_and_no_warning() {
                 let env = MeshTestEnv::new("repl-mesh-on-all-refused")
                     .with_script(prompt_script::install(&[true]))
                     .with_capture();
                 env.run(async {
                     let closed = closed_port().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![MeshInterface::Private {
-                                host: "127.0.0.1".to_string(),
-                                port: closed,
-                            }],
-                            ..MeshConfig::default()
-                        },
-                    );
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(closed));
                     ctx.session = Some(Session::default());
 
                     let err = refusal(&mut ctx, ".mesh on").await;
 
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(
-                        err.ends_with(&format!(
-                            "Nothing is listening on 127.0.0.1:{closed}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
+                        err.contains(&format!(
+                            "Local rnsd at 127.0.0.1:{closed} is not reachable: "
                         )),
                         "{err}"
                     );
-                    assert!(warnings().is_empty(), "{:?}", stderr_lines());
+                    assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
+                    assert!(
+                        !stderr_lines()
+                            .iter()
+                            .any(|line| line.starts_with("WARNING:")),
+                        "{:?}",
+                        stderr_lines()
+                    );
                     assert!(
                         !stdout_lines()
                             .iter()
@@ -30253,797 +29642,6 @@ mod tests {
                         "{:?}",
                         stdout_lines()
                     );
-                });
-            }
-
-            /// `.mesh on` while on is refused before the node is touched: the one WARNING
-            /// from the first `.mesh on` is not printed a second time.
-            #[test]
-            #[serial]
-            fn second_mesh_on_repeats_no_warning() {
-                let env = MeshTestEnv::new("repl-mesh-on-twice-partial")
-                    .with_script(prompt_script::install(&[true, true]))
-                    .with_capture();
-                env.run(async {
-                    let closed = closed_port().await;
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: closed,
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let reason = recorded_reason(&runtime, &format!("private 127.0.0.1:{closed}"));
-                    assert_eq!(warnings(), vec![loopback_warning(closed, &reason)]);
-                    let err = refusal(&mut ctx, ".mesh on").await;
-
-                    assert_eq!(err, MESH_ALREADY_ON);
-                    assert_eq!(
-                        warnings(),
-                        vec![loopback_warning(closed, &reason)],
-                        "{:?}",
-                        stderr_lines()
-                    );
-                    assert_eq!(prompt_script::prompts_asked(), 1);
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    relay_handle.abort();
-                });
-            }
-
-            /// The operator sees the whole story through the REPL: `.mesh on` warns about
-            /// the relay that refused, `.mesh config show` lists it as retrying, and once something
-            /// listens there the idle line `<label> connected` arrives and the same row reads
-            /// `connected`, with no second `.mesh on` and no second WARNING.
-            #[test]
-            #[serial]
-            fn info_flips_the_retrying_row_to_connected_after_a_late_connect() {
-                let env = MeshTestEnv::new("repl-mesh-info-late-connect")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let (held, socket) = held_port().await;
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: held,
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-                    let idle = Arc::new(RecordingIdleSink::default());
-                    ctx.app.mesh.set_idle(idle.clone());
-                    let label = format!("private 127.0.0.1:{held}");
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let reason = recorded_reason(&runtime, &label);
-                    assert_eq!(warnings(), vec![loopback_warning(held, &reason)]);
-                    let before = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert_eq!(
-                        info_row(&before, "interfaces[1]"),
-                        format!("{label}  unreachable, retrying: {reason}"),
-                        "{before}"
-                    );
-                    assert!(
-                        idle.texts().is_empty(),
-                        "nothing connected yet: {:?}",
-                        idle.texts()
-                    );
-
-                    // Something starts listening on the held port.
-                    let listener = socket.listen(16).unwrap();
-                    let (sink_handle, _) = serve_as_sink(listener).await;
-                    wait_until("the idle line for the late connect", || {
-                        idle.texts()
-                            .iter()
-                            .any(|text| *text == format!("{label} connected"))
-                    })
-                    .await;
-
-                    let after = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert_eq!(
-                        info_row(&after, "interfaces[0]"),
-                        format!("private 127.0.0.1:{}  connected", addr.port()),
-                        "{after}"
-                    );
-                    assert_eq!(
-                        info_row(&after, "interfaces[1]"),
-                        format!("{label}  connected"),
-                        "{after}"
-                    );
-                    assert!(!after.contains("unreachable"), "{after}");
-                    assert_eq!(
-                        runtime.interfaces(),
-                        vec![format!("private 127.0.0.1:{}", addr.port()), label.clone()],
-                        "the late interface now counts among the connected ones"
-                    );
-                    assert_eq!(
-                        idle.texts()
-                            .iter()
-                            .filter(|text| **text == format!("{label} connected"))
-                            .count(),
-                        1,
-                        "{:?}",
-                        idle.texts()
-                    );
-                    assert_eq!(
-                        warnings(),
-                        vec![loopback_warning(held, &reason)],
-                        "a connect is told on the idle channel, never as a second WARNING"
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    relay_handle.abort();
-                    sink_handle.abort();
-                });
-            }
-
-            /// A relay on `127.0.0.2` is this machine as much as `127.0.0.1` is: refused
-            /// beside a working relay it gets the local-daemon WARNING tail, and its
-            /// `.mesh config show` row names the endpoint as the operator wrote it.
-            #[test]
-            #[serial]
-            fn mesh_on_warns_with_the_local_daemon_tail_for_any_loopback_address() {
-                let env = MeshTestEnv::new("repl-mesh-on-partial-loopback-block")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let closed = closed_port().await;
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.2".to_string(),
-                                    port: closed,
-                                },
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-                    let label = format!("private 127.0.0.2:{closed}");
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-
-                    assert!(ctx.app.mesh.get().is_some());
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let reason = recorded_reason(&runtime, &label);
-                    assert_eq!(
-                        warnings(),
-                        vec![format!(
-                            "WARNING: {label} is unreachable ({reason}); sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there."
-                        )],
-                        "{:?}",
-                        stderr_lines()
-                    );
-                    let out = stdout_lines();
-                    index_of(&out, "Joined the mesh as ");
-                    assert_eq!(
-                        ctx.app.mesh.get().unwrap().interfaces(),
-                        vec![format!("private 127.0.0.1:{}", addr.port())],
-                        "the unreachable loopback relay is not among the connected interfaces"
-                    );
-                    let info = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert_eq!(
-                        info_row(&info, "interfaces[0]"),
-                        format!("{label}  unreachable, retrying: {reason}"),
-                        "{info}"
-                    );
-                    assert_eq!(
-                        info_row(&info, "interfaces[1]"),
-                        format!("private 127.0.0.1:{}  connected", addr.port()),
-                        "{info}"
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    relay_handle.abort();
-                });
-            }
-
-            /// A `local` entry nothing answers at first, as the REPL spells it for one
-            /// platform: the loopback `port` where rnsd has no abstract socket, an abstract
-            /// socket under a name no rnsd uses where it has.
-            #[cfg(unix)]
-            fn absent_local_entry(port: u16) -> (MeshInterface, LocalEndpoint) {
-                let entry = MeshInterface::Local {
-                    port: Some(port),
-                    instance: Some(format!("coyote-repl-probe-{port}")),
-                };
-                let MeshInterface::Local { port, instance } = &entry else {
-                    unreachable!()
-                };
-                let endpoint = LocalEndpoint::of(*port, instance.as_deref());
-                (entry, endpoint)
-            }
-
-            /// Stands in for rnsd's shared-instance listener at `endpoint` until the returned
-            /// task is aborted: every connection is accepted and drained. Binding the TCP
-            /// shape fresh (reuse-address on) is what lets the stub come back on the same port
-            /// after it was dropped, the way a restarted rnsd does; the abort closes the
-            /// accepted streams with the listener, the way a stopped one does.
-            #[cfg(unix)]
-            async fn serve_local_rnsd(endpoint: &LocalEndpoint) -> tokio::task::JoinHandle<()> {
-                match endpoint {
-                    LocalEndpoint::Tcp(addr) => {
-                        let socket = tokio::net::TcpSocket::new_v4().unwrap();
-                        socket.set_reuseaddr(true).unwrap();
-                        socket.bind(*addr).unwrap();
-                        serve_as_daemon(socket.listen(16).unwrap()).await
-                    }
-                    #[cfg(any(target_os = "linux", target_os = "android"))]
-                    LocalEndpoint::Abstract(value) => {
-                        use std::os::linux::net::SocketAddrExt;
-                        use tokio::io::AsyncReadExt;
-                        let name = value.strip_prefix('@').unwrap();
-                        let addr =
-                            std::os::unix::net::SocketAddr::from_abstract_name(name.as_bytes())
-                                .unwrap();
-                        let listener = std::os::unix::net::UnixListener::bind_addr(&addr).unwrap();
-                        listener.set_nonblocking(true).unwrap();
-                        let listener = tokio::net::UnixListener::from_std(listener).unwrap();
-                        tokio::spawn(async move {
-                            let mut streams = tokio::task::JoinSet::new();
-                            loop {
-                                let Ok((mut stream, _)) = listener.accept().await else {
-                                    break;
-                                };
-                                streams.spawn(async move {
-                                    let mut sink = [0u8; 1024];
-                                    while matches!(stream.read(&mut sink).await, Ok(n) if n > 0) {}
-                                });
-                            }
-                        })
-                    }
-                    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-                    LocalEndpoint::Abstract(value) => {
-                        panic!("{value}: abstract sockets exist on Linux and Android only")
-                    }
-                }
-            }
-
-            /// Polls `.mesh config show` until the `interfaces[index]` row reads `want`, within the
-            /// connect-later budget; the client behind a `local` row redials every 2 s.
-            #[cfg(unix)]
-            async fn wait_for_info_row(
-                ctx: &mut RequestContext,
-                index: usize,
-                want: impl Fn(&str) -> bool,
-                what: &str,
-            ) -> String {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-                let name = format!("interfaces[{index}]");
-                loop {
-                    let info = out_of(ctx, ".mesh config show").await.unwrap();
-                    let row = info_row(&info, &name);
-                    if want(&row) {
-                        return info;
-                    }
-                    assert!(
-                        tokio::time::Instant::now() < deadline,
-                        "timed out waiting for {what}; last row {row:?}\n{info}"
-                    );
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-            }
-
-            /// The operator sees a `local` rnsd's whole story through the REPL. `.mesh on`
-            /// beside a working relay warns that the local rnsd is not reachable yet (with
-            /// the client's dial failure and the start-the-daemon tail) and `.mesh config show` lists
-            /// it as `connecting, retrying`; when something answers at the endpoint the
-            /// client's `Connected` makes the row `connected` and the kind join the node's
-            /// interfaces with no idle line (the local rnsd prints none, only the TCP kinds
-            /// do); when it goes away again the client's drop makes the row `lost, retrying`
-            /// with the orderly close's sentence and the kind leaves; and when it
-            /// is back the row is `connected` again, still with no idle line and no second
-            /// WARNING. `.mesh off` then detaches cleanly.
-            #[cfg(unix)]
-            #[test]
-            #[serial]
-            fn info_follows_a_local_rnsd_through_connecting_connected_lost_and_back() {
-                let env = MeshTestEnv::new("repl-mesh-info-local-round-trip")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let (entry, endpoint) = absent_local_entry(closed_port().await);
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                                entry,
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-                    let idle = Arc::new(RecordingIdleSink::default());
-                    ctx.app.mesh.set_idle(idle.clone());
-                    let label = format!("local rnsd at {endpoint}");
-                    let relay_label = format!("private 127.0.0.1:{}", addr.port());
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let states = runtime.interface_states();
-                    let InterfaceState::Connecting {
-                        dial_failure:
-                            Some(DialFailure {
-                                reason,
-                                advice: DialAdvice::StartRnsd,
-                            }),
-                    } = &states[1].state
-                    else {
-                        panic!("{states:?}");
-                    };
-                    // The port is closed rather than held: macOS lets a dial to a bound
-                    // socket that is not listening time out instead of refusing it.
-                    assert_eq!(
-                        reason,
-                        &format!("nothing is listening at {endpoint}"),
-                        "{states:?}"
-                    );
-                    assert_eq!(
-                        warnings(),
-                        vec![format!(
-                            "WARNING: {label} is not reachable yet: {reason}; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
-                        )],
-                        "{:?}",
-                        stderr_lines()
-                    );
-                    let out = stdout_lines();
-                    index_of(&out, "Joined the mesh as ");
-                    assert_eq!(
-                        runtime.interfaces(),
-                        vec![relay_label.to_string()],
-                        "the dialing local rnsd is not among the connected interfaces"
-                    );
-                    let info = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert_eq!(
-                        info_row(&info, "interfaces[1]"),
-                        format!("{label}  connecting, retrying: {reason}"),
-                        "{info}"
-                    );
-                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
-
-                    // rnsd (stood in for) starts answering at the endpoint.
-                    let stub = serve_local_rnsd(&endpoint).await;
-                    let info = wait_for_info_row(
-                        &mut ctx,
-                        1,
-                        |row| row == format!("{label}  connected"),
-                        "the local row to connect",
-                    )
-                    .await;
-                    assert_eq!(
-                        info_row(&info, "interfaces[0]"),
-                        format!("{relay_label}  connected"),
-                        "{info}"
-                    );
-                    assert_eq!(
-                        runtime.interface_kinds(),
-                        vec![InterfaceKind::Private, InterfaceKind::Local]
-                    );
-
-                    // ... goes away again ...
-                    stub.abort();
-                    let info = wait_for_info_row(
-                        &mut ctx,
-                        1,
-                        |row| row == format!("{label}  lost, retrying: rnsd closed the socket"),
-                        "the local row to report the drop",
-                    )
-                    .await;
-                    assert_eq!(
-                        info_row(&info, "interfaces[0]"),
-                        format!("{relay_label}  connected"),
-                        "{info}"
-                    );
-                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
-
-                    // ... and comes back on the same endpoint.
-                    let stub = serve_local_rnsd(&endpoint).await;
-                    wait_for_info_row(
-                        &mut ctx,
-                        1,
-                        |row| row == format!("{label}  connected"),
-                        "the local row to connect again",
-                    )
-                    .await;
-                    assert_eq!(
-                        runtime.interface_kinds(),
-                        vec![InterfaceKind::Private, InterfaceKind::Local]
-                    );
-
-                    let told = || -> Vec<String> {
-                        idle.texts()
-                            .iter()
-                            .filter(|text| text.contains("local rnsd"))
-                            .cloned()
-                            .collect()
-                    };
-                    let back_told = format!(
-                        "Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
-                    );
-                    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-                    while !told().contains(&back_told) && tokio::time::Instant::now() < deadline {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                    }
-                    assert_eq!(
-                        told(),
-                        vec![
-                            format!(
-                                "Lost the local rnsd ({endpoint}); redialing every 2 s. Other sessions read \"no route\" until it is back."
-                            ),
-                            back_told,
-                        ],
-                        "the first connect tells nothing; the loss and the return are told once each"
-                    );
-                    assert_eq!(
-                        warnings().len(),
-                        1,
-                        "no second WARNING: {:?}",
-                        stderr_lines()
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    stub.abort();
-                    relay_handle.abort();
-                });
-            }
-
-            /// The REPL surface of a `local` rnsd whose client had not connected when the
-            /// start wait ran out, beside a working relay: the node comes up, `.mesh on`
-            /// warns with the client's dial failure and the start-the-daemon tail, the
-            /// summary lists only the relay, and `.mesh config show` carries the row as
-            /// `connecting, retrying` with that reason. When a listener is on the endpoint
-            /// the client's redial lands and the row is `connected`, told at info once, with
-            /// no second WARNING and no idle line. Written for the TCP shape, whose refused
-            /// dial has one exact sentence, so it runs where that shape is the `local`
-            /// endpoint.
-            #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-            #[test]
-            #[serial]
-            fn mesh_on_beside_a_relay_warns_and_lists_a_dialing_local_rnsd_with_its_dial_reason() {
-                use crate::testing::{info_snapshot, install_log_collector};
-
-                let env = MeshTestEnv::new("repl-mesh-local-dialing-reason")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                install_log_collector();
-                env.run(async {
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let relay_label = format!("private 127.0.0.1:{}", addr.port());
-                    let idle = Arc::new(RecordingIdleSink::default());
-                    let (entry, endpoint) = absent_local_entry(closed_port().await);
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Private {
-                                    host: "127.0.0.1".to_string(),
-                                    port: addr.port(),
-                                },
-                                entry,
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-                    ctx.app.mesh.set_idle(idle.clone());
-                    let stderr_before = stderr_lines().len();
-                    let stdout_before = stdout_lines().len();
-                    run(&mut ctx, ".mesh on").await.unwrap();
-                    let label = format!("local rnsd at {endpoint}");
-                    let reason = format!("nothing is listening at {endpoint}");
-                    let runtime = ctx.app.mesh.get().unwrap();
-
-                    let warnings_now: Vec<String> = stderr_lines()[stderr_before..]
-                        .iter()
-                        .filter(|line| line.starts_with("WARNING:"))
-                        .cloned()
-                        .collect();
-                    assert_eq!(
-                        warnings_now,
-                        vec![format!(
-                            "WARNING: {label} is not reachable yet: {reason}; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
-                        )],
-                        "{:?}",
-                        stderr_lines()
-                    );
-                    let out = stdout_lines()[stdout_before..].to_vec();
-                    index_of(&out, "Joined the mesh as ");
-                    assert_eq!(
-                        runtime.interfaces(),
-                        vec![relay_label.to_string()],
-                        "the dialing local rnsd is not among the connected interfaces"
-                    );
-                    let info = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert_eq!(
-                        info_row(&info, "interfaces[1]"),
-                        format!("{label}  connecting, retrying: {reason}"),
-                        "{info}"
-                    );
-                    assert_eq!(
-                        info_row(&info, "interfaces[0]"),
-                        format!("{relay_label}  connected"),
-                        "{info}"
-                    );
-                    assert_eq!(runtime.interface_kinds(), vec![InterfaceKind::Private]);
-                    let connected_line = format!("Mesh interface {label} connected");
-                    assert!(
-                        !info_snapshot().iter().any(|line| line == &connected_line),
-                        "nothing is told while the client dials: {:?}",
-                        info_snapshot()
-                    );
-
-                    // A listener is up where rnsd listens: the redial lands.
-                    let daemon = serve_local_rnsd(&endpoint).await;
-                    wait_for_info_row(
-                        &mut ctx,
-                        1,
-                        |row| row == format!("{label}  connected"),
-                        "the dialing local row to connect",
-                    )
-                    .await;
-                    assert_eq!(
-                        runtime.interface_kinds(),
-                        vec![InterfaceKind::Private, InterfaceKind::Local]
-                    );
-                    assert_eq!(
-                        info_snapshot()
-                            .iter()
-                            .filter(|line| *line == &connected_line)
-                            .count(),
-                        1,
-                        "the connect is told once: {:?}",
-                        info_snapshot()
-                    );
-                    assert_eq!(
-                        stderr_lines()[stderr_before..]
-                            .iter()
-                            .filter(|line| line.starts_with("WARNING:"))
-                            .count(),
-                        1,
-                        "no second WARNING: {:?}",
-                        stderr_lines()
-                    );
-                    assert!(
-                        idle.texts()
-                            .iter()
-                            .all(|text| !text.contains("local rnsd")),
-                        "a local rnsd prints no idle line: {:?}",
-                        idle.texts()
-                    );
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-                    daemon.abort();
-                    relay_handle.abort();
-                });
-            }
-
-            /// Two `local` entries are refused by `.mesh on` itself, before the preview and
-            /// before anything is dialed or attached: a relay that WOULD have carried the
-            /// node sits beside them, so a start that merely ignored the rule would come up
-            /// degraded with two `connecting, retrying` rows; instead the command bails with
-            /// the one-client-per-process sentence, the node stays off, no WARNING and no
-            /// confirm prompt is consumed. The same two endpoints alone (no relay) are still
-            /// refused on the rule, never on their closed ports.
-            #[cfg(unix)]
-            #[test]
-            #[serial]
-            fn a_second_local_entry_is_refused_before_the_preview_even_beside_a_live_relay() {
-                let env = MeshTestEnv::new("repl-mesh-on-two-locals")
-                    .with_script(prompt_script::install(&[]))
-                    .with_capture();
-                env.run(async {
-                    let (port_a, _held_a) = held_port().await;
-                    let (port_b, _held_b) = held_port().await;
-                    let (first, _) = absent_local_entry(port_a);
-                    let (second, _) = absent_local_entry(port_b);
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let relay = MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: addr.port(),
-                    };
-                    let rule = "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process";
-
-                    for interfaces in [
-                        vec![relay.clone(), first.clone(), second.clone()],
-                        vec![first.clone(), second.clone()],
-                    ] {
-                        let mut ctx = test_ctx(
-                            CtxMode::Tools,
-                            MeshConfig {
-                                interfaces,
-                                ..MeshConfig::default()
-                            },
-                        );
-                        ctx.session = Some(Session::default());
-                        let before = stdout_lines().len();
-
-                        let err = run(&mut ctx, ".mesh on").await.unwrap_err().to_string();
-                        assert_eq!(err, rule);
-                        assert!(ctx.app.mesh.get().is_none(), "the node must stay off");
-                        assert!(
-                            !err.contains("not reachable"),
-                            "refused on the rule, not on the closed ports: {err}"
-                        );
-                        let out = &stdout_lines()[before..];
-                        assert!(
-                            out.iter().all(|line| line.as_str() != "To whom:"),
-                            "no preview is printed before the refusal: {out:?}"
-                        );
-                        assert!(warnings().is_empty(), "{:?}", stderr_lines());
-                    }
-                    relay_handle.abort();
-                });
-            }
-
-            /// While a node is on, the node's rows are the only `interfaces[i]` rows. While
-            /// off, `.mesh config show` lists the configured interfaces as settings (`public
-            /// ... (world-visible)`, `private ...`); while on (degraded), every
-            /// `interfaces[i]` head appears exactly once and carries the node's `<label>
-            /// <state>` value, with no settings row beside it, not even for the interface
-            /// that is still retrying; after `.mesh off` the settings rows are back. Bare
-            /// `.info` keeps its own settings rows throughout.
-            #[test]
-            #[serial]
-            fn info_lists_each_interface_exactly_once_across_off_on_and_off_again() {
-                let env = MeshTestEnv::new("repl-mesh-info-rows-once")
-                    .with_script(prompt_script::install(&[true]))
-                    .with_capture();
-                env.run(async {
-                    let closed = closed_port().await;
-                    let (addr, relay_handle, _) = loopback_relay().await;
-                    let interfaces = vec![
-                        MeshInterface::Public {
-                            host: "127.0.0.1".to_string(),
-                            port: addr.port(),
-                        },
-                        MeshInterface::Private {
-                            host: "127.0.0.1".to_string(),
-                            port: closed,
-                        },
-                    ];
-                    let settings: Vec<String> =
-                        interfaces.iter().map(ToString::to_string).collect();
-                    assert_eq!(
-                        settings,
-                        vec![
-                            format!("public 127.0.0.1:{} (world-visible)", addr.port()),
-                            format!("private 127.0.0.1:{closed}"),
-                        ]
-                    );
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces,
-                            ..MeshConfig::default()
-                        },
-                    );
-                    ctx.session = Some(Session::default());
-
-                    let heads = |out: &str| -> Vec<String> {
-                        info_rows(out)
-                            .into_iter()
-                            .filter_map(|(key, value)| {
-                                key.starts_with("interfaces[").then_some(value)
-                            })
-                            .collect()
-                    };
-                    let rows_of = |out: &str| -> Vec<String> {
-                        (0..2)
-                            .map(|i| info_row(out, &format!("interfaces[{i}]")))
-                            .collect()
-                    };
-
-                    // Off: the settings rows, one per configured interface, nothing else.
-                    let off = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(off.starts_with("mesh: off - .mesh on joins\n"), "{off}");
-                    assert_eq!(heads(&off).len(), 2, "{off}");
-                    assert_eq!(rows_of(&off), settings, "{off}");
-                    assert!(!off.contains("connected"), "{off}");
-                    assert!(!off.contains("unreachable"), "{off}");
-
-                    run(&mut ctx, ".mesh on").await.unwrap();
-                    let runtime = ctx.app.mesh.get().unwrap();
-                    let label = format!("private 127.0.0.1:{closed}");
-                    let reason = recorded_reason(&runtime, &label);
-                    assert_eq!(warnings().len(), 1, "{:?}", stderr_lines());
-
-                    // On, degraded: exactly one row per head, each the node's label + state.
-                    let on = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(!on.starts_with("node:"), "{on}");
-                    assert_eq!(
-                        heads(&on).len(),
-                        2,
-                        "one row per configured interface while on:\n{on}"
-                    );
-                    assert_eq!(
-                        rows_of(&on),
-                        vec![
-                            format!("public 127.0.0.1:{}  connected", addr.port()),
-                            format!("{label}  unreachable, retrying: {reason}"),
-                        ],
-                        "{on}"
-                    );
-                    for setting in &settings {
-                        assert!(
-                            !heads(&on).iter().any(|value| value == setting),
-                            "a settings-shaped interfaces row survives while the node is on:\n{on}"
-                        );
-                    }
-                    assert!(!on.contains("(world-visible)"), "{on}");
-                    assert!(has_info_row(&on, "joined"), "{on}");
-
-                    // Bare `.info` is the settings view and keeps the configured rows (it
-                    // prints through `print!`, which the capture does not record, so the text
-                    // is taken from the function `.info` prints). It pads its labels rather
-                    // than drawing a table.
-                    let sys = ctx.sysinfo(ctx.app.config.as_ref()).unwrap();
-                    let sys_rows: Vec<String> = sys
-                        .lines()
-                        .filter_map(|line| line.strip_prefix("  interfaces["))
-                        .map(|rest| rest.split_once(' ').unwrap().1.trim_start().to_string())
-                        .collect();
-                    assert_eq!(sys_rows, settings, "{sys}");
-                    assert!(!sys.contains("connected"), "{sys}");
-
-                    run(&mut ctx, ".mesh off --yes").await.unwrap();
-                    assert!(ctx.app.mesh.get().is_none());
-
-                    // Off again: the settings rows are back, the node's rows are gone.
-                    let off_again = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(
-                        off_again.starts_with("mesh: off - .mesh on joins\n"),
-                        "{off_again}"
-                    );
-                    assert!(!has_info_row(&off_again, "joined"), "{off_again}");
-                    assert_eq!(heads(&off_again).len(), 2, "{off_again}");
-                    assert_eq!(rows_of(&off_again), settings, "{off_again}");
-                    assert!(!off_again.contains("connected"), "{off_again}");
-                    assert!(!off_again.contains("unreachable"), "{off_again}");
-                    relay_handle.abort();
                 });
             }
 
@@ -31059,24 +29657,8 @@ mod tests {
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-info-rows-node-wins").await;
-                    // Settings the REPL holds name three interfaces the node never joined.
-                    let mut ctx = test_ctx(
-                        CtxMode::Tools,
-                        MeshConfig {
-                            interfaces: vec![
-                                MeshInterface::Lan,
-                                MeshInterface::Private {
-                                    host: "relay.example".to_string(),
-                                    port: 4242,
-                                },
-                                MeshInterface::Public {
-                                    host: "relay.example".to_string(),
-                                    port: 4965,
-                                },
-                            ],
-                            ..MeshConfig::default()
-                        },
-                    );
+                    // Settings the REPL holds name an rnsd the node never joined.
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(1));
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let states = started.runtime.interface_states();
 
@@ -31092,7 +29674,7 @@ mod tests {
                         .map(|(i, status)| interface_row(i, status))
                         .collect();
                     assert_eq!(rows, expected, "{out}");
-                    assert!(!out.contains("relay.example"), "{out}");
+                    assert!(!out.contains("127.0.0.1:1 "), "{out}");
                     assert!(has_info_row(&out, "joined"), "{out}");
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
@@ -32113,7 +30695,7 @@ mod tests {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(closed_port));
                     ctx.session = Some(session);
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -41359,7 +39941,8 @@ mod tests {
             }
 
             /// A runtime joined to a peer stub named "Tia" and to a propagation node that
-            /// stores what it is handed, the stub trusted both ways and the node filed.
+            /// stores what it is handed, both through the returned relay, the stub trusted
+            /// both ways and the node filed.
             async fn runtime_with_peer_and_storing_node(
                 tag: &str,
             ) -> (
@@ -41368,23 +39951,19 @@ mod tests {
                 StartedRuntime,
                 RequestContext,
                 String,
+                TransportRelay,
             ) {
-                use crate::config::mesh_config::MeshInterface;
                 use crate::mesh::test_support::{
                     StoringPropagationNode, propagation_announce_app_data,
                 };
 
                 let pn = StoringPropagationNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
-                let pn_port = pn.port;
                 let stub =
                     PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
-                let started = started_runtime_on_with(tag, stub.port(), |config| {
-                    config.interfaces.push(MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: pn_port,
-                    });
-                })
-                .await;
+                let relay = TransportRelay::start().await;
+                relay.dial(stub.port()).await;
+                relay.dial(pn.port).await;
+                let started = started_runtime_on(tag, relay.port).await;
                 let runtime = started.runtime.clone();
                 let ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                 ctx.app.mesh.install(runtime.clone()).unwrap();
@@ -41416,7 +39995,7 @@ mod tests {
                     runtime.propagation_nodes().select().is_ok()
                 })
                 .await;
-                (stub, pn, started, ctx, peer)
+                (stub, pn, started, ctx, peer, relay)
             }
 
             /// A trusted peer that said it left two hours ago, with a propagation node known:
@@ -41436,7 +40015,7 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 let _capture = capture::install();
                 run_async(async {
-                    let (stub, mut pn, started, mut ctx, peer) =
+                    let (stub, mut pn, started, mut ctx, peer, relay) =
                         runtime_with_peer_and_storing_node("repl-mesh-left-held").await;
                     let runtime = started.runtime.clone();
                     assert_eq!(
@@ -41618,7 +40197,7 @@ mod tests {
                     pn.nothing_else_received();
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
-                    started.relay_handle.abort();
+                    relay.stop().await;
                     stub.stop().await;
                     pn.stop().await;
                 });
@@ -41639,12 +40218,13 @@ mod tests {
                 let _script = prompt_script::install(&[]);
                 let _capture = capture::install();
                 run_async(async {
-                    let (stub, mut pn, started, mut ctx, peer) =
+                    let (stub, mut pn, started, mut ctx, peer, relay) =
                         runtime_with_peer_and_storing_node("repl-mesh-no-route-held").await;
                     let runtime = started.runtime.clone();
                     // The peer is gone: nothing can answer a path request for it, so a
                     // send that waited on one would show in the elapsed time below.
                     stub.stop().await;
+                    assert!(relay.expire_path(&peer).await);
                     runtime.peers().mark_link_failed(&peer);
                     assert!(crate::mesh::test_support::expire_path(&runtime, &peer).await);
                     let started_at = std::time::Instant::now();
@@ -41704,7 +40284,7 @@ mod tests {
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
-                    started.relay_handle.abort();
+                    relay.stop().await;
                     pn.stop().await;
                 });
             }
@@ -42176,8 +40756,6 @@ mod tests {
             #[test]
             #[serial]
             fn broadcast_lists_the_peer_that_has_not_trusted_this_instance_once_in_its_own_words() {
-                use crate::config::mesh_config::MeshInterface;
-
                 let _guard = TestConfigDirGuard::new("repl-mesh-broadcast-not-trusted-by-peer");
                 let _script = prompt_script::install(&[]);
                 let _capture = capture::install();
@@ -42192,17 +40770,12 @@ mod tests {
                         TcpServer::DEFAULT_CLIENT_MTU,
                     )
                     .await;
-                    let started = started_runtime_on_with(
-                        "repl-mesh-broadcast-not-trusted-by-peer",
-                        bea.port(),
-                        |config| {
-                            config.interfaces.push(MeshInterface::Private {
-                                host: "127.0.0.1".to_string(),
-                                port: cee.port(),
-                            });
-                        },
-                    )
-                    .await;
+                    let relay = TransportRelay::start().await;
+                    relay.dial(bea.port()).await;
+                    relay.dial(cee.port()).await;
+                    let started =
+                        started_runtime_on("repl-mesh-broadcast-not-trusted-by-peer", relay.port)
+                            .await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
                     let own = started.runtime.current_destination_hash();
@@ -42262,6 +40835,7 @@ mod tests {
                     started.relay_handle.abort();
                     bea.stop().await;
                     cee.stop().await;
+                    relay.stop().await;
                 });
             }
 
@@ -43767,7 +42341,7 @@ mod tests {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(closed_port));
                     ctx.session = Some(session_with_id());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -43814,7 +42388,7 @@ mod tests {
                         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                         listener.local_addr().unwrap().port()
                     };
-                    let mut ctx = test_ctx(CtxMode::Tools, private_config(closed_port));
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(closed_port));
                     ctx.session = Some(session_with_id());
                     ctx.refresh_tool_scope(create_abort_signal()).await.unwrap();
 
@@ -46015,7 +44589,10 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow docs/** --peer bob").await,
-                            "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+                            format!(
+                                "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters).\n{}",
+                                crate::mesh::test_support::LAN_SILENT_NOTE
+                            )
                         );
                         assert!(!fx.locations.global.exists());
 
@@ -47516,7 +46093,6 @@ mod tests {
                     let root = TempDir::new("repl-mesh-shares-off-inbox-root");
                     seed_files(&root.path, &["docs/a.md", "inbox/fetched.md"]);
                     let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
                         fetch: crate::config::mesh_config::MeshFetch {
                             inbox_dir: Some(root.path.join("inbox")),
                             ..Default::default()
@@ -47552,10 +46128,7 @@ mod tests {
                 #[serial]
                 fn mesh_on_preview_names_the_shared_path_count_only_when_the_effective_set_is_non_empty()
                  {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let clause = |shared: Option<MatchCount>| {
                         render_on_preview(&config, "work", false, shared)
                             .lines()
@@ -48058,10 +46631,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn on_preview_count_skips_peer_scoped_allows_and_user_denied_files() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-count");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false, false]);
@@ -48192,10 +46762,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn on_preview_count_is_capped_at_the_page_size() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-cap");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
@@ -48229,10 +46796,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn mesh_on_preview_counts_shared_files_only_when_denied_ones_fill_the_page_first() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-on-preview-denied-first");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
@@ -48398,10 +46962,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn on_preview_says_nothing_when_the_share_file_is_refused() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-refused");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
@@ -48632,10 +47193,7 @@ mod tests {
                     let _script = prompt_script::install(&[false]);
                     let root = TempDir::new("repl-mesh-probe-no-probe-file-root");
                     seed_files(&root.path, &["docs/a.md", "README.md", "src/lib.rs"]);
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let mut ctx = test_ctx(CtxMode::Tools, config);
                     ctx.session = Some(Session::default());
                     publish_root(&ctx, &root.path);
@@ -49213,10 +47771,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn on_preview_and_effective_count_an_overlapping_file_once() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-distinct-count");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false]);
@@ -49866,10 +48421,7 @@ mod tests {
                             },
                             "a.md, b.md, main.rs once each; sub/c.md denied"
                         );
-                        let config = MeshConfig {
-                            interfaces: vec![MeshInterface::Lan],
-                            ..MeshConfig::default()
-                        };
+                        let config = MeshConfig::default();
                         let preview = render_on_preview(&config, "work", false, Some(count));
                         let clause = preview
                             .lines()
@@ -52080,10 +50632,7 @@ mod tests {
                 #[test]
                 #[serial]
                 fn on_preview_says_exactly_one_thousand_at_the_page_size() {
-                    let config = MeshConfig {
-                        interfaces: vec![MeshInterface::Lan],
-                        ..MeshConfig::default()
-                    };
+                    let config = MeshConfig::default();
                     let _guard = TestConfigDirGuard::new("repl-mesh-probe-on-preview-exact");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[false, false]);

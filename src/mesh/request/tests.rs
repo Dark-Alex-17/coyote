@@ -479,7 +479,7 @@ pub(crate) mod network {
         identify, open_link, request_on_link,
     };
     use super::request_frame;
-    use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, MeshInterface};
+    use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
     use crate::config::{ForkRekey, MeshConfig, Session};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{
@@ -532,8 +532,8 @@ pub(crate) mod network {
     use crate::mesh::snapshot::{MeshSnapshot, RepoInfo, TurnState};
     use crate::mesh::test_support::{
         Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TestNode,
-        TestNodeAttempt, TrustList, contains_bytes, loopback_relay, map, mesh_paths,
-        private_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
+        TestNodeAttempt, TransportRelay, TrustList, contains_bytes, loopback_relay, map,
+        mesh_paths, rnsd_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
         IdentityStanding, InstancePresence, KeyChange, Mark, Rule, ServedBy, TRUST_FILE_VERSION,
@@ -1518,6 +1518,7 @@ pub(crate) mod network {
         pub(crate) node_a: Arc<MeshRuntime>,
         recorder_a: Arc<Recorder>,
         pub(crate) a_desc: DestinationDesc,
+        relay: Option<TransportRelay>,
         _tmp: TempDir,
     }
 
@@ -1541,16 +1542,45 @@ pub(crate) mod network {
             configure: impl FnOnce(&mut MeshConfig),
             trust: impl FnOnce(&Responder) -> TrustList,
         ) -> Self {
+            Self::start_joined(tag, &[], configure, trust).await
+        }
+
+        /// `start_with` with node A joined to a relay that dials the responder and every
+        /// server on `ports`, so A reaches each of them through it.
+        pub(crate) async fn start_via_relay(
+            tag: &str,
+            ports: &[u16],
+            trust: impl FnOnce(&Responder) -> TrustList,
+        ) -> Self {
+            Self::start_joined(tag, ports, |_| {}, trust).await
+        }
+
+        async fn start_joined(
+            tag: &str,
+            ports: &[u16],
+            configure: impl FnOnce(&mut MeshConfig),
+            trust: impl FnOnce(&Responder) -> TrustList,
+        ) -> Self {
             let recorder_b = Arc::new(Recorder::default());
             // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the responder matches it.
             let responder =
                 Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
             let mut b_announces = responder.transport.recv_announces().await;
+            let relay = if ports.is_empty() {
+                None
+            } else {
+                let relay = TransportRelay::start().await;
+                relay.dial(responder.port).await;
+                for port in ports {
+                    relay.dial(*port).await;
+                }
+                Some(relay)
+            };
 
             let tmp = TempDir::new(tag);
             let paths = mesh_paths(&tmp);
             trust(&responder).write(&paths.config_dir);
-            let mut config = private_config(responder.port);
+            let mut config = rnsd_config(relay.as_ref().map_or(responder.port, |relay| relay.port));
             configure(&mut config);
             let mut session = Session::default();
             let node_a = TestNode::untagged()
@@ -1576,6 +1606,7 @@ pub(crate) mod network {
                 node_a,
                 recorder_a,
                 a_desc,
+                relay,
                 _tmp: tmp,
             }
         }
@@ -1697,9 +1728,15 @@ pub(crate) mod network {
         }
 
         /// Takes node B off the network while node A, and anything else A joined, stays
-        /// up: B's listener stops, so nothing answers for B any more.
+        /// up: B's listener stops and the relay, if A joined one, forgets its path to B, so
+        /// nothing answers for B any more.
         pub(crate) async fn stop_b(&self) {
             self.responder.stop_listening().await;
+            if let Some(relay) = &self.relay {
+                relay
+                    .expire_path(&self.responder.desc.address_hash.to_hex_string())
+                    .await;
+            }
         }
 
         /// Node A's config dir, where its global share list lives.
@@ -3563,7 +3600,7 @@ pub(crate) mod network {
             session: _session,
             result,
         } = TestNode::new("request-runtime")
-            .private(responder.port)
+            .rnsd_port(responder.port)
             .try_start()
             .await;
         let node_a = result.unwrap();
@@ -6035,7 +6072,7 @@ pub(crate) mod network {
             session: _,
             result,
         } = TestNode::new("request-runtime-corrupt-trust")
-            .private(addr.port())
+            .rnsd_port(addr.port())
             .prepare(|paths| {
                 let trust_path = mesh_config_dir(&paths.config_dir).join("trust.yaml");
                 fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
@@ -6094,7 +6131,7 @@ pub(crate) mod network {
         let drained_before = DRAINED_ON_ABANDON.load(Ordering::SeqCst);
 
         let Err(err) = TestNode::untagged()
-            .private(addr.port())
+            .rnsd_port(addr.port())
             .start_in(&tmp, &mut session)
             .await
         else {
@@ -6116,7 +6153,7 @@ pub(crate) mod network {
         );
 
         let node = TestNode::untagged()
-            .private(addr.port())
+            .rnsd_port(addr.port())
             .start_in(&tmp, &mut session)
             .await
             .expect("the abandoned start must release the instance and identity locks");
@@ -8815,18 +8852,7 @@ pub(crate) mod network {
         trust: impl FnOnce(&Responder) -> TrustList,
     ) -> (NodePair, FakeNode) {
         let node = FakeNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
-        let port = node.port;
-        let pair = NodePair::start_with(
-            tag,
-            |config| {
-                config.interfaces.push(MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port,
-                });
-            },
-            trust,
-        )
-        .await;
+        let pair = NodePair::start_via_relay(tag, &[node.port], trust).await;
         node.announce(&pn_announce_app_data(true, 0, 256)).await;
         let table = pair.node_a.propagation_nodes();
         wait_until("node A to learn the propagation node", || {
@@ -12571,16 +12597,9 @@ pub(crate) mod network {
         let c_port = responder_c.port;
         let c_instance = responder_c.desc.address_hash.to_hex_string();
         let c_identity = responder_c.desc.identity.address_hash.to_hex_string();
-        let pair = NodePair::start_with(
-            "request-peer-broadcast",
-            |config| {
-                config.interfaces.push(MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: c_port,
-                });
-            },
-            |responder| trusting_b(responder).destination(&c_instance, &c_identity),
-        )
+        let pair = NodePair::start_via_relay("request-peer-broadcast", &[c_port], |responder| {
+            trusting_b(responder).destination(&c_instance, &c_identity)
+        })
         .await;
         pair.introduce_b_to_a().await;
         let c_app_data = AnnounceAppData {

@@ -525,7 +525,6 @@ fn dry_run_config_renders_each_migrated_fixture_byte_for_byte() {
     let relay_port = 4242;
     let envoy_block = "  envoy_memory:\n    enabled: true\n";
     let mesh_enabled = true;
-    let interfaces = "    - {type: private, host: 127.0.0.1, port: 4242}\n";
     let extra_config = "  agent.extra:\n    - name: mark\nmodel_extra: true\n";
     let prefix = "command_prefix: '/'";
 
@@ -673,8 +672,7 @@ save: false
                      mesh:\n\
                      \x20 enabled: {mesh_enabled}\n\
                      \x20 announce: false\n\
-                     \x20 interfaces:\n\
-                     {interfaces}"
+                     \x20 rnsd: {{port: {relay_port}}}\n"
                 ))
                 .render(),
             format!(
@@ -703,8 +701,7 @@ save: false
                  mesh:\n\
                  \x20 enabled: {mesh_enabled}\n\
                  \x20 announce: false\n\
-                 \x20 interfaces:\n\
-                 {interfaces}",
+                 \x20 rnsd: {{port: {relay_port}}}\n",
                 vault_pass = vault_pass.display(),
             ),
         ),
@@ -718,8 +715,7 @@ save: false
                      mesh:\n\
                      \x20 enabled: true\n\
                      \x20 announce: false\n\
-                     \x20 interfaces:\n\
-                     \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n\
+                     \x20 rnsd: {{port: {relay_port}}}\n\
                      {envoy_block}"
                 ))
                 .render(),
@@ -742,8 +738,7 @@ save: false
                  mesh:\n\
                  \x20 enabled: true\n\
                  \x20 announce: false\n\
-                 \x20 interfaces:\n\
-                 \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n\
+                 \x20 rnsd: {{port: {relay_port}}}\n\
                  {envoy_block}",
                 vault_pass = vault_pass.display(),
             ),

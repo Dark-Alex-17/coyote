@@ -8993,7 +8993,7 @@ mod tests {
         async fn the_status_sweep_does_not_ask_an_ended_session_of_yours() {
             use crate::config::Session;
             use crate::mesh::test_support::{
-                TempDir, TransportRelay, mesh_paths, private_config, wait_until,
+                TempDir, TransportRelay, mesh_paths, rnsd_config, wait_until,
             };
             use crate::mesh::{MeshRuntime, MeshSlot, NodeOptions};
 
@@ -9003,7 +9003,7 @@ mod tests {
             let start_as = |name: &str| {
                 let mut session = Session::default();
                 session.set_name(name.to_string());
-                let config = private_config(relay.port);
+                let config = rnsd_config(relay.port);
                 let paths = mesh_paths(&tmp);
                 async move {
                     MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
@@ -9590,14 +9590,14 @@ mod tests {
         mod peers_session_tests {
             use super::*;
             use crate::config::Session;
-            use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, private_config};
+            use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, rnsd_config};
             use crate::mesh::{MeshRuntime, MeshSlot, NodeOptions};
 
             async fn start_as(name: &str, tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
                 let mut session = Session::default();
                 session.set_name(name.to_string());
                 MeshRuntime::start(
-                    &private_config(port),
+                    &rnsd_config(port),
                     true,
                     &mut session,
                     mesh_paths(tmp),
@@ -9684,7 +9684,7 @@ mod tests {
                     let temp = MeshRuntime::start(
                         &MeshConfig {
                             announce: false,
-                            ..private_config(addr.port())
+                            ..rnsd_config(addr.port())
                         },
                         true,
                         &mut session,
@@ -11518,14 +11518,14 @@ mod tests {
             #[serial]
             async fn a_sibling_session_cannot_continue_a_thread_another_session_opened() {
                 use crate::config::Session;
-                use crate::mesh::test_support::{mesh_paths, private_config};
+                use crate::mesh::test_support::{mesh_paths, rnsd_config};
                 use crate::mesh::{MeshRuntime, NodeOptions};
 
                 let mut live = trusted_stub("mesh-tool-thread-sibling").await;
                 let mut session = Session::default();
                 session.set_name("c".to_string());
                 let c = MeshRuntime::start(
-                    &private_config(live.stub.port()),
+                    &rnsd_config(live.stub.port()),
                     true,
                     &mut session,
                     mesh_paths(&live.started.tmp),
@@ -11630,14 +11630,14 @@ mod tests {
             #[serial]
             async fn collecting_a_message_a_running_sibling_sent_names_it_and_its_thread() {
                 use crate::config::Session;
-                use crate::mesh::test_support::{mesh_paths, private_config};
+                use crate::mesh::test_support::{mesh_paths, rnsd_config};
                 use crate::mesh::{MeshRuntime, NodeOptions};
 
                 let mut live = trusted_stub("mesh-tool-collect-running-sibling").await;
                 let mut session = Session::default();
                 session.set_name("c".to_string());
                 let c = MeshRuntime::start(
-                    &private_config(live.stub.port()),
+                    &rnsd_config(live.stub.port()),
                     true,
                     &mut session,
                     mesh_paths(&live.started.tmp),
@@ -11691,7 +11691,7 @@ mod tests {
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             #[serial]
             async fn a_resumed_session_continues_its_own_thread() {
-                use crate::mesh::test_support::{mesh_paths, private_config};
+                use crate::mesh::test_support::{mesh_paths, rnsd_config};
                 use crate::mesh::{MeshRuntime, NodeOptions};
 
                 let mut live = trusted_stub("mesh-tool-thread-resumed").await;
@@ -11710,7 +11710,7 @@ mod tests {
 
                 let mut session = live.started.session.clone();
                 let resumed = MeshRuntime::start(
-                    &private_config(live.stub.port()),
+                    &rnsd_config(live.stub.port()),
                     true,
                     &mut session,
                     mesh_paths(&live.started.tmp),
@@ -12425,63 +12425,44 @@ mod tests {
             live.stub.stop().await;
         }
 
-        /// A bulletin to two trusted, reachable peers of which one (Bea) has trusted this
-        /// instance and one (Cee) only knows its identity: the tool's `recipients` carry
-        /// Bea as `delivered` and Cee as `not_trusted_by_peer` with the `kind: refused`,
-        /// the one `message` every other tool prints for that peer and the same
-        /// `next_action`, the tally counts Cee refused, and nothing in the result is the
-        /// bare wire code or a `refused:`-prefixed copy of the sentence.
+        /// A bulletin to a trusted, reachable peer (Cee) that only knows this instance's
+        /// identity: the tool's `recipients` carry Cee as `not_trusted_by_peer` with the
+        /// `kind: refused`, the one `message` every other tool prints for that peer and
+        /// the same `next_action`, the tally counts Cee refused, and nothing in the result
+        /// is the bare wire code or a `refused:`-prefixed copy of the sentence.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
         async fn a_broadcast_reports_the_peer_that_has_not_trusted_this_instance_once_with_its_remedy()
          {
-            use crate::config::mesh_config::MeshInterface;
-            use crate::mesh::test_support::started_runtime_on_with;
+            use crate::mesh::test_support::started_runtime_on;
 
             let _guard = TestConfigDirGuard::new("mesh-tool-broadcast-not-trusted-by-peer");
-            let bea = PeerStub::listen(
-                "mesh-tool-broadcast-not-trusted-by-peer-bea",
-                TcpServer::DEFAULT_CLIENT_MTU,
-            )
-            .await;
             let cee = PeerStub::listen(
                 "mesh-tool-broadcast-not-trusted-by-peer-cee",
                 TcpServer::DEFAULT_CLIENT_MTU,
             )
             .await;
-            let started = started_runtime_on_with(
-                "mesh-tool-broadcast-not-trusted-by-peer",
-                bea.port(),
-                |config| {
-                    config.interfaces.push(MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: cee.port(),
-                    });
-                },
-            )
-            .await;
+            let started =
+                started_runtime_on("mesh-tool-broadcast-not-trusted-by-peer", cee.port()).await;
             let runtime = started.runtime.clone();
             let mut ctx = plain_ctx();
             ctx.app.mesh.install(runtime.clone()).unwrap();
             let own = runtime.current_destination_hash();
-            bea.trust(&own, runtime.fingerprint());
             cee.know_identity(runtime.fingerprint());
             let peers = runtime.peers();
-            for (stub, name) in [(&bea, "Bea"), (&cee, "Cee")] {
-                stub.announce(Some(name)).await;
-                let destination = stub.destination_hex();
-                stub.wait_to_be_filed(&peers, &destination).await;
-                runtime
-                    .trust()
-                    .trust_destination(
-                        ctx.app.mesh.as_ref(),
-                        &destination,
-                        TrustOptions::default(),
-                        SystemTime::now(),
-                    )
-                    .unwrap();
-                stub.wait_until_reachable(&runtime).await;
-            }
+            cee.announce(Some("Cee")).await;
+            let destination = cee.destination_hex();
+            cee.wait_to_be_filed(&peers, &destination).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    ctx.app.mesh.as_ref(),
+                    &destination,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            cee.wait_until_reachable(&runtime).await;
             let cee_d8 = short(&cee.destination_hex()).to_string();
             let cee_i8 = short(&cee.identity_hex()).to_string();
             let refusal = format!(
@@ -12500,23 +12481,14 @@ mod tests {
             .unwrap();
 
             assert_eq!(result["status"], "sent", "{result}");
-            assert_eq!(result["count"], 2, "{result}");
-            assert_eq!(result["delivered"], 1, "{result}");
+            assert_eq!(result["count"], 1, "{result}");
+            assert_eq!(result["delivered"], 0, "{result}");
             assert_eq!(result["refused"], 1, "{result}");
             assert_eq!(result["unreachable"], 0, "{result}");
             let recipients = result["recipients"].as_array().unwrap();
-            assert_eq!(recipients.len(), 2, "{result}");
-            let row_for = |destination: &str| {
-                recipients
-                    .iter()
-                    .find(|row| row["destination"] == destination)
-                    .unwrap_or_else(|| panic!("{destination} missing from {result}"))
-            };
-            let bea_row = row_for(&bea.destination_hex());
-            assert_eq!(bea_row["outcome"], "delivered", "{bea_row}");
-            assert!(bea_row.get("message").is_none(), "{bea_row}");
-            assert!(bea_row.get("next_action").is_none(), "{bea_row}");
-            let cee_row = row_for(&cee.destination_hex());
+            assert_eq!(recipients.len(), 1, "{result}");
+            let cee_row = &recipients[0];
+            assert_eq!(cee_row["destination"], destination, "{cee_row}");
             assert_eq!(cee_row["outcome"], "not_trusted_by_peer", "{cee_row}");
             assert_eq!(cee_row["kind"], "refused", "{cee_row}");
             assert_eq!(cee_row["display_name"], "Cee", "{cee_row}");
@@ -12528,12 +12500,10 @@ mod tests {
             assert!(!text.contains("refused: "), "{text}");
             assert!(!text.contains("0xf1"), "{text}");
             assert!(!text.contains("no access"), "{text}");
-            assert_eq!(bea.seen().len(), 1, "{:?}", bea.seen());
             assert!(cee.seen().is_empty(), "{:?}", cee.seen());
 
             assert!(ctx.app.mesh.stop().await.unwrap());
             started.relay_handle.abort();
-            bea.stop().await;
             cee.stop().await;
         }
 

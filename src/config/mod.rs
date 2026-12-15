@@ -2425,13 +2425,7 @@ clients:
     fn config_example_loads_with_the_config_loader() {
         let example = Config::load_from_str(CONFIG_EXAMPLE).unwrap();
         assert!(!example.mesh.enabled);
-        assert_eq!(
-            example.mesh.interfaces,
-            vec![mesh_config::MeshInterface::Local {
-                port: None,
-                instance: None
-            }]
-        );
+        assert_eq!(example.mesh.rnsd, mesh_config::MeshRnsd::default());
     }
 
     #[test]

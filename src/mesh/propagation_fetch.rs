@@ -6203,7 +6203,7 @@ mod tests {
                 session: _session,
                 result,
             } = TestNode::new("fetch-net-runtime")
-                .private(fake.listener.port)
+                .rnsd_port(fake.listener.port)
                 .try_start()
                 .await;
             let runtime = result.unwrap();
@@ -6282,7 +6282,7 @@ mod tests {
                 session: _session,
                 result,
             } = TestNode::new("fetch-net-persisted-node")
-                .private(fake.listener.port)
+                .rnsd_port(fake.listener.port)
                 .prepare(move |paths| persist_propagation_node(&paths.cache_dir, destination))
                 .try_start()
                 .await;
@@ -6327,7 +6327,7 @@ mod tests {
                 session,
                 result,
             } = TestNode::new("fetch-net-restart-b")
-                .private(fake.listener.port)
+                .rnsd_port(fake.listener.port)
                 .prepare(move |paths| {
                     trusted.write(&paths.config_dir);
                     persist_propagation_node(&paths.cache_dir, destination);
@@ -6445,7 +6445,7 @@ mod tests {
             persist_propagation_node(&mesh_paths(&tmp).cache_dir, fake.listener.desc);
             let start = || async {
                 let runtime = TestNode::untagged()
-                    .private(fake.listener.port)
+                    .rnsd_port(fake.listener.port)
                     .start_in(&tmp, &mut Session::default())
                     .await
                     .unwrap();

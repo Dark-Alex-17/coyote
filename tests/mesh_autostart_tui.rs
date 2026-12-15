@@ -139,8 +139,7 @@ fn mesh_config(dir: &Path, relay_port: u16) -> String {
          mesh:\n\
          \x20 enabled: true\n\
          \x20 announce: false\n\
-         \x20 interfaces:\n\
-         \x20   - {{type: private, host: 127.0.0.1, port: {relay_port}}}\n",
+         \x20 rnsd: {{port: {relay_port}}}\n",
         started = hook("MESH_STARTED"),
         stopped = hook("MESH_STOPPED"),
     )

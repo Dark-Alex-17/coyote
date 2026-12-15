@@ -3892,8 +3892,6 @@ impl Drop for WarmUpPass {
 #[async_trait]
 pub(crate) trait HeldPathSource: Send + Sync {
     fn rnsd_known(&self) -> bool;
-    /// Whether every interface of this node reaches the network through the local rnsd.
-    fn own_via_rnsd(&self) -> bool;
     async fn has_path(&self, destination: &AddressHash) -> bool;
     async fn request_path(&self, destination: &AddressHash);
     async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>>;
@@ -3903,10 +3901,6 @@ pub(crate) trait HeldPathSource: Send + Sync {
 impl HeldPathSource for Routes<'_> {
     fn rnsd_known(&self) -> bool {
         self.rnsd.is_some()
-    }
-
-    fn own_via_rnsd(&self) -> bool {
-        self.own_via_rnsd
     }
 
     async fn has_path(&self, destination: &AddressHash) -> bool {
@@ -3926,8 +3920,7 @@ impl HeldPathSource for Routes<'_> {
 /// `PATH_REFRESH_MAX` of them in the order given and none asked within the book's refresh
 /// gap, spending up to `PATH_REFRESH_WAIT` in all. The scan for missing paths stops at
 /// the cap. Nothing is read from rnsd for paths held already or asked within the gap,
-/// and nothing at all unless rnsd is known and is this node's only way into the network:
-/// a path request elsewhere would go out over a LAN or a public relay. A missing path
+/// and nothing at all unless rnsd is known. A missing path
 /// another pass is still asking for is waited on within the same deadline, not asked
 /// again. A claim whose request is never sent, or whose read is not answered, is given
 /// back, also when the pass is dropped; a claim for a path rnsd does not hold, or one
@@ -3937,7 +3930,7 @@ async fn restore_held(
     book: &RouteBook,
     candidates: &[String],
 ) -> PathTableRead {
-    if !source.rnsd_known() || !source.own_via_rnsd() {
+    if !source.rnsd_known() {
         return PathTableRead::Unanswered;
     }
     let started = tokio::time::Instant::now();
@@ -4087,11 +4080,10 @@ pub(crate) mod held_path_fake {
     /// A transport and rnsd stand-in: `held` is what rnsd's table holds, read after
     /// `read_delay` or not at all when `unreadable`, and a path asked for arrives after
     /// `answer_after` polls of it. Each path lookup takes `has_path_delay` and each request
-    /// `send_delay`. By default rnsd is known and the only way in.
+    /// `send_delay`. By default rnsd is known.
     #[derive(Default)]
     pub(crate) struct FakeSource {
         pub(crate) rnsd_unknown: bool,
-        pub(crate) bypassed: bool,
         pub(crate) local: Mutex<HashSet<AddressHash>>,
         pub(crate) held: HashSet<AddressHash>,
         pub(crate) read_delay: Duration,
@@ -4108,10 +4100,6 @@ pub(crate) mod held_path_fake {
     impl HeldPathSource for FakeSource {
         fn rnsd_known(&self) -> bool {
             !self.rnsd_unknown
-        }
-
-        fn own_via_rnsd(&self) -> bool {
-            !self.bypassed
         }
 
         async fn has_path(&self, destination: &AddressHash) -> bool {
@@ -4185,25 +4173,21 @@ mod held_path_tests {
         assert!(source.requested.lock().is_empty());
     }
 
-    /// Unless rnsd is known and is this node's only way in, nothing is read from rnsd and
-    /// no path is asked for, though rnsd holds the path.
+    /// Unless rnsd is known, nothing is read from rnsd and no path is asked for, though
+    /// rnsd holds the path.
     #[tokio::test]
-    async fn nothing_is_asked_unless_rnsd_is_known_and_the_only_way_in() {
-        for (rnsd_unknown, bypassed) in [(true, false), (false, true)] {
-            let source = FakeSource {
-                rnsd_unknown,
-                bypassed,
-                held: HashSet::from([hash(1)]),
-                answer_after: Some(0),
-                ..FakeSource::default()
-            };
-            let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
-            let case = format!("rnsd unknown {rnsd_unknown}, bypassed {bypassed}");
-            assert_eq!(read, PathTableRead::Unanswered, "{case}");
-            assert_eq!(*source.reads.lock(), 0, "{case}: no path table read");
-            assert!(source.requested.lock().is_empty(), "{case}: no request");
-            assert!(source.local.lock().is_empty(), "{case}: no path came back");
-        }
+    async fn nothing_is_asked_unless_rnsd_is_known() {
+        let source = FakeSource {
+            rnsd_unknown: true,
+            held: HashSet::from([hash(1)]),
+            answer_after: Some(0),
+            ..FakeSource::default()
+        };
+        let read = restore_held(&source, &RouteBook::default(), &[hex(1)]).await;
+        assert_eq!(read, PathTableRead::Unanswered);
+        assert_eq!(*source.reads.lock(), 0, "no path table read");
+        assert!(source.requested.lock().is_empty(), "no request");
+        assert!(source.local.lock().is_empty(), "no path came back");
     }
 
     #[tokio::test]
@@ -12880,94 +12864,69 @@ mod tests {
         assert_eq!(names.len(), 4, "{names:?}");
     }
 
-    /// A bulletin to two trusted, reachable peers, one of which (Bea) has trusted this
-    /// instance and one of which (Cee) only knows its identity: Bea's copy is delivered,
-    /// Cee's is the peer's own refusal, which the report keeps as such rather than as a
-    /// transport failure or a wire-code refusal, and the tally counts it refused.
+    /// A bulletin to a trusted, reachable peer (Cee) that only knows this instance's
+    /// identity: Cee's copy is the peer's own refusal, which the report keeps as such
+    /// rather than as a transport failure or a wire-code refusal, and the tally counts it
+    /// refused.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_broadcast_reports_a_peer_that_has_not_trusted_this_instance_by_its_own_refusal() {
-        use crate::config::mesh_config::MeshInterface;
         use crate::mesh::MeshSlot;
-        use crate::mesh::test_support::{PeerStub, started_runtime_on_with};
+        use crate::mesh::test_support::{PeerStub, started_runtime_on};
         use crate::mesh::trust::TrustOptions;
         use rns_transport::iface::tcp_server::TcpServer;
 
-        let bea = PeerStub::listen(
-            "message-broadcast-refusal-bea",
-            TcpServer::DEFAULT_CLIENT_MTU,
-        )
-        .await;
         let cee = PeerStub::listen(
             "message-broadcast-refusal-cee",
             TcpServer::DEFAULT_CLIENT_MTU,
         )
         .await;
-        let started = started_runtime_on_with("message-broadcast-refusal", bea.port(), |config| {
-            config.interfaces.push(MeshInterface::Private {
-                host: "127.0.0.1".to_string(),
-                port: cee.port(),
-            });
-        })
-        .await;
+        let started = started_runtime_on("message-broadcast-refusal", cee.port()).await;
         let runtime = started.runtime.clone();
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
         let own = runtime.current_destination_hash();
-        bea.trust(&own, runtime.fingerprint());
         cee.know_identity(runtime.fingerprint());
         let peers = runtime.peers();
-        for (stub, name) in [(&bea, "Bea"), (&cee, "Cee")] {
-            stub.announce(Some(name)).await;
-            let destination = stub.destination_hex();
-            stub.wait_to_be_filed(&peers, &destination).await;
-            runtime
-                .trust()
-                .trust_destination(
-                    slot.as_ref(),
-                    &destination,
-                    TrustOptions::default(),
-                    SystemTime::now(),
-                )
-                .unwrap();
-            stub.wait_until_reachable(&runtime).await;
-        }
+        cee.announce(Some("Cee")).await;
+        let destination = cee.destination_hex();
+        cee.wait_to_be_filed(&peers, &destination).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &destination,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        cee.wait_until_reachable(&runtime).await;
         let bulletin =
             OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();
 
         let outcome = runtime.broadcast(&bulletin).await.unwrap();
 
-        let mut expected = vec![
-            RecipientReport {
-                destination: bea.destination_hex(),
-                display_name: Some("Bea".to_string()),
-                outcome: RecipientOutcome::Delivered,
-            },
-            RecipientReport {
-                destination: cee.destination_hex(),
-                display_name: Some("Cee".to_string()),
-                outcome: RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
-                    &cee.destination_hex(),
-                    Some(&format!(
-                        "{} / {}",
-                        short(&cee.identity_hex()),
-                        short(&cee.destination_hex())
-                    )),
-                    own,
+        let expected = vec![RecipientReport {
+            destination: cee.destination_hex(),
+            display_name: Some("Cee".to_string()),
+            outcome: RecipientOutcome::NotTrustedByPeer(PeerDecline::refused(
+                &cee.destination_hex(),
+                Some(&format!(
+                    "{} / {}",
+                    short(&cee.identity_hex()),
+                    short(&cee.destination_hex())
                 )),
-            },
-        ];
-        expected.sort_by(|a, b| a.destination.cmp(&b.destination));
+                own,
+            )),
+        }];
         assert_eq!(outcome.recipients, expected);
         let tally = outcome.tally();
         assert_eq!(
             (tally.delivered, tally.refused, tally.unreachable),
-            (1, 1, 0)
+            (0, 1, 0)
         );
-        assert_eq!(bea.seen().len(), 1);
         assert!(cee.seen().is_empty(), "{:?}", cee.seen());
         assert!(slot.stop().await.unwrap());
-        bea.stop().await;
         cee.stop().await;
     }
 
@@ -13129,38 +13088,23 @@ mod tests {
         started.relay_handle.abort();
     }
 
-    /// A bulletin goes to every trusted peer this node holds a path to, in listing
-    /// order, one that said it left included; a reachable untrusted peer and a trusted
-    /// identity's row whose destination does not parse are not in its audience.
+    /// A bulletin goes to every trusted peer this node holds a path to, one that said
+    /// it left included; a trusted peer with no path and a trusted identity's row whose
+    /// destination does not parse are not in its audience.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_bulletin_audience_is_the_reachable_trusted_peers_in_listing_order() {
-        use crate::config::mesh_config::MeshInterface;
+    async fn a_bulletin_audience_is_the_reachable_trusted_peers() {
         use crate::mesh::MeshSlot;
-        use crate::mesh::test_support::{PeerStub, started_runtime_on_with};
+        use crate::mesh::test_support::{PeerStub, started_runtime_on};
         use crate::mesh::trust::TrustOptions;
         use rns_transport::iface::tcp_server::TcpServer;
 
-        let mut stubs = Vec::new();
-        for tag in ["bea", "cee", "dee"] {
-            stubs.push(
-                PeerStub::listen(
-                    &format!("message-bulletin-audience-{tag}"),
-                    TcpServer::DEFAULT_CLIENT_MTU,
-                )
-                .await,
-            );
-        }
-        let started =
-            started_runtime_on_with("message-bulletin-audience", stubs[0].port(), |config| {
-                for stub in &stubs[1..] {
-                    config.interfaces.push(MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: stub.port(),
-                    });
-                }
-            })
-            .await;
+        let bea = PeerStub::listen(
+            "message-bulletin-audience-bea",
+            TcpServer::DEFAULT_CLIENT_MTU,
+        )
+        .await;
+        let started = started_runtime_on("message-bulletin-audience", bea.port()).await;
         let runtime = started.runtime.clone();
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
@@ -13175,27 +13119,21 @@ mod tests {
             )
             .unwrap();
         let peers = runtime.peers();
-        for (index, stub) in stubs.iter().enumerate() {
-            stub.announce(None).await;
-            let destination = stub.destination_hex();
-            stub.wait_to_be_filed(&peers, &destination).await;
-            if index < 2 {
-                trust
-                    .trust_destination(
-                        slot.as_ref(),
-                        &destination,
-                        TrustOptions::default(),
-                        SystemTime::now(),
-                    )
-                    .unwrap();
-            }
-            stub.wait_until_reachable(&runtime).await;
-        }
+        bea.announce(None).await;
+        let destination = bea.destination_hex();
+        bea.wait_to_be_filed(&peers, &destination).await;
+        trust
+            .trust_destination(
+                slot.as_ref(),
+                &destination,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        bea.wait_until_reachable(&runtime).await;
+        file_peer(&runtime, &hex_lower(&[0xc4; 16]), &trusted_identity);
         file_peer(&runtime, "not-a-destination-hash", &trusted_identity);
-        let (bea, cee) = (stubs[0].destination_hex(), stubs[1].destination_hex());
-        mark_peer_left(&runtime, &bea);
-        let mut expected = vec![bea, cee];
-        expected.sort();
+        mark_peer_left(&runtime, &destination);
 
         let audience: Vec<String> = runtime
             .bulletin_audience()
@@ -13205,10 +13143,8 @@ mod tests {
             .map(|peer| peer.destination_hash)
             .collect();
 
-        assert_eq!(audience, expected);
+        assert_eq!(audience, [destination]);
         assert!(slot.stop().await.unwrap());
-        for stub in stubs {
-            stub.stop().await;
-        }
+        bea.stop().await;
     }
 }

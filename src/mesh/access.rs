@@ -4061,7 +4061,7 @@ mod tests {
             let slot = Arc::new(MeshSlot::default());
             let hooks = RecordingHookSink::attach(&slot.hooks());
             let runtime = TestNode::untagged()
-                .private(port)
+                .rnsd_port(port)
                 .options(NodeOptions {
                     hooks: slot.hooks(),
                     ..NodeOptions::default()

@@ -20,13 +20,6 @@ impl TcpClientState {
         Self::from_json(&status.to_json())
     }
 
-    /// The state and the client's last error, both from one status snapshot.
-    pub(crate) fn with_last_error(status: &TcpRuntimeStatusHandle) -> (Self, Option<String>) {
-        let snapshot = status.to_json();
-        let last_error = snapshot["last_error"].as_str().map(str::to_string);
-        (Self::from_json(&snapshot), last_error)
-    }
-
     /// Reads a snapshot taken with `TcpRuntimeStatusHandle::to_json`.
     pub(crate) fn from_json(snapshot: &Value) -> Self {
         Self::from_stream_state(snapshot["stream_state"].as_str())

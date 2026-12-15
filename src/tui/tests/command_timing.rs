@@ -2,7 +2,7 @@ use super::*;
 use crate::config::CommandPrefix;
 use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
 #[cfg(unix)]
-use crate::mesh::test_support::{closed_port, private_config};
+use crate::mesh::test_support::{closed_port, rnsd_config};
 use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
 use crate::repl::mesh::{self, COMMANDS, capture};
 use crate::repl::{repl_command_names, repl_help_text};
@@ -498,7 +498,7 @@ fn run_now_keeps_what_a_failing_mesh_line_printed() {
         let _capture = capture::install();
         let mut app = AppState::test_default();
         app.config = Arc::new(AppConfig {
-            mesh: private_config(closed_port().await),
+            mesh: rnsd_config(closed_port().await),
             function_calling_support: true,
             ..AppConfig::default()
         });

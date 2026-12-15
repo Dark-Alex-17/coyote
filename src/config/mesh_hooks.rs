@@ -72,10 +72,7 @@ mod tests {
     }
 
     fn started_extras() -> Vec<(&'static str, String)> {
-        vec![
-            ("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string()),
-            ("COYOTE_MESH_INTERFACES", "lan".to_string()),
-        ]
+        vec![("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string())]
     }
 
     #[test]
@@ -100,7 +97,6 @@ mod tests {
         assert_eq!(envs["COYOTE_EVENT"], "mesh.started");
         assert_eq!(envs["COYOTE_HOOK_NAME"], "t_mesh_hooks_started");
         assert_eq!(envs["COYOTE_MESH_INSTANCE_ID"], "inst-1");
-        assert_eq!(envs["COYOTE_MESH_INTERFACES"], "lan");
         assert_eq!(envs["COYOTE_CONFIG_DIR"], guard.path.display().to_string());
         assert!(!envs.contains_key("COYOTE_AGENT_NAME"));
         assert!(!envs.contains_key("COYOTE_SESSION_ID"));

@@ -77,7 +77,7 @@ use super::upstream::InterfaceTransitions;
 use super::{mesh_config_dir, rfc3339_utc};
 use crate::config::MeshConfig;
 use crate::config::Session;
-use crate::config::mesh_config::{MeshBrief, MeshInterface};
+use crate::config::mesh_config::{MeshBrief, MeshRnsd};
 use crate::config::todo::TodoList;
 
 #[cfg(unix)]
@@ -392,9 +392,13 @@ pub(crate) async fn serve_as_daemon(listener: TcpListener) -> JoinHandle<()> {
 /// is once handed to `serve_as_sink`. A bound socket that is not listening accepts
 /// nothing, though not the same way everywhere: Linux refuses the dial, macOS leaves
 /// it to time out. `TcpListener::bind` would listen at once.
+/// The socket reuses its address so a stub restarted on the port binds while streams
+/// the first listener accepted still linger in their close; Linux refuses that bind
+/// unless both sides set it.
 #[cfg(unix)]
 pub(crate) async fn held_port() -> (u16, TcpSocket) {
     let socket = TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
     socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     (socket.local_addr().unwrap().port(), socket)
 }
@@ -424,15 +428,6 @@ impl TransportRelay {
     /// announced still hears it.
     pub(crate) async fn start_on(port: u16) -> Self {
         Self::start_on_with_retries(port, 4).await
-    }
-
-    /// `start_on` with a subscription to the relay's announces taken before it
-    /// listens: a node whose client is redialing the port announces as soon as the
-    /// bind answers, which can be before `start_on` has returned.
-    pub(crate) async fn start_on_subscribed(
-        port: u16,
-    ) -> (Self, broadcast::Receiver<AnnounceEvent>) {
-        Self::start_on_with_retries_subscribed(port, 4).await
     }
 
     /// How many times the first bind is retried while the port reads as in use.
@@ -510,6 +505,26 @@ impl TransportRelay {
     /// test waits for so none is missed.
     pub(crate) async fn announces(&self) -> broadcast::Receiver<AnnounceEvent> {
         self.transport.recv_announces().await
+    }
+
+    /// Dials the server listening on loopback `port` from the relay, so a node joined
+    /// to the relay reaches whatever listens there through it.
+    pub(crate) async fn dial(&self, port: u16) {
+        let tcp = TcpClient::new(format!("127.0.0.1:{port}"));
+        let status = tcp.runtime_status_handle();
+        let context = self.transport.iface_manager().lock().await.new_context(tcp);
+        tokio::spawn(TcpClient::spawn(context));
+        wait_until("the relay to dial the listener", || {
+            TcpClientState::of(&status) == TcpClientState::Connected
+        })
+        .await;
+    }
+
+    /// Drops the relay's path to `destination_hex`, so a path request for a peer that
+    /// went away goes unanswered here as it would at an rnsd that has none.
+    pub(crate) async fn expire_path(&self, destination_hex: &str) -> bool {
+        let hash = AddressHash::new_from_hex_string(destination_hex).unwrap();
+        self.transport.expire_path(&hash).await
     }
 
     /// Consumes `announces` until the relay has heard one for `destination`. From
@@ -854,12 +869,14 @@ pub(crate) async fn beside_a_stub_that_does_not_know_it(
     (stub, started, slot)
 }
 
-pub(crate) fn private_config(port: u16) -> MeshConfig {
+/// A config whose node joins the rnsd shared instance on loopback `port`; the
+/// `TransportRelay` and stub listeners speak the same framing.
+pub(crate) fn rnsd_config(port: u16) -> MeshConfig {
     MeshConfig {
-        interfaces: vec![MeshInterface::Private {
-            host: "127.0.0.1".to_string(),
-            port,
-        }],
+        rnsd: MeshRnsd {
+            port: Some(port),
+            instance: None,
+        },
         ..MeshConfig::default()
     }
 }
@@ -1758,7 +1775,7 @@ impl StartedRuntime {
     /// from that table with a transport that holds no route yet.
     pub(crate) async fn restart_on(&mut self, port: u16) {
         self.runtime = TestNode::untagged()
-            .private(port)
+            .rnsd_port(port)
             .start_in(&self.tmp, &mut self.session)
             .await
             .unwrap();
@@ -1813,26 +1830,9 @@ pub(crate) async fn started_runtime_with_options(
     adjust: impl FnOnce(&mut MeshConfig),
 ) -> StartedRuntime {
     let (addr, relay_handle, _) = loopback_relay().await;
-    let mut config = private_config(addr.port());
+    let mut config = rnsd_config(addr.port());
     adjust(&mut config);
     started_runtime_at(tag, config, options, relay_handle).await
-}
-
-/// A runtime joined over a loopback relay it is about to lose: install it in a slot
-/// (which runs its interface watcher), then hand the relay to `leave_relay`.
-#[cfg(unix)]
-pub(crate) async fn started_runtime_on_doomed_relay(tag: &str) -> (StartedRuntime, TransportRelay) {
-    let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
-    let started = started_runtime_on(tag, relay.port).await;
-    (started, relay)
-}
-
-/// Stops `relay` and marks `runtime`'s interface rows unreachable, so it sits on no
-/// relay; a drop alone leaves a TCP row connected until its redials fail.
-#[cfg(unix)]
-pub(crate) async fn leave_relay(relay: TransportRelay, runtime: &MeshRuntime) {
-    relay.stop().await;
-    runtime.mark_interfaces_unreachable();
 }
 
 /// A runtime joined to whatever listens on `port`, such as a `PeerStub`. There is no
@@ -1850,7 +1850,7 @@ pub(crate) async fn started_runtime_on_with(
     port: u16,
     adjust: impl FnOnce(&mut MeshConfig),
 ) -> StartedRuntime {
-    let mut config = private_config(port);
+    let mut config = rnsd_config(port);
     adjust(&mut config);
     started_runtime_at(
         tag,
@@ -1882,7 +1882,7 @@ pub(crate) async fn started_session_of(
     adjust: impl FnOnce(&mut MeshConfig),
 ) -> StartedRuntime {
     let key = mesh_paths(&sibling.tmp).identity_path;
-    let mut config = private_config(port);
+    let mut config = rnsd_config(port);
     adjust(&mut config);
     let relay_handle = tokio::spawn(std::future::ready(()));
     started_runtime_as(
@@ -1936,18 +1936,15 @@ pub(crate) fn notified_slot() -> (Arc<MeshSlot>, Arc<RecordingSink>) {
 type PrepareDirs = Box<dyn FnOnce(&MeshPaths) + Send>;
 
 /// A node a test starts under a fresh `TempDir` laid out by `mesh_paths`, with function
-/// calling on unless told otherwise. `new` begins from `MeshConfig::default()` with no
-/// interfaces; `private`, `private_on`, `public_on` and `local` append to them in call
-/// order. An `untagged` node has no `TempDir` of its own and starts only through
-/// `start_in`.
+/// calling on unless told otherwise. `new` begins from `MeshConfig::default()`, which
+/// joins the host's default rnsd; `rnsd_port` points it at a loopback port instead. An
+/// `untagged` node has no `TempDir` of its own and starts only through `start_in`.
 pub(crate) struct TestNode {
     tag: Option<String>,
     config: MeshConfig,
     function_calling: bool,
     options: NodeOptions,
     prepare: Option<PrepareDirs>,
-    #[cfg(unix)]
-    installed: bool,
 }
 
 /// What `TestNode::try_start` leaves: the outcome of the start and the session and
@@ -1959,16 +1956,13 @@ pub(crate) struct TestNodeAttempt {
     pub(crate) tmp: TempDir,
 }
 
-/// A started `TestNode`. `slot` hands its lines to `notifier`, and holds `runtime` only
-/// when the builder was told `installed`.
+/// A started `TestNode`.
 #[cfg(unix)]
 pub(crate) struct TestNodeHandle {
     // Fields drop in declaration order, so the handle lets go of the node before
     // `TempDir::drop` removes its directory. A destructuring `let` drops its bindings
     // in reverse pattern order, so it names `tmp` before `runtime` for the same effect.
     pub(crate) runtime: Arc<MeshRuntime>,
-    pub(crate) slot: Arc<MeshSlot>,
-    pub(crate) notifier: Arc<RecordingSink>,
     pub(crate) session: Session,
     pub(crate) tmp: TempDir,
 }
@@ -1984,63 +1978,28 @@ impl TestNode {
     pub(crate) fn untagged() -> Self {
         Self {
             tag: None,
-            config: MeshConfig {
-                interfaces: Vec::new(),
-                ..MeshConfig::default()
-            },
+            config: MeshConfig::default(),
             function_calling: true,
             options: NodeOptions::default(),
             prepare: None,
-            #[cfg(unix)]
-            installed: false,
         }
     }
 
-    /// Appends a `private` relay on `127.0.0.1:port`.
+    /// Joins the rnsd shared instance on loopback `port`.
     #[cfg(unix)]
-    pub(crate) fn private(self, port: u16) -> Self {
-        self.private_on("127.0.0.1", port)
-    }
-
-    /// Appends a `private` relay on `host:port`.
-    #[cfg(unix)]
-    pub(crate) fn private_on(mut self, host: &str, port: u16) -> Self {
-        self.config.interfaces.push(MeshInterface::Private {
-            host: host.to_string(),
-            port,
-        });
+    pub(crate) fn rnsd_port(mut self, port: u16) -> Self {
+        self.config.rnsd.port = Some(port);
         self
     }
 
-    /// Appends a `public` relay on `host:port`.
-    #[cfg(unix)]
-    pub(crate) fn public_on(mut self, host: &str, port: u16) -> Self {
-        self.config.interfaces.push(MeshInterface::Public {
-            host: host.to_string(),
-            port,
-        });
-        self
-    }
-
-    /// Appends `entry`, a `local` rnsd interface.
-    #[cfg(unix)]
-    pub(crate) fn local(mut self, entry: MeshInterface) -> Self {
-        assert!(
-            matches!(entry, MeshInterface::Local { .. }),
-            "TestNode::local takes a local interface, not {entry:?}"
-        );
-        self.config.interfaces.push(entry);
-        self
-    }
-
-    /// Replaces the config built so far, interfaces included; function calling,
+    /// Replaces the config built so far, the rnsd join included; function calling,
     /// options and install are left alone.
     pub(crate) fn config(mut self, config: MeshConfig) -> Self {
         self.config = config;
         self
     }
 
-    /// Changes the config after the interfaces given so far.
+    /// Changes the config after the rnsd join given so far.
     #[cfg(unix)]
     pub(crate) fn adjust(mut self, adjust: impl FnOnce(&mut MeshConfig)) -> Self {
         adjust(&mut self.config);
@@ -2055,13 +2014,6 @@ impl TestNode {
 
     pub(crate) fn function_calling(mut self, support: bool) -> Self {
         self.function_calling = support;
-        self
-    }
-
-    /// Installs the started node in the handle's slot.
-    #[cfg(unix)]
-    pub(crate) fn installed(mut self) -> Self {
-        self.installed = true;
         self
     }
 
@@ -2128,21 +2080,13 @@ impl TestNode {
 
     #[cfg(unix)]
     pub(crate) async fn start(self) -> TestNodeHandle {
-        let installed = self.installed;
         let TestNodeAttempt {
             tmp,
             session,
             result,
         } = self.try_start().await;
-        let runtime = result.unwrap();
-        let (slot, notifier) = notified_slot();
-        if installed {
-            slot.install(runtime.clone()).unwrap();
-        }
         TestNodeHandle {
-            runtime,
-            slot,
-            notifier,
+            runtime: result.unwrap(),
             session,
             tmp,
         }
@@ -2156,14 +2100,12 @@ pub(crate) fn routes_over<'a>(
     rnsd: Option<&'a RnsdLanReader>,
     transitions: &'a InterfaceTransitions,
     book: &'a RouteBook,
-    own_via_rnsd: bool,
 ) -> Routes<'a> {
     Routes {
         transport,
         rnsd,
         transitions,
         book,
-        own_via_rnsd,
     }
 }
 

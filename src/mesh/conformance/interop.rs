@@ -4,9 +4,7 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::mesh_config::{
-    DEFAULT_LOCAL_RNSD_INSTANCE, InterfaceKind, MeshConfig, MeshInterface,
-};
+use crate::config::mesh_config::{MeshConfig, MeshRnsd};
 use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
@@ -25,7 +23,7 @@ use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::FETCH_PATH;
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
-    private_config, snapshot_fixture, wait_until,
+    rnsd_config, snapshot_fixture, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
 use crate::mesh::upstream::UPSTREAM_POLL;
@@ -88,8 +86,6 @@ const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
 /// What a listing may take past `PATH_REFRESH_WAIT` on a loaded box: the tool's own row
 /// building and the last poll of a path. The unit tests pin the bound itself tightly.
 const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
-/// How long a node waits on a relay that never answers before it joins without it.
-const UNANSWERED_RELAY_CONNECT: Duration = Duration::from_secs(1);
 /// How long rnsd may take to exit on SIGTERM. Since RNS 1.6.2 an AutoInterface's detach
 /// shuts its UDP listeners down one network interface after another
 /// (RNS/Interfaces/AutoInterface.py:619-632), about a second each on a host with several.
@@ -517,8 +513,8 @@ fn print_debug_log(mark: Option<usize>) {
 }
 
 /// The pinned Python `rnsd`, sharing its instance where no other daemon listens: this
-/// crate's nodes attach to it as `local` clients, the way they attach to a host's rnsd.
-/// `spawn_relay` runs it as a transport relay the nodes dial over TCP instead.
+/// crate's nodes attach to it as shared-instance clients, the way they attach to a
+/// host's rnsd.
 /// The config dir outlives a `respawn`, so the second rnsd is the first one restarted:
 /// same endpoint, same `storage/`.
 struct Rnsd {
@@ -526,7 +522,7 @@ struct Rnsd {
     config_dir: TempDir,
     python: PathBuf,
     pythonpath: String,
-    entry: MeshInterface,
+    entry: MeshRnsd,
     /// As `Reference::debug_mark`: this crate's debug log from the spawn on is printed
     /// at teardown when `COYOTE_MESH_INTEROP_DEBUG` is set.
     debug_mark: Option<usize>,
@@ -547,26 +543,8 @@ impl Rnsd {
         .await
     }
 
-    /// The pinned `rnsd` as a transport node that shares no instance and serves one
-    /// `TCPServerInterface` on a loopback port of this run's own: the relay a node dials
-    /// with a `private` entry, as it dials a team relay. `None` as for `spawn`.
-    async fn spawn_relay(tag: &str) -> Option<Self> {
-        let port = free_port();
-        Self::spawn_with(
-            tag,
-            &format!(
-                "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[logging]\nloglevel = 6\n[interfaces]\n  [[Relay]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = 127.0.0.1\n    listen_port = {port}\n"
-            ),
-            MeshInterface::Private {
-                host: "127.0.0.1".to_string(),
-                port,
-            },
-        )
-        .await
-    }
-
     /// rnsd on `config`, ready once `entry` answers.
-    async fn spawn_with(tag: &str, config: &str, entry: MeshInterface) -> Option<Self> {
+    async fn spawn_with(tag: &str, config: &str, entry: MeshRnsd) -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -596,14 +574,14 @@ impl Rnsd {
     }
 
     /// The `[reticulum]` lines that put the shared instance on an endpoint of this run's
-    /// own, and the `local` entry a node attaches with. rnsd shares on an abstract socket
+    /// own, and the `mesh.rnsd` a node attaches with. rnsd shares on an abstract socket
     /// named by `instance_name` on Linux and Android and on loopback TCP everywhere else.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn instance() -> (String, MeshInterface) {
+    fn instance() -> (String, MeshRnsd) {
         let name = format!("coyote-interop-{}-{}", std::process::id(), unix_nanos());
         (
             format!("instance_name = {name}\n"),
-            MeshInterface::Local {
+            MeshRnsd {
                 port: None,
                 instance: Some(name),
             },
@@ -614,11 +592,11 @@ impl Rnsd {
     /// default is the host rnsd's, so both ports are this run's own. A shared port in
     /// use would turn this rnsd into a client of whoever holds it rather than fail.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn instance() -> (String, MeshInterface) {
+    fn instance() -> (String, MeshRnsd) {
         let (shared, control) = two_free_ports();
         (
             format!("shared_instance_port = {shared}\ninstance_control_port = {control}\n"),
-            MeshInterface::Local {
+            MeshRnsd {
                 port: Some(shared),
                 instance: None,
             },
@@ -626,11 +604,6 @@ impl Rnsd {
     }
 
     async fn answers(&self) -> bool {
-        if let MeshInterface::Private { host, port } = &self.entry {
-            return tokio::net::TcpStream::connect((host.as_str(), *port))
-                .await
-                .is_ok();
-        }
         self.shared_instance_answers().await && self.rpc_answers().await
     }
 
@@ -642,14 +615,11 @@ impl Rnsd {
     /// client (RNS/Transport.py:1752), so it hears no announce rnsd relays. The RPC
     /// listener is bound only after that (Reticulum.py:407).
     async fn rpc_answers(&self) -> bool {
-        let MeshInterface::Local { instance, .. } = &self.entry else {
-            unreachable!("only a shared instance is joined with a local entry")
-        };
         RnsdLanReader::new(
             RnsdLocator {
                 dir_override: Some(self.config_dir.path.clone()),
             },
-            instance.as_deref().unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE),
+            self.entry.instance(),
         )
         .interface_states()
         .await
@@ -659,15 +629,9 @@ impl Rnsd {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn shared_instance_answers(&self) -> bool {
         use rns_transport::iface::local::{LocalUnixEndpoint, preflight_unix_connect};
-        let MeshInterface::Local {
-            instance: Some(name),
-            ..
-        } = &self.entry
-        else {
-            unreachable!("the Linux arm names its instance")
-        };
         preflight_unix_connect(&LocalUnixEndpoint::from_config_value(&format!(
-            "@rns/{name}"
+            "@rns/{}",
+            self.entry.instance()
         )))
         .await
         .is_ok()
@@ -675,13 +639,10 @@ impl Rnsd {
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     async fn shared_instance_answers(&self) -> bool {
-        let MeshInterface::Local {
-            port: Some(port), ..
-        } = &self.entry
-        else {
+        let Some(port) = self.entry.port else {
             unreachable!("the TCP arm holds its port")
         };
-        tokio::net::TcpStream::connect(("127.0.0.1", *port))
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_ok()
     }
@@ -723,15 +684,14 @@ impl Rnsd {
             assert!(
                 Instant::now() < deadline,
                 "rnsd did not listen at {} within {LINK_TIMEOUT:?}; run scripts/mesh-interop/setup.sh",
-                self.entry
+                self.entry.endpoint()
             );
             sleep(POLL).await;
         }
     }
 
-    /// The entry a node joins this rnsd with: `local` for a shared instance, `private`
-    /// for a relay.
-    fn entry(&self) -> MeshInterface {
+    /// The `mesh.rnsd` a node joins this rnsd's shared instance with.
+    fn entry(&self) -> MeshRnsd {
         self.entry.clone()
     }
 
@@ -768,12 +728,6 @@ impl Drop for Rnsd {
         }
         print_debug_log(self.debug_mark);
     }
-}
-
-/// A loopback port nothing holds at the time of the call.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
 }
 
 /// Two distinct loopback ports nothing holds, both bound before either is released so
@@ -848,18 +802,13 @@ impl Node {
         Self::join(slot, port, session, Arc::new(tmp)).await
     }
 
-    /// A node whose only interface is `entry`, a `local` client of an `Rnsd`. `port` has
-    /// no meaning for it and reads 0.
-    async fn start_local(
-        tag: &str,
-        entry: MeshInterface,
-        session: Session,
-        trust: &TrustList,
-    ) -> Self {
+    /// A node joined to an `Rnsd` through `entry`. `port` has no meaning for it and
+    /// reads 0.
+    async fn start_local(tag: &str, entry: MeshRnsd, session: Session, trust: &TrustList) -> Self {
         let tmp = TempDir::new(tag);
         trust.write(&mesh_paths(&tmp).config_dir);
         let config = MeshConfig {
-            interfaces: vec![entry],
+            rnsd: entry,
             ..MeshConfig::default()
         };
         Self::join_with(
@@ -872,42 +821,20 @@ impl Node {
         .await
     }
 
-    /// A `local` client of `rnsd` on `slot` and `tmp` that reads rnsd's config, so it can
+    /// A client of `rnsd` on `slot` and `tmp` that reads rnsd's config, so it can
     /// ask rnsd for its path table; started again on the same `tmp`, it is the same user
     /// with the peer table it kept.
     async fn start_reading_rnsd(slot: Arc<MeshSlot>, rnsd: &Rnsd, tmp: Arc<TempDir>) -> Self {
-        Self::start_reading_rnsd_with(
-            slot,
-            rnsd,
-            tmp,
-            Vec::new(),
-            NodeOptions::default().connect_timeout,
-        )
-        .await
-    }
-
-    /// `start_reading_rnsd` with `others` configured after the rnsd entry, each dial
-    /// waiting up to `connect_timeout`.
-    async fn start_reading_rnsd_with(
-        slot: Arc<MeshSlot>,
-        rnsd: &Rnsd,
-        tmp: Arc<TempDir>,
-        others: Vec<MeshInterface>,
-        connect_timeout: Duration,
-    ) -> Self {
         let mut session = Session::default();
-        let mut interfaces = vec![rnsd.entry()];
-        interfaces.extend(others);
         let runtime = MeshRuntime::start(
             &MeshConfig {
-                interfaces,
+                rnsd: rnsd.entry(),
                 ..MeshConfig::default()
             },
             true,
             &mut session,
             mesh_paths(&tmp),
             NodeOptions {
-                connect_timeout,
                 rnsd: RnsdLocator {
                     dir_override: Some(rnsd.config_dir.path.clone()),
                 },
@@ -929,7 +856,7 @@ impl Node {
     }
 
     async fn join(slot: Arc<MeshSlot>, port: u16, session: Session, tmp: Arc<TempDir>) -> Self {
-        Self::join_with(slot, &private_config(port), port, session, tmp).await
+        Self::join_with(slot, &rnsd_config(port), port, session, tmp).await
     }
 
     /// `join_limiting_ingress` with announce ingress control off, so announces sent close
@@ -2566,7 +2493,6 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     )
     .await;
     for node in [&a, &b] {
-        assert_eq!(node.runtime.interface_kinds(), [InterfaceKind::Local]);
         assert_eq!(
             node.runtime.interface_states()[0].state,
             InterfaceState::Connected
@@ -2903,53 +2829,6 @@ async fn a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again() {
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
 }
 
-/// Nothing is asked unless every interface reaches the network through this host's rnsd:
-/// a node with a second interface dialing a relay on another host (TEST-NET-1, never
-/// answers) does not get a lost path back from a listing, though rnsd holds it. A
-/// `private` entry on loopback counts as this host's rnsd.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-bypass").await else {
-        return;
-    };
-    let app = Arc::new(AppState::test_default());
-    let a = Node::start_reading_rnsd_with(
-        Arc::clone(&app.mesh),
-        &rnsd,
-        Arc::new(TempDir::new("interop-held-paths-bypass-a")),
-        vec![MeshInterface::Private {
-            host: "192.0.2.1".to_string(),
-            port: 4242,
-        }],
-        UNANSWERED_RELAY_CONNECT,
-    )
-    .await;
-    let b = Node::start_local(
-        "interop-held-paths-bypass-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
-    await_settled_sighting(&a, &b_hash).await;
-    assert!(a.runtime.path_known(&b_hash).await);
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-
-    let listed = peers_tool(&app, &json!({})).await;
-    let row = peer_row(&listed, &b_hash);
-    assert_eq!(row["reachable"], json!(false), "{row}");
-    assert!(!a.runtime.path_known(&b_hash).await);
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
 /// How soon after the second of two sessions of one user begins to start a third client
 /// of the same rnsd must have filed both of their announces: the session's own start,
 /// which may spend up to `ANNOUNCE_STAMP_GRACE` grinding the announce's stamp and sending
@@ -2959,19 +2838,10 @@ async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
 const SECOND_SESSION_FILED_WITHIN: Duration =
     Duration::from_secs(ANNOUNCE_STAMP_GRACE.as_secs() + 5);
 
-/// Whether the nodes of `OneUserTwoSessions` keep the transport's announce ingress
-/// control on.
-#[derive(Clone, Copy)]
-enum AnnounceIngress {
-    /// As a node runs outside tests.
-    Limited,
-    /// As `Node::join_with` leaves it.
-    Unlimited,
-}
-
 /// Two sessions of one user, A1 and A2, and a third user B, all joined with one config.
 /// The sessions share a dir, so they load one identity and one transport identity,
-/// while each has an instance and a destination of its own.
+/// while each has an instance and a destination of its own. Every node keeps the
+/// transport's announce ingress control on, as a node runs outside tests.
 struct OneUserTwoSessions {
     b: Node,
     a1: Node,
@@ -2997,25 +2867,11 @@ impl OneUserTwoSessions {
     /// B starts first, then A1 and A2 as `second` says. Both know B's identity without
     /// trusting it, so B's knock is answered `NoAccess` (landed) rather than met with the
     /// silence a stranger hears.
-    async fn start(
-        tag: &str,
-        config: &MeshConfig,
-        ingress: AnnounceIngress,
-        second: SecondSession,
-    ) -> Self {
+    async fn start(tag: &str, config: &MeshConfig, second: SecondSession) -> Self {
         let join = |tmp: Arc<TempDir>| {
             let slot = Arc::new(MeshSlot::default());
             let session = Session::default();
-            async move {
-                match ingress {
-                    AnnounceIngress::Limited => {
-                        Node::join_limiting_ingress(slot, config, 0, session, tmp).await
-                    }
-                    AnnounceIngress::Unlimited => {
-                        Node::join_with(slot, config, 0, session, tmp).await
-                    }
-                }
-            }
+            async move { Node::join_limiting_ingress(slot, config, 0, session, tmp).await }
         };
         let b_dir = TempDir::new(&format!("{tag}-b"));
         TrustList::default().write(&mesh_paths(&b_dir).config_dir);
@@ -3151,16 +3007,11 @@ async fn two_sessions_of_one_user_on_one_rnsd() {
         return;
     };
     let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
+        rnsd: rnsd.entry(),
         ..MeshConfig::default()
     };
-    let sessions = OneUserTwoSessions::start(
-        "interop-rnsd-one-user",
-        &config,
-        AnnounceIngress::Limited,
-        SecondSession::Together,
-    )
-    .await;
+    let sessions =
+        OneUserTwoSessions::start("interop-rnsd-one-user", &config, SecondSession::Together).await;
 
     sessions
         .b_files_both_sessions(SECOND_SESSION_FILED_WITHIN)
@@ -3185,13 +3036,12 @@ async fn the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_
         return;
     };
     let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
+        rnsd: rnsd.entry(),
         ..MeshConfig::default()
     };
     let sessions = OneUserTwoSessions::start(
         "interop-rnsd-one-user-later",
         &config,
-        AnnounceIngress::Limited,
         SecondSession::OnceTheFirstIsHeard,
     )
     .await;
@@ -3199,35 +3049,6 @@ async fn the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_
     sessions
         .b_files_both_sessions(SECOND_SESSION_FILED_WITHIN)
         .await;
-    sessions.knocks_land_on_the_session_they_name().await;
-
-    sessions.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// Two sessions of one user dialing one rnsd transport relay over TCP, as they dial a
-/// team relay, the second only once the relay holds a path to the first: a link to
-/// either session reaches that session, not the one that connected last.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
-async fn two_sessions_of_one_user_dialing_a_transport_relay_directly_over_tcp() {
-    let Some(mut rnsd) = Rnsd::spawn_relay("interop-rnsd-relay-one-user").await else {
-        return;
-    };
-    let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
-        ..MeshConfig::default()
-    };
-    let sessions = OneUserTwoSessions::start(
-        "interop-rnsd-relay-one-user",
-        &config,
-        AnnounceIngress::Unlimited,
-        SecondSession::OnceTheFirstIsHeard,
-    )
-    .await;
-
-    sessions.b_files_both_sessions(LINK_TIMEOUT).await;
     sessions.knocks_land_on_the_session_they_name().await;
 
     sessions.stop().await;
@@ -3264,7 +3085,7 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
     let mut session = Session::default();
     let runtime = MeshRuntime::start(
         &MeshConfig {
-            interfaces: vec![rnsd.entry()],
+            rnsd: rnsd.entry(),
             ..MeshConfig::default()
         },
         true,
@@ -3302,14 +3123,11 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
         config.replacen("[reticulum]\n", &wrong_key, 1),
     )
     .unwrap();
-    let MeshInterface::Local { instance, .. } = rnsd.entry() else {
-        unreachable!("a shared instance is joined with a local entry")
-    };
     let reader = RnsdLanReader::new(
         RnsdLocator {
             dir_override: Some(wrong_key_dir.path.clone()),
         },
-        instance.as_deref().unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE),
+        rnsd.entry().instance(),
     );
     let reading = reader.read().await.lan;
     assert_eq!(reading, Some(LanReading::Unknown));

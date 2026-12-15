@@ -32,18 +32,16 @@ pub const DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY: u64 = 16;
 pub const DEFAULT_ENVOY_MEMORY_MAX_TURNS: u64 = 40;
 pub const DEFAULT_ENVOY_MEMORY_MAX_BYTES: u64 = 65536;
 pub const DEFAULT_ENVOY_MEMORY_TTL_HOURS: u64 = 168;
-/// The loopback TCP port rnsd's shared instance listens on when a `local` entry names none.
+/// The loopback TCP port rnsd's shared instance listens on where there are no abstract
+/// sockets and `mesh.rnsd.port` is unset.
 pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
-/// The rnsd instance whose abstract socket a `local` entry dials when it names none.
+/// The rnsd instance the node joins when `mesh.rnsd.instance` is unset.
 pub const DEFAULT_LOCAL_RNSD_INSTANCE: &str = "default";
-/// The refusal for a `local` entry that names a host.
-pub(crate) const LOCAL_TAKES_NO_HOST: &str =
-    "type 'local' takes no host; use port and instance to pick the local rnsd";
-/// The refusal for a `local` entry whose `instance` is blank.
+/// The refusal for a blank `mesh.rnsd.instance`.
 pub(crate) const LOCAL_EMPTY_INSTANCE: &str =
-    "type 'local' requires a non-empty instance when one is given";
-/// The refusal for a second `local` entry in `mesh.interfaces`.
-pub(crate) const LOCAL_LISTED_TWICE: &str = "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process";
+    "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default";
+/// The refusal for `mesh.rnsd.port: 0`.
+pub(crate) const RNSD_PORT_ZERO: &str = "mesh.rnsd.port 0 is out of range; use 1-65535";
 /// Width of the label column in the `mesh:` section of `.info`: the longest key,
 /// `envoy_memory.prune_unused_after_days`, and the two spaces after it, so every value
 /// starts in one column.
@@ -81,7 +79,7 @@ pub struct MeshConfig {
     /// only; never derived from `display_name`, never in an announce, a knock or a
     /// message, and never logged. Unset, the card carries no `person_name`.
     pub person_name: Option<String>,
-    pub interfaces: Vec<MeshInterface>,
+    pub rnsd: MeshRnsd,
     pub brief: MeshBrief,
     pub digest_prompt: Option<String>,
     pub brief_model: Option<String>,
@@ -172,6 +170,32 @@ impl Default for MeshFetch {
             max_bytes: DEFAULT_FETCH_MAX_BYTES,
             inbox_dir: None,
         }
+    }
+}
+
+/// The local rnsd shared instance the node joins, its only way onto the mesh.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MeshRnsd {
+    /// The rnsd instance name; unset joins `default`.
+    pub instance: Option<String>,
+    /// The shared instance's loopback TCP port. Set, the node dials TCP on every
+    /// platform; unset, it dials the instance's abstract socket where there are abstract
+    /// sockets and `DEFAULT_LOCAL_RNSD_PORT` elsewhere.
+    pub port: Option<u16>,
+}
+
+impl MeshRnsd {
+    pub fn instance(&self) -> &str {
+        self.instance
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE)
+    }
+
+    pub fn endpoint(&self) -> LocalEndpoint {
+        LocalEndpoint::of(self.port, Some(self.instance()))
     }
 }
 
@@ -272,10 +296,7 @@ impl Default for MeshConfig {
             about: None,
             share_session_name: true,
             person_name: None,
-            interfaces: vec![MeshInterface::Local {
-                port: None,
-                instance: None,
-            }],
+            rnsd: MeshRnsd::default(),
             brief: MeshBrief::default(),
             digest_prompt: None,
             brief_model: None,
@@ -298,10 +319,6 @@ impl Default for MeshConfig {
 }
 
 impl MeshConfig {
-    pub fn interfaces(&self) -> &[MeshInterface] {
-        &self.interfaces
-    }
-
     /// How often the automatic propagation sync runs, `None` while it is off.
     pub(crate) fn propagation_sync_every(&self) -> Option<Duration> {
         propagation_sync_every(self.propagation_sync_interval_secs, self.announce)
@@ -351,28 +368,16 @@ impl MeshConfig {
                 "mesh.enabled is true but function_calling_support is false: the mesh sends and receives messages through tools, so it needs function calling. Set function_calling_support: true in config.yaml, or run .set function_calling_support true in the REPL. Function calling can only be enabled when at least one tool is installed, so install tools first if you have none."
             );
         }
-        if self.interfaces.is_empty() {
-            bail!(
-                "mesh.interfaces is empty; list at least one interface (the default is a single {{type: local}} entry, the local rnsd)"
-            );
+        if self.rnsd.port == Some(0) {
+            bail!(RNSD_PORT_ZERO);
         }
-        let lan_count = self
-            .interfaces
-            .iter()
-            .filter(|interface| **interface == MeshInterface::Lan)
-            .count();
-        if lan_count > 1 {
-            bail!(
-                "mesh.interfaces lists lan more than once; only one lan interface can be bound per process"
-            );
-        }
-        let local_count = self
-            .interfaces
-            .iter()
-            .filter(|interface| matches!(interface, MeshInterface::Local { .. }))
-            .count();
-        if local_count > 1 {
-            bail!(LOCAL_LISTED_TWICE);
+        if self
+            .rnsd
+            .instance
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            bail!(LOCAL_EMPTY_INSTANCE);
         }
         if let Some(about) = &self.about {
             let n = about.chars().count();
@@ -494,182 +499,9 @@ impl fmt::Display for MeshBrief {
     }
 }
 
-/// One entry of `mesh.interfaces`. Exactly what is listed is joined; there is no fallback between kinds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "RawMeshInterface", into = "RawMeshInterface")]
-pub enum MeshInterface {
-    Lan,
-    /// A shared-instance client of the host's rnsd; `LocalEndpoint` says where it dials.
-    Local {
-        port: Option<u16>,
-        instance: Option<String>,
-    },
-    Private {
-        host: String,
-        port: u16,
-    },
-    Public {
-        host: String,
-        port: u16,
-    },
-}
-
-impl fmt::Display for MeshInterface {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Lan => f.write_str("lan"),
-            Self::Local { port, instance } => write!(
-                f,
-                "local rnsd at {}",
-                LocalEndpoint::of(*port, instance.as_deref())
-            ),
-            Self::Private { host, port } => write!(f, "private {host}:{port}"),
-            Self::Public { host, port } => write!(f, "public {host}:{port} (world-visible)"),
-        }
-    }
-}
-
-impl MeshInterface {
-    pub fn kind(&self) -> InterfaceKind {
-        match self {
-            Self::Lan => InterfaceKind::Lan,
-            Self::Local { .. } => InterfaceKind::Local,
-            Self::Private { .. } => InterfaceKind::Private,
-            Self::Public { .. } => InterfaceKind::Public,
-        }
-    }
-}
-
-/// Which kind of `mesh.interfaces` entry an interface is, without its endpoint.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InterfaceKind {
-    Lan,
-    Local,
-    Private,
-    Public,
-}
-
-impl InterfaceKind {
-    /// The entry's `type` word, as status lines, labels and hook env print it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Lan => "lan",
-            Self::Local => "local",
-            Self::Private => "private",
-            Self::Public => "public",
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(
-    deny_unknown_fields,
-    expecting = "a mapping like {type: local}, {type: lan} or {type: private, host: relay.example.com, port: 4242}"
-)]
-struct RawMeshInterface {
-    #[serde(rename = "type")]
-    kind: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    host: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    port: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    instance: Option<String>,
-}
-
-impl TryFrom<RawMeshInterface> for MeshInterface {
-    type Error = anyhow::Error;
-
-    fn try_from(raw: RawMeshInterface) -> Result<Self> {
-        let RawMeshInterface {
-            kind,
-            host,
-            port,
-            instance,
-        } = raw;
-        if instance.is_some() && kind != "local" {
-            bail!("type '{kind}' takes no instance; only type 'local' names an rnsd instance");
-        }
-        match kind.as_str() {
-            "lan" => {
-                if host.is_some() || port.is_some() {
-                    bail!(
-                        "type 'lan' takes no host or port; use 'private' or 'public' to attach to a relay"
-                    );
-                }
-                Ok(Self::Lan)
-            }
-            "local" => {
-                if host.is_some() {
-                    bail!(LOCAL_TAKES_NO_HOST);
-                }
-                if port == Some(0) {
-                    bail!("port 0 is out of range; use 1-65535");
-                }
-                let instance = instance.map(|name| name.trim().to_owned());
-                if instance.as_deref().is_some_and(str::is_empty) {
-                    bail!(LOCAL_EMPTY_INSTANCE);
-                }
-                Ok(Self::Local { port, instance })
-            }
-            "private" | "public" => {
-                let (Some(host), Some(port)) = (host, port) else {
-                    bail!("type '{kind}' requires both host and port");
-                };
-                if host.trim().is_empty() {
-                    bail!("type '{kind}' requires a non-empty host");
-                }
-                if port == 0 {
-                    bail!("port 0 is out of range; use 1-65535");
-                }
-                Ok(if kind == "private" {
-                    Self::Private { host, port }
-                } else {
-                    Self::Public { host, port }
-                })
-            }
-            "auto" => bail!(
-                "type 'auto' was removed and is no longer valid; use 'lan' for link-local discovery (the likely intent), or 'private'/'public' with host and port for a relay"
-            ),
-            other => bail!("unknown type '{other}'; valid values are lan, local, private, public"),
-        }
-    }
-}
-
-impl From<MeshInterface> for RawMeshInterface {
-    fn from(interface: MeshInterface) -> Self {
-        match interface {
-            MeshInterface::Lan => Self {
-                kind: "lan".into(),
-                host: None,
-                port: None,
-                instance: None,
-            },
-            MeshInterface::Local { port, instance } => Self {
-                kind: "local".into(),
-                host: None,
-                port,
-                instance,
-            },
-            MeshInterface::Private { host, port } => Self {
-                kind: "private".into(),
-                host: Some(host),
-                port: Some(port),
-                instance: None,
-            },
-            MeshInterface::Public { host, port } => Self {
-                kind: "public".into(),
-                host: Some(host),
-                port: Some(port),
-                instance: None,
-            },
-        }
-    }
-}
-
 /// The `mesh:` section of `.info`, one row per setting. The digest prompt body is never printed.
 pub fn render_mesh_info(mesh: &MeshConfig) -> String {
-    mesh_settings_rows(mesh, true)
+    mesh_settings_rows(mesh)
         .into_iter()
         .map(|(name, value)| {
             let width = MESH_INFO_LABEL_WIDTH.max(name.len() + 2);
@@ -678,10 +510,8 @@ pub fn render_mesh_info(mesh: &MeshConfig) -> String {
         .collect()
 }
 
-/// Every setting of the `mesh:` section as a `(name, value)` row, the configured
-/// `interfaces[i]` rows optional: `.mesh info` leaves them out while a node is on, since
-/// the node's own rows then list every interface under the same names with its state.
-pub fn mesh_settings_rows(mesh: &MeshConfig, with_interfaces: bool) -> Vec<(String, String)> {
+/// Every setting of the `mesh:` section as a `(name, value)` row.
+pub fn mesh_settings_rows(mesh: &MeshConfig) -> Vec<(String, String)> {
     let digest_prompt = if mesh.digest_prompt() == MESH_DIGEST_PROMPT {
         "default"
     } else {
@@ -700,11 +530,6 @@ pub fn mesh_settings_rows(mesh: &MeshConfig, with_interfaces: bool) -> Vec<(Stri
     row("about", super::format_option_value(&mesh.about));
     row("share_session_name", mesh.share_session_name.to_string());
     row("person_name", super::format_option_value(&mesh.person_name));
-    if with_interfaces {
-        for (i, interface) in mesh.interfaces.iter().enumerate() {
-            row(&format!("interfaces[{i}]"), interface.to_string());
-        }
-    }
     row("brief", mesh.brief.to_string());
     row("digest_prompt", digest_prompt.to_string());
     row("brief_model", super::format_option_value(&mesh.brief_model));
@@ -777,6 +602,8 @@ pub fn mesh_settings_rows(mesh: &MeshConfig, with_interfaces: bool) -> Vec<(Stri
         "fetch.inbox_dir",
         super::format_option_value(&mesh.fetch.inbox_dir.as_ref().map(|dir| dir.display())),
     );
+    row("rnsd.instance", mesh.rnsd.instance().to_string());
+    row("rnsd.port", super::format_option_value(&mesh.rnsd.port));
     let memory = &mesh.envoy_memory;
     row("envoy_memory.enabled", memory.enabled.to_string());
     row("envoy_memory.max_sessions", memory.max_sessions.to_string());
@@ -802,50 +629,10 @@ mod tests {
     use crate::testing::EnvVarGuard;
     use serial_test::serial;
 
-    fn interface_error(yaml: &str) -> String {
+    fn parse_error(yaml: &str) -> String {
         serde_yaml::from_str::<Config>(yaml)
             .unwrap_err()
             .to_string()
-    }
-
-    #[test]
-    fn each_interface_kind_prints_its_type_word() {
-        assert_eq!(
-            [
-                InterfaceKind::Lan,
-                InterfaceKind::Local,
-                InterfaceKind::Private,
-                InterfaceKind::Public,
-            ]
-            .map(InterfaceKind::as_str),
-            ["lan", "local", "private", "public"]
-        );
-    }
-
-    #[test]
-    fn each_mesh_interface_has_its_kind() {
-        let host = "relay.example.net".to_string();
-        assert_eq!(MeshInterface::Lan.kind(), InterfaceKind::Lan);
-        assert_eq!(
-            MeshInterface::Local {
-                port: Some(37428),
-                instance: Some("team".to_string()),
-            }
-            .kind(),
-            InterfaceKind::Local
-        );
-        assert_eq!(
-            MeshInterface::Private {
-                host: host.clone(),
-                port: 4242,
-            }
-            .kind(),
-            InterfaceKind::Private
-        );
-        assert_eq!(
-            MeshInterface::Public { host, port: 4242 }.kind(),
-            InterfaceKind::Public
-        );
     }
 
     #[test]
@@ -860,13 +647,8 @@ mod tests {
             "Coyote shares the session name by default, departing on purpose from the SCOPE spec's default of off; the config template, this key's doc and the wiki say so"
         );
         assert_eq!(mesh.person_name, None);
-        assert_eq!(
-            mesh.interfaces,
-            vec![MeshInterface::Local {
-                port: None,
-                instance: None
-            }]
-        );
+        assert_eq!(mesh.rnsd, MeshRnsd::default());
+        assert_eq!(mesh.rnsd.instance(), "default");
         assert_eq!(mesh.brief, MeshBrief::Auto);
         assert_eq!(mesh.digest_prompt, None);
         assert_eq!(mesh.brief_model, None);
@@ -1010,189 +792,20 @@ mod tests {
     }
 
     #[test]
-    fn mesh_interfaces_lists_exactly_what_was_configured() {
+    fn the_rnsd_instance_reads_trimmed_and_round_trips_through_serde() {
         let cfg: Config =
-            serde_yaml::from_str("mesh:\n  interfaces:\n    - {type: private, host: h, port: 1}\n")
-                .unwrap();
-        assert_eq!(
-            cfg.mesh.interfaces(),
-            &[MeshInterface::Private {
-                host: "h".into(),
-                port: 1
-            }]
-        );
-    }
-
-    #[test]
-    fn mesh_interface_lan_parses_without_host_or_port() {
-        let cfg: Config = serde_yaml::from_str("mesh:\n  interfaces:\n    - type: lan\n").unwrap();
-        assert_eq!(cfg.mesh.interfaces(), &[MeshInterface::Lan]);
-    }
-
-    #[test]
-    fn mesh_interface_local_parses_with_or_without_port_and_instance() {
-        let cfg: Config =
-            serde_yaml::from_str("mesh:\n  interfaces:\n    - type: local\n").unwrap();
-        assert_eq!(
-            cfg.mesh.interfaces(),
-            &[MeshInterface::Local {
-                port: None,
-                instance: None
-            }]
-        );
-        let cfg: Config = serde_yaml::from_str(
-            "mesh:\n  interfaces:\n    - type: local\n      port: 37429\n      instance: lab\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.mesh.interfaces(),
-            &[MeshInterface::Local {
-                port: Some(37429),
-                instance: Some("lab".into())
-            }]
-        );
-        let cfg: Config = serde_yaml::from_str(
-            "mesh:\n  interfaces:\n    - type: local\n      instance: '  lab '\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.mesh.interfaces(),
-            &[MeshInterface::Local {
-                port: None,
-                instance: Some("lab".into())
-            }],
-            "the instance is stored trimmed"
-        );
-    }
-
-    #[test]
-    fn mesh_interface_local_refuses_a_host_port_zero_and_a_blank_instance() {
-        let err =
-            interface_error("mesh:\n  interfaces:\n    - type: local\n      host: 127.0.0.1\n");
-        assert!(
-            err.contains(
-                "type 'local' takes no host; use port and instance to pick the local rnsd"
-            ),
-            "{err}"
-        );
-        let err = interface_error("mesh:\n  interfaces:\n    - type: local\n      port: 0\n");
-        assert!(err.contains("port 0 is out of range"), "{err}");
-        let err = interface_error("mesh:\n  interfaces:\n    - type: local\n      instance: ' '\n");
-        assert!(
-            err.contains("type 'local' requires a non-empty instance"),
-            "{err}"
-        );
-        let err = interface_error(
-            "mesh:\n  interfaces:\n    - type: private\n      host: h\n      port: 1\n      instance: lab\n",
-        );
-        assert!(err.contains("type 'private' takes no instance"), "{err}");
-    }
-
-    #[test]
-    fn mesh_interface_local_round_trips_through_serde_with_and_without_overrides() {
-        let mesh = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Local {
-                    port: None,
-                    instance: None,
-                },
-                MeshInterface::Local {
-                    port: Some(37429),
-                    instance: Some("lab".into()),
-                },
-            ],
-            ..Default::default()
-        };
-        let yaml = serde_yaml::to_string(&mesh).unwrap();
-        assert!(yaml.contains("type: local\n"), "{yaml}");
-        assert!(!yaml.contains("host"), "{yaml}");
+            serde_yaml::from_str("mesh: {rnsd: {instance: '  lab ', port: 37429}}\n").unwrap();
+        assert_eq!(cfg.mesh.rnsd.instance(), "lab");
+        assert_eq!(cfg.mesh.rnsd.port, Some(37429));
+        let yaml = serde_yaml::to_string(&cfg.mesh).unwrap();
         let parsed: MeshConfig = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(parsed, mesh);
-    }
-
-    /// The config row carries the same endpoint text as the node label.
-    #[test]
-    fn mesh_interface_local_displays_the_rnsd_endpoint() {
-        let shown = MeshInterface::Local {
-            port: None,
-            instance: None,
-        }
-        .to_string();
-        assert_eq!(
-            shown,
-            format!("local rnsd at {}", LocalEndpoint::of(None, None))
-        );
-        assert!(
-            shown == "local rnsd at @rns/default" || shown == "local rnsd at 127.0.0.1:37428",
-            "{shown}"
-        );
-        assert_eq!(
-            MeshInterface::Local {
-                port: Some(37429),
-                instance: Some("lab".into()),
-            }
-            .to_string(),
-            format!(
-                "local rnsd at {}",
-                LocalEndpoint::of(Some(37429), Some("lab"))
-            )
-        );
-    }
-
-    #[test]
-    fn mesh_interface_public_parses_with_host_and_port() {
-        let cfg: Config = serde_yaml::from_str(
-            "mesh:\n  interfaces:\n    - type: public\n      host: node.example.com\n      port: 4242\n",
-        )
-        .unwrap();
-        assert_eq!(
-            cfg.mesh.interfaces(),
-            &[MeshInterface::Public {
-                host: "node.example.com".into(),
-                port: 4242
-            }]
-        );
-    }
-
-    #[test]
-    fn mesh_interface_round_trips_through_serde() {
-        let mesh = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Lan,
-                MeshInterface::Private {
-                    host: "relay.example.com".into(),
-                    port: 4242,
-                },
-            ],
-            ..Default::default()
-        };
-        let yaml = serde_yaml::to_string(&mesh).unwrap();
-        let parsed: MeshConfig = serde_yaml::from_str(&yaml).unwrap();
-        assert_eq!(parsed, mesh);
-    }
-
-    #[test]
-    fn mesh_interface_rejects_removed_auto_type() {
-        let err = interface_error("mesh:\n  interfaces:\n    - type: auto\n");
-        assert!(
-            err.contains("type 'auto' was removed and is no longer valid"),
-            "{err}"
-        );
-        assert!(err.contains("use 'lan' for link-local discovery"), "{err}");
-    }
-
-    #[test]
-    fn disabled_block_with_bad_interface_is_refused_at_parse() {
-        let err = interface_error(
-            "mesh:\n  enabled: false\n  interfaces:\n    - type: private\n      host: relay.example.com\n      port: 0\n",
-        );
-        assert!(err.contains("port 0 is out of range"), "{err}");
+        assert_eq!(parsed, cfg.mesh);
     }
 
     #[test]
     fn disabled_block_with_out_of_range_rate_limit_parses_and_validates() {
         let cfg: Config = serde_yaml::from_str(
-            "mesh:\n  enabled: false\n  interfaces: []\n  request_timeout_secs: 1\n  knock_retention_hours: 0\n",
+            "mesh:\n  enabled: false\n  rnsd: {port: 0}\n  request_timeout_secs: 1\n  knock_retention_hours: 0\n",
         )
         .unwrap();
         assert!(!cfg.mesh.enabled);
@@ -1201,94 +814,12 @@ mod tests {
     }
 
     #[test]
-    fn mesh_interface_rejects_unknown_type() {
-        let err = interface_error("mesh:\n  interfaces:\n    - type: bluetooth\n");
-        assert!(
-            err.contains("unknown type 'bluetooth'; valid values are lan, local, private, public"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn mesh_interface_private_requires_host_and_port() {
-        let err = interface_error("mesh:\n  interfaces:\n    - type: private\n      host: h\n");
-        assert!(
-            err.contains("type 'private' requires both host and port"),
-            "{err}"
-        );
-
-        let err = interface_error("mesh:\n  interfaces:\n    - type: public\n      port: 4242\n");
-        assert!(
-            err.contains("type 'public' requires both host and port"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn mesh_interface_lan_rejects_host_or_port() {
-        let err = interface_error("mesh:\n  interfaces:\n    - type: lan\n      host: h\n");
-        assert!(err.contains("type 'lan' takes no host or port"), "{err}");
-
-        let err = interface_error("mesh:\n  interfaces:\n    - type: lan\n      port: 4242\n");
-        assert!(err.contains("type 'lan' takes no host or port"), "{err}");
-    }
-
-    #[test]
-    fn mesh_interface_rejects_port_zero() {
-        let err = interface_error(
-            "mesh:\n  interfaces:\n    - type: private\n      host: h\n      port: 0\n",
-        );
-        assert!(err.contains("port 0 is out of range; use 1-65535"), "{err}");
-    }
-
-    #[test]
-    fn mesh_interface_rejects_empty_host() {
-        let err = interface_error(
-            "mesh:\n  interfaces:\n    - type: private\n      host: \"\"\n      port: 4242\n",
-        );
-        assert!(
-            err.contains("type 'private' requires a non-empty host"),
-            "{err}"
-        );
-
-        let err = interface_error(
-            "mesh:\n  interfaces:\n    - type: public\n      host: \"   \"\n      port: 4242\n",
-        );
-        assert!(
-            err.contains("type 'public' requires a non-empty host"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn mesh_interface_error_carries_the_path_once() {
-        let err = Config::load_from_str("mesh:\n  interfaces:\n    - type: auto\n").unwrap_err();
-        let err = format!("{err:#}");
-        assert_eq!(err.matches("mesh.interfaces").count(), 1, "{err}");
-    }
-
-    #[test]
-    fn mesh_interface_bare_string_error_shows_the_expected_shape() {
-        let err = interface_error("mesh:\n  interfaces:\n    - lan\n");
-        assert!(err.contains("{type: lan}"), "{err}");
-        assert!(!err.contains("RawMeshInterface"), "{err}");
-    }
-
-    #[test]
-    fn mesh_interface_rejects_unknown_field() {
-        let err = interface_error(
-            "mesh:\n  interfaces:\n    - type: private\n      hots: h\n      port: 4242\n",
-        );
-        assert!(err.contains("hots"), "{err}");
-    }
-
-    #[test]
     fn mesh_brief_parses_lowercase_and_displays_lowercase() {
         let cfg: Config = serde_yaml::from_str("mesh:\n  brief: manual\n").unwrap();
         assert_eq!(cfg.mesh.brief, MeshBrief::Manual);
         assert_eq!(MeshBrief::Manual.to_string(), "manual");
         assert_eq!(MeshBrief::Off.to_string(), "off");
-        let err = interface_error("mesh:\n  brief: sometimes\n");
+        let err = parse_error("mesh:\n  brief: sometimes\n");
         for allowed in ["auto", "manual", "off"] {
             assert!(err.contains(allowed), "{err}");
         }
@@ -1340,68 +871,14 @@ mod tests {
     fn validate_ignores_structural_problems_when_disabled() {
         let mesh = MeshConfig {
             enabled: false,
-            interfaces: vec![],
+            rnsd: MeshRnsd {
+                instance: Some(" ".into()),
+                port: Some(0),
+            },
             request_timeout_secs: Some(1),
             ..Default::default()
         };
         mesh.validate(false).unwrap();
-    }
-
-    #[test]
-    fn validate_rejects_empty_interfaces_when_enabled() {
-        let mesh = MeshConfig {
-            enabled: true,
-            interfaces: vec![],
-            ..Default::default()
-        };
-        let err = mesh.validate(true).unwrap_err().to_string();
-        assert!(err.contains("mesh.interfaces is empty"), "{err}");
-        assert!(err.contains("{type: local}"), "{err}");
-    }
-
-    #[test]
-    fn validate_rejects_duplicate_lan_interfaces() {
-        let mesh = MeshConfig {
-            enabled: true,
-            interfaces: vec![MeshInterface::Lan, MeshInterface::Lan],
-            ..Default::default()
-        };
-        let err = mesh.validate(true).unwrap_err().to_string();
-        assert!(
-            err.contains("mesh.interfaces lists lan more than once"),
-            "{err}"
-        );
-        assert!(
-            err.contains("only one lan interface can be bound per process"),
-            "{err}"
-        );
-    }
-
-    #[test]
-    fn validate_rejects_duplicate_local_interfaces() {
-        let mesh = MeshConfig {
-            enabled: true,
-            interfaces: vec![
-                MeshInterface::Local {
-                    port: None,
-                    instance: None,
-                },
-                MeshInterface::Local {
-                    port: Some(37429),
-                    instance: Some("lab".into()),
-                },
-            ],
-            ..Default::default()
-        };
-        let err = mesh.validate(true).unwrap_err().to_string();
-        assert!(
-            err.contains("mesh.interfaces lists local more than once"),
-            "{err}"
-        );
-        assert!(
-            err.contains("only one shared-instance client can be attached per process"),
-            "{err}"
-        );
     }
 
     #[test]
@@ -1676,7 +1153,7 @@ mod tests {
     #[test]
     fn configured_propagation_nodes_are_hex_hashes_read_in_lower_case_and_others_refused() {
         assert!(MeshConfig::default().propagation_nodes.is_empty());
-        let enabled = "mesh:\n  enabled: true\n  interfaces:\n    - {type: private, host: relay, port: 4242}\n";
+        let enabled = "mesh:\n  enabled: true\n  rnsd: {port: 4242}\n";
         let upper = "9AF2FD91".repeat(4);
         let pinned: Config = serde_yaml::from_str(&format!(
             "{enabled}  propagation_nodes: [{upper}, '{}']\n",
@@ -1721,7 +1198,7 @@ mod tests {
     /// naming the key rather than silently clamped.
     #[test]
     fn propagation_sync_interval_zero_is_manual_and_valid_while_negatives_fail_to_parse() {
-        let enabled = "mesh:\n  enabled: true\n  interfaces:\n    - {type: private, host: relay, port: 4242}\n";
+        let enabled = "mesh:\n  enabled: true\n  rnsd: {port: 4242}\n";
         let manual: Config =
             serde_yaml::from_str(&format!("{enabled}  propagation_sync_interval_secs: 0\n"))
                 .unwrap();
@@ -2323,34 +1800,12 @@ mod tests {
     }
 
     #[test]
-    fn render_mesh_info_distinguishes_private_and_public_interfaces() {
+    fn render_mesh_info_lists_every_setting_in_order() {
         let mesh = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Private {
-                    host: "relay.example.com".into(),
-                    port: 4242,
-                },
-                MeshInterface::Public {
-                    host: "node.example.com".into(),
-                    port: 4242,
-                },
-            ],
             brief: MeshBrief::Manual,
             ..Default::default()
         };
         let info = render_mesh_info(&mesh);
-        assert!(
-            info.contains(
-                "  interfaces[0]                         private relay.example.com:4242\n"
-            ),
-            "{info}"
-        );
-        assert!(
-            info.contains(
-                "  interfaces[1]                         public node.example.com:4242 (world-visible)\n"
-            ),
-            "{info}"
-        );
         assert!(
             info.contains("  enabled                               false\n"),
             "{info}"
@@ -2387,6 +1842,8 @@ mod tests {
             info.ends_with(concat!(
                 "  fetch.max_bytes                       4194304\n",
                 "  fetch.inbox_dir                       null\n",
+                "  rnsd.instance                         default\n",
+                "  rnsd.port                             null\n",
                 "  envoy_memory.enabled                  true\n",
                 "  envoy_memory.max_sessions             256\n",
                 "  envoy_memory.max_per_identity         16\n",
@@ -2403,11 +1860,8 @@ mod tests {
     /// longest key leaves two spaces after, so the longest key's row lines up too.
     #[test]
     fn render_mesh_info_starts_every_value_in_the_same_column() {
-        let mesh = MeshConfig {
-            interfaces: vec![MeshInterface::Lan],
-            ..Default::default()
-        };
-        let longest = mesh_settings_rows(&mesh, true)
+        let mesh = MeshConfig::default();
+        let longest = mesh_settings_rows(&mesh)
             .iter()
             .map(|(name, _)| name.len())
             .max()
@@ -2422,32 +1876,6 @@ mod tests {
                     .unwrap_or_else(|| panic!("no value on {line:?}"));
             assert_eq!(value_at, 2 + longest + 2, "{line:?} in\n{info}");
         }
-    }
-
-    #[test]
-    fn mesh_settings_rows_without_interfaces_drops_only_the_interface_rows() {
-        let mesh = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Lan,
-                MeshInterface::Private {
-                    host: "relay.example.com".into(),
-                    port: 4242,
-                },
-                MeshInterface::Public {
-                    host: "node.example.com".into(),
-                    port: 4242,
-                },
-            ],
-            ..Default::default()
-        };
-        let with_interfaces = mesh_settings_rows(&mesh, true);
-        let without: Vec<(String, String)> = with_interfaces
-            .iter()
-            .filter(|(name, _)| !name.starts_with("interfaces["))
-            .cloned()
-            .collect();
-        assert_eq!(with_interfaces.len(), without.len() + 3);
-        assert_eq!(mesh_settings_rows(&mesh, false), without);
     }
 
     #[test]

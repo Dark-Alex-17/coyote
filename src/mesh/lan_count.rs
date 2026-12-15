@@ -8,8 +8,6 @@
 use crate::mesh::redact_hashes;
 use async_trait::async_trait;
 use log::debug;
-use rns_transport::hash::AddressHash;
-use rns_transport::transport::Transport;
 use rns_transport::transport::shared_instance_rpc::{self, RpcEndpoint, RpcError, RpcKey};
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -112,25 +110,10 @@ pub(crate) fn known_host_total(readings: &[LanReading]) -> Option<u64> {
         .reduce(u64::saturating_add)
 }
 
-/// Each LAN interface's reading: every in-process `lan` host channel in `lan_hosts`,
-/// then the local rnsd's AutoInterfaces when `rnsd` is set and runs any. A stopped
-/// transport reads nothing for its channels, since a stopped discovery leaves its last
-/// count behind. `relay_online` is the rnsd's, false without one.
-pub(crate) async fn lan_readings(
-    transport: Option<&Transport>,
-    lan_hosts: &[AddressHash],
-    rnsd: Option<&RnsdLanReader>,
-    effort: ReadEffort,
-) -> LanReadings {
+/// Each LAN interface's reading: the local rnsd's AutoInterfaces when `rnsd` is set and
+/// runs any. `relay_online` is the rnsd's, false without one.
+pub(crate) async fn lan_readings(rnsd: Option<&RnsdLanReader>, effort: ReadEffort) -> LanReadings {
     let mut readings = Vec::new();
-    if let Some(transport) = transport {
-        for host in lan_hosts {
-            readings.push(match transport.interface_peer_count(host).await {
-                Some(hosts) => LanReading::Count(hosts),
-                None => LanReading::Unknown,
-            });
-        }
-    }
     let mut relay_online = false;
     if let Some(reader) = rnsd {
         let rnsd = match effort {
@@ -844,7 +827,7 @@ mod tests {
                 relay_online: false,
             }
         );
-        let readings = lan_readings(None, &[], Some(&*reader), ReadEffort::Patient).await;
+        let readings = lan_readings(Some(&*reader), ReadEffort::Patient).await;
         assert_eq!(
             readings,
             LanReadings {
@@ -864,7 +847,7 @@ mod tests {
         let reader = reader_at(&dir.path, source);
         assert_eq!(reader.reading_seen(), None, "nothing read yet");
 
-        let readings = lan_readings(None, &[], Some(&reader), ReadEffort::Patient).await;
+        let readings = lan_readings(Some(&reader), ReadEffort::Patient).await;
         assert!(!readings.relay_online);
         assert_eq!(readings.readings, [LanReading::Count(0)]);
         assert!(!reader.reading_seen().is_some_and(|seen| seen.relay_online));
@@ -873,7 +856,7 @@ mod tests {
             "an AutoInterface was read"
         );
 
-        let readings = lan_readings(None, &[], Some(&reader), ReadEffort::Patient).await;
+        let readings = lan_readings(Some(&reader), ReadEffort::Patient).await;
         assert_eq!(readings.readings, [LanReading::Count(1)]);
         assert!(readings.relay_online);
         assert!(reader.reading_seen().is_some_and(|seen| seen.relay_online));
@@ -887,7 +870,7 @@ mod tests {
             let dir = keyed_dir("lan-count-tick-quiet");
             let source = Scripted::new([Ok(vec![auto(0), tcp_client(relay_online)])]);
             let reader = reader_at(&dir.path, source);
-            lan_readings(None, &[], Some(&reader), ReadEffort::Quick).await;
+            lan_readings(Some(&reader), ReadEffort::Quick).await;
             assert_eq!(
                 reader.reading_seen().is_some_and(|seen| seen.relay_online),
                 relay_online

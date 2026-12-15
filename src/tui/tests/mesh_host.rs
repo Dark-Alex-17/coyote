@@ -316,14 +316,14 @@ fn a_refused_autostart_without_a_session_holds_the_note_back() {
 fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
     run_async(async {
         let mut ctx = mesh_enabled_ctx();
-        ctx.update_app_config(|config| config.mesh.interfaces.clear());
+        ctx.update_app_config(|config| config.mesh.rnsd.port = Some(0));
 
         let (mesh, returned, notices) = autostart_on(ctx).await;
 
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].0, NoticeKind::ToolWarning);
         assert!(
-            notices[0].1.contains("mesh.interfaces is empty"),
+            notices[0].1.contains("mesh.rnsd.port 0 is out of range"),
             "{notices:?}"
         );
         assert!(returned.app.mesh.get().is_none());

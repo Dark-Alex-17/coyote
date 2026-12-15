@@ -11911,17 +11911,11 @@ mod tests {
             mesh.starts_with("  enabled                               false\n"),
             "{mesh}"
         );
-        let default_interface = if cfg!(any(target_os = "linux", target_os = "android")) {
-            "local rnsd at @rns/default"
-        } else {
-            "local rnsd at 127.0.0.1:37428"
-        };
         assert!(
-            mesh.contains(&format!(
-                "  interfaces[0]                         {default_interface}\n"
-            )),
+            mesh.contains("  rnsd.instance                         default\n"),
             "{mesh}"
         );
+        assert!(!mesh.contains("interfaces["), "{mesh}");
     }
 
     /// The split estimates each part on its own while the prompt joins them
@@ -28633,7 +28627,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn save_session_under_a_new_name_files_the_mesh_row_under_it() {
-        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, private_config};
+        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, rnsd_config};
         use crate::mesh::{MeshRuntime, NodeOptions};
 
         let sessions = TempDir::new("rc-save-session-sessions");
@@ -28643,7 +28637,7 @@ mod tests {
         let mut started_for = Session::default();
         started_for.set_name("orig".to_string());
         let node = MeshRuntime::start(
-            &private_config(addr.port()),
+            &rnsd_config(addr.port()),
             true,
             &mut started_for,
             mesh_paths(&tmp),

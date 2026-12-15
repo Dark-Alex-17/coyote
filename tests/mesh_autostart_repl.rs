@@ -4,13 +4,11 @@
 //! or `.agent <name> <session>` unless `.mesh off` was typed in this run;
 //! `.exit session` and `.exit agent` with a session held leave the mesh; a
 //! failed `.mesh on` precondition prints that refusal and leaves the mesh off
-//! with a usable prompt; `mesh.enabled: false` never
-//! mentions joining; an interface that connects after the first prompt prints
-//! its idle line and leaves the prompt intact. The one-shot side (`--macro`
-//! never autostarts) lives in `macro_bracketing.rs`.
+//! with a usable prompt; `mesh.enabled: false` never mentions joining. The
+//! one-shot side (`--macro` never autostarts) lives in `macro_bracketing.rs`.
 //!
 //! Drives the real `coyote` binary through a pty like `envoy_repl.rs`, against
-//! a private-relay interface pointing at a loopback listener this test owns
+//! a `mesh.rnsd.port` pointing at a loopback listener this test owns
 //! (accepted and held silent), so nothing leaves the machine and no fixed
 //! port is taken. Every wait is an `expect` bounded by `EXPECT_TIMEOUT`.
 //!
@@ -42,7 +40,7 @@ use support::bin::{DryRunConfig, coyote_command};
 use support::pty::{
     CURSOR_POSITION_QUERY, CURSOR_POSITION_QUERY_BYTES, EXPECT_TIMEOUT, Probe, TERMINAL_COLUMNS,
     Target, answer_cursor_queries, cursor_position_reply, fresh_dir, row_of, spawn_repl,
-    spawn_repl_with_columns, strip_escapes, utf8_text, wait_for, wait_for_match, wait_for_row,
+    spawn_repl_with_columns, strip_escapes, utf8_text, wait_for, wait_for_match,
 };
 
 const DIR_PREFIX: &str = "coyote-mesh-autostart";
@@ -102,7 +100,7 @@ fn is_joined_line(line: &str, session: &str) -> bool {
 const JOINED_PROBE_PATTERN: &str = r"Joined the mesh as you / probe \([0-9a-f]{8}\); \.mesh help shows the commands and what they mean\.";
 
 /// A loopback TCP listener that accepts every connection and holds it open,
-/// silently, so a `private` interface has something to connect to.
+/// silently, so the node's `mesh.rnsd.port` join has something to connect to.
 struct SilentRelay {
     port: u16,
 }
@@ -129,40 +127,8 @@ fn hold_connections(listener: TcpListener) {
     });
 }
 
-/// A loopback port that is bound but not listening, so every connection
-/// attempt is refused at once and the node keeps retrying it; `open` turns it
-/// into the same silent sink as `SilentRelay`.
-struct HeldPort {
-    port: u16,
-    socket: Option<TcpSocket>,
-}
-
-impl HeldPort {
-    fn hold() -> Self {
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let port = socket.local_addr().unwrap().port();
-        Self {
-            port,
-            socket: Some(socket),
-        }
-    }
-
-    /// `TcpSocket::listen` registers the listener with a reactor, so it runs
-    /// on a throwaway runtime; the std listener it hands back needs none.
-    fn open(&mut self) {
-        let socket = self.socket.take().expect("a held port opens once");
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let listener = runtime
-            .block_on(async { socket.listen(16).unwrap().into_std() })
-            .unwrap();
-        listener.set_nonblocking(false).unwrap();
-        hold_connections(listener);
-    }
-}
-
 impl Probe {
-    fn new(label: &str, mesh_enabled: bool, relay_ports: &[u16]) -> Self {
+    fn new(label: &str, mesh_enabled: bool, rnsd_port: u16) -> Self {
         let probe = Self::fresh(DIR_PREFIX, label);
         let config_dir = &probe.config_dir;
         // The identity is written before the marker, so it is on disk once the marker is.
@@ -172,10 +138,6 @@ impl Probe {
             marker_command("MESH_STARTED", config_dir)
         );
         let stopped = marker_command("MESH_STOPPED", config_dir);
-        let interfaces: String = relay_ports
-            .iter()
-            .map(|port| format!("    - {{type: private, host: 127.0.0.1, port: {port}}}\n"))
-            .collect();
         DryRunConfig::default()
             .vault_password_file(&probe.vault_pass())
             .setting("function_calling_support: true")
@@ -191,8 +153,7 @@ impl Probe {
                  mesh:\n\
                  \x20 enabled: {mesh_enabled}\n\
                  \x20 announce: false\n\
-                 \x20 interfaces:\n\
-                 {interfaces}"
+                 \x20 rnsd: {{port: {rnsd_port}}}\n"
             ))
             .write(config_dir);
         probe
@@ -232,20 +193,6 @@ impl Probe {
             text.replace("  announce: false\n", "  announce: true\n"),
         )
         .unwrap();
-        self
-    }
-
-    /// Puts one `local` entry at the head of the fixture's `interfaces:` list, spelled
-    /// with both overrides the way an operator who wrote the whole entry would: `port`
-    /// is the loopback TCP endpoint where rnsd has no abstract socket, `instance` the
-    /// socket's name where it has one.
-    fn with_local_interface(self, port: u16, instance: &str) -> Self {
-        let path = self.config_dir.join("config.yaml");
-        let text = fs::read_to_string(&path).unwrap();
-        assert!(text.contains("  interfaces:\n"), "{text}");
-        let entry =
-            format!("  interfaces:\n    - {{type: local, port: {port}, instance: {instance}}}\n");
-        fs::write(&path, text.replacen("  interfaces:\n", &entry, 1)).unwrap();
         self
     }
 
@@ -394,7 +341,7 @@ fn a_read_holding_the_needle_on_two_rows_keeps_the_rows_between_the_matches() {
 #[test]
 fn repl_with_mesh_enabled_joins_before_the_first_prompt_without_asking() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("joins", true, &[relay.port]);
+    let probe = Probe::new("joins", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -555,7 +502,7 @@ fn renamed_verbs_answer_at_a_cold_prompt_and_the_retired_spellings_are_refused()
     }
 
     let relay = SilentRelay::start();
-    let probe = Probe::new("renamed-verbs", false, &[relay.port]);
+    let probe = Probe::new("renamed-verbs", false, relay.port);
     let mut session = spawn_repl(probe.command());
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
     assert!(!startup.contains("joining the mesh"), "{startup:?}");
@@ -663,7 +610,7 @@ fn the_inbox_reads_and_clears_at_a_cold_prompt_and_the_help_says_where_replies_l
         "Usage: .mesh messaging inbox [clear [--yes] | --purge-files [--yes|--dry-run]]";
 
     let relay = SilentRelay::start();
-    let probe = Probe::new("inbox-cold", false, &[relay.port]);
+    let probe = Probe::new("inbox-cold", false, relay.port);
     let mut session = spawn_repl(probe.command());
     wait_for(&mut session, BARE_PROMPT);
 
@@ -730,7 +677,7 @@ fn the_inbox_reads_and_clears_at_a_cold_prompt_and_the_help_says_where_replies_l
 #[test]
 fn repl_with_mesh_enabled_but_no_session_prints_the_mesh_on_refusal_and_stays_off() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("no-session", true, &[relay.port]);
+    let probe = Probe::new("no-session", true, relay.port);
     let mut session = spawn_repl(probe.command());
 
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
@@ -768,7 +715,7 @@ fn repl_with_mesh_enabled_but_no_session_prints_the_mesh_on_refusal_and_stays_of
 #[test]
 fn repl_with_mesh_disabled_never_mentions_joining() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("disabled", false, &[relay.port]);
+    let probe = Probe::new("disabled", false, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -816,7 +763,7 @@ fn repl_under_slash_dispatches_slash_mesh_and_sends_dot_mesh_to_chat() {
         text
     }
     let relay = SilentRelay::start();
-    let probe = Probe::new("slash-prefix", false, &[relay.port]).with_command_prefix("slash");
+    let probe = Probe::new("slash-prefix", false, relay.port).with_command_prefix("slash");
     let mut session = spawn_repl(probe.command());
 
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
@@ -904,7 +851,7 @@ fn repl_under_slash_dispatches_slash_mesh_and_sends_dot_mesh_to_chat() {
 #[test]
 fn entering_a_session_joins_and_mesh_off_holds_until_mesh_on_while_exit_session_leaves() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("enter-session", true, &[relay.port]);
+    let probe = Probe::new("enter-session", true, relay.port);
     let mut session = spawn_repl(probe.command());
     let prompt_a = session_prompt("a");
     let prompt_b = session_prompt("b");
@@ -1034,7 +981,7 @@ fn entering_a_session_joins_and_mesh_off_holds_until_mesh_on_while_exit_session_
 #[test]
 fn entering_a_session_with_mesh_disabled_never_joins() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("enter-disabled", false, &[relay.port]);
+    let probe = Probe::new("enter-disabled", false, relay.port);
     let mut session = spawn_repl(probe.command());
     let prompt_a = session_prompt("a");
 
@@ -1070,7 +1017,7 @@ fn entering_a_session_with_mesh_disabled_never_joins() {
 #[test]
 fn entering_an_agent_session_joins_and_leaving_it_by_any_path_leaves_the_mesh() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("agent-session", true, &[relay.port]).with_agent("plain");
+    let probe = Probe::new("agent-session", true, relay.port).with_agent("plain");
     let mut session = spawn_repl(probe.command());
     let prompt_plain_a = agent_session_prompt("plain", "a");
     let prompt_b = session_prompt("b");
@@ -1285,7 +1232,7 @@ fn with_display_name(probe: Probe, name: &str) -> Probe {
 fn an_agent_session_announces_the_name_with_the_agent_label_on_the_wire() {
     let relay = CapturingRelay::start();
     let probe = with_display_name(
-        Probe::new("agent-label", true, &[relay.port])
+        Probe::new("agent-label", true, relay.port)
             .with_announce()
             .with_agent("pr-reviewer")
             .with_agent("triage"),
@@ -1348,165 +1295,6 @@ fn an_agent_session_announces_the_name_with_the_agent_label_on_the_wire() {
     );
 }
 
-/// Connect-later: the node comes up with its first interface connected and its
-/// second refused (bound, not listening), warns about the second on startup,
-/// and once that port starts listening the idle line it pushes reaches the
-/// prompt printer, which repaints the prompt identically under it.
-#[test]
-fn an_interface_that_connects_later_prints_its_idle_line_and_leaves_the_prompt_intact() {
-    let sink = SilentRelay::start();
-    let mut held = HeldPort::hold();
-    let probe = Probe::new("connect-later", true, &[sink.port, held.port]);
-    let mut command = probe.command();
-    command.args(["--session", "probe"]);
-    let mut session = spawn_repl(command);
-
-    let (before, matched) = wait_for_match(&mut session, SESSION_PROMPT);
-    let startup = strip_escapes(&before);
-    assert!(startup.contains(MESH_ON_SUMMARY), "{startup:?}");
-    let warning = format!("WARNING: private 127.0.0.1:{} is unreachable (", held.port);
-    assert!(
-        startup.contains(&warning),
-        "the pending interface is warned about at startup: {startup:?}"
-    );
-    probe.wait_for_marker("MESH_STARTED");
-    let first_prompt = row_of(&before, &matched);
-    assert!(
-        first_prompt.contains("dry-model)probe)"),
-        "{first_prompt:?}"
-    );
-
-    held.open();
-
-    wait_for(
-        &mut session,
-        &format!(
-            r"\[mesh\](\x1b\[[0-9;]*m)+ private 127\.0\.0\.1:{} connected",
-            held.port
-        ),
-    );
-    let second_prompt = wait_for_row(&mut session, SESSION_PROMPT);
-    assert!(!second_prompt.contains("[mesh]"), "{second_prompt:?}");
-    assert_eq!(
-        second_prompt, first_prompt,
-        "the prompt repainted under the idle line must be byte-identical once escapes are stripped"
-    );
-
-    let peers = command_prints(
-        &mut session,
-        ".mesh people list",
-        NO_PEERS_PATTERN,
-        SESSION_PROMPT,
-    );
-    assert!(!peers.contains(MESH_OFF), "{peers:?}");
-
-    let status = exit_clean(&mut session);
-    probe.wait_for_marker("MESH_STOPPED");
-    let started = probe.marker_count("MESH_STARTED");
-    let stopped = probe.marker_count("MESH_STOPPED");
-
-    assert!(
-        matches!(status, WaitStatus::Exited(_, 0)),
-        ".exit: expected a clean exit, got {status:?}"
-    );
-    assert_eq!(started, 1, "exactly one join at startup");
-    assert_eq!(stopped, 1, "exactly one stop at exit");
-}
-
-/// The connect-later idle line at a real cold start, read raw: on a colour terminal
-/// the `[mesh]` prefix arrives wrapped in the tool-call name style resolved from the
-/// theme (bold plus a truecolor foreground, not the hard-coded fallback palette index),
-/// the reset lands right after the closing bracket and the body is plain; under
-/// `NO_COLOR` the same row reaches the editor as today's bare bytes.
-#[test]
-fn the_idle_line_prefix_is_theme_painted_at_a_tty_and_bare_under_no_color() {
-    let sink = SilentRelay::start();
-    let mut held = HeldPort::hold();
-    let probe = Probe::new("connect-later-paint", true, &[sink.port, held.port]);
-    let mut command = probe.command();
-    command.args(["--session", "probe"]);
-    let mut session = spawn_repl(command);
-    wait_for(&mut session, SESSION_PROMPT);
-    probe.wait_for_marker("MESH_STARTED");
-    held.open();
-
-    let (before, matched) = wait_for_match(
-        &mut session,
-        &format!(
-            r"(\x1b\[[0-9;]*m)*\[mesh\](\x1b\[[0-9;]*m)* private 127\.0\.0\.1:{} connected",
-            held.port
-        ),
-    );
-    let raw = String::from_utf8_lossy(&matched).into_owned();
-    let row = raw.lines().next().unwrap_or_default().to_string();
-    let (opening, rest) = row
-        .split_once("[mesh]")
-        .unwrap_or_else(|| panic!("no prefix on the row: {row:?}"));
-    assert!(
-        opening.starts_with("\x1b[1;38;2;") && opening.ends_with('m'),
-        "the prefix opens with bold plus the theme's truecolor foreground: {row:?}"
-    );
-    assert!(
-        !opening.contains("38;5;73"),
-        "the fallback palette colour means the theme was not consulted: {row:?}"
-    );
-    assert!(
-        !opening.contains("\x1b[2") && !opening.contains(";2m"),
-        "the prefix is not dimmed: {row:?}"
-    );
-    let body = rest
-        .strip_prefix("\x1b[0m")
-        .unwrap_or_else(|| panic!("the reset follows the closing bracket: {row:?}"));
-    assert_eq!(
-        body.trim_end_matches('\r'),
-        format!(" private 127.0.0.1:{} connected", held.port),
-        "the body after the prefix is plain text"
-    );
-    let tail = String::from_utf8_lossy(&before[before.len().saturating_sub(64)..]).into_owned();
-    assert!(
-        !tail.contains("[mesh]"),
-        "the painted prefix is the first copy of the row: {tail:?}"
-    );
-    let status = exit_clean(&mut session);
-    probe.wait_for_marker("MESH_STOPPED");
-    assert!(
-        matches!(status, WaitStatus::Exited(_, 0)),
-        ".exit: expected a clean exit, got {status:?}"
-    );
-    drop(held);
-
-    let sink = SilentRelay::start();
-    let mut held = HeldPort::hold();
-    let probe = Probe::new("connect-later-plain", true, &[sink.port, held.port]);
-    let mut command = probe.command();
-    command.args(["--session", "probe"]).env("NO_COLOR", "1");
-    let mut session = spawn_repl(command);
-    wait_for(&mut session, SESSION_PROMPT);
-    probe.wait_for_marker("MESH_STARTED");
-    held.open();
-
-    let (before, matched) = wait_for_match(
-        &mut session,
-        &format!(r"\[mesh\] private 127\.0\.0\.1:{} connected", held.port),
-    );
-    assert!(
-        !matched.contains(&0x1b),
-        "no escape inside the plain row: {:?}",
-        String::from_utf8_lossy(&matched)
-    );
-    let lead = String::from_utf8_lossy(&before[before.len().saturating_sub(24)..]).into_owned();
-    assert!(
-        !lead.contains("38;"),
-        "no colour opens the plain prefix: {lead:?}"
-    );
-    let status = exit_clean(&mut session);
-    probe.wait_for_marker("MESH_STOPPED");
-    assert!(
-        matches!(status, WaitStatus::Exited(_, 0)),
-        ".exit: expected a clean exit, got {status:?}"
-    );
-}
-
 /// The hashes under one section of `<config_dir>/mesh/trust.yaml`, as the node wrote
 /// it; a missing file is an empty list, the shape a cold node starts from.
 fn trust_file_keys(config_dir: &Path, section: &str) -> Vec<String> {
@@ -1558,7 +1346,7 @@ fn trust_verb(session: &mut Target, line: &str, expected: &str) -> String {
 #[test]
 fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-verbs", true, &[relay.port]);
+    let probe = Probe::new("trust-verbs", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -1884,7 +1672,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
 #[test]
 fn dismiss_and_refuse_of_an_expired_unswept_row_announce_it_once_then_refuse_at_a_cold_prompt() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("dismiss-expired-cold", true, &[relay.port]);
+    let probe = Probe::new("dismiss-expired-cold", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -2093,7 +1881,7 @@ fn mesh_cache_dir_and_instance_id(temp_root: &Path) -> (PathBuf, String) {
 #[test]
 fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("answer-prompt", true, &[relay.port]);
+    let probe = Probe::new("answer-prompt", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -2253,7 +2041,7 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
 #[test]
 fn question_blocks_are_bare_under_no_color_and_enter_or_ctrl_c_sends_nothing() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("answer-prompt-plain", true, &[relay.port]);
+    let probe = Probe::new("answer-prompt-plain", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]).env("NO_COLOR", "1");
     let mut session = spawn_repl(command);
@@ -2404,7 +2192,7 @@ fn question_blocks_are_bare_under_no_color_and_enter_or_ctrl_c_sends_nothing() {
 fn answer_with_text_on_the_line_shows_the_block_then_sends_and_the_mesh_off_gate_precedes_the_prompt()
  {
     let relay = SilentRelay::start();
-    let probe = Probe::new("answer-on-line", true, &[relay.port]);
+    let probe = Probe::new("answer-on-line", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -2744,9 +2532,8 @@ fn info_mesh_rows(info: &str) -> Vec<(String, String)> {
 /// Cold start with a node on and nobody heard: the listings `.mesh` draws as tables and
 /// the lines it keeps plain, through the real binary and a pty. The bare `.mesh config show` is
 /// ONE `key` / `value` table that holds every `mesh:` row `.info` prints (same names, same
-/// order, minus the `interfaces[i]` settings rows a running node replaces with its own),
-/// then `reach`, then the node facts from `identity` to the `propagation_nodes` rows, with
-/// the one `interfaces[0]` row carrying the relay's label and `connected`; `.info` itself
+/// order), then `reach`, then the node facts from `identity` to the `propagation_nodes`
+/// rows, with the one `interfaces[0]` row carrying the rnsd label and `connected`; `.info` itself
 /// keeps its padded `mesh:` rows. `.mesh people list` and `.mesh access requests` with
 /// nothing heard are plain sentences, not empty tables. `.mesh files list` prints its
 /// heading, then a `kind` / `pattern` / `layer` / `note` table; `--effective` prints its
@@ -2758,7 +2545,7 @@ fn info_mesh_rows(info: &str) -> Vec<(String, String)> {
 fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_line_is_followed_by_an_empty_line()
  {
     let relay = SilentRelay::start();
-    let probe = Probe::new("tables", true, &[relay.port]);
+    let probe = Probe::new("tables", true, relay.port);
     let mesh_dir = probe.config_dir.join("mesh");
     fs::create_dir_all(&mesh_dir).unwrap();
     // The `.git` file is named literally and sits outside `docs/`: a glob never descends
@@ -2825,8 +2612,8 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     );
     assert_eq!(
         table.value("interfaces[0]"),
-        format!("private 127.0.0.1:{}  connected", relay.port),
-        "the running node's interface row replaces the settings row: {info}"
+        format!("local rnsd at 127.0.0.1:{}  connected", relay.port),
+        "the running node's interface row: {info}"
     );
     assert!(table.value("joined").ends_with(" ago"), "{info}");
     assert_eq!(
@@ -2872,27 +2659,16 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "{dot_info}"
     );
     assert!(
-        padded.iter().any(|(name, _)| name == "interfaces[0]"),
-        ".info lists the configured interfaces whatever the node does: {dot_info}"
+        padded.iter().all(|(name, _)| name != "interfaces[0]"),
+        ".info lists settings only, never the node's interface row: {dot_info}"
     );
-    let padded_names: Vec<&str> = padded
-        .iter()
-        .map(|(name, _)| name.as_str())
-        .filter(|name| !name.starts_with("interfaces["))
-        .collect();
-    let settings_keys: Vec<&str> = keys[..reach]
-        .iter()
-        .copied()
-        .filter(|key| !key.starts_with("interfaces["))
-        .collect();
+    let padded_names: Vec<&str> = padded.iter().map(|(name, _)| name.as_str()).collect();
     assert_eq!(
-        settings_keys, padded_names,
+        keys[..reach],
+        padded_names,
         "`.mesh config show` holds every `mesh:` row of `.info`, in its order\n{info}\n{dot_info}"
     );
     for (name, value) in &padded {
-        if name.starts_with("interfaces[") {
-            continue;
-        }
         assert_eq!(
             table.value(name),
             value,
@@ -3014,13 +2790,13 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
 /// sized to the terminal, as the Commands page says, so a long value (a configured inbox
 /// path under the temp dir) wraps within its row instead of running past the window; the
 /// wrapped row still reads as one record; and with the node off the line that says so
-/// and names `.mesh on` precedes the table, which keeps the configured `interfaces[0]`
+/// and names `.mesh on` precedes the table, which keeps the configured `rnsd.port`
 /// settings row and has no `node` row.
 #[test]
 fn a_narrow_terminal_wraps_the_mesh_info_table_within_its_width_while_the_node_is_off() {
     const NARROW: u16 = 60;
     let relay = SilentRelay::start();
-    let probe = Probe::new("narrow", false, &[relay.port]);
+    let probe = Probe::new("narrow", false, relay.port);
     let inbox = probe
         .temp_root
         .join("an-inbox-directory-whose-name-cannot-fit-one-row-of-a-sixty-column-table");
@@ -3059,8 +2835,8 @@ fn a_narrow_terminal_wraps_the_mesh_info_table_within_its_width_while_the_node_i
     );
     assert!(!keys.contains(&"node"), "{keys:?}");
     assert_eq!(
-        table.value("interfaces[0]"),
-        format!("private 127.0.0.1:{}", relay.port),
+        table.value("rnsd.port"),
+        relay.port.to_string(),
         "with the node off the settings row stands: {info}"
     );
     let shown_inbox = table.value("fetch.inbox_dir");
@@ -3089,7 +2865,7 @@ fn a_narrow_terminal_wraps_the_mesh_info_table_within_its_width_while_the_node_i
 fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_block_is_the_remedy()
 {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-grant", true, &[relay.port]);
+    let probe = Probe::new("trust-grant", true, relay.port);
     let dest = "ab".repeat(16);
     let id = "12".repeat(16);
     let mesh_dir = probe.config_dir.join("mesh");
@@ -3238,7 +3014,7 @@ fn identity_grants_all(config_dir: &Path, id: &str) -> Option<bool> {
 #[test]
 fn revoke_user_at_a_cold_prompt_takes_the_grant_and_the_bound_records_and_keeps_them_known() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-grant-only", true, &[relay.port]);
+    let probe = Probe::new("trust-grant-only", true, relay.port);
     let dest_a = "ab".repeat(16);
     let dest_b = "ba".repeat(16);
     let id = "12".repeat(16);
@@ -3446,7 +3222,7 @@ fn revoke_user_at_a_cold_prompt_takes_the_grant_and_the_bound_records_and_keeps_
 #[test]
 fn revoke_of_the_last_session_keeps_the_user_known_and_revoke_user_has_nothing_left() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-binding-only", true, &[relay.port]);
+    let probe = Probe::new("trust-binding-only", true, relay.port);
     let dest = "ab".repeat(16);
     let id = "12".repeat(16);
     let mesh_dir = probe.config_dir.join("mesh");
@@ -3591,7 +3367,7 @@ fn revoke_of_the_last_session_keeps_the_user_known_and_revoke_user_has_nothing_l
 #[test]
 fn the_trust_file_header_survives_a_cold_restart_and_the_block_is_read_back() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-header-restart", true, &[relay.port]);
+    let probe = Probe::new("trust-header-restart", true, relay.port);
     let dest = "cd".repeat(16);
     let trust_path = probe.config_dir.join("mesh").join("trust.yaml");
     let legend = "`.mesh people help` says what the columns, states and names mean.";
@@ -3685,7 +3461,7 @@ fn the_trust_file_header_survives_a_cold_restart_and_the_block_is_read_back() {
 #[test]
 fn a_header_less_trust_file_from_an_older_build_loads_and_gains_the_header_on_its_first_write() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("trust-header-upgrade", true, &[relay.port]);
+    let probe = Probe::new("trust-header-upgrade", true, relay.port);
     let dest = "cd".repeat(16);
     let id = "ef".repeat(16);
     let trust_path = probe.config_dir.join("mesh").join("trust.yaml");
@@ -3814,13 +3590,13 @@ fn seconds_of(text: &str) -> Option<u64> {
 /// `earlier user hashes` and no `key changes` row, and no `node` or `selection` row either,
 /// the node facts running in the fixed order from `user hash` to `propagation_nodes`. After a
 /// typed `.mesh off --yes` the same command prints the `mesh: off - .mesh on joins` line
-/// before a table that keeps the configured `interfaces[0]` row, ends on `reach` keyed on the
+/// before a table that keeps the configured `rnsd.port` row, ends on `reach` keyed on the
 /// config (the loopback relay reads as the local rnsd), and holds no node fact.
 #[test]
 fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away_and_off_keeps_only_the_settings()
  {
     let relay = SilentRelay::start();
-    let probe = Probe::new("announcing", true, &[relay.port]).with_announce();
+    let probe = Probe::new("announcing", true, relay.port).with_announce();
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -3857,7 +3633,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     );
     assert_eq!(
         table.value("interfaces[0]"),
-        format!("private 127.0.0.1:{}  connected", relay.port),
+        format!("local rnsd at 127.0.0.1:{}  connected", relay.port),
         "{info}"
     );
     let joined =
@@ -3916,10 +3692,11 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
         "{info_off}"
     );
     assert_eq!(
-        table_off.value("interfaces[0]"),
-        format!("private 127.0.0.1:{}", relay.port),
-        "the configured interface row, no state: {info_off}"
+        table_off.value("rnsd.port"),
+        relay.port.to_string(),
+        "the configured rnsd row, no state: {info_off}"
     );
+    assert!(!keys_off.contains(&"interfaces[0]"), "{info_off}");
     for fact in [
         "node",
         "user hash",
@@ -3961,7 +3738,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
 fn dismiss_at_a_cold_prompt_refuses_tells_or_stays_silent_and_pending_sweeps_the_expired() {
     const DRY_RUN_LINE: &str = "This was a dry run; nothing changed.";
     let relay = SilentRelay::start();
-    let probe = Probe::new("dismiss-cold", true, &[relay.port]);
+    let probe = Probe::new("dismiss-cold", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -4432,7 +4209,7 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
     const OFF_BARE: &str = "No brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on.";
 
     let relay = SilentRelay::start();
-    let probe = Probe::new("brief-modes-cold", false, &[relay.port]);
+    let probe = Probe::new("brief-modes-cold", false, relay.port);
     let mut session = spawn_repl(probe.command());
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
     assert!(!startup.contains("joining the mesh"), "{startup:?}");
@@ -4554,7 +4331,7 @@ fn brief_confirmations_under_slash_name_their_next_command_with_the_slash_sigil(
     const RETIRED: &str = "/mesh envoy brief has no 'set' argument. Set the note with `/mesh envoy brief note \"text\"` and remove it with `/mesh envoy brief note clear`.";
 
     let relay = SilentRelay::start();
-    let probe = Probe::new("brief-slash-cold", false, &[relay.port]).with_command_prefix("slash");
+    let probe = Probe::new("brief-slash-cold", false, relay.port).with_command_prefix("slash");
     let mut session = spawn_repl(probe.command());
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
     assert!(!startup.contains("joining the mesh"), "{startup:?}");
@@ -4589,16 +4366,13 @@ fn brief_confirmations_under_slash_name_their_next_command_with_the_slash_sigil(
     assert_eq!(probe.marker_count("MESH_STARTED"), 0, "no node was started");
 }
 
-/// The `local` interface kind at a real cold start, with a `local` entry nothing answers
-/// at first. One entry carries both overrides, so on every platform it points at an
-/// endpoint only this test opens: a closed loopback `port` where rnsd has no abstract
-/// socket, the abstract socket `@rns/<instance>` under a name no rnsd uses where it has.
-/// The port is closed rather than held because a dial to a bound socket that is not
-/// listening is not refused everywhere (macOS lets it time out), and the refusal is what
-/// the test reads.
+/// The local rnsd at a real cold start, with nothing answering at first: `mesh.rnsd.port`
+/// names a closed loopback port only this test opens, which the node dials over TCP on
+/// every platform. The port is closed rather than held because a dial to a bound socket
+/// that is not listening is not refused everywhere (macOS lets it time out), and the
+/// refusal is what the test reads.
 struct LocalRnsd {
     port: u16,
-    instance: String,
 }
 
 impl LocalRnsd {
@@ -4608,68 +4382,38 @@ impl LocalRnsd {
             .local_addr()
             .unwrap()
             .port();
-        let instance = format!("coyote-probe-{port}");
-        Self { port, instance }
+        Self { port }
     }
 
     fn port(&self) -> u16 {
         self.port
     }
 
-    fn instance(&self) -> &str {
-        &self.instance
-    }
-
-    /// The endpoint text the `local` row and the config row carry for this entry.
     fn endpoint(&self) -> String {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            format!("@rns/{}", self.instance)
-        } else {
-            format!("127.0.0.1:{}", self.port)
-        }
+        format!("127.0.0.1:{}", self.port)
     }
 
     /// Stands in for rnsd's shared-instance listener at the endpoint from now on: every
     /// connection is accepted and held silent.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn listen(&mut self) {
         hold_connections(TcpListener::bind(("127.0.0.1", self.port)).unwrap());
     }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn listen(&mut self) {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixListener};
-        let addr = SocketAddr::from_abstract_name(format!("rns/{}", self.instance)).unwrap();
-        let listener = UnixListener::bind_addr(&addr).unwrap();
-        thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut sink = [0u8; 1024];
-                    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
-                });
-            }
-        });
-    }
 }
 
-/// A `local`-only config through the real binary, as the shipped default is used: with
-/// nothing listening at the endpoint the bare `.mesh config show` already shows the entry as
-/// `local rnsd at <endpoint>` and keys `reach` on it, `.mesh on` is refused with the
-/// endpoint, the kind, the client's dial failure and the loopback hint, and nothing is started
-/// (no `mesh.started`, `.mesh people list` still says the mesh is off). Once a listener answers
-/// there the same `.mesh on` joins: the summary names the entry, the node's row reads
+/// The rnsd join through the real binary: with nothing listening at the endpoint the bare
+/// `.mesh config show` already shows the `rnsd.port` setting and keys `reach` on the
+/// endpoint, `.mesh on` is refused with the endpoint and the client's dial failure, and
+/// nothing is started (no `mesh.started`, `.mesh people list` still says the mesh is off).
+/// Once a listener answers there the same `.mesh on` joins: the node's row reads
 /// `local rnsd at <endpoint>  connected`, `reach` keeps the endpoint, no WARNING is
 /// printed, and `.exit` stops the node once.
 #[test]
-fn a_local_only_node_is_refused_until_rnsd_listens_then_joins_through_it() {
+fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let mut rnsd = LocalRnsd::absent();
     let endpoint = rnsd.endpoint();
     let label = format!("local rnsd at {endpoint}");
     let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
-    let probe =
-        Probe::new("local-only", false, &[]).with_local_interface(rnsd.port(), rnsd.instance());
+    let probe = Probe::new("local-only", false, rnsd.port());
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -4680,19 +4424,19 @@ fn a_local_only_node_is_refused_until_rnsd_listens_then_joins_through_it() {
         "mesh.enabled is false: {startup:?}"
     );
 
-    // Node off: the config row names the entry by its endpoint and `reach` is keyed on it.
+    // Node off: the settings show the port and `reach` is keyed on the endpoint.
     let info = command_text(&mut session, ".mesh config show", "└", SESSION_PROMPT);
     assert!(
         info.contains("mesh: off - .mesh on joins"),
         "the node-off line precedes the settings table: {info}"
     );
     let table = boxed_table(".mesh config show (node off)", &info);
-    assert_eq!(table.value("interfaces[0]"), label, "{info}");
+    assert_eq!(table.value("rnsd.port"), rnsd.port().to_string(), "{info}");
     assert_eq!(table.value("reach"), reach, "{info}");
-    assert!(!info.contains("private "), "{info}");
+    assert!(!info.contains("interfaces[0]"), "{info}");
 
     // Nothing answers at the endpoint: `.mesh on` is refused with the reason and the one
-    // next step the `local` refusal names, not the relay hint stacked on it.
+    // next step the refusal names.
     let refused = command_text(
         &mut session,
         ".mesh on --yes",
@@ -4701,7 +4445,7 @@ fn a_local_only_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     );
     assert!(
         refused.contains(&format!(
-            "Error: Local rnsd at {endpoint} (type: local) is not reachable: "
+            "Error: Local rnsd at {endpoint} is not reachable: "
         )),
         "{refused:?}"
     );
@@ -4712,13 +4456,13 @@ fn a_local_only_node_is_refused_until_rnsd_listens_then_joins_through_it() {
         "the refusal names the refused dial: {refused:?}"
     );
     assert!(
-        refused.contains("start rnsd or fix mesh.interfaces."),
+        refused.contains("start rnsd or fix mesh.rnsd."),
         "{refused:?}"
     );
     assert!(!refused.contains("Nothing is listening on"), "{refused:?}");
     assert!(
         !refused.contains(MESH_ON_SUMMARY) && !refused.contains("WARNING"),
-        "a local-only node that cannot reach rnsd is refused, not started with a warning: {refused:?}"
+        "a node that cannot reach rnsd is refused, not started with a warning: {refused:?}"
     );
     let peers = command_text(
         &mut session,
@@ -4775,46 +4519,39 @@ fn a_local_only_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     assert_eq!(probe.marker_count("MESH_STOPPED"), 1, "one stop at exit");
 }
 
-/// Puts one hand-spelled `local` entry at the head of the fixture's `interfaces:` list.
-/// `entry` is the flow-mapping body an operator would type after `type: local`.
-fn probe_with_local_entry(label: &str, entry: &str) -> Probe {
-    let probe = Probe::new(label, false, &[]);
+/// Replaces the fixture's `rnsd:` entry with a hand-spelled one. `entry` is the
+/// flow-mapping body an operator would type. The mesh is enabled because only an
+/// enabled mesh section is validated.
+fn probe_with_rnsd_entry(label: &str, entry: &str) -> Probe {
+    let probe = Probe::new(label, true, 1);
     let path = probe.config_dir.join("config.yaml");
     let text = fs::read_to_string(&path).unwrap();
-    assert!(text.contains("  interfaces:\n"), "{text}");
-    let line = format!("  interfaces:\n    - {{type: local, {entry}}}\n");
-    fs::write(&path, text.replacen("  interfaces:\n", &line, 1)).unwrap();
+    assert!(text.contains("  rnsd: {port: 1}\n"), "{text}");
+    let line = format!("  rnsd: {{{entry}}}\n");
+    fs::write(&path, text.replacen("  rnsd: {port: 1}\n", &line, 1)).unwrap();
     probe
 }
 
-/// The three `local` entries the loader refuses are refused by the real binary at config
-/// load, before any prompt: `--info` exits non-zero and stderr carries the exact sentence,
-/// so an operator sees the rule and never a probe or a node. A padded `instance` is not a
-/// refusal: it loads, and the `.info` row shows the endpoint built from the TRIMMED name
-/// (the abstract socket on Linux and Android; the TCP endpoint everywhere else, where the
-/// instance does not reach the label).
+/// The two `mesh.rnsd` settings the loader refuses are refused by the real binary at
+/// config load, before any prompt: `--info` exits non-zero and stderr carries the exact
+/// sentence, so an operator sees the rule and never a probe or a node. A padded `instance`
+/// is not a refusal: it loads, and the `.info` row shows the TRIMMED name.
 #[test]
-fn a_cold_start_refuses_host_blank_instance_and_port_zero_on_a_local_entry_and_trims_the_instance()
-{
+fn a_cold_start_refuses_a_blank_rnsd_instance_and_port_zero_and_trims_the_instance() {
     let refused = [
         (
-            "local-entry-host-refused",
-            "host: 127.0.0.1",
-            "type 'local' takes no host; use port and instance to pick the local rnsd",
-        ),
-        (
-            "local-entry-blank-instance-refused",
+            "rnsd-blank-instance-refused",
             "instance: '   '",
-            "type 'local' requires a non-empty instance when one is given",
+            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
         ),
         (
-            "local-entry-port-zero-refused",
+            "rnsd-port-zero-refused",
             "port: 0",
-            "port 0 is out of range; use 1-65535",
+            "mesh.rnsd.port 0 is out of range; use 1-65535",
         ),
     ];
     for (label, entry, sentence) in refused {
-        let probe = probe_with_local_entry(label, entry);
+        let probe = probe_with_rnsd_entry(label, entry);
         let output = probe.command().arg("--info").output().unwrap();
         let stderr = String::from_utf8_lossy(&output.stderr);
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -4823,11 +4560,11 @@ fn a_cold_start_refuses_host_blank_instance_and_port_zero_on_a_local_entry_and_t
             "{entry}: the config must be refused at load\n{stdout}\n{stderr}"
         );
         assert!(
-            stderr.contains(&format!("mesh.interfaces: {sentence}")),
+            stderr.contains(sentence),
             "{entry}: the refusal names the rule\n{stderr}"
         );
         assert!(
-            !stdout.contains("interfaces[0]"),
+            !stdout.contains("rnsd.instance"),
             "{entry}: nothing is rendered from a refused config\n{stdout}"
         );
         assert_eq!(
@@ -4837,27 +4574,22 @@ fn a_cold_start_refuses_host_blank_instance_and_port_zero_on_a_local_entry_and_t
         );
     }
 
-    let probe = probe_with_local_entry("local-entry-padded-instance", "instance: '  lab  '");
+    let probe = probe_with_rnsd_entry("rnsd-padded-instance", "instance: '  lab  '");
     let output = probe.command().arg("--info").output().unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stdout}\n{stderr}");
-    let endpoint = if cfg!(any(target_os = "linux", target_os = "android")) {
-        "@rns/lab"
-    } else {
-        "127.0.0.1:37428"
-    };
     let row = stdout
         .lines()
-        .find(|line| line.trim_start().starts_with("interfaces[0]"))
-        .unwrap_or_else(|| panic!("no interfaces[0] row\n{stdout}"));
+        .find(|line| line.trim_start().starts_with("rnsd.instance"))
+        .unwrap_or_else(|| panic!("no rnsd.instance row\n{stdout}"));
     assert_eq!(
         row.split_whitespace().skip(1).collect::<Vec<_>>().join(" "),
-        format!("local rnsd at {endpoint}"),
+        "lab",
         "{row}"
     );
     assert!(
-        !stdout.contains("@rns/  lab") && !stdout.contains("lab  "),
+        !stdout.contains("  lab  "),
         "the padding never reaches a row\n{stdout}"
     );
 }
@@ -4866,20 +4598,12 @@ fn a_cold_start_refuses_host_blank_instance_and_port_zero_on_a_local_entry_and_t
 /// held, and `stop` closes the listener together with every stream it accepted, the way
 /// a daemon that exits takes its sockets with it, so an attached shared-instance client
 /// sees the drop; `start` brings the same endpoint back, the way a restarted rnsd does.
-/// The TCP shape is the `local` endpoint where rnsd has no abstract socket; the abstract
-/// socket `@rns/<instance>` under a name no rnsd uses where it has.
 struct LocalDaemon {
     port: u16,
-    instance: String,
-    held: std::sync::Arc<std::sync::Mutex<Vec<DaemonStream>>>,
+    held: std::sync::Arc<std::sync::Mutex<Vec<std::net::TcpStream>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     accepting: Option<thread::JoinHandle<()>>,
 }
-
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
-type DaemonStream = std::net::TcpStream;
-#[cfg(any(target_os = "linux", target_os = "android"))]
-type DaemonStream = std::os::unix::net::UnixStream;
 
 impl LocalDaemon {
     fn new() -> Self {
@@ -4889,7 +4613,6 @@ impl LocalDaemon {
             .unwrap()
             .port();
         Self {
-            instance: format!("coyote-probe-daemon-{port}"),
             port,
             held: Default::default(),
             stop: Default::default(),
@@ -4898,14 +4621,9 @@ impl LocalDaemon {
     }
 
     fn endpoint(&self) -> String {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            format!("@rns/{}", self.instance)
-        } else {
-            format!("127.0.0.1:{}", self.port)
-        }
+        format!("127.0.0.1:{}", self.port)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn start(&mut self) {
         assert!(self.accepting.is_none(), "the daemon is already up");
         let socket = TcpSocket::new_v4().unwrap();
@@ -4936,53 +4654,10 @@ impl LocalDaemon {
         }));
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
     fn stop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
         // Wake the accept so the thread reads the flag and drops the listener.
         let _ = std::net::TcpStream::connect(format!("127.0.0.1:{}", self.port));
-        self.accepting
-            .take()
-            .expect("the daemon is up")
-            .join()
-            .unwrap();
-        for stream in self.held.lock().unwrap().drain(..) {
-            let _ = stream.shutdown(std::net::Shutdown::Both);
-        }
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn start(&mut self) {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixListener};
-        assert!(self.accepting.is_none(), "the daemon is already up");
-        let addr = SocketAddr::from_abstract_name(format!("rns/{}", self.instance)).unwrap();
-        let listener = UnixListener::bind_addr(&addr).unwrap();
-        let held = self.held.clone();
-        let stop = self.stop.clone();
-        stop.store(false, std::sync::atomic::Ordering::SeqCst);
-        self.accepting = Some(thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                if stop.load(std::sync::atomic::Ordering::SeqCst) {
-                    break;
-                }
-                held.lock().unwrap().push(stream.try_clone().unwrap());
-                thread::spawn(move || {
-                    let mut stream = stream;
-                    let mut sink = [0u8; 1024];
-                    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
-                });
-            }
-        }));
-    }
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn stop(&mut self) {
-        use std::os::linux::net::SocketAddrExt;
-        use std::os::unix::net::{SocketAddr, UnixStream};
-        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
-        let addr = SocketAddr::from_abstract_name(format!("rns/{}", self.instance)).unwrap();
-        let _ = UnixStream::connect_addr(&addr);
         self.accepting
             .take()
             .expect("the daemon is up")
@@ -5017,10 +4692,9 @@ fn wait_for_local_row(session: &mut Target, want: &str, budget: Duration, what: 
 /// and restarts rnsd sees it: with rnsd (stood in for) listening, `.mesh on` joins with
 /// no WARNING and `.mesh config show` reads `connected`; when rnsd goes away the row reads
 /// `lost, retrying: rnsd closed the socket` (the fixed reason the client's drop sets,
-/// nothing from a probe) and the kind leaves the join; when rnsd is back the row is
-/// `connected` again. Through all of it nothing is printed between prompts: no WARNING,
-/// no `not reachable`, no `reconnected` idle line (those are the TCP kinds'); `.exit`
-/// stops the node once.
+/// nothing from a probe); when rnsd is back the row is `connected` again. Through all of
+/// it nothing is printed between prompts: no WARNING, no `not reachable`, no
+/// `reconnected` idle line; `.exit` stops the node once.
 #[test]
 fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary() {
     let mut rnsd = LocalDaemon::new();
@@ -5029,8 +4703,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     let label = format!("local rnsd at {endpoint}");
     let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
     const NOTHING_REACHABLE: &str = "nothing reachable yet (every interface is unreachable or still retrying; the interface rows below say which)";
-    let probe =
-        Probe::new("local-lifecycle", false, &[]).with_local_interface(rnsd.port, &rnsd.instance);
+    let probe = Probe::new("local-lifecycle", false, rnsd.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -5113,162 +4786,6 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     assert_eq!(probe.marker_count("MESH_STARTED"), 1, "one join");
     assert_eq!(probe.marker_count("MESH_STOPPED"), 1, "one stop at exit");
     rnsd.stop();
-}
-
-/// Through the real binary: a `local` entry nothing answers at, beside a relay that
-/// connects, does not refuse the start. `.mesh on` joins through the relay and warns
-/// that the local rnsd is not reachable yet, with the client's dial failure rendered as
-/// Coyote's sentence and the start-the-daemon tail; `.mesh config show` lists the local row as
-/// `connecting, retrying: <that sentence>` and keeps it there while the client redials.
-/// Once a listener is up at the endpoint the background redial lands and the row reads
-/// `connected` with no second WARNING.
-#[test]
-fn a_local_entry_beside_a_relay_starts_dialing_and_flips_to_connected_when_rnsd_listens() {
-    let relay = SilentRelay::start();
-    let mut rnsd = LocalRnsd::absent();
-    let endpoint = rnsd.endpoint();
-    let label = format!("local rnsd at {endpoint}");
-    let probe = Probe::new("local-beside-relay", false, &[relay.port])
-        .with_local_interface(rnsd.port(), rnsd.instance());
-    let mut command = probe.command();
-    command.args(["--session", "probe"]);
-    let mut session = spawn_repl(command);
-    wait_for(&mut session, SESSION_PROMPT);
-
-    let joined = command_prints(
-        &mut session,
-        ".mesh on --yes",
-        MESH_ON_SUMMARY,
-        SESSION_PROMPT,
-    );
-    probe.wait_for_marker("MESH_STARTED");
-    let warning_prefix = format!("WARNING: {label} is not reachable yet: ");
-    let warnings: Vec<&str> = joined
-        .lines()
-        .map(str::trim)
-        .filter(|line| line.starts_with("WARNING"))
-        .collect();
-    assert_eq!(
-        warnings.len(),
-        1,
-        "one WARNING, for the local entry: {joined:?}"
-    );
-    assert!(
-        warnings[0].starts_with(&warning_prefix)
-            && warnings[0].ends_with(
-                "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
-            ),
-        "{joined:?}"
-    );
-    let connecting_prefix = format!("{label}  connecting, retrying: ");
-    let reason = format!("nothing is listening at {endpoint}");
-    assert_eq!(
-        warnings[0],
-        format!(
-            "{warning_prefix}{reason}; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects"
-        ),
-        "{joined:?}"
-    );
-
-    // Two reads a redial apart: the row holds the dial failure while nothing listens.
-    for read in ["first", "after a redial"] {
-        let info = command_text(&mut session, ".mesh config show", "└", SESSION_PROMPT);
-        let table = boxed_table(&format!(".mesh config show ({read})"), &info);
-        let row = table.value("interfaces[0]");
-        assert_eq!(
-            row,
-            format!("{connecting_prefix}{reason}"),
-            "{read}: {info}"
-        );
-        thread::sleep(Duration::from_secs(3));
-    }
-
-    // rnsd (stood in for) comes up: the client's background redial lands.
-    rnsd.listen();
-    let info = wait_for_local_row(
-        &mut session,
-        &format!("{label}  connected"),
-        Duration::from_secs(15),
-        "the local row to flip to connected once rnsd listens",
-    );
-    assert!(!info.contains("WARNING"), "no second WARNING: {info}");
-
-    let status = exit_clean(&mut session);
-    probe.wait_for_marker("MESH_STOPPED");
-    assert!(
-        matches!(status, WaitStatus::Exited(_, 0)),
-        ".exit: expected a clean exit, got {status:?}"
-    );
-    assert_eq!(probe.marker_count("MESH_STARTED"), 1, "one join");
-}
-
-/// While a `local` entry beside a relay keeps failing its
-/// dial with the same reason, Coyote's own log names that reason once, not once per 2 s
-/// redial. Two log reads ~8 s apart (four redials) must show no new Coyote line naming
-/// the endpoint. The transport library's own `couldn't connect ... (attempt N)` warning
-/// (first attempt, a change of failure kind, then every 30th attempt) is not Coyote's
-/// line and is left out of the count.
-#[test]
-fn a_dialing_local_entry_logs_its_unchanged_dial_failure_once_not_every_redial() {
-    let relay = SilentRelay::start();
-    let rnsd = LocalRnsd::absent();
-    let endpoint = rnsd.endpoint();
-    let probe = Probe::new("local-dial-log-cadence", false, &[relay.port])
-        .with_local_interface(rnsd.port(), rnsd.instance());
-    let log_path = probe.temp_root.join("probe-coyote.log");
-    let mut command = probe.command();
-    command
-        .env("COYOTE_LOG_PATH", &log_path)
-        .env("COYOTE_LOG_LEVEL", "debug")
-        .args(["--session", "probe"]);
-    let mut session = spawn_repl(command);
-    wait_for(&mut session, SESSION_PROMPT);
-    command_prints(
-        &mut session,
-        ".mesh on --yes",
-        MESH_ON_SUMMARY,
-        SESSION_PROMPT,
-    );
-    probe.wait_for_marker("MESH_STARTED");
-
-    let naming = |text: &str| -> Vec<String> {
-        text.lines()
-            .filter(|line| line.contains(&endpoint) && !line.contains("rns-transport"))
-            .map(str::to_string)
-            .collect()
-    };
-    // Let the first failed dial land and be logged.
-    thread::sleep(Duration::from_secs(3));
-    let before = naming(&fs::read_to_string(&log_path).unwrap_or_default());
-    thread::sleep(Duration::from_secs(8));
-    let after = naming(&fs::read_to_string(&log_path).unwrap_or_default());
-    assert!(
-        !before.is_empty(),
-        "the debug log names the dialing local entry at least once (else the count is vacuous)"
-    );
-    let info = command_text(&mut session, ".mesh config show", "└", SESSION_PROMPT);
-    assert_eq!(
-        boxed_table(".mesh config show", &info).value("interfaces[0]"),
-        format!(
-            "local rnsd at {endpoint}  connecting, retrying: nothing is listening at {endpoint}"
-        ),
-        "{info}"
-    );
-    assert_eq!(
-        after.len(),
-        before.len(),
-        "an unchanged dial failure is not re-logged every redial; new lines: {:#?}",
-        &after[before.len().min(after.len())..]
-    );
-    assert!(
-        after.len() <= 3,
-        "the dial failure is logged once, not per redial: {after:#?}"
-    );
-    let status = exit_clean(&mut session);
-    assert!(
-        matches!(status, WaitStatus::Exited(_, 0)),
-        ".exit: expected a clean exit, got {status:?}"
-    );
 }
 
 /// Sends `line` and returns the escape-stripped transcript through the next prompt
@@ -5377,7 +4894,7 @@ fn seed_people_trust_file(config_dir: &Path) {
 #[test]
 fn people_names_at_a_cold_prompt_show_everywhere_and_the_naming_rules_refuse_what_they_name() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("people-names", true, &[relay.port]);
+    let probe = Probe::new("people-names", true, relay.port);
     seed_people_trust_file(&probe.config_dir);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -5583,14 +5100,14 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("people-addr-me", true, &[relay.port]).with_announce();
+    let me = Probe::new("people-addr-me", true, relay.port).with_announce();
     let mut command = me.command();
     command.args(["--session", "probe"]);
     let mut mine = spawn_repl(command);
     wait_for(&mut mine, SESSION_PROMPT);
     me.wait_for_marker("MESH_STARTED");
 
-    let peer = Probe::new("people-addr-peer", true, &[relay.port]).with_announce();
+    let peer = Probe::new("people-addr-peer", true, relay.port).with_announce();
     let mut peer_sessions = Vec::new();
     for (count, name) in ["laptop", "desk"].into_iter().enumerate() {
         let mut command = peer.command();
@@ -5601,7 +5118,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
         peer_sessions.push(held);
     }
     let maki8 = peer.own_identity()[..8].to_string();
-    let other = Probe::new("people-addr-other", true, &[relay.port]).with_announce();
+    let other = Probe::new("people-addr-other", true, relay.port).with_announce();
     let mut command = other.command();
     command.args(["--session", "solo"]);
     let mut solo = spawn_repl(command);
@@ -5758,8 +5275,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
 fn the_binary_reads_its_rnsd_config_from_the_harness_dir() {
     let mut rnsd = LocalRnsd::absent();
     rnsd.listen();
-    let probe = Probe::new("rnsd-config-redirect", false, &[])
-        .with_local_interface(rnsd.port(), rnsd.instance());
+    let probe = Probe::new("rnsd-config-redirect", false, rnsd.port());
     let log_path = probe.temp_root.join("probe-coyote.log");
     let mut command = probe.command();
     command
@@ -5838,7 +5354,7 @@ fn seed_colliding_people_trust_file(config_dir: &Path) {
 #[test]
 fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("people-collide", true, &[relay.port]);
+    let probe = Probe::new("people-collide", true, relay.port);
     seed_colliding_people_trust_file(&probe.config_dir);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -5917,7 +5433,7 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
 #[test]
 fn people_names_survive_a_cold_restart_and_clear_falls_back_advertised_then_hash() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("people-lifecycle", true, &[relay.port]);
+    let probe = Probe::new("people-lifecycle", true, relay.port);
     seed_people_trust_file(&probe.config_dir);
     let dir = probe.config_dir.clone();
     let mut failures = Vec::new();
@@ -6053,7 +5569,7 @@ fn an_own_sibling_session_reads_you_slash_its_session_name() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("people-you", true, &[relay.port]).with_announce();
+    let me = Probe::new("people-you", true, relay.port).with_announce();
     let mut command = me.command();
     command.args(["--session", "probe"]);
     let mut alpha = spawn_repl(command);
@@ -6104,7 +5620,7 @@ fn an_own_sibling_session_reads_you_slash_its_session_name() {
 #[test]
 fn access_verb_lines_name_the_peer_through_the_people_view() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("people-access-lines", true, &[relay.port]);
+    let probe = Probe::new("people-access-lines", true, relay.port);
     seed_colliding_people_trust_file(&probe.config_dir);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -6171,13 +5687,13 @@ fn lines_about_a_heard_named_session_name_it_user_slash_session() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("people-lines-me", true, &[relay.port]).with_announce();
+    let me = Probe::new("people-lines-me", true, relay.port).with_announce();
     let mut command = me.command();
     command.args(["--session", "probe"]);
     let mut mine = spawn_repl(command);
     wait_for(&mut mine, SESSION_PROMPT);
     me.wait_for_marker("MESH_STARTED");
-    let other = Probe::new("people-lines-other", true, &[relay.port]).with_announce();
+    let other = Probe::new("people-lines-other", true, relay.port).with_announce();
     let mut command = other.command();
     command.args(["--session", "solo"]);
     let mut solo = spawn_repl(command);
@@ -6249,7 +5765,7 @@ fn access_help_opens_with_the_guide_and_the_retired_access_spellings_are_refused
     const STATE_LINE: &str =
         "stranger -trust-> trusted -revoke-> known -block-> blocked; forget -> stranger";
     let relay = SilentRelay::start();
-    let probe = Probe::new("access-guide", true, &[relay.port]);
+    let probe = Probe::new("access-guide", true, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -6352,13 +5868,13 @@ fn a_revoked_user_stays_known_and_their_request_to_be_trusted_reads_user_slash_s
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("access-ask-me", true, &[relay.port]).with_announce();
+    let me = Probe::new("access-ask-me", true, relay.port).with_announce();
     let mut command = me.command();
     command.args(["--session", "probe"]);
     let mut mine = spawn_repl(command);
     wait_for(&mut mine, SESSION_PROMPT);
     me.wait_for_marker("MESH_STARTED");
-    let other = Probe::new("access-ask-other", true, &[relay.port]).with_announce();
+    let other = Probe::new("access-ask-other", true, relay.port).with_announce();
     let mut command = other.command();
     command.args(["--session", "probe"]);
     let mut theirs = spawn_repl(command);
@@ -6507,7 +6023,7 @@ fn dest8_of_row(list: &str, needle: &str) -> Option<String> {
 #[test]
 fn a_session_label_may_read_as_its_own_users_name_at_a_cold_prompt() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("session-label-own-user", true, &[relay.port]);
+    let probe = Probe::new("session-label-own-user", true, relay.port);
     seed_people_trust_file(&probe.config_dir);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -6610,7 +6126,7 @@ fn a_sigkilled_sibling_session_reads_ended_and_status_of_it_fails_at_once() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let probe = Probe::new("sigkilled-sibling", true, &[relay.port]).with_announce();
+    let probe = Probe::new("sigkilled-sibling", true, relay.port).with_announce();
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut mine = spawn_repl(command);
@@ -6681,7 +6197,7 @@ fn a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed() {
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("reheard-me", true, &[relay.port]).with_announce();
+    let me = Probe::new("reheard-me", true, relay.port).with_announce();
     let log_path = me.temp_root.join("reheard-me.log");
     let mut command = me.command();
     command
@@ -6693,7 +6209,7 @@ fn a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed() {
     me.wait_for_marker("MESH_STARTED");
     let my_id = me.own_identity();
 
-    let peer = Probe::new("reheard-peer", true, &[relay.port]).with_announce();
+    let peer = Probe::new("reheard-peer", true, relay.port).with_announce();
     // A saved session keeps its instance id, so its session hash, across a restart.
     let path = peer.config_dir.join("config.yaml");
     let text = fs::read_to_string(&path).unwrap();
@@ -6807,7 +6323,7 @@ fn a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed() {
 fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
     const BANNED: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
     let relay = SilentRelay::start();
-    let probe = Probe::new("result-words", false, &[relay.port]);
+    let probe = Probe::new("result-words", false, relay.port);
     let mut session = spawn_repl(probe.command());
     wait_for(&mut session, BARE_PROMPT);
 
@@ -6988,7 +6504,7 @@ fn banned_words_in(text: &str, allowed: &str) -> Vec<&'static str> {
 #[test]
 fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("help-top", false, &[relay.port]);
+    let probe = Probe::new("help-top", false, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -7051,7 +6567,7 @@ fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
 #[test]
 fn every_group_help_is_one_table_of_its_commands_with_one_under_the_hood_paragraph() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("help-groups", false, &[relay.port]);
+    let probe = Probe::new("help-groups", false, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -7159,7 +6675,7 @@ fn prose_sentences(text: &str) -> usize {
 #[test]
 fn verb_help_is_usage_and_two_or_three_sentences_and_the_brief_help_says_what_it_shares() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("help-verbs", false, &[relay.port]);
+    let probe = Probe::new("help-verbs", false, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -7217,7 +6733,7 @@ fn verb_help_is_usage_and_two_or_three_sentences_and_the_brief_help_says_what_it
 #[test]
 fn a_typed_mesh_on_ends_its_preview_with_the_one_joined_line_and_no_summary_block() {
     let relay = SilentRelay::start();
-    let probe = Probe::new("on-one-line", false, &[relay.port]);
+    let probe = Probe::new("on-one-line", false, relay.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
     let mut session = spawn_repl(command);
@@ -7271,13 +6787,13 @@ fn the_owners_trust_grant_fetches_the_card_of_a_session_that_never_served_it() {
             return;
         };
         let review_prompt = session_prompt("review");
-        let them = Probe::new(&format!("{label}-them"), true, &[relay.port]).with_announce();
+        let them = Probe::new(&format!("{label}-them"), true, relay.port).with_announce();
         let mut command = them.command();
         command.args(["--session", "review"]);
         let mut theirs = spawn_repl(command);
         wait_for(&mut theirs, &review_prompt);
         them.wait_for_marker("MESH_STARTED");
-        let me = Probe::new(&format!("{label}-me"), true, &[relay.port]).with_announce();
+        let me = Probe::new(&format!("{label}-me"), true, relay.port).with_announce();
         let mut command = me.command();
         command.args(["--session", "probe"]);
         let mut mine = spawn_repl(command);
@@ -7367,13 +6883,13 @@ fn a_sent_messages_reply_lands_in_its_thread_and_closes_it_and_a_refused_send_op
         eprintln!("skipped: no rnsd on the PATH");
         return;
     };
-    let me = Probe::new("message-thread-me", true, &[relay.port]).with_announce();
+    let me = Probe::new("message-thread-me", true, relay.port).with_announce();
     let mut command = me.command();
     command.args(["--session", "probe"]);
     let mut mine = spawn_repl(command);
     wait_for(&mut mine, SESSION_PROMPT);
     me.wait_for_marker("MESH_STARTED");
-    let other = Probe::new("message-thread-other", true, &[relay.port]).with_announce();
+    let other = Probe::new("message-thread-other", true, relay.port).with_announce();
     let mut command = other.command();
     command.args(["--session", "probe"]);
     let mut theirs = spawn_repl(command);

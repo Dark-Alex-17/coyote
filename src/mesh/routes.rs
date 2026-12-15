@@ -105,13 +105,8 @@ pub(crate) enum RouteFacts {
 /// When a path rnsd holds was last heard: the later of rnsd's own learn time and this
 /// node's copy's, so a path heard again after its interface came back is fresh even when
 /// rnsd keeps the time it first learned the row.
-pub(crate) fn last_heard(
-    rnsd: SystemTime,
-    own: Option<SystemTime>,
-    own_via_rnsd: bool,
-) -> SystemTime {
-    own.filter(|_| own_via_rnsd)
-        .map_or(rnsd, |own| own.max(rnsd))
+pub(crate) fn last_heard(rnsd: SystemTime, own: Option<SystemTime>) -> SystemTime {
+    own.map_or(rnsd, |own| own.max(rnsd))
 }
 
 /// Why a path is suspect.
@@ -267,21 +262,17 @@ pub(crate) fn paths_over(rows: &[(String, String)], affected: &Affected) -> Vec<
 /// theirs (`AutoInterfacePeer[...]`) into it.
 pub(crate) const RNSD_LAN: &str = "rnsd AutoInterfaces";
 
-/// One LAN `LanPresence` follows: the local rnsd's AutoInterfaces together, or an
-/// in-process `lan` channel by its host hash.
+/// One LAN `LanPresence` follows: the local rnsd's AutoInterfaces together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum LanId {
     RnsdAuto,
-    InProcess(AddressHash),
 }
 
-/// `RNSD_LAN`, or the bare hex of the hash; `AddressHash`'s own `Display` wraps it in
-/// slashes.
+/// `RNSD_LAN`.
 impl fmt::Display for LanId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::RnsdAuto => f.write_str(RNSD_LAN),
-            Self::InProcess(host) => f.write_str(&host.to_hex_string()),
         }
     }
 }
@@ -589,10 +580,6 @@ pub(crate) struct Routes<'a> {
     pub rnsd: Option<&'a RnsdLanReader>,
     pub transitions: &'a InterfaceTransitions,
     pub book: &'a RouteBook,
-    /// Every interface of this node reaches the destination through rnsd, so this node's
-    /// own copy of a path is rnsd's path heard again; with an interface of its own beside
-    /// rnsd, the copy may rest on that other route and says nothing of rnsd's row.
-    pub own_via_rnsd: bool,
 }
 
 /// rnsd's row for one destination, if it could be read.
@@ -672,7 +659,7 @@ impl Routes<'_> {
                         .path_interface(destination)
                         .await
                         .map(|path| path.learned_at);
-                    let learned_at = last_heard(learned_at(row.timestamp), own, self.own_via_rnsd);
+                    let learned_at = last_heard(learned_at(row.timestamp), own);
                     // A row whose timestamp is zero was dropped and not culled yet.
                     let changed_since = row.timestamp <= 0.0
                         || self.transitions.changed_since(&row.interface, learned_at);
@@ -1470,7 +1457,6 @@ mod rnsd_tests {
             rnsd: Some(&reader),
             transitions: &transitions,
             book: &book,
-            own_via_rnsd: true,
         };
 
         assert_eq!(
@@ -1520,7 +1506,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
 
         let facts = routes.facts(&destination()).await;
         assert!(
@@ -1571,7 +1557,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         assert_eq!(
             routes.facts(&destination()).await.suspicion(),
             Suspicion::Sound
@@ -1628,7 +1614,7 @@ mod rnsd_tests {
             let transport = transport();
             let transitions = InterfaceTransitions::default();
             let book = RouteBook::default();
-            let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+            let routes = routes_over(&transport, Some(&reader), &transitions, &book);
             let arrival = AddressHash::new_from_hex_string(&"cd".repeat(16)).unwrap();
             assert_eq!(
                 routes.prefer_up(&destination(), arrival).await,
@@ -1742,7 +1728,7 @@ mod rnsd_tests {
         if marked == Mark::AfterChange {
             transitions.record(TEAM_RELAY, TransitionKind::Up, SystemTime::now());
         }
-        let routes = routes_over(&transport, Some(&reader), &transitions, book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, book);
         let tries = Mutex::new(Vec::new());
         let answers = Mutex::new(VecDeque::from(answers));
         let said = Arc::new(Mutex::new(Vec::new()));
@@ -1974,7 +1960,7 @@ mod rnsd_tests {
             [(dest.clone(), 2)],
         );
         book.remember_offers(OfferKey::Rnsd(PUBLIC_HUB.into()), [(dest, 3)]);
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         let drops = || {
             rnsd.asked()
                 .iter()
@@ -2075,7 +2061,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         let dest = destination().to_hex_string();
         let wanted: HashSet<String> = [dest.clone()].into();
         let before = crate::testing::debug_snapshot().len();
@@ -2114,7 +2100,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         routes.remember_rnsd_offers(&[TEAM_RELAY.to_string()]).await;
         let dest = destination().to_hex_string();
         assert_eq!(
@@ -2157,7 +2143,7 @@ mod rnsd_tests {
             let transitions = InterfaceTransitions::default();
             let book = RouteBook::default();
             book.remember_offers(OfferKey::Rnsd(TEAM_RELAY.into()), [(dest.clone(), 2)]);
-            let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+            let routes = routes_over(&transport, Some(&reader), &transitions, &book);
             let asked = Mutex::new(HashSet::new());
             assert_eq!(
                 routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
@@ -2179,7 +2165,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         let wanted: HashSet<String> = [destination().to_hex_string()].into();
         let asked = Mutex::new(HashSet::new());
         for returned in [TEAM_RELAY, PUBLIC_HUB, RNSD_LAN] {
@@ -2200,7 +2186,7 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = routes_over(&transport, Some(&reader), &transitions, &book, true);
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
         routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
         assert_eq!(
             book.offers_of(&OfferKey::Rnsd(RNSD_LAN.into())),
@@ -2607,14 +2593,10 @@ mod rnsd_tests {
 mod tests {
     use super::*;
 
-    /// A LAN prints as `RNSD_LAN` for the rnsd AutoInterfaces and as the bare hash hex
-    /// for an in-process channel.
+    /// A LAN prints as `RNSD_LAN` for the rnsd AutoInterfaces.
     #[test]
     fn a_lan_id_prints_as_its_name() {
         assert_eq!(LanId::RnsdAuto.to_string(), RNSD_LAN);
-        let host = AddressHash::new_from_hex_string(&"ab".repeat(16)).unwrap();
-        assert_eq!(LanId::InProcess(host).to_string(), "ab".repeat(16));
-        assert_eq!(LanId::InProcess(host).to_string(), host.to_hex_string());
     }
 
     /// The live hub flap: the hub's interface came back, and a minute later the announce
@@ -2631,33 +2613,29 @@ mod tests {
         transitions.record(hub, TransitionKind::Up, now - Duration::from_secs(60));
         let rnsd_learned = now - Duration::from_secs(3600);
 
-        let heard = last_heard(rnsd_learned, Some(now), true);
+        let heard = last_heard(rnsd_learned, Some(now));
         assert_eq!(heard, now);
         assert!(
             !transitions.changed_since(hub, heard),
             "heard after the return"
         );
 
-        assert_eq!(last_heard(rnsd_learned, None, true), rnsd_learned);
+        assert_eq!(last_heard(rnsd_learned, None), rnsd_learned);
         assert!(
-            transitions.changed_since(hub, last_heard(rnsd_learned, None, true)),
+            transitions.changed_since(hub, last_heard(rnsd_learned, None)),
             "only heard before the return"
         );
         assert!(
             transitions.changed_since(
                 hub,
-                last_heard(rnsd_learned, Some(now - Duration::from_secs(120)), true)
+                last_heard(rnsd_learned, Some(now - Duration::from_secs(120)))
             ),
             "this node's copy too is from before the return"
         );
         assert_eq!(
-            last_heard(now, Some(rnsd_learned), true),
+            last_heard(now, Some(rnsd_learned)),
             now,
             "rnsd's later time wins over an older copy"
-        );
-        assert!(
-            transitions.changed_since(hub, last_heard(rnsd_learned, Some(now), false)),
-            "a copy over an interface of this node's own beside rnsd vouches for nothing"
         );
         let at_the_return = now - Duration::from_secs(60);
         assert!(

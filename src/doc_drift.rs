@@ -22,9 +22,8 @@ use crate::config::memory::{
 use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
-    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, InterfaceKind, LOCAL_EMPTY_INSTANCE,
-    LOCAL_LISTED_TWICE, LOCAL_TAKES_NO_HOST, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig,
-    MeshInterface,
+    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
+    MeshBrief, MeshConfig, RNSD_PORT_ZERO,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -74,15 +73,11 @@ use crate::mesh::trust::{
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
 use crate::mesh::{
-    CONNECTED_IDLE_TAIL, CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice,
-    DialFailure, EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL, EXPIRED_FROM, EXPIRED_QUESTION_LEAD,
+    CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
+    EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL, EXPIRED_FROM, EXPIRED_QUESTION_LEAD,
     EXPIRED_QUESTION_TAIL, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InterfaceState,
-    InterfaceStatus, LAN_BIND_FAILURE_LEAD, LAN_BIND_FAILURE_TAIL, LOCAL_JOIN_FAILURE_LEAD,
-    LOCAL_JOIN_FAILURE_REASON, LOCAL_JOIN_FAILURE_TAIL, LOOPBACK_HINT_LEAD, LOOPBACK_HINT_TAIL,
-    PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL, RECONNECT_ANNOUNCED_TAIL,
-    RECONNECT_FAILED_TAIL, RECONNECT_PAST_CAP_LEAD, RECONNECT_PAST_CAP_TAIL,
-    RECONNECT_UNANNOUNCED_TAIL, RELAY_JOIN_FAILURE_KIND, RELAY_JOIN_FAILURE_LEAD,
-    RELAY_JOIN_FAILURE_REASON, RELAY_JOIN_FAILURE_TAIL, RETURN_LINE_FROM, RETURN_LINE_LEAD,
+    InterfaceStatus, LOCAL_JOIN_FAILURE_LEAD, LOCAL_JOIN_FAILURE_REASON, LOCAL_JOIN_FAILURE_TAIL,
+    PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER, PEER_TTL, RETURN_LINE_FROM, RETURN_LINE_LEAD,
     RETURN_LINE_MANY, RETURN_LINE_MANY_OLDEST, RETURN_LINE_MANY_TAIL, RETURN_LINE_ONE,
     RETURN_LINE_ONE_TAIL, SyncError, UPSTREAM_ANNOUNCED_TAIL, UPSTREAM_FAILED_TAIL,
     UPSTREAM_NETWORK_CHANGED, UPSTREAM_PAST_CAP_LEAD, UPSTREAM_PAST_CAP_TAIL,
@@ -112,37 +107,34 @@ use crate::repl::mesh::{
     INBOX_UNSEEN_TAIL, INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY,
     JOINED_LEAD, JOINED_TAIL, KEPT_FOR_MODEL_ONE, KEY_CHANGED_LEAD, KEY_CHANGES_KEY,
     KNOCK_PREVIEW_FIRST_CONTACT, KNOCK_PROGRESS_TAIL, KNOCK_REPORT_LEAD, KNOCK_REPORT_TRUST,
-    KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL, KNOCKS_TABLE_HEADER, LAN_AUDIENCE,
-    LAN_UNREACHABLE_WARNING_TAIL, LAN_WARNING_LABEL, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT,
-    LEFT_STATE_LEAD, LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE, LIST_UNREACHABLE_TAIL,
-    LOCAL_RNSD_AUDIENCE, LOCAL_UNREACHABLE_WARNING_TAIL, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
-    LOOPBACK_UNREACHABLE_WARNING_TAIL, LOST_CONNECTION_WARNING_LEAD, NO_TERMINAL_ANSWER_LEAD,
-    NO_TERMINAL_ANSWER_MIDDLE, NO_TERMINAL_ANSWER_TAIL, NOT_REACHABLE_WARNING_LEAD,
-    NOTE_CLEARED_LINE, NOTE_HELD_LINE, NOTE_SET_LINE, NOTHING_HELD_LEAD, NOTHING_SENT_LEAD,
-    NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD, OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD,
-    OFF_LINE_OFF, OFF_LINE_SCOPE, OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, ONLY_THIS_SESSION_TAIL,
-    OUTBOUND_ESCALATED, OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER,
-    PENDING_ACCESS_COMMANDS, PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE,
-    PENDING_ESCALATED_COMMANDS, PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD,
-    PENDING_NONE_TAIL, PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE,
-    PENDING_SESSION_LEFT_LEAD, PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PRIVATE_RELAY_AUDIENCE,
-    PROPAGATION_NODES_KEY, PUBLIC_RELAY_AUDIENCE, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD,
-    QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM, RATE_LIMITED_IN_THE_LAST,
-    RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL, RATE_LIMITED_NEXT_LEAD,
-    RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
-    RELAY_UNREACHABLE_WARNING_TAIL, REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH,
-    REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD,
-    REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
-    SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD,
-    SESSIONS_WORD, SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
-    SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
-    STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
-    START_RNSD_WARNING_TAIL, STATUS_CARD_PREVIEW_ROW, STATUS_PROGRESS_TEMPLATE,
-    STATUS_UNREACHABLE_TAIL, STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD,
-    SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
-    TOO_LARGE_REFUSAL_TEMPLATE, TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL,
-    TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL,
-    UNREACHABLE_WARNING_CLOSE, UNREACHABLE_WARNING_LEAD, UNSERVABLE_LEAD, UNSERVABLE_REFUSE,
+    KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL, KNOCKS_TABLE_HEADER, LAST_ANNOUNCE_KEY,
+    LEAVING_FOR_SESSION_EXIT, LEFT_STATE_LEAD, LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE,
+    LIST_UNREACHABLE_TAIL, LOCAL_RNSD_AUDIENCE, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
+    LOST_CONNECTION_WARNING_LEAD, NO_TERMINAL_ANSWER_LEAD, NO_TERMINAL_ANSWER_MIDDLE,
+    NO_TERMINAL_ANSWER_TAIL, NOT_REACHABLE_WARNING_LEAD, NOTE_CLEARED_LINE, NOTE_HELD_LINE,
+    NOTE_SET_LINE, NOTHING_HELD_LEAD, NOTHING_SENT_LEAD, NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD,
+    OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_SCOPE,
+    OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, ONLY_THIS_SESSION_TAIL, OUTBOUND_ESCALATED,
+    OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER, PENDING_ACCESS_COMMANDS,
+    PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE, PENDING_ESCALATED_COMMANDS,
+    PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD, PENDING_NONE_TAIL,
+    PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE, PENDING_SESSION_LEFT_LEAD,
+    PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PROPAGATION_NODES_KEY, QUIET_SYNC_ALL_PROCESSED,
+    QUIET_SYNC_LEAD, QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM,
+    RATE_LIMITED_IN_THE_LAST, RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL,
+    RATE_LIMITED_NEXT_LEAD, RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
+    REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL,
+    REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD,
+    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY,
+    SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
+    SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
+    SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
+    STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL, START_RNSD_WARNING_TAIL,
+    STATUS_CARD_PREVIEW_ROW, STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL,
+    STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD, SUPERSEDED_STATE_TAIL,
+    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, TOO_LARGE_REFUSAL_TEMPLATE,
+    TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL, TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD,
+    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNSERVABLE_LEAD, UNSERVABLE_REFUSE,
     UNSERVABLE_SIZE_LEAD, UNSERVABLE_SIZE_LIMIT, UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL,
     UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT,
     VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
@@ -2376,14 +2368,6 @@ fn interface_states() -> Vec<String> {
     let reason = || "<reason>".to_string();
     [
         InterfaceState::Connected,
-        InterfaceState::Unreachable {
-            reason: reason(),
-            retrying: true,
-        },
-        InterfaceState::Unreachable {
-            reason: reason(),
-            retrying: false,
-        },
         InterfaceState::Connecting { dial_failure: None },
         InterfaceState::Connecting {
             dial_failure: Some(DialFailure {
@@ -2398,10 +2382,6 @@ fn interface_states() -> Vec<String> {
         // Every row spelt out with no `_` arm, so a new variant stops this compiling until
         // the list above builds it too.
         InterfaceState::Connected
-        | InterfaceState::Unreachable { retrying: true, .. }
-        | InterfaceState::Unreachable {
-            retrying: false, ..
-        }
         | InterfaceState::Connecting { dial_failure: None }
         | InterfaceState::Connecting {
             dial_failure: Some(_),
@@ -2546,33 +2526,12 @@ fn progress_hits(label: &str, text: &str, quotes: &[String]) -> Vec<String> {
     hits
 }
 
-/// What `MeshConfig::validate` says of an enabled mesh with no interfaces.
-fn empty_interfaces_error() -> String {
-    MeshConfig {
-        enabled: true,
-        interfaces: vec![],
-        ..Default::default()
-    }
-    .validate(true)
-    .expect_err("an enabled mesh with no interfaces is refused")
-    .to_string()
-}
-
 /// Each `WARNING:` line `.mesh on` prints for an interface that did not come up,
 /// `<label>` and `<reason>` standing for the interface and the cause.
 fn interface_warning_lines() -> Vec<String> {
-    let unreachable = |label: &str, tail: &str| {
-        format!(
-            "{WARNING_LEAD}{label}{UNREACHABLE_WARNING_LEAD}<reason>{UNREACHABLE_WARNING_CLOSE}{tail}"
-        )
-    };
     let not_reachable =
         |tail: &str| format!("{WARNING_LEAD}<label>{NOT_REACHABLE_WARNING_LEAD}<reason>{tail}");
     vec![
-        unreachable("<label>", LOCAL_UNREACHABLE_WARNING_TAIL),
-        unreachable("<label>", LOOPBACK_UNREACHABLE_WARNING_TAIL),
-        unreachable(LAN_WARNING_LABEL, LAN_UNREACHABLE_WARNING_TAIL),
-        unreachable("<label>", RELAY_UNREACHABLE_WARNING_TAIL),
         not_reachable(START_RNSD_WARNING_TAIL),
         not_reachable(REDIALING_WARNING_TAIL),
         format!("{WARNING_LEAD}<label>{CONNECTING_WARNING_TAIL}"),
@@ -2586,16 +2545,10 @@ fn interface_warning_lines() -> Vec<String> {
 /// `interface_warning_lines` lists them, each labelled `<label>` with reason `<reason>`.
 fn interface_warning_statuses() -> Vec<InterfaceStatus> {
     let reason = || "<reason>".to_string();
-    let status =
-        |kind: InterfaceKind, endpoint: Option<&str>, state: InterfaceState| InterfaceStatus {
-            label: "<label>".to_string(),
-            kind,
-            endpoint: endpoint.map(str::to_string),
-            state,
-        };
-    let unreachable = || InterfaceState::Unreachable {
-        reason: reason(),
-        retrying: false,
+    let status = |state: InterfaceState| InterfaceStatus {
+        label: "<label>".to_string(),
+        endpoint: Some("127.0.0.1:37428".to_string()),
+        state,
     };
     let dial_failed = |advice| InterfaceState::Connecting {
         dial_failure: Some(DialFailure {
@@ -2604,46 +2557,17 @@ fn interface_warning_statuses() -> Vec<InterfaceStatus> {
         }),
     };
     let statuses = vec![
-        status(InterfaceKind::Local, Some("127.0.0.1:37428"), unreachable()),
-        status(
-            InterfaceKind::Private,
-            Some("127.0.0.1:4242"),
-            unreachable(),
-        ),
-        status(InterfaceKind::Lan, None, unreachable()),
-        status(
-            InterfaceKind::Private,
-            Some("relay.example.net:4242"),
-            unreachable(),
-        ),
-        status(
-            InterfaceKind::Local,
-            None,
-            dial_failed(DialAdvice::StartRnsd),
-        ),
-        status(
-            InterfaceKind::Local,
-            None,
-            dial_failed(DialAdvice::Redialing),
-        ),
-        status(
-            InterfaceKind::Private,
-            None,
-            InterfaceState::Connecting { dial_failure: None },
-        ),
-        status(
-            InterfaceKind::Private,
-            None,
-            InterfaceState::Disconnected { reason: reason() },
-        ),
+        status(dial_failed(DialAdvice::StartRnsd)),
+        status(dial_failed(DialAdvice::Redialing)),
+        status(InterfaceState::Connecting { dial_failure: None }),
+        status(InterfaceState::Disconnected { reason: reason() }),
     ];
     for status in &statuses {
         // Every state and advice spelt out with no `_` arm, so a new variant stops this
         // compiling until the list above builds it too.
         match &status.state {
             InterfaceState::Connected => panic!("a connected interface prints no warning"),
-            InterfaceState::Unreachable { .. }
-            | InterfaceState::Connecting { dial_failure: None }
+            InterfaceState::Connecting { dial_failure: None }
             | InterfaceState::Connecting {
                 dial_failure:
                     Some(DialFailure {
@@ -2655,35 +2579,6 @@ fn interface_warning_statuses() -> Vec<InterfaceStatus> {
         }
     }
     statuses
-}
-
-/// The `InterfaceStatus.kind` each configured interface type runs under.
-fn interface_kinds() -> Vec<InterfaceKind> {
-    [
-        MeshInterface::Lan,
-        MeshInterface::Local {
-            port: None,
-            instance: None,
-        },
-        MeshInterface::Private {
-            host: "relay.example.net".to_string(),
-            port: 4242,
-        },
-        MeshInterface::Public {
-            host: "relay.example.net".to_string(),
-            port: 4242,
-        },
-    ]
-    .iter()
-    // Every type spelt out with no `_` arm, so a new one stops this compiling until the
-    // list above builds it too.
-    .map(|interface| match interface {
-        MeshInterface::Lan
-        | MeshInterface::Local { .. }
-        | MeshInterface::Private { .. }
-        | MeshInterface::Public { .. } => interface.kind(),
-    })
-    .collect()
 }
 
 /// The line a verb prints while it asks the network for a route to `<dest8>`.
@@ -3955,13 +3850,8 @@ fn the_commands_and_deployment_pages_quote_the_interface_states_config_show_prin
 }
 
 #[test]
-fn the_configuration_page_quotes_the_local_refusals_as_the_code_bails() {
-    let needles = [
-        LOCAL_TAKES_NO_HOST,
-        LOCAL_EMPTY_INSTANCE,
-        LOCAL_LISTED_TWICE,
-    ]
-    .map(|refusal| format!("`{refusal}`"));
+fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
+    let needles = [LOCAL_EMPTY_INSTANCE, RNSD_PORT_ZERO].map(|refusal| format!("`{refusal}`"));
     assert_phrase_fixture(&needles);
 
     let Some(wiki) = wiki_dir() else { return };
@@ -3969,7 +3859,7 @@ fn the_configuration_page_quotes_the_local_refusals_as_the_code_bails() {
     let validation = section(&wiki_page(&wiki, label), "## Validation")
         .expect("Mesh-Configuration.md has a Validation section");
     report(
-        "local refusals the Validation section does not quote",
+        "rnsd refusals the Validation section does not quote",
         &phrase_hits(label, &validation, &needles),
     );
 }
@@ -4207,9 +4097,9 @@ fn the_commands_and_deployment_pages_quote_the_interface_warning_lines() {
 }
 
 /// `interface_warning_lines` is every line `interface_warnings` prints, so a warning arm
-/// the list does not spell out turns this red before it ships unquoted. Every interface
-/// kind in every state behind every endpoint shape goes through as well, so an arm keyed
-/// on a kind or endpoint the ordered list does not build is caught too.
+/// the list does not spell out turns this red before it ships unquoted. Every state
+/// behind every endpoint shape goes through as well, so an arm keyed on an endpoint the
+/// ordered list does not build is caught too.
 #[test]
 fn the_interface_warning_lines_are_every_warning_the_code_prints() {
     let statuses = interface_warning_statuses();
@@ -4231,29 +4121,26 @@ fn the_interface_warning_lines_are_every_warning_the_code_prints() {
         }
     }
     let lines = interface_warning_lines();
-    for kind in interface_kinds() {
-        for state in &states {
-            for endpoint in [Some("127.0.0.1:4242"), Some("relay.example.net:4242"), None] {
-                let status = InterfaceStatus {
-                    label: "<label>".to_string(),
-                    kind,
-                    endpoint: endpoint.map(str::to_string),
-                    state: state.clone(),
-                };
-                let printed = interface_warnings(std::slice::from_ref(&status));
-                let expected = usize::from(*state != InterfaceState::Connected);
-                assert_eq!(
-                    printed.len(),
-                    expected,
-                    "kind {kind:?}, state {state:?}, endpoint {endpoint:?} printed {printed:?}"
+    for state in &states {
+        for endpoint in [Some("127.0.0.1:4242"), Some("@rns/default"), None] {
+            let status = InterfaceStatus {
+                label: "<label>".to_string(),
+                endpoint: endpoint.map(str::to_string),
+                state: state.clone(),
+            };
+            let printed = interface_warnings(std::slice::from_ref(&status));
+            let expected = usize::from(*state != InterfaceState::Connected);
+            assert_eq!(
+                printed.len(),
+                expected,
+                "state {state:?}, endpoint {endpoint:?} printed {printed:?}"
+            );
+            for line in &printed {
+                assert!(
+                    lines.contains(line),
+                    "state {state:?}, endpoint {endpoint:?} printed {line:?}, \
+                     which interface_warning_lines does not list"
                 );
-                for line in &printed {
-                    assert!(
-                        lines.contains(line),
-                        "kind {kind:?}, state {state:?}, endpoint {endpoint:?} printed {line:?}, \
-                         which interface_warning_lines does not list"
-                    );
-                }
             }
         }
     }
@@ -4266,21 +4153,6 @@ fn the_interface_warning_lines_are_every_warning_the_code_prints() {
         })
         .collect();
     assert_eq!(interface_warnings(&connected), Vec::<String>::new());
-}
-
-/// The Configuration page quotes the error `validate` returns for an enabled mesh with no
-/// interfaces.
-#[test]
-fn the_configuration_page_quotes_the_empty_interfaces_error_validate_returns() {
-    let needles = [empty_interfaces_error()];
-    assert_phrase_fixture(&needles);
-
-    let Some(wiki) = wiki_dir() else { return };
-    let label = "Mesh-Configuration.md";
-    report(
-        "empty-interfaces errors the page does not quote",
-        &phrase_hits(label, &wiki_page(&wiki, label), &needles),
-    );
 }
 
 /// The Mesh page's inbox section quotes the three full-text pointers, the not-kept note,
@@ -4743,25 +4615,14 @@ fn the_log_path_variable_the_pages_name_is_the_one_the_code_reads() {
     report("log path statements that differ from the code", &hits);
 }
 
-/// The Commands and Deployment pages quote the failure texts the node formats as it
-/// joins: the `Mesh relay` and `Local rnsd` failure texts, the hint appended when every
-/// configured interface is a loopback relay and the `lan` bind failure, each piece of
-/// text around a placeholder as the node spells it.
+/// The Commands and Deployment pages quote the `Local rnsd` failure text the node formats
+/// as it joins, each piece of text around a placeholder as the node spells it.
 #[test]
 fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
-    // RELAY_JOIN_FAILURE_KIND is left out: ` (type: ` is too short to tell a quote of it
-    // from any other mention.
     let needles = [
-        RELAY_JOIN_FAILURE_LEAD,
-        RELAY_JOIN_FAILURE_REASON,
-        RELAY_JOIN_FAILURE_TAIL,
         LOCAL_JOIN_FAILURE_LEAD,
         LOCAL_JOIN_FAILURE_REASON,
         LOCAL_JOIN_FAILURE_TAIL,
-        LOOPBACK_HINT_LEAD,
-        LOOPBACK_HINT_TAIL,
-        LAN_BIND_FAILURE_LEAD,
-        LAN_BIND_FAILURE_TAIL,
     ]
     .map(|piece| piece.trim().to_string());
     assert_phrase_fixture(&needles);
@@ -4772,95 +4633,6 @@ fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats
         hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
     }
     report("join failure pieces the pages do not quote", &hits);
-}
-
-/// The past-cap idle line `reconnect_line` prints for `label`, the cap spelled `4`.
-/// `RECONNECT_GREETINGS_PER_HOUR` is not re-exported from its private module, so
-/// `the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour` holds it to four
-/// and `reconnect_line` to this splice order, and
-/// `the_pages_quote_the_upstream_and_network_change_lines` holds its declaration.
-fn past_cap_line(label: &str) -> String {
-    format!("{label}{RECONNECT_PAST_CAP_LEAD}4{RECONNECT_PAST_CAP_TAIL}")
-}
-
-/// The two idle lines a relay restart prints are quoted in the Deployment page's Relay
-/// gotchas, with the example line and the word that the greeting goes out inside the
-/// floor too; the Mesh page's inbox section and the Commands page carry the same two lines.
-#[test]
-fn the_pages_quote_the_relay_restart_idle_lines() {
-    let lines = [
-        format!("[mesh] <label>{RECONNECT_ANNOUNCED_TAIL}"),
-        past_cap_line("[mesh] <label>"),
-    ];
-    let mut gotchas_needles = lines.to_vec();
-    gotchas_needles.push(format!(
-        "[mesh] private relay.example.com:4242{RECONNECT_ANNOUNCED_TAIL}"
-    ));
-    gotchas_needles.extend(
-        [
-            "forgets every path it held through the closed sockets",
-            "answers path requests only from its own table",
-            "no `.mesh off`/`.mesh on` is needed",
-            "even when the node announced less than five minutes earlier",
-        ]
-        .map(String::from),
-    );
-    assert_phrase_fixture(&gotchas_needles);
-
-    let Some(wiki) = wiki_dir() else { return };
-    let gotchas = section(&wiki_page(&wiki, "Mesh-Deployment.md"), "## Relay gotchas")
-        .expect("Mesh-Deployment.md has a Relay gotchas section");
-    let mut hits = phrase_hits(
-        "Mesh-Deployment.md's Relay gotchas",
-        &gotchas,
-        &gotchas_needles,
-    );
-    let inbox = section(
-        &wiki_page(&wiki, "Mesh.md"),
-        "## Notifications and the inbox",
-    )
-    .expect("Mesh.md has a Notifications and the inbox section");
-    hits.extend(phrase_hits("Mesh.md's inbox section", &inbox, &lines));
-    let label = "Mesh-Commands.md";
-    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &lines));
-    report("relay-restart idle lines the pages do not quote", &hits);
-}
-
-/// Each page quotes the past-cap line next to the cap it stands for and says the
-/// reconnect greeting goes out inside the announce floor too.
-#[test]
-fn the_pages_quote_the_past_cap_line_beside_its_cap_and_the_floor_it_skips() {
-    let past_cap = format!("`{}`", past_cap_line("[mesh] <label>"));
-    let floor = "even when the node announced less than five minutes earlier";
-    let cap = "more than four reconnects within an hour";
-    assert_phrase_fixture(&[past_cap.clone(), floor.to_string(), cap.to_string()]);
-
-    let Some(wiki) = wiki_dir() else { return };
-    let mut hits = Vec::new();
-    for label in ["Mesh.md", "Mesh-Commands.md", "Mesh-Deployment.md"] {
-        let text = flat(&wiki_page(&wiki, label));
-        require_phrase(&mut hits, label, &text, floor);
-        let Some(at) = text.find(&past_cap) else {
-            hits.push(format!("{label}: does not quote the past-cap line"));
-            continue;
-        };
-        // The qualifier sits in the same sentence, before or after the quote.
-        let mut start = at.saturating_sub(160);
-        let mut end = (at + past_cap.len() + 160).min(text.len());
-        while !text.is_char_boundary(start) {
-            start -= 1;
-        }
-        while !text.is_char_boundary(end) {
-            end += 1;
-        }
-        let around = &text[start..end];
-        if !around.contains(cap) {
-            hits.push(format!(
-                "{label}: quotes the past-cap line without saying it is for a relay that reconnected more than four times within an hour: {around}"
-            ));
-        }
-    }
-    report("past-cap quotes that differ from the code", &hits);
 }
 
 /// The Deployment page's "Moving between networks" section and the Commands page quote
@@ -4889,49 +4661,6 @@ fn the_pages_quote_the_upstream_greeting_lines() {
     let label = "Mesh-Commands.md";
     hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &lines));
     report("upstream greeting lines the pages do not quote", &hits);
-}
-
-/// The Commands and Deployment pages quote the reconnect idle lines for a failed
-/// announce and for a session that does not announce.
-#[test]
-fn the_pages_quote_the_unannounced_reconnect_lines() {
-    let needles = [RECONNECT_FAILED_TAIL, RECONNECT_UNANNOUNCED_TAIL]
-        .map(|tail| format!("[mesh] <label>{tail}"));
-    assert_phrase_fixture(&needles);
-
-    let Some(wiki) = wiki_dir() else { return };
-    let mut hits = Vec::new();
-    for label in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
-        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
-    }
-    report("unannounced reconnect lines the pages do not quote", &hits);
-}
-
-/// The Mesh page's inbox section and the Commands page's `.mesh on` section quote the
-/// idle line a late relay prints once it connects.
-#[test]
-fn the_pages_quote_the_connect_idle_line() {
-    let line = format!("[mesh] <label>{CONNECTED_IDLE_TAIL}");
-    let quoted = format!("`{line}`");
-    // The quoted needle contains the bare one, so each goes through the fixture alone.
-    assert_phrase_fixture(std::slice::from_ref(&line));
-    assert_phrase_fixture(std::slice::from_ref(&quoted));
-
-    let Some(wiki) = wiki_dir() else { return };
-    let inbox = section(
-        &wiki_page(&wiki, "Mesh.md"),
-        "## Notifications and the inbox",
-    )
-    .expect("Mesh.md has a Notifications and the inbox section");
-    let on = section(&wiki_page(&wiki, "Mesh-Commands.md"), "### `.mesh on`")
-        .expect("Mesh-Commands.md has a `.mesh on` section");
-    let mut hits = phrase_hits("Mesh.md's inbox section", &inbox, &[line]);
-    hits.extend(phrase_hits(
-        "Mesh-Commands.md's `.mesh on` section",
-        &on,
-        &[quoted],
-    ));
-    report("connect idle lines the pages do not quote", &hits);
 }
 
 /// The `.mesh access ask` entry quotes the reports for a knock that drew no reply or could
@@ -6949,28 +6678,28 @@ fn the_configuration_page_quotes_the_propagation_nodes_refusal() {
 /// form Linux and Android show, and it says the 4242 listener is on loopback, that
 /// sessions on this host do not need it, and that other hosts need a reachable
 /// `listen_ip`; the two-laptop walk says it is stage 1 of the mesh test plan, that both
-/// sessions attach over the shared instance with no `private` entry at 4242, its yaml
-/// block is the `local` entry under `enabled: true`, its text block is the one line
-/// `joined_line` prints, and the prose after it names `.mesh config show` for the
-/// interfaces with the `@rns/default` form.
+/// sessions attach over the shared instance without dialing 4242, its yaml block is
+/// `enabled: true` alone, its text block is the one line `joined_line` prints, and the
+/// prose after it names `.mesh config show` for the interfaces with the `@rns/default`
+/// form.
 #[test]
-fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local() {
+fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rnsd() {
     let joined = joined_line_needle();
     let reach = format!("{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}");
     let rung_needles = [
-        "`local` makes Coyote a shared-instance client of the host's own `rnsd`".to_string(),
+        "Coyote joins the mesh as a shared-instance client of the host's own `rnsd`".to_string(),
         "the shipped `local rnsd at 127.0.0.1:37428` (on Linux and Android the abstract socket, `local rnsd at @rns/default`) is that daemon.".to_string(),
         format!("the `reach` row of `.mesh config show` reads `{reach}`"),
         format!("reads `{reach}` (`@rns/default` in place of the address on Linux and Android)."),
-        "The daemon keeps its 4242 listener on loopback for a `type: private` session on this host; sessions on this host do not need it.".to_string(),
+        "The daemon keeps its 4242 listener on loopback; sessions on this host do not need it.".to_string(),
         "For other hosts to use this one as their relay, set its `listen_ip` to an address they can reach and firewall the port (see [Mesh Platform Support](Mesh-Platform-Support)).".to_string(),
     ];
     let walk_needles = [
-        "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.interfaces`.",
-        "Both sessions attach to their host's rnsd over its shared instance, so no `private` entry pointing at the daemon's 4242 listener is needed.",
+        "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.rnsd`.",
+        "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
         "`.mesh config show` lists your whole user hash, session hash and session id and the interfaces that came up (`local rnsd at 127.0.0.1:37428 connected`; on Linux and Android `local rnsd at @rns/default`, the abstract socket, in place of the address).",
-        "`Local rnsd at 127.0.0.1:37428 (type: local) is not reachable`",
+        "`Local rnsd at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
     assert_phrase_fixture(&rung_needles);
@@ -6996,9 +6725,9 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_type_local()
             .map(|line| line.trim().to_string())
             .collect()
     };
-    if fence("yaml") != ["mesh:", "enabled: true", "interfaces:", "- type: local"] {
+    if fence("yaml") != ["mesh:", "enabled: true"] {
         hits.push(
-            "Mesh-Deployment.md: the two-laptop walk's `mesh:` block is not the local entry under `enabled: true`"
+            "Mesh-Deployment.md: the two-laptop walk's `mesh:` block is not `enabled: true` alone"
                 .to_string(),
         );
     }
@@ -7068,15 +6797,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(LISTED_PATHS_PER_PEER, 512);
     assert_eq!(
+        [LOCAL_EMPTY_INSTANCE, RNSD_PORT_ZERO],
         [
-            LOCAL_TAKES_NO_HOST,
-            LOCAL_EMPTY_INSTANCE,
-            LOCAL_LISTED_TWICE
-        ],
-        [
-            "type 'local' takes no host; use port and instance to pick the local rnsd",
-            "type 'local' requires a non-empty instance when one is given",
-            "mesh.interfaces lists local more than once; only one shared-instance client can be attached per process",
+            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
+            "mesh.rnsd.port 0 is out of range; use 1-65535",
         ]
     );
     assert_eq!(
@@ -7103,8 +6827,6 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         interface_states(),
         [
             "connected",
-            "unreachable, retrying: <reason>",
-            "unreachable: <reason>",
             "connecting",
             "connecting, retrying: <reason>",
             "lost, retrying: <reason>",
@@ -7254,14 +6976,6 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ]
     );
     assert_eq!(
-        [LAN_AUDIENCE, PRIVATE_RELAY_AUDIENCE, PUBLIC_RELAY_AUDIENCE],
-        [
-            "everyone on this LAN",
-            "everyone joined to that relay",
-            "anyone on the internet who reaches that relay",
-        ]
-    );
-    assert_eq!(
         [
             STATUS_CARD_PREVIEW_ROW,
             BRIEF_AUTO_PREVIEW_ROW,
@@ -7346,20 +7060,12 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         [
-            LOCAL_UNREACHABLE_WARNING_TAIL,
-            LOOPBACK_UNREACHABLE_WARNING_TAIL,
-            LAN_UNREACHABLE_WARNING_TAIL,
-            RELAY_UNREACHABLE_WARNING_TAIL,
             START_RNSD_WARNING_TAIL,
             REDIALING_WARNING_TAIL,
             CONNECTING_WARNING_TAIL,
             DISCONNECTED_WARNING_TAIL,
         ],
         [
-            "; sessions on this machine cannot reach each other until that is fixed (start rnsd or fix mesh.interfaces) and the mesh is restarted with `.mesh off`, then `.mesh on`.",
-            "; sessions on this machine cannot reach each other until a local Reticulum daemon (rnsd) is listening there.",
-            "; sessions on this link-local segment are out of reach.",
-            "; sessions behind that relay are out of reach.",
             "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects",
             "; the transport keeps redialing it, and `.mesh config show` shows when it connects",
             " has not finished connecting; mesh traffic through it waits until it does",
@@ -7369,24 +7075,14 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         [
             WARNING_LEAD,
-            LAN_WARNING_LABEL,
-            UNREACHABLE_WARNING_LEAD,
-            UNREACHABLE_WARNING_CLOSE,
             NOT_REACHABLE_WARNING_LEAD,
             LOST_CONNECTION_WARNING_LEAD,
         ],
         [
             "WARNING: ",
-            "lan",
-            " is unreachable (",
-            ")",
             " is not reachable yet: ",
             " lost its connection: ",
         ]
-    );
-    assert_eq!(
-        empty_interfaces_error(),
-        "mesh.interfaces is empty; list at least one interface (the default is a single {type: local} entry, the local rnsd)"
     );
     assert_eq!(
         stale_legend(),
@@ -7428,53 +7124,15 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         [
-            RELAY_JOIN_FAILURE_LEAD,
-            RELAY_JOIN_FAILURE_KIND,
-            RELAY_JOIN_FAILURE_REASON,
-            RELAY_JOIN_FAILURE_TAIL,
             LOCAL_JOIN_FAILURE_LEAD,
             LOCAL_JOIN_FAILURE_REASON,
             LOCAL_JOIN_FAILURE_TAIL,
-            LOOPBACK_HINT_LEAD,
-            LOOPBACK_HINT_TAIL,
-            LAN_BIND_FAILURE_LEAD,
-            LAN_BIND_FAILURE_TAIL,
         ],
         [
-            "Mesh relay ",
-            " (type: ",
-            ") is unreachable: ",
-            ". This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay.",
             "Local rnsd at ",
-            " (type: local) is not reachable: ",
-            ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces.",
-            " Nothing is listening on ",
-            ". The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment.",
-            "Failed to bind the mesh lan interface: ",
-            ". Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment.",
+            " is not reachable: ",
+            ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd.",
         ]
-    );
-    assert_eq!(
-        [
-            CONNECTED_IDLE_TAIL,
-            RECONNECT_ANNOUNCED_TAIL,
-            RECONNECT_PAST_CAP_LEAD,
-            RECONNECT_PAST_CAP_TAIL,
-            RECONNECT_FAILED_TAIL,
-            RECONNECT_UNANNOUNCED_TAIL,
-        ],
-        [
-            " connected",
-            " reconnected; announced",
-            " reconnected again (more than ",
-            " times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now",
-            " reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log).",
-            " reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote.",
-        ]
-    );
-    assert_eq!(
-        past_cap_line("[mesh] <label>"),
-        "[mesh] <label> reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
     );
     assert_eq!(
         dispositions().map(Disposition::wire_name),
@@ -8126,9 +7784,8 @@ mod mesh_docs {
     /// The protocol's name as the wiki's Mesh page and the README's mesh section lead with it.
     /// Twin of SCOPE_NAME in src/mesh/pins.rs; both are checked against the README lead.
     const SCOPE_LEAD: &str = "SCOPE: Session Coordination & Presence Exchange";
-    /// The shipped `mesh.interfaces` default as the README's and the Configuration page's
-    /// Default cells spell it.
-    const INTERFACES_DEFAULT: &str = "`[{type: local}]`";
+    /// What the README's and the Configuration page's `rnsd.port` rows say a set port does.
+    const RNSD_PORT_ON_EVERY_PLATFORM: &str = "dials TCP `127.0.0.1:<port>` on every platform";
     /// The live-sharing sentence the two-sessions prose carries on the Deployment and
     /// Configuration pages alike, whitespace flattened: the trust list is reloaded before
     /// every decision and written under its lock, so nothing needs splitting for a change
@@ -9427,13 +9084,13 @@ mod mesh_docs {
             .join(" ")
     }
 
-    /// The `interfaces:` line of `text` and every line indented deeper than it.
-    fn interfaces_block(label: &str, text: &str) -> String {
+    /// The `rnsd:` line of `text` and every line indented deeper than it.
+    fn rnsd_block(label: &str, text: &str) -> String {
         let lines: Vec<&str> = text.lines().collect();
         let start = lines
             .iter()
-            .position(|line| line.trim_start().starts_with("interfaces:"))
-            .unwrap_or_else(|| panic!("{label} has no `interfaces:` block"));
+            .position(|line| line.trim_start().starts_with("rnsd:"))
+            .unwrap_or_else(|| panic!("{label} has no `rnsd:` block"));
         let indent = |line: &str| line.len() - line.trim_start().len();
         let head = indent(lines[start]);
         let body = lines[start + 1..]
@@ -9555,47 +9212,50 @@ mod mesh_docs {
         );
     }
 
-    /// The `interfaces:` block is one text on every surface: the example and the
-    /// Configuration page's yaml carry the template's lines byte for byte, and the template's
-    /// default is the local rnsd entry, which the page's Keys table spells as the README does.
+    /// The `rnsd:` block is one text on every surface: the example and the Configuration
+    /// page's yaml carry the template's lines byte for byte, both keys default to null, and
+    /// the page's `rnsd.port` row says a set port is dialed over TCP on every platform.
     /// The template/example comparison runs on every run.
     #[test]
-    fn the_interfaces_block_is_byte_identical_across_the_template_the_example_and_the_configuration_page()
-     {
-        let template = interfaces_block(
+    fn the_rnsd_block_is_byte_identical_across_the_template_the_example_and_the_configuration_page()
+    {
+        let template = rnsd_block(
             "assets/config-template.yaml",
             &read(repo_root().join("assets/config-template.yaml")),
         );
-        let example = interfaces_block(
+        let example = rnsd_block(
             "config.example.yaml",
             &read(repo_root().join("config.example.yaml")),
         );
         assert_eq!(
             example, template,
-            "config.example.yaml's `interfaces:` block differs from the template"
+            "config.example.yaml's `rnsd:` block differs from the template"
         );
-        for needle in ["type: local", "#   port: 37428", "#   instance: default"] {
+        for needle in [
+            "instance: null",
+            "port: null",
+            "Set, the node dials TCP 127.0.0.1:<port> on every platform",
+        ] {
             assert!(
                 template.contains(needle),
-                "the template's `interfaces:` block does not say {needle}:\n{template}"
+                "the template's `rnsd:` block does not say {needle}:\n{template}"
             );
         }
 
         let Some(wiki) = wiki_dir() else { return };
         let configuration = read(wiki.join("Mesh-Configuration.md"));
-        let page = interfaces_block("Mesh-Configuration.md", &configuration);
+        let page = rnsd_block("Mesh-Configuration.md", &configuration);
         assert_eq!(
             page, template,
-            "Mesh-Configuration.md's `interfaces:` block differs from the template"
+            "Mesh-Configuration.md's `rnsd:` block differs from the template"
         );
         let row = configuration
             .lines()
-            .find(|line| line.starts_with("| `interfaces`"))
-            .expect("Mesh-Configuration.md's Keys table has an `interfaces` row");
-        assert_eq!(
-            table_cells(row)[2],
-            INTERFACES_DEFAULT,
-            "Mesh-Configuration.md's `interfaces` Default cell is not the shipped local rnsd entry: {row}"
+            .find(|line| line.starts_with("| `rnsd.port`"))
+            .expect("Mesh-Configuration.md's Keys table has an `rnsd.port` row");
+        assert!(
+            row.contains(RNSD_PORT_ON_EVERY_PLATFORM),
+            "Mesh-Configuration.md's `rnsd.port` row does not say it {RNSD_PORT_ON_EVERY_PLATFORM}: {row}"
         );
     }
 
@@ -9656,48 +9316,27 @@ mod mesh_docs {
         assert_eq!(cells[4], "1 to 4194304 when enabled", "{row}");
     }
 
-    /// The join failures, the loopback hint and the `lan` bind failure are built from the
-    /// pieces doc_drift holds the Commands and Deployment pages to. The producers are
-    /// private, so their format strings are read here, each the only one of its kind.
+    /// The join failure is built from the pieces doc_drift holds the Commands and
+    /// Deployment pages to. The producer is private, so its format string is read here,
+    /// the only one of its kind.
     #[test]
     fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
-        for (producer, format, lead) in [
-            (
-                "join_tcp",
-                "\"{RELAY_JOIN_FAILURE_LEAD}{endpoint}{RELAY_JOIN_FAILURE_KIND}{kind}{RELAY_JOIN_FAILURE_REASON}{reason}{RELAY_JOIN_FAILURE_TAIL}\"",
-                "{RELAY_JOIN_FAILURE_LEAD}",
-            ),
-            (
-                "join_local",
-                "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"",
-                "{LOCAL_JOIN_FAILURE_LEAD}",
-            ),
-            (
-                "loopback_hint",
-                "\"{LOOPBACK_HINT_LEAD}{endpoint}{LOOPBACK_HINT_TAIL}\"",
-                "{LOOPBACK_HINT_LEAD}",
-            ),
-            (
-                "lan_bind_failure_message",
-                "\"{LAN_BIND_FAILURE_LEAD}{err}{LAN_BIND_FAILURE_TAIL}\"",
-                "{LAN_BIND_FAILURE_LEAD}",
-            ),
-        ] {
-            let body = fn_body("src/mesh/node.rs", producer);
-            assert!(
-                formats(&body, format),
-                "src/mesh/node.rs's {producer} no longer formats {format}, the pieces doc_drift holds the pages to"
-            );
-            let literals: Vec<String> = string_literals(&body)
-                .into_iter()
-                .filter(|literal| literal.starts_with(lead))
-                .collect();
-            assert_eq!(
-                literals.len(),
-                1,
-                "{producer} in src/mesh/node.rs does not format exactly one literal opening {lead:?}: {literals:?}"
-            );
-        }
+        let format = "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"";
+        let lead = "{LOCAL_JOIN_FAILURE_LEAD}";
+        let body = fn_body("src/mesh/node.rs", "join_local");
+        assert!(
+            formats(&body, format),
+            "src/mesh/node.rs's join_local no longer formats {format}, the pieces doc_drift holds the pages to"
+        );
+        let literals: Vec<String> = string_literals(&body)
+            .into_iter()
+            .filter(|literal| literal.starts_with(lead))
+            .collect();
+        assert_eq!(
+            literals.len(),
+            1,
+            "join_local in src/mesh/node.rs does not format exactly one literal opening {lead:?}: {literals:?}"
+        );
     }
 
     /// The upstream greeting lines are built from the `UPSTREAM_*` pieces whose bytes
@@ -9871,36 +9510,10 @@ mod mesh_docs {
             "the Mesh Deployment bullet does not name rnsd: {deployment_row}"
         );
         let how = section("Mesh.md", &page, "## How it works");
-        let bullets: Vec<&str> = how.lines().filter(|line| line.starts_with("- `")).collect();
-        let bullet = |kind: &str| {
-            bullets
-                .iter()
-                .position(|line| line.starts_with(&format!("- `{kind}`")))
-                .unwrap_or_else(|| {
-                    panic!("Mesh.md's interfaces list has no `{kind}` bullet:\n{how}")
-                })
-        };
-        let local_at = bullet("local");
-        let private_at = bullet("private");
-        let lan_at = bullet("lan");
-        assert_eq!(
-            bullets[local_at],
-            "- `local`: shared-instance client of the host's rnsd; the default, `local rnsd at 127.0.0.1:37428` (the abstract socket `@rns/default` on Linux and Android).",
-            "Mesh.md's `local` bullet changed"
-        );
-        assert_eq!(
-            bullets[private_at],
-            "- `private`: TCP client to a relay your team runs; requires `host` and `port`.",
-            "Mesh.md's `private` bullet changed"
-        );
-        assert_eq!(
-            bullets[lan_at],
-            "- `lan`: Reticulum AutoInterface, link-local only; the no-daemon fallback.",
-            "Mesh.md's `lan` bullet changed"
-        );
+        let join = "Coyote joins the mesh only as a shared-instance client of the host's rnsd: `local rnsd at 127.0.0.1:37428` by default (the abstract socket `@rns/default` on Linux and Android).";
         assert!(
-            local_at < private_at && private_at < lan_at,
-            "Mesh.md's interfaces list is not ordered `local`, `private`, `lan`:\n{how}"
+            flat(&how).contains(join),
+            "Mesh.md's How it works does not say {join:?}:\n{how}"
         );
         let quick_start = flat(&section("Mesh.md", &page, "## Quick start"));
         assert!(
@@ -9909,30 +9522,12 @@ mod mesh_docs {
         );
     }
 
-    /// The reconnect and connect idle lines are spliced in the order doc_drift splices them
-    /// in, the `4` doc_drift spells in the past-cap line follows
-    /// `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes` the pages give for the floor
-    /// follows `REANNOUNCE_FLOOR_SECS`. The producers and the announce module are private,
-    /// so their source is read here.
+    /// The `4` the pages give for the hourly greeting cap follows
+    /// `RECONNECT_GREETINGS_PER_HOUR` and the `five minutes` they give for the floor
+    /// follows `REANNOUNCE_FLOOR_SECS`. The announce module is private, so its source is
+    /// read here.
     #[test]
-    fn the_idle_lines_splice_in_doc_drifts_order_and_the_cap_is_four_an_hour() {
-        let reconnect = fn_body("src/mesh/node.rs", "reconnect_line");
-        for format in [
-            "\"{label}{RECONNECT_ANNOUNCED_TAIL}\"",
-            "\"{label}{RECONNECT_PAST_CAP_LEAD}{RECONNECT_GREETINGS_PER_HOUR}{RECONNECT_PAST_CAP_TAIL}\"",
-            "\"{label}{RECONNECT_FAILED_TAIL}\"",
-            "\"{label}{RECONNECT_UNANNOUNCED_TAIL}\"",
-        ] {
-            assert!(
-                formats(&reconnect, format),
-                "src/mesh/node.rs's reconnect_line no longer formats {format}, the order doc_drift splices the label and its parts in"
-            );
-        }
-        let connected = "\"{label}{CONNECTED_IDLE_TAIL}\"";
-        assert!(
-            formats(&fn_body("src/mesh/node.rs", "watch_interfaces"), connected),
-            "src/mesh/node.rs's watch_interfaces no longer formats {connected}, the order doc_drift splices the connect idle line in"
-        );
+    fn the_greeting_cap_is_four_an_hour_and_the_floor_five_minutes() {
         assert_eq!(
             const_u64("src/mesh/announce.rs", "RECONNECT_GREETINGS_PER_HOUR"),
             4,
@@ -10562,7 +10157,7 @@ mod mesh_docs {
             .filter(|line| line.starts_with("### "))
             .collect();
         assert_eq!(rungs.len(), 3, "the ladder has three rungs: {rungs:?}");
-        for (rung, needle) in rungs.iter().zip(["rnsd", "relay", "type: public"]) {
+        for (rung, needle) in rungs.iter().zip(["rnsd", "relay", "public"]) {
             assert!(
                 rung.contains(needle),
                 "ladder rung {rung:?} does not name {needle:?}; the order is local rnsd, team relay, public"
@@ -10889,11 +10484,15 @@ mod mesh_docs {
 
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh-Containers.md"));
-        let local = section("Mesh-Containers.md", &page, "## Running with `type: local`");
+        let local = section(
+            "Mesh-Containers.md",
+            &page,
+            "## Running with the local rnsd",
+        );
         for variable in &variables {
             assert!(
                 local.contains(&format!("`{variable}")),
-                "Mesh-Containers.md's `type: local` section does not name `{variable}`"
+                "Mesh-Containers.md's local rnsd section does not name `{variable}`"
             );
         }
         let rns_spec = format!("rns=={rns_version}");
@@ -10985,42 +10584,10 @@ mod mesh_docs {
         }
     }
 
-    /// The Hooks page scopes `COYOTE_MESH_INTERFACES` to the interfaces connected when
-    /// `mesh.started` fired and at the ones connected when the node left.
-    #[test]
-    fn the_hooks_page_scopes_mesh_interfaces_to_the_start_event() {
-        let Some(wiki) = wiki_dir() else { return };
-        let hooks = read(wiki.join("Hooks.md"));
-        let lines: Vec<&str> = hooks.lines().collect();
-        let at = lines
-            .iter()
-            .position(|line| line.starts_with("- `COYOTE_MESH_INTERFACES`"))
-            .expect("Hooks.md has a `COYOTE_MESH_INTERFACES` bullet");
-        let bullet = std::iter::once(lines[at])
-            .chain(
-                lines[at + 1..]
-                    .iter()
-                    .copied()
-                    .take_while(|line| line.starts_with("  ")),
-            )
-            .collect::<Vec<_>>()
-            .join(" ");
-        for needle in [
-            "when `mesh.started` fired",
-            "refires nothing",
-            "when the node left",
-        ] {
-            assert!(
-                bullet.contains(needle),
-                "Hooks.md's COYOTE_MESH_INTERFACES bullet does not say {needle:?}: {bullet}"
-            );
-        }
-    }
-
     /// The README names the daemon prerequisite with both one-liners and the installer flags,
-    /// shows the shipped `mesh.interfaces` default, and says what the propagation node is and
-    /// is not for; the node's own README points hosts at `--relay` with all four recipes, keeps
-    /// the local default and describes the existing-config path as `write_config` in
+    /// says a set `mesh.rnsd.port` is dialed over TCP on every platform, and says what the
+    /// propagation node is and is not for; the node's own README points hosts at `--relay`
+    /// with all four recipes and describes the existing-config path as `write_config` in
     /// `scripts/mesh-relay.sh` takes it. Reads only the repo, so it runs without the wiki.
     #[test]
     fn the_readme_names_the_daemon_prerequisite_and_the_local_default() {
@@ -11037,19 +10604,11 @@ mod mesh_docs {
         }
         let row = readme
             .lines()
-            .find(|line| line.starts_with("| `mesh.interfaces`"))
-            .expect("README.md has a `mesh.interfaces` table row");
-        assert_eq!(
-            table_cells(row)[1],
-            INTERFACES_DEFAULT,
-            "README.md's `mesh.interfaces` default is not the shipped local rnsd entry: {row}"
-        );
-        let (local_clause, _) = row
-            .split_once("`private`")
-            .expect("README.md's `mesh.interfaces` row describes `private` after `local`");
+            .find(|line| line.starts_with("| `mesh.rnsd.port`"))
+            .expect("README.md has a `mesh.rnsd.port` table row");
         assert!(
-            local_clause.contains("at most once"),
-            "README.md's `mesh.interfaces` row does not say the `local` entry is allowed at most once: {row}"
+            row.contains(RNSD_PORT_ON_EVERY_PLATFORM),
+            "README.md's `mesh.rnsd.port` row does not say it {RNSD_PORT_ON_EVERY_PLATFORM}: {row}"
         );
         let mesh = section("README.md", &readme, "### Mesh");
         for needle in [
@@ -11062,12 +10621,10 @@ mod mesh_docs {
             );
         }
         let node_readme = read(repo_root().join("deployment/propagation-node/README.md"));
-        for needle in ["scripts/mesh-relay.sh --relay", "- type: local"] {
-            assert!(
-                node_readme.contains(needle),
-                "deployment/propagation-node/README.md does not say {needle:?}"
-            );
-        }
+        assert!(
+            node_readme.contains("scripts/mesh-relay.sh --relay"),
+            "deployment/propagation-node/README.md does not say \"scripts/mesh-relay.sh --relay\""
+        );
         let write_config = bash_fn_body("scripts/mesh-relay.sh", "write_config");
         for needle in ["-f \"$RNS_CONFIG\"", "already exists, not touched"] {
             assert!(
@@ -11092,7 +10649,6 @@ mod mesh_docs {
             "--relay <node host>:4242",
             "bash -s -- --relay",
             "-ExecutionPolicy Bypass -File .\\mesh-relay.ps1",
-            "host: <node host>",
         ] {
             assert!(
                 coyote_side.contains(needle),
@@ -13461,79 +13017,6 @@ mod mesh_docs {
         );
     }
 
-    /// The commented `port:` and `instance:` keys under the `local` entry say which one is
-    /// inert where, on every surface that carries the `interfaces:` block: `port` is
-    /// `ignored on Linux and Android` (the abstract socket is dialed there), `instance` is
-    /// `ignored elsewhere` (TCP `127.0.0.1:<port>` is dialed there). The template/example
-    /// half runs on every run; the Configuration page only with `COYOTE_WIKI_DIR`.
-    #[test]
-    fn the_interfaces_twins_say_which_local_key_is_inert_where() {
-        fn check(label: &str, text: &str) {
-            let block = interfaces_block(label, text);
-            let entry = |key: &str| {
-                block
-                    .lines()
-                    .find(|line| line.trim_start().starts_with(&format!("#   {key}")))
-                    .unwrap_or_else(|| {
-                        panic!("{label}'s `interfaces:` block has no `#   {key}` line")
-                    })
-                    .trim()
-                    .to_string()
-            };
-            let port = entry("port: 37428");
-            let instance = entry("instance: default");
-            assert!(
-                !port.contains("ignored elsewhere")
-                    && !instance.contains("ignored on Linux and Android"),
-                "{label}'s `port:` and `instance:` comments name the wrong inert platform: {port} / {instance}"
-            );
-            assert!(
-                port.contains("ignored on Linux and Android"),
-                "{label}'s `port:` comment does not say the key is ignored on Linux and Android: {port}"
-            );
-            assert!(
-                port.contains("macOS, BSD, Windows"),
-                "{label}'s `port:` comment does not name where the TCP port is used: {port}"
-            );
-            assert!(
-                instance.contains("ignored elsewhere"),
-                "{label}'s `instance:` comment does not say the key is ignored elsewhere: {instance}"
-            );
-            assert!(
-                instance.contains("Linux and Android"),
-                "{label}'s `instance:` comment does not name where the abstract socket is dialed: {instance}"
-            );
-            assert!(
-                block.contains("reached through the local rnsd above"),
-                "{label}'s `interfaces:` block does not route the other transports through the local rnsd:\n{block}"
-            );
-        }
-
-        check(
-            "assets/config-template.yaml",
-            &read(repo_root().join("assets/config-template.yaml")),
-        );
-        check(
-            "config.example.yaml",
-            &read(repo_root().join("config.example.yaml")),
-        );
-
-        let Some(wiki) = wiki_dir() else { return };
-        let configuration = read(wiki.join("Mesh-Configuration.md"));
-        check("Mesh-Configuration.md", &configuration);
-        let row = configuration
-            .lines()
-            .find(|line| line.starts_with("| `interfaces` "))
-            .expect("Mesh-Configuration.md's key table has an `interfaces` row");
-        let cells: Vec<&str> = row.split(" | ").map(str::trim).collect();
-        assert!(
-            cells
-                .get(3)
-                .is_some_and(|shapes| shapes.starts_with("`{type: local, port?, instance?}`")),
-            "Mesh-Configuration.md's `interfaces` row does not name `{{type: local, port?, instance?}}` first in its shapes cell: {row}"
-        );
-    }
-
     /// The propagation-node section gives the shipped `announce_interval` as `lxmd.config`
     /// holds it, says why it is over an hour (a relay's announce rate check, strict compare),
     /// that the node table survives a restart, and how an existing node takes the new value.
@@ -14215,13 +13698,12 @@ mod mesh_docs {
         );
         for needle in [
             "every 10 seconds it reads the host's interface addresses (loopback and link-local left out)",
-            "A `private` interface to this host's own rnsd (`127.0.0.1:4242`, or one of the host's own addresses) reads the same rnsd, so a session on `type: private` greets exactly as one on `type: local` does",
             "Coyote reads again every 5 seconds until 30 seconds pass with nothing new (60 seconds at most)",
             "The reconnect greetings share one limit of four an hour, the same number a relay reconnect is held to, counted per transition and not per interface. A change of the host's addresses is not counted against it: moves have a limit of their own, eight an hour, so relay flaps never use up the greeting a roam needs, and a relay link that comes back within 60 seconds of a move is greeted as part of the move.",
             "Neither moves the heartbeat.",
             "the next poll that finds rnsd's upstream online announces once more when that comes after the transition settled",
             "The ask goes out at the read that first sees the upstream back, within about 15 seconds of it, with no link having to fail first, and each destination is asked once per transition",
-            "A LAN that goes from reaching nobody to reaching someone (rnsd's AutoInterface, or Coyote's own `lan`) asks the same way.",
+            "A LAN that goes from reaching nobody to reaching someone (rnsd's AutoInterface) asks the same way.",
         ] {
             assert!(
                 moving.contains(needle),
