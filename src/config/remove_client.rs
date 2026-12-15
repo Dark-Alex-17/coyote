@@ -5,7 +5,7 @@ use super::{Config, Role, config_edit, paths};
 use crate::prompt::{self, Prompter};
 use crate::sandbox::SANDBOX_ENV_FLAG;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -40,6 +40,9 @@ pub(crate) fn client_references(config: &Config, name: &str) -> Vec<String> {
 /// Removes client `name` from `config_path`, keeping a `.bak` of the file.
 /// With a prompter the user is asked first, and told what still uses the
 /// client; `None` means the removal was already confirmed.
+///
+/// Errors never carry serde or parser detail, which can quote config values
+/// such as an `api_key`.
 pub(crate) fn remove_client(
     config_path: &Path,
     name: &str,
@@ -53,7 +56,7 @@ pub(crate) fn remove_client(
         .with_context(|| format!("Failed to read '{}'", config_path.display()))?;
     if let Err(err) = config_edit::parse_check(&original) {
         bail!(
-            "Can't remove client '{name}': '{}' can't be edited automatically ({err:#}). \
+            "Can't remove client '{name}': '{}' can't be edited automatically ({err}). \
              Remove the entry by hand, then restart coyote.",
             config_path.display()
         );
@@ -62,18 +65,38 @@ pub(crate) fn remove_client(
     if !names.iter().any(|existing| existing == name) {
         bail!("{}", unknown_client(name, &names, config_path));
     }
+    if names.iter().filter(|existing| *existing == name).count() > 1 {
+        bail!(
+            "Can't remove client '{name}': '{}' has more than one client named '{name}'. \
+             Remove the one you mean by hand, then restart coyote.",
+            config_path.display()
+        );
+    }
 
+    let loaded = Config::load_from_str(&original).ok();
     if let Some(prompter) = prompter {
-        let config = Config::load_from_str(&original)?;
-        let question = removal_question(name, &client_references(&config, name), config_path);
+        let references = loaded
+            .as_ref()
+            .map(|config| client_references(config, name));
+        let question = removal_question(name, references.as_deref(), config_path);
         if !prompt::confirm_or_cancel(prompter, question, false)?.unwrap_or(false) {
             return Ok(format!("Client '{name}' was not removed."));
         }
     }
 
-    let edited = config_edit::remove_client(&original, name)?;
-    config_edit::verify_remove(&original, &edited, name)?;
-    Config::load_from_str(&edited)?;
+    let edited = config_edit::remove_client(&original, name)
+        .and_then(|edited| {
+            config_edit::verify_remove(&original, &edited, name)?;
+            Ok(edited)
+        })
+        .map_err(|err| anyhow!("Can't remove client '{name}': {err}"))?;
+    if loaded.is_some() && Config::load_from_str(&edited).is_err() {
+        bail!(
+            "Can't remove client '{name}': '{}' would not load without it. \
+             Remove the entry by hand, then restart coyote.",
+            config_path.display()
+        );
+    }
     config_edit::write_with_backup(config_path, &original, &edited)?;
     Ok(removed_client_message(name, config_path))
 }
@@ -97,15 +120,19 @@ fn unknown_client(name: &str, names: &[String], config_path: &Path) -> String {
     )
 }
 
-fn removal_question(name: &str, references: &[String], config_path: &Path) -> String {
+fn removal_question(name: &str, references: Option<&[String]>, config_path: &Path) -> String {
     let path = config_path.display();
-    if references.is_empty() {
-        return format!("Remove client '{name}' from '{path}'?");
+    match references {
+        None => format!(
+            "'{path}' does not load, so what uses client '{name}' can't be checked. \
+             Remove it anyway?"
+        ),
+        Some([]) => format!("Remove client '{name}' from '{path}'?"),
+        Some(references) => format!(
+            "Client '{name}' is used by {}. Remove it from '{path}' anyway?",
+            references.join(", ")
+        ),
     }
-    format!(
-        "Client '{name}' is used by {}. Remove it from '{path}' anyway?",
-        references.join(", ")
-    )
 }
 
 fn role_model(name: &str) -> Option<String> {
@@ -326,7 +353,7 @@ save: true
         assert_eq!(
             err.to_string(),
             format!(
-                "Can't remove client 'openai': '{}' can't be edited automatically ({cause:#}). \
+                "Can't remove client 'openai': '{}' can't be edited automatically ({cause}). \
                  Remove the entry by hand, then restart coyote.",
                 path.display()
             )
@@ -334,6 +361,118 @@ save: true
         assert!(prompter.requests().is_empty());
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert_eq!(fs::read_dir(&guard.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn duplicate_client_names_are_refused_before_asking() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("remove-client-duplicate");
+        let original = "clients:\n- type: openai\n- type: claude\n- type: openai\n";
+        let path = write_config(&guard, original);
+        let prompter = ScriptedPrompter::refusing();
+
+        let err = remove_client(&path, "openai", Some(&prompter)).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Can't remove client 'openai': '{}' has more than one client named 'openai'. \
+                 Remove the one you mean by hand, then restart coyote.",
+                path.display()
+            )
+        );
+        assert!(prompter.requests().is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert_eq!(fs::read_dir(&guard.path).unwrap().count(), 1);
+    }
+
+    const SECRET: &str = "sk-REMOVE-TEST-SECRET";
+
+    const SECRET_CLIENTS: &str = "\
+model: groq:llama-3.3-70b
+clients:
+- type: openai
+  api_key: sk-REMOVE-TEST-SECRET
+- type: openai-compatible
+  name: groq
+  api_base: https://api.groq.com/openai/v1
+  api_key: sk-REMOVE-TEST-SECRET
+  models:
+  - name: llama-3.3-70b
+";
+
+    fn assert_no_secret(outputs: &[String]) {
+        for output in outputs {
+            assert!(!output.contains(SECRET), "secret leaked: {output}");
+        }
+    }
+
+    fn error_texts(err: &anyhow::Error) -> Vec<String> {
+        vec![err.to_string(), format!("{err:#}"), format!("{err:?}")]
+    }
+
+    #[test]
+    #[serial]
+    fn client_secrets_never_reach_the_output() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let mut outputs = Vec::new();
+
+        for answer in [
+            PromptAnswer::Confirmed(true),
+            PromptAnswer::Confirmed(false),
+        ] {
+            let guard = TestConfigDirGuard::new("remove-client-secret");
+            let path = write_config(&guard, SECRET_CLIENTS);
+            let prompter = ScriptedPrompter::new(vec![answer]);
+            outputs.push(remove_client(&path, "groq", Some(&prompter)).unwrap());
+            outputs.extend(questions(&prompter));
+
+            let err = remove_client(&path, "gemini", Some(&prompter)).unwrap_err();
+            outputs.extend(error_texts(&err));
+        }
+
+        for unparsable in [
+            "clients:\n- type: openai\n  api_key: [sk-REMOVE-TEST-SECRET\n",
+            "clients:\n- type: openai\n  api_key: {{sk-REMOVE-TEST-SECRET}}\n",
+        ] {
+            let guard = TestConfigDirGuard::new("remove-client-secret-unparsable");
+            let path = write_config(&guard, unparsable);
+            let err = remove_client(&path, "openai", None).unwrap_err();
+            outputs.extend(error_texts(&err));
+            assert_eq!(fs::read_to_string(&path).unwrap(), unparsable);
+        }
+
+        assert_eq!(outputs.len(), 2 * (2 + 3) + 2 * 3);
+        assert_no_secret(&outputs);
+    }
+
+    #[test]
+    #[serial]
+    fn a_config_that_does_not_load_is_still_asked_about_without_its_values() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("remove-client-unloadable");
+        let original = format!("{SECRET_CLIENTS}save: {SECRET}\n");
+        let path = write_config(&guard, &original);
+        let load_err = Config::load_from_str(&original).unwrap_err();
+        assert!(format!("{load_err:#}").contains(SECRET));
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]);
+
+        let message = remove_client(&path, "groq", Some(&prompter)).unwrap();
+
+        assert_eq!(
+            questions(&prompter),
+            [format!(
+                "'{}' does not load, so what uses client 'groq' can't be checked. \
+                 Remove it anyway?",
+                path.display()
+            )]
+        );
+        assert_eq!(message, removed(&path));
+        assert_eq!(
+            config_edit::client_names_from_str(&fs::read_to_string(&path).unwrap()).unwrap(),
+            ["openai"]
+        );
     }
 
     #[test]

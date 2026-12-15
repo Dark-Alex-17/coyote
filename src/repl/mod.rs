@@ -2075,7 +2075,7 @@ async fn dispatch_repl_line(
             }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
-                Some(("remove", Some(name))) => {
+                Some(("remove", Some(name))) if !name.contains(char::is_whitespace) => {
                     let message =
                         remove_client(&paths::config_file(), name, Some(ctx.prompter.as_ref()))?;
                     println!("{}", ctx.render_hints(&message));
@@ -11112,6 +11112,7 @@ local_hello() {\n\
             ".client foo",
             ".client add extra",
             ".client remove",
+            ".client remove openai extra",
         ] {
             repl_command(&mut ctx, line).await.unwrap();
         }
