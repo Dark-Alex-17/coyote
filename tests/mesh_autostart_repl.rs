@@ -79,8 +79,10 @@ const NEEDS_SESSION: &str = "Mesh needs a session";
 const MESH_OFF: &str = "Mesh is off. Run `.mesh on` first.";
 /// `MESH_OFF` as a regex, for waiting on it.
 const MESH_OFF_PATTERN: &str = r"Mesh is off\. Run `\.mesh on` first\.";
-/// What `.mesh people list` says on a node that is on but has heard nobody.
-const NO_PEERS_PATTERN: &str = r"No users or sessions heard yet\.";
+/// What `.mesh people list` says on a node that is on but has heard nobody. The stand-in
+/// rnsd answers no stats read, which the node takes as a LAN with no relay, so the empty
+/// list carries the silent-LAN note.
+const NO_PEERS_PATTERN: &str = r"No one heard yet\.";
 
 /// Whether `line` is the one line a join prints for your session `session`:
 /// `Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands
