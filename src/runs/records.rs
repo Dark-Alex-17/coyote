@@ -99,12 +99,10 @@ pub(crate) fn write_stdin(paths: &RunsPaths, id: RunId, input: &[u8]) -> Result<
     write_record_file(paths, id, STDIN_FILE, input)
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // removed once the run wrapper uses it
 pub(crate) fn read_stdin(paths: &RunsPaths, id: RunId) -> Result<Option<Vec<u8>>> {
     read_optional(&record_dir(paths, id).join(STDIN_FILE))
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // removed once the run wrapper uses it
 pub(crate) fn write_usage(paths: &RunsPaths, id: RunId, usage: &RunUsage) -> Result<()> {
     write_record_file(paths, id, USAGE_FILE, serde_json::to_vec_pretty(usage)?)
 }
@@ -127,7 +125,6 @@ pub(crate) fn is_killed(paths: &RunsPaths, id: RunId) -> bool {
 
 /// The process group of the run child, which the run's wrapper records
 /// while the child is alive so a pause can stop the child itself.
-#[cfg_attr(not(test), expect(dead_code))] // removed once the run wrapper uses it
 pub(crate) fn write_child_pgid(paths: &RunsPaths, id: RunId, pgid: u32) -> Result<()> {
     write_record_file(paths, id, CHILD_PGID_FILE, pgid.to_string())
 }
@@ -145,7 +142,6 @@ pub(crate) fn read_child_pgid(paths: &RunsPaths, id: RunId) -> Result<Option<u32
     Ok(Some(pgid))
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // removed once the run wrapper uses it
 pub(crate) fn remove_child_pgid(paths: &RunsPaths, id: RunId) -> Result<()> {
     let file = record_dir(paths, id).join(CHILD_PGID_FILE);
     ignore_missing(std::fs::remove_file(&file), &file)

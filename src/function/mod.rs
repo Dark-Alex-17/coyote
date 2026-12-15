@@ -2509,10 +2509,11 @@ impl ToolCall {
 
     fn narrate(&self, ctx: &RequestContext, name: &str, cmd_args: &[String], json_data: &Value) {
         let call_id = self.id.clone().unwrap_or_default();
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && ctx.current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
+        // A run's log is the only record of what its tools did, so the run
+        // child narrates without a terminal and under --headless.
+        let shown = crate::runs::exec::is_run_child()
+            || ((*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS) && !HEADLESS.load(Ordering::SeqCst));
+        if shown && ctx.current_depth == 0 {
             ctx.ui.tool_narration(&call_id, name, cmd_args, json_data);
         }
         events::bus().publish(Event::ToolNarration {
@@ -2525,6 +2526,7 @@ impl ToolCall {
     }
 
     fn start_call(&self, ctx: &RequestContext, args_json: &str) -> Instant {
+        ctx.run_stats.record_tool_call();
         hooks::emit(
             ctx,
             Event::ToolStarted {
