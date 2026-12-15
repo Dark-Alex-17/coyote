@@ -12,6 +12,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use ratatui_textarea::TextArea;
+use std::fmt;
 use unicode_width::UnicodeWidthStr;
 
 /// The columns a label gets before the value column, unless the form
@@ -45,8 +46,14 @@ pub(crate) struct Field {
 enum Kind {
     Section,
     Note,
-    Text(Box<TextArea<'static>>),
-    Select { options: Vec<String>, chosen: usize },
+    Text {
+        input: Box<TextArea<'static>>,
+        masked: bool,
+    },
+    Select {
+        options: Vec<String>,
+        chosen: usize,
+    },
     Toggle(bool),
     List(Vec<Item>),
 }
@@ -72,13 +79,32 @@ pub(crate) enum Tag {
     Warn(String),
 }
 
-/// What an input holds; a select gives its chosen option as text and a
-/// list leaves out its empty items.
+/// What an input holds; a select gives its chosen option as text, a
+/// secret field its text as a `Secret` and a list leaves out its empty
+/// items.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Value {
     Text(String),
+    Secret(Secret),
     On(bool),
     Items(Vec<String>),
+}
+
+/// A secret field's text, printed by `Debug` as `***` so a log line or a
+/// failed assertion does not show it.
+#[derive(PartialEq, Eq)]
+pub(crate) struct Secret(String);
+
+impl Secret {
+    pub(crate) fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("***")
+    }
 }
 
 fn input(masked: bool, text: &str) -> TextArea<'static> {
@@ -109,18 +135,23 @@ impl Field {
     }
 
     pub(crate) fn text(label: &str, value: &str) -> Self {
-        Self::new(label, Kind::Text(Box::new(input(false, value))))
+        Self::text_kind(label, value, false)
     }
 
     /// A text field drawn with a `*` per character.
     pub(crate) fn secret(label: &str, value: &str) -> Self {
-        Self::new(label, Kind::Text(Box::new(input(true, value))))
+        Self::text_kind(label, value, true)
     }
 
-    /// A choice of `options`, which must not be empty, starting on the
-    /// one at `chosen`, or on the last when `chosen` is past it.
+    fn text_kind(label: &str, value: &str, masked: bool) -> Self {
+        let input = Box::new(input(masked, value));
+        Self::new(label, Kind::Text { input, masked })
+    }
+
+    /// A choice of `options`, starting on the one at `chosen`, or on the
+    /// last when `chosen` is past it. With no options it shows and gives
+    /// an empty value.
     pub(crate) fn select(label: &str, options: &[&str], chosen: usize) -> Self {
-        debug_assert!(!options.is_empty(), "a select needs an option");
         let chosen = chosen.min(options.len().saturating_sub(1));
         let options = options.iter().map(|option| option.to_string()).collect();
         Self::new(label, Kind::Select { options, chosen })
@@ -181,13 +212,13 @@ impl Field {
             _ if self.locked => 0,
             Kind::Section | Kind::Note => 0,
             Kind::List(items) => items.len() + 1,
-            Kind::Text(_) | Kind::Select { .. } | Kind::Toggle(_) => 1,
+            Kind::Text { .. } | Kind::Select { .. } | Kind::Toggle(_) => 1,
         }
     }
 
     fn is_empty(&self) -> bool {
         match &self.kind {
-            Kind::Text(input) => input.is_empty(),
+            Kind::Text { input, .. } => input.is_empty(),
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
             Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Toggle(_) => false,
         }
@@ -333,8 +364,17 @@ impl FormState {
             .find(|field| field.is_input() && field.label == label)?;
         match &field.kind {
             Kind::Section | Kind::Note => None,
-            Kind::Text(input) => Some(Value::Text(input.lines().join("\n"))),
-            Kind::Select { options, chosen } => Some(Value::Text(options[*chosen].clone())),
+            Kind::Text { input, masked } => {
+                let text = input.lines().join("\n");
+                Some(if *masked {
+                    Value::Secret(Secret(text))
+                } else {
+                    Value::Text(text)
+                })
+            }
+            Kind::Select { options, chosen } => Some(Value::Text(
+                options.get(*chosen).cloned().unwrap_or_default(),
+            )),
             Kind::Toggle(on) => Some(Value::On(*on)),
             Kind::List(items) => Some(Value::Items(
                 items
@@ -400,6 +440,9 @@ impl FormState {
         match &mut self.fields[stop.field].kind {
             Kind::Select { options, chosen } => {
                 let count = options.len();
+                if count == 0 {
+                    return false;
+                }
                 *chosen = (*chosen + if forward { 1 } else { count - 1 }) % count;
                 true
             }
@@ -445,7 +488,7 @@ impl FormState {
         };
         let Field { kind, error, .. } = &mut self.fields[stop.field];
         let input = match kind {
-            Kind::Text(input) => input,
+            Kind::Text { input, .. } => input,
             Kind::Toggle(on) if key.code == KeyCode::Char(' ') => {
                 *on = !*on;
                 return true;
@@ -641,12 +684,13 @@ impl FormView<'_> {
         };
         match &field.kind {
             Kind::Section | Kind::Note => {}
-            Kind::Text(input) => {
+            Kind::Text { input, .. } => {
                 let placeholder = field.placeholder.as_deref();
                 self.draw_input(input, placeholder, focused, style, (x, line.y, room), buf);
             }
             Kind::Select { options, chosen } => {
-                let text = format!("‹ {} ›", options[*chosen]); // debris-exempt: the select's brackets
+                let option = options.get(*chosen).map_or("", String::as_str);
+                let text = format!("‹ {option} ›"); // debris-exempt: the select's brackets
                 buf.set_stringn(x, line.y, cut(&text, room), room, style);
             }
             Kind::Toggle(on) => {
@@ -1005,6 +1049,20 @@ mod tests {
         insta::assert_snapshot!("mcp_add_http_80x24", text(&terminal));
     }
 
+    /// The same form with the focus further down, so the window and the
+    /// thumb start below the top.
+    #[test]
+    fn the_http_server_form_scrolls_to_a_focused_field_mid_form() {
+        let mut state = mcp_add_http();
+        focus(&mut state, "Redirect host", 0);
+        let terminal = draw(&state, &MCP_ADD, 120, 36, true);
+        insta::assert_snapshot!("mcp_add_http_scrolled_120x36", text(&terminal));
+        assert!(text(&terminal).contains(" /mcp add ─ 2-23/25 ┐"));
+        let terminal = draw(&state, &MCP_ADD, 80, 24, true);
+        insta::assert_snapshot!("mcp_add_http_scrolled_80x24", text(&terminal));
+        assert!(text(&terminal).contains(" /mcp add ─ 14-23/25 ┐"));
+    }
+
     #[test]
     fn the_secret_form_masks_its_value_and_wraps_its_error() {
         let state = vault_add();
@@ -1013,10 +1071,18 @@ mod tests {
         assert!(text(&terminal).contains("▸ ************▏"));
         let terminal = draw(&state, &VAULT_ADD, 80, 24, true);
         insta::assert_snapshot!("vault_add_80x24", text(&terminal));
-        assert_eq!(
-            state.value("Value"),
-            Some(Value::Text("sk-xxxxxxxxx".to_string()))
-        );
+        let Some(Value::Secret(secret)) = state.value("Value") else {
+            panic!("the value field is not a secret");
+        };
+        assert_eq!(secret.expose(), "sk-xxxxxxxxx");
+    }
+
+    #[test]
+    fn a_secret_value_does_not_show_in_debug_output() {
+        let state = vault_add();
+        let debug = format!("{:?}", state.value("Value"));
+        assert!(!debug.contains("sk-xxxxxxxxx"), "{debug}");
+        assert_eq!(debug, "Some(Secret(***))");
     }
 
     /// The banner sits over the fields, and saving with the required
@@ -1123,6 +1189,16 @@ mod tests {
     }
 
     #[test]
+    fn a_select_without_options_shows_and_gives_an_empty_value() {
+        let mut state = FormState::new(vec![Field::select("Model", &[], 3)]);
+        assert!(!state.handle(PopupKey::Right));
+        assert!(!state.handle(PopupKey::Left));
+        assert_eq!(state.value("Model"), Some(Value::Text(String::new())));
+        let terminal = draw(&state, &VAULT_ADD, 80, 24, true);
+        assert!(text(&terminal).contains("Model             ▸ ‹  ›")); // debris-exempt: the select's brackets
+    }
+
+    #[test]
     fn an_appended_field_appears_last_and_takes_focus() {
         let mut state = FormState::new(vec![
             Field::text("Name", "docs"),
@@ -1152,7 +1228,10 @@ mod tests {
         assert!(state.handle(PopupKey::Left));
         let terminal = draw(&state, &VAULT_ADD, 80, 24, true);
         assert!(text(&terminal).contains("▸ ***▏*"));
-        assert_eq!(state.value("Value"), Some(Value::Text("sk-1".to_string())));
+        let Some(Value::Secret(secret)) = state.value("Value") else {
+            panic!("the value field is not a secret");
+        };
+        assert_eq!(secret.expose(), "sk-1");
 
         assert!(state.handle(PopupKey::Tab));
         assert!(state.handle(PopupKey::Right));
