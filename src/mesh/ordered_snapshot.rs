@@ -286,6 +286,67 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "[1, 2]");
     }
 
+    /// A rebind waits for a write in flight, so that write lands on the old file and
+    /// only the changes after the rebind reach the new one.
+    #[test]
+    fn a_rebind_waits_for_the_write_in_flight() {
+        let tmp = TempDir::new("ordered-snapshot-rebind");
+        let snapshot = snapshot(&tmp);
+        let old = snapshot.path().unwrap().to_path_buf();
+        let new = tmp.path.join("rebound");
+        std::thread::scope(|scope| {
+            let snapshot = &snapshot;
+            let (writing_tx, writing_rx) = mpsc::channel();
+            // Owned by this closure, so a failed assertion below drops it and lets the
+            // write go instead of leaving the scope waiting on it.
+            let (finish_tx, finish_rx) = mpsc::channel::<()>();
+            let in_flight = scope.spawn(move || {
+                snapshot
+                    .change(
+                        |state| {
+                            state.push(1);
+                            ((), Some(state.clone()))
+                        },
+                        |path, state| {
+                            writing_tx.send(()).unwrap();
+                            finish_rx.recv().unwrap();
+                            fs::write(path, format!("{state:?}")).unwrap();
+                        },
+                    )
+                    .1
+            });
+            writing_rx.recv_timeout(WAIT).unwrap();
+            let (rebound_tx, rebound_rx) = mpsc::channel();
+            let rebound_to = new.clone();
+            let rebind = scope.spawn(move || {
+                let ((), replaced) = snapshot.rebind(Some(rebound_to), |_| ());
+                rebound_tx.send(()).unwrap();
+                replaced
+            });
+            assert!(
+                rebound_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+                "the rebind went ahead while a write was in flight"
+            );
+            finish_tx.send(()).unwrap();
+            assert_eq!(in_flight.join().unwrap(), Some(()));
+            assert_eq!(rebind.join().unwrap().as_deref(), Some(old.as_path()));
+        });
+        assert_eq!(
+            fs::read_to_string(&old).unwrap(),
+            "[1]",
+            "the write in flight lands on the old file"
+        );
+
+        push(&snapshot, 2);
+
+        assert_eq!(fs::read_to_string(&new).unwrap(), "[1, 2]");
+        assert_eq!(
+            fs::read_to_string(&old).unwrap(),
+            "[1]",
+            "a change after the rebind does not reach the old file"
+        );
+    }
+
     #[test]
     fn a_change_with_nothing_to_write_writes_nothing() {
         let tmp = TempDir::new("ordered-snapshot-nothing");
