@@ -1,8 +1,10 @@
 //! The pueue boundary: the only code that names `pueue` or `pueue_lib`, and
 //! none of their types leaves it.
 
+mod convert;
 pub(crate) mod daemon;
 
+use super::model::{GroupSummary, RunsSnapshot};
 use super::paths::RunsPaths;
 use crate::utils::fs::ExclusiveLock;
 use crate::utils::get_env_name;
@@ -10,7 +12,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use pueue_lib::message::ShutdownRequest;
 use pueue_lib::network::socket::ConnectionSettings;
 use pueue_lib::secret::read_shared_secret;
-use pueue_lib::{Client, GroupStatus, Request, Response, Settings, State, TaskStatus};
+use pueue_lib::{Client, Request, Response, Settings, State, TaskStatus};
 use serde::Deserialize;
 use std::fs::{File, TryLockError};
 use std::io;
@@ -37,36 +39,6 @@ const START_ATTEMPTS: usize = 3;
 const RESTART_BACKOFF: Duration = Duration::from_millis(300);
 const DAEMON_FLAG: &str = "--runs-daemon";
 
-/// Whether a group starts its queued runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum GroupState {
-    Running,
-    Paused,
-}
-
-impl GroupState {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Running => "running",
-            Self::Paused => "paused",
-        }
-    }
-}
-
-/// A group with its parallel limit and how many of its runs are in each
-/// stage.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct GroupSummary {
-    pub(crate) name: String,
-    pub(crate) status: GroupState,
-    pub(crate) parallel: usize,
-    /// Started and not finished, paused runs included: they keep their slot.
-    pub(crate) running: usize,
-    /// Not started yet: queued, stashed, or held while being edited.
-    pub(crate) queued: usize,
-    pub(crate) finished: usize,
-}
-
 /// What `daemon.json` records about the daemon that last started.
 #[derive(Deserialize)]
 struct RecordedDaemon {
@@ -76,6 +48,7 @@ struct RecordedDaemon {
 /// A connection to the runs daemon.
 pub(crate) struct Engine {
     client: Client,
+    paths: RunsPaths,
 }
 
 impl Engine {
@@ -93,7 +66,10 @@ impl Engine {
             .await
             .context("Timed out connecting to the runs daemon")?
             .map_err(|error| anyhow!("Failed to connect to the runs daemon: {error:#}"))?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            paths: paths.clone(),
+        })
     }
 
     /// Connects to the daemon serving `paths`, starting one when none
@@ -146,40 +122,15 @@ impl Engine {
         Ok(self.state().await?.tasks.len())
     }
 
+    /// Every group and every Coyote run the daemon holds.
+    pub(crate) async fn snapshot(&mut self) -> Result<RunsSnapshot> {
+        let state = self.state().await?;
+        Ok(convert::snapshot(&state, &self.paths))
+    }
+
     /// Every group, in name order.
     pub(crate) async fn groups(&mut self) -> Result<Vec<GroupSummary>> {
-        let state = self.state().await?;
-        Ok(state
-            .groups
-            .iter()
-            .map(|(name, group)| {
-                let mut summary = GroupSummary {
-                    name: name.clone(),
-                    status: match group.status {
-                        GroupStatus::Running => GroupState::Running,
-                        // A group being reset starts nothing until its runs
-                        // are killed and removed.
-                        GroupStatus::Paused | GroupStatus::Reset => GroupState::Paused,
-                    },
-                    parallel: group.parallel_tasks,
-                    running: 0,
-                    queued: 0,
-                    finished: 0,
-                };
-                for task in state.tasks.values().filter(|task| &task.group == name) {
-                    match task.status {
-                        TaskStatus::Running { .. } | TaskStatus::Paused { .. } => {
-                            summary.running += 1;
-                        }
-                        TaskStatus::Queued { .. }
-                        | TaskStatus::Stashed { .. }
-                        | TaskStatus::Locked { .. } => summary.queued += 1,
-                        TaskStatus::Done { .. } => summary.finished += 1,
-                    }
-                }
-                summary
-            })
-            .collect())
+        Ok(self.snapshot().await?.group_summaries())
     }
 
     /// Asks the daemon to stop. It answers first and then exits, killing
@@ -361,6 +312,8 @@ pub(crate) mod test_daemon {
     use super::{Engine, daemon};
     use crate::mesh::test_support::TempDir;
     use crate::runs::paths::RunsPaths;
+    use pueue_lib::message::AddRequest;
+    use pueue_lib::{Request, Response};
     use std::time::{Duration, Instant};
     use tokio::task::JoinHandle;
 
@@ -415,6 +368,36 @@ pub(crate) mod test_daemon {
         pub(crate) fn paths(&self) -> &RunsPaths {
             &self.paths
         }
+
+        /// Adds a stashed task, which never starts, with `envs` as its
+        /// whole environment.
+        pub(crate) async fn add_stashed(&self, envs: &[(&str, &str)]) {
+            let mut engine = Engine::connect(&self.paths).await.unwrap();
+            let request = AddRequest {
+                command: "true".to_string(),
+                path: self.paths.dir().to_path_buf(),
+                envs: envs
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                start_immediately: false,
+                stashed: true,
+                group: "default".to_string(),
+                enqueue_at: None,
+                dependencies: Vec::new(),
+                priority: None,
+                label: None,
+            };
+            engine
+                .client
+                .send_request(Request::Add(request))
+                .await
+                .unwrap();
+            match engine.client.receive_response().await.unwrap() {
+                Response::AddedTask(_) => {}
+                other => panic!("the test runs daemon refused a task: {other:?}"),
+            }
+        }
     }
 
     impl Drop for TestDaemon {
@@ -431,6 +414,7 @@ mod tests {
     use super::test_daemon::TestDaemon;
     use super::*;
     use crate::mesh::test_support::TempDir;
+    use crate::runs::model::{GroupStatus, RunId, RunStatus};
 
     #[tokio::test]
     async fn connect_without_a_daemon_fails_and_writes_nothing() {
@@ -463,13 +447,32 @@ mod tests {
             engine.groups().await.unwrap(),
             vec![GroupSummary {
                 name: "default".to_string(),
-                status: GroupState::Running,
+                status: GroupStatus::Running,
                 parallel: 1,
                 running: 0,
                 queued: 0,
                 finished: 0,
             }]
         );
+    }
+
+    #[tokio::test]
+    async fn the_snapshot_leaves_out_tasks_coyote_did_not_submit() {
+        let daemon = TestDaemon::start().await;
+        daemon.add_stashed(&[]).await;
+        daemon.add_stashed(&[(convert::RUN_ID_ENV, "7")]).await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+
+        let snapshot = engine.snapshot().await.unwrap();
+
+        assert_eq!(engine.status().await.unwrap(), 2);
+        let runs: Vec<(RunId, RunStatus)> = snapshot
+            .runs
+            .iter()
+            .map(|run| (run.id, run.status))
+            .collect();
+        assert_eq!(runs, vec![(RunId(7), RunStatus::Stashed)]);
+        assert_eq!(engine.groups().await.unwrap()[0].queued, 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -91,6 +91,35 @@ pub fn daemon_info_pid(runs_dir: &Path) -> Option<u32> {
     info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok())
 }
 
+/// A run's `meta.json` with `argv` and `cwd` and nothing else set: no
+/// agent, model, label or prompt, no dependencies and an empty env. A test
+/// edits the returned value before writing it with `write_run_meta`.
+pub fn run_meta(argv: &[&str], cwd: &Path) -> serde_json::Value {
+    serde_json::json!({
+        "agent": null,
+        "model": null,
+        "prompt": null,
+        "argv": argv,
+        "cwd": cwd,
+        "label": null,
+        "after": [],
+        "rerun_of": null,
+        "priority": 0,
+        "env": {"inherited": 0, "excluded": [], "deferred": []},
+        "submitter_pid": process::id(),
+    })
+}
+
+/// Writes `meta` as `runs_dir/records/<id>/meta.json`, where a run's
+/// `--runs-exec` process reads it.
+pub fn write_run_meta(runs_dir: &Path, id: u64, meta: &serde_json::Value) -> PathBuf {
+    let record = runs_dir.join("records").join(id.to_string());
+    fs::create_dir_all(&record).unwrap();
+    let file = record.join("meta.json");
+    fs::write(&file, serde_json::to_vec_pretty(meta).unwrap()).unwrap();
+    file
+}
+
 /// True when `pid` names a live process. A zombie is dead: an autostarted
 /// daemon is no test's child, so the system reaps it, not the test.
 pub fn pid_alive(pid: u32) -> bool {
