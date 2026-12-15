@@ -2,6 +2,7 @@
 //! the action the app takes. Nothing here touches the terminal, so every
 //! binding is pinned by a plain table test.
 
+use super::popups::PopupKey;
 use crate::prompt::PromptAnswer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -63,6 +64,10 @@ pub(crate) enum OverlayKind {
     Notices,
     /// One notification opened from the list, over it or beside it.
     Notice(NoticeFocus),
+    /// An area's pop-up, or one opened over it, over the transcript.
+    Popup(PopupPane),
+    /// The Sign in pop-up, over the pop-up that opened it.
+    SignIn(PopupPane),
 }
 
 /// Which of an opened notification and the list beside it takes the keys.
@@ -71,6 +76,18 @@ pub(crate) enum OverlayKind {
 pub(crate) enum NoticeFocus {
     Body,
     List,
+}
+
+/// The part of a pop-up that has the focus. A filter or form field types
+/// the letters the other panes take as actions.
+#[allow(dead_code)] // TASK-1134 gives the kit widgets their panes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PopupPane {
+    List,
+    Detail,
+    Form,
+    Dialog,
+    Filter,
 }
 
 /// The layer that takes the keys: whichever of these is open first, in
@@ -405,6 +422,10 @@ pub(crate) enum Action {
     /// Open or close the focused transcript row.
     ToggleFocused,
     ClearFocus,
+    /// A key for the open pop-up.
+    PopupInput(PopupKey),
+    /// Close the open pop-up, back to what it was opened from.
+    PopupClose,
     Nothing,
 }
 
@@ -939,6 +960,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Todo) => return todo_key(key, code),
         Layer::Overlay(OverlayKind::Notices) => return notices_key(key, code),
         Layer::Overlay(OverlayKind::Notice(focus)) => return notice_key(key, code, focus),
+        Layer::Overlay(OverlayKind::Popup(pane) | OverlayKind::SignIn(pane)) => {
+            return popup_key(key, code, pane);
+        }
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
@@ -1342,6 +1366,41 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
             },
         },
     }
+}
+
+/// A pop-up's keys: Esc, Ctrl+C and Alt+Q close it from any pane, and `q`
+/// closes it too unless a filter or form field has the focus, which types
+/// it. The rest go to the pop-up, and nothing under it is reached. A
+/// letter keeps its case, told by the key as typed or by Shift.
+fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let upper = key.modifiers.contains(KeyModifiers::SHIFT)
+        || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
+    let typing = matches!(pane, PopupPane::Filter | PopupPane::Form);
+    let popup_key = match code {
+        KeyCode::Esc => return Action::PopupClose,
+        KeyCode::Char('c') if ctrl => return Action::PopupClose,
+        KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
+        _ if ctrl || alt => return Action::Nothing,
+        KeyCode::Char('q') if !typing => return Action::PopupClose,
+        KeyCode::Up => PopupKey::Up,
+        KeyCode::Down => PopupKey::Down,
+        KeyCode::PageUp => PopupKey::PageUp,
+        KeyCode::PageDown => PopupKey::PageDown,
+        KeyCode::Left => PopupKey::Left,
+        KeyCode::Right => PopupKey::Right,
+        KeyCode::Enter => PopupKey::Enter,
+        KeyCode::Tab => PopupKey::Tab,
+        KeyCode::BackTab => PopupKey::BackTab,
+        _ if typing => PopupKey::Text(key),
+        KeyCode::Char(' ') => PopupKey::Space,
+        KeyCode::Char('/') => PopupKey::Filter,
+        KeyCode::Char(c) if upper => PopupKey::Act(c.to_ascii_uppercase()),
+        KeyCode::Char(c) => PopupKey::Act(c),
+        _ => return Action::Nothing,
+    };
+    Action::PopupInput(popup_key)
 }
 
 /// The pager's keys: less's motions over the text, a find field, Tab
@@ -5200,6 +5259,88 @@ mod tests {
             assert_eq!(map_key(ctrl_alt_q, &ctx), Action::Nothing, "{ctx:?}");
         }
         assert_eq!(map_key(alt_q, &FIND), Action::PagerFindChar('q'));
+    }
+
+    /// Esc, Ctrl+C and Alt+Q close a pop-up from any pane and `q` from
+    /// the panes that do not type; the Sign in pop-up closes the same.
+    #[test]
+    fn popup_close_keys_close_it_and_a_field_types_q() {
+        let alt_q = press(KeyCode::Char('q'), KeyModifiers::ALT);
+        let q = plain(KeyCode::Char('q'));
+        for pane in [
+            PopupPane::List,
+            PopupPane::Detail,
+            PopupPane::Form,
+            PopupPane::Dialog,
+            PopupPane::Filter,
+        ] {
+            for overlay in [OverlayKind::Popup(pane), OverlayKind::SignIn(pane)] {
+                let ctx = KeyContext {
+                    overlay: Some(overlay),
+                    ..IDLE
+                };
+                for close in [plain(KeyCode::Esc), ctrl('c'), alt_q] {
+                    assert_eq!(
+                        map_key(close, &ctx),
+                        Action::PopupClose,
+                        "{close:?} {ctx:?}"
+                    );
+                }
+                let typed = if matches!(pane, PopupPane::Form | PopupPane::Filter) {
+                    Action::PopupInput(PopupKey::Text(q))
+                } else {
+                    Action::PopupClose
+                };
+                assert_eq!(map_key(q, &ctx), typed, "{ctx:?}");
+            }
+        }
+    }
+
+    /// A list pane takes letters as actions in the case typed, and the
+    /// chords of the panels under it reach nothing.
+    #[test]
+    fn a_popup_list_takes_letters_as_actions() {
+        let ctx = KeyContext {
+            overlay: Some(OverlayKind::Popup(PopupPane::List)),
+            ..IDLE
+        };
+        let cases = [
+            (
+                plain(KeyCode::Char('d')),
+                Action::PopupInput(PopupKey::Act('d')),
+            ),
+            (
+                plain(KeyCode::Char('D')),
+                Action::PopupInput(PopupKey::Act('D')),
+            ),
+            (
+                press(KeyCode::Char('d'), KeyModifiers::SHIFT),
+                Action::PopupInput(PopupKey::Act('D')),
+            ),
+            (
+                plain(KeyCode::Char('/')),
+                Action::PopupInput(PopupKey::Filter),
+            ),
+            (
+                plain(KeyCode::Char(' ')),
+                Action::PopupInput(PopupKey::Space),
+            ),
+            (plain(KeyCode::Up), Action::PopupInput(PopupKey::Up)),
+            (
+                plain(KeyCode::BackTab),
+                Action::PopupInput(PopupKey::BackTab),
+            ),
+            (plain(KeyCode::Enter), Action::PopupInput(PopupKey::Enter)),
+            (plain(KeyCode::Backspace), Action::Nothing),
+            (
+                press(KeyCode::Char('t'), KeyModifiers::ALT),
+                Action::Nothing,
+            ),
+            (ctrl('t'), Action::Nothing),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(map_key(key, &ctx), expected, "{key:?}");
+        }
     }
 
     /// The todo pop-up scrolls and closes; no other key reaches the

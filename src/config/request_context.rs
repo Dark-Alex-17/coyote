@@ -122,6 +122,15 @@ use std::time::{Duration, SystemTime};
 use std::{env, fs, slice};
 use uuid::Uuid;
 
+mod overview_agents;
+mod overview_mcp;
+mod overview_models;
+mod overview_rags;
+mod overview_roles;
+mod overview_sessions;
+mod overview_skills;
+mod overview_tools;
+
 /// How often `cancel_background_tasks_and_wait` re-checks the supervisor
 /// for agents still running after the cancel.
 const CANCEL_WAIT_POLL: Duration = Duration::from_millis(50);

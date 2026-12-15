@@ -32,6 +32,7 @@ mod modal;
 mod notice_center;
 mod notices;
 mod pager;
+mod popups;
 mod queued;
 mod redirect;
 mod render;
@@ -88,6 +89,7 @@ use modal::{PendingPrompt, PromptModal};
 use notice_center::{NoticeCenter, NoticeCenterView, NoticeList};
 use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
+use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -195,23 +197,27 @@ const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  C
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
 
-/// The idle hint's `key = label` entries as key and label spans: each
-/// entry's key in one style, the rest in the other. Only the leading
-/// entries that fit in `width` columns whole are kept, so the row never
-/// ends in a cut hint.
+/// Hint entries as key and label spans: each entry's key in one style,
+/// the rest in the other. The key ends at ` = `, or at the first space in
+/// an entry without one. Only the leading entries that fit in `width`
+/// columns whole are kept, so the row never ends in a cut hint.
 fn hint_spans(entries: &[&'static str], width: usize, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut used = 0;
     for (i, &entry) in entries.iter().enumerate() {
         let gap = if i > 0 { 2 } else { 0 };
-        used += gap + entry.len();
+        used += gap + entry.width();
         if used > width {
             break;
         }
         if i > 0 {
             spans.push(Span::styled("  ", theme.hint_label));
         }
-        let (key, label) = entry.split_at(entry.find(" = ").unwrap_or(entry.len()));
+        let key_end = entry
+            .find(" = ")
+            .or_else(|| entry.find(' '))
+            .unwrap_or(entry.len());
+        let (key, label) = entry.split_at(key_end);
         spans.push(Span::styled(key, theme.hint_key));
         if !label.is_empty() {
             spans.push(Span::styled(label, theme.hint_label));
@@ -342,11 +348,12 @@ fn footer_right(usage: &str) -> Line<'static> {
 }
 
 /// What is drawn over the transcript while open: Ctrl+T's full-screen
-/// pager, or the key help, the tasks pop-up, the todo pop-up or the
-/// notifications list and the notification opened from it over the
-/// transcript's rows.
+/// pager, or the key help, the tasks pop-up, the todo pop-up, the
+/// notifications list and the notification opened from it, or an area's
+/// pop-up over the transcript's rows.
 /// The threads pop-up is drawn over the overlay it was opened from, or
-/// over the transcript's rows when there is none.
+/// over the transcript's rows when there is none, and so is a pop-up
+/// that opens over its opener.
 enum Overlay {
     Pager(Box<Pager>),
     Help(Help),
@@ -354,6 +361,9 @@ enum Overlay {
     Threads(Threads),
     Todo(TodoPopup),
     Notices(NoticeCenter),
+    Popup(Box<Popup>),
+    /// Always holds `Popup::SignIn`.
+    SignIn(Box<Popup>),
 }
 
 impl Overlay {
@@ -365,6 +375,8 @@ impl Overlay {
             Overlay::Threads(_) => OverlayKind::Threads,
             Overlay::Todo(_) => OverlayKind::Todo,
             Overlay::Notices(center) => center.kind(),
+            Overlay::Popup(popup) => OverlayKind::Popup(popup.pane()),
+            Overlay::SignIn(popup) => OverlayKind::SignIn(popup.pane()),
         }
     }
 
@@ -377,18 +389,23 @@ impl Overlay {
             Overlay::Threads(threads) => threads.move_highlight(delta.signum(), thread_folds),
             Overlay::Todo(popup) => popup.scroll(delta),
             Overlay::Notices(center) => center.scroll(delta, notices),
+            Overlay::Popup(_) | Overlay::SignIn(_) => {}
         }
     }
 }
 
 /// The overlays on screen, the bottom one first: the overlay a threads
-/// pop-up was opened from is drawn under it.
+/// pop-up, or a pop-up that opens over its opener, was opened from is
+/// drawn under it.
 fn on_screen<'a>(
     overlay: &'a mut Option<Overlay>,
     below: &'a mut [Overlay],
 ) -> impl Iterator<Item = &'a mut Overlay> {
     let below = match overlay {
         Some(Overlay::Threads(_)) => below.last_mut(),
+        Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) if popup.id().opens_over_opener() => {
+            below.last_mut()
+        }
         _ => None,
     };
     below.into_iter().chain(overlay.as_mut())
@@ -632,6 +649,9 @@ pub(crate) struct App {
     /// The overlays the open ones were opened from, the newest last;
     /// closing an overlay gives back the one under it.
     overlay_stack: Vec<Overlay>,
+    /// The pop-up opened last, kept once it is closed.
+    #[allow(dead_code)] // TASK-1133 reopens it from the leader key
+    last_popup: Option<PopupId>,
     /// The threads folded in the threads pop-up, by fold key; kept while
     /// the pop-up is closed.
     thread_folds: HashSet<String>,
@@ -758,6 +778,7 @@ impl App {
             prompt_memory,
             overlay: None,
             overlay_stack: Vec::new(),
+            last_popup: None,
             thread_folds: HashSet::new(),
             roster_sources: RosterSources::default(),
             child_live: ChildLive::default(),
@@ -1144,6 +1165,56 @@ impl App {
         self.overlay = self.overlay_stack.pop();
     }
 
+    /// Opens pop-up `id`: over the pop-up open when `id` opens over its
+    /// opener, in place of it and anything it opened otherwise.
+    fn open_popup(&mut self, id: PopupId, filter: Option<String>) {
+        if !id.opens_over_opener() {
+            self.close_popups();
+        }
+        let popup = Box::new(Popup::open(id, OpenOpts { filter }));
+        self.push_overlay(if id == PopupId::SignIn {
+            Overlay::SignIn(popup)
+        } else {
+            Overlay::Popup(popup)
+        });
+        self.last_popup = Some(id);
+    }
+
+    /// Closes every pop-up open, back to what the first was opened over.
+    fn close_popups(&mut self) {
+        while matches!(self.overlay, Some(Overlay::Popup(_) | Overlay::SignIn(_))) {
+            self.pop_overlay();
+        }
+    }
+
+    /// Hands `key` to the open pop-up and does what it asks.
+    fn popup_input(&mut self, key: PopupKey) -> Option<Command> {
+        let cx = PopupCx {
+            width: self.frame_area.map_or(0, |area| area.width),
+            turn_running: self.turn.is_some(),
+            run_in_flight: false,
+        };
+        let outcome = match self.overlay.as_mut() {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.on_key(key, &cx),
+            _ => return None,
+        };
+        match outcome {
+            PopupOutcome::None
+            | PopupOutcome::LoadDetail(_)
+            | PopupOutcome::Run(_)
+            | PopupOutcome::Leave(_) => None,
+            PopupOutcome::Close => {
+                self.pop_overlay();
+                None
+            }
+            PopupOutcome::Open { id, filter } => {
+                self.open_popup(id, filter);
+                None
+            }
+            PopupOutcome::ToComposer(line) => self.next_step_to_composer(&line),
+        }
+    }
+
     /// Moves the notifications list's selection with `step`; a notification
     /// opened over or beside the list then shows the new selection, which
     /// reads it.
@@ -1347,43 +1418,43 @@ impl App {
         true
     }
 
-    /// Takes a draft that is the `.keys` or `.threads` command and nothing
-    /// else out of the composer, as any sent line is, and opens the key
-    /// help or the thread picker in place of sending it. The plain REPL
-    /// shares the history file and knows neither, so the line is kept in
-    /// this session's history only. An enabled macro of the same name
-    /// wins: the line is left for the REPL, which runs the macro.
+    /// Takes a draft that is the `.keys` or `.threads` command, or an
+    /// area's command whose bare line opens its pop-up, and nothing else
+    /// out of the composer, as any sent line is, and opens the key help,
+    /// the thread picker or the pop-up in place of sending it. The plain
+    /// REPL shares the history file and knows none of these, so the line
+    /// is kept in this session's history only. An enabled macro of the
+    /// same name wins: the line is left for the REPL, which runs the macro.
     fn take_ui_command(&mut self) -> bool {
         let text = self.composer_text();
         let command = self.config.command_prefix.normalize(text.trim());
         let Some(name) = command
             .as_deref()
             .and_then(|command| command.strip_prefix('.'))
-            .and_then(|name| {
-                [KEYS_COMMAND, THREADS_COMMAND]
-                    .into_iter()
-                    .find(|ui| *ui == name)
-            })
         else {
             return false;
         };
+        let popup = PopupId::from_command(name).filter(|id| id.opens_on_bare_command());
+        if popup.is_none() && ![KEYS_COMMAND, THREADS_COMMAND].contains(&name) {
+            return false;
+        }
         if self.macros.iter().any(|(macro_name, _)| macro_name == name) {
             return false;
         }
         if let Some(line) = self.clear_sent_draft() {
             self.history.push(&line);
         }
-        if name == KEYS_COMMAND {
-            self.push_overlay(Overlay::Help(Help::default()));
-        } else {
-            self.open_threads();
+        match popup {
+            Some(id) => self.open_popup(id, None),
+            None if name == KEYS_COMMAND => self.push_overlay(Overlay::Help(Help::default())),
+            None => self.open_threads(),
         }
         true
     }
 
     /// Holds the draft for the running turn. A prompt is returned for the
-    /// loop, which offers it to the model; a command only waits, and
-    /// `.keys` and `.threads` open their view without waiting.
+    /// loop, which offers it to the model; a command only waits, and the
+    /// commands `take_ui_command` takes open their view without waiting.
     fn hold_composer_line(&mut self) -> Option<QueuedLine> {
         if self.take_ui_command() {
             return None;
@@ -1426,8 +1497,9 @@ impl App {
     }
 
     /// Puts an opened notification's next step in the composer, spelled
-    /// in the prefix in use, and closes the notification and the list. A
-    /// draft there is not lost: during a turn it is held for the turn as
+    /// in the prefix in use, and closes the notification and the list, or
+    /// does the same with a pop-up's line and closes the pop-ups. A draft
+    /// there is not lost: during a turn it is held for the turn as
     /// `edit_queued` holds one, and otherwise it goes to the history,
     /// where Up brings it back. A draft the model cannot take stays, and
     /// the refusal shows over the transcript the views closed to reveal.
@@ -1439,6 +1511,7 @@ impl App {
         if matches!(self.overlay, Some(Overlay::Notices(_))) {
             self.pop_overlay();
         }
+        self.close_popups();
         if self.keep_draft_the_model_cannot_see() {
             return None;
         }
@@ -1761,7 +1834,9 @@ impl App {
                         | OverlayKind::Threads
                         | OverlayKind::Todo
                         | OverlayKind::Notices
-                        | OverlayKind::Notice(_),
+                        | OverlayKind::Notice(_)
+                        | OverlayKind::Popup(_)
+                        | OverlayKind::SignIn(_),
                     ) => {
                         return None;
                     }
@@ -2539,6 +2614,11 @@ impl App {
                 self.transcript.clear_focus();
                 None
             }
+            Action::PopupInput(key) => self.popup_input(key),
+            Action::PopupClose => {
+                self.pop_overlay();
+                None
+            }
             Action::Nothing => None,
         };
         self.settle_escalation_answers();
@@ -2658,7 +2738,14 @@ impl App {
                 }
                 self.overlay_stack.push(threads);
             }
-            Some(Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_)) | None => {}
+            Some(
+                Overlay::Help(_)
+                | Overlay::Todo(_)
+                | Overlay::Notices(_)
+                | Overlay::Popup(_)
+                | Overlay::SignIn(_),
+            )
+            | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));
     }
@@ -3311,6 +3398,9 @@ impl App {
                     },
                     upper,
                 ),
+                Overlay::Popup(popup) | Overlay::SignIn(popup) => {
+                    popup.render(frame, upper, &self.theme);
+                }
             }
         }
         // Over the transcript only, so it never covers the todo panel's border.
@@ -3527,3 +3617,34 @@ impl Widget for FooterBar {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hint_spans_tests {
+    use super::*;
+
+    fn texts(spans: &[Span<'_>]) -> Vec<String> {
+        spans.iter().map(|span| span.content.to_string()).collect()
+    }
+
+    #[test]
+    fn an_entry_without_an_equals_sign_styles_its_key_up_to_the_first_space() {
+        let theme = Theme::fallback(false);
+        let spans = hint_spans(&["↑↓ move", "a = agents"], 80, &theme); // debris-exempt
+        assert_eq!(texts(&spans), ["↑↓", " move", "  ", "a", " = agents"]); // debris-exempt
+        assert_eq!(spans[0].style, theme.hint_key);
+        assert_eq!(spans[1].style, theme.hint_label);
+        assert_eq!(spans[3].style, theme.hint_key);
+    }
+
+    /// The glyphs take one column each but three bytes, so a byte count
+    /// would drop the second entry from a row it fits in.
+    #[test]
+    fn the_ladder_drops_whole_entries_by_display_width() {
+        let theme = Theme::fallback(false);
+        let entries = ["↑↓ move", "⇧Tab back"]; // debris-exempt
+        let row = |width| texts(&hint_spans(&entries, width, &theme)).concat();
+        assert_eq!(row(18), "↑↓ move  ⇧Tab back"); // debris-exempt
+        assert_eq!(row(17), "↑↓ move"); // debris-exempt
+        assert_eq!(row(6), "");
+    }
+}
