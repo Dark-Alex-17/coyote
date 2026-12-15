@@ -433,7 +433,7 @@ pub(crate) enum Action {
     ArmLeader,
     /// Back out of picking a pop-up.
     DisarmLeader,
-    /// Open an area's pop-up in place of any pop-up open.
+    /// Open an area's pop-up.
     OpenPopup(PopupId),
     /// Open the area pop-up opened last, if there was one.
     OpenLastPopup,
