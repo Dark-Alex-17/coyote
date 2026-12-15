@@ -675,6 +675,7 @@ fn set_aside_corrupt(path: &Path, what_happened: String) -> Vec<StoredNode> {
 #[cfg(test)]
 mod persisted_table_tests {
     use super::super::test_support::{TempDir, hex, node, t_recent, warning_naming};
+    use super::tests::seeded_node;
     use super::*;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -766,6 +767,41 @@ mod persisted_table_tests {
         assert!(
             !path_in(&tmp).exists(),
             "a clean table is not written again"
+        );
+    }
+
+    #[test]
+    fn a_loaded_table_saves_the_same_bytes() {
+        let tmp = TempDir::new("pn-table-same-bytes");
+        let heard = load_now(&tmp).unwrap();
+        for (seed, hops, secs) in [(2, 1, 10), (4, 4, 20), (1, 2, 30), (7, 3, 40)] {
+            heard.observe(seeded_node(seed), hops, t_recent(secs));
+        }
+        heard.persist_if_dirty().unwrap();
+        let first = fs::read(path_in(&tmp)).unwrap();
+
+        load_now(&tmp).unwrap().persist().unwrap();
+
+        let resaved = fs::read(path_in(&tmp)).unwrap();
+        assert_eq!(
+            String::from_utf8(resaved.clone()).unwrap(),
+            String::from_utf8(first).unwrap()
+        );
+        let saved: serde_json::Value = serde_json::from_slice(&resaved).unwrap();
+        let hashes: Vec<&str> = saved["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|stored| stored["destination_hash"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            hashes,
+            [
+                "0099b20613cbe95acbc8c4897f0044af",
+                "5f5e26aec2dcfd85b9a9998c22881e14",
+                "ae9e71eb4e592bc5a9ea6ad40a293108",
+                "d334527fda2d23e50caa9e639cdeda96",
+            ]
         );
     }
 
@@ -1129,6 +1165,125 @@ mod tests {
             Ok(node) => panic!("expected no node, got {}", hex(&node)),
             Err(err) => err,
         }
+    }
+
+    pub(super) fn seeded_node(seed: u8) -> PropagationNode {
+        PropagationNode {
+            destination: propagation_node_destination(
+                *TransportIdentity::from_private_key_bytes(&[seed; 64])
+                    .unwrap()
+                    .as_identity(),
+            ),
+            stamp_cost: 8,
+            per_transfer_limit_kb: 256,
+            propagation_enabled: true,
+        }
+    }
+
+    fn hexes(nodes: &[PropagationNode]) -> Vec<String> {
+        nodes.iter().map(hex).collect()
+    }
+
+    #[test]
+    fn snapshot_lists_nodes_in_lower_case_hash_order() {
+        let table = PropagationNodeTable::new();
+        for (seed, hops, secs) in [(2, 1, 10), (4, 4, 20), (1, 2, 30), (7, 3, 40)] {
+            table.observe(seeded_node(seed), hops, t_recent(secs));
+        }
+        let held: Vec<String> = table
+            .snapshot()
+            .iter()
+            .map(|record| hex(&record.node))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                "0099b20613cbe95acbc8c4897f0044af",
+                "5f5e26aec2dcfd85b9a9998c22881e14",
+                "ae9e71eb4e592bc5a9ea6ad40a293108",
+                "d334527fda2d23e50caa9e639cdeda96",
+            ],
+            "by hash, not by when heard or by hops"
+        );
+    }
+
+    #[test]
+    fn pinned_nodes_follow_config_order_not_table_order() {
+        let table = PropagationNodeTable::new();
+        table.pin(&[
+            "d334527fda2d23e50caa9e639cdeda96".to_string(),
+            "ae9e71eb4e592bc5a9ea6ad40a293108".to_string(),
+            "5f5e26aec2dcfd85b9a9998c22881e14".to_string(),
+        ]);
+        for (seed, secs) in [(7, 1), (4, 2), (1, 3), (2, 4)] {
+            table.observe(seeded_node(seed), 1, t_recent(secs));
+        }
+        assert_eq!(
+            hexes(&table.pinned_nodes()),
+            [
+                "d334527fda2d23e50caa9e639cdeda96",
+                "ae9e71eb4e592bc5a9ea6ad40a293108",
+                "5f5e26aec2dcfd85b9a9998c22881e14",
+            ]
+        );
+        let mut asked = Vec::new();
+        for _ in 0..4 {
+            asked.push(hex(&table.select().unwrap()));
+            table.advance_fetch_turn();
+        }
+        assert_eq!(
+            asked,
+            [
+                "d334527fda2d23e50caa9e639cdeda96",
+                "ae9e71eb4e592bc5a9ea6ad40a293108",
+                "5f5e26aec2dcfd85b9a9998c22881e14",
+                "d334527fda2d23e50caa9e639cdeda96",
+            ],
+            "fetches rotate in pin order"
+        );
+    }
+
+    #[test]
+    fn a_mixed_case_configured_hash_is_filed_and_pinned() {
+        let config = crate::config::MeshConfig {
+            propagation_nodes: vec![
+                "AE9E71EB4e592bc5a9ea6ad40a293108".to_string(),
+                "D334527fda2d23e50caa9e639cdeda96".to_string(),
+            ],
+            ..Default::default()
+        };
+        let table = PropagationNodeTable::new();
+        table.pin(&config.propagation_node_hashes());
+        let configured = ConfiguredPropagationNodes::new(config.propagation_node_hashes());
+        let now = SystemTime::now();
+        assert_eq!(
+            configured.missing(&table, now),
+            [
+                "ae9e71eb4e592bc5a9ea6ad40a293108",
+                "d334527fda2d23e50caa9e639cdeda96",
+            ]
+        );
+
+        let filed = seeded_node(1);
+        assert_eq!(
+            table.file_configured(
+                &filed.destination,
+                &pn_announce_app_data(true, 8, 256),
+                2,
+                now
+            ),
+            Ok(true)
+        );
+
+        assert!(table.holds("ae9e71eb4e592bc5a9ea6ad40a293108", now));
+        assert_eq!(
+            hexes(&table.pinned_nodes()),
+            ["ae9e71eb4e592bc5a9ea6ad40a293108"]
+        );
+        assert_eq!(
+            configured.missing(&table, now),
+            ["d334527fda2d23e50caa9e639cdeda96"]
+        );
     }
 
     #[test]
