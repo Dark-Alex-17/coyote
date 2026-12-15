@@ -1187,8 +1187,14 @@ async fn dispatch_repl_line(
                                         bail!("{reason}\n{}", ctx.render_hints(&usage))
                                     }
                                 };
-                                let command = shell_words::split(command)
-                                    .context("Invalid command after `--`")?;
+                                let (mut command, mut tail) =
+                                    split_args_text(command, cfg!(windows));
+                                while !tail.is_empty() {
+                                    let (words, next) = split_args_text(tail, cfg!(windows));
+                                    command.push("--".to_string());
+                                    command.extend(words);
+                                    tail = next;
+                                }
                                 let spec = mcp::manage::McpAddSpec::from_line(line, command);
                                 match mcp::manage::add_server(
                                     &spec,
@@ -4712,6 +4718,30 @@ local_hello() {\n\
             assert_eq!(server.transport_type, mcp::McpTransportType::Stdio);
             assert_eq!(server.command.as_deref(), Some("python3"));
             assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_an_inner_double_dash_in_the_command() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- npx server -- --flag")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("npx"));
+            assert_eq!(
+                server.args,
+                Some(vec![
+                    "server".to_string(),
+                    "--".to_string(),
+                    "--flag".to_string()
+                ])
+            );
         });
     }
 

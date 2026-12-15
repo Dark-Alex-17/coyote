@@ -43,6 +43,13 @@ impl McpAddSource {
             McpAddSource::Repl => ".mcp add NAME -- npx some-server --flag",
         }
     }
+
+    fn add_secret_hint(self, name: &str) -> String {
+        match self {
+            McpAddSource::Cli => format!("coyote --add-secret {name}"),
+            McpAddSource::Repl => format!(".vault add {name}"),
+        }
+    }
 }
 
 /// One MCP server to add, as given on the command line or in the REPL.
@@ -306,7 +313,7 @@ fn confirm_or_refuse(
     crate::prompt::confirm(prompter, question, false)
 }
 
-fn validate_name(name: &str) -> Result<()> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         bail!("MCP server name cannot be empty");
     }
@@ -319,6 +326,27 @@ fn validate_name(name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub(crate) fn parse_env_pair(kv: &str) -> Result<(String, String)> {
+    let (k, v) = kv
+        .split_once('=')
+        .ok_or_else(|| anyhow!("expected KEY=VALUE"))?;
+    if k.is_empty() {
+        bail!("KEY cannot be empty");
+    }
+    Ok((k.to_string(), v.to_string()))
+}
+
+pub(crate) fn parse_header(h: &str) -> Result<(String, String)> {
+    let (name, value) = h
+        .split_once(':')
+        .ok_or_else(|| anyhow!("expected 'Name: Value'"))?;
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("header name cannot be empty");
+    }
+    Ok((name.to_string(), value.trim_start_matches(' ').to_string()))
 }
 
 fn build_server(spec: &McpAddSpec) -> Result<McpServer> {
@@ -364,13 +392,8 @@ fn build_stdio(spec: &McpAddSpec, has_url: bool) -> Result<McpServer> {
 
     let mut env: IndexMap<String, JsonField> = IndexMap::new();
     for kv in &spec.env {
-        let (k, v) = kv
-            .split_once('=')
-            .ok_or_else(|| anyhow!("invalid --env value '{kv}': expected KEY=VALUE"))?;
-        if k.is_empty() {
-            bail!("invalid --env value '{kv}': KEY cannot be empty");
-        }
-        env.insert(k.to_string(), JsonField::Str(v.to_string()));
+        let (k, v) = parse_env_pair(kv).map_err(|e| anyhow!("invalid --env value '{kv}': {e}"))?;
+        env.insert(k, JsonField::Str(v));
     }
 
     Ok(McpServer {
@@ -411,15 +434,9 @@ fn build_remote(
 
     let mut headers: IndexMap<String, String> = IndexMap::new();
     for h in &spec.header {
-        let (name, value) = h
-            .split_once(':')
-            .ok_or_else(|| anyhow!("invalid --header value '{h}': expected 'Name: Value'"))?;
-        let name = name.trim();
-        let value = value.trim_start_matches(' ');
-        if name.is_empty() {
-            bail!("invalid --header value '{h}': header name cannot be empty");
-        }
-        headers.insert(name.to_string(), value.to_string());
+        let (name, value) =
+            parse_header(h).map_err(|e| anyhow!("invalid --header value '{h}': {e}"))?;
+        headers.insert(name, value);
     }
 
     let oauth = if spec.client_id.is_some()
@@ -493,14 +510,15 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
     if missing.is_empty() {
         return Ok(());
     }
-    refuse_missing_secrets_without_a_terminal(prompter, &spec.name, &missing)?;
+    refuse_missing_secrets_without_a_terminal(prompter, spec.source, &spec.name, &missing)?;
     for name in missing {
         eprintln!("Value references vault secret {{{{ {name} }}}} which is not stored yet.");
         let ok = crate::prompt::confirm(prompter, format!("Add '{name}' to the vault now?"), true)?;
         if !ok {
             bail!(
                 "Vault secret '{name}' is required by the config; aborting. \
-                 Add it later with `coyote --add-secret {name}`."
+                 Add it later with `{}`.",
+                spec.source.add_secret_hint(name)
             );
         }
         vault.add_secret(name, prompter)?;
@@ -514,12 +532,13 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
 /// than part way through the list.
 fn refuse_missing_secrets_without_a_terminal(
     prompter: &dyn Prompter,
+    source: McpAddSource,
     server: &str,
     missing: &[&str],
 ) -> Result<()> {
     let commands: Vec<String> = missing
         .iter()
-        .map(|name| format!("`coyote --add-secret {name}`"))
+        .map(|name| format!("`{}`", source.add_secret_hint(name)))
         .collect();
     require_human(
         prompter,
@@ -635,6 +654,7 @@ mod tests {
 
         let err = refuse_missing_secrets_without_a_terminal(
             &ScriptedPrompter::refusing(),
+            McpAddSource::Cli,
             "github",
             &["GH_TOKEN", "GH_USER"],
         )
@@ -650,12 +670,66 @@ mod tests {
 
     #[test]
     #[serial]
+    fn without_a_terminal_a_repl_add_names_the_vault_add_command() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install_non_interactive();
+
+        let err = refuse_missing_secrets_without_a_terminal(
+            &ScriptedPrompter::refusing(),
+            McpAddSource::Repl,
+            "github",
+            &["GH_TOKEN"],
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to provision the MCP secrets for 'github' non-interactively. \
+             Re-run in a terminal or add them to the vault first with `.vault add GH_TOKEN`."
+        );
+    }
+
+    #[test]
+    fn parse_env_pair_splits_at_the_first_equals_sign() {
+        assert_eq!(
+            parse_env_pair("TOKEN=a=b").unwrap(),
+            ("TOKEN".to_string(), "a=b".to_string())
+        );
+        assert_eq!(
+            parse_env_pair("TOKEN").unwrap_err().to_string(),
+            "expected KEY=VALUE"
+        );
+        assert_eq!(
+            parse_env_pair("=x").unwrap_err().to_string(),
+            "KEY cannot be empty"
+        );
+    }
+
+    #[test]
+    fn parse_header_trims_the_name_and_the_space_after_the_colon() {
+        assert_eq!(
+            parse_header(" X-Team : docs:1").unwrap(),
+            ("X-Team".to_string(), "docs:1".to_string())
+        );
+        assert_eq!(
+            parse_header("X-Team").unwrap_err().to_string(),
+            "expected 'Name: Value'"
+        );
+        assert_eq!(
+            parse_header(" : docs").unwrap_err().to_string(),
+            "header name cannot be empty"
+        );
+    }
+
+    #[test]
+    #[serial]
     fn with_a_terminal_missing_mcp_secrets_go_on_to_be_asked_for() {
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
         let _script = prompt_script::install(&[]);
 
         refuse_missing_secrets_without_a_terminal(
             &ScriptedPrompter::refusing(),
+            McpAddSource::Cli,
             "github",
             &["GH_TOKEN"],
         )
