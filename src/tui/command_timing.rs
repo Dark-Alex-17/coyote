@@ -181,6 +181,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".vault list", PROMPTS_USER),
     (".client", PROMPTS_USER),
     (".client add", PROMPTS_USER),
+    (".client remove", PROMPTS_USER),
     (".install", PROMPTS_USER),
     (".uninstall", PROMPTS_USER),
     (".update", PROMPTS_USER),

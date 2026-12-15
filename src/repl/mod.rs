@@ -35,6 +35,7 @@ use crate::config::add_client::{
     added_client_message,
 };
 use crate::config::mesh_digest::MeshDigestHook;
+use crate::config::remove_client::remove_client;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
     MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
@@ -156,7 +157,9 @@ const RAG_USAGE: &str = r#"Usage:
     .rag attach <name>              # Attach to a pre-existing external RAG"#;
 const AGENT_USAGE: &str = "Usage: .agent <agent-name> [session-name] [key=value]...";
 const VAULT_USAGE: &str = "Usage: .vault <add|get|update|delete|list> [name]";
-const CLIENT_USAGE: &str = "Usage: .client add";
+const CLIENT_USAGE: &str = r#"Usage:
+    .client add                     # Add a model provider client to the config
+    .client remove <name>           # Remove a client from the config"#;
 
 /// Brackets one user-visible turn at an outer boundary (`ask`,
 /// `start_directive`, `shell_execute`): `enter` fires `turn.started`, and
@@ -228,7 +231,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 82]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 83]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -356,6 +359,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 82]> = LazyLock::new(|| {
         ReplCommand::new(
             ".client",
             "Manage model provider clients",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".client remove",
+            "Remove a model provider client from the config",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -2067,6 +2075,11 @@ async fn dispatch_repl_line(
             }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
+                Some(("remove", Some(name))) if !name.contains(char::is_whitespace) => {
+                    let message =
+                        remove_client(&paths::config_file(), name, Some(ctx.prompter.as_ref()))?;
+                    println!("{}", ctx.render_hints(&message));
+                }
                 _ => println!("{}", ctx.render_hints(CLIENT_USAGE)),
             },
             _ => {
@@ -10114,8 +10127,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_82_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 82);
+    fn repl_commands_has_83_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 83);
     }
 
     #[test]
@@ -11094,9 +11107,79 @@ local_hello() {\n\
         let prompter = Arc::new(ScriptedPrompter::refusing());
         let mut ctx = client_add_ctx(&store.vault, prompter.clone());
 
-        for line in [".client", ".client foo", ".client add extra"] {
+        for line in [
+            ".client",
+            ".client foo",
+            ".client add extra",
+            ".client remove",
+            ".client remove openai extra",
+        ] {
             repl_command(&mut ctx, line).await.unwrap();
         }
+        assert!(prompter.requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_remove_asks_then_removes_the_named_client() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-remove");
+        let store = crate::testing::TempLocalVault::new("repl-client-remove");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n- type: claude\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]));
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        repl_command(&mut ctx, ".client remove claude")
+            .await
+            .unwrap();
+
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(
+            questions,
+            [format!("Remove client 'claude' from '{}'?", path.display())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "clients:\n- type: openai\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guard.path.join("config.yaml.bak")).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_remove_of_an_unknown_client_fails_without_asking() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-remove-unknown");
+        let store = crate::testing::TempLocalVault::new("repl-client-remove-unknown");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client remove groq")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "There is no client 'groq' in '{}'; its clients are 'openai'",
+                path.display()
+            )
+        );
         assert!(prompter.requests().is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
