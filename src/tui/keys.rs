@@ -80,7 +80,7 @@ pub(crate) enum NoticeFocus {
 
 /// The part of a pop-up that has the focus. A filter or form field types
 /// the letters the other panes take as actions.
-#[allow(dead_code)] // `TASK-1134` gives the kit widgets their panes
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PopupPane {
     List,

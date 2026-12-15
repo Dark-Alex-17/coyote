@@ -131,20 +131,20 @@ impl Drop for ForcedOpen {
     }
 }
 
-#[allow(dead_code)] // `TASK-1147` opens the models pop-up filtered
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct OpenOpts {
     pub(crate) filter: Option<String>,
 }
 
 /// What a pop-up's keys may depend on beyond its own state.
-#[allow(dead_code)] // `TASK-1141` reads it in the first area's keys
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct PopupCx {
     pub(crate) width: u16,
     pub(crate) turn_running: bool,
     pub(crate) run_in_flight: bool,
 }
 
-#[allow(dead_code)] // `TASK-1138` reports a finished run with it
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct RunResult {
     pub(crate) output: String,
     pub(crate) error: Option<String>,
@@ -171,7 +171,7 @@ pub(crate) enum PopupKey {
     Text(KeyEvent),
 }
 
-#[allow(dead_code)] // `TASK-1141` returns these from the first area's keys
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) enum PopupOutcome {
     None,
     Close,
@@ -227,7 +227,7 @@ pub(crate) enum PopupDetail {
 }
 
 /// Reads what pop-up `id` lists off the UI thread.
-#[allow(dead_code)] // `TASK-1136` awaits it on the control fork
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<PopupData> {
     Ok(match id {
         PopupId::Mcp => PopupData::Mcp(mcp::load(ctx).await?),
@@ -248,7 +248,7 @@ pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<Po
 }
 
 /// Reads the detail of the row with `key` in pop-up `id`.
-#[allow(dead_code)] // `TASK-1136` awaits it on the control fork
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) async fn load_detail(
     id: PopupId,
     ctx: &RequestContext,
@@ -352,7 +352,7 @@ impl Popup {
 
     /// Hands over loaded data. Data loaded for a pop-up that has since
     /// been replaced by another is dropped.
-    #[allow(dead_code)] // `TASK-1136` hands the loaded data over
+    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn set_data(&mut self, data: PopupData) {
         match (self, data) {
             (Popup::Mcp(state), PopupData::Mcp(data)) => state.set_data(data),
@@ -375,7 +375,7 @@ impl Popup {
 
     /// Hands over a row's loaded detail; one for another pop-up is
     /// dropped, as `set_data` drops its data.
-    #[allow(dead_code)] // `TASK-1136` hands the loaded detail over
+    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn set_detail(&mut self, key: &str, detail: PopupDetail) {
         match (self, detail) {
             (Popup::Mcp(state), PopupDetail::Mcp(detail)) => state.set_detail(key, detail),
@@ -423,7 +423,7 @@ impl Popup {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1138` reports a finished run here
+    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn on_result(&mut self, result: RunResult) {
         match self {
             Popup::Mcp(state) => state.on_result(result),
@@ -462,7 +462,7 @@ impl Popup {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1133` shows it on the status row
+    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn hint(&self, width: u16) -> &'static str {
         match self {
             Popup::Mcp(state) => state.hint(width),

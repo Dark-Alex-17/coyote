@@ -1200,18 +1200,15 @@ impl App {
         };
         match outcome {
             PopupOutcome::None
+            | PopupOutcome::Open { .. }
             | PopupOutcome::LoadDetail(_)
             | PopupOutcome::Run(_)
-            | PopupOutcome::Leave(_) => None,
+            | PopupOutcome::Leave(_)
+            | PopupOutcome::ToComposer(_) => None,
             PopupOutcome::Close => {
                 self.pop_overlay();
                 None
             }
-            PopupOutcome::Open { id, filter } => {
-                self.open_popup(id, filter);
-                None
-            }
-            PopupOutcome::ToComposer(line) => self.next_step_to_composer(&line),
         }
     }
 
@@ -1497,9 +1494,8 @@ impl App {
     }
 
     /// Puts an opened notification's next step in the composer, spelled
-    /// in the prefix in use, and closes the notification and the list, or
-    /// does the same with a pop-up's line and closes the pop-ups. A draft
-    /// there is not lost: during a turn it is held for the turn as
+    /// in the prefix in use, and closes the notification and the list. A
+    /// draft there is not lost: during a turn it is held for the turn as
     /// `edit_queued` holds one, and otherwise it goes to the history,
     /// where Up brings it back. A draft the model cannot take stays, and
     /// the refusal shows over the transcript the views closed to reveal.
@@ -1511,7 +1507,6 @@ impl App {
         if matches!(self.overlay, Some(Overlay::Notices(_))) {
             self.pop_overlay();
         }
-        self.close_popups();
         if self.keep_draft_the_model_cannot_see() {
             return None;
         }
