@@ -1287,7 +1287,7 @@ impl MeshRuntime {
         let propagation_nodes = Arc::new(PropagationNodeTable::load_pinned(
             mesh_cache_dir(&paths.cache_dir).join(PROPAGATION_NODE_TABLE_FILE),
             SystemTime::now(),
-            &config.propagation_node_hashes(),
+            &config.propagation_node_addresses(),
         )?);
         let InstanceStores {
             grants,
@@ -1543,7 +1543,7 @@ impl MeshRuntime {
             peers,
             propagation_nodes,
             configured_propagation_nodes: Arc::new(ConfiguredPropagationNodes::new(
-                config.propagation_node_hashes(),
+                config.propagation_node_addresses(),
             )),
             trust,
             request_handler,
@@ -2406,7 +2406,7 @@ impl MeshRuntime {
     /// interface is down (rnsd's upstream or one of this node's own), and the destination
     /// is a session this node trusts or a filed propagation node, the ones a stale route
     /// costs. No call is made.
-    fn worth_weighing(&self, destination: &str) -> bool {
+    fn worth_weighing(&self, destination: &AddressHash) -> bool {
         let something_down = self.route_book.any_down()
             || self.rnsd_known().is_some_and(|reader| {
                 reader
@@ -2417,7 +2417,7 @@ impl MeshRuntime {
             && (self.propagation_nodes.holds(destination, SystemTime::now())
                 || self
                     .peers
-                    .get(destination)
+                    .get(&destination.to_hex_string())
                     .is_some_and(|peer| self.trusts_row(&peer)))
     }
 
@@ -2901,7 +2901,7 @@ impl MeshRuntime {
             .configured_propagation_nodes()
             .hashes()
             .iter()
-            .any(|hash| hash.eq_ignore_ascii_case(node_hex));
+            .any(|hash| hash.to_hex_string().eq_ignore_ascii_case(node_hex));
         format!(
             "propagation node {}{}",
             short(node_hex),
@@ -4758,7 +4758,7 @@ async fn receive_announces(
         // A path held over an interface that is down gives way to this one, which arrived
         // over an interface that is up; weighed off the receiver, which never waits on it.
         if let Some(runtime) = runtime.upgrade()
-            && runtime.worth_weighing(&desc.address_hash.to_hex_string())
+            && runtime.worth_weighing(&desc.address_hash)
         {
             let destination = desc.address_hash;
             let arrival = AddressHash::new_from_slice(&event.interface);
@@ -6023,7 +6023,7 @@ async fn resolve_configured_nodes(
     table: &PropagationNodeTable,
     cancel: &CancellationToken,
 ) -> bool {
-    let mut pending: HashSet<String> = configured
+    let mut pending: HashSet<AddressHash> = configured
         .missing(table, SystemTime::now())
         .into_iter()
         .collect();
@@ -6034,15 +6034,12 @@ async fn resolve_configured_nodes(
         return false;
     };
     let mut announces = transport.recv_announces().await;
-    for hash in &pending {
-        let Ok(address) = AddressHash::new_from_hex_string(hash) else {
-            continue;
-        };
+    for address in &pending {
         debug!(
             "Mesh asking for a path to configured propagation node {}",
-            short(hash)
+            short(&address.to_hex_string())
         );
-        transport.request_path(&address, None, None).await;
+        transport.request_path(address, None, None).await;
     }
     let mut filed = false;
     let deadline = sleep(PATH_REQUEST_TIMEOUT);
@@ -6058,10 +6055,10 @@ async fn resolve_configured_nodes(
             },
         };
         let desc = event.destination.lock().await.desc;
-        let hash = desc.address_hash.to_hex_string();
-        if !pending.remove(&hash) {
+        if !pending.remove(&desc.address_hash) {
             continue;
         }
+        let hash = desc.address_hash.to_hex_string();
         let now = SystemTime::now();
         match table.file_configured(&desc, event.app_data.as_slice(), event.hops, now) {
             Ok(true) => {
@@ -6099,7 +6096,8 @@ async fn resolve_configured_nodes(
             }
         }
     }
-    for hash in pending {
+    for address in pending {
+        let hash = address.to_hex_string();
         if configured.first_telling(&hash) {
             info!(
                 "Mesh configured propagation node {} did not answer its path request within {} s; it is not filed",
@@ -24435,7 +24433,7 @@ mod tests {
             assert!(runtime.propagation_nodes().select().is_err());
             assert_eq!(
                 runtime.configured_propagation_nodes().hashes(),
-                std::slice::from_ref(&hex)
+                std::slice::from_ref(&node.desc.address_hash)
             );
 
             let slot = Arc::new(MeshSlot::default());
@@ -24444,7 +24442,9 @@ mod tests {
             slot.install(runtime.clone()).unwrap();
 
             wait_until("the configured node to be filed", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
             wait_until("the join-time sync to be asked again", || {
@@ -24577,7 +24577,9 @@ mod tests {
                     "{purpose:?}"
                 );
                 wait_until("the configured node to be filed", || {
-                    runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                    runtime
+                        .propagation_nodes()
+                        .holds(&node.desc.address_hash, SystemTime::now())
                 })
                 .await;
                 let picked = runtime.propagation_node_for(purpose).await.unwrap();
@@ -24636,7 +24638,9 @@ mod tests {
                 "this pick is made from the table as it stands"
             );
             wait_until("the configured node to be filed", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
             for purpose in [NodePurpose::Posting, NodePurpose::Fetching] {
@@ -24757,7 +24761,9 @@ mod tests {
             let err = runtime.fetch_propagated(&*sink).await.unwrap_err();
             assert!(matches!(err, SyncError::NoPropagationNode(_)), "{err:?}");
             wait_until("the configured node to be filed after the sync", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
 
@@ -24787,8 +24793,13 @@ mod tests {
             assert!(!runtime.resolve_configured_propagation_nodes().await);
 
             let now = SystemTime::now();
-            assert!(!runtime.propagation_nodes().holds(&not_a_node, now));
-            assert!(!runtime.propagation_nodes().holds(&silent, now));
+            let address = |hex: &str| AddressHash::new_from_hex_string(hex).unwrap();
+            assert!(
+                !runtime
+                    .propagation_nodes()
+                    .holds(&address(&not_a_node), now)
+            );
+            assert!(!runtime.propagation_nodes().holds(&address(&silent), now));
             let logs = crate::testing::info_snapshot();
             let told = |needle: String| logs.iter().filter(|line| line.contains(&needle)).count();
             assert_eq!(

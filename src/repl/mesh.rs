@@ -14622,7 +14622,12 @@ fn node_fact_rows(
     row(ENVOY_MEMORY_KEY, envoy_memory_text(runtime));
     rows.extend(propagation_node_rows(
         runtime.propagation_nodes().snapshot(),
-        runtime.configured_propagation_nodes().hashes(),
+        &runtime
+            .configured_propagation_nodes()
+            .hashes()
+            .iter()
+            .map(|hash| hash.to_hex_string())
+            .collect::<Vec<_>>(),
         now,
     ));
     rows

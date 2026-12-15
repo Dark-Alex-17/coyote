@@ -16,6 +16,7 @@ use crate::mesh::write_atomically;
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use rns_transport::destination::DestinationDesc;
+use rns_transport::hash::AddressHash;
 use rns_transport::identity::Identity;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -174,11 +175,13 @@ impl std::error::Error for NodeSelectionError {}
 /// pick a node that has aged out.
 pub(crate) struct PropagationNodeTable {
     path: PathBuf,
-    inner: Mutex<BTreeMap<String, PropagationNodeRecord>>,
+    /// Nodes list and save in key order; the derived byte order of a hash is the order of
+    /// its lower-case hex, the `destination_hash` the file holds.
+    inner: Mutex<BTreeMap<AddressHash, PropagationNodeRecord>>,
     /// Set by every change since the last write, so a burst of announces costs one write.
     dirty: AtomicBool,
-    /// The owner's configured nodes, lower case, in config order (`pin`).
-    pinned: Mutex<Vec<String>>,
+    /// The owner's configured nodes, in config order (`pin`).
+    pinned: Mutex<Vec<AddressHash>>,
     /// Which pinned node the next fetch asks, modulo how many are filed.
     fetch_turn: AtomicUsize,
     /// Runs as each write of a changed table begins.
@@ -217,7 +220,7 @@ impl PropagationNodeTable {
     }
 
     /// Loads the table at `path`, dropping nodes not heard for `PROPAGATION_NODE_TTL` at
-    /// `now` and keeping, of the rest, every node in `pinned` (lower case) and the
+    /// `now` and keeping, of the rest, every node in `pinned` and the
     /// `PROPAGATION_NODE_TABLE_MAX_ENTRIES` most recently heard others besides; the table
     /// is marked with `pinned` as `pin` does. A missing file is an empty table. A file
     /// whose version is readable but not `PROPAGATION_NODE_TABLE_VERSION` is refused and
@@ -225,7 +228,11 @@ impl PropagationNodeTable {
     /// remedy depends on which Coyote wrote it; one that cannot be read or parsed is moved
     /// aside to `<path>.corrupt` with a warning and the table starts empty, since nodes
     /// announce again and must never keep the mesh from starting.
-    pub(crate) fn load_pinned(path: PathBuf, now: SystemTime, pinned: &[String]) -> Result<Self> {
+    pub(crate) fn load_pinned(
+        path: PathBuf,
+        now: SystemTime,
+        pinned: &[AddressHash],
+    ) -> Result<Self> {
         let stored = match fs::read(&path) {
             Ok(bytes) => match parse_node_file(&bytes) {
                 Ok(stored) => stored,
@@ -253,9 +260,8 @@ impl PropagationNodeTable {
             })
             .collect();
         records.sort_by_key(|record| Reverse(record.last_seen));
-        let is_pinned = |record: &PropagationNodeRecord| {
-            pinned.contains(&record.node.destination.address_hash.to_hex_string())
-        };
+        let is_pinned =
+            |record: &PropagationNodeRecord| pinned.contains(&record.node.destination.address_hash);
         let (kept, rest): (Vec<_>, Vec<_>) =
             records.into_iter().partition(|record| is_pinned(record));
         let records = kept
@@ -263,9 +269,10 @@ impl PropagationNodeTable {
             .chain(rest.into_iter().take(PROPAGATION_NODE_TABLE_MAX_ENTRIES));
         let table = Self::empty(path);
         table.pin(pinned);
-        table.inner.lock().extend(
-            records.map(|record| (record.node.destination.address_hash.to_hex_string(), record)),
-        );
+        table
+            .inner
+            .lock()
+            .extend(records.map(|record| (record.node.destination.address_hash, record)));
         Ok(table)
     }
 
@@ -377,7 +384,7 @@ impl PropagationNodeTable {
         now: SystemTime,
     ) -> Result<bool, PropagationNodeError> {
         let node = PropagationNode::from_announce(destination, app_data)?;
-        let hash = node.destination.address_hash.to_hex_string();
+        let hash = node.destination.address_hash;
         self.refresh_route(node, hops, now);
         Ok(self.holds(&hash, now))
     }
@@ -385,7 +392,7 @@ impl PropagationNodeTable {
     /// Files a path response: a known node keeps its `last_seen`, anything else is
     /// observed as a first sighting.
     fn refresh_route(&self, node: PropagationNode, hops: u8, now: SystemTime) -> PeerChange {
-        let key = node.destination.address_hash.to_hex_string();
+        let key = node.destination.address_hash;
         {
             let mut nodes = self.inner.lock();
             if let Some(record) = nodes.get_mut(&key) {
@@ -399,7 +406,7 @@ impl PropagationNodeTable {
     }
 
     pub(crate) fn observe(&self, node: PropagationNode, hops: u8, now: SystemTime) -> PeerChange {
-        let key = node.destination.address_hash.to_hex_string();
+        let key = node.destination.address_hash;
         let pinned = self.pinned.lock().clone();
         let mut nodes = self.inner.lock();
         let change = if nodes.contains_key(&key) {
@@ -417,10 +424,10 @@ impl PropagationNodeTable {
         );
         // The cap counts the nodes heard, not the owner's pinned ones: those are never
         // evicted and never take a heard node's place.
-        let mut heard: Vec<(SystemTime, String)> = nodes
+        let mut heard: Vec<(SystemTime, AddressHash)> = nodes
             .iter()
             .filter(|(key, _)| !pinned.contains(*key))
-            .map(|(key, record)| (record.last_seen, key.clone()))
+            .map(|(key, record)| (record.last_seen, *key))
             .collect();
         let excess = heard
             .len()
@@ -428,15 +435,18 @@ impl PropagationNodeTable {
         heard.sort();
         for (_, oldest) in heard.into_iter().take(excess) {
             nodes.remove(&oldest);
-            debug!("Evicted propagation node {}", short(&oldest));
+            debug!(
+                "Evicted propagation node {}",
+                short(&oldest.to_hex_string())
+            );
         }
         self.dirty.store(true, Ordering::Release);
         change
     }
 
-    /// Marks `hashes` (lower case) as the owner's pinned nodes: never evicted, and while
+    /// Marks `hashes` as the owner's pinned nodes: never evicted, and while
     /// one is filed the only nodes posted to and fetched from.
-    pub(crate) fn pin(&self, hashes: &[String]) {
+    pub(crate) fn pin(&self, hashes: &[AddressHash]) {
         *self.pinned.lock() = hashes.to_vec();
     }
 
@@ -526,12 +536,11 @@ impl PropagationNodeTable {
         self.inner.lock().values().cloned().collect()
     }
 
-    /// Whether the node at `destination_hex`, a lower-case hash, is on file and not aged
-    /// out at `now`.
-    pub(crate) fn holds(&self, destination_hex: &str, now: SystemTime) -> bool {
+    /// Whether the node at `destination` is on file and not aged out at `now`.
+    pub(crate) fn holds(&self, destination: &AddressHash, now: SystemTime) -> bool {
         self.inner
             .lock()
-            .get(destination_hex)
+            .get(destination)
             .is_some_and(|record| !record.is_expired(now))
     }
 }
@@ -548,7 +557,7 @@ pub(crate) enum NodePurpose {
 /// the mesh for by path request whenever the table does not hold them.
 #[derive(Default)]
 pub(crate) struct ConfiguredPropagationNodes {
-    hashes: Vec<String>,
+    hashes: Vec<AddressHash>,
     /// Set while a round of path requests is out, so a post or a sync that finds the
     /// table empty meanwhile does not send a second one.
     resolving: AtomicBool,
@@ -570,24 +579,28 @@ impl Drop for ResolvingRound<'_> {
 }
 
 impl ConfiguredPropagationNodes {
-    /// `hashes` lower case, as `MeshConfig::propagation_node_hashes` reads them.
-    pub(crate) fn new(hashes: Vec<String>) -> Self {
+    /// `hashes` as `MeshConfig::propagation_node_addresses` reads them.
+    pub(crate) fn new(hashes: Vec<AddressHash>) -> Self {
         Self {
             hashes,
             ..Self::default()
         }
     }
 
-    pub(crate) fn hashes(&self) -> &[String] {
+    pub(crate) fn hashes(&self) -> &[AddressHash] {
         &self.hashes
     }
 
     /// The configured hashes `table` does not hold at `now`.
-    pub(crate) fn missing(&self, table: &PropagationNodeTable, now: SystemTime) -> Vec<String> {
+    pub(crate) fn missing(
+        &self,
+        table: &PropagationNodeTable,
+        now: SystemTime,
+    ) -> Vec<AddressHash> {
         self.hashes
             .iter()
             .filter(|hash| !table.holds(hash, now))
-            .cloned()
+            .copied()
             .collect()
     }
 
@@ -742,10 +755,16 @@ mod persisted_table_tests {
                 hex(&far),
                 "{label}"
             );
-            assert!(table.holds(&hex(&far), now), "{label}");
-            assert!(!table.holds(&hex(&node(true)), now), "{label}");
+            assert!(table.holds(&far.destination.address_hash, now), "{label}");
             assert!(
-                !table.holds(&hex(&far), t_recent(200) + PROPAGATION_NODE_TTL),
+                !table.holds(&node(true).destination.address_hash, now),
+                "{label}"
+            );
+            assert!(
+                !table.holds(
+                    &far.destination.address_hash,
+                    t_recent(200) + PROPAGATION_NODE_TTL
+                ),
                 "{label}"
             );
         }
@@ -1184,6 +1203,36 @@ mod tests {
         nodes.iter().map(hex).collect()
     }
 
+    fn address(hex: &str) -> AddressHash {
+        AddressHash::new_from_hex_string(hex).unwrap()
+    }
+
+    #[test]
+    fn hashes_sort_as_their_lower_case_hex_does() {
+        let hexes = [
+            "d334527fda2d23e50caa9e639cdeda96",
+            "ffffffffffffffffffffffffffffffff",
+            "a0000000000000000000000000000000",
+            "5f5e26aec2dcfd85b9a9998c22881e14",
+            "9f000000000000000000000000000000",
+            "0099b20613cbe95acbc8c4897f0044af",
+            "0a000000000000000000000000000000",
+            "ae9e71eb4e592bc5a9ea6ad40a293108",
+            "00000000000000000000000000000000",
+        ];
+        let mut by_hash: Vec<AddressHash> = hexes.iter().map(|hex| address(hex)).collect();
+        by_hash.sort();
+        let mut by_hex = hexes.to_vec();
+        by_hex.sort();
+        assert_eq!(
+            by_hash
+                .iter()
+                .map(AddressHash::to_hex_string)
+                .collect::<Vec<_>>(),
+            by_hex
+        );
+    }
+
     #[test]
     fn snapshot_lists_nodes_in_lower_case_hash_order() {
         let table = PropagationNodeTable::new();
@@ -1211,9 +1260,9 @@ mod tests {
     fn pinned_nodes_follow_config_order_not_table_order() {
         let table = PropagationNodeTable::new();
         table.pin(&[
-            "d334527fda2d23e50caa9e639cdeda96".to_string(),
-            "ae9e71eb4e592bc5a9ea6ad40a293108".to_string(),
-            "5f5e26aec2dcfd85b9a9998c22881e14".to_string(),
+            address("d334527fda2d23e50caa9e639cdeda96"),
+            address("ae9e71eb4e592bc5a9ea6ad40a293108"),
+            address("5f5e26aec2dcfd85b9a9998c22881e14"),
         ]);
         for (seed, secs) in [(7, 1), (4, 2), (1, 3), (2, 4)] {
             table.observe(seeded_node(seed), 1, t_recent(secs));
@@ -1253,14 +1302,14 @@ mod tests {
             ..Default::default()
         };
         let table = PropagationNodeTable::new();
-        table.pin(&config.propagation_node_hashes());
-        let configured = ConfiguredPropagationNodes::new(config.propagation_node_hashes());
+        table.pin(&config.propagation_node_addresses());
+        let configured = ConfiguredPropagationNodes::new(config.propagation_node_addresses());
         let now = SystemTime::now();
         assert_eq!(
             configured.missing(&table, now),
             [
-                "ae9e71eb4e592bc5a9ea6ad40a293108",
-                "d334527fda2d23e50caa9e639cdeda96",
+                address("ae9e71eb4e592bc5a9ea6ad40a293108"),
+                address("d334527fda2d23e50caa9e639cdeda96"),
             ]
         );
 
@@ -1275,14 +1324,14 @@ mod tests {
             Ok(true)
         );
 
-        assert!(table.holds("ae9e71eb4e592bc5a9ea6ad40a293108", now));
+        assert!(table.holds(&address("ae9e71eb4e592bc5a9ea6ad40a293108"), now));
         assert_eq!(
             hexes(&table.pinned_nodes()),
             ["ae9e71eb4e592bc5a9ea6ad40a293108"]
         );
         assert_eq!(
             configured.missing(&table, now),
-            ["d334527fda2d23e50caa9e639cdeda96"]
+            [address("d334527fda2d23e50caa9e639cdeda96")]
         );
     }
 
@@ -1430,7 +1479,7 @@ mod tests {
     fn a_configured_nodes_own_path_response_never_revives_an_aged_out_record() {
         let table = PropagationNodeTable::new();
         let pn = desc("propagation");
-        let key = pn.address_hash.to_hex_string();
+        let key = pn.address_hash;
         assert!(table.observe_announce(
             &pn,
             &pn_announce_app_data(true, 8, 256),
@@ -1466,7 +1515,7 @@ mod tests {
             table.file_configured(&coyote, b"not a pn", 1, aged),
             Err(PropagationNodeError::NotAPropagationNode)
         );
-        assert!(!table.holds(&coyote.address_hash.to_hex_string(), aged));
+        assert!(!table.holds(&coyote.address_hash, aged));
     }
 
     /// A relay's cached path for a dead pinned node does not keep it filed: its record
@@ -1475,7 +1524,7 @@ mod tests {
     fn a_cached_path_for_a_dead_pinned_node_does_not_block_a_live_stranger() {
         let table = PropagationNodeTable::new();
         let pinned = desc("propagation");
-        table.pin(&[pinned.address_hash.to_hex_string()]);
+        table.pin(&[pinned.address_hash]);
         let old = SystemTime::now() - PROPAGATION_NODE_TTL - Duration::from_secs(60);
         table
             .file_configured(&pinned, &pn_announce_app_data(true, 8, 256), 1, old)
@@ -1615,7 +1664,7 @@ mod tests {
     fn a_pinned_node_outlives_33_strangers_and_is_the_only_post_and_fetch_target() {
         let table = PropagationNodeTable::new();
         let pinned = node(true);
-        table.pin(&[hex(&pinned)]);
+        table.pin(&[pinned.destination.address_hash]);
         table.observe(pinned.clone(), 9, t_recent(1));
         let strangers: Vec<PropagationNode> = (0..33).map(|_| node(true)).collect();
         for (index, stranger) in strangers.iter().enumerate() {
@@ -1660,7 +1709,10 @@ mod tests {
     fn with_no_pinned_node_filed_a_strangers_node_is_used() {
         let table = PropagationNodeTable::new();
         let (pinned, aged, stranger) = (node(true), node(true), node(true));
-        table.pin(&[hex(&pinned), hex(&aged)]);
+        table.pin(&[
+            pinned.destination.address_hash,
+            aged.destination.address_hash,
+        ]);
         table.observe(stranger.clone(), 3, t_recent(1));
         table.observe(aged, 1, SystemTime::now() - PROPAGATION_NODE_TTL * 2);
         assert_eq!(hex(&table.select().unwrap()), hex(&stranger));
@@ -1672,7 +1724,7 @@ mod tests {
     fn a_filed_pinned_node_that_takes_no_posts_leaves_no_stranger_to_post_to() {
         let table = PropagationNodeTable::new();
         let pinned = node(false);
-        table.pin(&[hex(&pinned)]);
+        table.pin(&[pinned.destination.address_hash]);
         table.observe(pinned.clone(), 3, t_recent(1));
         table.observe(node(true), 1, t_recent(2));
         assert!(table.select_for_posting().is_err());
@@ -1687,7 +1739,10 @@ mod tests {
         let path = tmp.path.join(PROPAGATION_NODE_TABLE_FILE);
         let table = PropagationNodeTable::load(path.clone(), SystemTime::now()).unwrap();
         let (first, second) = (node(true), node(true));
-        let pinned = [hex(&first), hex(&second)];
+        let pinned = [
+            first.destination.address_hash,
+            second.destination.address_hash,
+        ];
         table.pin(&pinned);
         table.observe(first.clone(), 4, t_recent(1));
         table.observe(second.clone(), 5, t_recent(2));
@@ -1730,11 +1785,17 @@ mod tests {
         let filed = node(true);
         table.observe(filed.clone(), 1, SystemTime::now());
         let unresolved = "ab".repeat(16);
-        let configured = ConfiguredPropagationNodes::new(vec![hex(&filed), unresolved.clone()]);
-        assert_eq!(configured.hashes(), [hex(&filed), unresolved.clone()]);
+        let configured = ConfiguredPropagationNodes::new(vec![
+            filed.destination.address_hash,
+            address(&unresolved),
+        ]);
+        assert_eq!(
+            configured.hashes(),
+            [filed.destination.address_hash, address(&unresolved)]
+        );
         assert_eq!(
             configured.missing(&table, SystemTime::now()),
-            std::slice::from_ref(&unresolved)
+            [address(&unresolved)]
         );
         assert!(
             ConfiguredPropagationNodes::default()
@@ -1770,7 +1831,7 @@ mod tests {
     fn an_announce_for_a_configured_node_files_it_outside_a_request() {
         let table = PropagationNodeTable::new();
         let pn = desc("propagation");
-        let key = pn.address_hash.to_hex_string();
+        let key = pn.address_hash;
         table.pin(std::slice::from_ref(&key));
         let now = SystemTime::now();
         assert!(table.observe_announce(&pn, &pn_announce_app_data(true, 8, 256), 2, true, now));
@@ -1793,7 +1854,7 @@ mod tests {
         assert_eq!(CONFIGURED_NODE_ASK_GAP, Duration::from_secs(30));
         let table = PropagationNodeTable::new();
         table.observe(node(true), 1, SystemTime::now());
-        let configured = ConfiguredPropagationNodes::new(vec!["ab".repeat(16)]);
+        let configured = ConfiguredPropagationNodes::new(vec![address(&"ab".repeat(16))]);
         assert_eq!(
             configured.missing(&table, SystemTime::now()).len(),
             1,

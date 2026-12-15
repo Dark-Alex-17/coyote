@@ -4,6 +4,7 @@ use crate::mesh::card::{ABOUT_MAX_CHARS, NAME_MAX_CHARS};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::request::DEFAULT_LINK_TIMEOUT;
 use anyhow::{Result, bail};
+use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -323,6 +324,15 @@ impl MeshConfig {
             }
         }
         hashes
+    }
+
+    /// `propagation_node_hashes` as addresses, in the same order. An entry that is not a
+    /// hash is skipped: validation refuses such a config before a node reads this.
+    pub(crate) fn propagation_node_addresses(&self) -> Vec<AddressHash> {
+        self.propagation_node_hashes()
+            .iter()
+            .filter_map(|hash| AddressHash::new_from_hex_string(hash).ok())
+            .collect()
     }
 
     /// Blank counts as unset and yields the built-in prompt.
