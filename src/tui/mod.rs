@@ -650,7 +650,7 @@ pub(crate) struct App {
     /// closing an overlay gives back the one under it.
     overlay_stack: Vec<Overlay>,
     /// The pop-up opened last, kept once it is closed.
-    #[allow(dead_code)] // TASK-1133 reopens it from the leader key
+    #[allow(dead_code)] // `TASK-1133` reopens it from the leader key
     last_popup: Option<PopupId>,
     /// The threads folded in the threads pop-up, by fold key; kept while
     /// the pop-up is closed.

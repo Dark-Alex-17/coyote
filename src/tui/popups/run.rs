@@ -1,5 +1,5 @@
 //! The jobs a pop-up's actions run.
-#![allow(dead_code)] // TASK-1138 replaces this placeholder
+#![allow(dead_code)] // `TASK-1138` replaces this placeholder
 
 use crate::config::RequestContext;
 use std::future::Future;
