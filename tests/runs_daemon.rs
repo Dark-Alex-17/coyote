@@ -263,6 +263,38 @@ fn a_daemon_killed_hard_leaves_a_cache_dir_the_next_daemon_serves_from() {
 }
 
 #[test]
+fn a_daemon_stopped_cleanly_lets_the_next_daemon_serve_from_the_same_cache_dir() {
+    let mut first = TestRunsDaemon::start();
+    let sandbox = first.shared_sandbox();
+    let runs_dir = sandbox.runs_dir();
+    let first_pid = first.pid();
+    assert!(
+        runs_dir.join("daemon.log").is_file(),
+        "the daemon writes no runs/daemon.log"
+    );
+    first.terminate();
+    drop(first);
+    let sandbox = std::sync::Arc::try_unwrap(sandbox)
+        .unwrap_or_else(|_| panic!("the sandbox is still shared"));
+
+    let mut second = TestRunsDaemon::start_in(sandbox);
+
+    let pid = second.pid();
+    assert_ne!(pid, first_pid);
+    assert_eq!(daemon_info_pid(&runs_dir), Some(pid));
+    let info: Value =
+        serde_json::from_str(&fs::read_to_string(runs_dir.join("daemon.json")).unwrap()).unwrap();
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert!(runs_dir.join("pueue.yml").is_file());
+    thread::sleep(Duration::from_millis(300));
+    assert!(second.is_running(), "its log:\n{}", second.log());
+    assert!(second.terminate().success());
+    assert!(!runs_dir.join("daemon.pid").exists());
+    #[cfg(unix)]
+    assert!(!common::runs::saved_socket_path(&runs_dir).unwrap().exists());
+}
+
+#[test]
 fn the_runs_daemon_flag_after_another_argument_does_not_start_a_daemon() {
     let sandbox = RunsSandbox::new("cache");
     let mut child = KillOnDrop(
