@@ -7231,10 +7231,10 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X"]);
+    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X", "Alt+O"]);
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Ctrl+X"]
+        ["?", "Alt+T", "Alt+S", "Ctrl+X", "Alt+O"]
     );
     for chord in chords(IDLE_STATUS_WITH_HELP) {
         assert!(
@@ -7273,7 +7273,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
 fn the_idle_status_never_ends_in_a_cut_hint() {
     let harness = Harness::standalone(80, 24);
     let entries: Vec<&str> = IDLE_STATUS_WITH_HELP.split("  ").collect();
-    for width in 30..=60u16 {
+    for width in 30..=80u16 {
         let row = harness
             .app
             .status_text(width)
@@ -7287,6 +7287,20 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
             next == 0 || row.len() + next > usize::from(width),
             "{width}: {row:?} leaves room for the next hint"
         );
+    }
+}
+
+/// The idle row ends in the pop-ups chord, and after Alt+O the row
+/// lists each area's letter instead; a narrow frame drops whole entries
+/// from the right of either.
+#[test]
+fn the_idle_and_leader_rows_wide_and_narrow() {
+    for (width, height) in [(120, 36), (80, 24)] {
+        let mut harness = Harness::standalone(width, height);
+        harness.app.set_theme(Theme::fallback(true));
+        assert_welcome_snapshot(&format!("idle_row_{width}x{height}"), &harness.draw());
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_welcome_snapshot(&format!("leader_row_{width}x{height}"), &harness.draw());
     }
 }
 

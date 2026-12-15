@@ -199,7 +199,7 @@ fn the_popup_covers_only_the_transcript() {
     terminal.draw(|frame| app.render(frame)).unwrap();
     let rows = rows(&terminal);
     let loading = row_with(&rows, LOADING);
-    let hint = row_with(&rows, "Alt+T = tasks");
+    let hint = row_with(&rows, CLOSE_HINT);
     let composer = row_with(&rows, "a draft");
     let footer = row_with(&rows, "openai:test-model");
     assert!(

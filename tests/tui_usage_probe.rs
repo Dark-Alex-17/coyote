@@ -452,8 +452,8 @@ mod main_screen_popups_and_chrome {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s", "");
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
         assert!(
-            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{idle}"
+            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todoAlt+O=pop-ups"),
+            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups`:\n{idle}"
         );
 
         pty.send(ALT_S).unwrap();
@@ -2240,15 +2240,15 @@ mod surfaces_hints_and_anchored_wordmark {
 
     /// The idle hints, whatever the width: every hint drawn is whole
     /// (`Alt+S = threads`, never `Alt+S = thr` or a bare `Alt+S`), and at
-    /// 80 columns all four show in order.
+    /// 80 columns all five show in order.
     #[test]
     fn the_idle_hints_are_whole_at_every_width() {
         let (mut pty, _guard) = boot("probe-hints-widths", "", &[]);
         let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Ctrl+X=todo"));
         let frame = squeezed(&since(&pty, full));
         assert!(
-            frame.contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{frame}"
+            frame.contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todoAlt+O=pop-ups"),
+            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups`:\n{frame}"
         );
         let mut drafted = false;
         for (draft, cols) in [
@@ -2274,6 +2274,7 @@ mod surfaces_hints_and_anchored_wordmark {
                 ("Alt+T", "=tasks"),
                 ("Alt+S", "=threads"),
                 ("Ctrl+X", "=todo"),
+                ("Alt+O", "=pop-ups"),
             ] {
                 for (hit, _) in flat.match_indices(key) {
                     assert!(
