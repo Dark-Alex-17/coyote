@@ -6,11 +6,14 @@ use std::path::{Path, PathBuf};
 /// and lets `state` go before the write, holding `order` through it. So a slow write
 /// blocks no reader, a change waiting its turn holds nothing a reader needs, and the
 /// snapshots reach the disk in the order they were taken, the newest last. With no
-/// `path` the state is kept in memory only.
+/// `path` the state is kept in memory only. The path can be rebound, under `order`, so a
+/// write in flight finishes on the old file and every later one goes to the new.
 pub(crate) struct OrderedSnapshot<S> {
     state: Mutex<S>,
     order: Mutex<()>,
-    path: Option<PathBuf>,
+    path: Mutex<Option<PathBuf>>,
+    #[cfg(test)]
+    created_path: Option<PathBuf>,
 }
 
 impl<S> OrderedSnapshot<S> {
@@ -18,13 +21,16 @@ impl<S> OrderedSnapshot<S> {
         Self {
             state: Mutex::new(state),
             order: Mutex::new(()),
-            path,
+            #[cfg(test)]
+            created_path: path.clone(),
+            path: Mutex::new(path),
         }
     }
 
+    /// The path the snapshot was created with, which a `rebind` does not change.
     #[cfg(test)]
     pub(crate) fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        self.created_path.as_deref()
     }
 
     pub(crate) fn read<R>(&self, f: impl FnOnce(&S) -> R) -> R {
@@ -38,6 +44,18 @@ impl<S> OrderedSnapshot<S> {
         f(&mut self.state.lock())
     }
 
+    /// Applies `f` and writes every later change to `path` instead, writing nothing
+    /// itself. Returns `f`'s result and the path it replaced.
+    pub(crate) fn rebind<R>(
+        &self,
+        path: Option<PathBuf>,
+        f: impl FnOnce(&mut S) -> R,
+    ) -> (R, Option<PathBuf>) {
+        let _order = self.order.lock();
+        let result = f(&mut self.state.lock());
+        (result, std::mem::replace(&mut *self.path.lock(), path))
+    }
+
     /// Applies `f`, which returns its result and the snapshot to write or `None` when
     /// nothing needs writing, then hands that snapshot to `write` with the state let go.
     /// Returns `f`'s result and what `write` returned, or `None` when nothing was
@@ -48,22 +66,23 @@ impl<S> OrderedSnapshot<S> {
         write: impl FnOnce(&Path, T) -> W,
     ) -> (R, Option<W>) {
         #[cfg(test)]
-        if let Some(path) = &self.path {
-            observations::arrive(path);
+        if let Some(path) = self.path.lock().clone() {
+            observations::arrive(&path);
         }
         let _order = self.order.lock();
+        let path = self.path.lock().clone();
         let mut state = self.state.lock();
         let (result, snapshot) = f(&mut state);
         drop(state);
-        let (Some(path), Some(snapshot)) = (self.path.as_deref(), snapshot) else {
+        let (Some(path), Some(snapshot)) = (path, snapshot) else {
             return (result, None);
         };
         #[cfg(test)]
         {
             let state_free = self.state.try_lock().is_some();
-            observations::write_begins(path, state_free);
+            observations::write_begins(&path, state_free);
         }
-        (result, Some(write(path, snapshot)))
+        (result, Some(write(&path, snapshot)))
     }
 
     #[cfg(test)]

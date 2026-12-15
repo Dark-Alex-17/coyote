@@ -127,6 +127,13 @@ pub(crate) struct CardCadence {
     pending_grants: PendingGrants,
 }
 
+/// The refusals and the file they were written to that `CardCadence::rebind_refusals`
+/// displaced, for `restore_refusals` to put back.
+pub(crate) struct BoundRefusals {
+    refused: CardRefusals,
+    path: Option<PathBuf>,
+}
+
 #[derive(Default)]
 struct CadenceState {
     /// Destinations heard in this run: by an announce or a path response, or by a card or
@@ -561,6 +568,29 @@ impl CardCadence {
                 }
             });
         }
+    }
+
+    /// Takes the refusals kept at `path`, but for the sessions `known` says are gone,
+    /// in place of the current ones, and writes every later change of them there. The
+    /// rest of the state is kept and nothing is written now. Fails as
+    /// `load_card_refusals` does, with the current refusals left in place.
+    pub(crate) fn rebind_refusals(
+        &self,
+        path: PathBuf,
+        known: impl Fn(&str) -> bool,
+    ) -> Result<BoundRefusals> {
+        let mut loaded = load_card_refusals(&path)?;
+        loaded.retain(known);
+        let (refused, path) = self.state.rebind(Some(path), |state| {
+            std::mem::replace(&mut state.refused, loaded)
+        });
+        Ok(BoundRefusals { refused, path })
+    }
+
+    /// Puts back the refusals and the file `rebind_refusals` displaced, writing nothing.
+    pub(crate) fn restore_refusals(&self, bound: BoundRefusals) {
+        self.state
+            .rebind(bound.path, |state| state.refused = bound.refused);
     }
 
     /// Whether `destination`'s last ask is one no decision reads: `admits` looks at it

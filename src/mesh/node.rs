@@ -15,7 +15,8 @@ use crate::mesh::card::{CardSource, DISPLAY_NAME_MAX_CHARS, StatusHandler, build
 #[cfg(all(test, unix))]
 use crate::mesh::card_cadence::PendingGrants;
 use crate::mesh::card_cadence::{
-    CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
+    BoundRefusals, CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger,
+    drive_card_cadence,
 };
 use crate::mesh::card_memory::CardMemory;
 use crate::mesh::card_refusals::card_refusals_path;
@@ -781,6 +782,7 @@ struct Rebinding<'a> {
     runtime: &'a MeshRuntime,
     grants: Option<Arc<GrantStore>>,
     sent_threads: Option<Arc<SentThreads>>,
+    card_cadence: Option<BoundRefusals>,
     /// The outer `None` means the envoy memory was not rebound; the inner one is the
     /// runtime's memory while `mesh.envoy_memory` is off.
     envoy_memory: Option<Option<Arc<EnvoySessions>>>,
@@ -816,6 +818,29 @@ impl Rebinding<'_> {
         }
     }
 
+    /// Holds the runtime's background card fetches to the scope's card-refusal list,
+    /// pruned as `start` would, so a fork stops asking only the peers that refused it;
+    /// the rest of the cadence carries on. A list that cannot be opened puts back what
+    /// was taken so far before the error is returned.
+    fn rebind_card_cadence(&mut self) -> Result<()> {
+        let peers = &self.runtime.peers;
+        match self.runtime.card_cadence.rebind_refusals(
+            card_refusals_path(&self.scope.cache_dir, &self.scope.instance_id),
+            |destination| peers.get(destination).is_some(),
+        ) {
+            Ok(original) => {
+                self.card_cadence = Some(original);
+                Ok(())
+            }
+            Err(err) => {
+                self.restore();
+                Err(err.context(
+                    "The fork's card-refusal list could not be opened, so the session still serves the original instance, its grants and its sent threads. Move the fork's card-refusals file named below aside, then fork again.",
+                ))
+            }
+        }
+    }
+
     /// Remembers the runtime's envoy conversations into the scope's memory, pruned as
     /// `start` would; the last rebind, which cannot fail. The displaced store's directory
     /// is left as it is: the fork never reads it. A no-op while `mesh.envoy_memory` is off.
@@ -840,6 +865,9 @@ impl Rebinding<'_> {
         }
         if let Some(threads) = self.sent_threads.take() {
             self.runtime.sent_threads.store(threads);
+        }
+        if let Some(refusals) = self.card_cadence.take() {
+            self.runtime.card_cadence.restore_refusals(refusals);
         }
         if let Some(store) = self.envoy_memory.take() {
             self.runtime.envoy_memory.store(store);
@@ -910,6 +938,7 @@ impl InstanceScope {
             runtime,
             grants: None,
             sent_threads: None,
+            card_cadence: None,
             envoy_memory: None,
         }
     }
@@ -6679,10 +6708,11 @@ impl MeshSlot {
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
-    /// the grants, the sent-threads list and the envoy's memory to the fork's own files,
-    /// since a fork asks its own questions, answers its own access requests, continues
-    /// its own threads and remembers its own peer threads, and must not collect, hand
-    /// out, continue or read the original's; a no-op while the mesh is off. The fork's
+    /// the grants, the sent-threads list, the card refusals and the envoy's memory to
+    /// the fork's own files, since a fork asks its own questions, answers its own access
+    /// requests, continues its own threads, keeps its own card-fetch stops and remembers
+    /// its own peer threads, and must not collect, hand out, continue or read the
+    /// original's; a no-op while the mesh is off. The fork's
     /// files are adopted before the node re-keys so a reply or fetch the fork's
     /// destination serves at once finds them, and a re-key that fails puts the
     /// original's back, since the original is what stays served.
@@ -6690,8 +6720,8 @@ impl MeshSlot {
     /// so `.mesh envoy answer` still finds them after the switch. A fork pending file this
     /// Coyote cannot read is logged and the fork starts with no questions pending, as
     /// `install` does: the node must not be reported as failed for a cache file. A fork
-    /// grants or sent-threads file that cannot be opened refuses the re-key, as it would
-    /// refuse `start`.
+    /// grants, sent-threads or card-refusals file that cannot be opened refuses the
+    /// re-key, as it would refuse `start`.
     pub(crate) async fn rekey(&self, rekey: ForkRekey) -> Result<()> {
         let Some(runtime) = self.get() else {
             return Ok(());
@@ -6732,6 +6762,7 @@ impl MeshSlot {
         let rekeyed = match rebinding
             .rebind_grants(SystemTime::now())
             .and_then(|()| rebinding.rebind_sent_threads())
+            .and_then(|()| rebinding.rebind_card_cadence())
         {
             Ok(()) => {
                 rebinding.rebind_envoy_memory();
