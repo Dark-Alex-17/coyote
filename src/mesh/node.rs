@@ -20287,8 +20287,9 @@ mod tests {
             pair.relay.stop().await;
         }
 
-        /// A farewell that arrives over a link marks the sender's row left when the row
-        /// was last heard well before it, and keeps the row.
+        /// A farewell that arrives over a link marks the sender's row left at the time it
+        /// arrived, not the time the sender stamped, when the row was last heard well
+        /// before it, and keeps the row.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_farewell_marks_a_row_heard_well_before_it_left() {
             let started = started_runtime("node-farewell-marks-left").await;
@@ -20306,24 +20307,25 @@ mod tests {
                 .observe(sighting, SystemTime::now() - Duration::from_secs(600));
             assert_eq!(runtime.peers().get(&destination).unwrap().left_at, None);
 
+            let received_at = SystemTime::now();
+            let sent_at = received_at - Duration::from_secs(30);
             PeerSurface::note_farewell(
                 slot.as_ref(),
                 Farewell {
                     source_identity: identity,
                     source_destination: destination.clone(),
                     message_id: "leaving".to_string(),
-                    sent_at: SystemTime::now(),
-                    received_at: SystemTime::now(),
+                    sent_at,
+                    received_at,
                     via: PeerVia::Direct,
                 },
             );
 
             let row = runtime.peers().get(&destination).expect("the row stays");
-            let left_at = row.left_at.expect("the farewell marks the row left");
-            assert!(
-                left_at > row.last_seen,
-                "{left_at:?} after {:?}",
-                row.last_seen
+            assert_eq!(
+                row.left_at,
+                Some(received_at),
+                "the row is left as of the farewell's arrival"
             );
             assert!(slot.stop().await.unwrap());
         }
@@ -23056,42 +23058,52 @@ mod tests {
             }
         }
 
-        /// The interface watcher greets the change `MoveGreeting` decided through
-        /// `greet_upstream_change`, reading this host's addresses each poll, and a change
-        /// that names a network move draws on the moves budget.
+        /// A change naming a network move greets once and draws on the moves budget,
+        /// leaving the reconnect budget whole; a change with no move draws on the
+        /// reconnect budget instead.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_greeting_draws_on_the_budget_its_change_names() {
+            install_log_collector();
+            let started = started_runtime("node-upstream-budget-draw").await;
+            let runtime = started.runtime.clone();
+            let (slot, _notifier) = notified_slot();
+            slot.install(runtime.clone()).unwrap();
+            let hash8 = short(&runtime.current_destination_hash()).to_string();
+            for (change, drawn) in [(moved(), (1, 0)), (reconnected(), (0, 1))] {
+                let mut reconnects = GreetingBudget::default();
+                let mut moves = GreetingBudget::moves();
+                let before = debug_snapshot().len();
+                greet_upstream_change(&runtime, &slot, &mut reconnects, &mut moves, &change).await;
+                sleep(Duration::from_millis(300)).await;
+                assert_eq!(announces_since(before, &hash8), 1, "{change:?}");
+                assert_eq!(
+                    (moves.greeted_at.len(), reconnects.greeted_at.len()),
+                    drawn,
+                    "(moves, reconnects) drawn by {change:?}"
+                );
+            }
+            assert!(slot.stop().await.unwrap());
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// The interface watcher is what greets a network change. Its host-address read
+        /// (`if_addrs`) cannot be faked, so no test drives it through a real move; this
+        /// holds only that the watcher still calls `greet_upstream_change`, whose
+        /// behaviour the tests above pin.
         #[test]
-        fn the_watcher_greets_a_decided_network_change_on_the_moves_budget() {
+        fn the_watcher_greets_through_greet_upstream_change() {
             use crate::mesh::test_support::read_source;
             let node = read_source(Path::new("src/mesh/node.rs"));
-            let body = |signature: &str| {
-                node.split_once(signature)
-                    .and_then(|(_, rest)| rest.split_once("\n}\n"))
-                    .unwrap_or_else(|| panic!("node.rs defines {signature}"))
-                    .0
-            };
-            let watcher = body("async fn watch_interfaces(");
+            let watcher = node
+                .split_once("async fn watch_interfaces(")
+                .and_then(|(_, rest)| rest.split_once("\n}\n"))
+                .expect("node.rs defines watch_interfaces")
+                .0;
             assert!(
-                watcher.contains("host_addresses"),
-                "the poll reads the addresses"
+                watcher.contains("greet_upstream_change("),
+                "the watcher greets an upstream change"
             );
-            let decided = watcher
-                .find("move_greeting.decide(")
-                .expect("the watcher decides what a move greets");
-            let greeted = watcher
-                .find("greet_upstream_change(")
-                .expect("the watcher greets an upstream change");
-            assert!(decided < greeted, "the decided change is the one greeted");
-
-            let greeting = body("async fn greet_upstream_change(");
-            let pick = greeting
-                .split_once("let budget = if change.network_changed.is_empty() {")
-                .expect("the budget is picked by whether the network changed")
-                .1;
-            let (empty, changed) = pick
-                .split_once("} else {")
-                .expect("both arms of the budget pick");
-            assert_eq!(empty.trim(), "reconnects");
-            assert!(changed.trim_start().starts_with("moves"), "{changed}");
         }
 
         /// The installed slot runs the interface watcher only for a node with interfaces
