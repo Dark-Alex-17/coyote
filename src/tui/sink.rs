@@ -4,22 +4,25 @@
 //! the asking thread on a std channel until the modal answers.
 
 use super::pager::ChildEntry;
+use super::popups::run::RunId;
 use super::popups::{PopupData, PopupDetail, PopupId};
 use super::run_now::CommandOutput;
 use crate::client::SseEvent;
-use crate::config::AppConfig;
+use crate::client::oauth::SignInUi;
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::NoticeSource;
 use crate::config::todo::TodoItem;
+use crate::config::{AppConfig, RequestContext};
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter, Reach};
 use crate::turn::UiSink;
 use crate::utils::AbortSignal;
 use anyhow::Result;
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -133,6 +136,13 @@ pub(crate) enum UiMsg {
     /// records it where it was read, with the images pasted into it.
     QueuedInputSent(String, Vec<String>),
     Prompt {
+        req: Box<PromptRequest>,
+        reply: std::sync::mpsc::Sender<PromptAnswer>,
+    },
+    /// A question a pop-up's action `run` asked; the pop-up that ran it
+    /// shows it, or the modal once that pop-up has closed.
+    PopupPrompt {
+        run: RunId,
         req: Box<PromptRequest>,
         reply: std::sync::mpsc::Sender<PromptAnswer>,
     },
@@ -613,6 +623,96 @@ impl Prompter for TuiPrompter {
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+/// Asks a pop-up action's questions in the pop-up that ran it, which
+/// the modal would close. Everything else is the seated prompter's.
+pub(crate) struct PopupPrompter {
+    run: RunId,
+    tx: UnboundedSender<UiMsg>,
+    seated: Arc<dyn Prompter>,
+}
+
+impl PopupPrompter {
+    /// Seats a pop-up prompter for `run` on `ctx` until the guard drops,
+    /// which puts back the prompter it wrapped.
+    pub(crate) fn seat(
+        ctx: &mut RequestContext,
+        run: RunId,
+        tx: UnboundedSender<UiMsg>,
+    ) -> SeatedPopupPrompter<'_> {
+        let seated = Arc::clone(&ctx.prompter);
+        ctx.prompter = Arc::new(Self {
+            run,
+            tx,
+            seated: Arc::clone(&seated),
+        });
+        SeatedPopupPrompter { ctx, seated }
+    }
+}
+
+impl fmt::Debug for PopupPrompter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PopupPrompter")
+            .field("run", &self.run)
+            .field("seated", &self.seated)
+            .finish()
+    }
+}
+
+impl Prompter for PopupPrompter {
+    fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+        let unattended = unattended_answer(&req);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let msg = UiMsg::PopupPrompt {
+            run: self.run,
+            req: Box::new(req),
+            reply: reply_tx,
+        };
+        if self.tx.send(msg).is_err() {
+            return Ok(unattended);
+        }
+        Ok(reply_rx.recv().unwrap_or(unattended))
+    }
+
+    fn reach(&self) -> Reach {
+        self.seated.reach()
+    }
+
+    fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+        self.seated.sign_in_ui()
+    }
+
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The context with a [`PopupPrompter`] seated on it.
+pub(crate) struct SeatedPopupPrompter<'a> {
+    ctx: &'a mut RequestContext,
+    seated: Arc<dyn Prompter>,
+}
+
+impl Deref for SeatedPopupPrompter<'_> {
+    type Target = RequestContext;
+
+    fn deref(&self) -> &RequestContext {
+        self.ctx
+    }
+}
+
+impl DerefMut for SeatedPopupPrompter<'_> {
+    fn deref_mut(&mut self) -> &mut RequestContext {
+        self.ctx
+    }
+}
+
+impl Drop for SeatedPopupPrompter<'_> {
+    fn drop(&mut self) {
+        self.ctx.prompter = Arc::clone(&self.seated);
     }
 }
 

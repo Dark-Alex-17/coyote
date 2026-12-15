@@ -13,7 +13,7 @@ mod mcp_add;
 mod models;
 mod rags;
 mod roles;
-mod run;
+pub(crate) mod run;
 mod sessions;
 mod sign_in;
 mod skills;

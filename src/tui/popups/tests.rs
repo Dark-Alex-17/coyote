@@ -1,15 +1,21 @@
 use super::*;
 use crate::config::{AppConfig, AppState, WorkingMode};
-use crate::prompt::PromptMemory;
+use crate::events::Origin;
+use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::tui::cells::Cell;
-use crate::tui::control::{ControlRequest, catch_popup_load, spawn_control_request};
+use crate::tui::control::{ControlRequest, TurnOutcome, catch_popup_load, spawn_control_request};
 use crate::tui::events::{Clock, ManualClock};
+use crate::tui::rewind::rewind_barrier;
 use crate::tui::sink::UiMsg;
-use crate::tui::{App, Command, FooterInfo, Overlay};
+use crate::tui::{
+    ANOTHER_RUN, App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay, WAIT_FOR_REPLY,
+};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use run::{PopupJob, RunId};
 use std::sync::Arc;
+use std::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
 
 const AREAS: [PopupId; 10] = [
@@ -124,6 +130,68 @@ fn mcp_loaded(generation: u64, result: Result<(), &str>) -> UiMsg {
 
 fn load(id: PopupId, generation: u64) -> ControlRequest {
     ControlRequest::LoadPopup { id, generation }
+}
+
+fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    rows(&terminal)
+}
+
+/// Why the pop-up on top failed to load, as it shows it.
+fn shown_failure(app: &App) -> Option<&str> {
+    app.popup_load_failure(app.top_popup()?)
+}
+
+/// Asks the pop-up on top to run `line`, a line that stays in the pop-up
+/// and so must never be one the rewind picker stops at.
+fn run_line(app: &mut App, line: &str) -> Option<Command> {
+    assert_eq!(
+        rewind_barrier(line, app.config.command_prefix, &app.macros, false),
+        None,
+        "{line}"
+    );
+    app.apply_popup_outcome(PopupOutcome::Run(PopupJob::Line(line.to_string())))
+}
+
+/// Starts a run of `line` from the pop-up on top as the loop would.
+fn start_run(app: &mut App, line: &str) -> RunId {
+    let Some(Command::RunPopup(run)) = run_line(app, line) else {
+        panic!("no run of {line} was asked for");
+    };
+    app.begin_popup_run();
+    run.id
+}
+
+fn result(output: &str, error: Option<&str>) -> (PopupId, String, Option<String>) {
+    (PopupId::Mcp, output.to_string(), error.map(str::to_string))
+}
+
+/// Asks `req` as running action `run` would, handing back where the
+/// answer arrives.
+fn ask(app: &mut App, run: RunId, req: PromptRequest) -> mpsc::Receiver<PromptAnswer> {
+    let (reply, answers) = mpsc::channel();
+    app.handle_msg(UiMsg::PopupPrompt {
+        run,
+        req: Box::new(req),
+        reply,
+    });
+    answers
+}
+
+fn question(action: PromptAction, text: &str) -> PromptRequest {
+    PromptRequest::new(action, text, Origin::detached())
+}
+
+fn errors(app: &App) -> Vec<String> {
+    app.transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Error { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]
@@ -328,12 +396,21 @@ fn loads_are_kept_per_popup_and_dropped_once_it_closes() {
 }
 
 #[test]
-fn a_failed_load_says_why() {
+fn a_failed_load_says_why_inside_the_popup() {
     let mut app = app();
     app.open_popup(PopupId::Mcp, None);
     app.handle_msg(mcp_loaded(1, Err("no config")));
     assert_eq!(open_popups(&app), [PopupId::Mcp]);
-    assert_eq!(notices(&app), ["Cannot load the MCP servers: no config"]);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    let rows = screen(&mut app, 80, 24);
+    let reason = row_with(&rows, "Cannot load the MCP servers: no config");
+    let hint = row_with(&rows, LOAD_FAILED_HINT);
+    assert!(reason < hint, "{}", rows.join("\n"));
+    assert!(
+        !rows.iter().any(|row| row.contains(LOADING)),
+        "{}",
+        rows.join("\n")
+    );
 }
 
 /// A loader that panics is reported like one that failed, so the
@@ -358,8 +435,8 @@ fn a_load_that_panics_says_why() {
         result,
     });
     assert_eq!(
-        notices(&app),
-        ["Cannot load the MCP servers: pop-up load panicked: the loader broke p4l"]
+        shown_failure(&app),
+        Some("Cannot load the MCP servers: pop-up load panicked: the loader broke p4l")
     );
 }
 
@@ -500,4 +577,361 @@ fn a_to_composer_outcome_closes_the_popups_and_fills_the_composer() {
     assert!(app.overlay.is_none());
     assert!(app.overlay_stack.is_empty());
     assert_eq!(app.composer_text(), ".mcp enable 'x'");
+}
+
+/// `r` loads a failed pop-up again under a new generation and shows the
+/// loading line until it lands; the failed load's late data is dropped.
+#[test]
+fn r_loads_a_failed_popup_again() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Err("no config")));
+    assert_eq!(
+        press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE),
+        None
+    );
+    assert_eq!(app.take_control_requests(), [load(PopupId::Mcp, 2)]);
+    assert_eq!(shown_failure(&app), None);
+    let rows = screen(&mut app, 80, 24);
+    row_with(&rows, LOADING);
+    assert!(!rows.iter().any(|row| row.contains(LOAD_FAILED_HINT)));
+
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    assert!(app.popup_deliveries.is_empty());
+    app.handle_msg(mcp_loaded(2, Err("still no config")));
+    assert_eq!(
+        shown_failure(&app),
+        Some("Cannot load the MCP servers: still no config")
+    );
+    press(&mut app, KeyCode::Char('r'), KeyModifiers::NONE);
+    app.handle_msg(mcp_loaded(3, Ok(())));
+    assert_eq!(app.popup_deliveries, [(PopupId::Mcp, 3)]);
+    assert_eq!(shown_failure(&app), None);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+}
+
+/// A sub-pop-up keeps its failed load apart from its opener's; Esc closes
+/// each, and an area opened in their place starts clean.
+#[test]
+fn each_open_popup_keeps_its_own_failed_load() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.open_popup(PopupId::McpAdd, None);
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::McpAdd,
+        generation: 2,
+        result: Err("no form".to_string()),
+    });
+    app.handle_msg(mcp_loaded(1, Err("no config")));
+    assert_eq!(
+        shown_failure(&app),
+        Some("Cannot load the new MCP server form: no form")
+    );
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    assert_eq!(
+        shown_failure(&app),
+        Some("Cannot load the MCP servers: no config")
+    );
+    app.open_popup(PopupId::Tools, None);
+    assert!(app.popup_load_failures.is_empty());
+    app.open_popup(PopupId::Mcp, None);
+    app.handle_msg(mcp_loaded(4, Err("no config")));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert!(app.overlay.is_none());
+    assert!(app.popup_load_failures.is_empty());
+}
+
+#[test]
+fn popup_load_failed_snapshots() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.handle_msg(mcp_loaded(
+        1,
+        Err("cannot read mcp.json: permission denied (os error 13)"),
+    ));
+    for (width, height) in [(120, 36), (80, 24)] {
+        let rows = screen(&mut app, width, height);
+        let hint = &rows[row_with(&rows, LOAD_FAILED_HINT)];
+        assert_eq!(hint.trim(), LOAD_FAILED_HINT, "the hint row is cut");
+        insta::assert_snapshot!(
+            format!("popup_load_failed_{width}x{height}"),
+            rows.join("\n")
+        );
+    }
+}
+
+/// A Stay action's output goes to the pop-up that ran it, with no cell
+/// in the transcript, and the pop-up loads its data again.
+#[test]
+fn a_stay_action_reports_to_its_popup_and_leaves_no_cell() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
+        panic!("the action did not run");
+    };
+    assert_eq!(run.id, RunId(1));
+    assert!(matches!(&run.job, PopupJob::Line(line) if line == ".info"));
+    app.begin_popup_run();
+    let cells = app.transcript.len();
+    app.end_popup_run(
+        run.id,
+        &TurnOutcome {
+            captured: "model  openai:test-model\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(
+        app.popup_results,
+        [result("model  openai:test-model", None)]
+    );
+    assert_eq!(app.transcript.len(), cells);
+    assert!(app.turn.is_none());
+    assert_eq!(app.take_control_requests(), [load(PopupId::Mcp, 2)]);
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+}
+
+/// An action that fails hands its error to the pop-up as plain text.
+#[test]
+fn a_failed_stay_action_reports_its_error_to_its_popup() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".mcp disable 'filesystem'");
+    app.end_popup_run(
+        run,
+        &TurnOutcome {
+            error: Some("\x1b[31mNo MCP server named 'filesystem'\x1b[0m".to_string()),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(
+        app.popup_results,
+        [result("", Some("No MCP server named 'filesystem'"))]
+    );
+    assert!(errors(&app).is_empty(), "{:?}", errors(&app));
+}
+
+/// A Leave action closes every pop-up and sends its line as a turn.
+#[test]
+fn a_leave_action_closes_the_popups_and_submits_its_line() {
+    let mut app = app();
+    app.open_popup(PopupId::Sessions, None);
+    app.open_popup(PopupId::AgentVars, None);
+    let command = app.apply_popup_outcome(PopupOutcome::Leave(".session 'parser-fix'".to_string()));
+    assert_eq!(command, submitted(".session 'parser-fix'"));
+    assert!(app.overlay.is_none());
+    assert!(app.overlay_stack.is_empty());
+}
+
+/// While a reply runs the context is away, so actions are refused with
+/// the reason and the pop-up stays open.
+#[test]
+fn actions_wait_for_the_reply_to_finish() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    assert_eq!(run_line(&mut app, ".info"), None);
+    assert_eq!(
+        app.apply_popup_outcome(PopupOutcome::Leave(".model 'openai:o3'".to_string())),
+        None
+    );
+    assert_eq!(
+        app.popup_results,
+        [
+            result("", Some(WAIT_FOR_REPLY)),
+            result("", Some(WAIT_FOR_REPLY))
+        ]
+    );
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    assert!(app.popup_run.is_none());
+}
+
+/// One action runs at a time; the next can start once it has reported.
+#[test]
+fn another_action_waits_for_the_running_one() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let first = start_run(&mut app, ".info");
+    assert_eq!(run_line(&mut app, ".info role"), None);
+    assert_eq!(
+        app.apply_popup_outcome(PopupOutcome::Leave(".model 'openai:o3'".to_string())),
+        None
+    );
+    assert_eq!(
+        app.popup_results,
+        [result("", Some(ANOTHER_RUN)), result("", Some(ANOTHER_RUN))]
+    );
+    app.end_popup_run(first, &TurnOutcome::default());
+    assert!(matches!(
+        run_line(&mut app, ".info role"),
+        Some(Command::RunPopup(run)) if run.id == RunId(2)
+    ));
+}
+
+/// A run the loop had no context for is refused like one asked for
+/// during a reply, and frees the pop-up for the next.
+#[test]
+fn a_run_the_loop_could_not_start_waits_for_the_reply() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
+        panic!("the action did not run");
+    };
+    app.popup_run_not_started(run.id);
+    assert_eq!(app.popup_results, [result("", Some(WAIT_FOR_REPLY))]);
+    assert!(app.popup_run.is_none());
+}
+
+/// With the pop-up that ran it closed, an action's output and error land
+/// in the transcript the way a turn's do.
+#[test]
+fn with_its_popup_closed_an_action_reports_to_the_transcript() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".mcp enable 'github'");
+    app.apply_popup_outcome(PopupOutcome::Close);
+    app.take_control_requests();
+    app.end_popup_run(
+        run,
+        &TurnOutcome {
+            captured: "Enabled 'github'\n".to_string(),
+            error: Some("Restart failed".to_string()),
+            ..TurnOutcome::default()
+        },
+    );
+    assert!(app.popup_results.is_empty());
+    assert_eq!(notices(&app), ["Enabled 'github'"]);
+    assert_eq!(errors(&app), ["Restart failed"]);
+    assert!(app.take_control_requests().is_empty());
+}
+
+/// A field a running action asks for shows inside its pop-up, which stays
+/// open, and takes the typed answer.
+#[test]
+fn a_question_from_a_stay_action_is_answered_inside_the_popup() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".mcp auth 'github'");
+    let answers = ask(
+        &mut app,
+        run,
+        question(PromptAction::Password, "Value of 'GITHUB_TOKEN'"),
+    );
+    assert!(app.prompts.is_empty());
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    for c in ['s', 'q', 'x'] {
+        press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+    press(&mut app, KeyCode::Backspace, KeyModifiers::NONE);
+    let rows = screen(&mut app, 80, 24);
+    row_with(&rows, "Value of 'GITHUB_TOKEN'");
+    row_with(&rows, "> **");
+    assert!(
+        !rows.iter().any(|row| row.contains("sq")),
+        "{}",
+        rows.join("\n")
+    );
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(answers.try_recv(), Ok(PromptAnswer::Text("sq".to_string())));
+    assert!(app.popup_question.is_none());
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+}
+
+/// A confirm or a select is a choice over the pop-up; Esc cancels it
+/// without closing the pop-up.
+#[test]
+fn a_choice_from_a_stay_action_is_answered_inside_the_popup() {
+    let mut app = app();
+    app.open_popup(PopupId::Clients, None);
+    let run = start_run(&mut app, ".info");
+    let answers = ask(
+        &mut app,
+        run,
+        question(PromptAction::Confirm, "Remove 'work'?"),
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(false)));
+
+    let answers = ask(
+        &mut app,
+        run,
+        PromptRequest {
+            options: vec!["openai".to_string(), "claude".to_string()],
+            ..question(PromptAction::Select, "Provider")
+        },
+    );
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        answers.try_recv(),
+        Ok(PromptAnswer::Selected("claude".to_string()))
+    );
+
+    let answers = ask(&mut app, run, question(PromptAction::Input, "Name"));
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(answers.try_recv(), Ok(PromptAnswer::Cancelled));
+    assert_eq!(open_popups(&app), [PopupId::Clients]);
+    assert!(app.prompts.is_empty());
+}
+
+#[test]
+fn popup_question_snapshots() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    let _answers = ask(
+        &mut app,
+        run,
+        PromptRequest {
+            options: vec![
+                "openai".to_string(),
+                "claude".to_string(),
+                "gemini".to_string(),
+            ],
+            ..question(PromptAction::Select, "Which provider does 'work' use?")
+        },
+    );
+    for (width, height) in [(120, 36), (80, 24)] {
+        let rows = screen(&mut app, width, height);
+        insta::assert_snapshot!(format!("popup_question_{width}x{height}"), rows.join("\n"));
+    }
+}
+
+/// A question whose pop-up has closed, or one a pop-up does not ask, is
+/// asked in the modal instead.
+#[test]
+fn the_modal_asks_what_a_popup_cannot() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    let _answers = ask(&mut app, run, question(PromptAction::Input, "Name"));
+    press(&mut app, KeyCode::Char('c'), KeyModifiers::CONTROL);
+    assert!(app.overlay.is_none());
+    assert!(app.popup_question.is_none());
+    assert_eq!(app.prompts.len(), 1);
+
+    let _late = ask(&mut app, run, question(PromptAction::Confirm, "Again?"));
+    assert_eq!(app.prompts.len(), 2);
+
+    let mut app = self::app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    let _answers = ask(&mut app, run, question(PromptAction::Checkbox, "Which?"));
+    assert_eq!(app.prompts.len(), 1);
+    assert!(app.popup_question.is_none());
+}
+
+/// A UI going away answers the question over the pop-up as it answers
+/// the modal's.
+#[test]
+fn an_abandoned_question_gets_the_unattended_answer() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    let answers = ask(&mut app, run, question(PromptAction::Confirm, "Proceed?"));
+    app.abandon_popup_question();
+    assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(false)));
 }

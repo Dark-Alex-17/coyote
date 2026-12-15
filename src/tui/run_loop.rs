@@ -1,10 +1,13 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
-use super::control::{TurnOutcome, spawn_control_request, spawn_exit, spawn_run_now, spawn_turn};
+use super::control::{
+    TurnOutcome, spawn_control_request, spawn_exit, spawn_popup_run, spawn_run_now, spawn_turn,
+};
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
+use super::popups::run::{PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
@@ -79,10 +82,20 @@ impl Drop for BusSubscription {
     }
 }
 
+/// Who sent the line or the action a turn runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnOrigin {
+    /// A line from the composer or the queue; `command` when it is a
+    /// command rather than a prompt.
+    Composer { command: bool },
+    /// A pop-up's action, which leaves no cell and reports to the pop-up.
+    Popup(RunId),
+}
+
 pub(super) enum Task {
     Turn {
         handle: JoinHandle<(RequestContext, TurnOutcome)>,
-        command: bool,
+        origin: TurnOrigin,
         /// The context's notification queue, kept while the context is
         /// away: how a line typed mid-turn reaches the model.
         queue: Arc<NotificationQueue>,
@@ -286,7 +299,30 @@ fn start_turn(
     let queue = Arc::clone(&ctx.notification_queue);
     Task::Turn {
         handle: spawn_turn(ctx, abort.clone(), line, tx.clone()),
-        command,
+        origin: TurnOrigin::Composer { command },
+        queue,
+    }
+}
+
+/// Sends a pop-up's action off with the context the way `start_turn`
+/// sends a line, keeping the fork for the commands typed meanwhile.
+fn start_popup_run(
+    app: &mut App,
+    mut ctx: RequestContext,
+    immediate: &mut ImmediateCommands,
+    abort: &AbortSignal,
+    tx: &UnboundedSender<UiMsg>,
+    run: PopupRun,
+) -> Task {
+    abort.reset();
+    app.notices.sync_with(&mut ctx);
+    app.begin_popup_run();
+    immediate.turn_started(&ctx);
+    let queue = Arc::clone(&ctx.notification_queue);
+    let origin = TurnOrigin::Popup(run.id);
+    Task::Turn {
+        handle: spawn_popup_run(ctx, abort.clone(), run, tx.clone()),
+        origin,
         queue,
     }
 }
@@ -336,13 +372,16 @@ pub(super) async fn finish_turn(
     app: &mut App,
     immediate: &mut ImmediateCommands,
     mut returned: RequestContext,
-    command: bool,
+    origin: TurnOrigin,
     outcome: &TurnOutcome,
     queue: &NotificationQueue,
     quit_requested: bool,
 ) -> AfterTurn {
     immediate.turn_ended();
-    app.end_turn(command, outcome);
+    match origin {
+        TurnOrigin::Composer { command } => app.end_turn(command, outcome),
+        TurnOrigin::Popup(run) => app.end_popup_run(run, outcome),
+    }
     app.sync_from_ctx(&mut returned);
     app.refresh_palette(Some(&returned));
     if !quit_requested {
@@ -499,7 +538,7 @@ struct Shell<'a> {
 /// UI would have drawn is dropped, there being no screen for it.
 fn answer_unattended(msg: UiMsg, late: &mut Vec<String>) {
     match msg {
-        UiMsg::Prompt { req, reply } => {
+        UiMsg::Prompt { req, reply } | UiMsg::PopupPrompt { req, reply, .. } => {
             let _ = reply.send(unattended_answer(&req));
         }
         UiMsg::Notice { text, .. } => late.push(text),
@@ -1191,6 +1230,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 auto_cancel.store(true, Ordering::SeqCst);
                 app.begin_exit();
                 app.abandon_prompts();
+                app.abandon_popup_question();
                 immediate.clear();
                 purge_turn_queue(&task);
                 return match task.take() {
@@ -1371,6 +1411,12 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             mesh.after_line(ctx, false);
                         }
                     }
+                    Some(Command::RunPopup(run)) => match ctx.take() {
+                        Some(idle) => {
+                            task = Some(start_popup_run(app, idle, &mut immediate, abort, tx, run));
+                        }
+                        None => app.popup_run_not_started(run.id),
+                    },
                     None => {}
                 }
                 // After the dispatch, not before: an editor's result or a
@@ -1399,7 +1445,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             }
             Step::Work(done) => match *done {
                 Done::Turn(joined) => {
-                    let Some(Task::Turn { command, queue, .. }) = task.take() else {
+                    let Some(Task::Turn { origin, queue, .. }) = task.take() else {
                         continue;
                     };
                     stopping = false;
@@ -1418,7 +1464,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 app,
                                 &mut immediate,
                                 returned,
-                                command,
+                                origin,
                                 &outcome,
                                 &queue,
                                 quit_requested,

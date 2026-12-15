@@ -1,12 +1,13 @@
 use super::cells::{Cell, LineCache, ToolStatus};
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
+use super::popups::run::{PopupJob, PopupRun, RunId};
 use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
 use super::roster::{RosterRow, RosterSources};
 use super::run_now::{CommandOutput, run_now};
-use super::sink::UiMsg;
+use super::sink::{PopupPrompter, UiMsg};
 use super::thread_tree::{ThreadNode, ThreadTree};
 use super::threads::Threads;
 use super::{
@@ -118,6 +119,57 @@ pub(crate) fn spawn_turn(
             Err(err) => TurnOutcome {
                 exit: false,
                 // The REPL's shape: message, then its causes.
+                error: Some(crate::utils::pretty_error(&err)),
+                captured,
+            },
+        };
+        (ctx, outcome)
+    })
+}
+
+/// Runs a pop-up's action on its own task the way [`spawn_turn`] runs a
+/// line, with a [`PopupPrompter`] seated for its questions. A typed
+/// job's text is added to what it printed.
+pub(crate) fn spawn_popup_run(
+    mut ctx: RequestContext,
+    abort: AbortSignal,
+    run: PopupRun,
+    ui: UnboundedSender<UiMsg>,
+) -> JoinHandle<(RequestContext, TurnOutcome)> {
+    spawn_work(async move {
+        let guard = match FdRedirect::begin(late_output(ui.clone())) {
+            Ok(guard) => Some(guard),
+            Err(err) => {
+                let _ = ui.send(UiMsg::Notice {
+                    kind: NoticeKind::ToolWarning,
+                    text: format!("Running the action without output capture: {err}"),
+                });
+                None
+            }
+        };
+        let PopupRun { id, job } = run;
+        let mut seated = PopupPrompter::seat(&mut ctx, id, ui);
+        publish_mesh_snapshot(&seated, TurnState::working_now());
+        let result = match job {
+            PopupJob::Line(line) => Box::pin(run_repl_command(&mut seated, abort, &line))
+                .await
+                .map(|exit| (exit, String::new())),
+            PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
+        };
+        publish_mesh_snapshot(&seated, TurnState::idle_now());
+        drop(seated);
+        let mut captured = guard.map(FdRedirect::finish).unwrap_or_default();
+        let outcome = match result {
+            Ok((exit, text)) => {
+                captured.push_str(&text);
+                TurnOutcome {
+                    exit,
+                    error: None,
+                    captured,
+                }
+            }
+            Err(err) => TurnOutcome {
+                exit: false,
                 error: Some(crate::utils::pretty_error(&err)),
                 captured,
             },
@@ -254,7 +306,7 @@ impl PopupLoads {
     }
 }
 
-/// What pop-up `id` shows, as named in a notice about it.
+/// What pop-up `id` shows, as named in a message about it.
 fn popup_noun(id: PopupId) -> &'static str {
     match id {
         PopupId::Mcp => "MCP servers",
@@ -405,7 +457,7 @@ pub(super) async fn catch_cancel(
 }
 
 /// Runs a pop-up load, a panic inside it reported as the error the
-/// pop-up's notice shows rather than leaving it loading for good.
+/// pop-up shows rather than leaving it loading for good.
 pub(super) async fn catch_popup_load<T>(
     load: impl Future<Output = Result<T>>,
 ) -> Result<T, String> {
@@ -495,6 +547,58 @@ impl App {
     #[cfg(test)]
     pub(crate) fn begin_turn(&mut self, line: &str, command: bool) {
         self.begin_turn_with_images(line, command, 0);
+    }
+
+    /// Records that a pop-up's action left for the work task. It gets no
+    /// cell; the status row shows it running as it shows a turn.
+    pub(crate) fn begin_popup_run(&mut self) {
+        self.turn = Some(TurnStatus {
+            started: self.clock.now(),
+            busy: None,
+            thinking_since: None,
+            tool: None,
+            first_cell: self.transcript.len(),
+            requested: false,
+        });
+        self.schedule_frame();
+    }
+
+    /// Hands what pop-up action `run` brought back to the pop-up that ran
+    /// it, which then loads its data again. With that pop-up closed, the
+    /// transcript shows it as `end_turn` shows a turn's output and error.
+    pub(crate) fn end_popup_run(&mut self, run: RunId, outcome: &TurnOutcome) {
+        let turn = self.turn.take();
+        self.close_stream();
+        if let Some(turn) = &turn {
+            self.fail_unreported_tools(turn.first_cell);
+        }
+        let output = render::plain_text(&outcome.captured).trim_end().to_string();
+        let error = outcome.error.as_deref().map(render::plain_text);
+        let opener = self
+            .popup_run
+            .take()
+            .filter(|(id, _)| *id == run)
+            .map(|(_, opener)| opener)
+            .filter(|opener| self.popup_open(*opener));
+        match opener {
+            Some(opener) => {
+                self.hand_popup_result(opener, output, error);
+                self.load_popup(opener);
+            }
+            None => {
+                if !output.is_empty() {
+                    self.transcript
+                        .push(Cell::notice(NoticeKind::Routing, output));
+                }
+                if let Some(text) = error {
+                    self.transcript.push(Cell::Error {
+                        text,
+                        cache: LineCache::default(),
+                    });
+                }
+            }
+        }
+        self.schedule_frame();
     }
 
     /// Commits what the work task brought back.
@@ -770,12 +874,14 @@ impl App {
     /// Asks for the data of pop-up `id`; of the loads asked for one
     /// pop-up, only the newest is handed to it. A detail asked for
     /// before this opening belongs to a pop-up that is gone, so it is
-    /// dropped too.
+    /// dropped too, and a failed load's reason gives way to the loading
+    /// line.
     pub(super) fn load_popup(&mut self, id: PopupId) {
         self.popup_loads += 1;
         let generation = self.popup_loads;
         self.popup_data_loads.stamp(id, generation);
         self.popup_detail_loads.forget(id);
+        self.popup_load_failures.retain(|(failed, _)| *failed != id);
         self.control_requests
             .push(ControlRequest::LoadPopup { id, generation });
     }
@@ -800,7 +906,8 @@ impl App {
     }
 
     /// Hands loaded data to pop-up `id` when it is still open and the
-    /// load is the newest asked for it; anything else is dropped.
+    /// load is the newest asked for it, or keeps why it failed for the
+    /// pop-up to show; anything else is dropped.
     pub(super) fn popup_loaded(
         &mut self,
         id: PopupId,
@@ -822,11 +929,9 @@ impl App {
                 #[cfg(test)]
                 self.popup_deliveries.push((id, generation));
             }
-            Err(err) => self.transcript.push_notice(
-                self.notice_merge_from(),
-                NoticeKind::ToolWarning,
-                format!("Cannot load the {}: {err}", popup_noun(id)),
-            ),
+            Err(err) => self
+                .popup_load_failures
+                .push((id, format!("Cannot load the {}: {err}", popup_noun(id)))),
         }
     }
 
