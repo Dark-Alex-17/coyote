@@ -3504,8 +3504,6 @@ mod popup_leader {
     //! the status row lists the pop-up letters, a letter opens that
     //! pop-up, Alt+O twice reopens the last one, Esc disarms with nothing
     //! else changed, and Alt+O never types into the composer.
-    use std::time::Duration;
-
     use super::common::pty::Pty;
     use super::common::tui_harness::*;
 
@@ -3527,11 +3525,6 @@ mod popup_leader {
         pty.resize(36, 120).unwrap();
         pty.read_for(HOTKEY_GAP);
         (pty, guard)
-    }
-
-    fn key(pty: &mut Pty, bytes: &[u8]) {
-        pty.send(bytes).unwrap();
-        pty.read_for(Duration::from_millis(500));
     }
 
     /// The squeezed frame at `rows` x `cols` once `shows` holds (or the
