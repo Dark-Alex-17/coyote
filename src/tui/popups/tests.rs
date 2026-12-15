@@ -159,6 +159,17 @@ fn every_close_key_closes_the_popup_back_to_the_composer() {
     }
 }
 
+/// Esc closes a pop-up only when the pop-up answers it with `Close`.
+#[test]
+fn a_popup_that_keeps_esc_stays_open() {
+    let _forced = force_open_on_bare_command(PopupId::Sessions);
+    let _ignored = ignore_esc();
+    let mut app = app();
+    assert_eq!(send(&mut app, ".session"), None);
+    assert_eq!(press(&mut app, KeyCode::Esc, KeyModifiers::NONE), None);
+    assert_eq!(open_popups(&app), [PopupId::Sessions]);
+}
+
 /// A sub-pop-up opens over its opener and closing it gives the opener
 /// back; an area replaces whatever pop-ups are open.
 #[test]

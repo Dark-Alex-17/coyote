@@ -32,8 +32,11 @@ impl State {
 
     pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
 
-    pub(crate) fn on_key(&mut self, _key: PopupKey, _cx: &PopupCx) -> PopupOutcome {
-        PopupOutcome::None
+    pub(crate) fn on_key(&mut self, key: PopupKey, _cx: &PopupCx) -> PopupOutcome {
+        match key {
+            PopupKey::Esc => PopupOutcome::Close,
+            _ => PopupOutcome::None,
+        }
     }
 
     pub(crate) fn on_result(&mut self, _result: RunResult) {}

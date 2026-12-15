@@ -70,6 +70,7 @@ const BARE_COMMANDS: [(&str, PopupId); 10] = [
 #[cfg(test)]
 thread_local! {
     static FORCED_OPEN: Cell<Option<PopupId>> = const { Cell::new(None) };
+    static ESC_IGNORED: Cell<bool> = const { Cell::new(false) };
 }
 
 impl PopupId {
@@ -131,6 +132,24 @@ impl Drop for ForcedOpen {
     }
 }
 
+/// Makes the open pop-up answer Esc with `PopupOutcome::None` on this
+/// thread, as one that backs out of a field would, until the guard drops.
+#[cfg(test)]
+fn ignore_esc() -> IgnoredEsc {
+    ESC_IGNORED.with(|ignored| ignored.set(true));
+    IgnoredEsc
+}
+
+#[cfg(test)]
+struct IgnoredEsc;
+
+#[cfg(test)]
+impl Drop for IgnoredEsc {
+    fn drop(&mut self) {
+        ESC_IGNORED.with(|ignored| ignored.set(false));
+    }
+}
+
 #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct OpenOpts {
     pub(crate) filter: Option<String>,
@@ -168,6 +187,7 @@ pub(crate) enum PopupKey {
     Tab,
     BackTab,
     Filter,
+    Esc,
     Text(KeyEvent),
 }
 
@@ -405,6 +425,10 @@ impl Popup {
     }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
+        #[cfg(test)]
+        if key == PopupKey::Esc && ESC_IGNORED.with(Cell::get) {
+            return PopupOutcome::None;
+        }
         match self {
             Popup::Mcp(state) => state.on_key(key, cx),
             Popup::Tools(state) => state.on_key(key, cx),

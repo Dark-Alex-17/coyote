@@ -1368,11 +1368,12 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
     }
 }
 
-/// A pop-up's keys: Esc, Ctrl+C and Alt+Q close it from any pane, and a
+/// A pop-up's keys: Ctrl+C and Alt+Q close it from any pane, and a
 /// lower-case `q` closes it too unless a filter or form field has the
-/// focus, which types it. The rest, a capital `Q` included, go to the
-/// pop-up, and nothing under it is reached. A letter keeps its case, told
-/// by the key as typed or by Shift.
+/// focus, which types it. Esc goes to the pop-up from any pane, so it can
+/// clear a filter or leave a field before it closes. The rest, a capital
+/// `Q` included, go to the pop-up, and nothing under it is reached. A
+/// letter keeps its case, told by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1380,7 +1381,7 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
     let typing = matches!(pane, PopupPane::Filter | PopupPane::Form);
     let popup_key = match code {
-        KeyCode::Esc => return Action::PopupClose,
+        KeyCode::Esc => PopupKey::Esc,
         KeyCode::Char('c') if ctrl => return Action::PopupClose,
         KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
         _ if ctrl || alt => return Action::Nothing,
@@ -5262,9 +5263,9 @@ mod tests {
         assert_eq!(map_key(alt_q, &FIND), Action::PagerFindChar('q'));
     }
 
-    /// Esc, Ctrl+C and Alt+Q close a pop-up from any pane and `q` from
-    /// the panes that do not type, where a capital `Q` is an action; the
-    /// Sign in pop-up closes the same.
+    /// Ctrl+C and Alt+Q close a pop-up from any pane and `q` from the
+    /// panes that do not type, where a capital `Q` is an action; Esc goes
+    /// to the pop-up from any pane. The Sign in pop-up takes them the same.
     #[test]
     fn popup_close_keys_close_it_and_a_field_types_q() {
         let alt_q = press(KeyCode::Char('q'), KeyModifiers::ALT);
@@ -5281,7 +5282,12 @@ mod tests {
                     overlay: Some(overlay),
                     ..IDLE
                 };
-                for close in [plain(KeyCode::Esc), ctrl('c'), alt_q] {
+                assert_eq!(
+                    map_key(plain(KeyCode::Esc), &ctx),
+                    Action::PopupInput(PopupKey::Esc),
+                    "{ctx:?}"
+                );
+                for close in [ctrl('c'), alt_q] {
                     assert_eq!(
                         map_key(close, &ctx),
                         Action::PopupClose,
