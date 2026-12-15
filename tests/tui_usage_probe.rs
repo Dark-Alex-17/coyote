@@ -452,8 +452,8 @@ mod main_screen_popups_and_chrome {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s", "");
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
         assert!(
-            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{idle}"
+            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsAlt+X=todo"),
+            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo`:\n{idle}"
         );
 
         pty.send(ALT_S).unwrap();
@@ -2244,11 +2244,11 @@ mod surfaces_hints_and_anchored_wordmark {
     #[test]
     fn the_idle_hints_are_whole_at_every_width() {
         let (mut pty, _guard) = boot("probe-hints-widths", "", &[]);
-        let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Ctrl+X=todo"));
+        let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Alt+X=todo"));
         let frame = squeezed(&since(&pty, full));
         assert!(
-            frame.contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{frame}"
+            frame.contains("?=keysAlt+T=tasksAlt+S=threadsAlt+X=todo"),
+            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo`:\n{frame}"
         );
         let mut drafted = false;
         for (draft, cols) in [
@@ -3609,5 +3609,249 @@ mod chart_hint_never_stored {
                 "the resumed request lacks {text:?}:\n{last}"
             );
         }
+    }
+}
+
+mod command_hints_and_notifications {
+    //! The dim tip under `.info todo` that names the key for the todo
+    //! pop-up, the `tui_command_hints` setting that hides it, and the
+    //! TUI's own `.notifications` command, driven as a user would.
+    use std::fs;
+    use std::time::Duration;
+
+    use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+    use super::common::pty::{Pty, strip_ansi};
+    use super::common::tui_harness::*;
+
+    const LISTING: &str = "No todos in the running list.";
+    const TIP: &str = "Tip: Alt+X opens the todo pop-up.";
+
+    fn count_in(frame: &str, needle: &str) -> usize {
+        squeezed(frame).matches(&squeezed(needle)).count()
+    }
+
+    /// A full repaint at 100 rows once `listings` copies of the empty
+    /// listing are on screen.
+    fn frame_with_listings(pty: &mut Pty, listings: usize) -> String {
+        let at = repaint_until(pty, 100, 100, |frame| count_in(frame, LISTING) == listings);
+        let frame = since(pty, at);
+        assert_eq!(count_in(&frame, LISTING), listings, "{frame}");
+        frame
+    }
+
+    fn run_line(pty: &mut Pty, line: &str, marker: &str) {
+        let at = pty.raw().len();
+        pty.send(format!("{line}\r").as_bytes()).unwrap();
+        wait_for_squeezed_after(pty, marker, at, line);
+        pty.read_for(Duration::from_millis(300));
+    }
+
+    /// `.info todo` on an empty list prints the listing, then the tip on
+    /// the next row, and opens nothing. `.set tui_command_hints false`
+    /// hides the tip on the next run; `true` brings it back.
+    #[test]
+    fn info_todo_ends_with_the_tip_and_the_setting_toggles_it() {
+        let dir = fresh_config_dir("probe-hint-toggle");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "auto_continue: true\n");
+        let mut pty = spawn_tui(&dir, &[("NO_COLOR", "1")]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(100, 100).unwrap();
+        pty.read_for(HOTKEY_GAP);
+
+        run_line(&mut pty, ".info todo", TIP);
+        let frame = frame_with_listings(&mut pty, 1);
+        assert!(
+            squeezed(&frame).contains(&squeezed(&format!("{LISTING}{TIP}"))),
+            "the tip is not the row right under the listing:\n{frame}"
+        );
+        assert!(
+            !squeezed(&frame).contains("\u{250c}Todo"),
+            "`.info todo` opened the todo pop-up:\n{frame}"
+        );
+        assert!(
+            painted_dim(pty.raw(), 0, TIP.as_bytes()),
+            "under NO_COLOR the tip is not drawn DIM"
+        );
+
+        let typed_at = pty.raw().len();
+        pty.send(b".set tui_command_h").unwrap();
+        wait_for_squeezed_after(
+            &mut pty,
+            "tui_command_hints",
+            typed_at,
+            "the `.set` completion for tui_command_hints",
+        );
+        // The first Ctrl+C closes the palette band, the second clears the draft.
+        clear_any_draft(&mut pty);
+        clear_any_draft(&mut pty);
+        pty.send(b".set tui_command_hints false\r").unwrap();
+        pty.read_for(Duration::from_millis(500));
+        run_line(&mut pty, ".info todo", "");
+        let frame = frame_with_listings(&mut pty, 2);
+        assert_eq!(
+            count_in(&frame, TIP),
+            1,
+            "with tui_command_hints off the second `.info todo` still drew the tip:\n{frame}"
+        );
+
+        pty.send(b".set tui_command_hints true\r").unwrap();
+        pty.read_for(Duration::from_millis(500));
+        run_line(&mut pty, ".info todo", "");
+        let frame = frame_with_listings(&mut pty, 3);
+        assert_eq!(
+            count_in(&frame, TIP),
+            2,
+            "turning tui_command_hints back on did not bring the tip back:\n{frame}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// A cold config leaves auto-continuation off, so `.info todo` fails;
+    /// the error shows and no tip follows it.
+    #[test]
+    fn a_failing_info_todo_shows_no_tip() {
+        let dir = fresh_config_dir("probe-hint-error");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(100, 100).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        run_line(&mut pty, ".info todo", "Auto-continuation is disabled");
+        let at = repaint_until(&mut pty, 100, 100, |f| {
+            squeezed(f).contains("Auto-continuationisdisabled")
+        });
+        let frame = since(&pty, at);
+        assert!(
+            !squeezed(&frame).contains("Alt+Xopens"),
+            "a failed `.info todo` drew the tip:\n{frame}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// The plain REPL prints `.info todo` without the tip, lists and sets
+    /// `tui_command_hints`, and refuses `.notifications` as unknown.
+    #[test]
+    fn the_repl_prints_no_tip_and_does_not_know_dot_notifications() {
+        let dir = fresh_config_dir("probe-hint-repl");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "auto_continue: true\n");
+        let mut pty = spawn_repl_under(&dir, &[], WAIT_WRAPPER, "/dev/tty");
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", 0);
+        pty.send(b".info todo\r").unwrap();
+        pty.wait_for_after(LISTING, at, REPL_PROMPT_DEADLINE)
+            .expect("the REPL did not print the empty todo listing");
+        let listed = find(pty.raw(), LISTING.as_bytes(), at).unwrap();
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", listed);
+        let out = strip_ansi(&String::from_utf8_lossy(&pty.raw()[listed..]));
+        assert!(!out.contains("Tip:"), "the REPL printed a tip:\n{out}");
+        assert!(!out.contains("Alt+X"), "the REPL named a TUI key:\n{out}");
+
+        pty.send(b".set tui_command_hints false\r").unwrap();
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", at);
+        pty.send(b".info\r").unwrap();
+        pty.wait_for_after(INFO_LAST_ROW, at, REPL_PROMPT_DEADLINE)
+            .expect("`.info` never finished");
+        let out = strip_ansi(&String::from_utf8_lossy(&pty.raw()[at..]));
+        let row = out
+            .lines()
+            .find(|line| line.trim_start().starts_with("tui_command_hints"))
+            .unwrap_or_else(|| panic!("`.info` has no tui_command_hints row:\n{out}"));
+        assert!(
+            row.split_whitespace().last() == Some("false"),
+            "`.set tui_command_hints false` did not take: {row:?}"
+        );
+        let done = find(pty.raw(), INFO_LAST_ROW.as_bytes(), at).unwrap();
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", done);
+
+        pty.send(b".notifications\r").unwrap();
+        pty.wait_for_after("Unknown command", at, REPL_PROMPT_DEADLINE)
+            .expect("the REPL did not refuse .notifications as an unknown command");
+        assert!(
+            find(pty.raw(), ENTER_ALT, 0).is_none(),
+            "the REPL entered the alternate screen"
+        );
+        let refused = find(pty.raw(), b"Unknown command", at).unwrap();
+        wait_for_repl_prompt(&mut pty, "dry-model)>", refused);
+        pty.send(b".exit\r").unwrap();
+        let transcript = pty
+            .wait_for("tty-probe-done", REPL_PROMPT_DEADLINE)
+            .unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    }
+
+    /// During a turn: `.info todo` runs at once with its tip, and
+    /// `.notifications` opens the list without joining the queue. The
+    /// next request the model gets carries neither the tip nor the key.
+    #[test]
+    fn mid_turn_info_todo_gets_the_tip_and_dot_notifications_opens_the_list() {
+        let dir = fresh_config_dir("probe-hint-mid-turn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![
+            Reply::Streamed(vec![
+                Chunk::Text("part one hn1 ".to_string()),
+                Chunk::WaitFor(release.clone()),
+                Chunk::Text("reply one hn1".to_string()),
+            ]),
+            Reply::Text("reply two hn1".to_string()),
+        ]);
+        write_fake_llm_config_with(&dir, &fake, "auto_continue: true\n");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(100, 100).unwrap();
+        let turn_at = pty.raw().len();
+        pty.send(b"first prompt hn1\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "part one hn1", turn_at, "the held stream");
+        pty.read_for(Duration::from_millis(300));
+
+        run_line(&mut pty, ".info todo", TIP);
+
+        let at = pty.raw().len();
+        pty.send(b".notifications\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "No notifications", at, "the notifications list");
+        let shown = since(&pty, at);
+        assert!(
+            !squeezed(&shown).contains("pending:"),
+            "`.notifications` joined the queue:\n{shown}"
+        );
+        pty.send(ESC).unwrap();
+        pty.read_for(Duration::from_millis(300));
+
+        fs::write(&release, b"").unwrap();
+        let at = pty.raw().len();
+        wait_for_squeezed_after(&mut pty, "reply one hn1", turn_at, "the first reply");
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"second prompt hn1\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "reply two hn1", at, "the second reply");
+        pty.read_for(Duration::from_millis(300));
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        for body in &bodies {
+            for leak in ["Tip:", "Alt+X", "todo pop-up", "notifications"] {
+                assert!(!body.contains(leak), "the model got {leak:?}:\n{body}");
+            }
+        }
+        quit_and_check(&mut pty);
+    }
+
+    /// Idle, `.notifications` opens the list as Alt+A does and Esc goes
+    /// back to the empty composer.
+    #[test]
+    fn dot_notifications_opens_the_list_between_turns() {
+        let dir = fresh_config_dir("probe-notifications-idle");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        run_line(&mut pty, ".notifications", "No notifications");
+        let frame = since(&pty, 0);
+        assert!(squeezed(&frame).contains("Notifications"), "{frame}");
+        pty.send(ESC).unwrap();
+        pty.read_for(Duration::from_millis(300));
+        quit_and_check(&mut pty);
     }
 }

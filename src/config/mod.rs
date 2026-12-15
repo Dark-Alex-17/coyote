@@ -393,6 +393,7 @@ pub struct Config {
     pub theme: Option<String>,
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
+    pub tui_command_hints: bool,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -500,6 +501,7 @@ impl Default for Config {
             theme: None,
             tui_chart_height: 12,
             tui_chart_hint: false,
+            tui_command_hints: true,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -2031,6 +2033,21 @@ clients:
         let cfg = Config::load_from_str("tui_chart_hint: true\n").unwrap();
         let app = AppConfig::from_config_lenient(cfg).unwrap();
         assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    fn config_template_documents_tui_command_hints() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_command_hints: true "));
+            assert!(text.contains("The model never sees the tip"));
+        }
+        assert!(Config::default().tui_command_hints);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(cfg.tui_command_hints);
+        let cfg = Config::load_from_str("tui_command_hints: false\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(!app.tui_command_hints);
     }
 
     #[test]

@@ -219,6 +219,93 @@ fn alt_a_at_the_composer_opens_the_list_and_reads_it() {
     assert!(!after.contains("(muted)"), "{after}");
 }
 
+/// `.notifications` opens the list and reads it as Alt+A does, under the
+/// active prefix, between turns and during one, and is never handed on
+/// as a line to run or hold.
+#[test]
+fn the_notifications_command_opens_the_list_instead_of_reaching_the_repl() {
+    for (prefix, line) in [
+        (CommandPrefix::Dot, ".notifications"),
+        (CommandPrefix::Slash, "/notifications"),
+    ] {
+        let config = Arc::new(AppConfig {
+            command_prefix: prefix,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+        harness.type_text(line);
+        assert_eq!(harness.press(KeyCode::Enter), None, "{line}");
+        assert_eq!(harness.app.composer_text(), "");
+        assert_eq!(
+            harness.app.layer(),
+            Layer::Overlay(OverlayKind::Notices),
+            "{line}"
+        );
+        assert!(harness.draw().contains("Jo: knocks"), "{line}");
+        assert_eq!(harness.app.notices.store().unread(), 0, "{line}");
+        harness.press(KeyCode::Esc);
+        assert!(harness.app.overlay.is_none(), "{line}");
+
+        harness.app.begin_turn("work", false);
+        file(&mut harness, NoticeSource::Knock, "Sam", "knocks too");
+        harness.type_text(line);
+        assert_eq!(harness.press(KeyCode::Enter), None, "{line}");
+        assert!(harness.app.queued.is_empty(), "{line}");
+        assert_eq!(
+            harness.app.layer(),
+            Layer::Overlay(OverlayKind::Notices),
+            "{line}"
+        );
+        assert_eq!(harness.app.notices.store().unread(), 0, "{line}");
+    }
+}
+
+/// A macro named `notifications` shadows the command: the line goes to
+/// the REPL as typed, sent between turns and held during one, no list
+/// opens, and the macro's cell gets no tip.
+#[test]
+fn a_notifications_macro_takes_the_notifications_command() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.macros = vec![(
+        NOTIFICATIONS_COMMAND.to_string(),
+        "my notifications".to_string(),
+    )];
+    harness.type_text(".notifications");
+    assert_eq!(
+        harness.press(KeyCode::Enter),
+        Some(Command::Submit(".notifications".to_string(), Vec::new()))
+    );
+    assert!(harness.app.overlay.is_none());
+
+    harness.app.begin_turn(".notifications", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: "the macro ran\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert!(matches!(
+        harness.app.transcript.cells().last(),
+        Some(Cell::Command { hint: None, .. })
+    ));
+
+    harness.app.begin_turn("work", false);
+    harness.type_text(".notifications");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert!(harness.app.overlay.is_none());
+    assert_eq!(
+        harness
+            .app
+            .queued
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        [".notifications"]
+    );
+}
+
 #[test]
 fn a_toast_in_its_last_moments_is_drawn_dim() {
     for (width, height) in [(80, 24), (40, 20)] {
@@ -1020,7 +1107,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .unwrap_or_default()
     };
     let with_notices =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+X = todo";
     let mut harness = Harness::standalone(80, 24);
     assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
 
@@ -1036,7 +1123,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
     harness.type_text("draft");
     assert_eq!(
         status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+X = todo"
     );
     press_ctrl(&mut harness, 'c');
 

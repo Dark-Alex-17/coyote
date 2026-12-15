@@ -2042,8 +2042,8 @@ mod key_help_discovery {
     const HELP_MARK: &str = "Suspend to the shell";
     /// The roster's legend.
     const ROSTER_MARK: &str = TASKS_HINT;
-    const IDLE_HINT: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
-    const TEXT_HINT: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+    const IDLE_HINT: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo";
+    const TEXT_HINT: &str = "Alt+T = tasks  Alt+S = threads  Alt+X = todo";
 
     fn boot(scenario: &str, extra: &str) -> (TempDirGuard, Pty) {
         let dir = fresh_config_dir(scenario);
