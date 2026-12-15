@@ -160,7 +160,7 @@ pub struct Cli {
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
             "disable_log_colors", "mcp_command", "tui", "repl", "json",
-            "add_client",
+            "add_client", "runs_daemon",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -305,6 +305,9 @@ pub struct Cli {
         default_missing_value = "models.yaml"
     )]
     pub generate_models: Option<PathBuf>,
+    /// Serve the runs queue; main handles it before parsing, as the first argument only
+    #[arg(long, hide = true)]
+    pub runs_daemon: bool,
     /// Update Coyote to the latest release, or to a specific version
     #[arg(long, value_name = "VERSION", help_heading = "Installation & Updates")]
     pub update: Option<Option<String>>,

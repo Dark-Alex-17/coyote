@@ -11,6 +11,7 @@ mod hygiene_pins;
 mod rag;
 mod render;
 mod repl;
+mod runs;
 #[macro_use]
 mod utils;
 mod mcp;
@@ -68,7 +69,7 @@ use log4rs::append::rolling_file::policy::compound::trigger::size::SizeTrigger;
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use oauth::OAuthProvider;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -79,6 +80,13 @@ const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The name of the thread `main` hands the runtime to; the UI's panic
 /// echo recognises the main thread by it.
 pub(crate) const MAIN_THREAD_NAME: &str = "main";
+/// Recognised before clap parses, so the daemon starts without the CLI's
+/// completion and config setup.
+const RUNS_DAEMON_FLAG: &str = "--runs-daemon";
+
+fn is_runs_daemon() -> bool {
+    env::args_os().nth(1).as_deref() == Some(OsStr::new(RUNS_DAEMON_FLAG))
+}
 
 /// Bootstraps the async entry point on a dedicated thread with an explicit
 /// large stack instead of `#[tokio::main]`, which would poll the root
@@ -92,6 +100,15 @@ pub(crate) const MAIN_THREAD_NAME: &str = "main";
 /// thread without re-invoking the panic hook, keeping panic output and the
 /// exit code identical to the direct arrangement.
 fn main() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no rustls crypto provider is installed before main");
+    if is_runs_daemon() {
+        // SAFETY: no other thread exists yet; the runtime is built below.
+        // The daemon's tracing layer reads it to keep colour codes out of
+        // its log file.
+        unsafe { env::set_var("NO_COLOR", "1") };
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
@@ -110,6 +127,9 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     load_env_file()?;
+    if is_runs_daemon() {
+        return runs::engine::daemon::run_daemon().await;
+    }
     CompleteEnv::with_factory(Cli::command).complete();
     register_envoy_source();
 
@@ -127,6 +147,9 @@ async fn async_main() -> Result<()> {
 
     let cli = Cli::parse();
     reject_unsplit_sandbox(&cli)?;
+    if cli.runs_daemon {
+        bail!("{RUNS_DAEMON_FLAG} must be the first argument");
+    }
 
     if cli.dangerously_skip_permissions {
         unsafe {
