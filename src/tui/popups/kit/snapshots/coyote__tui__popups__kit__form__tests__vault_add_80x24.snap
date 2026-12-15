@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/kit/form.rs
+expression: text(&terminal)
+---
+"                                                                                "
+"        ┌ Add a secret ──────────────────────────────────── .vault add ┐        "
+"        │                                                              │        "
+"        │ Name *      OPENAI_API_KEY                                   │        "
+"        │             ✗ Already in the vault. Saving replaces its      │        "
+"        │               value.                                         │        "
+"        │                                                              │        "
+"        │ Value *   ▸ ************▏                                    │        "
+"        │                                                              │        "
+"        └ Tab next  Ctrl+S save  Esc cancel ───────────────────────────┘        "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
