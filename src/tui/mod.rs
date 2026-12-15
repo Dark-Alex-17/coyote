@@ -196,6 +196,9 @@ const IDLE_STATUS_WITH_HELP: &str =
     "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
 /// The status row after Alt+O: the letter of each area's pop-up.
 const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
+/// The leader row where the full one does not fit. Ten area labels cannot
+/// share 80 columns with the other entries, so the letters stand alone.
+const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
@@ -227,6 +230,16 @@ fn hint_spans(entries: &[&'static str], width: usize, theme: &Theme) -> Vec<Span
         }
     }
     spans
+}
+
+/// The leader row's entries for a status row `width` columns wide.
+fn leader_entries(width: usize) -> Vec<&'static str> {
+    let row = if LEADER_STATUS.width() <= width {
+        LEADER_STATUS
+    } else {
+        LEADER_STATUS_COMPACT
+    };
+    row.split("  ").collect()
 }
 
 /// Rows of the rule under the transcript on a frame `area_height` tall
@@ -1105,8 +1118,19 @@ impl App {
                 .pager()
                 .is_some_and(|pager| pager.question_id().is_some()),
             composer_selection: self.composer.has_selection(),
-            leader_armed: self.leader_armed,
+            leader_armed: self.leader_active(),
         }
+    }
+
+    /// Whether Alt+O still picks a pop-up: a question or a panel that
+    /// arrived after it takes the next key instead.
+    fn leader_active(&self) -> bool {
+        self.leader_armed
+            && self.prompts.is_empty()
+            && matches!(
+                self.overlay,
+                None | Some(Overlay::Popup(_) | Overlay::SignIn(_))
+            )
     }
 
     /// Whether the front question fits both the cap the frame allows and
@@ -1989,7 +2013,7 @@ impl App {
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         self.settle_welcome_sweep();
         // The Esc that backs out of the leader does nothing else.
-        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty() && !self.leader_armed;
+        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty() && !self.leader_active();
         // Like the composer's, a question field's selection takes the
         // first Esc, so the typed answer survives; the next one cancels.
         if esc
@@ -3128,8 +3152,8 @@ impl App {
     /// skip the letters it has in common with the hint and leave a torn
     /// word in the output stream. Modifiers survive `NO_COLOR`, so this
     /// holds there too. The idle hint is fitted to `width` columns. After
-    /// Alt+O the row lists the pop-ups' letters whatever else is up, since
-    /// the next key goes to the leader alone.
+    /// Alt+O the row lists the pop-ups' letters even over a turn or a
+    /// pop-up, since the next key goes to the leader alone.
     fn status_text(&self, width: u16) -> Option<Line<'static>> {
         if self.exiting {
             return Some(Line::from(Span::styled(
@@ -3137,10 +3161,9 @@ impl App {
                 self.theme.status_runtime,
             )));
         }
-        if self.leader_armed {
-            let entries: Vec<&'static str> = LEADER_STATUS.split("  ").collect();
+        if self.leader_active() {
             return Some(Line::from(hint_spans(
-                &entries,
+                &leader_entries(usize::from(width)),
                 usize::from(width),
                 &self.theme,
             )));

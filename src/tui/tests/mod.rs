@@ -7290,9 +7290,40 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
     }
 }
 
+/// After Alt+O the row names every area's letter with its label where it
+/// fits, and the letters alone from 80 columns down, with the reopen and
+/// cancel keys still on it; narrower still, whole entries drop from the
+/// right.
+#[test]
+fn the_leader_row_keeps_every_entry_at_80_columns_and_never_cuts_one() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt(KeyCode::Char('o')));
+    let row = |width: u16| {
+        harness
+            .app
+            .status_text(width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(row(120), LEADER_STATUS);
+    assert_eq!(row(80), LEADER_STATUS_COMPACT);
+    let compact: Vec<&str> = LEADER_STATUS_COMPACT.split("  ").collect();
+    assert_eq!(compact.len(), LEADER_STATUS.split("  ").count());
+    assert!(compact.contains(&"Alt+O last") && compact.contains(&"Esc cancel"));
+    for width in 30..=120u16 {
+        let row = row(width);
+        assert!(row.len() <= usize::from(width), "{width}: {row:?}");
+        let kept: Vec<&str> = row.split("  ").collect();
+        let full: Vec<&str> = LEADER_STATUS.split("  ").collect();
+        assert!(
+            kept == full || kept == compact[..kept.len()],
+            "{width}: {row:?} cuts an entry"
+        );
+    }
+}
+
 /// The idle row ends in the pop-ups chord, and after Alt+O the row
-/// lists each area's letter instead; a narrow frame drops whole entries
-/// from the right of either.
+/// lists each area's letter instead.
 #[test]
 fn the_idle_and_leader_rows_wide_and_narrow() {
     for (width, height) in [(120, 36), (80, 24)] {

@@ -19,7 +19,7 @@ expression: frame
 "                                                                                "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
-"a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP       "
+"a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel                            "
 "───────────────────────────────────────────────────────────────────── your turn "
 " Type a prompt or a .command; Enter sends                                       "
 "                                                                                "

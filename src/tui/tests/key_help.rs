@@ -508,6 +508,25 @@ fn esc_backs_out_of_the_leader_with_no_side_effect() {
     assert_eq!(harness.app.composer_text(), "draftx");
 }
 
+/// A question that arrives between Alt+O and the next key takes that key:
+/// a letter opens no pop-up and Esc cancels the question.
+#[test]
+fn a_question_after_alt_o_takes_the_next_key() {
+    let alt_o = alt(KeyCode::Char('o'));
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let _asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    assert!(!status(&harness).contains("Esc cancel"));
+    harness.press(KeyCode::Char('m'));
+    assert_eq!(open_popup_id(&harness), None);
+
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+}
+
 /// An open pop-up's own hint replaces the idle chords it takes, and a
 /// pop-up picked from inside one replaces it.
 #[test]
