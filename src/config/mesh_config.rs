@@ -943,6 +943,50 @@ mod tests {
         assert!(!cfg.mesh.envoy_memory.enabled);
     }
 
+    fn info_row(mesh: &MeshConfig, name: &str) -> Option<String> {
+        render_mesh_info(mesh).lines().find_map(|line| {
+            let (key, value) = line.trim().split_once(' ')?;
+            (key == name).then(|| value.trim().to_string())
+        })
+    }
+
+    #[test]
+    fn the_rnsd_block_shows_its_port_and_instance_in_the_mesh_info() {
+        let cfg: Config =
+            serde_yaml::from_str("mesh: {rnsd: {port: 4242, instance: lab}}\n").unwrap();
+        assert_eq!(info_row(&cfg.mesh, "rnsd.port").as_deref(), Some("4242"));
+        assert_eq!(info_row(&cfg.mesh, "rnsd.instance").as_deref(), Some("lab"));
+    }
+
+    #[test]
+    fn the_default_mesh_info_names_the_default_rnsd_instance_and_no_interface_list() {
+        let mesh = MeshConfig::default();
+        assert_eq!(info_row(&mesh, "rnsd.instance").as_deref(), Some("default"));
+        let info = render_mesh_info(&mesh);
+        assert!(!info.contains("interfaces["), "{info}");
+    }
+
+    #[test]
+    fn an_old_interface_list_is_ignored_on_load() {
+        Config::load_from_str("mesh: {interfaces: [{type: bogus}]}\n").unwrap();
+    }
+
+    #[test]
+    fn validate_refuses_rnsd_port_zero_and_a_blank_rnsd_instance() {
+        let refusal = |yaml: &str| {
+            let cfg: Config = serde_yaml::from_str(yaml).unwrap();
+            cfg.mesh.validate(true).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refusal("mesh: {enabled: true, rnsd: {port: 0}}\n"),
+            "mesh.rnsd.port 0 is out of range; use 1-65535"
+        );
+        assert_eq!(
+            refusal("mesh: {enabled: true, rnsd: {instance: '  '}}\n"),
+            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default"
+        );
+    }
+
     /// `collision_protection` reads as a plain boolean, is absent-means-off beside other
     /// mesh keys, rejects a non-boolean, and shows in `.mesh info`.
     #[test]

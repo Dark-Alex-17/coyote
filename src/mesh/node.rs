@@ -18660,6 +18660,58 @@ mod tests {
         assert!(status.is_loopback());
     }
 
+    #[test]
+    fn a_configured_rnsd_port_dials_loopback_tcp_even_where_abstract_sockets_exist() {
+        assert_eq!(
+            LocalEndpoint::on_platform(true, Some(4242), None),
+            LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 4242)))
+        );
+    }
+
+    #[test]
+    fn a_config_without_an_rnsd_block_dials_the_standard_shared_instance() {
+        assert_eq!(
+            LocalEndpoint::on_platform(true, None, None).to_string(),
+            "@rns/default"
+        );
+        assert_eq!(
+            LocalEndpoint::on_platform(false, None, None).to_string(),
+            "127.0.0.1:37428"
+        );
+        let expected = if cfg!(any(target_os = "linux", target_os = "android")) {
+            "@rns/default"
+        } else {
+            "127.0.0.1:37428"
+        };
+        assert_eq!(LocalEndpoint::of(None, None).to_string(), expected);
+    }
+
+    /// A node configured with `mesh.rnsd.port` attaches to the shared instance on that
+    /// loopback port, whatever the platform.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_configured_rnsd_port_joins_the_shared_instance_over_loopback_tcp() {
+        let relay = TransportRelay::start().await;
+        let config: MeshConfig =
+            serde_yaml::from_str(&format!("rnsd: {{port: {}}}", relay.port)).unwrap();
+        let TestNodeAttempt {
+            tmp: _tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-rnsd-port")
+            .config(config)
+            .options(short_connect())
+            .try_start()
+            .await;
+        let runtime = result.expect("the node joins the shared instance on the configured port");
+        assert_eq!(
+            runtime.interfaces(),
+            vec![format!("local rnsd at 127.0.0.1:{}", relay.port)]
+        );
+        runtime.shutdown().await.unwrap();
+        relay.stop().await;
+    }
+
     #[tokio::test]
     async fn start_refuses_invalid_config_before_touching_disk() {
         let TestNodeAttempt {

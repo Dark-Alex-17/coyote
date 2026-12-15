@@ -258,6 +258,15 @@ mod tests {
     }
 
     #[test]
+    fn a_set_display_name_is_announced_whatever_else_the_config_holds() {
+        let config: MeshConfig = serde_yaml::from_str(
+            "{display_name: Al, interfaces: [{type: public, host: h, port: 1}]}",
+        )
+        .unwrap();
+        assert_eq!(decoded_name(&config), Some("Al".to_string()));
+    }
+
+    #[test]
     fn announce_constants_are_pinned() {
         assert_eq!(MESH_PROTOCOL_VERSION, 1);
         assert_eq!(ANNOUNCE_MAGIC, *b"SCOPE");
