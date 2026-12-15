@@ -1368,10 +1368,11 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
     }
 }
 
-/// A pop-up's keys: Esc, Ctrl+C and Alt+Q close it from any pane, and `q`
-/// closes it too unless a filter or form field has the focus, which types
-/// it. The rest go to the pop-up, and nothing under it is reached. A
-/// letter keeps its case, told by the key as typed or by Shift.
+/// A pop-up's keys: Esc, Ctrl+C and Alt+Q close it from any pane, and a
+/// lower-case `q` closes it too unless a filter or form field has the
+/// focus, which types it. The rest, a capital `Q` included, go to the
+/// pop-up, and nothing under it is reached. A letter keeps its case, told
+/// by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1383,7 +1384,7 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         KeyCode::Char('c') if ctrl => return Action::PopupClose,
         KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
         _ if ctrl || alt => return Action::Nothing,
-        KeyCode::Char('q') if !typing => return Action::PopupClose,
+        KeyCode::Char('q') if !typing && !upper => return Action::PopupClose,
         KeyCode::Up => PopupKey::Up,
         KeyCode::Down => PopupKey::Down,
         KeyCode::PageUp => PopupKey::PageUp,
@@ -5262,7 +5263,8 @@ mod tests {
     }
 
     /// Esc, Ctrl+C and Alt+Q close a pop-up from any pane and `q` from
-    /// the panes that do not type; the Sign in pop-up closes the same.
+    /// the panes that do not type, where a capital `Q` is an action; the
+    /// Sign in pop-up closes the same.
     #[test]
     fn popup_close_keys_close_it_and_a_field_types_q() {
         let alt_q = press(KeyCode::Char('q'), KeyModifiers::ALT);
@@ -5292,6 +5294,18 @@ mod tests {
                     Action::PopupClose
                 };
                 assert_eq!(map_key(q, &ctx), typed, "{ctx:?}");
+                for upper_q in [
+                    plain(KeyCode::Char('Q')),
+                    press(KeyCode::Char('q'), KeyModifiers::SHIFT),
+                    press(KeyCode::Char('Q'), KeyModifiers::SHIFT),
+                ] {
+                    let typed = if matches!(pane, PopupPane::Form | PopupPane::Filter) {
+                        Action::PopupInput(PopupKey::Text(upper_q))
+                    } else {
+                        Action::PopupInput(PopupKey::Act('Q'))
+                    };
+                    assert_eq!(map_key(upper_q, &ctx), typed, "{upper_q:?} {ctx:?}");
+                }
             }
         }
     }
@@ -5316,6 +5330,10 @@ mod tests {
             (
                 press(KeyCode::Char('d'), KeyModifiers::SHIFT),
                 Action::PopupInput(PopupKey::Act('D')),
+            ),
+            (
+                plain(KeyCode::Char('Q')),
+                Action::PopupInput(PopupKey::Act('Q')),
             ),
             (
                 plain(KeyCode::Char('/')),
