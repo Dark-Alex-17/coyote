@@ -1275,7 +1275,7 @@ fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<
 /// Where a `.mesh envoy answer <TAB>` row cuts the question it describes.
 const ANSWER_COMPLETION_QUESTION_CHARS: usize = 60;
 
-const SET_COMPLETION_KEYS: [&str; 29] = [
+const SET_COMPLETION_KEYS: [&str; 30] = [
     "auto_continue",
     "command_prefix",
     "continuation_prompt",
@@ -1305,6 +1305,7 @@ const SET_COMPLETION_KEYS: [&str; 29] = [
     "save",
     "highlight",
     "raw_markdown",
+    "tui_command_hints",
 ];
 
 fn toggled_enabled_macros(
@@ -4939,6 +4940,7 @@ impl RequestContext {
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
+            ("tui_command_hints", app.tui_command_hints.to_string()),
             (
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
@@ -7395,6 +7397,10 @@ impl RequestContext {
                 let value = value.parse().with_context(|| "Invalid value")?;
                 self.update_app_config(|app| app.raw_markdown = value);
             }
+            "tui_command_hints" => {
+                let value = value.parse().with_context(|| "Invalid value")?;
+                self.update_app_config(|app| app.tui_command_hints = value);
+            }
             "command_prefix" => {
                 let value = value.parse()?;
                 self.update_app_config(|app| app.command_prefix = value);
@@ -8017,6 +8023,7 @@ impl RequestContext {
                     .collect(),
                 "highlight" => super::complete_bool(app.highlight),
                 "raw_markdown" => super::complete_bool(app.raw_markdown),
+                "tui_command_hints" => super::complete_bool(app.tui_command_hints),
                 "auto_continue" => {
                     let config = self.auto_continue_config();
                     super::complete_bool(config.enabled)

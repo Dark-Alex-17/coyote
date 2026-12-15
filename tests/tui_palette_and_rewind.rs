@@ -538,14 +538,21 @@ mod palette_and_rewind {
 
     /// Cold start under `sigil`: every candidate the REPL completer offers
     /// is a palette row when its name is typed, every row the palette paints
-    /// (bare or while a name is typed) is a completer candidate, and the
-    /// bare-sigil band's total (rows shown plus the `+N more` tail) equals
-    /// the completer's count.
+    /// (bare or while a name is typed) is a completer candidate or one of
+    /// the TUI's own palette commands, and the bare-sigil band's total (rows
+    /// shown plus the `+N more` tail) equals the completer's count plus
+    /// those.
     fn assert_palette_matches_completer(prefix_yaml: &str, sigil: char, scenario: &str) {
         let repl_dir = fresh_config_dir(&format!("{scenario}-repl"));
         let _repl_guard = TempDirGuard(repl_dir.clone());
         write_dry_run_config_with(&repl_dir, prefix_yaml);
         let listed = repl_completer_candidates(&repl_dir, sigil);
+        // The TUI-only palette commands, as `UI_PALETTE_COMMANDS` in
+        // src/tui/mod.rs lists them.
+        let tui_only = [Candidate {
+            name: "notifications".to_string(),
+            description: "Open the notifications list".to_string(),
+        }];
 
         let dir = fresh_config_dir(&format!("{scenario}-tui"));
         let _guard = TempDirGuard(dir.clone());
@@ -568,7 +575,7 @@ mod palette_and_rewind {
             .unwrap_or(0);
 
         let mut missing = Vec::new();
-        for c in &listed {
+        for c in listed.iter().chain(&tui_only) {
             let frame = palette_frame_for(&mut pty, sigil, &c.name, &mut toggle);
             painted.extend(palette_rows(&frame, sigil, &c.name));
             if !offers(&frame, sigil, c) {
@@ -581,9 +588,9 @@ mod palette_and_rewind {
         assert!(
             missing.is_empty(),
             "under `{sigil}` the palette does not offer {} of the {} commands the REPL \
-         completer offers cold: {missing:?}",
+         completer offers cold and the TUI adds: {missing:?}",
             missing.len(),
-            listed.len()
+            listed.len() + tui_only.len()
         );
         let completer_names: BTreeSet<&str> = listed.iter().map(|c| c.name.as_str()).collect();
         let strangers: BTreeSet<&str> = painted
@@ -591,16 +598,16 @@ mod palette_and_rewind {
             .map(|row| row.name.as_str())
             .filter(|name| !completer_names.contains(name))
             .collect();
-        assert!(
-            strangers.is_empty(),
-            "under `{sigil}` the palette paints rows the REPL completer does not offer: \
-         {strangers:?}"
+        let tui_only_names: BTreeSet<&str> = tui_only.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            strangers, tui_only_names,
+            "under `{sigil}` the palette paints rows beyond the REPL completer's and the TUI's own"
         );
         assert_eq!(
             shown + more,
-            listed.len(),
+            listed.len() + tui_only.len(),
             "under `{sigil}` the bare palette band paints {shown} rows + {more} more, the REPL \
-         completer offers {} commands: {completer_names:?}\n{bare}",
+         completer offers {} commands and the TUI {tui_only_names:?}: {completer_names:?}\n{bare}",
             listed.len()
         );
     }

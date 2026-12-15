@@ -454,11 +454,14 @@ impl HelpContext {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HelpRow {
     pub(crate) context: HelpContext,
     pub(crate) keys: &'static str,
     pub(crate) does: &'static str,
+    /// The action the row's one chord fires, for text that names the
+    /// key; see [`composer_keys`].
+    pub(crate) action: Option<Action>,
 }
 
 const fn row(context: HelpContext, keys: &'static str, does: &'static str) -> HelpRow {
@@ -466,7 +469,32 @@ const fn row(context: HelpContext, keys: &'static str, does: &'static str) -> He
         context,
         keys,
         does,
+        action: None,
     }
+}
+
+const fn bound(
+    context: HelpContext,
+    keys: &'static str,
+    does: &'static str,
+    action: Action,
+) -> HelpRow {
+    HelpRow {
+        context,
+        keys,
+        does,
+        action: Some(action),
+    }
+}
+
+/// The composer key the help lists for `action`, when a row is bound to
+/// it. Only composer rows count: other contexts reuse the same action
+/// under different keys (the todo pop-up closes on `q` too).
+pub(super) fn composer_keys(action: &Action) -> Option<&'static str> {
+    KEY_HELP
+        .iter()
+        .find(|row| row.context == HelpContext::Composer && row.action.as_ref() == Some(action))
+        .map(|row| row.keys)
 }
 
 /// What the key help lists, grouped by context in the order shown. The
@@ -559,10 +587,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Composer, "Ctrl+T", "Open the transcript view"),
         row(Composer, "Alt+T", "Show or hide the tasks pop-up"),
         row(Composer, "Alt+S", "Open the threads pop-up"),
-        row(
+        bound(
             Composer,
             "Alt+X",
             "Open the todo list in a pop-up; a click on the todo panel's title does the same",
+            Action::ToggleTodoPopup,
         ),
         row(Composer, "Alt+Z", "Mute or unmute notifications"),
         row(Composer, "Alt+A", "Open the notifications list"),
@@ -4752,6 +4781,26 @@ mod tests {
         assert_eq!(named.len(), 1, "{named:?}");
         let (code, modifiers) = named[0];
         assert_eq!(map_key(press(code, modifiers), &IDLE), Action::OpenNotices);
+    }
+
+    #[test]
+    fn every_bound_help_row_names_one_chord_that_fires_its_action() {
+        let bound: Vec<_> = KEY_HELP.iter().filter(|row| row.action.is_some()).collect();
+        assert!(!bound.is_empty());
+        for row in bound {
+            let action = row.action.clone().expect("filtered on a bound action");
+            let named = label_keys(row.keys);
+            assert_eq!(named.len(), 1, "{:?} names {named:?}", row.keys);
+            let (code, modifiers) = named[0];
+            for ctx in [IDLE, TYPING] {
+                assert_eq!(
+                    map_key(press(code, modifiers), &ctx),
+                    action,
+                    "{:?}",
+                    row.keys
+                );
+            }
+        }
     }
 
     /// Every binding the key map reaches, in every swept context, is

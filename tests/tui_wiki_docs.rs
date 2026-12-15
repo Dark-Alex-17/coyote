@@ -465,6 +465,7 @@ fn config_rows_match_the_template() {
         "ui",
         "tui_chart_height",
         "tui_chart_hint",
+        "tui_command_hints",
         "tui_composer_markdown",
     ] {
         let row = table_row(PAGE, &tui, &format!("`{key}`"));

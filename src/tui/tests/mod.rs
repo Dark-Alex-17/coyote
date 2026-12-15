@@ -28,7 +28,7 @@ use crate::tui::control::{
 use crate::tui::events::SystemClock;
 use crate::tui::notices::{TOAST_FADE, TOAST_SHOW};
 use crate::tui::queued::{carry_over, reconcile_queue, take_user_messages};
-use crate::tui::run_now::CommandOutput;
+use crate::tui::run_now::{CommandOutput, run_now};
 use crate::tui::sink::{TuiPrompter, TuiSink};
 use crate::utils::SPINNER_FRAMES;
 use crate::utils::create_abort_signal;
@@ -874,6 +874,229 @@ fn command_output_keeps_its_columns_and_clips() {
     insta::assert_snapshot!("info_command_cell_100x30", &rendered);
     assert!(rendered.contains("\"model                         openai:test-model"));
     assert_eq!(duplicated_adjacent_rows(&rendered), 0);
+}
+
+const TODO_TIP: &str = "Tip: Alt+X opens the todo pop-up.";
+
+fn todo_ctx(auto_continue: bool) -> RequestContext {
+    let mut ctx = chat_ctx();
+    ctx.update_app_config(|app| app.auto_continue = auto_continue);
+    ctx
+}
+
+fn last_command_hint(harness: &Harness) -> Option<String> {
+    match harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .find_map(|cell| match cell {
+            Cell::Command { hint, .. } => Some(hint),
+            _ => None,
+        }) {
+        Some(hint) => hint.clone(),
+        None => panic!("no Command cell"),
+    }
+}
+
+/// A `.info todo` that succeeds, the empty list included, ends its cell
+/// with a dim tip naming the key for the todo pop-up; the output itself
+/// is the listing as printed.
+#[test]
+#[serial]
+fn a_successful_info_todo_ends_with_a_tip_naming_the_pop_up_key() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint");
+    let listing = todo_ctx(true).todo_info().unwrap();
+    assert_eq!(listing, "No todos in the running list.\n");
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: listing.clone(),
+            ..TurnOutcome::default()
+        },
+    );
+    let Some(Cell::Command { output, hint, .. }) = harness.app.transcript.cells().last() else {
+        panic!("the command turn left no Command cell");
+    };
+    assert_eq!(output, &listing);
+    assert_eq!(hint.as_deref(), Some(TODO_TIP));
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_shown_100x30", &rendered);
+    assert!(rendered.contains(TODO_TIP), "{rendered}");
+}
+
+/// A `.info todo` that fails, as it does while auto-continuation is off,
+/// shows its error and no tip.
+#[test]
+#[serial]
+fn a_failed_info_todo_shows_no_tip() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-error");
+    let error = todo_ctx(false).todo_info().unwrap_err();
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            error: Some(crate::utils::pretty_error(&error)),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_absent_after_error_100x30", &rendered);
+    assert!(
+        rendered.contains("Auto-continuation is disabled"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Tip:"), "{rendered}");
+}
+
+/// With `tui_command_hints: false` a successful `.info todo` shows its
+/// listing alone.
+#[test]
+#[serial]
+fn no_tip_follows_info_todo_while_command_hints_are_off() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-off");
+    let listing = todo_ctx(true).todo_info().unwrap();
+    let config = Arc::new(AppConfig {
+        tui_command_hints: false,
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut harness = Harness::new(100, 30, config, footer);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: listing,
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_absent_when_setting_off_100x30", &rendered);
+    assert!(
+        rendered.contains("No todos in the running list."),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Tip:"), "{rendered}");
+}
+
+/// `.info todo` run beside a turn gets the tip when the real command
+/// succeeds, and none when it fails, prints and fails, or is a deferred
+/// setting.
+#[test]
+#[serial]
+fn info_todo_run_beside_a_turn_gets_the_tip_only_when_it_succeeds() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-beside");
+    let (ok, failed) = run_async(async {
+        let mut on = todo_ctx(true);
+        let ok = run_now(&mut on, ".info todo", create_abort_signal()).await;
+        let mut off = todo_ctx(false);
+        let failed = run_now(&mut off, ".info todo", create_abort_signal()).await;
+        (ok.unwrap(), failed.unwrap_err().to_string())
+    });
+    assert_eq!(
+        ok,
+        CommandOutput::Text("No todos in the running list.\n".to_string())
+    );
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn("explain", false);
+    let mut ran = |result: Result<CommandOutput, String>| {
+        harness.app.handle_msg(UiMsg::CommandRan {
+            line: ".info todo".to_string(),
+            result,
+        });
+        last_command_hint(&harness)
+    };
+    assert_eq!(ran(Ok(ok)).as_deref(), Some(TODO_TIP));
+    assert_eq!(ran(Err(failed)), None);
+    assert_eq!(
+        ran(Ok(CommandOutput::Failed {
+            text: "partial\n".to_string(),
+            error: "boom".to_string(),
+        })),
+        None
+    );
+    assert_eq!(ran(Ok(CommandOutput::Deferred)), None);
+}
+
+/// The tip goes by the active prefix: `/info todo` under the slash
+/// prefix gets it, and `.info todo` with a word after it does not.
+#[test]
+fn the_tip_needs_exactly_info_todo_under_the_active_prefix() {
+    let slash = Arc::new(AppConfig {
+        command_prefix: crate::config::CommandPrefix::Slash,
+        ..(*plain_config()).clone()
+    });
+    for (config, line, tip) in [
+        (slash, "/info todo", Some(TODO_TIP)),
+        (plain_config(), ".info todo extra", None),
+    ] {
+        let mut harness = Harness::new(100, 30, config, FooterInfo::default());
+        harness.app.begin_turn(line, true);
+        harness.app.end_turn(
+            true,
+            &TurnOutcome {
+                captured: "No todos in the running list.\n".to_string(),
+                ..TurnOutcome::default()
+            },
+        );
+        assert_eq!(last_command_hint(&harness).as_deref(), tip, "{line}");
+    }
+}
+
+/// The REPL prints `.info todo` as the listing alone.
+#[test]
+#[serial]
+fn the_repl_prints_info_todo_without_a_tip() {
+    let _guard = TestConfigDirGuard::new("repl-info-todo-no-hint");
+    let printed = run_async(async {
+        let ctx = todo_ctx(true);
+        crate::repl::info_output(&ctx, Some("todo")).await.unwrap()
+    });
+    assert_eq!(printed, "No todos in the running list.\n");
+    assert!(!printed.contains("Tip:"));
+}
+
+/// The tip lives on the cell only: neither the command's output nor the
+/// messages the next prompt sends the model, the session's included,
+/// carry it.
+#[test]
+#[serial]
+fn the_tip_never_reaches_the_model() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-model");
+    let mut ctx = todo_ctx(true);
+    let mut session = Session::default();
+    session.set_model(ctx.model.clone());
+    ctx.session = Some(session);
+    let output = run_async(async {
+        run_now(&mut ctx, ".info todo", create_abort_signal())
+            .await
+            .unwrap()
+    });
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn("explain", false);
+    harness.app.handle_msg(UiMsg::CommandRan {
+        line: ".info todo".to_string(),
+        result: Ok(output),
+    });
+    assert!(harness.draw().contains(TODO_TIP));
+    let Some(Cell::Command { output, .. }) = harness.app.transcript.cells().last() else {
+        panic!("no Command cell");
+    };
+    assert!(!output.contains("Tip:"), "{output}");
+
+    let input = Input::from_str(&ctx, "what is left to do?", None).unwrap();
+    let messages = serde_json::to_string(&input.build_messages().unwrap()).unwrap();
+    assert!(!messages.contains("Tip:"), "{messages}");
+    assert!(!messages.contains("Alt+X"), "{messages}");
 }
 
 /// The fold a `!` line's cell starts in once its turn ends: open while
