@@ -112,6 +112,9 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
+    /// The screen width as of the last key, which decides whether a run
+    /// result needs the folded detail opened to show.
+    width: u16,
     banner: Option<Banner>,
     /// The highlighted secret's value, once `r` brought it; moving the
     /// highlight drops it.
@@ -214,6 +217,7 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
+            width: u16::MAX,
             banner: None,
             revealed: None,
             revealing: None,
@@ -255,6 +259,7 @@ impl State {
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         self.blocked = stay_blocked(cx);
+        self.width = cx.width;
         match self.mode {
             Mode::List => self.list_key(key, cx.width),
             Mode::Form(_) => self.form_key(key),
@@ -263,7 +268,8 @@ impl State {
     }
 
     /// The vault's own success line starts with the check mark the
-    /// banner draws, so the banner leaves it out.
+    /// banner draws, so the banner leaves it out. The banner sits in the
+    /// detail pane, so a folded screen opens it in the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result).map(|mut banner| {
             if banner.kind == BannerKind::Ok
@@ -274,6 +280,9 @@ impl State {
             }
             banner
         });
+        if self.banner.is_some() && !side_by_side(self.width) {
+            self.fold.detail_open = true;
+        }
     }
 
     pub(crate) fn pane(&self) -> PopupPane {
@@ -512,7 +521,9 @@ impl State {
             } else {
                 "No matches"
             };
-            return DetailPane::new(title);
+            let mut pane = DetailPane::new(title);
+            pane.set_banner(self.banner.clone());
+            return pane;
         };
         let value = match &self.revealed {
             Some((key, value)) if key == name => value.0.clone(),
@@ -1046,6 +1057,43 @@ mod tests {
                 paragraphs: vec!["Secret 'DOCS_TOKEN' deleted from the vault.".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn an_error_on_an_empty_vault_is_drawn() {
+        let mut state = state(&[]);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("provider 'local' configuration error".to_string()),
+            cancelled: false,
+        });
+        let wide = draw(&state, 120, 36);
+        assert!(
+            wide.contains("provider 'local' configuration error"),
+            "{wide}"
+        );
+        insta::assert_snapshot!("vault_empty_error_120x36", wide);
+    }
+
+    #[test]
+    fn a_result_on_a_narrow_screen_shows_without_pressing_enter() {
+        let mut state = state(&SECRETS);
+        state.on_key(PopupKey::Down, &cx(80));
+        state.on_result(RunResult {
+            output: "✓ Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            error: None,
+            cancelled: false,
+        });
+        assert_eq!(state.pane(), PopupPane::Detail);
+        let narrow = draw(&state, 80, 24);
+        assert!(
+            narrow.contains("Secret 'DOCS_TOKEN' updated in the vault."),
+            "{narrow}"
+        );
+        insta::assert_snapshot!("vault_result_folded_80x24", narrow);
+
+        state.on_key(PopupKey::Left, &cx(80));
+        assert_eq!(state.pane(), PopupPane::List);
     }
 
     /// Every action on a name with a space and quotes runs a call on that
