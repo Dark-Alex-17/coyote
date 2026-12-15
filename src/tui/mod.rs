@@ -1125,12 +1125,7 @@ impl App {
     /// Whether Alt+O still picks a pop-up: a question or a panel that
     /// arrived after it takes the next key instead.
     fn leader_active(&self) -> bool {
-        self.leader_armed
-            && self.prompts.is_empty()
-            && matches!(
-                self.overlay,
-                None | Some(Overlay::Popup(_) | Overlay::SignIn(_))
-            )
+        self.leader_armed && self.prompts.is_empty() && self.overlay.is_none()
     }
 
     /// Whether the front question fits both the cap the frame allows and
@@ -3152,8 +3147,8 @@ impl App {
     /// skip the letters it has in common with the hint and leave a torn
     /// word in the output stream. Modifiers survive `NO_COLOR`, so this
     /// holds there too. The idle hint is fitted to `width` columns. After
-    /// Alt+O the row lists the pop-ups' letters even over a turn or a
-    /// pop-up, since the next key goes to the leader alone.
+    /// Alt+O the row lists the pop-ups' letters even over a turn, since
+    /// the next key goes to the leader alone.
     fn status_text(&self, width: u16) -> Option<Line<'static>> {
         if self.exiting {
             return Some(Line::from(Span::styled(
