@@ -148,8 +148,12 @@ pub(crate) struct Fold {
 impl Fold {
     /// Enter on the list opens the detail; Left or Esc from the opened
     /// detail goes back to the list. Every other key is left to the pane
-    /// that has the focus.
-    pub(crate) fn on_key(&mut self, key: PopupKey) -> bool {
+    /// that has the focus, and so is every key on a screen `screen_columns`
+    /// wide enough to show both panes, where folding would change nothing.
+    pub(crate) fn on_key(&mut self, key: PopupKey, screen_columns: u16) -> bool {
+        if side_by_side(screen_columns) {
+            return false;
+        }
         match key {
             PopupKey::Enter if !self.detail_open => self.detail_open = true,
             PopupKey::Left | PopupKey::Esc if self.detail_open => self.detail_open = false,
@@ -253,7 +257,13 @@ mod tests {
             row(["●", "github", "http", "needs sign-in", "-"], false),
             ListItem::Group("Not enabled".to_string()),
             row(
-                ["○", "sqlite", "stdio", "missing secret SQLITE_DB_PATH", "-"],
+                [
+                    "○",
+                    "sqlite",
+                    "stdio",
+                    "missing secret 'SQLITE_DB_PATH'",
+                    "-",
+                ],
                 true,
             ),
             row(["○", "notes", "sse", "off", "-"], true),
@@ -444,12 +454,13 @@ mod tests {
                 format!("clients_{width}x{height}"),
                 text(&draw(&mut hub, width, height, true))
             );
-            assert!(hub.fold.on_key(PopupKey::Enter));
+            let narrow = !side_by_side(width);
+            assert_eq!(hub.fold.on_key(PopupKey::Enter, width), narrow);
             insta::assert_snapshot!(
                 format!("clients_opened_{width}x{height}"),
                 text(&draw(&mut hub, width, height, true))
             );
-            assert!(hub.fold.on_key(PopupKey::Left));
+            assert_eq!(hub.fold.on_key(PopupKey::Left, width), narrow);
         }
     }
 
@@ -461,16 +472,16 @@ mod tests {
         let mut panes =
             |fold: Fold| hub_panes(body, 80, LIST_COLUMNS, fold.detail_open, &mut buf, &theme);
         let mut fold = Fold::default();
-        assert!(!fold.on_key(PopupKey::Left));
-        assert!(!fold.on_key(PopupKey::Esc));
-        assert!(!fold.on_key(PopupKey::Down));
+        assert!(!fold.on_key(PopupKey::Left, 80));
+        assert!(!fold.on_key(PopupKey::Esc, 80));
+        assert!(!fold.on_key(PopupKey::Down, 80));
         assert!(panes(fold).detail.is_none());
         assert!(panes(fold).list.is_some());
 
         for back in [PopupKey::Left, PopupKey::Esc] {
-            assert!(fold.on_key(PopupKey::Enter));
-            assert!(!fold.on_key(PopupKey::Enter));
-            assert!(!fold.on_key(PopupKey::Down));
+            assert!(fold.on_key(PopupKey::Enter, 80));
+            assert!(!fold.on_key(PopupKey::Enter, 80));
+            assert!(!fold.on_key(PopupKey::Down, 80));
             assert_eq!(
                 panes(fold),
                 Panes {
@@ -478,9 +489,20 @@ mod tests {
                     detail: Some(body),
                 }
             );
-            assert!(fold.on_key(back));
+            assert!(fold.on_key(back, 80));
             assert_eq!(panes(fold).detail, None);
             assert!(panes(fold).list.is_some());
+        }
+    }
+
+    #[test]
+    fn a_wide_screen_leaves_enter_left_and_esc_to_the_panes() {
+        for key in [PopupKey::Enter, PopupKey::Left, PopupKey::Esc] {
+            for detail_open in [false, true] {
+                let mut fold = Fold { detail_open };
+                assert!(!fold.on_key(key, 120));
+                assert_eq!(fold, Fold { detail_open });
+            }
         }
     }
 

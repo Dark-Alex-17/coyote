@@ -231,10 +231,10 @@ mod tests {
         };
         let mut list = FilterList::new(vec![Column::fixed("Secret", 22), Column::flex("Used by")]);
         list.set_items(vec![
-            secret("ANTHROPIC_API_KEY", "client claude"),
-            secret("DOCS_TOKEN", "MCP docs-search (header)"),
+            secret("ANTHROPIC_API_KEY", "client 'claude'"),
+            secret("DOCS_TOKEN", "MCP 'docs-search' (header)"),
             secret("GITHUB_TOKEN", "nothing"),
-            secret("OPENAI_API_KEY", "client openai"),
+            secret("OPENAI_API_KEY", "client 'openai'"),
         ]);
         list.set_footer(Line::raw("4 secrets · local vault"));
         list.on_key(PopupKey::Down);
