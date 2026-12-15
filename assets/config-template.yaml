@@ -250,6 +250,15 @@ memory_round_chains: supersede   # What a write of <base>-r<N> does to older <ba
 # Nothing is persisted under `dry_run: true`.
 child_sessions: null             # null = enabled; false = never persist child sessions (a spawn-time knob, not settable with .set)
 
+# ---- Runs ----
+# A background run keeps the environment it was submitted from, minus every variable whose name
+# matches one of the env.exclude globs (`*` matches any run of characters, `?` one character).
+# Only the names of the dropped variables are recorded, never a value. Inside a Coyote sandbox
+# (IS_SANDBOX set) nothing is dropped.
+runs:
+  env:
+    exclude: ['*_TOKEN', '*_SECRET', '*_KEY', '*_API_KEY', '*PASSWORD*', '*_CREDENTIALS'] # The default; [] keeps every variable
+
 # ---- Workspace Instructions ----
 # Human-curated project instructions injected read-only into the system prompt, in full.
 # Coyote walks up from the current directory and injects the first match from the file
