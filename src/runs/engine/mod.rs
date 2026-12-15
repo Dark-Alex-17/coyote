@@ -4,19 +4,27 @@
 mod convert;
 pub(crate) mod daemon;
 
-use super::model::{GroupSummary, RunsSnapshot};
+use super::model::{GroupSummary, RunId, RunsSnapshot};
 use super::paths::RunsPaths;
 use crate::utils::fs::ExclusiveLock;
 use crate::utils::get_env_name;
 use anyhow::{Context, Result, anyhow, bail};
-use pueue_lib::message::ShutdownRequest;
+use chrono::{DateTime, Local};
+use pueue_lib::log::get_log_path;
+use pueue_lib::message::{
+    AddRequest, CleanRequest, EnqueueRequest, GroupRequest, KillRequest, ParallelRequest,
+    PauseRequest, ShutdownRequest, Signal, StartRequest, StashRequest, TaskSelection,
+};
 use pueue_lib::network::socket::ConnectionSettings;
 use pueue_lib::secret::read_shared_secret;
+use pueue_lib::state::PUEUE_DEFAULT_GROUP;
 use pueue_lib::{Client, Request, Response, Settings, State, TaskStatus};
 use serde::Deserialize;
+use std::collections::HashMap;
+use std::fmt;
 use std::fs::{File, TryLockError};
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -44,6 +52,51 @@ const DAEMON_FLAG: &str = "--runs-daemon";
 struct RecordedDaemon {
     version: String,
 }
+
+/// A run to queue. The engine command is not part of it: every run starts
+/// as `coyote --runs-exec`, which reads the invocation from the run's
+/// record.
+pub(crate) struct AddSpec {
+    pub(crate) run_id: RunId,
+    pub(crate) envs: HashMap<String, String>,
+    pub(crate) group: String,
+    pub(crate) label: Option<String>,
+    pub(crate) priority: Option<i32>,
+    /// Holds the run as waiting until this time.
+    pub(crate) enqueue_at: Option<DateTime<Local>>,
+    pub(crate) stashed: bool,
+    /// Starts the run at once, past its group's parallel limit.
+    pub(crate) start_immediately: bool,
+    /// Engine task ids, as `Engine::add` returns them.
+    pub(crate) dependencies: Vec<usize>,
+    pub(crate) cwd: PathBuf,
+}
+
+/// A signal `Engine::kill` sends in place of the engine's outright kill.
+#[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunSignal {
+    Term,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EngineError {
+    DefaultGroup,
+    NoGroup(String),
+    NoRun(RunId),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DefaultGroup => write!(f, "The '{PUEUE_DEFAULT_GROUP}' group cannot be removed"),
+            Self::NoGroup(name) => write!(f, "There is no runs group '{name}'"),
+            Self::NoRun(id) => write!(f, "There is no run {id}"),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
 
 /// A connection to the runs daemon.
 pub(crate) struct Engine {
@@ -136,22 +189,8 @@ impl Engine {
     /// Asks the daemon to stop. It answers first and then exits, killing
     /// any run still going.
     pub(crate) async fn shutdown(&mut self) -> Result<()> {
-        self.client
-            .send_request(ShutdownRequest::Graceful)
+        self.send_for_success(ShutdownRequest::Graceful, "stop")
             .await
-            .context("Failed to ask the runs daemon to stop")?;
-        let response = self
-            .client
-            .receive_response()
-            .await
-            .context("Failed to read the runs daemon's answer to a stop request")?;
-        match response {
-            Response::Success(_) => Ok(()),
-            Response::Failure(message) => {
-                bail!("The runs daemon refused a stop request: {message}")
-            }
-            other => bail!("The runs daemon answered a stop request with {other:?}"),
-        }
     }
 
     async fn has_active_runs(&mut self) -> Result<bool> {
@@ -164,23 +203,230 @@ impl Engine {
     }
 
     async fn state(&mut self) -> Result<Box<State>> {
-        self.client
-            .send_request(Request::Status)
-            .await
-            .context("Failed to ask the runs daemon for its status")?;
-        let response = self
-            .client
-            .receive_response()
-            .await
-            .context("Failed to read the runs daemon's status")?;
-        match response {
+        match self.send(Request::Status, "status").await? {
             Response::Status(state) => Ok(state),
-            Response::Failure(message) => {
-                bail!("The runs daemon refused a status request: {message}")
-            }
-            other => bail!("The runs daemon answered a status request with {other:?}"),
+            other => bail!("The runs daemon answered the status request with {other:?}"),
         }
     }
+
+    /// Sends `request` and reads the answer, turning a refusal into an
+    /// error. `action` names the request in errors.
+    async fn send(&mut self, request: impl Into<Request>, action: &str) -> Result<Response> {
+        self.client
+            .send_request(request.into())
+            .await
+            .with_context(|| format!("Failed to send the {action} request to the runs daemon"))?;
+        let response = self.client.receive_response().await.with_context(|| {
+            format!("Failed to read the runs daemon's answer to the {action} request")
+        })?;
+        if let Response::Failure(message) = response {
+            bail!("The runs daemon refused the {action} request: {message}");
+        }
+        Ok(response)
+    }
+
+    async fn send_for_success(&mut self, request: impl Into<Request>, action: &str) -> Result<()> {
+        match self.send(request, action).await? {
+            Response::Success(_) => Ok(()),
+            other => bail!("The runs daemon answered the {action} request with {other:?}"),
+        }
+    }
+}
+
+#[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run submission and run control use it
+impl Engine {
+    /// Queues a run and returns its engine task id.
+    pub(crate) async fn add(&mut self, spec: AddSpec) -> Result<usize> {
+        let exe = std::env::current_exe().context("Failed to find the coyote binary")?;
+        let exe = exe
+            .to_str()
+            .with_context(|| format!("The coyote binary path '{}' is not UTF-8", exe.display()))?;
+        self.add_task(spec, runs_exec_command(exe)).await
+    }
+
+    /// `add` with a plain shell command, for runs the test harness binary
+    /// cannot execute.
+    #[cfg(test)]
+    pub(crate) async fn add_with_command(&mut self, spec: AddSpec, command: &str) -> Result<usize> {
+        self.add_task(spec, command.to_string()).await
+    }
+
+    async fn add_task(&mut self, spec: AddSpec, command: String) -> Result<usize> {
+        self.ensure_group(&spec.group).await?;
+        let mut envs = spec.envs;
+        // Overwrites the COYOTE_RUN_ID a run submitted from inside another run would carry over.
+        envs.insert(convert::RUN_ID_ENV.to_string(), spec.run_id.to_string());
+        let request = AddRequest {
+            command,
+            path: spec.cwd,
+            envs,
+            start_immediately: spec.start_immediately,
+            stashed: spec.stashed,
+            group: spec.group,
+            enqueue_at: spec.enqueue_at,
+            dependencies: spec.dependencies,
+            priority: spec.priority,
+            label: spec.label,
+        };
+        match self.send(request, "add").await? {
+            Response::AddedTask(added) => Ok(added.task_id),
+            other => bail!("The runs daemon answered the add request with {other:?}"),
+        }
+    }
+
+    /// Starts queued or stashed runs and resumes paused ones.
+    pub(crate) async fn start(&mut self, ids: &[RunId]) -> Result<()> {
+        let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
+        self.send_for_success(StartRequest { tasks }, "start").await
+    }
+
+    /// Resumes a paused group and its paused runs.
+    pub(crate) async fn start_group(&mut self, name: &str) -> Result<()> {
+        self.ensure_group(name).await?;
+        let tasks = TaskSelection::Group(name.to_string());
+        self.send_for_success(StartRequest { tasks }, "start").await
+    }
+
+    pub(crate) async fn pause(&mut self, ids: &[RunId]) -> Result<()> {
+        let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
+        self.send_for_success(PauseRequest { tasks, wait: false }, "pause")
+            .await
+    }
+
+    /// Stops the group starting runs and lets its running runs finish.
+    pub(crate) async fn pause_group(&mut self, name: &str) -> Result<()> {
+        self.ensure_group(name).await?;
+        let tasks = TaskSelection::Group(name.to_string());
+        self.send_for_success(PauseRequest { tasks, wait: true }, "pause")
+            .await
+    }
+
+    /// Kills running runs, or sends them `signal` instead.
+    pub(crate) async fn kill(&mut self, ids: &[RunId], signal: Option<RunSignal>) -> Result<()> {
+        let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
+        let signal = signal.map(|signal| match signal {
+            RunSignal::Term => Signal::SigTerm,
+        });
+        self.send_for_success(KillRequest { tasks, signal }, "kill")
+            .await
+    }
+
+    /// Removes runs that are not running or paused.
+    pub(crate) async fn remove(&mut self, ids: &[RunId]) -> Result<()> {
+        let tasks = self.task_ids(ids).await?;
+        self.send_for_success(Request::Remove(tasks), "remove")
+            .await
+    }
+
+    /// Moves queued runs to stashed.
+    pub(crate) async fn stash(&mut self, ids: &[RunId]) -> Result<()> {
+        let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
+        let request = StashRequest {
+            tasks,
+            enqueue_at: None,
+        };
+        self.send_for_success(request, "stash").await
+    }
+
+    /// Moves stashed or delayed runs to queued.
+    pub(crate) async fn enqueue(&mut self, ids: &[RunId]) -> Result<()> {
+        let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
+        let request = EnqueueRequest {
+            tasks,
+            enqueue_at: None,
+        };
+        self.send_for_success(request, "enqueue").await
+    }
+
+    /// Removes the group's finished runs.
+    pub(crate) async fn clean(&mut self, group: &str) -> Result<()> {
+        self.ensure_group(group).await?;
+        let request = CleanRequest {
+            successful_only: false,
+            group: Some(group.to_string()),
+        };
+        self.send_for_success(request, "clean").await
+    }
+
+    pub(crate) async fn group_add(&mut self, name: &str, parallel: usize) -> Result<()> {
+        let request = GroupRequest::Add {
+            name: name.to_string(),
+            parallel_tasks: Some(parallel),
+        };
+        self.send_for_success(request, "group add").await
+    }
+
+    /// Removes a group that holds no runs.
+    pub(crate) async fn group_remove(&mut self, name: &str) -> Result<()> {
+        if name == PUEUE_DEFAULT_GROUP {
+            return Err(EngineError::DefaultGroup.into());
+        }
+        self.ensure_group(name).await?;
+        self.send_for_success(GroupRequest::Remove(name.to_string()), "group remove")
+            .await
+    }
+
+    pub(crate) async fn set_parallel(&mut self, group: &str, parallel: usize) -> Result<()> {
+        self.ensure_group(group).await?;
+        let request = ParallelRequest {
+            parallel_tasks: parallel,
+            group: group.to_string(),
+        };
+        self.send_for_success(request, "parallel").await
+    }
+
+    /// The engine's log file for a run, which grows while the run goes.
+    pub(crate) async fn follow_log_path(&mut self, id: RunId) -> Result<PathBuf> {
+        let state = self.state().await?;
+        let task = task_id(&state, id).ok_or(EngineError::NoRun(id))?;
+        Ok(get_log_path(task, &self.paths.engine_dir()))
+    }
+
+    async fn ensure_group(&mut self, name: &str) -> Result<()> {
+        if self.state().await?.groups.contains_key(name) {
+            Ok(())
+        } else {
+            Err(EngineError::NoGroup(name.to_string()).into())
+        }
+    }
+
+    async fn task_ids(&mut self, ids: &[RunId]) -> Result<Vec<usize>> {
+        let state = self.state().await?;
+        ids.iter()
+            .map(|&id| task_id(&state, id).ok_or_else(|| EngineError::NoRun(id).into()))
+            .collect()
+    }
+}
+
+fn task_id(state: &State, id: RunId) -> Option<usize> {
+    state
+        .tasks
+        .values()
+        .find(|task| {
+            task.envs
+                .get(convert::RUN_ID_ENV)
+                .and_then(|value| value.parse().ok())
+                == Some(id.0)
+        })
+        .map(|task| task.id)
+}
+
+/// The engine command for every run. The engine hands it to `sh -c`, or
+/// to PowerShell on Windows.
+fn runs_exec_command(exe: &str) -> String {
+    if cfg!(windows) {
+        powershell_command(exe)
+    } else {
+        posix_command(exe)
+    }
+}
+
+fn posix_command(exe: &str) -> String {
+    format!("'{}' --runs-exec", exe.replace('\'', r"'\''"))
+}
+
+fn powershell_command(exe: &str) -> String {
+    format!("& '{}' --runs-exec", exe.replace('\'', "''"))
 }
 
 fn read_settings(paths: &RunsPaths) -> Result<Settings> {
@@ -312,8 +558,8 @@ pub(crate) mod test_daemon {
     use super::{Engine, daemon};
     use crate::mesh::test_support::TempDir;
     use crate::runs::paths::RunsPaths;
+    use pueue_lib::Response;
     use pueue_lib::message::AddRequest;
-    use pueue_lib::{Request, Response};
     use std::time::{Duration, Instant};
     use tokio::task::JoinHandle;
 
@@ -388,12 +634,7 @@ pub(crate) mod test_daemon {
                 priority: None,
                 label: None,
             };
-            engine
-                .client
-                .send_request(Request::Add(request))
-                .await
-                .unwrap();
-            match engine.client.receive_response().await.unwrap() {
+            match engine.send(request, "add").await.unwrap() {
                 Response::AddedTask(_) => {}
                 other => panic!("the test runs daemon refused a task: {other:?}"),
             }
@@ -414,7 +655,364 @@ mod tests {
     use super::test_daemon::TestDaemon;
     use super::*;
     use crate::mesh::test_support::TempDir;
-    use crate::runs::model::{GroupStatus, RunId, RunStatus};
+    use crate::runs::model::{GroupStatus, RunGroup, RunId, RunStatus};
+    use chrono::TimeDelta;
+
+    #[cfg(unix)]
+    const RUN_DEADLINE: Duration = Duration::from_secs(10);
+
+    fn spec(daemon: &TestDaemon, run: u64) -> AddSpec {
+        AddSpec {
+            run_id: RunId(run),
+            envs: HashMap::new(),
+            group: PUEUE_DEFAULT_GROUP.to_string(),
+            label: None,
+            priority: None,
+            enqueue_at: None,
+            stashed: false,
+            start_immediately: false,
+            dependencies: Vec::new(),
+            cwd: daemon.paths().dir().to_path_buf(),
+        }
+    }
+
+    fn statuses(snapshot: &RunsSnapshot) -> Vec<(u64, RunStatus)> {
+        snapshot
+            .runs
+            .iter()
+            .map(|run| (run.id.0, run.status))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    async fn wait_until(
+        engine: &mut Engine,
+        what: &str,
+        done: impl Fn(&RunsSnapshot) -> bool,
+    ) -> RunsSnapshot {
+        let deadline = Instant::now() + RUN_DEADLINE;
+        loop {
+            let snapshot = engine.snapshot().await.unwrap();
+            if done(&snapshot) {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what} within {RUN_DEADLINE:?}; the runs were {:?}",
+                statuses(&snapshot)
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    #[cfg(unix)]
+    async fn wait_for_status(engine: &mut Engine, id: u64, status: RunStatus) {
+        wait_until(
+            engine,
+            &format!("run {id} became {}", status.as_str()),
+            |snapshot| {
+                snapshot
+                    .runs
+                    .iter()
+                    .any(|run| run.id.0 == id && run.status == status)
+            },
+        )
+        .await;
+    }
+
+    fn engine_error(error: &anyhow::Error) -> Option<&EngineError> {
+        error.downcast_ref::<EngineError>()
+    }
+
+    #[test]
+    fn the_posix_command_single_quotes_the_exe() {
+        assert_eq!(
+            posix_command("/opt/my tools/it's/coyote"),
+            r"'/opt/my tools/it'\''s/coyote' --runs-exec"
+        );
+    }
+
+    #[test]
+    fn the_powershell_command_calls_the_exe_with_its_quotes_doubled() {
+        assert_eq!(
+            powershell_command(r"C:\My Tools\it's\coyote.exe"),
+            r"& 'C:\My Tools\it''s\coyote.exe' --runs-exec"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_posix_command_runs_an_exe_whose_path_has_a_space_through_sh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new("runs-exec-quoting");
+        let bin = dir.path.join("my tools").join("it's");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("co yote");
+        std::fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // A freshly written script can still be open for writing in a forked
+        // child elsewhere in the process, making exec fail with ETXTBSY.
+        let mut attempts = 0;
+        let output = loop {
+            let output = Command::new("sh")
+                .arg("-c")
+                .arg(runs_exec_command(exe.to_str().unwrap()))
+                .output()
+                .unwrap();
+            let busy = String::from_utf8_lossy(&output.stderr).contains("Text file busy");
+            if !busy || attempts >= 10 {
+                break output;
+            }
+            attempts += 1;
+            std::thread::sleep(POLL);
+        };
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "--runs-exec\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_powershell_command_runs_an_exe_whose_path_has_a_space_through_powershell() {
+        let dir = TempDir::new("runs-exec-quoting");
+        let bin = dir.path.join("my tools").join("it's");
+        std::fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("co yote.cmd");
+        std::fs::write(&exe, "@echo %1\r\n").unwrap();
+
+        let output = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command"])
+            .arg(runs_exec_command(exe.to_str().unwrap()))
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("--runs-exec"),
+            "{output:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn added_runs_show_as_queued_stashed_or_waiting() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        engine.pause_group(PUEUE_DEFAULT_GROUP).await.unwrap();
+
+        let first = engine
+            .add_with_command(spec(&daemon, 1), "true")
+            .await
+            .unwrap();
+        let stashed = AddSpec {
+            stashed: true,
+            ..spec(&daemon, 2)
+        };
+        engine.add_with_command(stashed, "true").await.unwrap();
+        let delayed = AddSpec {
+            enqueue_at: Some(Local::now() + TimeDelta::hours(1)),
+            ..spec(&daemon, 3)
+        };
+        engine.add_with_command(delayed, "true").await.unwrap();
+        let dependent = AddSpec {
+            dependencies: vec![first],
+            ..spec(&daemon, 4)
+        };
+        engine.add_with_command(dependent, "true").await.unwrap();
+
+        let snapshot = engine.snapshot().await.unwrap();
+        assert_eq!(snapshot.groups[0].status, GroupStatus::Paused);
+        assert_eq!(
+            statuses(&snapshot),
+            vec![
+                (1, RunStatus::Queued),
+                (2, RunStatus::Stashed),
+                (3, RunStatus::Waiting),
+                (4, RunStatus::Waiting),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_starts_pauses_resumes_and_is_killed() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        let stashed = AddSpec {
+            stashed: true,
+            ..spec(&daemon, 1)
+        };
+        engine.add_with_command(stashed, "sleep 30").await.unwrap();
+
+        engine.start(&[RunId(1)]).await.unwrap();
+        wait_for_status(&mut engine, 1, RunStatus::Running).await;
+        engine.pause(&[RunId(1)]).await.unwrap();
+        wait_for_status(&mut engine, 1, RunStatus::Paused).await;
+        engine.start(&[RunId(1)]).await.unwrap();
+        wait_for_status(&mut engine, 1, RunStatus::Running).await;
+        engine.kill(&[RunId(1)], None).await.unwrap();
+        wait_for_status(&mut engine, 1, RunStatus::Killed).await;
+
+        engine
+            .add_with_command(spec(&daemon, 2), "sleep 30")
+            .await
+            .unwrap();
+        wait_for_status(&mut engine, 2, RunStatus::Running).await;
+        engine
+            .kill(&[RunId(2)], Some(RunSignal::Term))
+            .await
+            .unwrap();
+        wait_until(&mut engine, "run 2 finished after a TERM", |snapshot| {
+            snapshot
+                .runs
+                .iter()
+                .any(|run| run.id.0 == 2 && run.status.is_finished())
+        })
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stash_enqueue_remove_start_group_and_clean_move_runs_between_stages() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        engine.pause_group(PUEUE_DEFAULT_GROUP).await.unwrap();
+        engine
+            .add_with_command(spec(&daemon, 1), "true")
+            .await
+            .unwrap();
+        let stashed = AddSpec {
+            stashed: true,
+            ..spec(&daemon, 2)
+        };
+        engine.add_with_command(stashed, "true").await.unwrap();
+
+        engine.stash(&[RunId(1)]).await.unwrap();
+        assert_eq!(
+            statuses(&engine.snapshot().await.unwrap()),
+            vec![(1, RunStatus::Stashed), (2, RunStatus::Stashed)]
+        );
+        engine.enqueue(&[RunId(1), RunId(2)]).await.unwrap();
+        assert_eq!(
+            statuses(&engine.snapshot().await.unwrap()),
+            vec![(1, RunStatus::Queued), (2, RunStatus::Queued)]
+        );
+        engine.remove(&[RunId(2)]).await.unwrap();
+        assert_eq!(
+            statuses(&engine.snapshot().await.unwrap()),
+            vec![(1, RunStatus::Queued)]
+        );
+        engine.start_group(PUEUE_DEFAULT_GROUP).await.unwrap();
+        wait_for_status(&mut engine, 1, RunStatus::Success).await;
+        engine.clean(PUEUE_DEFAULT_GROUP).await.unwrap();
+
+        let snapshot = engine.snapshot().await.unwrap();
+        assert!(snapshot.runs.is_empty(), "{:?}", statuses(&snapshot));
+        assert_eq!(snapshot.groups[0].status, GroupStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn groups_are_added_resized_and_removed() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        let reviews = |parallel| RunGroup {
+            name: "reviews".to_string(),
+            status: GroupStatus::Running,
+            parallel,
+        };
+
+        engine.group_add("reviews", 2).await.unwrap();
+        assert_eq!(engine.snapshot().await.unwrap().groups[1], reviews(2));
+        engine.set_parallel("reviews", 3).await.unwrap();
+        assert_eq!(engine.snapshot().await.unwrap().groups[1], reviews(3));
+        engine.group_remove("reviews").await.unwrap();
+
+        let names: Vec<String> = engine
+            .snapshot()
+            .await
+            .unwrap()
+            .groups
+            .into_iter()
+            .map(|group| group.name)
+            .collect();
+        assert_eq!(names, [PUEUE_DEFAULT_GROUP]);
+    }
+
+    #[tokio::test]
+    async fn group_and_run_mistakes_come_back_as_typed_errors() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        let missing = || EngineError::NoGroup("missing".to_string());
+
+        let error = engine.group_remove(PUEUE_DEFAULT_GROUP).await.unwrap_err();
+        assert_eq!(engine_error(&error), Some(&EngineError::DefaultGroup));
+        let misplaced = AddSpec {
+            group: "missing".to_string(),
+            ..spec(&daemon, 1)
+        };
+        let error = engine
+            .add_with_command(misplaced, "true")
+            .await
+            .unwrap_err();
+        assert_eq!(engine_error(&error), Some(&missing()));
+        let error = engine.set_parallel("missing", 2).await.unwrap_err();
+        assert_eq!(engine_error(&error), Some(&missing()));
+        let error = engine.start(&[RunId(9)]).await.unwrap_err();
+        assert_eq!(engine_error(&error), Some(&EngineError::NoRun(RunId(9))));
+
+        assert_eq!(engine.status().await.unwrap(), 0);
+        assert_eq!(engine.groups().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_added_run_carries_its_own_id_and_the_snapshot_log_path() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        let inherited = AddSpec {
+            stashed: true,
+            envs: HashMap::from([(convert::RUN_ID_ENV.to_string(), "99".to_string())]),
+            ..spec(&daemon, 5)
+        };
+
+        let task = engine.add_with_command(inherited, "true").await.unwrap();
+        let log_path = engine.follow_log_path(RunId(5)).await.unwrap();
+
+        let snapshot = engine.snapshot().await.unwrap();
+        assert_eq!(statuses(&snapshot), vec![(5, RunStatus::Stashed)]);
+        assert_eq!(snapshot.runs[0].log_path, log_path);
+        assert_eq!(
+            log_path,
+            daemon
+                .paths()
+                .engine_dir()
+                .join("task_logs")
+                .join(format!("{task}.log"))
+        );
+    }
+
+    #[tokio::test]
+    async fn add_stores_the_runs_exec_command_for_this_binary() {
+        let daemon = TestDaemon::start().await;
+        let mut engine = Engine::connect(daemon.paths()).await.unwrap();
+        let stashed = AddSpec {
+            stashed: true,
+            ..spec(&daemon, 1)
+        };
+
+        let task = engine.add(stashed).await.unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let state = engine.state().await.unwrap();
+        assert_eq!(
+            state.tasks[&task].original_command,
+            runs_exec_command(exe.to_str().unwrap())
+        );
+        assert_eq!(
+            statuses(&engine.snapshot().await.unwrap()),
+            vec![(1, RunStatus::Stashed)]
+        );
+    }
 
     #[tokio::test]
     async fn connect_without_a_daemon_fails_and_writes_nothing() {

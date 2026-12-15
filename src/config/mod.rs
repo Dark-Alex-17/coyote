@@ -335,6 +335,9 @@ pub struct Config {
     #[serde(default)]
     pub mesh: MeshConfig,
 
+    #[serde(default)]
+    pub runs: RunsConfig,
+
     pub auto_continue: bool,
     pub max_auto_continues: usize,
     pub inject_todo_instructions: bool,
@@ -445,6 +448,8 @@ impl Default for Config {
 
             mesh: Default::default(),
 
+            runs: RunsConfig::default(),
+
             auto_continue: false,
             max_auto_continues: 10,
             inject_todo_instructions: true,
@@ -512,6 +517,37 @@ impl Default for Config {
             sync_models_ttl_hours: 24,
 
             clients: vec![],
+        }
+    }
+}
+
+/// The `runs:` block of config.yaml.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RunsConfig {
+    pub env: RunsEnvConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RunsEnvConfig {
+    /// Globs of variable names a run does not keep from its submitter.
+    pub exclude: Vec<String>,
+}
+
+impl Default for RunsEnvConfig {
+    fn default() -> Self {
+        Self {
+            exclude: [
+                "*_TOKEN",
+                "*_SECRET",
+                "*_KEY",
+                "*_API_KEY",
+                "*PASSWORD*",
+                "*_CREDENTIALS",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -2169,6 +2205,45 @@ clients:
         assert!(!CONFIG_TEMPLATE.contains("own children out"));
         assert!(CONFIG_TEMPLATE.contains("not settable with .set"));
         assert!(!CONFIG_TEMPLATE.contains(".set child_sessions"));
+    }
+
+    #[test]
+    fn config_template_and_example_document_runs_and_the_example_still_parses() {
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        for text in [CONFIG_TEMPLATE, example.as_str()] {
+            assert!(text.contains("# ---- Runs ----"));
+            assert!(text.contains(
+                "\nruns:\n  env:\n    exclude: ['*_TOKEN', '*_SECRET', '*_KEY', '*_API_KEY', '*PASSWORD*', '*_CREDENTIALS']"
+            ));
+        }
+        let cfg = Config::load_from_str(&example).unwrap();
+        assert_eq!(cfg.runs, RunsConfig::default());
+    }
+
+    #[test]
+    fn runs_env_exclude_defaults_when_unset_and_an_empty_list_keeps_everything() {
+        let defaulted = RunsEnvConfig::default().exclude;
+        assert_eq!(
+            defaulted,
+            [
+                "*_TOKEN",
+                "*_SECRET",
+                "*_KEY",
+                "*_API_KEY",
+                "*PASSWORD*",
+                "*_CREDENTIALS"
+            ]
+        );
+        assert_eq!(
+            Config::load_from_str("{}").unwrap().runs.env.exclude,
+            defaulted
+        );
+        assert_eq!(
+            Config::load_from_str("runs: {}").unwrap().runs.env.exclude,
+            defaulted
+        );
+        let kept = Config::load_from_str("runs:\n  env:\n    exclude: []\n").unwrap();
+        assert!(kept.runs.env.exclude.is_empty());
     }
 
     #[test]
