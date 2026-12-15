@@ -1163,6 +1163,7 @@ async fn dispatch_repl_line(
                     &client_name,
                     ctx.prompter.as_ref(),
                     &Origin::from(&*ctx),
+                    &abort_signal,
                 )
                 .await?;
             }
@@ -1187,20 +1188,13 @@ async fn dispatch_repl_line(
                                 }
                                 let url =
                                     spec.url.as_deref().expect("validated: remote spec has url");
-                                let client_id =
-                                    spec.oauth.as_ref().and_then(|o| o.client_id.as_deref());
-                                let callback_port =
-                                    spec.oauth.as_ref().and_then(|o| o.callback_port);
-                                let redirect_host =
-                                    spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref());
                                 mcp::oauth::run_mcp_oauth_flow(
                                     server_name,
                                     url,
-                                    client_id,
-                                    callback_port,
-                                    redirect_host,
+                                    spec.oauth.as_ref(),
                                     ctx.prompter.as_ref(),
                                     &Origin::from(&*ctx),
+                                    &abort_signal,
                                 )
                                 .await?;
                                 println!("Authentication saved.");
