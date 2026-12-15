@@ -5,11 +5,13 @@
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{self, Child, Command, ExitStatus, Stdio};
+use std::process::{self, Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
+
+use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System};
 
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -87,6 +89,132 @@ pub fn daemon_info_pid(runs_dir: &Path) -> Option<u32> {
     let text = fs::read_to_string(runs_dir.join("daemon.json")).ok()?;
     let info: serde_json::Value = serde_json::from_str(&text).ok()?;
     info["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok())
+}
+
+/// True when `pid` names a live process. A zombie is dead: an autostarted
+/// daemon is no test's child, so the system reaps it, not the test.
+pub fn pid_alive(pid: u32) -> bool {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[pid]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    system
+        .process(pid)
+        .is_some_and(|process| process.status() != ProcessStatus::Zombie)
+}
+
+/// Sends `pid` a stop request (SIGTERM where there is one), kills it if
+/// it is still up after `STOP_TIMEOUT`, and waits until it is gone.
+pub fn stop_pid(pid: u32) {
+    let target = Pid::from_u32(pid);
+    let mut system = System::new();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[target]),
+        true,
+        ProcessRefreshKind::nothing(),
+    );
+    let Some(process) = system.process(target) else {
+        return;
+    };
+    if process.kill_with(Signal::Term) != Some(true) {
+        process.kill();
+    }
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while pid_alive(pid) && Instant::now() < deadline {
+        thread::sleep(POLL);
+    }
+    if pid_alive(pid) {
+        process.kill();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while pid_alive(pid) && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+    }
+    if pid_alive(pid) {
+        eprintln!("runs test harness: pid {pid} is still alive after a kill; it is orphaned");
+    }
+}
+
+/// A sandbox whose `coyote` invocations may start a runs daemon on their
+/// own. Dropping it stops every daemon `daemon.json` or `daemon.pid` names,
+/// plus any pid passed to `watch`, removes a socket a killed daemon left
+/// outside the sandbox, and then removes the sandbox.
+pub struct AutostartSandbox {
+    sandbox: RunsSandbox,
+    watched: Vec<u32>,
+}
+
+impl AutostartSandbox {
+    pub fn new(cache_subdir: &str) -> Self {
+        Self {
+            sandbox: RunsSandbox::new(cache_subdir),
+            watched: Vec::new(),
+        }
+    }
+
+    pub fn sandbox(&self) -> &RunsSandbox {
+        &self.sandbox
+    }
+
+    /// Also stops `pid` on drop, for a daemon whose record a test replaces.
+    pub fn watch(&mut self, pid: u32) {
+        self.watched.push(pid);
+    }
+
+    /// Runs `coyote` with `args` to completion.
+    pub fn run(&self, args: &[&str]) -> Output {
+        self.sandbox
+            .command()
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    /// Runs `count` copies of `coyote` with `args` at once and returns
+    /// their outputs.
+    pub fn run_concurrently(&self, count: usize, args: &[&str]) -> Vec<Output> {
+        let children: Vec<Child> = (0..count)
+            .map(|_| {
+                self.sandbox
+                    .command()
+                    .args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap()
+            })
+            .collect();
+        children
+            .into_iter()
+            .map(|child| child.wait_with_output().unwrap())
+            .collect()
+    }
+}
+
+impl Drop for AutostartSandbox {
+    fn drop(&mut self) {
+        let runs_dir = self.sandbox.runs_dir();
+        let recorded: Option<u32> = fs::read_to_string(runs_dir.join("daemon.pid"))
+            .ok()
+            .and_then(|pid| pid.trim().parse().ok());
+        let mut pids = self.watched.clone();
+        pids.extend(daemon_info_pid(&runs_dir));
+        pids.extend(recorded);
+        pids.sort_unstable();
+        pids.dedup();
+        for pid in pids {
+            stop_pid(pid);
+        }
+        #[cfg(unix)]
+        if let Some(socket) = saved_socket_path(&runs_dir) {
+            let _ = fs::remove_file(socket);
+        }
+    }
 }
 
 /// The socket path the daemon saved in `runs/pueue.yml`.

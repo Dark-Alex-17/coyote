@@ -54,6 +54,12 @@ impl RunsPaths {
         self.dir.join("daemon.lock")
     }
 
+    /// Held by a client while it checks for a daemon and starts one, so
+    /// concurrent clients start one daemon between them.
+    pub(crate) fn autostart_lock(&self) -> PathBuf {
+        self.dir.join("autostart.lock")
+    }
+
     pub(crate) fn shared_secret(&self) -> PathBuf {
         self.dir.join("shared_secret")
     }
@@ -76,7 +82,7 @@ impl RunsPaths {
     }
 
     /// `daemon.sock` in the runs dir, or, when that path is too long for a
-    /// unix socket, `<temp dir>/coyote-runs-<uid>-<hash>.sock` keyed by the
+    /// unix socket, `<temp dir>/coyote-runs-<uid>/<hash>.sock` keyed by the
     /// runs dir so two cache dirs never share a socket.
     #[cfg(unix)]
     pub(crate) fn socket_path(&self) -> PathBuf {
@@ -85,18 +91,40 @@ impl RunsPaths {
             return natural;
         }
         let hash = sha256(&self.dir.to_string_lossy());
-        std::env::temp_dir().join(format!("coyote-runs-{}-{}.sock", current_uid(), &hash[..8]))
+        std::env::temp_dir()
+            .join(format!("coyote-runs-{}", current_uid()))
+            .join(format!("{}.sock", &hash[..8]))
     }
 
     /// `socket_path`, refused when it is still too long to bind or when
-    /// something another user owns already sits there: the fallback name in
-    /// a shared temp dir is predictable, so another user could plant it.
+    /// another user could reach it: the fallback dir must be this user's
+    /// own 0700 dir, since its name in the shared temp dir is predictable
+    /// and the client hands the daemon's secret to whatever listens there.
     #[cfg(unix)]
     pub(crate) fn check_socket_path(&self) -> Result<PathBuf> {
         let socket = self.socket_path();
         check_socket_length(&socket)?;
+        if let Some(dir) = self.fallback_dir(&socket) {
+            check_private_dir(dir, current_uid())?;
+        }
         check_socket_owner(&socket, current_uid())?;
         Ok(socket)
+    }
+
+    /// `check_socket_path` for a daemon about to listen, which first
+    /// creates the fallback dir when it is missing.
+    #[cfg(unix)]
+    pub(crate) fn prepare_socket_path(&self) -> Result<PathBuf> {
+        let socket = self.socket_path();
+        if let Some(dir) = self.fallback_dir(&socket) {
+            create_private_dir(dir)?;
+        }
+        self.check_socket_path()
+    }
+
+    #[cfg(unix)]
+    fn fallback_dir<'a>(&self, socket: &'a Path) -> Option<&'a Path> {
+        socket.parent().filter(|parent| *parent != self.dir)
     }
 }
 
@@ -112,6 +140,49 @@ fn check_socket_length(socket: &Path) -> Result<()> {
         bail!(
             "The runs daemon socket '{}' is longer than {SOCKET_PATH_LIMIT} bytes; point TMPDIR or COYOTE_CACHE_DIR at a shorter path",
             socket.display()
+        );
+    }
+    Ok(())
+}
+
+/// Creates `dir` owner-only. One that already exists is left for
+/// `check_private_dir` to judge.
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("Failed to make '{}' owner-only", dir.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("Failed to create '{}'", dir.display())),
+    }
+}
+
+/// Refuses `dir` unless it is a real directory, not a symlink, owned by
+/// `uid` and with mode exactly 0700.
+#[cfg(unix)]
+fn check_private_dir(dir: &Path, uid: u32) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(dir)
+        .with_context(|| format!("Failed to inspect '{}'", dir.display()))?;
+    if !metadata.file_type().is_dir() {
+        bail!(
+            "Refusing the runs socket dir '{}': it is not a directory",
+            dir.display()
+        );
+    }
+    if metadata.uid() != uid {
+        bail!(
+            "Refusing the runs socket dir '{}': it is owned by uid {}, not {uid}",
+            dir.display(),
+            metadata.uid()
+        );
+    }
+    let mode = metadata.mode() & 0o7777;
+    if mode != 0o700 {
+        bail!(
+            "Refusing the runs socket dir '{}': its mode is {mode:o}, not 700",
+            dir.display()
         );
     }
     Ok(())
@@ -150,7 +221,7 @@ mod tests {
     }
 
     #[test]
-    fn a_long_runs_dir_falls_back_to_a_temp_socket_keyed_by_the_dir() {
+    fn a_long_runs_dir_falls_back_to_a_per_user_temp_dir_keyed_by_the_dir() {
         let long = Path::new("/tmp").join("x".repeat(120));
         let paths = RunsPaths::under(&long);
         let other = RunsPaths::under(&long.join("y"));
@@ -158,17 +229,22 @@ mod tests {
         let socket = paths.socket_path();
         let name = socket.file_name().unwrap().to_string_lossy().into_owned();
 
-        assert_eq!(socket.parent().unwrap(), std::env::temp_dir().as_path());
-        let prefix = format!("coyote-runs-{}-", current_uid());
-        assert!(name.starts_with(&prefix), "{name}");
-        let hash = name
-            .strip_prefix(&prefix)
-            .and_then(|rest| rest.strip_suffix(".sock"))
-            .unwrap();
+        assert_eq!(
+            socket.parent().unwrap(),
+            std::env::temp_dir().join(format!("coyote-runs-{}", current_uid()))
+        );
+        let hash = name.strip_suffix(".sock").unwrap();
         assert_eq!(hash.len(), 8);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
+        assert!(socket.as_os_str().len() <= SOCKET_PATH_LIMIT, "{socket:?}");
         assert_eq!(socket, RunsPaths::under(&long).socket_path());
         assert_ne!(socket, other.socket_path());
+        assert_eq!(paths.fallback_dir(&socket), socket.parent());
+        assert_eq!(
+            RunsPaths::under(Path::new("/tmp/cache"))
+                .fallback_dir(Path::new("/tmp/cache/runs/daemon.sock")),
+            None
+        );
     }
 
     #[test]
@@ -205,5 +281,49 @@ mod tests {
         let error = check_socket_owner(&socket, other).unwrap_err();
 
         assert!(error.to_string().contains("owned by uid"), "{error:#}");
+    }
+
+    #[test]
+    fn a_created_socket_dir_is_owner_only_and_passes_the_check() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new("runs-socket-dir");
+        let dir = root.path.join("sockets");
+
+        create_private_dir(&dir).unwrap();
+        create_private_dir(&dir).unwrap();
+
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o700, "{mode:o}");
+        check_private_dir(&dir, current_uid()).unwrap();
+    }
+
+    #[test]
+    fn a_missing_socket_dir_is_refused() {
+        let root = TempDir::new("runs-socket-dir-missing");
+
+        check_private_dir(&root.path.join("sockets"), current_uid()).unwrap_err();
+    }
+
+    #[test]
+    fn a_socket_dir_another_user_could_reach_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new("runs-socket-dir-refused");
+        let open = root.path.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let private = root.path.join("private");
+        create_private_dir(&private).unwrap();
+        let link = root.path.join("link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        let file = root.path.join("file");
+        std::fs::write(&file, "").unwrap();
+        let uid = current_uid();
+
+        let refusal = |dir: &Path, uid: u32| check_private_dir(dir, uid).unwrap_err().to_string();
+
+        assert!(refusal(&open, uid).contains("mode is 755"));
+        assert!(refusal(&link, uid).contains("not a directory"));
+        assert!(refusal(&file, uid).contains("not a directory"));
+        assert!(refusal(&private, uid.wrapping_add(1)).contains("owned by uid"));
     }
 }

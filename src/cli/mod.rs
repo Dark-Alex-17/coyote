@@ -150,7 +150,7 @@ pub struct Cli {
             "init_memory", "text", "file", "execute", "code", "dry_run",
             "completions", "tail_logs", "generate_models", "update", "list_bundles", "headless",
             "info", "list_models", "list_roles", "list_sessions", "list_agents", "list_rags",
-            "list_macros", "list_skills", "list_secrets", "sync_models", "install",
+            "list_macros", "list_skills", "list_secrets", "list_run_groups", "sync_models", "install",
             "install_builtins", "update_bundle", "uninstall", "mcp_add", "mcp_remove", "mcp_list",
             "mcp_get", "rag", "rebuild_rag", "macro_name", "skill", "build_tools",
             "init_instructions", "acp_server",
@@ -221,6 +221,9 @@ pub struct Cli {
     /// List installed bundles and their drift status
     #[arg(long, help_heading = "List & Discovery")]
     pub list_bundles: bool,
+    /// List the run groups with their limits and run counts
+    #[arg(long, help_heading = "List & Discovery")]
+    pub list_run_groups: bool,
 
     /// Install assets from a remote git repository (a URL or <owner>/<repo> shorthand, optionally suffixed with #<ref>), or update an already-installed bundle by name
     #[arg(
@@ -642,6 +645,14 @@ mod tests {
         assert!(parse(&["--list-macros"]).list_macros);
         assert!(parse(&["--list-skills"]).list_skills);
         assert!(parse(&["--list-bundles"]).list_bundles);
+        assert!(parse(&["--list-run-groups"]).list_run_groups);
+    }
+
+    #[test]
+    fn list_run_groups_takes_json() {
+        let cli = parse(&["--list-run-groups", "--json"]);
+        assert!(cli.list_run_groups);
+        assert!(cli.json);
     }
 
     #[test]

@@ -168,6 +168,10 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
+    if runs::cli::handle(&cli).await? {
+        return Ok(());
+    }
+
     let text = if cli.acp_server || cli.memory_migrate.is_some() || cli.add_client {
         None
     } else {
@@ -200,7 +204,7 @@ async fn async_main() -> Result<()> {
     }
 
     if cli.json {
-        if text.is_none() && cli.file.is_empty() {
+        if text.is_none() && cli.file.is_empty() && !runs::cli::is_runs_invocation(&cli) {
             bail!("--json requires a prompt (argument, -f, or stdin)");
         }
 

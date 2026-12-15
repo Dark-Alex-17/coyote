@@ -60,7 +60,7 @@ pub(crate) async fn run_daemon() -> Result<()> {
 
 /// Creates the runs dir owner-only, and tightens one an older or foreign
 /// process left with a looser mode.
-fn create_runs_dir(paths: &RunsPaths) -> Result<()> {
+pub(super) fn create_runs_dir(paths: &RunsPaths) -> Result<()> {
     let dir = paths.dir();
     create_private_dir_all(dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
     #[cfg(unix)]
@@ -72,7 +72,7 @@ fn create_runs_dir(paths: &RunsPaths) -> Result<()> {
     Ok(())
 }
 
-fn build_settings(paths: &RunsPaths) -> Result<Settings> {
+pub(super) fn build_settings(paths: &RunsPaths) -> Result<Settings> {
     let mut settings = Settings::default();
     let shared = &mut settings.shared;
     shared.pueue_directory = Some(paths.engine_dir());
@@ -85,7 +85,7 @@ fn build_settings(paths: &RunsPaths) -> Result<Settings> {
     #[cfg(unix)]
     {
         shared.use_unix_socket = true;
-        shared.unix_socket_path = Some(paths.check_socket_path()?);
+        shared.unix_socket_path = Some(paths.prepare_socket_path()?);
     }
     #[cfg(windows)]
     {
@@ -95,11 +95,18 @@ fn build_settings(paths: &RunsPaths) -> Result<Settings> {
     Ok(settings)
 }
 
-/// Picked at the first start and kept after, so the daemon's address stays
-/// the same across restarts.
+/// Kept across restarts while it is free, so the daemon's address stays
+/// the same. pueue binds the configured port itself and never reports the
+/// one it got, so a port of 0 is unusable and the pick happens here. A port
+/// taken between this pick and pueue's bind makes the daemon exit, and the
+/// client that started it starts another, which picks again.
 #[cfg(windows)]
 fn daemon_port(paths: &RunsPaths) -> Result<String> {
-    if let Ok((saved, true)) = Settings::read(&Some(paths.settings_file())) {
+    if let Ok((saved, true)) = Settings::read(&Some(paths.settings_file()))
+        && let Ok(port) = saved.shared.port.parse::<u16>()
+        && port != 0
+        && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+    {
         return Ok(saved.shared.port);
     }
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -110,6 +117,19 @@ fn daemon_port(paths: &RunsPaths) -> Result<String> {
 /// Points this process's stderr, where pueue's tracing and its shutdown
 /// messages go, at the daemon log.
 fn log_to_daemon_log(paths: &RunsPaths) -> Result<()> {
+    let file = open_daemon_log(paths)?;
+    redirect_stderr(file).with_context(|| {
+        format!(
+            "Failed to send stderr to '{}'",
+            paths.daemon_log().display()
+        )
+    })?;
+    pueue::tracing::install_tracing(0)
+        .map_err(|error| anyhow!("Failed to set up the runs daemon log: {error:#}"))
+}
+
+/// `runs/daemon.log`, owner-only, opened for appending.
+pub(super) fn open_daemon_log(paths: &RunsPaths) -> Result<File> {
     let log = paths.daemon_log();
     let mut options = OpenOptions::new();
     options.create(true).append(true);
@@ -118,13 +138,9 @@ fn log_to_daemon_log(paths: &RunsPaths) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let file = options
+    options
         .open(&log)
-        .with_context(|| format!("Failed to open '{}'", log.display()))?;
-    redirect_stderr(file)
-        .with_context(|| format!("Failed to send stderr to '{}'", log.display()))?;
-    pueue::tracing::install_tracing(0)
-        .map_err(|error| anyhow!("Failed to set up the runs daemon log: {error:#}"))
+        .with_context(|| format!("Failed to open '{}'", log.display()))
 }
 
 #[cfg(unix)]
