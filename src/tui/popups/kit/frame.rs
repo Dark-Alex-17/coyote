@@ -341,7 +341,7 @@ mod tests {
             client("gemini", "OAuth", "needs sign-in"),
             client("local", "none", "-"),
         ]);
-        list.set_footer(Line::raw("openai = current model's client"));
+        list.set_footer(Line::raw("'openai' = current model's client"));
         list.on_key(PopupKey::Down);
         list.on_key(PopupKey::Down);
         let detail = DetailPane::new("gemini")

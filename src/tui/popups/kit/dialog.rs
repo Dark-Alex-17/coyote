@@ -6,6 +6,7 @@ use crate::tui::help::MARGIN;
 use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
+use crate::tui::thread_tree::window_start;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -77,21 +78,30 @@ impl Dialog {
     }
 
     /// The body wrapped `width` columns wide, a blank, then a row per
-    /// option, by the option's index.
-    fn rows(&self, width: u16) -> Vec<Row<'_>> {
+    /// option, by the option's index, at most `height` rows of them. The
+    /// body is cut before any option is, and options that do not fit are
+    /// windowed to keep the selected one shown.
+    fn rows(&self, width: u16, height: usize) -> Vec<Row<'_>> {
+        let options = self.options.len().min(height);
+        let body_room = height - options;
         let mut rows: Vec<Row> = self
             .body
             .iter()
             .flat_map(|paragraph| textwrap::wrap(paragraph, usize::from(width.max(1))))
             .map(|piece| Row::Text(piece.into_owned()))
             .collect();
-        if !rows.is_empty() && !self.options.is_empty() {
+        let separated = !rows.is_empty() && options > 0 && body_room >= 2;
+        rows.truncate(body_room - usize::from(separated));
+        if separated {
             rows.push(Row::Text(String::new()));
         }
+        let first = window_start(self.selected, options);
         rows.extend(
             self.options
                 .iter()
                 .enumerate()
+                .skip(first)
+                .take(options)
                 .map(|(index, option)| Row::Option(index, option)),
         );
         rows
@@ -120,11 +130,8 @@ impl Widget for DialogView<'_> {
         let dialog = self.dialog;
         let theme = self.theme;
         let text_width = width - CHROME;
-        let rows = dialog.rows(text_width);
-        let height = u16::try_from(rows.len())
-            .unwrap_or(u16::MAX)
-            .saturating_add(CHROME)
-            .min(room.height);
+        let rows = dialog.rows(text_width, usize::from(room.height - CHROME));
+        let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + CHROME;
         let area = Rect {
             x: upper.x + (upper.width - width) / 2,
             y: room.y
@@ -236,9 +243,9 @@ mod tests {
 
     fn delete_docs_token() -> Dialog {
         Dialog::new(
-            "Delete DOCS_TOKEN?",
+            "Delete 'DOCS_TOKEN'?",
             vec![
-                "MCP server docs-search refers to it ({{DOCS_TOKEN}} in a header) and won't start without it."
+                "MCP server 'docs-search' refers to it ({{DOCS_TOKEN}} in a header) and won't start without it."
                     .to_string(),
             ],
             vec![
@@ -247,7 +254,7 @@ mod tests {
                     danger: false,
                 },
                 DialogOption {
-                    label: "Delete DOCS_TOKEN".to_string(),
+                    label: "Delete 'DOCS_TOKEN'".to_string(),
                     danger: true,
                 },
             ],
@@ -296,6 +303,26 @@ mod tests {
         let dialog = delete_docs_token();
         insta::assert_snapshot!("vault_delete_120x36", draw(&mut list, &dialog, 120, 36));
         insta::assert_snapshot!("vault_delete_80x24", draw(&mut list, &dialog, 80, 24));
+    }
+
+    #[test]
+    fn a_short_screen_cuts_the_body_and_keeps_every_option() {
+        let mut dialog = delete_docs_token();
+        dialog.body = vec!["The header stays in the server's config.".repeat(8)];
+        dialog.on_key(PopupKey::Down);
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        DialogView {
+            dialog: &dialog,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        let screen: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|cell| buf[cell].symbol())
+            .collect();
+        assert!(screen.contains("Keep it"));
+        assert!(screen.contains("▸ Delete 'DOCS_TOKEN'"));
     }
 
     #[test]

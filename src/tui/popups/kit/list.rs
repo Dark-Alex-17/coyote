@@ -108,9 +108,10 @@ impl FilterList {
     }
 
     /// Replaces the rows, keeping the selection on its row if it is still
-    /// listed.
+    /// listed and moving it to the first row shown if not.
     pub(crate) fn set_items(&mut self, items: Vec<ListItem>) {
         self.items = items;
+        self.selected = self.selected_key().map(str::to_string);
     }
 
     pub(crate) fn set_footer(&mut self, footer: Line<'static>) {
@@ -571,5 +572,29 @@ mod tests {
             lines(&mut list)[0],
             "/ o                               3 of 6"
         );
+    }
+
+    #[test]
+    fn a_reload_keeps_the_selection_on_its_row() {
+        let row = |name: &str| {
+            ListItem::Row(ListRow {
+                key: name.to_string(),
+                cells: vec![Span::raw(name.to_string())],
+                faded: false,
+            })
+        };
+        let mut list = servers();
+        list.on_key(PopupKey::Down);
+        list.on_key(PopupKey::Down);
+        assert_eq!(list.selected_key(), Some("github"));
+
+        list.set_items(vec![row("sqlite"), row("github"), row("filesystem")]);
+        assert_eq!(list.selected_key(), Some("github"));
+
+        list.set_items(vec![row("sqlite"), row("filesystem")]);
+        assert_eq!(list.selected_key(), Some("sqlite"));
+
+        list.set_items(vec![row("github"), row("sqlite"), row("filesystem")]);
+        assert_eq!(list.selected_key(), Some("sqlite"));
     }
 }
