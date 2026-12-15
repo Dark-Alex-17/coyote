@@ -1202,7 +1202,7 @@ async fn dispatch_repl_line(
                                     ctx.prompter.as_ref(),
                                 )
                                 .map_err(|e| {
-                                    anyhow::anyhow!("{}", ctx.render_hints(&e.to_string()))
+                                    anyhow::anyhow!("{}", ctx.render_hints(&format!("{e:#}")))
                                 })? {
                                     mcp::manage::AddOutcome::Added(path) => println!(
                                         "✓ Added MCP server '{}' to {}\nRestart coyote to load it.",
@@ -4830,6 +4830,26 @@ local_hello() {\n\
 
         assert!(err.contains("`/mcp add NAME -- "), "got: {err}");
         assert!(!err.contains(".mcp add"), "got: {err}");
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_errors_keep_their_cause() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let path = paths::mcp_config_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            let err = repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("failed to parse MCP config at"), "got: {err}");
+            assert!(err.contains("line 1 column"), "got: {err}");
+        });
     }
 
     fn write_config_agent(name: &str) {
