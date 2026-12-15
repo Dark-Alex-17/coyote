@@ -3513,8 +3513,8 @@ mod popup_leader {
         "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsAlt+OlastEsccancel";
     const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todoAlt+O=pop-ups";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
-    /// What a pop-up with no data yet draws.
-    const LOADING: &str = "Loading...";
+    /// The title of the MCP pop-up that Alt+O `m` opens.
+    const MCP_POPUP: &str = "MCPservers";
 
     fn boot(scenario: &str) -> (Pty, TempDirGuard) {
         let dir = fresh_config_dir(scenario);
@@ -3557,7 +3557,7 @@ mod popup_leader {
             "Esc did not put the idle row and the empty composer back:\n{back}"
         );
         assert!(
-            !back.contains("Esccancel") && !back.contains(LOADING),
+            !back.contains("Esccancel") && !back.contains(MCP_POPUP),
             "Esc after Alt+O left the leader armed or opened a pop-up:\n{back}"
         );
         quit_and_check(&mut pty);
@@ -3587,9 +3587,9 @@ mod popup_leader {
         let (mut pty, _guard) = boot("probe-leader-m");
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let open = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let open = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            open.contains(LOADING),
+            open.contains(MCP_POPUP),
             "Alt+O m did not open a pop-up:\n{open}"
         );
         assert!(
@@ -3603,18 +3603,18 @@ mod popup_leader {
 
         key(&mut pty, ESC);
         let closed = frame(&mut pty, 36, 120, |f| {
-            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+            f.contains(EMPTY_COMPOSER) && !f.contains(MCP_POPUP)
         });
         assert!(
-            closed.contains(EMPTY_COMPOSER) && !closed.contains(LOADING),
+            closed.contains(EMPTY_COMPOSER) && !closed.contains(MCP_POPUP),
             "Esc did not close the pop-up back to the composer:\n{closed}"
         );
 
         key(&mut pty, ALT_O);
         key(&mut pty, ALT_O);
-        let again = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let again = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            again.contains(LOADING) && again.contains("Escclose"),
+            again.contains(MCP_POPUP) && again.contains("Escclose"),
             "Alt+O Alt+O did not reopen the last pop-up:\n{again}"
         );
         key(&mut pty, ESC);
@@ -3630,25 +3630,25 @@ mod popup_leader {
         let (mut pty, _guard) = boot("probe-leader-inside");
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         key(&mut pty, ALT_O);
-        let after = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let after = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            after.contains(LOADING) && after.contains("Escclose") && !after.contains(LEADER_ROW),
+            after.contains(MCP_POPUP) && after.contains("Escclose") && !after.contains(LEADER_ROW),
             "Alt+O inside a pop-up did more than nothing:\n{after}"
         );
         key(&mut pty, b"o");
-        let letter = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let letter = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            letter.contains(LOADING) && !letter.contains(LEADER_ROW),
+            letter.contains(MCP_POPUP) && !letter.contains(LEADER_ROW),
             "a letter after Alt+O inside a pop-up closed it or armed the leader:\n{letter}"
         );
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| {
-            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+            f.contains(EMPTY_COMPOSER) && !f.contains(MCP_POPUP)
         });
         assert!(
-            back.contains(EMPTY_COMPOSER) && !back.contains(LOADING),
+            back.contains(EMPTY_COMPOSER) && !back.contains(MCP_POPUP),
             "one Esc did not get back to the empty composer:\n{back}"
         );
         quit_and_check(&mut pty);
@@ -3674,16 +3674,16 @@ mod popup_leader {
             after_esc.contains("drafth7q")
                 && !after_esc.contains("drafth7qo")
                 && !after_esc.contains("drafth7q\u{f8}")
-                && !after_esc.contains(LOADING),
+                && !after_esc.contains(MCP_POPUP),
             "Alt+O Esc changed the draft or opened a pop-up:\n{after_esc}"
         );
 
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         key(&mut pty, ESC);
         let after_popup = frame(&mut pty, 36, 120, |f| {
-            f.contains("drafth7q") && !f.contains(LOADING)
+            f.contains("drafth7q") && !f.contains(MCP_POPUP)
         });
         assert!(
             after_popup.contains("drafth7q")
@@ -3696,7 +3696,7 @@ mod popup_leader {
         key(&mut pty, b"x");
         let after_other = frame(&mut pty, 36, 120, |f| !f.contains("Esccancel"));
         assert!(
-            !after_other.contains("Esccancel") && !after_other.contains(LOADING),
+            !after_other.contains("Esccancel") && !after_other.contains(MCP_POPUP),
             "a key that names no pop-up left the leader armed or opened one:\n{after_other}"
         );
         assert!(
@@ -3718,7 +3718,7 @@ mod popup_leader {
             after.contains(EMPTY_COMPOSER) && !after.contains("Alt+Olast"),
             "Alt+O Alt+O on a cold start left the leader armed or lost the composer:\n{after}"
         );
-        if after.contains(LOADING) {
+        if after.contains(MCP_POPUP) {
             key(&mut pty, ESC);
         }
         key(&mut pty, b"?");
