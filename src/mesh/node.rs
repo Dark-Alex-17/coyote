@@ -4092,10 +4092,11 @@ impl AnnounceFiler<'_> {
     /// Files a heard announce by what its stamp says. A fresh one files as `file`, or as
     /// `file_path_response` for a path response, and its stamp is noted against the row.
     /// A replay, which a relay may send long after the instance left, files route facts
-    /// only and reads `None`: it is no sighting. A path response for a known row that the
-    /// instance did not make about now, by the learnt clock offset, refreshes the route
-    /// without counting as presence: a relay may answer from a copy this run never heard,
-    /// stored before the instance left.
+    /// only and reads `None`: it is no sighting. A plain copy of an announce heard so far
+    /// only as a path response is no replay, so it files as presence once. A path
+    /// response for a known row that the instance did not make about now, by the learnt
+    /// clock offset, refreshes the route without counting as presence: a relay may answer
+    /// from a copy this run never heard, stored before the instance left.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -4106,7 +4107,10 @@ impl AnnounceFiler<'_> {
         now: SystemTime,
     ) -> Option<PeerChange> {
         let destination_hash = announced.destination_hash.clone();
-        if self.peers.is_replay(&destination_hash, &stamp) {
+        if self
+            .peers
+            .is_replay(&destination_hash, &stamp, !path_response)
+        {
             self.follow_replay(announced, app_data, hops);
             return None;
         }
@@ -14784,6 +14788,163 @@ mod tests {
             Some(PeerChange::Refreshed)
         );
         assert_eq!(peers.get(&a_destination).unwrap().left_at, None);
+    }
+
+    /// An announce first heard as the answer to this node's path request, on a row with
+    /// no learnt clock offset, files route facts only. The relay's plain rebroadcast of
+    /// the same announce is then a sighting, and a second plain copy is a replay.
+    #[test]
+    fn a_plain_copy_of_an_announce_first_heard_as_a_path_response_is_a_sighting_once() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
+        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = identity.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: Some("Ada".to_string()),
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-plain-after-path-response");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
+        let (trust, _trust_dir) = TrustList::default()
+            .destination(&a_destination, &a_hex)
+            .open("node-plain-after-path-response-trust");
+        let hooks = MeshHooks::default();
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let announced = || {
+            AnnouncedDestination::without_key(
+                a_destination.clone(),
+                a_hex.clone(),
+                name_hex.clone(),
+            )
+        };
+        let trust_seen = || {
+            trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == a_destination)
+                .expect("the trusted record is listed")
+                .last_seen_at
+        };
+
+        assert_eq!(
+            filer.file(announced(), &app_data, 2, at(2_000)),
+            Some(PeerChange::Added)
+        );
+        let restarted = AnnounceStamp {
+            emitted: 1_790_000_000 + 3_000,
+            blob: [1; 10],
+        };
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 3, true, restarted, at(3_000)),
+            Some(PeerChange::Refreshed)
+        );
+        let row = peers.get(&a_destination).unwrap();
+        assert_eq!(row.hops, 3, "the path response's route is followed");
+        assert_eq!(row.last_seen, at(2_000), "a path response is no sighting");
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_005)),
+            Some(PeerChange::Refreshed),
+            "the plain copy of the same announce is no replay"
+        );
+        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
+        assert_eq!(trust_seen(), at(3_005));
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_010)),
+            None,
+            "a second plain copy is a replay"
+        );
+        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
+        assert_eq!(trust_seen(), at(3_005));
+    }
+
+    /// A farewell heard between a path response and the relay's plain copy of the same
+    /// announce leaves that copy a replay: the announce was made before the farewell, so
+    /// the row stays left, its `last_seen` and the trust list's sighting stay, and
+    /// nothing fires.
+    #[test]
+    fn a_plain_copy_of_a_path_response_announce_after_a_farewell_keeps_the_left_mark() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
+        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = identity.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: Some("Ada".to_string()),
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-plain-after-farewell");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
+        let (trust, _trust_dir) = TrustList::default()
+            .destination(&a_destination, &a_hex)
+            .open("node-plain-after-farewell-trust");
+        let hooks = MeshHooks::default();
+        let sink = RecordingHookSink::attach(&hooks);
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let announced = || {
+            AnnouncedDestination::without_key(
+                a_destination.clone(),
+                a_hex.clone(),
+                name_hex.clone(),
+            )
+        };
+        let trust_seen = || {
+            trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == a_destination)
+                .expect("the trusted record is listed")
+                .last_seen_at
+        };
+
+        assert_eq!(
+            filer.file(announced(), &app_data, 2, at(2_000)),
+            Some(PeerChange::Added)
+        );
+        let before_farewell = AnnounceStamp {
+            emitted: 1_790_000_000 + 3_000,
+            blob: [1; 10],
+        };
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 3, true, before_farewell, at(3_000)),
+            Some(PeerChange::Refreshed)
+        );
+        sink.drain();
+        let left = at(3_002);
+        assert_eq!(
+            peers.mark_left(&a_destination, FarewellTime::Arrived(left)),
+            LeftMark::Marked
+        );
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, before_farewell, at(3_005)),
+            None,
+            "the plain copy of an announce made before the farewell is a replay"
+        );
+        let row = peers.get(&a_destination).unwrap();
+        assert_eq!(row.left_at, Some(left), "the copy does not lift the mark");
+        assert_eq!(row.last_seen, at(2_000));
+        assert_eq!(trust_seen(), at(2_000));
+        assert!(sink.drain().is_empty(), "the copy fires nothing");
     }
 
     /// An announce the peer sent as a path response says where a known peer is, not that

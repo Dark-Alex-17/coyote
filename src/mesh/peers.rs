@@ -226,8 +226,10 @@ pub(crate) struct AnnounceStamp {
 struct AnnounceClock {
     /// The newest `emitted` of a fresh announce or path response.
     latest_emitted: u64,
-    /// The blobs of the latest fresh ones, oldest first.
-    blobs: VecDeque<[u8; 10]>,
+    /// The blobs of the latest fresh ones, oldest first, each with whether a plain
+    /// announce carried it rather than only path responses. A blob not yet heard plain
+    /// is still a replay while the row is marked left.
+    blobs: VecDeque<([u8; 10], bool)>,
     /// The least (receipt here minus `emitted` there) over plain announces, in ms: this
     /// node's clock less the instance's, plus the quickest transit. A path response is
     /// left out, since a relay may answer it from a copy it held.
@@ -508,13 +510,30 @@ impl PeerTable {
 
     /// Whether `stamp` repeats what the row's instance already said this run: a blob
     /// heard before, or an emission older than the newest held, as a stored copy is. A
-    /// destination with nothing held, such as one heard for the first time, never is.
-    pub(crate) fn is_replay(&self, destination_hash: &str, stamp: &AnnounceStamp) -> bool {
+    /// `plain` copy of a blob heard only in path responses is not, since a path response
+    /// may never count as presence and the plain announce is the instance's own sighting.
+    /// That exception does not hold while the row is marked left: the blob was said
+    /// before the farewell, and a genuine return carries a new one. A destination with
+    /// nothing held, such as one heard for the first time, never is.
+    pub(crate) fn is_replay(
+        &self,
+        destination_hash: &str,
+        stamp: &AnnounceStamp,
+        plain: bool,
+    ) -> bool {
+        let left = self
+            .inner
+            .lock()
+            .get(destination_hash)
+            .is_some_and(|record| record.left_at.is_some());
         self.announce_clocks
             .lock()
             .get(destination_hash)
             .is_some_and(|clock| {
-                stamp.emitted < clock.latest_emitted || clock.blobs.contains(&stamp.blob)
+                stamp.emitted < clock.latest_emitted
+                    || clock.blobs.iter().any(|(blob, seen_plain)| {
+                        *blob == stamp.blob && (*seen_plain || !plain || left)
+                    })
             })
     }
 
@@ -556,7 +575,9 @@ impl PeerTable {
     }
 
     /// Notes a fresh announce (`plain`) or path response for `destination_hash` received
-    /// at `now`. A destination the table does not know is left unknown.
+    /// at `now`. A plain copy of a blob held from a path response marks it plain, so a
+    /// further plain copy is a replay, as every copy already is while the row is marked
+    /// left. A destination the table does not know is left unknown.
     pub(crate) fn note_stamp(
         &self,
         destination_hash: &str,
@@ -577,8 +598,11 @@ impl PeerTable {
                 offset_ms: None,
             });
         clock.latest_emitted = clock.latest_emitted.max(stamp.emitted);
-        if !clock.blobs.contains(&stamp.blob) {
-            clock.blobs.push_back(stamp.blob);
+        if let Some((_, seen_plain)) = clock.blobs.iter_mut().find(|(blob, _)| *blob == stamp.blob)
+        {
+            *seen_plain |= plain;
+        } else {
+            clock.blobs.push_back((stamp.blob, plain));
             if clock.blobs.len() > SEEN_ANNOUNCE_BLOBS {
                 clock.blobs.pop_front();
             }
@@ -1452,7 +1476,7 @@ mod tests {
     /// filed, then its stamp noted, as the announce receiver does.
     fn hear_behind(table: &PeerTable, heard: SystemTime, tag: u8) -> AnnounceStamp {
         let stamp = stamp(heard - Duration::from_secs(3600), tag);
-        assert!(!table.is_replay("aa", &stamp));
+        assert!(!table.is_replay("aa", &stamp, true));
         table.observe(sighting("aa", None), heard);
         table.note_stamp("aa", stamp, true, heard);
         stamp
@@ -1687,7 +1711,10 @@ mod tests {
         let (table, _tmp) = table("peers-left-replay");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let first = stamp(t0, 1);
-        assert!(!table.is_replay("aa", &first), "a first sighting is fresh");
+        assert!(
+            !table.is_replay("aa", &first, true),
+            "a first sighting is fresh"
+        );
         table.observe(sighting("aa", None), t0);
         table.note_stamp("aa", first, true, t0);
         let newer = stamp(t0 + Duration::from_secs(20), 2);
@@ -1699,10 +1726,13 @@ mod tests {
             LeftMark::Marked
         );
 
-        assert!(table.is_replay("aa", &newer), "the same blob is a replay");
+        assert!(
+            table.is_replay("aa", &newer, true),
+            "the same blob is a replay"
+        );
         let older_copy = stamp(t0 + Duration::from_secs(10), 3);
         assert!(
-            table.is_replay("aa", &older_copy),
+            table.is_replay("aa", &older_copy, true),
             "an emission older than the newest held is a replay"
         );
         let mut moved = sighting("aa", None);
@@ -1720,7 +1750,7 @@ mod tests {
         );
 
         let fresh = stamp(t0 + Duration::from_secs(40), 4);
-        assert!(!table.is_replay("aa", &fresh));
+        assert!(!table.is_replay("aa", &fresh, true));
         table.observe(sighting("aa", None), t0 + Duration::from_secs(40));
         table.note_stamp("aa", fresh, true, t0 + Duration::from_secs(40));
         assert_eq!(table.get("aa").unwrap().left_at, None, "a fresh one does");
@@ -1735,9 +1765,50 @@ mod tests {
         let heard = stamp(t0, 1);
         table.observe(sighting("aa", None), t0);
         table.note_stamp("aa", heard, true, t0);
-        assert!(table.is_replay("aa", &heard));
+        assert!(table.is_replay("aa", &heard, true));
         table.sweep(t0 + PEER_TTL);
-        assert!(!table.is_replay("aa", &heard));
+        assert!(!table.is_replay("aa", &heard, true));
+    }
+
+    /// A blob noted from a path response stays a replay for another path response, but
+    /// its first plain copy is not; once that copy is noted, every copy is.
+    #[test]
+    fn a_blob_heard_only_in_a_path_response_passes_once_as_a_plain_announce() {
+        let (table, _tmp) = table("peers-plain-after-path-response");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+        let heard = stamp(t0, 1);
+        table.note_stamp("aa", heard, false, t0);
+
+        assert!(table.is_replay("aa", &heard, false));
+        assert!(!table.is_replay("aa", &heard, true));
+
+        table.note_stamp("aa", heard, true, t0 + Duration::from_secs(1));
+        assert!(table.is_replay("aa", &heard, true));
+        assert!(table.is_replay("aa", &heard, false));
+        assert!(
+            table.is_replay("aa", &stamp(t0 - Duration::from_secs(10), 2), true),
+            "an older emission stays a replay"
+        );
+    }
+
+    /// A farewell after a path response keeps that blob a replay for its plain copy,
+    /// so the copy cannot lift the mark; a new blob still can.
+    #[test]
+    fn a_blob_heard_only_in_a_path_response_stays_a_replay_once_the_row_is_left() {
+        let (table, _tmp) = table("peers-plain-after-path-response-left");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+        let heard = stamp(t0, 1);
+        table.note_stamp("aa", heard, false, t0);
+        assert_eq!(
+            table.mark_left("aa", FarewellTime::Arrived(t0 + Duration::from_secs(5))),
+            LeftMark::Marked
+        );
+
+        assert!(table.is_replay("aa", &heard, true));
+        assert!(table.is_replay("aa", &heard, false));
+        assert!(!table.is_replay("aa", &stamp(t0 + Duration::from_secs(10), 2), true));
     }
 
     /// Presence is kept for rows only, and a swept row takes its presence with it, so a
