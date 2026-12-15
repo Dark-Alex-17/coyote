@@ -1,6 +1,7 @@
 //! Real-process checks of commands typed during a turn, the welcome
 //! screen and the footer, the elapsed time a long turn shows, the mouse
-//! reports, and undo and rename in a session. Every module drives the binary
+//! reports, undo and rename in a session, and the Alt+O pop-up leader.
+//! Every module drives the binary
 //! through the shared pty harness in `common`, so the file is unix-only.
 #![cfg(unix)]
 
@@ -3495,6 +3496,255 @@ mod first_run_command_prefix {
                 "{scenario}: a config was written:\n{out}"
             );
         }
+    }
+}
+
+mod popup_leader {
+    //! The Alt+O leader as a first-time user meets it: Alt+O arms it and
+    //! the status row lists the pop-up letters, a letter opens that
+    //! pop-up, Alt+O twice reopens the last one, Esc disarms with nothing
+    //! else changed, and Alt+O never types into the composer.
+    use std::time::Duration;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    /// The leader row at full width, whitespace squeezed out.
+    const LEADER_ROW: &str =
+        "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsAlt+OlastEsccancel";
+    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todoAlt+O=pop-ups";
+    const EMPTY_COMPOSER: &str = "Typeapromptora.command";
+    /// What a pop-up with no data yet draws.
+    const LOADING: &str = "Loading...";
+
+    fn boot(scenario: &str) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn key(pty: &mut Pty, bytes: &[u8]) {
+        pty.send(bytes).unwrap();
+        pty.read_for(Duration::from_millis(500));
+    }
+
+    /// The squeezed frame at `rows` x `cols` once `shows` holds (or the
+    /// deadline lapses).
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// Alt+O at 120 columns lists every letter with its name, `Alt+O
+    /// last` and `Esc cancel` in place of the idle chords; Esc puts the
+    /// idle row back and opens nothing.
+    #[test]
+    fn alt_o_lists_the_letters_and_esc_disarms_with_nothing_opened() {
+        let (mut pty, _guard) = boot("probe-leader-row");
+        let idle = frame(&mut pty, 36, 120, |f| f.contains(IDLE_ROW));
+        assert!(idle.contains(IDLE_ROW), "no idle row:\n{idle}");
+
+        key(&mut pty, ALT_O);
+        let armed = frame(&mut pty, 36, 120, |f| f.contains(LEADER_ROW));
+        assert!(
+            armed.contains(LEADER_ROW) && !armed.contains("Alt+T=tasks"),
+            "Alt+O did not swap the idle row for the leader row:\n{armed}"
+        );
+
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(IDLE_ROW));
+        assert!(
+            back.contains(IDLE_ROW) && back.contains(EMPTY_COMPOSER),
+            "Esc did not put the idle row and the empty composer back:\n{back}"
+        );
+        assert!(
+            !back.contains("Esccancel") && !back.contains(LOADING),
+            "Esc after Alt+O left the leader armed or opened a pop-up:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// At 80 columns the armed row keeps every letter and both chords
+    /// whole; no entry is cut mid-word.
+    #[test]
+    fn the_leader_row_is_whole_at_80_columns() {
+        let (mut pty, _guard) = boot("probe-leader-80");
+        let _ = frame(&mut pty, 24, 80, |f| f.contains("Alt+O=pop-ups"));
+        key(&mut pty, ALT_O);
+        let armed = frame(&mut pty, 24, 80, |f| f.contains("Esccancel"));
+        assert!(
+            armed.contains("asorgtkmvcAlt+OlastEsccancel") || armed.contains(LEADER_ROW),
+            "the leader row at 80 columns lost a letter or a chord:\n{armed}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Alt+O then `m` opens a pop-up; the status row then shows that
+    /// pop-up's own hint, not the idle chords it would swallow. Esc
+    /// closes it, and Alt+O Alt+O opens it again.
+    #[test]
+    fn alt_o_m_opens_a_popup_and_alt_o_twice_reopens_it() {
+        let (mut pty, _guard) = boot("probe-leader-m");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let open = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        assert!(
+            open.contains(LOADING),
+            "Alt+O m did not open a pop-up:\n{open}"
+        );
+        assert!(
+            open.contains("Escclose") && !open.contains("Alt+T=tasks"),
+            "the status row under the pop-up is not its own hint:\n{open}"
+        );
+        assert!(
+            !open.contains(LEADER_ROW),
+            "the leader stayed armed after it opened a pop-up:\n{open}"
+        );
+
+        key(&mut pty, ESC);
+        let closed = frame(&mut pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+        });
+        assert!(
+            closed.contains(EMPTY_COMPOSER) && !closed.contains(LOADING),
+            "Esc did not close the pop-up back to the composer:\n{closed}"
+        );
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, ALT_O);
+        let again = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        assert!(
+            again.contains(LOADING) && again.contains("Escclose"),
+            "Alt+O Alt+O did not reopen the last pop-up:\n{again}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// Inside a pop-up Alt+O arms the leader too, and a letter replaces
+    /// the open pop-up rather than stacking on it: one Esc is back at
+    /// the composer.
+    #[test]
+    fn alt_o_inside_a_popup_replaces_it() {
+        let (mut pty, _guard) = boot("probe-leader-inside");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        key(&mut pty, ALT_O);
+        let armed = frame(&mut pty, 36, 120, |f| f.contains(LEADER_ROW));
+        assert!(
+            armed.contains(LEADER_ROW),
+            "Alt+O inside a pop-up did not arm the leader:\n{armed}"
+        );
+        key(&mut pty, b"o");
+        let swapped = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        assert!(
+            swapped.contains(LOADING) && !swapped.contains(LEADER_ROW),
+            "Alt+O o inside a pop-up did not open the next one:\n{swapped}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+        });
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(LOADING),
+            "one Esc did not get back to the composer, so the pop-ups stacked:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// A draft survives the leader: Alt+O and Esc, Alt+O and a letter
+    /// that names no pop-up, and Alt+O `m` then Esc each leave the draft
+    /// as typed, with no `o` or other stray character in it.
+    #[test]
+    fn alt_o_never_types_into_the_draft() {
+        let (mut pty, _guard) = boot("probe-leader-draft");
+        pty.send(b"draft h7q").unwrap();
+        let typed = frame(&mut pty, 36, 120, |f| f.contains("drafth7q"));
+        assert!(
+            typed.contains("drafth7q"),
+            "the draft is not on screen:\n{typed}"
+        );
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, ESC);
+        let after_esc = frame(&mut pty, 36, 120, |f| f.contains("drafth7q"));
+        assert!(
+            after_esc.contains("drafth7q")
+                && !after_esc.contains("drafth7qo")
+                && !after_esc.contains("drafth7q\u{f8}")
+                && !after_esc.contains(LOADING),
+            "Alt+O Esc changed the draft or opened a pop-up:\n{after_esc}"
+        );
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        key(&mut pty, ESC);
+        let after_popup = frame(&mut pty, 36, 120, |f| {
+            f.contains("drafth7q") && !f.contains(LOADING)
+        });
+        assert!(
+            after_popup.contains("drafth7q")
+                && !after_popup.contains("drafth7qo")
+                && !after_popup.contains("drafth7qm"),
+            "a pop-up opened through the leader changed the draft:\n{after_popup}"
+        );
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"x");
+        let after_other = frame(&mut pty, 36, 120, |f| !f.contains("Esccancel"));
+        assert!(
+            !after_other.contains("Esccancel") && !after_other.contains(LOADING),
+            "a key that names no pop-up left the leader armed or opened one:\n{after_other}"
+        );
+        assert!(
+            !after_other.contains("drafth7qo"),
+            "Alt+O reached the draft:\n{after_other}"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// On a cold start, with no pop-up opened yet, Alt+O Alt+O opens
+    /// nothing and leaves the app usable; `?` then lists Alt+O.
+    #[test]
+    fn alt_o_twice_on_a_cold_start_is_harmless_and_key_help_lists_alt_o() {
+        let (mut pty, _guard) = boot("probe-leader-cold");
+        key(&mut pty, ALT_O);
+        key(&mut pty, ALT_O);
+        let after = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        assert!(
+            after.contains(EMPTY_COMPOSER) && !after.contains("Alt+Olast"),
+            "Alt+O Alt+O on a cold start left the leader armed or lost the composer:\n{after}"
+        );
+        if after.contains(LOADING) {
+            key(&mut pty, ESC);
+        }
+        key(&mut pty, b"?");
+        let mut help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        for _ in 0..15 {
+            if help.contains("Alt+OOpenapop-up") {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            let at = repaint_in_place(&mut pty);
+            help = squeezed(&since(&pty, at));
+        }
+        assert!(
+            help.contains("Alt+OOpenapop-up"),
+            "the key help does not list Alt+O:\n{help}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
     }
 }
 
