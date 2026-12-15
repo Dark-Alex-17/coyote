@@ -7291,9 +7291,9 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
 }
 
 /// After Alt+O the row names every area's letter with its label where it
-/// fits, and the letters alone from 80 columns down, with the reopen and
-/// cancel keys still on it; narrower still, whole entries drop from the
-/// right.
+/// fits, and the letters alone wherever the labelled row does not fit, with
+/// the reopen and cancel keys still on it; narrower still, whole entries drop
+/// from the right.
 #[test]
 fn the_leader_row_keeps_every_entry_at_80_columns_and_never_cuts_one() {
     let mut harness = Harness::standalone(80, 24);
