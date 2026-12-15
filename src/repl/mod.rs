@@ -1200,7 +1200,10 @@ async fn dispatch_repl_line(
                                     &spec,
                                     &ctx.app.vault,
                                     ctx.prompter.as_ref(),
-                                )? {
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!("{}", ctx.render_hints(&e.to_string()))
+                                })? {
                                     mcp::manage::AddOutcome::Added(path) => println!(
                                         "✓ Added MCP server '{}' to {}\nRestart coyote to load it.",
                                         spec.name,
@@ -4811,6 +4814,22 @@ local_hello() {\n\
         let (reason, usage) = err.split_once('\n').unwrap();
         assert_eq!(reason, "unexpected argument '--mcp-force' found");
         assert!(usage.starts_with("Usage: .mcp add <name> "), "{usage}");
+    }
+
+    #[tokio::test]
+    async fn mcp_add_hints_follow_command_prefix() {
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| {
+            config.command_prefix = CommandPrefix::Slash
+        });
+
+        let err = repl_command(&mut ctx, "/mcp add srv --transport stdio")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`/mcp add NAME -- "), "got: {err}");
+        assert!(!err.contains(".mcp add"), "got: {err}");
     }
 
     fn write_config_agent(name: &str) {
