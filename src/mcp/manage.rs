@@ -50,6 +50,16 @@ impl McpAddSource {
             McpAddSource::Repl => format!(".vault add {name}"),
         }
     }
+
+    /// The REPL may be asking through the full-screen UI, where a stderr line
+    /// printed before the question is lost, so its question carries the fact
+    /// the CLI prints separately.
+    fn missing_secret_question(self, name: &str) -> String {
+        match self {
+            McpAddSource::Cli => format!("Add '{name}' to the vault now?"),
+            McpAddSource::Repl => format!("Vault secret '{name}' is not stored yet. Add it now?"),
+        }
+    }
 }
 
 /// One MCP server to add, as given on the command line or in the REPL.
@@ -512,8 +522,10 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
     }
     refuse_missing_secrets_without_a_terminal(prompter, spec.source, &spec.name, &missing)?;
     for name in missing {
-        eprintln!("Value references vault secret {{{{ {name} }}}} which is not stored yet.");
-        let ok = crate::prompt::confirm(prompter, format!("Add '{name}' to the vault now?"), true)?;
+        if spec.source == McpAddSource::Cli {
+            eprintln!("Value references vault secret {{{{ {name} }}}} which is not stored yet.");
+        }
+        let ok = crate::prompt::confirm(prompter, spec.source.missing_secret_question(name), true)?;
         if !ok {
             bail!(
                 "Vault secret '{name}' is required by the config; aborting. \
@@ -686,6 +698,18 @@ mod tests {
             err.to_string(),
             "Refusing to provision the MCP secrets for 'github' non-interactively. \
              Re-run in a terminal or add them to the vault first with `.vault add GH_TOKEN`."
+        );
+    }
+
+    #[test]
+    fn missing_secret_question_states_the_fact_only_for_a_repl_add() {
+        assert_eq!(
+            McpAddSource::Cli.missing_secret_question("GH_TOKEN"),
+            "Add 'GH_TOKEN' to the vault now?"
+        );
+        assert_eq!(
+            McpAddSource::Repl.missing_secret_question("GH_TOKEN"),
+            "Vault secret 'GH_TOKEN' is not stored yet. Add it now?"
         );
     }
 

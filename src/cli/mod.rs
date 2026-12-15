@@ -529,6 +529,9 @@ impl McpAddLine {
     /// Parses the words before `--`; an error is clap's one-line reason.
     pub fn parse_words(words: &[String]) -> Result<Self, String> {
         Self::try_parse_from(words).map_err(|err| {
+            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument {
+                return "missing server name".to_string();
+            }
             let rendered = err.to_string();
             let reason = rendered.lines().next().unwrap_or_default();
             reason.trim_start_matches("error: ").to_string()
@@ -1398,6 +1401,15 @@ mod tests {
         assert_eq!(
             McpAddLine::parse_words(&words).unwrap_err(),
             "unexpected argument '--mcp-force' found"
+        );
+    }
+
+    #[test]
+    fn mcp_add_line_without_a_name_says_the_name_is_missing() {
+        let words = vec!["--force".to_string()];
+        assert_eq!(
+            McpAddLine::parse_words(&words).unwrap_err(),
+            "missing server name"
         );
     }
 

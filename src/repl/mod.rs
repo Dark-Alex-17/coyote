@@ -1196,23 +1196,15 @@ async fn dispatch_repl_line(
                                     tail = next;
                                 }
                                 let spec = mcp::manage::McpAddSpec::from_line(line, command);
-                                match mcp::manage::add_server(
+                                let outcome = mcp::manage::add_server(
                                     &spec,
                                     &ctx.app.vault,
                                     ctx.prompter.as_ref(),
                                 )
                                 .map_err(|e| {
                                     anyhow::anyhow!("{}", ctx.render_hints(&format!("{e:#}")))
-                                })? {
-                                    mcp::manage::AddOutcome::Added(path) => println!(
-                                        "✓ Added MCP server '{}' to {}\nRestart coyote to load it.",
-                                        spec.name,
-                                        path.display()
-                                    ),
-                                    mcp::manage::AddOutcome::Declined => println!(
-                                        "Aborted. Use --force to overwrite without prompting."
-                                    ),
-                                }
+                                })?;
+                                println!("{}", mcp_add_outcome_message(&spec.name, &outcome));
                             }
                         }
                         "auth" => {
@@ -2113,6 +2105,18 @@ async fn dispatch_repl_line(
     }
 
     Ok(false)
+}
+
+fn mcp_add_outcome_message(name: &str, outcome: &mcp::manage::AddOutcome) -> String {
+    match outcome {
+        mcp::manage::AddOutcome::Added(path) => format!(
+            "✓ Added MCP server '{name}' to {}\nRestart coyote to load it.",
+            path.display()
+        ),
+        mcp::manage::AddOutcome::Declined => {
+            "Aborted. Use --force to overwrite without prompting.".to_string()
+        }
+    }
 }
 
 fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::McpServer> {
@@ -4830,6 +4834,21 @@ local_hello() {\n\
 
         assert!(err.contains("`/mcp add NAME -- "), "got: {err}");
         assert!(!err.contains(".mcp add"), "got: {err}");
+    }
+
+    #[test]
+    fn mcp_add_outcome_message_names_the_file_or_the_force_flag() {
+        let added =
+            mcp::manage::AddOutcome::Added(PathBuf::from("/home/me/.config/coyote/mcp.json"));
+        assert_eq!(
+            mcp_add_outcome_message("notes", &added),
+            "✓ Added MCP server 'notes' to /home/me/.config/coyote/mcp.json\n\
+             Restart coyote to load it."
+        );
+        assert_eq!(
+            mcp_add_outcome_message("notes", &mcp::manage::AddOutcome::Declined),
+            "Aborted. Use --force to overwrite without prompting."
+        );
     }
 
     #[test]
