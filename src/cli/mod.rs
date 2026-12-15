@@ -160,7 +160,7 @@ pub struct Cli {
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
             "disable_log_colors", "mcp_command", "tui", "repl", "json",
-            "add_client", "runs_daemon",
+            "add_client", "runs_daemon", "runs_exec",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -311,6 +311,12 @@ pub struct Cli {
     /// Serve the runs queue; main handles it before parsing, as the first argument only
     #[arg(long, hide = true)]
     pub runs_daemon: bool,
+    /// Run one queued run as the wrapper of its child; main handles it before parsing, as the first argument only
+    #[arg(long, hide = true)]
+    pub runs_exec: bool,
+    /// Marks the process as the child of the queued run with this id
+    #[arg(long, hide = true, value_name = "ID")]
+    pub runs_child_of: Option<u64>,
     /// Update Coyote to the latest release, or to a specific version
     #[arg(long, value_name = "VERSION", help_heading = "Installation & Updates")]
     pub update: Option<Option<String>>,

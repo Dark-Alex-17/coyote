@@ -6,7 +6,7 @@ mod actions;
 pub(crate) mod cli;
 mod completion;
 pub(crate) mod engine;
-mod exec;
+pub(crate) mod exec;
 mod format;
 mod log;
 mod model;
