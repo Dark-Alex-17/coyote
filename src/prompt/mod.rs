@@ -3,6 +3,7 @@
 //! replay scripted answers in a test. Every prompt is published on the
 //! event bus as it is asked and as it is answered.
 
+use crate::client::oauth::SignInUi;
 use crate::events::{Event, Origin, bus};
 use crate::utils::{ACP_SERVER, HEADLESS, IS_STDOUT_TERMINAL};
 use anyhow::{Result, anyhow, bail};
@@ -322,6 +323,12 @@ pub trait Prompter: Send + Sync + fmt::Debug {
 
     fn reach(&self) -> Reach {
         ambient_reach()
+    }
+
+    /// The front end that draws an OAuth sign-in itself; `None` leaves the
+    /// flow printing to the terminal.
+    fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+        None
     }
 
     /// Lets a test look at the seated prompter behind the trait object.

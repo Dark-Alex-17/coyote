@@ -11,6 +11,7 @@ use crate::prompt::{
     require_human,
 };
 use crate::sandbox::SANDBOX_ENV_FLAG;
+use crate::utils::{AbortSignal, wait_abort_signal, wait_user_interrupt};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -21,12 +22,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{env, fs};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync;
 use url::Url;
 use uuid::Uuid;
@@ -240,14 +242,50 @@ pub struct OAuthTokens {
 
 const TOKEN_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 
+const SIGN_IN_CANCELLED: &str = "Sign-in cancelled.";
+
+/// How a sign-in waits for the user to finish in the browser.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureMode {
+    Listener,
+    Paste,
+    SandboxPaste,
+    DeviceCode { code: String, uri: String },
+}
+
+#[derive(Debug, Clone)]
+#[expect(dead_code)] // `TASK-1140` reads these fields in the sign-in pop-up.
+pub enum SignInEvent {
+    Opened {
+        provider: String,
+        client: String,
+        url: String,
+        mode: CaptureMode,
+    },
+    /// Why a paste could not be read. Never contains the paste itself.
+    PasteRejected(String),
+    Note(String),
+}
+
+/// A front end that draws the sign-in itself. When a [`Prompter`] offers
+/// one, the flow reports its steps here instead of printing them, and takes
+/// pastes from it while waiting for the browser.
+pub trait SignInUi: Send + Sync {
+    fn show(&self, event: SignInEvent);
+
+    /// Called once per flow; every paste the user submits arrives on it.
+    fn pastes(&self) -> sync::mpsc::UnboundedReceiver<String>;
+}
+
 pub async fn run_oauth_flow(
     provider: &dyn OAuthProvider,
     client_name: &str,
     prompter: &dyn Prompter,
     origin: &Origin,
+    abort: &AbortSignal,
 ) -> Result<()> {
     match provider.flow() {
-        OAuthFlow::Pkce => run_pkce_flow(provider, client_name, prompter, origin).await,
+        OAuthFlow::Pkce => run_pkce_flow(provider, client_name, prompter, origin, abort).await,
         OAuthFlow::ClientCredentials => {
             run_client_credentials_flow(provider, client_name).await?;
             println!(
@@ -257,7 +295,18 @@ pub async fn run_oauth_flow(
             );
             Ok(())
         }
-        OAuthFlow::DeviceCode => run_device_code_flow(provider, client_name).await,
+        OAuthFlow::DeviceCode => {
+            run_device_code_flow(provider, client_name, prompter.sign_in_ui(), abort).await
+        }
+    }
+}
+
+/// A front end that draws the sign-in reads Ctrl+C as a key and trips
+/// `abort` itself; a cooked terminal delivers Ctrl+C as SIGINT instead.
+async fn wait_for_cancel(abort: &AbortSignal, ui: Option<&dyn SignInUi>) {
+    match ui {
+        Some(_) => wait_abort_signal(abort).await,
+        None => wait_user_interrupt(Some(abort)).await,
     }
 }
 
@@ -301,6 +350,7 @@ async fn run_pkce_flow(
     client_name: &str,
     prompter: &dyn Prompter,
     origin: &Origin,
+    abort: &AbortSignal,
 ) -> Result<()> {
     let random_bytes: [u8; 32] = rand::random::<[u8; 32]>();
     let code_verifier = URL_SAFE_NO_PAD.encode(random_bytes);
@@ -332,25 +382,45 @@ async fn run_pkce_flow(
 
     let authorize_url = build_authorize_url(provider, &redirect_uri, &code_challenge, &state);
 
-    println!(
-        "\nOpen this URL to authenticate with {} (client '{}'):\n",
-        provider.provider_name(),
-        client_name
-    );
-    println!("  {authorize_url}\n");
+    let ui = prompter.sign_in_ui();
+    match ui {
+        Some(ui) => ui.show(SignInEvent::Opened {
+            provider: provider.provider_name().to_string(),
+            client: client_name.to_string(),
+            url: authorize_url.clone(),
+            mode: capture.mode(),
+        }),
+        None => {
+            println!(
+                "\nOpen this URL to authenticate with {} (client '{}'):\n",
+                provider.provider_name(),
+                client_name
+            );
+            println!("  {authorize_url}\n");
+        }
+    }
 
     let _ = open::that(&authorize_url);
 
-    let (code, returned_state) = match capture {
-        CodeCapture::Listener => {
-            let (code, state) = listen_for_oauth_callback(&redirect_uri)?;
-            (code, Some(state))
+    let (code, returned_state) = match ui {
+        Some(ui) => {
+            if capture == CodeCapture::SandboxPaste {
+                ui.show(SignInEvent::Note(sandbox_paste_hint(&redirect_uri)));
+            }
+            let listen_on = (capture == CodeCapture::Listener).then_some(redirect_uri.as_str());
+            capture_with_ui(ui, listen_on, abort).await?
         }
-        CodeCapture::SandboxPaste => {
-            println!("{}\n", sandbox_paste_hint(&redirect_uri));
-            ask_paste_input(prompter, client_name, SANDBOX_PASTE_QUESTION, origin)?
-        }
-        CodeCapture::Paste => ask_paste_input(prompter, client_name, PASTE_QUESTION, origin)?,
+        None => match capture {
+            CodeCapture::Listener => {
+                let (code, state) = listen_for_oauth_callback(&redirect_uri, abort).await?;
+                (code, Some(state))
+            }
+            CodeCapture::SandboxPaste => {
+                println!("{}\n", sandbox_paste_hint(&redirect_uri));
+                ask_paste_input(prompter, client_name, SANDBOX_PASTE_QUESTION, origin)?
+            }
+            CodeCapture::Paste => ask_paste_input(prompter, client_name, PASTE_QUESTION, origin)?,
+        },
     };
 
     if let Some(returned) = returned_state.as_deref() {
@@ -361,10 +431,10 @@ async fn run_pkce_flow(
             );
         }
     } else {
-        eprintln!(
-            "Warning: no state returned in the paste; skipping CSRF check. \
-             If your provider's callback page shows a URL or code#state string, paste that instead."
-        );
+        match ui {
+            Some(ui) => ui.show(SignInEvent::Note(NO_STATE_WARNING.to_string())),
+            None => eprintln!("{NO_STATE_WARNING}"),
+        }
     }
 
     let client = ReqwestClient::new();
@@ -496,7 +566,23 @@ fn build_device_authorization_params<'a>(
     device_params
 }
 
-async fn run_device_code_flow(provider: &dyn OAuthProvider, client_name: &str) -> Result<()> {
+async fn run_device_code_flow(
+    provider: &dyn OAuthProvider,
+    client_name: &str,
+    ui: Option<&dyn SignInUi>,
+    abort: &AbortSignal,
+) -> Result<()> {
+    tokio::select! {
+        result = poll_device_code(provider, client_name, ui) => result,
+        _ = wait_for_cancel(abort, ui) => bail!(SIGN_IN_CANCELLED),
+    }
+}
+
+async fn poll_device_code(
+    provider: &dyn OAuthProvider,
+    client_name: &str,
+    ui: Option<&dyn SignInUi>,
+) -> Result<()> {
     let device_auth_url = provider.device_authorization_url().ok_or_else(|| {
         anyhow!(
             "Provider '{}' is configured with flow: device_code but has no device_authorization_url. \
@@ -569,33 +655,49 @@ async fn run_device_code_flow(provider: &dyn OAuthProvider, client_name: &str) -
     let mut interval = device_response["interval"].as_u64().unwrap_or(5);
     let deadline = Utc::now().timestamp() + expires_in;
 
-    println!(
-        "\nAuthenticate with {} (client '{}'):",
-        provider.provider_name(),
-        client_name
-    );
-    println!("  1. Open: {verification_uri}");
-    println!("  2. Enter code: {user_code}\n");
-    if let Some(complete) = &verification_uri_complete {
-        println!("  (Or open the pre-filled URL: {complete})\n");
-    }
     let url_to_open = verification_uri_complete
         .as_deref()
         .unwrap_or(&verification_uri);
 
-    if env::var(crate::sandbox::SANDBOX_ENV_FLAG).is_ok()
-        && let Ok(qr) = qrcode::QrCode::new(url_to_open)
-    {
-        let rendered = qr
-            .render::<qrcode::render::unicode::Dense1x2>()
-            .quiet_zone(true)
-            .build();
-        println!("{rendered}\n");
+    match ui {
+        Some(ui) => ui.show(SignInEvent::Opened {
+            provider: provider.provider_name().to_string(),
+            client: client_name.to_string(),
+            url: url_to_open.to_string(),
+            mode: CaptureMode::DeviceCode {
+                code: user_code.clone(),
+                uri: verification_uri.clone(),
+            },
+        }),
+        None => {
+            println!(
+                "\nAuthenticate with {} (client '{}'):",
+                provider.provider_name(),
+                client_name
+            );
+            println!("  1. Open: {verification_uri}");
+            println!("  2. Enter code: {user_code}\n");
+            if let Some(complete) = &verification_uri_complete {
+                println!("  (Or open the pre-filled URL: {complete})\n");
+            }
+
+            if env::var(crate::sandbox::SANDBOX_ENV_FLAG).is_ok()
+                && let Ok(qr) = qrcode::QrCode::new(url_to_open)
+            {
+                let rendered = qr
+                    .render::<qrcode::render::unicode::Dense1x2>()
+                    .quiet_zone(true)
+                    .build();
+                println!("{rendered}\n");
+            }
+        }
     }
 
     let _ = open::that(url_to_open);
 
-    println!("Waiting for authorization (polling every {interval}s)...\n");
+    if ui.is_none() {
+        println!("Waiting for authorization (polling every {interval}s)...\n");
+    }
 
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
@@ -651,7 +753,12 @@ async fn run_device_code_flow(provider: &dyn OAuthProvider, client_name: &str) -
             "authorization_pending" => continue,
             "slow_down" => {
                 interval += 5;
-                println!("Server requested slower polling; increasing interval to {interval}s.");
+                let note =
+                    format!("Server requested slower polling; increasing interval to {interval}s.");
+                match ui {
+                    Some(ui) => ui.show(SignInEvent::Note(note)),
+                    None => println!("{note}"),
+                }
                 continue;
             }
             "expired_token" => bail!(
@@ -987,6 +1094,8 @@ fn build_token_request(
 
 const PASTE_QUESTION: &str = "Paste the authorization code or callback URL:";
 const SANDBOX_PASTE_QUESTION: &str = "Paste the callback URL from your browser's address bar:";
+const NO_STATE_WARNING: &str = "Warning: no state returned in the paste; skipping CSRF check. \
+     If your provider's callback page shows a URL or code#state string, paste that instead.";
 
 fn ask_paste_input(
     prompter: &dyn Prompter,
@@ -1057,6 +1166,16 @@ enum CodeCapture {
     SandboxPaste,
 }
 
+impl CodeCapture {
+    fn mode(&self) -> CaptureMode {
+        match self {
+            CodeCapture::Listener => CaptureMode::Listener,
+            CodeCapture::Paste => CaptureMode::Paste,
+            CodeCapture::SandboxPaste => CaptureMode::SandboxPaste,
+        }
+    }
+}
+
 fn code_capture(use_callback_listener: bool) -> CodeCapture {
     if !use_callback_listener {
         CodeCapture::Paste
@@ -1075,7 +1194,56 @@ fn sandbox_paste_hint(redirect_uri: &str) -> String {
     )
 }
 
-fn listen_for_oauth_callback(redirect_uri: &str) -> Result<(String, String)> {
+/// Waits for whichever comes first: the browser's callback on `listen_on`
+/// (when set), a paste that parses, or `abort`. A paste that does not parse
+/// is reported to `ui` and the wait goes on.
+async fn capture_with_ui(
+    ui: &dyn SignInUi,
+    listen_on: Option<&str>,
+    abort: &AbortSignal,
+) -> Result<(String, Option<String>)> {
+    let mut pastes = ui.pastes();
+    let next_valid_paste = async {
+        while let Some(paste) = pastes.recv().await {
+            match parse_paste_input(paste.trim()) {
+                Ok(parsed) => return Ok(parsed),
+                Err(err) => ui.show(SignInEvent::PasteRejected(format!("{err:#}"))),
+            }
+        }
+        std::future::pending().await
+    };
+    let callback = async {
+        match listen_on {
+            Some(redirect_uri) => accept_oauth_callback(redirect_uri)
+                .await
+                .map(|(code, state)| (code, Some(state))),
+            None => std::future::pending().await,
+        }
+    };
+
+    tokio::select! {
+        captured = callback => captured,
+        pasted = next_valid_paste => pasted,
+        _ = wait_abort_signal(abort) => bail!(SIGN_IN_CANCELLED),
+    }
+}
+
+async fn listen_for_oauth_callback(
+    redirect_uri: &str,
+    abort: &AbortSignal,
+) -> Result<(String, String)> {
+    println!("Waiting for OAuth callback on {redirect_uri} ...");
+    println!(
+        "(If the browser shows a 'paste this code' page, ignore it. Coyote captures the callback automatically.)\n"
+    );
+
+    tokio::select! {
+        callback = accept_oauth_callback(redirect_uri) => callback,
+        _ = wait_user_interrupt(Some(abort)) => bail!(SIGN_IN_CANCELLED),
+    }
+}
+
+async fn accept_oauth_callback(redirect_uri: &str) -> Result<(String, String)> {
     let url: Url = redirect_uri.parse()?;
     let host = url.host_str().unwrap_or("127.0.0.1");
     let port = url
@@ -1083,18 +1251,13 @@ fn listen_for_oauth_callback(redirect_uri: &str) -> Result<(String, String)> {
         .ok_or_else(|| anyhow!("No port in redirect URI"))?;
     let path = url.path();
 
-    println!("Waiting for OAuth callback on {redirect_uri} ...");
-    println!(
-        "(If the browser shows a 'paste this code' page, ignore it. Coyote captures the callback automatically.)\n"
-    );
-
-    let listener = TcpListener::bind(format!("{host}:{port}"))?;
+    let listener = tokio::net::TcpListener::bind(format!("{host}:{port}")).await?;
 
     loop {
-        let (mut stream, _) = listener.accept()?;
-        let mut reader = BufReader::new(&stream);
+        let (mut stream, _) = listener.accept().await?;
+        let mut reader = BufReader::new(&mut stream);
         let mut request_line = String::new();
-        if reader.read_line(&mut request_line).is_err() || request_line.trim().is_empty() {
+        if reader.read_line(&mut request_line).await.is_err() || request_line.trim().is_empty() {
             continue;
         }
 
@@ -1107,9 +1270,11 @@ fn listen_for_oauth_callback(redirect_uri: &str) -> Result<(String, String)> {
         };
 
         if !parsed.path().starts_with(path) {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
             continue;
         }
 
@@ -1138,7 +1303,7 @@ fn listen_for_oauth_callback(redirect_uri: &str) -> Result<(String, String)> {
             response_body.len(),
             response_body
         );
-        stream.write_all(response.as_bytes())?;
+        stream.write_all(response.as_bytes()).await?;
 
         return Ok((code, returned_state));
     }
@@ -1331,9 +1496,10 @@ mod tests {
     use crate::events::{Event, RecordingSink};
     use crate::prompt::{ScriptedPrompter, prompt_events};
     use crate::testing::AtomicFlagGuard;
-    use crate::utils::{HEADLESS, get_env_name};
+    use crate::utils::{HEADLESS, create_abort_signal, get_env_name};
     use serial_test::serial;
     use std::env;
+    use std::time::Instant;
 
     fn with_temp_cache<F: FnOnce()>(f: F) {
         struct Restore {
@@ -2273,6 +2439,7 @@ echo_pkce_in_token_exchange: true
             "client-x",
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await
         .unwrap_err();
@@ -2288,6 +2455,144 @@ echo_pkce_in_token_exchange: true
     fn parse_paste_input_empty_fails() {
         let err = parse_paste_input("").unwrap_err();
         assert!(err.to_string().contains("Empty"), "unexpected error: {err}");
+    }
+
+    struct ScriptedSignInUi {
+        events: parking_lot::Mutex<Vec<SignInEvent>>,
+        pastes: parking_lot::Mutex<Option<sync::mpsc::UnboundedReceiver<String>>>,
+    }
+
+    impl ScriptedSignInUi {
+        fn new() -> (Self, sync::mpsc::UnboundedSender<String>) {
+            let (tx, rx) = sync::mpsc::unbounded_channel();
+            let ui = Self {
+                events: parking_lot::Mutex::new(Vec::new()),
+                pastes: parking_lot::Mutex::new(Some(rx)),
+            };
+            (ui, tx)
+        }
+
+        fn rejections(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .iter()
+                .filter_map(|event| match event {
+                    SignInEvent::PasteRejected(msg) => Some(msg.clone()),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    impl SignInUi for ScriptedSignInUi {
+        fn show(&self, event: SignInEvent) {
+            self.events.lock().push(event);
+        }
+
+        fn pastes(&self) -> sync::mpsc::UnboundedReceiver<String> {
+            self.pastes
+                .lock()
+                .take()
+                .expect("one paste receiver per flow")
+        }
+    }
+
+    fn unused_loopback_redirect() -> String {
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        format!("http://127.0.0.1:{port}/callback")
+    }
+
+    fn abort_after(delay: Duration) -> (AbortSignal, Instant) {
+        let abort = create_abort_signal();
+        let setter = abort.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(delay).await;
+            setter.set_ctrlc();
+        });
+        (abort, Instant::now() + delay)
+    }
+
+    #[tokio::test]
+    async fn a_listener_wait_is_cancelled_within_a_second_of_the_abort() {
+        let redirect_uri = unused_loopback_redirect();
+        let (abort, aborted_at) = abort_after(Duration::from_millis(100));
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            listen_for_oauth_callback(&redirect_uri, &abort),
+        )
+        .await
+        .expect("the abort must end the wait")
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(aborted_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_ui_wait_is_cancelled_within_a_second_of_the_abort() {
+        let redirect_uri = unused_loopback_redirect();
+        let (ui, _pastes) = ScriptedSignInUi::new();
+        let (abort, aborted_at) = abort_after(Duration::from_millis(100));
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            capture_with_ui(&ui, Some(&redirect_uri), &abort),
+        )
+        .await
+        .expect("the abort must end the wait")
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(aborted_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_paste_that_arrives_before_the_callback_signs_in() {
+        let redirect_uri = unused_loopback_redirect();
+        let (ui, pastes) = ScriptedSignInUi::new();
+        pastes.send(" code-4t9k#state-4t9k ".to_string()).unwrap();
+
+        let (code, state) = tokio::time::timeout(
+            Duration::from_secs(5),
+            capture_with_ui(&ui, Some(&redirect_uri), &create_abort_signal()),
+        )
+        .await
+        .expect("the paste must end the wait")
+        .unwrap();
+
+        assert_eq!(code, "code-4t9k");
+        assert_eq!(state.as_deref(), Some("state-4t9k"));
+        assert!(ui.rejections().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_malformed_paste_is_rejected_and_a_later_valid_paste_signs_in() {
+        let (ui, pastes) = ScriptedSignInUi::new();
+        pastes
+            .send("https://[bad?code=code-3q8z".to_string())
+            .unwrap();
+        pastes
+            .send("http://127.0.0.1:1/callback?code=code-6v2p&state=state-6v2p".to_string())
+            .unwrap();
+
+        let (code, state) = tokio::time::timeout(
+            Duration::from_secs(5),
+            capture_with_ui(&ui, None, &create_abort_signal()),
+        )
+        .await
+        .expect("the valid paste must end the wait")
+        .unwrap();
+
+        assert_eq!(code, "code-6v2p");
+        assert_eq!(state.as_deref(), Some("state-6v2p"));
+        let rejections = ui.rejections();
+        assert_eq!(rejections.len(), 1, "{rejections:?}");
+        assert!(!rejections[0].contains("code-3q8z"), "{rejections:?}");
     }
 
     #[test]
