@@ -28520,6 +28520,67 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// A fork keeps its own card-fetch stops: a refusal recorded after the re-key lands
+    /// in the fork's card-refusals file and not the original's, the cadence holds the
+    /// fork's stops rather than the original's, and what it heard in this run is kept.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_rebinds_the_card_refusals_to_the_fork_instance() {
+        use crate::mesh::card_refusals::{load_card_refusals, save_card_refusals};
+        use crate::mesh::test_support::derived_sighting;
+
+        let started = started_runtime("node-rekey-card-refusals").await;
+        let runtime = &started.runtime;
+        let cache_dir = runtime.cache_dir().to_path_buf();
+        let original_id = runtime.current_instance_id();
+        let fork_id = fresh_instance_id();
+        let [original_stop, fork_stop, stopped_after] =
+            ["original", "fork", "after"].map(|whose| {
+                let sighting = derived_sighting(&format!("node-rekey-card-refusals-{whose}"), None);
+                let destination = sighting.destination_hash.clone();
+                runtime.peers().observe(sighting, SystemTime::now());
+                destination
+            });
+        let cadence = runtime.card_cadence();
+        cadence.note_heard(&original_stop);
+        cadence.refused(&original_stop);
+        let original_file = card_refusals_path(&cache_dir, &original_id);
+        let fork_file = card_refusals_path(&cache_dir, &fork_id);
+        save_card_refusals(&fork_file, std::slice::from_ref(&fork_stop));
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+
+        slot.rekey(ForkRekey {
+            original_instance_id: Some(original_id),
+            fork_instance_id: fork_id,
+        })
+        .await
+        .unwrap();
+        cadence.refused(&stopped_after);
+
+        assert_eq!(
+            load_card_refusals(&original_file).unwrap().to_vec(),
+            [original_stop.clone()],
+            "the fork's refusal is not written to the original's file"
+        );
+        assert_eq!(
+            load_card_refusals(&fork_file).unwrap().to_vec(),
+            [fork_stop.clone(), stopped_after.clone()],
+            "the fork's refusal lands in the fork's own file"
+        );
+        assert!(cadence.is_refused(&fork_stop), "the fork's stops are held");
+        assert!(
+            !cadence.is_refused(&original_stop),
+            "the original's stops stay the original's"
+        );
+        assert!(
+            cadence.heard_in_run(&original_stop),
+            "what the run heard is kept across the re-key"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
     /// A fork remembers into its own envoy memory: after the re-key the node's store is
     /// the fork's, pruned on the way in, and a thread the original remembered is not
     /// found there while its record stays on the original's disk.
@@ -29169,15 +29230,25 @@ mod tests {
         .unwrap();
     }
 
+    /// A fork card-refusal list that is not JSON, so a re-key to `fork_id` opens the
+    /// fork's grants and sent-threads list and then fails on its card refusals.
+    #[cfg(unix)]
+    fn write_unreadable_fork_card_refusals(cache_dir: &Path, fork_id: &str) {
+        let fork_path = card_refusals_path(cache_dir, fork_id);
+        std::fs::create_dir_all(fork_path.parent().unwrap()).unwrap();
+        std::fs::write(&fork_path, "not a card-refusal list\n").unwrap();
+    }
+
     #[cfg(unix)]
     type WriteRefusingFile = fn(&Path, &str);
 
-    /// The two fork files a re-key opens that can refuse it: the grants first, then the
-    /// sent-threads list once the grants were rebound.
+    /// The fork files a re-key opens that can refuse it: the grants first, then the
+    /// sent-threads list once the grants were rebound, then the card refusals.
     #[cfg(unix)]
-    const REFUSING_FORK_FILES: [(&str, WriteRefusingFile); 2] = [
+    const REFUSING_FORK_FILES: [(&str, WriteRefusingFile); 3] = [
         ("grants", write_unreadable_fork_grants),
         ("sent-threads", write_newer_fork_sent_threads),
+        ("card-refusals", write_unreadable_fork_card_refusals),
     ];
 
     /// A re-key refused by the fork's grant store says so first: the outermost message is
@@ -29249,6 +29320,47 @@ mod tests {
         assert!(
             Arc::ptr_eq(&grants_before, &started.runtime.serving().grants()),
             "the displaced grant store itself is served again"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by the fork's card-refusal list says so first, with what to do,
+    /// names the refused file beneath it and leaves that file as it was.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_card_refusals_refusal_leads_with_the_fix() {
+        let started = started_runtime("node-rekey-card-refusals-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        write_unreadable_fork_card_refusals(&cache_dir, &fork_id);
+        let fork_path = card_refusals_path(&cache_dir, &fork_id);
+        let planted = std::fs::read(&fork_path).unwrap();
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's card-refusal list could not be opened, so the session still serves the original instance, its grants and its sent threads. Move the fork's card-refusals file named below aside, then fork again.";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| cause.contains(&fork_path.display().to_string())),
+            "the list's error, naming the file, is chained beneath: {chain}"
+        );
+        assert_eq!(
+            std::fs::read(&fork_path).unwrap(),
+            planted,
+            "the refused file is left as it was"
         );
         assert!(slot.stop().await.unwrap());
         started.relay_handle.abort();
@@ -29478,6 +29590,16 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn refused_by_unreadable_fork_card_refusals(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_unreadable_fork_card_refusals(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
     fn refused_by_the_wrong_original(_: &Path, _: &str, fork_id: &str) -> RefusedRekey {
         (rekey_from_to(&fresh_instance_id(), fork_id), None)
     }
@@ -29492,14 +29614,18 @@ mod tests {
         (rekey_from_to(original_id, fork_id), Some(held))
     }
 
-    /// Every step of a re-key that can refuse it: the two fork files, opened before the
-    /// node re-keys, and the runtime's own re-key after every store was rebound.
+    /// Every step of a re-key that can refuse it: the three fork files, opened before
+    /// the node re-keys, and the runtime's own re-key after every store was rebound.
     #[cfg(unix)]
-    const REFUSED_REKEYS: [(&str, RefuseRekey); 4] = [
+    const REFUSED_REKEYS: [(&str, RefuseRekey); 5] = [
         ("fork grants unreadable", refused_by_unreadable_fork_grants),
         (
             "fork sent-threads newer",
             refused_by_newer_fork_sent_threads,
+        ),
+        (
+            "fork card refusals unreadable",
+            refused_by_unreadable_fork_card_refusals,
         ),
         ("wrong original", refused_by_the_wrong_original),
         ("fork lock held", refused_by_the_held_fork_lock),
@@ -29507,10 +29633,14 @@ mod tests {
 
     /// Wherever a re-key is refused, the slot is left on the original exactly as it was:
     /// the same instance, the very grant store, sent-threads list and envoy memory it
-    /// served, its open questions, its inbound file, and its parked messages still parked.
+    /// served, its card-fetch stops kept in and written to its own card-refusals file,
+    /// its open questions, its inbound file, and its parked messages still parked.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
+        use crate::mesh::card_refusals::load_card_refusals;
+        use crate::mesh::test_support::derived_sighting;
+
         let config = EnvoyMemoryConfig {
             enabled: true,
             ttl_hours: 1,
@@ -29542,15 +29672,46 @@ mod tests {
                 .envoy_memory()
                 .expect("an enabled store is opened at start");
             let inbound_path_before = slot.inbound_store().unwrap().path().to_path_buf();
-            let (rekey, held_lock) = refuse(&cache_dir, &original_id, &fresh_instance_id());
+            let [stopped_before, stopped_after] = ["before", "after"].map(|when| {
+                let sighting = derived_sighting(
+                    &format!("node-rekey-scope-kept-{}-{when}", refused.replace(' ', "-")),
+                    None,
+                );
+                let destination = sighting.destination_hash.clone();
+                runtime.peers().observe(sighting, SystemTime::now());
+                destination
+            });
+            let cadence = runtime.card_cadence();
+            cadence.refused(&stopped_before);
+            let fork_id = fresh_instance_id();
+            let fork_refusals = card_refusals_path(&cache_dir, &fork_id);
+            let (rekey, held_lock) = refuse(&cache_dir, &original_id, &fork_id);
+            let fork_refusals_before = std::fs::read(&fork_refusals).ok();
 
             slot.rekey(rekey).await.unwrap_err();
             drop(held_lock);
+            cadence.refused(&stopped_after);
 
             assert_eq!(
                 runtime.current_instance_id(),
                 original_id,
                 "{refused}: the original instance is still served"
+            );
+            assert!(
+                cadence.is_refused(&stopped_before) && cadence.is_refused(&stopped_after),
+                "{refused}: the original's card-fetch stops are still held"
+            );
+            assert_eq!(
+                load_card_refusals(&card_refusals_path(&cache_dir, &original_id))
+                    .unwrap()
+                    .to_vec(),
+                [stopped_before.clone(), stopped_after.clone()],
+                "{refused}: a stop recorded after the refusal is written to the original's file"
+            );
+            assert_eq!(
+                std::fs::read(&fork_refusals).ok(),
+                fork_refusals_before,
+                "{refused}: the fork's card-refusals file is not written"
             );
             assert!(
                 Arc::ptr_eq(&grants_before, &runtime.serving().grants()),
@@ -29662,10 +29823,21 @@ mod tests {
         );
         let grants = at(&restore, "self.grants.take()");
         let sent_threads = at(&restore, "self.sent_threads.take()");
+        let card_cadence = at(&restore, "self.card_cadence.take()");
         let envoy_memory = at(&restore, "self.envoy_memory.take()");
         assert!(
-            grants < sent_threads && sent_threads < envoy_memory,
-            "grants, then sent threads, then envoy memory go back:\n{restore}"
+            grants < sent_threads && sent_threads < card_cadence && card_cadence < envoy_memory,
+            "grants, then sent threads, then card refusals, then envoy memory go back:\n{restore}"
+        );
+        let rebind_grants = at(&rekey, ".rebind_grants(");
+        let rebind_sent_threads = at(&rekey, ".rebind_sent_threads()");
+        let rebind_card_cadence = at(&rekey, ".rebind_card_cadence(");
+        let rebind_envoy_memory = at(&rekey, ".rebind_envoy_memory()");
+        assert!(
+            rebind_grants < rebind_sent_threads
+                && rebind_sent_threads < rebind_card_cadence
+                && rebind_card_cadence < rebind_envoy_memory,
+            "grants, then sent threads, then card refusals, then envoy memory are rebound:\n{rekey}"
         );
     }
 
