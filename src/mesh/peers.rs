@@ -574,6 +574,19 @@ impl PeerTable {
         }
     }
 
+    /// The latest presence held for `destination_hash`, from a path response or a live
+    /// link, if any.
+    #[cfg(all(test, unix))]
+    pub(crate) fn presence_at(&self, destination_hash: &str) -> Option<SystemTime> {
+        self.presence.lock().get(destination_hash).copied()
+    }
+
+    /// When a route to `destination_hash` was last heard from a path response, if ever.
+    #[cfg(all(test, unix))]
+    pub(crate) fn route_alive_at(&self, destination_hash: &str) -> Option<SystemTime> {
+        self.route_alive.lock().get(destination_hash).copied()
+    }
+
     /// Notes a fresh announce (`plain`) or path response for `destination_hash` received
     /// at `now`. A plain copy of a blob held from a path response marks it plain, so a
     /// further plain copy is a replay, as every copy already is while the row is marked

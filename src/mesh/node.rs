@@ -21122,7 +21122,10 @@ mod tests {
     /// path to either and answers path requests only from its own table, so each node
     /// greets it at once: the relay hears both destinations, each node hears the other's
     /// greeting, and a status request each way goes through directly within seconds, with
-    /// neither peer ever marked as having no route.
+    /// neither peer ever marked as having no route. The relay may answer a node's path
+    /// request with the peer's greeting before it rebroadcasts it, and the node's
+    /// transport then drops the plain copy, so the greeting reaches a node either as a
+    /// sighting or as a route: the test asserts reachability within seconds, not presence.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_restart_inside_the_floor_leaves_both_nodes_reachable_within_seconds() {
@@ -21189,19 +21192,43 @@ mod tests {
             finished("a reconnected; announced");
             poll_until(|| b.notifier.0.lock().contains(&line)).await;
             finished("b reconnected; announced");
-            for (hearer, heard, stage) in [
-                (&a, &b, "a heard b's greeting"),
-                (&b, &a, "b heard a's greeting"),
+            for (hearer, heard, stages_by_evidence) in [
+                (
+                    &a,
+                    &b,
+                    [
+                        "a heard b's greeting (sighting)",
+                        "a heard b's greeting (presence)",
+                        "a heard b's greeting (route from a path response)",
+                    ],
+                ),
+                (
+                    &b,
+                    &a,
+                    [
+                        "b heard a's greeting (sighting)",
+                        "b heard a's greeting (presence)",
+                        "b heard a's greeting (route from a path response)",
+                    ],
+                ),
             ] {
+                let mut evidence = None;
                 poll_until(|| {
-                    hearer
-                        .runtime
-                        .peers()
-                        .get(&heard.hash)
-                        .is_some_and(|peer| peer.last_seen >= restarted_at)
+                    let peers = hearer.runtime.peers();
+                    evidence = [
+                        peers.get(&heard.hash).map(|peer| peer.last_seen),
+                        peers.presence_at(&heard.hash),
+                        peers.route_alive_at(&heard.hash),
+                    ]
+                    .iter()
+                    .position(|at| at.is_some_and(|at| at >= restarted_at));
+                    evidence.is_some()
                 })
                 .await;
-                finished(stage);
+                finished(
+                    stages_by_evidence
+                        [evidence.expect("poll_until returns once evidence is found")],
+                );
             }
             // A request made while the card fetch runs would ride that fetch's pending
             // link, so each direction waits for its fetch to settle first.
@@ -21248,11 +21275,10 @@ mod tests {
             let tail = logs[logs.len().saturating_sub(40)..].join("\n");
             let mut pairs = Vec::new();
             for (hearer, heard, pair) in [(&a, &b, "a->b"), (&b, &a, "b->a")] {
-                let last_seen = hearer
-                    .runtime
-                    .peers()
-                    .get(&heard.hash)
-                    .map(|peer| peer.last_seen);
+                let peers = hearer.runtime.peers();
+                let last_seen = peers.get(&heard.hash).map(|peer| peer.last_seen);
+                let presence = peers.presence_at(&heard.hash);
+                let route_alive = peers.route_alive_at(&heard.hash);
                 let hash = AddressHash::new_from_hex_string(&heard.hash).unwrap();
                 let has_path = match hearer.runtime.transport_handle().await {
                     Some(transport) => Some(transport.has_path(&hash).await),
@@ -21260,6 +21286,7 @@ mod tests {
                 };
                 pairs.push(format!(
                     "{pair}: last_seen {last_seen:?} vs restarted_at {restarted_at:?}, \
+                     presence {presence:?}, route_alive {route_alive:?}, \
                      has_path {has_path:?}, link_failed {}",
                     hearer.runtime.link_failed(&heard.hash)
                 ));
