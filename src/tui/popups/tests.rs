@@ -11,9 +11,10 @@ use crate::tui::{
     ANOTHER_RUN, App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay, WAIT_FOR_REPLY,
 };
 use crossterm::event::{KeyCode, KeyModifiers};
+use kit::{BannerKind, DetailPane, DetailView};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use run::{PopupJob, RunId};
+use run::{PopupJob, RunId, result_banner};
 use std::sync::Arc;
 use std::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
@@ -192,6 +193,45 @@ fn errors(app: &App) -> Vec<String> {
             _ => None,
         })
         .collect()
+}
+
+/// Runs `line` from the MCP pop-up to `outcome` and hands back what the
+/// pop-up got, checking the transcript got no cell for it.
+fn run_to_result(line: &str, outcome: TurnOutcome) -> RunResult {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, line);
+    let cells = app.transcript.len();
+    app.end_popup_run(run, &outcome);
+    assert_eq!(app.transcript.len(), cells);
+    let [(PopupId::Mcp, output, error)] = app.popup_results.as_slice() else {
+        panic!("the pop-up got {:?}", app.popup_results);
+    };
+    RunResult {
+        output: output.clone(),
+        error: error.clone(),
+        cancelled: false,
+    }
+}
+
+/// A detail pane showing `result`'s banner, drawn at `width` by `height`.
+fn banner_screen(result: &RunResult, width: u16, height: u16) -> Vec<String> {
+    let mut pane = DetailPane::new("filesystem");
+    pane.set_banner(result_banner(result));
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal
+        .draw(|frame| {
+            frame.render_widget(
+                DetailView {
+                    pane: &mut pane,
+                    actions: None,
+                    theme: &Theme::fallback(true),
+                },
+                frame.area(),
+            );
+        })
+        .unwrap();
+    rows(&terminal)
 }
 
 #[test]
@@ -934,4 +974,119 @@ fn an_abandoned_question_gets_the_unattended_answer() {
     let answers = ask(&mut app, run, question(PromptAction::Confirm, "Proceed?"));
     app.abandon_popup_question();
     assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(false)));
+}
+
+/// A question from an action whose pop-up another covers is asked in the
+/// modal, where it shows, rather than under the pop-up on top.
+#[test]
+fn a_question_under_another_popup_is_asked_in_the_modal() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    app.apply_popup_outcome(PopupOutcome::Open {
+        id: PopupId::McpAdd,
+        filter: None,
+    });
+    assert_eq!(open_popups(&app), [PopupId::McpAdd, PopupId::Mcp]);
+    let _answers = ask(&mut app, run, question(PromptAction::Input, "Name"));
+    assert!(app.popup_question.is_none());
+    assert_eq!(app.prompts.len(), 1);
+}
+
+/// A pop-up opened over a question's pop-up hands the question to the
+/// modal, so it is never left unseen.
+#[test]
+fn a_popup_opened_over_a_question_hands_it_to_the_modal() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    let answers = ask(&mut app, run, question(PromptAction::Confirm, "Proceed?"));
+    assert!(app.popup_question.is_some());
+    app.apply_popup_outcome(PopupOutcome::Open {
+        id: PopupId::McpAdd,
+        filter: None,
+    });
+    assert!(app.popup_question.is_none());
+    assert_eq!(app.prompts.len(), 1);
+    assert!(answers.try_recv().is_err(), "the question was answered");
+}
+
+#[test]
+fn result_banner_maps_each_result() {
+    let banner = |output: &str, error: Option<&str>, cancelled: bool| {
+        result_banner(&RunResult {
+            output: output.to_string(),
+            error: error.map(str::to_string),
+            cancelled,
+        })
+        .map(|banner| (banner.kind, banner.paragraphs))
+    };
+    assert_eq!(banner("", None, false), None);
+    assert_eq!(banner("\n  \n", None, false), None);
+    assert_eq!(
+        banner("Enabled 'github'\n\nRestarted\n", None, false),
+        Some((
+            BannerKind::Ok,
+            vec!["Enabled 'github'".to_string(), "Restarted".to_string()]
+        ))
+    );
+    assert_eq!(
+        banner(
+            "Enabled 'github'",
+            Some("\x1b[31mRestart failed\x1b[0m"),
+            false
+        ),
+        Some((BannerKind::Error, vec!["Restart failed".to_string()]))
+    );
+    assert_eq!(
+        banner("", None, true),
+        Some((BannerKind::Warn, vec!["Cancelled".to_string()]))
+    );
+}
+
+/// A Stay `.info` shows its output in an ok banner in the pop-up and
+/// leaves the transcript alone.
+#[test]
+fn popup_run_ok_banner_snapshots() {
+    let result = run_to_result(
+        ".info",
+        TurnOutcome {
+            captured: "model     openai:test-model\nrole      coder\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    let banner = result_banner(&result).expect("an ok banner");
+    assert_eq!(banner.kind, BannerKind::Ok);
+    for (width, height) in [(120, 36), (80, 24)] {
+        let rows = banner_screen(&result, width, height);
+        assert!(rows[row_with(&rows, "model     openai:test-model")].starts_with('✓'));
+        row_with(&rows, "role      coder");
+        insta::assert_snapshot!(
+            format!("popup_run_ok_banner_{width}x{height}"),
+            rows.join("\n")
+        );
+    }
+}
+
+/// A Stay line that fails shows its error, as plain text, in an error
+/// banner in the pop-up and leaves the transcript alone.
+#[test]
+fn popup_run_error_banner_snapshots() {
+    let result = run_to_result(
+        ".mcp disable 'filesystem'",
+        TurnOutcome {
+            error: Some("\x1b[31mNo MCP server named 'filesystem'\x1b[0m".to_string()),
+            ..TurnOutcome::default()
+        },
+    );
+    let banner = result_banner(&result).expect("an error banner");
+    assert_eq!(banner.kind, BannerKind::Error);
+    for (width, height) in [(120, 36), (80, 24)] {
+        let rows = banner_screen(&result, width, height);
+        assert!(rows[row_with(&rows, "No MCP server named 'filesystem'")].starts_with('✗'));
+        insta::assert_snapshot!(
+            format!("popup_run_error_banner_{width}x{height}"),
+            rows.join("\n")
+        );
+    }
 }

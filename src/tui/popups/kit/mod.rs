@@ -8,3 +8,7 @@ mod dialog;
 mod form;
 mod frame;
 mod list;
+
+pub(crate) use detail::{Banner, BannerKind};
+#[cfg(test)]
+pub(crate) use detail::{DetailPane, DetailView};

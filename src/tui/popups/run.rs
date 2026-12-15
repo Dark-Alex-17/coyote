@@ -1,7 +1,8 @@
 //! The jobs a pop-up's actions run, and the questions they ask while
 //! they run.
 
-use super::PopupKey;
+use super::kit::{Banner, BannerKind};
+use super::{PopupKey, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, input_default_text};
 use crate::tui::keys::PopupPane;
@@ -75,6 +76,27 @@ impl PartialEq for PopupRun {
 }
 
 impl Eq for PopupRun {}
+
+/// The banner a pop-up shows for what its action brought back: the error
+/// if there was one, a warning if it was cancelled, else its output.
+/// An action that printed nothing shows none.
+#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
+pub(crate) fn result_banner(result: &RunResult) -> Option<Banner> {
+    let (kind, text) = if let Some(error) = &result.error {
+        (BannerKind::Error, error.as_str())
+    } else if result.cancelled {
+        (BannerKind::Warn, "Cancelled")
+    } else {
+        (BannerKind::Ok, result.output.as_str())
+    };
+    let paragraphs: Vec<String> = plain_text(text)
+        .lines()
+        .map(str::trim_end)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!paragraphs.is_empty()).then_some(Banner { kind, paragraphs })
+}
 
 /// A question a pop-up's action asked, answered over the pop-up instead
 /// of in the modal that would close it.

@@ -91,7 +91,7 @@ use modal::{PendingPrompt, PromptModal};
 use notice_center::{NoticeCenter, NoticeCenterView, NoticeList};
 use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
-use popups::run::{PopupQuestion, PopupRun, RunId};
+use popups::run::{PopupJob, PopupQuestion, PopupRun, RunId};
 use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
@@ -104,7 +104,7 @@ use ratatui_textarea::TextArea;
 pub(crate) use redirect::{CAPTURE_LIMIT, output_captured};
 use render::Renderer;
 pub(crate) use render::plain_text;
-use rewind::opens_exchange;
+use rewind::{opens_exchange, rewind_barrier};
 use roster::{RosterPopup, RosterRow, RosterSources, RosterState};
 pub use run_loop::{ensure_tty, run};
 use selection::{Pos, Region, Release, SelectionState};
@@ -1291,6 +1291,7 @@ impl App {
             self.last_popup = Some(id);
         }
         self.load_popup(id);
+        self.settle_popup_question();
     }
 
     /// The open pop-up `id`, on top or under the pop-ups it opened.
@@ -1394,6 +1395,15 @@ impl App {
                     self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
                     return None;
                 }
+                if let PopupJob::Line(line) = &job {
+                    // The line leaves no command cell, so the rewind
+                    // picker could never stop at it.
+                    debug_assert!(
+                        rewind_barrier(line, self.config.command_prefix, &self.macros, true)
+                            .is_none(),
+                        "a pop-up ran a line the rewind picker must stop at"
+                    );
+                }
                 self.popup_runs += 1;
                 let id = RunId(self.popup_runs);
                 self.popup_run = Some((id, opener));
@@ -1464,8 +1474,9 @@ impl App {
     }
 
     /// Shows the question action `run` asked over the pop-up that ran it.
-    /// The modal asks it instead when that pop-up has closed, another
-    /// question is up, or the pop-up does not ask its kind.
+    /// The modal asks it instead when that pop-up has closed or is under
+    /// another, another question is up, or the pop-up does not ask its
+    /// kind.
     fn popup_prompt(
         &mut self,
         run: RunId,
@@ -1476,7 +1487,7 @@ impl App {
             .popup_run
             .filter(|(id, _)| *id == run && self.popup_question.is_none())
             .map(|(_, opener)| opener)
-            .filter(|opener| self.popup_open(*opener));
+            .filter(|opener| self.top_popup() == Some(*opener));
         let asked = match opener {
             Some(opener) => PopupQuestion::new(req, reply).map(|question| (opener, question)),
             None => Err((req, reply)),
@@ -1487,13 +1498,14 @@ impl App {
         }
     }
 
-    /// Hands the question over a pop-up that has since closed to the
-    /// modal, so its asker still gets an answer.
+    /// Hands the question over a pop-up that has since closed, or that
+    /// another pop-up now covers, to the modal: it only shows and takes
+    /// keys over the top pop-up, and its asker waits for an answer.
     fn settle_popup_question(&mut self) {
         let orphaned = self
             .popup_question
             .as_ref()
-            .is_some_and(|(opener, _)| !self.popup_open(*opener));
+            .is_some_and(|(opener, _)| self.top_popup() != Some(*opener));
         if orphaned && let Some((_, question)) = self.popup_question.take() {
             let (req, reply) = question.into_request();
             self.enqueue_prompt(*req, reply);

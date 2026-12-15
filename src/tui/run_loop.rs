@@ -1501,6 +1501,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         Err(err) => {
                             let late = app.turn_late_output();
                             app.abandon_prompts();
+                            app.abandon_popup_question();
                             immediate.clear();
                             return Leave::Lost(err, late);
                         }
