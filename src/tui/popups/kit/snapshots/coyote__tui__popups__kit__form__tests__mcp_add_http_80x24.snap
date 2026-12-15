@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/kit/form.rs
+expression: text(&terminal)
+---
+"                                                                                "
+"  ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-10/25 ┐  "
+"  │                                                                          │  "
+"  │ Server                                                                   ┃  "
+"  │ Name *            ▸ docs search▏                                         ┃  "
+"  │                     ✗ Use only letters, digits, - and _.                 ┃  "
+"  │                                                                          ┃  "
+"  │ Transport           ‹ http ›                                             │  "
+"  │                     ←→ stdio / http / sse. Sets which fields follow.     │  "
+"  │                                                                          │  "
+"  │ Save to             ‹ workspace · .coyote/mcp.json ›                     │  "
+"  │                                                                          │  "
+"  │ Connection                                                               │  "
+"  │                                                                          │  "
+"  └ Tab next  ⇧Tab back  Ctrl+S save  Esc cancel ────────────────────────────┘  "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
