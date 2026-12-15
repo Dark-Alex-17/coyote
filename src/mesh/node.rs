@@ -28591,7 +28591,7 @@ mod tests {
 
         assert_eq!(
             load_card_refusals(&original_file).unwrap().to_vec(),
-            [original_stop.clone()],
+            std::slice::from_ref(&original_stop),
             "the fork's refusal is not written to the original's file"
         );
         assert_eq!(
