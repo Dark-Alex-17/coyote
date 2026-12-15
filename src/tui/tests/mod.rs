@@ -7833,6 +7833,34 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
     assert!(harness.draw().contains("Esc to interrupt"));
 }
 
+/// An area pop-up or the sign-in pop-up opened over a running turn takes
+/// Esc, so the status row keeps the turn but stops offering the interrupt
+/// until the pop-up closes.
+#[test]
+fn a_popup_over_a_turn_hides_esc_to_interrupt_until_it_closes() {
+    for id in [PopupId::Tools, PopupId::SignIn] {
+        let mut harness = Harness::standalone(80, 24);
+        harness.app.begin_turn("work", false);
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+        harness.app.open_popup(id, None);
+        assert!(
+            matches!(
+                (&harness.app.overlay, id),
+                (Some(Overlay::Popup(_)), PopupId::Tools)
+                    | (Some(Overlay::SignIn(_)), PopupId::SignIn)
+            ),
+            "{id:?}"
+        );
+        let frame = harness.draw();
+        assert!(frame.contains("Working . 0s"), "{id:?}: {frame}");
+        assert!(!frame.contains("Esc to interrupt"), "{id:?}: {frame}");
+        harness.app.close_popups();
+        assert!(harness.app.overlay.is_none(), "{id:?}");
+        assert!(harness.app.turn.is_some(), "{id:?}");
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+    }
+}
+
 /// `q` and Alt+Q close the tasks pop-up opened over a draft: the draft is
 /// left as it was and the next q reaches the composer.
 #[test]

@@ -411,26 +411,24 @@ fn status(harness: &Harness) -> String {
 #[test]
 fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
     let areas = [
-        PopupId::Agents,
-        PopupId::Sessions,
-        PopupId::Models,
-        PopupId::Roles,
-        PopupId::Rags,
-        PopupId::Tools,
-        PopupId::Skills,
-        PopupId::Mcp,
-        PopupId::Vault,
-        PopupId::Clients,
+        ('a', PopupId::Agents),
+        ('s', PopupId::Sessions),
+        ('o', PopupId::Models),
+        ('r', PopupId::Roles),
+        ('g', PopupId::Rags),
+        ('t', PopupId::Tools),
+        ('k', PopupId::Skills),
+        ('m', PopupId::Mcp),
+        ('v', PopupId::Vault),
+        ('c', PopupId::Clients),
     ];
-    let letters: Vec<char> = LEADER_STATUS
-        .split("  ")
-        .filter_map(|entry| match entry.split_once(' ') {
-            Some((key, _)) if key.chars().count() == 1 => key.chars().next(),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(letters.len(), areas.len(), "{LEADER_STATUS}");
-    for (letter, area) in letters.into_iter().zip(areas) {
+    for (letter, area) in areas {
+        assert!(
+            LEADER_STATUS
+                .split("  ")
+                .any(|entry| entry.starts_with(&format!("{letter} "))),
+            "{letter}: {LEADER_STATUS}"
+        );
         let mut harness = Harness::standalone(80, 24);
         harness.type_text("draft");
         assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
@@ -515,10 +513,12 @@ fn a_question_after_alt_o_takes_the_next_key() {
     let alt_o = alt(KeyCode::Char('o'));
     let mut harness = Harness::standalone(80, 24);
     harness.app.handle_key(alt_o);
-    let _asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
     assert!(!status(&harness).contains("Esc cancel"));
     harness.press(KeyCode::Char('m'));
     assert_eq!(open_popup_id(&harness), None);
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 
     let mut harness = Harness::standalone(80, 24);
     harness.app.handle_key(alt_o);
