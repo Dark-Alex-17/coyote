@@ -22062,6 +22062,42 @@ mod tests {
         relay.stop().await;
     }
 
+    /// The host changes network and no interface reconnects: every path A holds may rest
+    /// on the old network, so the path it held to B is marked suspect too.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_network_change_alone_marks_every_held_path_suspect() {
+        use crate::mesh::test_support::wait_for_peer;
+
+        install_log_collector();
+        let relay = TransportRelay::start().await;
+        let a = RelayNode::start("node-moved-a", relay.port).await;
+        let b = RelayNode::start("node-moved-b", relay.port).await;
+        wait_for_peer(&a.runtime, &b.hash).await;
+        let transport = a.runtime.transport_handle().await.unwrap();
+        let b_hash = AddressHash::new_from_hex_string(&b.hash).unwrap();
+        assert!(transport.path_interface(&b_hash).await.is_some());
+        assert!(!a.runtime.route_book().is_marked(&b.hash));
+
+        let change = UpstreamChange {
+            reconnected: Vec::new(),
+            network_changed: vec!["en0".to_string()],
+        };
+        a.runtime.after_upstream_change(&change, false);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !a.runtime.route_book().is_marked(&b.hash) {
+            assert!(
+                Instant::now() < deadline,
+                "a network change with no reconnect never marked the path to B suspect"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        assert!(a.slot.stop().await.unwrap());
+        b.runtime.shutdown().await.unwrap();
+        relay.stop().await;
+    }
+
     /// Two nodes on a fresh relay, both heard by it, connected long enough that the
     /// transport counts the relay's stop as a drop and not as a failed connect.
     #[cfg(unix)]
