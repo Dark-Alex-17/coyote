@@ -2572,7 +2572,7 @@ pub(crate) fn repl_command_names() -> impl Iterator<Item = &'static str> {
 
 /// Whether the command named exactly `name` in the help table may run under
 /// `flags`; `false` for a name the table does not list.
-#[cfg(test)]
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1150 calls it from the Roles pop-up
 pub(crate) fn command_allowed(name: &str, flags: StateFlags) -> bool {
     REPL_COMMANDS
         .iter()
