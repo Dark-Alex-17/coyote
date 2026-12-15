@@ -83,6 +83,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     ),
     (".reasoning", Timing::Deferred),
     (".authenticate", PROMPTS_USER),
+    (".mcp add", PROMPTS_USER),
     (".mcp auth", PROMPTS_USER),
     (".mcp enable", CHANGES_TOOLS),
     (".mcp disable", CHANGES_TOOLS),

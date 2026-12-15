@@ -228,7 +228,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 82]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -250,6 +250,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
         ReplCommand::new(
             ".authenticate",
             "Authenticate a client via OAuth: the current model's, or the one named",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mcp add",
+            "Add an MCP server to the MCP config",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -1177,10 +1182,10 @@ async fn dispatch_repl_line(
                     match sub {
                         "add" => {
                             let usage = crate::cli::McpAddLine::usage();
-                            if rest.is_empty() {
+                            let (words, command) = split_args_text(rest, cfg!(windows));
+                            if rest.is_empty() || words.iter().any(|w| w == "-h" || w == "--help") {
                                 println!("{}", ctx.render_hints(&usage));
                             } else {
-                                let (words, command) = split_args_text(rest, cfg!(windows));
                                 let line = match crate::cli::McpAddLine::parse_words(&words) {
                                     Ok(line) => line,
                                     Err(reason) => {
@@ -4818,6 +4823,44 @@ local_hello() {\n\
         let (reason, usage) = err.split_once('\n').unwrap();
         assert_eq!(reason, "unexpected argument '--mcp-force' found");
         assert!(usage.starts_with("Usage: .mcp add <name> "), "{usage}");
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_help_flags_show_the_usage_and_write_nothing() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            for line in [
+                ".mcp add --help",
+                ".mcp add -h",
+                ".mcp add notes --help -- python3 x.py",
+            ] {
+                repl_command(&mut ctx, line)
+                    .await
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+            }
+
+            assert!(!paths::mcp_config_file().exists());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_a_help_flag_after_the_double_dash_for_the_server() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- tool --help")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("tool"));
+            assert_eq!(server.args, Some(vec!["--help".to_string()]));
+        });
     }
 
     #[tokio::test]
@@ -10071,8 +10114,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_81_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 81);
+    fn repl_commands_has_82_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 82);
     }
 
     #[test]
