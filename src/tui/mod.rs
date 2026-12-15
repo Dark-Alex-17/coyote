@@ -91,7 +91,7 @@ use modal::{PendingPrompt, PromptModal};
 use notice_center::{NoticeCenter, NoticeCenterView, NoticeList};
 use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
-use popups::run::{PopupJob, PopupQuestion, PopupRun, RunId};
+use popups::run::{PopupJob, PopupQuestion, PopupRun, RunId, stay_blocked};
 use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
@@ -191,10 +191,6 @@ const KEYS_COMMAND: &str = "keys";
 const THREADS_COMMAND: &str = "threads";
 /// The status row of a pop-up whose data failed to load.
 const LOAD_FAILED_HINT: &str = "r retry  Esc close";
-/// Why a pop-up's action cannot start: the context is away on a turn, or
-/// on another action.
-const WAIT_FOR_REPLY: &str = "Wait for the reply to finish";
-const ANOTHER_RUN: &str = "Another action is running";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
 const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
@@ -1374,16 +1370,21 @@ impl App {
             }
             return None;
         }
-        let cx = PopupCx {
-            width: self.frame_area.map_or(0, |area| area.width),
-            turn_running: self.turn.is_some() && self.popup_run.is_none(),
-            run_in_flight: self.popup_run.is_some(),
-        };
+        let cx = self.popup_cx();
         let outcome = match self.overlay.as_mut() {
             Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.on_key(key, &cx),
             _ => return None,
         };
         self.apply_popup_outcome(outcome)
+    }
+
+    /// What the open pop-up's keys may depend on beyond its own state.
+    fn popup_cx(&self) -> PopupCx {
+        PopupCx {
+            width: self.frame_area.map_or(0, |area| area.width),
+            turn_running: self.turn.is_some() && self.popup_run.is_none(),
+            run_in_flight: self.popup_run.is_some(),
+        }
     }
 
     fn apply_popup_outcome(&mut self, outcome: PopupOutcome) -> Option<Command> {
@@ -1439,13 +1440,7 @@ impl App {
 
     /// Why a pop-up's action cannot have the context now, if it cannot.
     fn popup_run_refusal(&self) -> Option<&'static str> {
-        if self.popup_run.is_some() {
-            Some(ANOTHER_RUN)
-        } else if self.turn.is_some() {
-            Some(WAIT_FOR_REPLY)
-        } else {
-            None
-        }
+        stay_blocked(&self.popup_cx())
     }
 
     /// Hands an action's output and error to pop-up `id`, if it is open.
@@ -1462,14 +1457,17 @@ impl App {
     }
 
     /// The loop had no context to run action `run` on: it went to a turn
-    /// or to the exit after the action was asked for.
+    /// or to the exit after the action was asked for. Only a turn has a
+    /// reason to wait for.
     pub(crate) fn popup_run_not_started(&mut self, run: RunId) {
         let Some((id, opener)) = self.popup_run else {
             return;
         };
         if id == run {
             self.popup_run = None;
-            self.hand_popup_result(opener, String::new(), Some(WAIT_FOR_REPLY.to_string()));
+            if let Some(reason) = self.popup_run_refusal() {
+                self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+            }
         }
     }
 

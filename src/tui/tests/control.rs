@@ -8,7 +8,7 @@ use crate::tui::control::{
 };
 use crate::tui::mesh_host::MeshHost;
 use crate::tui::popups::RunResult;
-use crate::tui::popups::run::{PopupJob, PopupRun, RunId, TypedJob, result_banner};
+use crate::tui::popups::run::{BannerKind, PopupJob, PopupRun, RunId, TypedJob, result_banner};
 use crate::tui::rewind::rewind_barrier;
 use crate::tui::run_loop::{EXIT_TEARDOWN_WAIT, Join, join_unattended};
 use crate::tui::sink::PopupPrompter;
@@ -1241,9 +1241,7 @@ fn a_popup_info_line_runs_and_its_info_shows_as_an_ok_banner() {
             cancelled: false,
         };
         let banner = result_banner(&result).expect("the info output shows a banner");
-        // The kit module is private to the pop-ups, so its kind is named
-        // through `Debug` here.
-        assert_eq!(format!("{:?}", banner.kind), "Ok");
+        assert_eq!(banner.kind, BannerKind::Ok);
         assert!(
             banner.paragraphs.iter().any(|line| is_model_line(line)),
             "{:?}",

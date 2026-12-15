@@ -574,12 +574,13 @@ impl App {
         }
         let output = render::plain_text(&outcome.captured).trim_end().to_string();
         let error = outcome.error.as_deref().map(render::plain_text);
-        let opener = self
-            .popup_run
-            .take()
-            .filter(|(id, _)| *id == run)
-            .map(|(_, opener)| opener)
-            .filter(|opener| self.popup_open(*opener));
+        let opener = match self.popup_run {
+            Some((id, opener)) if id == run => {
+                self.popup_run = None;
+                Some(opener).filter(|opener| self.popup_open(*opener))
+            }
+            _ => None,
+        };
         match opener {
             Some(opener) => {
                 self.hand_popup_result(opener, output, error);

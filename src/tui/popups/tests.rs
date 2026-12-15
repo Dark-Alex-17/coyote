@@ -7,14 +7,12 @@ use crate::tui::control::{ControlRequest, TurnOutcome, catch_popup_load, spawn_c
 use crate::tui::events::{Clock, ManualClock};
 use crate::tui::rewind::rewind_barrier;
 use crate::tui::sink::UiMsg;
-use crate::tui::{
-    ANOTHER_RUN, App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay, WAIT_FOR_REPLY,
-};
+use crate::tui::{App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay};
 use crossterm::event::{KeyCode, KeyModifiers};
-use kit::{BannerKind, DetailPane, DetailView};
+use kit::{Action, ActionList, ActionListView, BannerKind, DetailPane, DetailView};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use run::{PopupJob, RunId, result_banner};
+use run::{ANOTHER_RUN, PopupJob, RunId, WAIT_FOR_REPLY, result_banner, stay_blocked};
 use std::sync::Arc;
 use std::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
@@ -232,6 +230,53 @@ fn banner_screen(result: &RunResult, width: u16, height: u16) -> Vec<String> {
         })
         .unwrap();
     rows(&terminal)
+}
+
+/// A pop-up's actions with `cx` as App hands it: a Stay action that
+/// runs on the context, and a key the pop-up handles itself.
+fn stay_actions(cx: &PopupCx) -> ActionList {
+    ActionList::new(vec![
+        Action {
+            command: Some(".info".to_string()),
+            disabled: stay_blocked(cx).map(str::to_string),
+            ..Action::new("i", "show info")
+        },
+        Action::new("Esc", "close"),
+    ])
+}
+
+/// The Stay action is drawn faded with `reason` and its key fires
+/// nothing; the snapshots are named after `name`.
+fn assert_stay_disabled(cx: &PopupCx, reason: &str, name: &str) {
+    let actions = stay_actions(cx);
+    assert_eq!(actions.fire(PopupKey::Act('i')), None);
+    let theme = Theme::fallback(true);
+    for (width, height) in [(120, 36), (80, 24)] {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                frame.render_widget(
+                    ActionListView {
+                        actions: &actions,
+                        theme: &theme,
+                    },
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let rows = rows(&terminal);
+        let y = row_with(&rows, &format!("show info: {reason}"));
+        let buffer = terminal.backend().buffer();
+        let faded = theme.faded.add_modifier;
+        assert!(!faded.is_empty());
+        let y = u16::try_from(y).unwrap();
+        assert!(buffer[(0, y)].modifier.contains(faded));
+        assert!(buffer[(9, y)].modifier.contains(faded));
+        insta::assert_snapshot!(
+            format!("popup_stay_disabled_{name}_{width}x{height}"),
+            rows.join("\n")
+        );
+    }
 }
 
 #[test]
@@ -810,8 +855,8 @@ fn another_action_waits_for_the_running_one() {
     ));
 }
 
-/// A run the loop had no context for is refused like one asked for
-/// during a reply, and frees the pop-up for the next.
+/// A run the loop had no context for because a reply took it is refused
+/// like one asked for during a reply, and frees the pop-up for the next.
 #[test]
 fn a_run_the_loop_could_not_start_waits_for_the_reply() {
     let mut app = app();
@@ -819,9 +864,63 @@ fn a_run_the_loop_could_not_start_waits_for_the_reply() {
     let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
         panic!("the action did not run");
     };
+    app.begin_turn("explain", false);
     app.popup_run_not_started(run.id);
     assert_eq!(app.popup_results, [result("", Some(WAIT_FOR_REPLY))]);
     assert!(app.popup_run.is_none());
+}
+
+/// A run the loop had no context for because the exit took it frees the
+/// pop-up without telling it to wait.
+#[test]
+fn a_run_the_exit_took_the_context_from_hands_no_reason() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
+        panic!("the action did not run");
+    };
+    app.popup_run_not_started(run.id);
+    assert!(app.popup_results.is_empty());
+    assert!(app.popup_run.is_none());
+}
+
+/// While a reply runs, the context App hands the pop-up disables its
+/// Stay actions with the reason.
+#[test]
+fn popup_stay_disabled_during_a_turn_snapshots() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    let cx = app.popup_cx();
+    assert_eq!(stay_blocked(&cx), Some(WAIT_FOR_REPLY));
+    assert_stay_disabled(&cx, WAIT_FOR_REPLY, "turn");
+}
+
+/// While another action runs, the context App hands the pop-up disables
+/// its Stay actions with the reason.
+#[test]
+fn popup_stay_disabled_during_a_run_snapshots() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    start_run(&mut app, ".info");
+    let cx = app.popup_cx();
+    assert_eq!(stay_blocked(&cx), Some(ANOTHER_RUN));
+    assert_stay_disabled(&cx, ANOTHER_RUN, "run");
+}
+
+/// Between turns with nothing running, a Stay action fires.
+#[test]
+fn an_idle_popup_leaves_stay_actions_enabled() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let cx = app.popup_cx();
+    assert_eq!(stay_blocked(&cx), None);
+    assert_eq!(
+        stay_actions(&cx)
+            .fire(PopupKey::Act('i'))
+            .and_then(|action| action.command.as_deref()),
+        Some(".info")
+    );
 }
 
 /// With the pop-up that ran it closed, an action's output and error land

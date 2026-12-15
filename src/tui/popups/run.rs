@@ -1,8 +1,10 @@
 //! The jobs a pop-up's actions run, and the questions they ask while
 //! they run.
 
-use super::kit::{Banner, BannerKind};
-use super::{PopupKey, RunResult};
+pub(crate) use super::kit::BannerKind;
+
+use super::kit::Banner;
+use super::{PopupCx, PopupKey, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, input_default_text};
 use crate::tui::keys::PopupPane;
@@ -26,6 +28,10 @@ const QUESTION_WIDTH: u16 = 64;
 const QUESTION_CHROME: u16 = 4;
 const TEXT_HINT: &str = " Enter answer  Esc cancel ";
 const CHOICE_HINT: &str = " Up/Down choose  Enter answer  Esc cancel ";
+/// Why a pop-up's action cannot start: the context is away on a turn, or
+/// on another action.
+pub(crate) const WAIT_FOR_REPLY: &str = "Wait for the reply to finish";
+pub(crate) const ANOTHER_RUN: &str = "Another action is running";
 
 /// An action built in an area's file; its `Ok` text becomes the pop-up's
 /// ok banner.
@@ -96,6 +102,18 @@ pub(crate) fn result_banner(result: &RunResult) -> Option<Banner> {
         .map(str::to_string)
         .collect();
     (!paragraphs.is_empty()).then_some(Banner { kind, paragraphs })
+}
+
+/// Why an action that runs on the context cannot start now, if it
+/// cannot; a pop-up shows it as the reason the action is disabled.
+pub(crate) fn stay_blocked(cx: &PopupCx) -> Option<&'static str> {
+    if cx.run_in_flight {
+        Some(ANOTHER_RUN)
+    } else if cx.turn_running {
+        Some(WAIT_FOR_REPLY)
+    } else {
+        None
+    }
 }
 
 /// A question a pop-up's action asked, answered over the pop-up instead
