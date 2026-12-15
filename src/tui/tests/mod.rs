@@ -152,6 +152,13 @@ impl Harness {
         Self::new(width, height, plain_config(), footer)
     }
 
+    /// A standalone harness with the control context a pop-up loads from.
+    fn with_control(width: u16, height: u16) -> Self {
+        let mut harness = Self::standalone(width, height);
+        harness.app.control = Some(Arc::new(chat_ctx()));
+        harness
+    }
+
     fn for_ctx(ctx: &RequestContext) -> Self {
         Self::new(
             80,
@@ -7839,7 +7846,7 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
 #[test]
 fn a_popup_over_a_turn_hides_esc_to_interrupt_until_it_closes() {
     for id in [PopupId::Tools, PopupId::SignIn] {
-        let mut harness = Harness::standalone(80, 24);
+        let mut harness = Harness::with_control(80, 24);
         harness.app.begin_turn("work", false);
         assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
         harness.app.open_popup(id, None);

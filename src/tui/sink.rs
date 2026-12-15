@@ -4,6 +4,7 @@
 //! the asking thread on a std channel until the modal answers.
 
 use super::pager::ChildEntry;
+use super::popups::{PopupData, PopupDetail, PopupId};
 use super::run_now::CommandOutput;
 use crate::client::SseEvent;
 use crate::config::AppConfig;
@@ -160,6 +161,20 @@ pub(crate) enum UiMsg {
         /// Which read this is; only the newest one asked for is shown.
         generation: u64,
         result: Result<Vec<super::pager::ChildEntry>, String>,
+    },
+    /// What loading pop-up `id`'s data gave.
+    PopupLoaded {
+        id: PopupId,
+        /// Which load this is; only the newest one asked for is shown.
+        generation: u64,
+        result: Result<PopupData, String>,
+    },
+    /// What loading the detail of the row with `key` in pop-up `id` gave.
+    PopupDetailLoaded {
+        id: PopupId,
+        key: String,
+        generation: u64,
+        result: Result<PopupDetail, String>,
     },
     /// What cancelling a task from the roster gave: the cancel tool's own
     /// result, or the error that kept it from running.

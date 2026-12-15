@@ -1,6 +1,7 @@
 use super::cells::{Cell, LineCache, ToolStatus};
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
+use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
 use super::roster::{RosterRow, RosterSources};
@@ -219,6 +220,34 @@ pub(super) enum ControlRequest {
         file: PathBuf,
         generation: u64,
     },
+    LoadPopup {
+        id: PopupId,
+        generation: u64,
+    },
+    LoadDetail {
+        id: PopupId,
+        key: String,
+        generation: u64,
+    },
+}
+
+/// The generation of the newest load asked for each pop-up. A pop-up
+/// opened over another keeps its opener's load current, so a load is
+/// stale only once a newer one was asked for the same pop-up.
+#[derive(Debug, Default)]
+pub(super) struct PopupLoads(Vec<(PopupId, u64)>);
+
+impl PopupLoads {
+    fn stamp(&mut self, id: PopupId, generation: u64) {
+        match self.0.iter_mut().find(|(loaded, _)| *loaded == id) {
+            Some(entry) => entry.1 = generation,
+            None => self.0.push((id, generation)),
+        }
+    }
+
+    fn is_newest(&self, id: PopupId, generation: u64) -> bool {
+        self.0.contains(&(id, generation))
+    }
 }
 
 /// The fork of the control context a roster cancel runs on: it carries
@@ -295,6 +324,35 @@ pub(super) fn spawn_control_request(
                 let result = catch_child_load(|| pager::load_child(&file, &control));
                 let _ = tx.send(UiMsg::ChildLoaded {
                     session_id,
+                    generation,
+                    result,
+                });
+            });
+        }
+        ControlRequest::LoadPopup { id, generation } => {
+            tasks.spawn(async move {
+                let result = popups::load(id, &control)
+                    .await
+                    .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(UiMsg::PopupLoaded {
+                    id,
+                    generation,
+                    result,
+                });
+            });
+        }
+        ControlRequest::LoadDetail {
+            id,
+            key,
+            generation,
+        } => {
+            tasks.spawn(async move {
+                let result = popups::load_detail(id, &control, &key)
+                    .await
+                    .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(UiMsg::PopupDetailLoaded {
+                    id,
+                    key,
                     generation,
                     result,
                 });
@@ -674,6 +732,101 @@ impl App {
             file,
             generation,
         });
+    }
+
+    /// Asks for the data of pop-up `id`; of the loads asked for one
+    /// pop-up, only the newest is handed to it.
+    pub(super) fn load_popup(&mut self, id: PopupId) {
+        self.popup_loads += 1;
+        let generation = self.popup_loads;
+        self.popup_data_loads.stamp(id, generation);
+        self.control_requests
+            .push(ControlRequest::LoadPopup { id, generation });
+    }
+
+    /// Asks for the detail of the row with `key` in the pop-up on top.
+    pub(super) fn load_popup_detail(&mut self, key: String) {
+        if self.control.is_none() {
+            return;
+        }
+        let id = match &self.overlay {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.id(),
+            _ => return,
+        };
+        self.popup_loads += 1;
+        let generation = self.popup_loads;
+        self.popup_detail_loads.stamp(id, generation);
+        self.control_requests.push(ControlRequest::LoadDetail {
+            id,
+            key,
+            generation,
+        });
+    }
+
+    /// Hands loaded data to pop-up `id` when it is still open and the
+    /// load is the newest asked for it; anything else is dropped.
+    pub(super) fn popup_loaded(
+        &mut self,
+        id: PopupId,
+        generation: u64,
+        result: Result<PopupData, String>,
+    ) {
+        if let Err(err) = &result {
+            warn!("Failed to load the {id:?} pop-up: {err}");
+        }
+        if !self.popup_data_loads.is_newest(id, generation) {
+            return;
+        }
+        let Some(popup) = self.open_popup_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(data) => {
+                popup.set_data(data);
+                #[cfg(test)]
+                self.popup_deliveries.push((id, generation));
+            }
+            Err(err) => self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                format!("Cannot load the pop-up: {err}"),
+            ),
+        }
+    }
+
+    /// Hands a row's loaded detail to pop-up `id` on the terms
+    /// `popup_loaded` hands it data.
+    pub(super) fn popup_detail_loaded(
+        &mut self,
+        id: PopupId,
+        key: &str,
+        generation: u64,
+        result: Result<PopupDetail, String>,
+    ) {
+        if let Err(err) = &result {
+            warn!("Failed to load the detail of {key:?} in the {id:?} pop-up: {err}");
+        }
+        if !self.popup_detail_loads.is_newest(id, generation) {
+            return;
+        }
+        let Some(popup) = self.open_popup_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(detail) => {
+                popup.set_detail(key, detail);
+                #[cfg(test)]
+                self.popup_deliveries.push((id, generation));
+            }
+            Err(err) => self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                format!(
+                    "Cannot load the details of '{}': {err}",
+                    render::plain_text(key)
+                ),
+            ),
+        }
     }
 
     /// Every thread of the session as a tree, from the child-session

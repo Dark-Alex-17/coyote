@@ -1,12 +1,16 @@
 use super::*;
-use crate::config::AppConfig;
+use crate::config::{AppConfig, AppState, WorkingMode};
 use crate::prompt::PromptMemory;
+use crate::tui::cells::Cell;
+use crate::tui::control::{ControlRequest, spawn_control_request};
 use crate::tui::events::{Clock, ManualClock};
+use crate::tui::sink::UiMsg;
 use crate::tui::{App, Command, FooterInfo, Overlay};
 use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use std::sync::Arc;
+use tokio::sync::mpsc::unbounded_channel;
 
 const AREAS: [PopupId; 10] = [
     PopupId::Mcp,
@@ -34,6 +38,10 @@ fn app() -> App {
     let clock = Arc::new(ManualClock::new()) as Arc<dyn Clock>;
     let mut app = App::new(clock, config, Arc::new(PromptMemory::default()), footer).unwrap();
     app.set_no_color(true);
+    app.control = Some(Arc::new(RequestContext::new(
+        Arc::new(AppState::test_default()),
+        WorkingMode::Repl,
+    )));
     app
 }
 
@@ -77,6 +85,45 @@ fn row_with(rows: &[String], text: &str) -> usize {
     rows.iter()
         .position(|row| row.contains(text))
         .unwrap_or_else(|| panic!("no row shows {text:?}:\n{}", rows.join("\n")))
+}
+
+fn notices(app: &App) -> Vec<String> {
+    app.transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Notice { text, .. } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Runs `request` the way the loop does and hands back what it reports.
+fn run_request(app: &mut App, request: ControlRequest) -> UiMsg {
+    let control = app.control.clone().expect("a control context");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (tx, mut rx) = unbounded_channel();
+        spawn_control_request(request, control, tx, &mut app.control_tasks);
+        rx.recv().await.expect("the load reports back")
+    })
+}
+
+fn mcp_loaded(generation: u64, result: Result<(), &str>) -> UiMsg {
+    UiMsg::PopupLoaded {
+        id: PopupId::Mcp,
+        generation,
+        result: result
+            .map(|()| PopupData::Mcp(mcp::Data::default()))
+            .map_err(str::to_string),
+    }
+}
+
+fn load(id: PopupId, generation: u64) -> ControlRequest {
+    ControlRequest::LoadPopup { id, generation }
 }
 
 #[test]
@@ -207,4 +254,199 @@ fn the_popup_covers_only_the_transcript() {
         "{}",
         rows.join("\n")
     );
+}
+
+/// The pop-up draws "Loading..." while its load runs on the control
+/// context, and the data the load reports is handed to it.
+#[test]
+fn an_opened_popup_shows_loading_until_its_data_is_handed_over() {
+    let _forced = force_open_on_bare_command(PopupId::Mcp);
+    let mut app = app();
+    assert_eq!(send(&mut app, ".mcp"), None);
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    row_with(&rows(&terminal), LOADING);
+    let mut requests = app.take_control_requests();
+    assert_eq!(requests, [load(PopupId::Mcp, 1)]);
+
+    let msg = run_request(&mut app, requests.remove(0));
+    assert!(
+        matches!(
+            msg,
+            UiMsg::PopupLoaded {
+                id: PopupId::Mcp,
+                generation: 1,
+                result: Ok(PopupData::Mcp(_)),
+            }
+        ),
+        "{msg:?}"
+    );
+    assert!(app.popup_deliveries.is_empty());
+    app.handle_msg(msg);
+    assert_eq!(app.popup_deliveries, [(PopupId::Mcp, 1)]);
+}
+
+/// Of two loads for one pop-up only the newer is handed over, whichever
+/// lands last; a stale failure is dropped as quietly as stale data.
+#[test]
+fn a_stale_load_that_lands_last_is_dropped() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.open_popup(PopupId::Mcp, None);
+    assert_eq!(
+        app.take_control_requests(),
+        [load(PopupId::Mcp, 1), load(PopupId::Mcp, 2)]
+    );
+    app.handle_msg(mcp_loaded(2, Ok(())));
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    app.handle_msg(mcp_loaded(1, Err("too slow")));
+    assert_eq!(app.popup_deliveries, [(PopupId::Mcp, 2)]);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+}
+
+/// A sub-pop-up's load does not make its opener's stale, and data for a
+/// pop-up no longer open is dropped.
+#[test]
+fn loads_are_kept_per_popup_and_dropped_once_it_closes() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.open_popup(PopupId::McpAdd, None);
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::McpAdd,
+        generation: 2,
+        result: Ok(PopupData::McpAdd(mcp_add::Data::default())),
+    });
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    assert_eq!(
+        app.popup_deliveries,
+        [(PopupId::McpAdd, 2), (PopupId::Mcp, 1)]
+    );
+
+    app.open_popup(PopupId::Tools, None);
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    assert_eq!(app.popup_deliveries.len(), 2);
+}
+
+#[test]
+fn a_failed_load_says_why() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.handle_msg(mcp_loaded(1, Err("no config")));
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    assert_eq!(notices(&app), ["Cannot load the pop-up: no config"]);
+}
+
+/// Once the exit has begun there is no context to load from, so no
+/// opening path opens a pop-up and each says why.
+#[test]
+fn with_no_control_context_opening_is_refused() {
+    let _forced = force_open_on_bare_command(PopupId::Mcp);
+    let mut app = app();
+    app.control = None;
+    assert_eq!(send(&mut app, ".mcp"), None);
+    press(&mut app, KeyCode::Char('o'), KeyModifiers::ALT);
+    press(&mut app, KeyCode::Char('t'), KeyModifiers::NONE);
+    assert!(app.overlay.is_none());
+    assert!(app.take_control_requests().is_empty());
+    let refusal = "Pop-ups cannot open while the session is ending";
+    assert!(
+        notices(&app).iter().all(|notice| notice == refusal) && !notices(&app).is_empty(),
+        "{:?}",
+        notices(&app)
+    );
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    terminal.draw(|frame| app.render(frame)).unwrap();
+    row_with(&rows(&terminal), refusal);
+}
+
+/// `Open` replaces an area with another; a sub-pop-up opens over its
+/// opener, and closing it gives the opener back.
+#[test]
+fn an_open_outcome_replaces_and_a_sub_popup_pops_back() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.apply_popup_outcome(PopupOutcome::Open {
+        id: PopupId::Vault,
+        filter: None,
+    });
+    assert_eq!(open_popups(&app), [PopupId::Vault]);
+    assert!(app.overlay_stack.is_empty());
+    for sub in [
+        PopupId::SignIn,
+        PopupId::McpAdd,
+        PopupId::ClientAdd,
+        PopupId::AgentVars,
+    ] {
+        app.apply_popup_outcome(PopupOutcome::Open {
+            id: sub,
+            filter: None,
+        });
+        assert_eq!(open_popups(&app), [sub, PopupId::Vault]);
+        app.apply_popup_outcome(PopupOutcome::Close);
+        assert_eq!(open_popups(&app), [PopupId::Vault], "{sub:?}");
+    }
+    app.apply_popup_outcome(PopupOutcome::Close);
+    assert!(app.overlay.is_none());
+}
+
+/// A row's detail is loaded for the pop-up on top, and only the detail
+/// asked for last is handed over.
+#[test]
+fn a_load_detail_outcome_loads_the_detail_of_that_row() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.apply_popup_outcome(PopupOutcome::LoadDetail("github".to_string()));
+    app.apply_popup_outcome(PopupOutcome::LoadDetail("jira".to_string()));
+    let mut requests = app.take_control_requests();
+    assert_eq!(
+        requests,
+        [
+            ControlRequest::LoadDetail {
+                id: PopupId::Mcp,
+                key: "github".to_string(),
+                generation: 2,
+            },
+            ControlRequest::LoadDetail {
+                id: PopupId::Mcp,
+                key: "jira".to_string(),
+                generation: 3,
+            },
+        ]
+    );
+    let jira = run_request(&mut app, requests.remove(1));
+    let github = run_request(&mut app, requests.remove(0));
+    assert!(
+        matches!(&jira, UiMsg::PopupDetailLoaded { key, result: Ok(PopupDetail::Mcp(_)), .. } if key == "jira"),
+        "{jira:?}"
+    );
+    app.handle_msg(jira);
+    app.handle_msg(github);
+    assert_eq!(app.popup_deliveries, [(PopupId::Mcp, 3)]);
+
+    app.apply_popup_outcome(PopupOutcome::LoadDetail("jira".to_string()));
+    app.handle_msg(UiMsg::PopupDetailLoaded {
+        id: PopupId::Mcp,
+        key: "jira".to_string(),
+        generation: 4,
+        result: Err("server down".to_string()),
+    });
+    assert_eq!(
+        notices(&app),
+        ["Cannot load the details of 'jira': server down"]
+    );
+}
+
+/// `ToComposer` closes every pop-up and leaves the line in the composer
+/// to edit.
+#[test]
+fn a_to_composer_outcome_closes_the_popups_and_fills_the_composer() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.open_popup(PopupId::McpAdd, None);
+    let command = app.apply_popup_outcome(PopupOutcome::ToComposer(".mcp enable 'x'".to_string()));
+    assert_eq!(command, None);
+    assert!(app.overlay.is_none());
+    assert!(app.overlay_stack.is_empty());
+    assert_eq!(app.composer_text(), ".mcp enable 'x'");
 }
