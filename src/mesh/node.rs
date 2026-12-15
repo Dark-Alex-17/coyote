@@ -14191,6 +14191,15 @@ mod tests {
         }
     }
 
+    /// `wait_until` with no deadline of its own, for waits that an outer `timeout`
+    /// ends so the caller can report what it saw.
+    #[cfg(unix)]
+    async fn poll_until(mut condition: impl FnMut() -> bool) {
+        while !condition() {
+            sleep(POLL).await;
+        }
+    }
+
     fn assert_logged(debugs: &[String], needle: &str) {
         assert!(
             debugs.iter().any(|message| message.contains(needle)),
@@ -20917,9 +20926,35 @@ mod tests {
         .await;
     }
 
-    /// How soon after a relay restart two nodes on it must reach each other again.
+    /// How long the transport relay waits before it retries an announce it rebroadcasts.
+    /// Private to `src/transport/announce_table.rs` in coyote-rns-transport 0.18.5.
     #[cfg(unix)]
-    const RELAY_RESTART_REACH: Duration = Duration::from_secs(20);
+    const PATHFINDER_RETRY_GRACE: Duration = Duration::from_secs(5);
+    /// The most random delay the transport relay adds to that wait, from the same file.
+    #[cfg(unix)]
+    const PATHFINDER_RETRY_WINDOW: Duration = Duration::from_millis(500);
+
+    /// How soon after a restarted relay listens again two nodes on it must reach each
+    /// other: two reconnect waits of the private relay's client (the redial refused while
+    /// the relay was down, then the one that connects), the relay's retry of the announces
+    /// it rebroadcasts, and one link timeout for the background card fetch that trusting
+    /// the peer starts. 5 + 5 + 5 + 0.5 + 10 = 25.5 s. Once the card fetch has settled,
+    /// the resolves and status requests run over a fresh link and take well under a second
+    /// each, so they sit inside the budget's slack.
+    #[cfg(unix)]
+    const RELAY_RESTART_REACH: Duration = TcpClient::DEFAULT_RECONNECT_WAIT
+        .saturating_mul(2)
+        .saturating_add(PATHFINDER_RETRY_GRACE)
+        .saturating_add(PATHFINDER_RETRY_WINDOW)
+        .saturating_add(DEFAULT_LINK_TIMEOUT);
+
+    // Waits that start inside the timed block keep their own asserts only when those
+    // cannot fire before `RELAY_RESTART_REACH` ends the block with its report.
+    #[cfg(unix)]
+    const _: () = assert!(
+        crate::mesh::test_support::PEER_FILING_TIMEOUT.as_millis()
+            > RELAY_RESTART_REACH.as_millis()
+    );
 
     /// Two nodes that trust each other on one relay, which restarts seconds after they
     /// joined, inside the floor of their start announces. The restarted relay holds no
@@ -20969,13 +21004,35 @@ mod tests {
         relay.stop().await;
         let restarted_at = SystemTime::now();
         let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
+        let listening_at = Instant::now();
+        let mut stages: Vec<(&'static str, Duration)> = Vec::new();
         let reached = timeout(RELAY_RESTART_REACH, async {
-            TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
-            let line = format!("{label} reconnected; announced");
-            wait_for_mesh_line(&a.notifier, &line).await;
-            wait_for_mesh_line(&b.notifier, &line).await;
-            for (hearer, heard) in [(&a, &b), (&b, &a)] {
-                wait_until("each node to hear the other's greeting", || {
+            let mut finished = |stage| stages.push((stage, listening_at.elapsed()));
+            let mut unheard = [&a.hash, &b.hash]
+                .map(|hash| AddressHash::new_from_hex_string(hash).unwrap())
+                .to_vec();
+            while !unheard.is_empty() {
+                match announces.recv().await {
+                    Ok(event) => {
+                        let heard = event.destination.lock().await.desc.address_hash;
+                        unheard.retain(|hash| *hash != heard);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                }
+            }
+            finished("relay heard both");
+            let line =
+                Notification::new(Source::Mesh, format!("{label} reconnected; announced")).render();
+            poll_until(|| a.notifier.0.lock().contains(&line)).await;
+            finished("a reconnected; announced");
+            poll_until(|| b.notifier.0.lock().contains(&line)).await;
+            finished("b reconnected; announced");
+            for (hearer, heard, stage) in [
+                (&a, &b, "a heard b's greeting"),
+                (&b, &a, "b heard a's greeting"),
+            ] {
+                poll_until(|| {
                     hearer
                         .runtime
                         .peers()
@@ -20983,27 +21040,81 @@ mod tests {
                         .is_some_and(|peer| peer.last_seen >= restarted_at)
                 })
                 .await;
+                finished(stage);
             }
-            for (asker, answerer) in [(&a, &b), (&b, &a)] {
-                let desc = asker
-                    .runtime
-                    .resolve_destination(&answerer.hash)
-                    .await
-                    .expect("the answerer's destination resolves from its greeting");
-                asker
-                    .runtime
-                    .request_status(Route::unasked(desc))
-                    .await
-                    .unwrap_or_else(|err| {
-                        panic!("the status request through the restarted relay failed: {err:?}")
-                    });
+            // A request made while the card fetch runs would ride that fetch's pending
+            // link, so each direction waits for its fetch to settle first.
+            for (asker, answerer, pair, settled, resolved, answered) in [
+                (
+                    &a,
+                    &b,
+                    "a->b",
+                    "card fetch settled a->b",
+                    "resolved a->b",
+                    "request_status a->b",
+                ),
+                (
+                    &b,
+                    &a,
+                    "b->a",
+                    "card fetch settled b->a",
+                    "resolved b->a",
+                    "request_status b->a",
+                ),
+            ] {
+                wait_for_peer(&asker.runtime, &answerer.hash).await;
+                finished(settled);
+                let Some(desc) = asker.runtime.resolve_destination(&answerer.hash).await else {
+                    return Err(format!("resolve {pair} failed: no destination known"));
+                };
+                finished(resolved);
+                if let Err(err) = asker.runtime.request_status(Route::unasked(desc)).await {
+                    return Err(format!("request_status {pair} failed: {err:?}"));
+                }
+                finished(answered);
             }
+            Ok(())
         })
         .await;
-        assert!(
-            reached.is_ok(),
-            "the nodes did not reach each other within {RELAY_RESTART_REACH:?} of the relay restart"
-        );
+        let cause = match reached {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(format!("timed out after {RELAY_RESTART_REACH:?}")),
+        };
+        if let Some(cause) = cause {
+            let last = stages.last().map_or("none", |(stage, _)| *stage);
+            let logs = debug_snapshot();
+            let tail = logs[logs.len().saturating_sub(40)..].join("\n");
+            let mut pairs = Vec::new();
+            for (hearer, heard, pair) in [(&a, &b, "a->b"), (&b, &a, "b->a")] {
+                let last_seen = hearer
+                    .runtime
+                    .peers()
+                    .get(&heard.hash)
+                    .map(|peer| peer.last_seen);
+                let hash = AddressHash::new_from_hex_string(&heard.hash).unwrap();
+                let has_path = match hearer.runtime.transport_handle().await {
+                    Some(transport) => Some(transport.has_path(&hash).await),
+                    None => None,
+                };
+                pairs.push(format!(
+                    "{pair}: last_seen {last_seen:?} vs restarted_at {restarted_at:?}, \
+                     has_path {has_path:?}, link_failed {}",
+                    hearer.runtime.link_failed(&heard.hash)
+                ));
+            }
+            panic!(
+                "the nodes did not reach each other after the restarted relay listened\n\
+                 cause: {cause}\nlast stage reached: {last}\nstages: {stages:?}\n\
+                 a's interfaces: {:?}\nb's interfaces: {:?}\n\
+                 card fetch running a->b: {}, b->a: {}\n{}\nlast debug lines:\n{tail}",
+                states_of(&a.runtime),
+                states_of(&b.runtime),
+                a.runtime.card_cadence().fetch_running(&b.hash),
+                b.runtime.card_cadence().fetch_running(&a.hash),
+                pairs.join("\n"),
+            );
+        }
         assert!(
             !a.runtime.link_failed(&b.hash) && !b.runtime.link_failed(&a.hash),
             "neither peer is marked as having no route"

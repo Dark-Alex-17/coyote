@@ -793,7 +793,7 @@ pub(crate) mod test_support {
 
     /// How long two nodes on a `TransportRelay` get to file each other.
     #[cfg(unix)]
-    const PEER_FILING_TIMEOUT: Duration = Duration::from_secs(30);
+    pub(crate) const PEER_FILING_TIMEOUT: Duration = Duration::from_secs(30);
     /// How often the asker re-requests the answerer's path while waiting to file it.
     #[cfg(unix)]
     const PATH_REQUEST_INTERVAL: Duration = Duration::from_secs(5);
