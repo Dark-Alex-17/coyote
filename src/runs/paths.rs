@@ -111,6 +111,20 @@ impl RunsPaths {
         Ok(socket)
     }
 
+    /// `check_socket_path` for a client about to start a daemon: a fallback
+    /// dir that does not exist yet passes, since the daemon creates it.
+    #[cfg(unix)]
+    pub(crate) fn check_socket_path_before_start(&self) -> Result<()> {
+        let socket = self.socket_path();
+        let fallback_missing = self.fallback_dir(&socket).is_some_and(|dir| {
+            matches!(std::fs::symlink_metadata(dir), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        });
+        if fallback_missing {
+            return check_socket_length(&socket);
+        }
+        self.check_socket_path().map(drop)
+    }
+
     /// `check_socket_path` for a daemon about to listen, which first
     /// creates the fallback dir when it is missing.
     #[cfg(unix)]

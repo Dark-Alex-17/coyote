@@ -179,7 +179,12 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    if runs::cli::handle(&cli).await? {
+    if let Some(code) = runs::cli::handle(&cli).await? {
+        if code != 0 {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            process::exit(code);
+        }
         return Ok(());
     }
 

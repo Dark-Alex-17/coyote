@@ -5,3 +5,858 @@ mod control;
 mod groups;
 mod list;
 mod log;
+
+use super::engine::{AddSpec, Engine};
+use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
+use super::paths::RunsPaths;
+use super::records;
+use super::submit::{SubmitRequest, capture_env};
+use crate::cli::Cli;
+use crate::config::Config;
+use anyhow::{Context, Result};
+use nu_ansi_term::{Color, Style};
+use serde::Serialize;
+use std::collections::HashMap;
+use unicode_width::UnicodeWidthStr;
+
+const GROUP_HEADER: [&str; 6] = [
+    "GROUP", "STATUS", "PARALLEL", "RUNNING", "QUEUED", "FINISHED",
+];
+const STATUS_COLUMN: usize = 1;
+const COLUMN_GAP: &str = "  ";
+/// The parallel limit of a group created without `--run-parallel`.
+const DEFAULT_PARALLEL: usize = 1;
+
+/// One thing to do with the runs, as any surface asks for it.
+pub(crate) enum RunsAction {
+    List {
+        group: Option<String>,
+        all: bool,
+    },
+    Groups,
+    Show(RunId),
+    Log {
+        id: RunId,
+        lines: Option<usize>,
+    },
+    Follow(RunId),
+    Wait {
+        ids: Vec<RunId>,
+        group: Option<String>,
+    },
+    Start {
+        ids: Vec<RunId>,
+        group: Option<String>,
+    },
+    Pause {
+        ids: Vec<RunId>,
+        group: Option<String>,
+    },
+    Kill {
+        ids: Vec<RunId>,
+        group: Option<String>,
+    },
+    Rerun(Vec<RunId>),
+    Remove(Vec<RunId>),
+    Stash(Vec<RunId>),
+    Enqueue(Vec<RunId>),
+    Clean {
+        group: Option<String>,
+    },
+    GroupAdd {
+        name: String,
+        parallel: usize,
+    },
+    GroupRemove(String),
+    Parallel {
+        group: String,
+        parallel: usize,
+    },
+    Submit(Box<SubmitRequest>),
+}
+
+impl RunsAction {
+    /// `None` when `cli` asks for no runs action. Only `--run` reads
+    /// anything: this process's arguments and the input piped to it.
+    pub(crate) fn from_cli(cli: &Cli) -> Result<Option<Self>> {
+        let group = || cli.run_group.clone();
+        let action = if cli.run {
+            Self::Submit(Box::new(SubmitRequest::from_cli(cli)?))
+        } else if cli.list_runs {
+            Self::List {
+                group: group(),
+                all: cli.run_all,
+            }
+        } else if cli.list_run_groups {
+            Self::Groups
+        } else if let Some(id) = cli.run_show {
+            Self::Show(RunId(id))
+        } else if let Some(id) = cli.run_log {
+            Self::Log {
+                id: RunId(id),
+                lines: cli.run_lines,
+            }
+        } else if let Some(id) = cli.run_follow {
+            Self::Follow(RunId(id))
+        } else if let Some(ids) = &cli.run_wait {
+            Self::Wait {
+                ids: run_ids(ids),
+                group: group(),
+            }
+        } else if let Some(ids) = &cli.run_start {
+            Self::Start {
+                ids: run_ids(ids),
+                group: group(),
+            }
+        } else if let Some(ids) = &cli.run_pause {
+            Self::Pause {
+                ids: run_ids(ids),
+                group: group(),
+            }
+        } else if let Some(ids) = &cli.run_kill {
+            Self::Kill {
+                ids: run_ids(ids),
+                group: group(),
+            }
+        } else if !cli.run_rerun.is_empty() {
+            Self::Rerun(run_ids(&cli.run_rerun))
+        } else if !cli.run_remove.is_empty() {
+            Self::Remove(run_ids(&cli.run_remove))
+        } else if !cli.run_stash.is_empty() {
+            Self::Stash(run_ids(&cli.run_stash))
+        } else if !cli.run_enqueue.is_empty() {
+            Self::Enqueue(run_ids(&cli.run_enqueue))
+        } else if cli.run_clean {
+            Self::Clean { group: group() }
+        } else if let Some(name) = &cli.run_group_add {
+            Self::GroupAdd {
+                name: name.clone(),
+                parallel: cli.run_parallel.unwrap_or(DEFAULT_PARALLEL),
+            }
+        } else if let Some(name) = &cli.run_group_remove {
+            Self::GroupRemove(name.clone())
+        } else if let (Some(parallel), Some(group)) = (cli.run_parallel, &cli.run_group) {
+            Self::Parallel {
+                group: group.clone(),
+                parallel,
+            }
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(action))
+    }
+}
+
+fn run_ids(ids: &[u64]) -> Vec<RunId> {
+    ids.iter().copied().map(RunId).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutcomeKind {
+    Ok,
+    Refused,
+    NotFound,
+}
+
+/// What an action did with one run, or with the action as a whole when
+/// `id` is `None`. `message` is one line, without the `error: ` a refusal
+/// prints with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Outcome {
+    pub(crate) id: Option<RunId>,
+    pub(crate) kind: OutcomeKind,
+    pub(crate) message: String,
+}
+
+/// What an action has to show beside its outcomes.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReportData {
+    Groups(Vec<GroupSummary>),
+    Run(Box<RunRecord>),
+}
+
+/// The result of an action. A batch acts on every id it can and reports
+/// each; a refusal or a missing run fails it with exit code 1.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ActionReport {
+    pub(crate) outcomes: Vec<Outcome>,
+    pub(crate) data: Option<ReportData>,
+}
+
+impl ActionReport {
+    fn failed(id: Option<RunId>, kind: OutcomeKind, message: String) -> Self {
+        Self {
+            outcomes: vec![Outcome { id, kind, message }],
+            data: None,
+        }
+    }
+
+    pub(crate) fn exit_code(&self) -> i32 {
+        let failed = self
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.kind != OutcomeKind::Ok);
+        i32::from(failed)
+    }
+
+    /// The data as `--json` prints it, on one line.
+    pub(crate) fn json(&self) -> Option<String> {
+        let json = match self.data.as_ref()? {
+            ReportData::Groups(groups) => groups_json(groups),
+            ReportData::Run(record) => {
+                serde_json::to_string(record).expect("a run record serialises")
+            }
+        };
+        Some(json)
+    }
+
+    /// The data as text, when it is more than the outcome lines say.
+    pub(crate) fn text(&self, colour: bool) -> Option<String> {
+        match self.data.as_ref()? {
+            ReportData::Groups(groups) => Some(groups_table(groups, colour)),
+            ReportData::Run(_) => None,
+        }
+    }
+}
+
+/// Connects to the daemon, starting it when needed, and performs `action`.
+/// An error is a failure to reach or ask the daemon; what the action
+/// refuses is in the report.
+pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<ActionReport> {
+    if let RunsAction::Submit(request) = action {
+        return submit(paths, *request).await;
+    }
+    let engine = &mut Engine::connect_or_start(paths).await?;
+    match action {
+        RunsAction::Submit(_) => unreachable!("submitted above"),
+        RunsAction::Groups => Ok(ActionReport {
+            outcomes: Vec::new(),
+            data: Some(ReportData::Groups(engine.groups().await?)),
+        }),
+        RunsAction::List { group, all } => list::list(engine, group, all).await,
+        RunsAction::Show(id) => list::show(engine, id).await,
+        RunsAction::Log { id, lines } => log::log(engine, id, lines).await,
+        RunsAction::Follow(id) => log::follow(engine, id).await,
+        RunsAction::Wait { ids, group } => log::wait(engine, ids, group).await,
+        RunsAction::Start { ids, group } => control::start(engine, ids, group).await,
+        RunsAction::Pause { ids, group } => control::pause(engine, ids, group).await,
+        RunsAction::Kill { ids, group } => control::kill(engine, ids, group).await,
+        RunsAction::Rerun(ids) => control::rerun(engine, ids).await,
+        RunsAction::Remove(ids) => control::remove(engine, ids).await,
+        RunsAction::Stash(ids) => control::stash(engine, ids).await,
+        RunsAction::Enqueue(ids) => control::enqueue(engine, ids).await,
+        RunsAction::Clean { group } => control::clean(engine, group).await,
+        RunsAction::GroupAdd { name, parallel } => groups::add(engine, name, parallel).await,
+        RunsAction::GroupRemove(name) => groups::remove(engine, name).await,
+        RunsAction::Parallel { group, parallel } => {
+            groups::set_parallel(engine, group, parallel).await
+        }
+    }
+}
+
+/// Queues the run. The autostart lock is held from the connection until
+/// the run is added, so a client replacing an idle daemon from another
+/// version cannot find it idle in between and kill the new run with it.
+/// The group and the `after` runs are checked before anything is written.
+async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionReport> {
+    let config = Config::load_with_interpolation(true, true).await?;
+    let captured = capture_env(&config);
+    let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
+    let snapshot = engine.snapshot().await?;
+    if !snapshot
+        .groups
+        .iter()
+        .any(|group| group.name == request.group)
+    {
+        let name = &request.group;
+        return Ok(ActionReport::failed(
+            None,
+            OutcomeKind::Refused,
+            format!("no run group {name} (create it with --run-group-add {name})"),
+        ));
+    }
+    let missing: Vec<Outcome> = request
+        .after
+        .iter()
+        .filter(|&&id| !snapshot.runs.iter().any(|run| run.id == id))
+        .map(|&id| Outcome {
+            id: Some(id),
+            kind: OutcomeKind::NotFound,
+            message: no_run_message(id, &snapshot),
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Ok(ActionReport {
+            outcomes: missing,
+            data: None,
+        });
+    }
+    let dependencies = engine.task_ids(&request.after).await?;
+
+    let id = records::allocate_id(paths)?;
+    records::write_meta(paths, id, &request.meta(&captured))?;
+    if let Some(input) = &request.stdin {
+        records::write_stdin(paths, id, input)?;
+    }
+    let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
+    envs.extend(request.literal_env);
+    engine
+        .add(AddSpec {
+            run_id: id,
+            envs,
+            group: request.group,
+            label: request.label,
+            priority: Some(request.priority),
+            enqueue_at: request.enqueue_at,
+            stashed: request.stashed,
+            start_immediately: request.start_immediately,
+            dependencies,
+            cwd: request.cwd,
+        })
+        .await?;
+
+    let snapshot = engine.snapshot().await?;
+    let record = snapshot
+        .runs
+        .iter()
+        .find(|run| run.id == id)
+        .cloned()
+        .with_context(|| format!("Run {id} was queued but the runs daemon does not list it"))?;
+    Ok(ActionReport {
+        outcomes: vec![Outcome {
+            id: Some(id),
+            kind: OutcomeKind::Ok,
+            message: queued_message(&snapshot, &record),
+        }],
+        data: Some(ReportData::Run(Box::new(record))),
+    })
+}
+
+/// `no run 9 (runs 1-58 exist; removed runs are gone for good)`.
+fn no_run_message(id: RunId, snapshot: &RunsSnapshot) -> String {
+    let ids = snapshot.runs.iter().map(|run| run.id);
+    let existing = match (ids.clone().min(), ids.max()) {
+        (Some(first), Some(last)) if first == last => format!("run {first} exists"),
+        (Some(first), Some(last)) => format!("runs {first}-{last} exist"),
+        _ => "no runs exist".to_string(),
+    };
+    format!("no run {id} ({existing}; removed runs are gone for good)")
+}
+
+/// `Queued run 57 in group reviews (3/3 running, 1 ahead)`. The runs ahead
+/// are the group's queued runs that start first: a higher priority, or the
+/// same priority and an older id. A run that is not queued has none.
+fn queued_message(snapshot: &RunsSnapshot, record: &RunRecord) -> String {
+    let (running, parallel) = snapshot
+        .group_summaries()
+        .into_iter()
+        .find(|group| group.name == record.group)
+        .map_or((0, 0), |group| (group.running, group.parallel));
+    let ahead = match record.status {
+        RunStatus::Queued => snapshot
+            .runs
+            .iter()
+            .filter(|run| {
+                run.group == record.group
+                    && run.status == RunStatus::Queued
+                    && (run.priority, std::cmp::Reverse(run.id))
+                        > (record.priority, std::cmp::Reverse(record.id))
+            })
+            .count(),
+        _ => 0,
+    };
+    let mut message = format!(
+        "Queued run {} in group {} ({running}/{parallel} running",
+        record.id, record.group
+    );
+    if ahead > 0 {
+        message.push_str(&format!(", {ahead} ahead"));
+    }
+    message.push(')');
+    message
+}
+
+/// The groups as a table: left-aligned columns, each as wide as its widest
+/// cell, two spaces apart. With `colour`, the header is dim and the status
+/// coloured.
+fn groups_table(groups: &[GroupSummary], colour: bool) -> String {
+    let rows: Vec<[String; 6]> = groups
+        .iter()
+        .map(|group| {
+            [
+                group.name.clone(),
+                group.status.as_str().to_string(),
+                group.parallel.to_string(),
+                group.running.to_string(),
+                group.queued.to_string(),
+                group.finished.to_string(),
+            ]
+        })
+        .collect();
+    let mut widths = GROUP_HEADER.map(UnicodeWidthStr::width);
+    for row in &rows {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.width());
+        }
+    }
+    let header_style = colour.then(|| Style::new().dimmed());
+    let mut lines = vec![table_line(&GROUP_HEADER, &widths, |_| header_style)];
+    for (row, group) in rows.iter().zip(groups) {
+        let status_style = colour.then(|| status_style(group.status));
+        lines.push(table_line(row, &widths, |column| {
+            status_style.filter(|_| column == STATUS_COLUMN)
+        }));
+    }
+    lines.join("\n")
+}
+
+fn status_style(status: GroupStatus) -> Style {
+    match status {
+        GroupStatus::Running => Color::Green.normal(),
+        GroupStatus::Paused => Color::Yellow.normal(),
+    }
+}
+
+/// One line of the table, without trailing spaces.
+fn table_line(
+    cells: &[impl AsRef<str>],
+    widths: &[usize],
+    style: impl Fn(usize) -> Option<Style>,
+) -> String {
+    let last = cells.len() - 1;
+    let mut line = String::new();
+    for (column, (cell, width)) in cells.iter().zip(widths).enumerate() {
+        let cell = cell.as_ref();
+        match style(column) {
+            Some(style) => line.push_str(&style.paint(cell).to_string()),
+            None => line.push_str(cell),
+        }
+        if column < last {
+            line.push_str(&" ".repeat(width - cell.width()));
+            line.push_str(COLUMN_GAP);
+        }
+    }
+    line
+}
+
+#[derive(Serialize)]
+struct GroupsJson<'a> {
+    groups: Vec<GroupJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct GroupJson<'a> {
+    name: &'a str,
+    status: &'static str,
+    parallel: usize,
+    running: usize,
+    queued: usize,
+    finished: usize,
+}
+
+/// `{"groups": [{"name", "status", "parallel", "running", "queued",
+/// "finished"}]}` on one line.
+fn groups_json(groups: &[GroupSummary]) -> String {
+    let report = GroupsJson {
+        groups: groups
+            .iter()
+            .map(|group| GroupJson {
+                name: &group.name,
+                status: group.status.as_str(),
+                parallel: group.parallel,
+                running: group.running,
+                queued: group.queued,
+                finished: group.finished,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&report).expect("the groups report serialises")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runs::model::RunGroup;
+    use crate::runs::model::test_support::record;
+    use clap::Parser;
+    use serde_json::json;
+
+    fn group(name: &str, status: GroupStatus, counts: [usize; 4]) -> GroupSummary {
+        GroupSummary {
+            name: name.to_string(),
+            status,
+            parallel: counts[0],
+            running: counts[1],
+            queued: counts[2],
+            finished: counts[3],
+        }
+    }
+
+    fn sample() -> Vec<GroupSummary> {
+        vec![
+            group("default", GroupStatus::Paused, [1, 0, 1, 0]),
+            group("triage", GroupStatus::Running, [5, 1, 0, 4]),
+            group("reviews", GroupStatus::Running, [3, 2, 1, 136]),
+        ]
+    }
+
+    fn action(args: &[&str]) -> Option<RunsAction> {
+        let mut full = vec!["coyote"];
+        full.extend_from_slice(args);
+        RunsAction::from_cli(&Cli::try_parse_from(full).unwrap()).unwrap()
+    }
+
+    fn ids(ids: &[u64]) -> Vec<RunId> {
+        run_ids(ids)
+    }
+
+    fn snapshot(parallel: usize, runs: Vec<RunRecord>) -> RunsSnapshot {
+        RunsSnapshot {
+            groups: vec![RunGroup {
+                name: "reviews".to_string(),
+                status: GroupStatus::Running,
+                parallel,
+            }],
+            runs,
+        }
+    }
+
+    fn with_priority(id: u64, status: RunStatus, priority: i32) -> RunRecord {
+        RunRecord {
+            priority,
+            ..record(id, "reviews", status)
+        }
+    }
+
+    #[test]
+    fn each_flag_builds_its_action() {
+        assert!(action(&["hello"]).is_none());
+        assert!(matches!(
+            action(&["--list-runs", "--run-group", "reviews", "--run-all"]),
+            Some(RunsAction::List { group: Some(group), all: true }) if group == "reviews"
+        ));
+        assert!(matches!(
+            action(&["--list-run-groups"]),
+            Some(RunsAction::Groups)
+        ));
+        assert!(matches!(
+            action(&["--run-show", "4"]),
+            Some(RunsAction::Show(RunId(4)))
+        ));
+        assert!(matches!(
+            action(&["--run-log", "4", "--run-lines", "20"]),
+            Some(RunsAction::Log {
+                id: RunId(4),
+                lines: Some(20)
+            })
+        ));
+        assert!(matches!(
+            action(&["--run-follow", "4"]),
+            Some(RunsAction::Follow(RunId(4)))
+        ));
+        assert!(matches!(
+            action(&["--run-wait", "--run-group", "reviews"]),
+            Some(RunsAction::Wait { ids, group: Some(_) }) if ids.is_empty()
+        ));
+        assert!(matches!(
+            action(&["--run-start", "1", "2"]),
+            Some(RunsAction::Start { ids: started, group: None }) if started == ids(&[1, 2])
+        ));
+        assert!(matches!(
+            action(&["--run-pause", "1,2"]),
+            Some(RunsAction::Pause { ids: paused, group: None }) if paused == ids(&[1, 2])
+        ));
+        assert!(matches!(
+            action(&["--run-kill", "--run-group", "reviews"]),
+            Some(RunsAction::Kill { ids, group: Some(_) }) if ids.is_empty()
+        ));
+        assert!(matches!(
+            action(&["--run-rerun", "3"]),
+            Some(RunsAction::Rerun(rerun)) if rerun == ids(&[3])
+        ));
+        assert!(matches!(
+            action(&["--run-remove", "3", "4"]),
+            Some(RunsAction::Remove(removed)) if removed == ids(&[3, 4])
+        ));
+        assert!(matches!(
+            action(&["--run-stash", "3"]),
+            Some(RunsAction::Stash(stashed)) if stashed == ids(&[3])
+        ));
+        assert!(matches!(
+            action(&["--run-enqueue", "3"]),
+            Some(RunsAction::Enqueue(enqueued)) if enqueued == ids(&[3])
+        ));
+        assert!(matches!(
+            action(&["--run-clean"]),
+            Some(RunsAction::Clean { group: None })
+        ));
+        assert!(matches!(
+            action(&["--run-group-add", "reviews"]),
+            Some(RunsAction::GroupAdd { name, parallel: 1 }) if name == "reviews"
+        ));
+        assert!(matches!(
+            action(&["--run-group-add", "reviews", "--run-parallel", "3"]),
+            Some(RunsAction::GroupAdd { parallel: 3, .. })
+        ));
+        assert!(matches!(
+            action(&["--run-group-remove", "reviews"]),
+            Some(RunsAction::GroupRemove(name)) if name == "reviews"
+        ));
+        assert!(matches!(
+            action(&["--run-group", "reviews", "--run-parallel", "3"]),
+            Some(RunsAction::Parallel { group, parallel: 3 }) if group == "reviews"
+        ));
+    }
+
+    #[test]
+    fn two_actions_together_are_rejected() {
+        for args in [
+            &["coyote", "--run-kill", "1", "--run-remove", "2"][..],
+            &["coyote", "--list-runs", "--run-show", "1"],
+            &["coyote", "--run", "--list-run-groups", "x"],
+            &[
+                "coyote",
+                "--list-runs",
+                "--run-group",
+                "a",
+                "--run-parallel",
+                "3",
+            ],
+            &[
+                "coyote",
+                "--run-kill",
+                "1",
+                "--run-group",
+                "a",
+                "--run-parallel",
+                "3",
+            ],
+            &[
+                "coyote",
+                "--run",
+                "--run-group",
+                "a",
+                "--run-parallel",
+                "3",
+                "hi",
+            ],
+            &[
+                "coyote",
+                "--run-group-add",
+                "a",
+                "--run-group",
+                "b",
+                "--run-parallel",
+                "3",
+            ],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).err().map(|error| error.kind()),
+                Some(clap::error::ErrorKind::ArgumentConflict),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn group_and_parallel_flags_need_an_action_that_uses_them() {
+        for args in [
+            &["coyote", "--run-parallel", "3"][..],
+            &["coyote", "--run-group", "a", "hi"],
+            &["coyote", "--run-show", "1", "--run-group", "a"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).err().map(|error| error.kind()),
+                Some(clap::error::ErrorKind::MissingRequiredArgument),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_report_fails_when_any_run_was_refused_or_missing() {
+        let ok = Outcome {
+            id: Some(RunId(1)),
+            kind: OutcomeKind::Ok,
+            message: "done".to_string(),
+        };
+        let report = |kinds: &[OutcomeKind]| ActionReport {
+            outcomes: kinds
+                .iter()
+                .map(|&kind| Outcome { kind, ..ok.clone() })
+                .collect(),
+            data: None,
+        };
+
+        assert_eq!(report(&[]).exit_code(), 0);
+        assert_eq!(report(&[OutcomeKind::Ok, OutcomeKind::Ok]).exit_code(), 0);
+        assert_eq!(
+            report(&[OutcomeKind::Ok, OutcomeKind::NotFound]).exit_code(),
+            1
+        );
+        assert_eq!(report(&[OutcomeKind::Refused]).exit_code(), 1);
+    }
+
+    #[test]
+    fn a_submitted_run_reports_its_record_as_json_and_no_table() {
+        let run = record(7, "reviews", RunStatus::Queued);
+        let report = ActionReport {
+            outcomes: Vec::new(),
+            data: Some(ReportData::Run(Box::new(run.clone()))),
+        };
+
+        assert_eq!(report.json().unwrap(), serde_json::to_string(&run).unwrap());
+        assert_eq!(report.text(false), None);
+        assert_eq!(
+            ActionReport::failed(None, OutcomeKind::Refused, "no".to_string()).json(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_missing_run_names_the_ids_that_exist() {
+        let one = snapshot(1, vec![record(4, "reviews", RunStatus::Queued)]);
+        let many = snapshot(
+            1,
+            vec![
+                record(2, "reviews", RunStatus::Queued),
+                record(58, "reviews", RunStatus::Queued),
+            ],
+        );
+
+        assert_eq!(
+            no_run_message(RunId(3), &snapshot(1, Vec::new())),
+            "no run 3 (no runs exist; removed runs are gone for good)"
+        );
+        assert_eq!(
+            no_run_message(RunId(3), &one),
+            "no run 3 (run 4 exists; removed runs are gone for good)"
+        );
+        assert_eq!(
+            no_run_message(RunId(99), &many),
+            "no run 99 (runs 2-58 exist; removed runs are gone for good)"
+        );
+    }
+
+    #[test]
+    fn the_queued_line_counts_running_runs_and_the_queued_runs_ahead() {
+        let new = with_priority(9, RunStatus::Queued, 1);
+        let runs = vec![
+            with_priority(1, RunStatus::Running, 0),
+            with_priority(2, RunStatus::Paused, 0),
+            with_priority(3, RunStatus::Queued, 0),
+            with_priority(4, RunStatus::Queued, 1),
+            with_priority(5, RunStatus::Queued, 2),
+            with_priority(6, RunStatus::Stashed, 5),
+            new.clone(),
+            with_priority(10, RunStatus::Queued, 1),
+            RunRecord {
+                priority: 9,
+                ..record(11, "other", RunStatus::Queued)
+            },
+        ];
+
+        assert_eq!(
+            queued_message(&snapshot(3, runs), &new),
+            "Queued run 9 in group reviews (2/3 running, 2 ahead)"
+        );
+    }
+
+    #[test]
+    fn the_queued_line_leaves_out_the_runs_ahead_when_there_are_none() {
+        let first = record(1, "reviews", RunStatus::Queued);
+        let waiting = record(2, "reviews", RunStatus::Waiting);
+        let snapshot = snapshot(1, vec![first.clone(), waiting.clone()]);
+
+        assert_eq!(
+            queued_message(&snapshot, &first),
+            "Queued run 1 in group reviews (0/1 running)"
+        );
+        assert_eq!(
+            queued_message(&snapshot, &waiting),
+            "Queued run 2 in group reviews (0/1 running)"
+        );
+    }
+
+    #[test]
+    fn the_table_pads_each_column_to_its_widest_cell() {
+        assert_eq!(
+            groups_table(&sample(), false),
+            "\
+GROUP    STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
+default  paused   1         0        1       0
+triage   running  5         1        0       4
+reviews  running  3         2        1       136"
+        );
+    }
+
+    #[test]
+    fn a_long_group_name_widens_its_column() {
+        let groups = [group("nightly-builds", GroupStatus::Running, [2, 0, 0, 0])];
+
+        assert_eq!(
+            groups_table(&groups, false),
+            "\
+GROUP           STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
+nightly-builds  running  2         0        0       0"
+        );
+    }
+
+    #[test]
+    fn colour_dims_the_header_and_colours_only_the_status() {
+        let table = groups_table(&sample()[..2], true);
+        let lines: Vec<&str> = table.lines().collect();
+
+        let dim = Style::new().dimmed();
+        assert!(
+            lines[0].starts_with(&dim.paint("GROUP").to_string()),
+            "{table}"
+        );
+        assert!(
+            lines[0].ends_with(&dim.paint("FINISHED").to_string()),
+            "{table}"
+        );
+        let paused = Color::Yellow.normal().paint("paused").to_string();
+        assert_eq!(
+            lines[1],
+            format!("default  {paused}   1         0        1       0")
+        );
+        let running = Color::Green.normal().paint("running").to_string();
+        assert_eq!(
+            lines[2],
+            format!("triage   {running}  5         1        0       4")
+        );
+    }
+
+    #[test]
+    fn the_json_lists_each_group_with_its_counts_in_order() {
+        let report = groups_json(&sample()[..1]);
+
+        assert_eq!(
+            report,
+            r#"{"groups":[{"name":"default","status":"paused","parallel":1,"running":0,"queued":1,"finished":0}]}"#
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(
+            parsed,
+            json!({"groups": [{"name": "default", "status": "paused", "parallel": 1, "running": 0, "queued": 1, "finished": 0}]})
+        );
+    }
+
+    #[test]
+    fn no_groups_is_an_empty_list() {
+        assert_eq!(groups_json(&[]), r#"{"groups":[]}"#);
+    }
+
+    #[test]
+    fn the_groups_report_prints_the_table_or_the_json() {
+        let report = ActionReport {
+            outcomes: Vec::new(),
+            data: Some(ReportData::Groups(sample())),
+        };
+
+        assert_eq!(report.text(false), Some(groups_table(&sample(), false)));
+        assert_eq!(report.json(), Some(groups_json(&sample())));
+        assert_eq!(report.exit_code(), 0);
+    }
+}

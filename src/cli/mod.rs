@@ -17,6 +17,10 @@ use std::collections::HashSet;
 use std::io::{Read, stdin};
 use std::path::PathBuf;
 
+/// The help heading of every runs flag. Submitting reads it to tell the run
+/// flags apart from the rest of the invocation.
+pub(crate) const RUNS_HELP_HEADING: &str = "Runs";
+
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransportArg {
     Stdio,
@@ -49,6 +53,28 @@ pub enum McpScopeArg {
 	group(
 		ArgGroup::new("mcp-action")
 			.args(["mcp_add", "mcp_remove", "mcp_list", "mcp_get"])
+			.multiple(false)
+	),
+	group(
+		ArgGroup::new("runs-action")
+			.args([
+				"run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
+				"run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
+				"run_stash", "run_enqueue", "run_clean", "run_group_add", "run_group_remove",
+			])
+			.multiple(false)
+	),
+	group(
+		ArgGroup::new("run-group-action")
+			.args([
+				"run", "list_runs", "run_wait", "run_start", "run_pause", "run_kill", "run_clean",
+				"run_parallel",
+			])
+			.multiple(true)
+	),
+	group(
+		ArgGroup::new("run-parallel-target")
+			.args(["run_group_add", "run_group"])
 			.multiple(false)
 	),
 	group(
@@ -160,7 +186,12 @@ pub struct Cli {
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
             "disable_log_colors", "mcp_command", "tui", "repl", "json",
-            "add_client", "runs_daemon", "runs_exec",
+            "add_client", "runs_daemon", "runs_exec", "runs_child_of",
+            "run", "run_group", "run_label", "run_after", "run_delay", "run_stashed",
+            "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
+            "run_show", "run_log", "run_lines", "run_follow", "run_wait", "run_start",
+            "run_pause", "run_kill", "run_rerun", "run_remove", "run_stash", "run_enqueue",
+            "run_clean", "run_group_add", "run_group_remove", "run_parallel",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -221,9 +252,157 @@ pub struct Cli {
     /// List installed bundles and their drift status
     #[arg(long, help_heading = "List & Discovery")]
     pub list_bundles: bool,
+
+    /// List the runs by group; --run-group filters, --run-all includes old finished runs
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub list_runs: bool,
     /// List the run groups with their limits and run counts
-    #[arg(long, help_heading = "List & Discovery")]
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
     pub list_run_groups: bool,
+    /// Queue this invocation as a run instead of executing it
+    #[arg(
+        long,
+        conflicts_with_all = ["headless", "acp_server", "tui", "repl"],
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run: bool,
+    /// Group to submit to, or to list or act on (default: default)
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "run-group-action",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_group: Option<String>,
+    /// Free-text label for the run
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_label: Option<String>,
+    /// Start the run only after these runs succeed
+    #[arg(
+        long,
+        value_name = "ID[,ID...]",
+        value_delimiter = ',',
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_after: Vec<u64>,
+    /// Hold the run until then: 10m, 2h, 22:00 or 2026-12-15T09:00
+    #[arg(
+        long,
+        value_name = "DURATION|TIME",
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_delay: Option<String>,
+    /// Submit the run held; it starts only after --run-enqueue
+    #[arg(long, requires = "run", help_heading = RUNS_HELP_HEADING)]
+    pub run_stashed: bool,
+    /// Start the run now, past its group's parallel limit
+    #[arg(
+        long,
+        requires = "run",
+        conflicts_with = "run_stashed",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_immediate: bool,
+    /// Extra env for the run (repeatable); VALUE may be cmd:<shell> or vault:<NAME>, resolved when the run starts
+    #[arg(
+        long,
+        value_name = "KEY=VALUE",
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_env: Vec<String>,
+    /// Working directory of the run (default: the current directory)
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_cwd: Option<PathBuf>,
+    /// Higher starts first within the group (default 0)
+    #[arg(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_priority: Option<i32>,
+    /// With --list-runs, include every finished run
+    #[arg(long, requires = "list_runs", help_heading = RUNS_HELP_HEADING)]
+    pub run_all: bool,
+    /// Show everything about one run
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    pub run_show: Option<u64>,
+    /// Print a run's log
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    pub run_log: Option<u64>,
+    /// With --run-log, print only the last N lines
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "run_log",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_lines: Option<usize>,
+    /// Stream a run's log until it ends; Ctrl+C detaches and never kills
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    pub run_follow: Option<u64>,
+    /// Wait until these runs, or the whole --run-group, finish; exit 1 if any did not succeed
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_wait: Option<Vec<u64>>,
+    /// Resume paused runs and start queued ones; with --run-group, resume the group
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_start: Option<Vec<u64>>,
+    /// Freeze runs; with --run-group, stop the group starting new runs
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_pause: Option<Vec<u64>>,
+    /// Stop runs, or every run of --run-group, with SIGTERM and then SIGKILL after a grace period
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_kill: Option<Vec<u64>>,
+    /// Queue a fresh copy of each run
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_rerun: Vec<u64>,
+    /// Delete runs that are not running, with their logs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_remove: Vec<u64>,
+    /// Hold queued runs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_stash: Vec<u64>,
+    /// Release held or delayed runs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    pub run_enqueue: Vec<u64>,
+    /// Remove finished runs, of --run-group only when given
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub run_clean: bool,
+    /// Create a run group (--run-parallel sets its limit, default 1)
+    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING)]
+    pub run_group_add: Option<String>,
+    /// Delete an empty run group
+    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING)]
+    pub run_group_remove: Option<String>,
+    /// How many runs of --run-group start at once
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "run-parallel-target",
+        conflicts_with_all = [
+            "run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
+            "run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
+            "run_stash", "run_enqueue", "run_clean", "run_group_remove",
+        ],
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_parallel: Option<usize>,
 
     /// Install assets from a remote git repository (a URL or <owner>/<repo> shorthand, optionally suffixed with #<ref>), or update an already-installed bundle by name
     #[arg(
@@ -504,6 +683,11 @@ impl Cli {
         }
 
         out
+    }
+
+    /// The prompt as typed, without anything read from stdin.
+    pub(crate) fn prompt_args(&self) -> &[String] {
+        &self.text
     }
 
     pub fn text(&self) -> Result<Option<String>> {
