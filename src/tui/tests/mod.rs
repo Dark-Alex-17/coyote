@@ -900,6 +900,15 @@ fn last_command_hint(harness: &Harness) -> Option<String> {
     }
 }
 
+fn assert_nothing_opened(harness: &Harness) {
+    assert!(harness.app.overlay.is_none(), "the tip opened a layer");
+    assert!(
+        harness.app.overlay_stack.is_empty(),
+        "the tip stacked a layer"
+    );
+    assert!(!harness.app.todo.visible(), "the tip showed the todo panel");
+}
+
 /// A `.info todo` that succeeds, the empty list included, ends its cell
 /// with a dim tip naming the key for the todo pop-up; the output itself
 /// is the listing as printed.
@@ -923,9 +932,32 @@ fn a_successful_info_todo_ends_with_a_tip_naming_the_pop_up_key() {
     };
     assert_eq!(output, &listing);
     assert_eq!(hint.as_deref(), Some(TODO_TIP));
+    assert_nothing_opened(&harness);
     let rendered = harness.draw();
     insta::assert_snapshot!("info_todo_hint_shown_100x30", &rendered);
     assert!(rendered.contains(TODO_TIP), "{rendered}");
+}
+
+/// A `.info todo` turn whose request reached the model, as a macro of
+/// that name sending a prompt would, gets no tip.
+#[test]
+fn a_command_turn_whose_request_reached_the_model_gets_no_tip() {
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: "No todos in the running list.\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    assert!(rendered.contains("a reply"), "{rendered}");
+    assert!(!rendered.contains("Tip:"), "{rendered}");
 }
 
 /// A `.info todo` that fails, as it does while auto-continuation is off,
@@ -1013,6 +1045,7 @@ fn info_todo_run_beside_a_turn_gets_the_tip_only_when_it_succeeds() {
             line: ".info todo".to_string(),
             result,
         });
+        assert_nothing_opened(&harness);
         last_command_hint(&harness)
     };
     assert_eq!(ran(Ok(ok)).as_deref(), Some(TODO_TIP));
