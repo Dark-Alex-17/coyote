@@ -2552,6 +2552,34 @@ echo_pkce_in_token_exchange: true
     }
 
     #[tokio::test]
+    async fn a_device_code_wait_is_cancelled_within_a_second_of_the_abort() {
+        let silent_endpoint = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut cfg = base_config();
+        cfg.flow = OAuthFlow::DeviceCode;
+        cfg.device_authorization_url = Some(format!(
+            "http://{}/device",
+            silent_endpoint.local_addr().unwrap()
+        ));
+        let provider = OpenAICompatibleOAuthProvider {
+            config: cfg,
+            client_name: "client-d".into(),
+            requires_issuer_stamp: false,
+        };
+        let (abort, aborted_at) = abort_after(Duration::from_millis(100));
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_device_code_flow(&provider, "client-d", None, &abort),
+        )
+        .await
+        .expect("the abort must end the wait")
+        .unwrap_err();
+
+        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(aborted_at.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
     async fn a_paste_that_arrives_before_the_callback_signs_in() {
         let redirect_uri = unused_loopback_redirect();
         let (ui, pastes) = ScriptedSignInUi::new();

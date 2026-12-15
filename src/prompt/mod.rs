@@ -1024,6 +1024,12 @@ mod tests {
     }
 
     #[test]
+    fn a_prompter_has_no_sign_in_ui_by_default() {
+        let prompter = ScriptedPrompter::new(vec![]);
+        assert!(prompter.sign_in_ui().is_none());
+    }
+
+    #[test]
     fn help_and_closed_are_not_published_with_the_request() {
         let bare = request(PromptAction::Select, None);
         let decorated = PromptRequest {
