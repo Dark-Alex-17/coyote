@@ -389,7 +389,7 @@ impl Widget for DetailView<'_> {
         let actions_rows = self
             .actions
             .map_or(0, |actions| actions.height(width))
-            .min(area.height.saturating_sub(1));
+            .min(area.height.saturating_sub(2));
         draw_header(buf, Rect { width, ..area }, pane);
         let body = Rect {
             y: area.y + 1,
@@ -403,6 +403,9 @@ impl Widget for DetailView<'_> {
         pane.last_total = lines.len();
         pane.heading_rows = headings;
         pane.top = pane.top.min(pane.bottom());
+        if body.height == 0 {
+            return;
+        }
         let focused_row = pane
             .focus
             .filter(|_| pane.focused)
@@ -470,6 +473,7 @@ fn draw_scroll_bar(buf: &mut Buffer, x: u16, body: Rect, top: usize, total: usiz
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::popups::kit::actions::Action;
 
     fn pane() -> DetailPane {
         let long = (1..=10).fold(Section::collapsible("Tools (10)"), |section, n| {
@@ -552,6 +556,33 @@ mod tests {
             "{closed:#?}"
         );
         assert!(!pane.on_key(PopupKey::Left));
+    }
+
+    #[test]
+    fn a_pane_with_actions_keeps_a_body_row_in_a_short_box() {
+        let actions = ActionList::new(
+            ["a", "b", "c", "d", "e", "f", "g"]
+                .into_iter()
+                .map(|key| Action::new(key, "act"))
+                .collect(),
+        );
+        for height in 1..=4 {
+            let area = Rect::new(0, 0, 32, height);
+            let mut buf = Buffer::empty(area);
+            let mut pane = pane();
+            DetailView {
+                pane: &mut pane,
+                actions: Some(&actions),
+                theme: &Theme::fallback(true),
+            }
+            .render(area, &mut buf);
+            let first: String = (0..area.width).map(|x| buf[(x, 0)].symbol()).collect();
+            assert!(first.starts_with("filesystem"), "{first}");
+            if height > 1 {
+                let second: String = (0..area.width).map(|x| buf[(x, 1)].symbol()).collect();
+                assert!(second.starts_with("stdio"), "{second}");
+            }
+        }
     }
 
     #[test]
