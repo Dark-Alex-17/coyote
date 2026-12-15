@@ -17,7 +17,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Padding, Paragraph};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
 
 const WIDTH: u16 = 84;
@@ -104,6 +104,9 @@ pub(crate) struct State {
     error: Option<String>,
     notes: Vec<String>,
     started: Instant,
+    /// Stands in for the live wait so snapshots do not depend on timing.
+    #[cfg(test)]
+    frozen_wait: Option<Duration>,
 }
 
 impl State {
@@ -119,6 +122,8 @@ impl State {
             error: None,
             notes: Vec::new(),
             started: Instant::now(),
+            #[cfg(test)]
+            frozen_wait: None,
         }
     }
 
@@ -309,11 +314,16 @@ impl State {
         Line::from(vec![
             Span::styled(WAIT_MARK, theme.throbber.add_modifier(Modifier::BOLD)),
             Span::raw(text),
-            Span::styled(
-                format!("  {}", elapsed_text(self.started.elapsed())),
-                theme.faded,
-            ),
+            Span::styled(format!("  {}", elapsed_text(self.waited())), theme.faded),
         ])
+    }
+
+    fn waited(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(waited) = self.frozen_wait {
+            return waited;
+        }
+        self.started.elapsed()
     }
 
     /// The field's row, the label padded to its column and the end of
@@ -485,7 +495,6 @@ mod tests {
     use serial_test::serial;
     use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
     use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
     const GEMINI_URL: &str =
@@ -557,7 +566,7 @@ mod tests {
         let mut app = app();
         app.open_popup(opener, None);
         show(&mut app, event, flow.link.take());
-        state(&mut app).started = Instant::now().checked_sub(Duration::from_secs(12)).unwrap();
+        state(&mut app).frozen_wait = Some(Duration::from_secs(12));
         app
     }
 
