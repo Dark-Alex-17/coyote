@@ -130,6 +130,8 @@ pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
 const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
 const MODEL_USAGE: &str = "Usage: .model <name> (add a provider with .client add)";
 const MCP_USAGE: &str = r#"Usage:
+    .mcp add <name> -- <cmd> [args] # Add a stdio MCP server to mcp.json
+    .mcp add <name> --url <url>     # Add an http MCP server to mcp.json
     .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
     .mcp enable <server_name>       # Enable a single MCP server in the current context
     .mcp disable <server_name>      # Disable a single MCP server in the current context"#;
@@ -1173,6 +1175,37 @@ async fn dispatch_repl_line(
                     let sub = parts.next().unwrap_or("").trim();
                     let rest = parts.next().map(str::trim).unwrap_or("");
                     match sub {
+                        "add" => {
+                            let usage = crate::cli::McpAddLine::usage();
+                            if rest.is_empty() {
+                                println!("{}", ctx.render_hints(&usage));
+                            } else {
+                                let (words, command) = split_args_text(rest, cfg!(windows));
+                                let line = match crate::cli::McpAddLine::parse_words(&words) {
+                                    Ok(line) => line,
+                                    Err(reason) => {
+                                        bail!("{reason}\n{}", ctx.render_hints(&usage))
+                                    }
+                                };
+                                let command = shell_words::split(command)
+                                    .context("Invalid command after `--`")?;
+                                let spec = mcp::manage::McpAddSpec::from_line(line, command);
+                                match mcp::manage::add_server(
+                                    &spec,
+                                    &ctx.app.vault,
+                                    ctx.prompter.as_ref(),
+                                )? {
+                                    mcp::manage::AddOutcome::Added(path) => println!(
+                                        "✓ Added MCP server '{}' to {}\nRestart coyote to load it.",
+                                        spec.name,
+                                        path.display()
+                                    ),
+                                    mcp::manage::AddOutcome::Declined => println!(
+                                        "Aborted. Use --force to overwrite without prompting."
+                                    ),
+                                }
+                            }
+                        }
                         "auth" => {
                             if rest.is_empty() {
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
@@ -4657,6 +4690,97 @@ local_hello() {\n\
 
         assert!(err.contains("`/vault add GITHUB_TOKEN`"), "got: {err}");
         assert!(!err.contains(".vault add"), "got: {err}");
+    }
+
+    fn user_mcp_servers() -> mcp::McpServersConfig {
+        let raw = std::fs::read_to_string(paths::mcp_config_file()).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_a_stdio_server_to_the_user_mcp_json() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Stdio);
+            assert_eq!(server.command.as_deref(), Some("python3"));
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_an_http_server_with_its_header() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(
+                &mut ctx,
+                r#".mcp add docs --url https://docs.example.test/mcp --header "X-Team: docs""#,
+            )
+            .await
+            .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["docs"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Http);
+            assert_eq!(server.url.as_deref(), Some("https://docs.example.test/mcp"));
+            assert_eq!(server.headers.as_ref().unwrap()["X-Team"], "docs");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_of_an_existing_name_asks_and_force_overwrites() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = crate::config::conflict::prompt_script::install(&[]);
+        run_async(async {
+            let mut ctx = repl_ctx();
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+            let declining = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]));
+            ctx.prompter = declining.clone();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 y.py")
+                .await
+                .unwrap();
+
+            assert_eq!(declining.requests().len(), 1);
+            assert_eq!(declining.requests()[0].action, PromptAction::Confirm);
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+
+            ctx.prompter = Arc::new(ScriptedPrompter::refusing());
+            repl_command(&mut ctx, ".mcp add notes --force -- python3 y.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["y.py".to_string()]));
+        });
+    }
+
+    #[tokio::test]
+    async fn mcp_add_with_an_unknown_flag_names_it_and_shows_the_usage() {
+        let mut ctx = repl_ctx();
+
+        let err = repl_command(&mut ctx, ".mcp add notes --mcp-force")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let (reason, usage) = err.split_once('\n').unwrap();
+        assert_eq!(reason, "unexpected argument '--mcp-force' found");
+        assert!(usage.starts_with("Usage: .mcp add <name> "), "{usage}");
     }
 
     fn write_config_agent(name: &str) {

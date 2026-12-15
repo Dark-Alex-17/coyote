@@ -1,4 +1,4 @@
-use crate::cli::{Cli, McpScopeArg, McpTransportArg};
+use crate::cli::{Cli, McpAddLine, McpScopeArg, McpTransportArg};
 use crate::config::{ensure_parent_exists, paths};
 use crate::mcp::{JsonField, McpOAuthConfig, McpServer, McpServersConfig, McpTransportType};
 use crate::prompt::{InquirePrompter, Prompter, require_human};
@@ -19,6 +19,97 @@ impl From<McpTransportArg> for McpTransportType {
             McpTransportArg::Sse => McpTransportType::Sse,
         }
     }
+}
+
+/// Where an add was asked for, which decides the flag spellings its
+/// messages name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum McpAddSource {
+    Cli,
+    Repl,
+}
+
+impl McpAddSource {
+    fn force_flag(self) -> &'static str {
+        match self {
+            McpAddSource::Cli => "--mcp-force",
+            McpAddSource::Repl => "--force",
+        }
+    }
+
+    fn stdio_example(self) -> &'static str {
+        match self {
+            McpAddSource::Cli => "--mcp-add NAME -- npx some-server --flag",
+            McpAddSource::Repl => ".mcp add NAME -- npx some-server --flag",
+        }
+    }
+}
+
+/// One MCP server to add, as given on the command line or in the REPL.
+#[derive(Debug, Clone)]
+pub(crate) struct McpAddSpec {
+    pub(crate) name: String,
+    pub(crate) transport: Option<McpTransportType>,
+    pub(crate) command: Vec<String>,
+    pub(crate) url: Option<String>,
+    pub(crate) scope: McpScopeArg,
+    pub(crate) env: Vec<String>,
+    pub(crate) header: Vec<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_secret: Option<String>,
+    pub(crate) callback_port: Option<u16>,
+    pub(crate) redirect_host: Option<String>,
+    pub(crate) force: bool,
+    pub(crate) source: McpAddSource,
+}
+
+impl McpAddSpec {
+    fn from_cli(cli: &Cli, name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            transport: cli.transport.map(McpTransportType::from),
+            command: cli.mcp_command.clone(),
+            url: cli.url.clone(),
+            scope: cli.scope.unwrap_or_default(),
+            env: cli.env.clone(),
+            header: cli.header.clone(),
+            cwd: cli.cwd.clone(),
+            client_id: cli.client_id.clone(),
+            client_secret: cli.client_secret.clone(),
+            callback_port: cli.callback_port,
+            redirect_host: cli.redirect_host.clone(),
+            force: cli.mcp_force,
+            source: McpAddSource::Cli,
+        }
+    }
+
+    pub(crate) fn from_line(line: McpAddLine, command: Vec<String>) -> Self {
+        Self {
+            name: line.name,
+            transport: line.transport.map(McpTransportType::from),
+            command,
+            url: line.url,
+            scope: line.scope.unwrap_or_default(),
+            env: line.env,
+            header: line.header,
+            cwd: line.cwd,
+            client_id: line.client_id,
+            client_secret: line.client_secret,
+            callback_port: line.callback_port,
+            redirect_host: line.redirect_host,
+            force: line.force,
+            source: McpAddSource::Repl,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum AddOutcome {
+    /// Written to the mcp.json at this path.
+    Added(PathBuf),
+    /// The overwrite of an existing server was declined; nothing was written.
+    Declined,
 }
 
 pub fn handle(cli: &Cli, vault: &Vault) -> Result<()> {
@@ -133,53 +224,86 @@ fn handle_remove(name: &str, scope: Option<McpScopeArg>, force: bool) -> Result<
 }
 
 fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
+    let spec = McpAddSpec::from_cli(cli, name);
+    match add_server(&spec, vault, &terminal_prompter())? {
+        AddOutcome::Added(path) => {
+            println!("✓ Added MCP server '{name}' to {}", path.display());
+        }
+        AddOutcome::Declined => {
+            println!("Aborted. Use --mcp-force to overwrite without prompting.");
+        }
+    }
+
+    Ok(())
+}
+
+/// Writes `spec` to the mcp.json of its scope. An existing server of the
+/// same name is overwritten only with `force` or a yes from `prompter`, and
+/// vault secrets the values reference but the vault lacks are asked for.
+pub(crate) fn add_server(
+    spec: &McpAddSpec,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+) -> Result<AddOutcome> {
+    let name = spec.name.as_str();
     validate_name(name)?;
-    let server = build_server(cli)?;
+    let server = build_server(spec)?;
     server.validate(name)?;
 
-    let scope = cli.scope.unwrap_or_default();
-    let path = write_path_for_scope(scope);
+    let path = write_path_for_scope(spec.scope);
     let mut cfg = load_config_raw(&path)?;
 
-    if cfg.mcp_servers.contains_key(name) && !cli.mcp_force {
-        let ok = confirm_on_the_terminal(
+    if cfg.mcp_servers.contains_key(name) && !spec.force {
+        let ok = confirm_or_refuse(
+            prompter,
             format_args!("overwrite MCP server '{name}'"),
             format!(
                 "MCP server '{name}' already exists in {}. Overwrite?",
                 path.display()
             ),
-            " or pass --mcp-force.",
+            &format!(" or pass {}.", spec.source.force_flag()),
         )?;
         if !ok {
-            println!("Aborted. Use --mcp-force to overwrite without prompting.");
-            return Ok(());
+            return Ok(AddOutcome::Declined);
         }
     }
 
-    provision_secrets(cli, name, vault)?;
+    provision_secrets(spec, vault, prompter)?;
 
     cfg.mcp_servers.insert(name.to_string(), server);
     save_config(&path, &cfg)?;
-    println!("✓ Added MCP server '{name}' to {}", path.display());
 
-    Ok(())
+    Ok(AddOutcome::Added(path))
 }
 
-/// A yes/no question on the terminal, defaulting to no. A run with
-/// nowhere to ask is refused in the shared shape rather than left on a
-/// widget nothing can answer; `remedy` names the flag that skips it.
 #[expect(
     clippy::disallowed_methods,
     reason = "the --mcp flow; the process never reaches a UI"
 )]
+fn terminal_prompter() -> InquirePrompter {
+    InquirePrompter::new(Arc::default())
+}
+
+/// A yes/no question on the terminal, defaulting to no.
 fn confirm_on_the_terminal(
     action: fmt::Arguments<'_>,
     question: String,
     remedy: &str,
 ) -> Result<bool> {
-    let prompter = InquirePrompter::new(Arc::default());
-    require_human(&prompter, action, remedy)?;
-    crate::prompt::confirm(&prompter, question, false)
+    confirm_or_refuse(&terminal_prompter(), action, question, remedy)
+}
+
+/// A yes/no question defaulting to no. A run with nowhere to ask is
+/// refused in the shared shape rather than left on a widget nothing can
+/// answer; `remedy` names the flag that skips it.
+fn confirm_or_refuse(
+    prompter: &dyn Prompter,
+    action: fmt::Arguments<'_>,
+    question: String,
+    remedy: &str,
+) -> Result<bool> {
+    require_human(prompter, action, remedy)?;
+    crate::prompt::confirm(prompter, question, false)
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -197,52 +321,49 @@ fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn build_server(cli: &Cli) -> Result<McpServer> {
-    let has_command = !cli.mcp_command.is_empty();
-    let has_url = cli.url.is_some();
+fn build_server(spec: &McpAddSpec) -> Result<McpServer> {
+    let has_command = !spec.command.is_empty();
+    let has_url = spec.url.is_some();
 
-    let transport = cli
-        .transport
-        .map(McpTransportType::from)
-        .unwrap_or_else(|| {
-            if has_command {
-                McpTransportType::Stdio
-            } else {
-                McpTransportType::Http
-            }
-        });
+    let transport = spec.transport.clone().unwrap_or(if has_command {
+        McpTransportType::Stdio
+    } else {
+        McpTransportType::Http
+    });
 
     match transport {
-        McpTransportType::Stdio => build_stdio(cli, has_url),
-        McpTransportType::Http | McpTransportType::Sse => build_remote(cli, transport, has_command),
+        McpTransportType::Stdio => build_stdio(spec, has_url),
+        McpTransportType::Http | McpTransportType::Sse => {
+            build_remote(spec, transport, has_command)
+        }
     }
 }
 
-fn build_stdio(cli: &Cli, has_url: bool) -> Result<McpServer> {
-    if cli.mcp_command.is_empty() {
+fn build_stdio(spec: &McpAddSpec, has_url: bool) -> Result<McpServer> {
+    if spec.command.is_empty() {
         bail!(
-            "stdio MCP server requires a command. Pass it after `--`, e.g. \
-             `--mcp-add NAME -- npx some-server --flag`"
+            "stdio MCP server requires a command. Pass it after `--`, e.g. `{}`",
+            spec.source.stdio_example()
         );
     }
     if has_url {
         bail!("stdio MCP server does not accept --url");
     }
-    if !cli.header.is_empty() {
+    if !spec.header.is_empty() {
         bail!("stdio MCP server does not accept --header");
     }
-    if cli.client_id.is_some()
-        || cli.client_secret.is_some()
-        || cli.callback_port.is_some()
-        || cli.redirect_host.is_some()
+    if spec.client_id.is_some()
+        || spec.client_secret.is_some()
+        || spec.callback_port.is_some()
+        || spec.redirect_host.is_some()
     {
         bail!("stdio MCP server does not accept OAuth flags");
     }
 
-    let (cmd, args) = cli.mcp_command.split_first().unwrap();
+    let (cmd, args) = spec.command.split_first().unwrap();
 
     let mut env: IndexMap<String, JsonField> = IndexMap::new();
-    for kv in &cli.env {
+    for kv in &spec.env {
         let (k, v) = kv
             .split_once('=')
             .ok_or_else(|| anyhow!("invalid --env value '{kv}': expected KEY=VALUE"))?;
@@ -257,7 +378,7 @@ fn build_stdio(cli: &Cli, has_url: bool) -> Result<McpServer> {
         command: Some(cmd.clone()),
         args: (!args.is_empty()).then(|| args.to_vec()),
         env: (!env.is_empty()).then_some(env),
-        cwd: cli.cwd.clone(),
+        cwd: spec.cwd.clone(),
         url: None,
         headers: None,
         oauth: None,
@@ -266,26 +387,30 @@ fn build_stdio(cli: &Cli, has_url: bool) -> Result<McpServer> {
     })
 }
 
-fn build_remote(cli: &Cli, transport: McpTransportType, has_command: bool) -> Result<McpServer> {
+fn build_remote(
+    spec: &McpAddSpec,
+    transport: McpTransportType,
+    has_command: bool,
+) -> Result<McpServer> {
     if has_command {
         bail!(
             "http/sse MCP server does not accept a trailing `-- <cmd>`. Use `--url` \
              to specify the endpoint."
         );
     }
-    let url = cli
+    let url = spec
         .url
         .clone()
         .ok_or_else(|| anyhow!("http/sse MCP server requires --url <URL>"))?;
-    if !cli.env.is_empty() {
+    if !spec.env.is_empty() {
         bail!("http/sse MCP server does not accept --env; use --header instead");
     }
-    if cli.cwd.is_some() {
+    if spec.cwd.is_some() {
         bail!("http/sse MCP server does not accept --cwd");
     }
 
     let mut headers: IndexMap<String, String> = IndexMap::new();
-    for h in &cli.header {
+    for h in &spec.header {
         let (name, value) = h
             .split_once(':')
             .ok_or_else(|| anyhow!("invalid --header value '{h}': expected 'Name: Value'"))?;
@@ -297,16 +422,16 @@ fn build_remote(cli: &Cli, transport: McpTransportType, has_command: bool) -> Re
         headers.insert(name.to_string(), value.to_string());
     }
 
-    let oauth = if cli.client_id.is_some()
-        || cli.client_secret.is_some()
-        || cli.callback_port.is_some()
-        || cli.redirect_host.is_some()
+    let oauth = if spec.client_id.is_some()
+        || spec.client_secret.is_some()
+        || spec.callback_port.is_some()
+        || spec.redirect_host.is_some()
     {
         Some(McpOAuthConfig {
-            client_id: cli.client_id.clone(),
-            client_secret: cli.client_secret.clone(),
-            callback_port: cli.callback_port,
-            redirect_host: cli.redirect_host.clone(),
+            client_id: spec.client_id.clone(),
+            client_secret: spec.client_secret.clone(),
+            callback_port: spec.callback_port,
+            redirect_host: spec.redirect_host.clone(),
         })
     } else {
         None
@@ -326,29 +451,25 @@ fn build_remote(cli: &Cli, transport: McpTransportType, has_command: bool) -> Re
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the --mcp flow; the process never reaches a UI"
-)]
-fn provision_secrets(cli: &Cli, server: &str, vault: &Vault) -> Result<()> {
+fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) -> Result<()> {
     let mut sources: Vec<&str> = Vec::new();
-    if let Some(s) = cli.url.as_deref() {
+    if let Some(s) = spec.url.as_deref() {
         sources.push(s);
     }
-    if let Some(s) = cli.client_secret.as_deref() {
+    if let Some(s) = spec.client_secret.as_deref() {
         sources.push(s);
     }
-    if let Some(s) = cli.client_id.as_deref() {
+    if let Some(s) = spec.client_id.as_deref() {
         sources.push(s);
     }
-    if let Some(s) = cli.redirect_host.as_deref() {
+    if let Some(s) = spec.redirect_host.as_deref() {
         sources.push(s);
     }
-    if let Some(s) = cli.cwd.as_deref() {
+    if let Some(s) = spec.cwd.as_deref() {
         sources.push(s);
     }
-    sources.extend(cli.env.iter().map(String::as_str));
-    sources.extend(cli.header.iter().map(String::as_str));
+    sources.extend(spec.env.iter().map(String::as_str));
+    sources.extend(spec.header.iter().map(String::as_str));
 
     let mut needed: IndexSet<String> = IndexSet::new();
     for value in sources {
@@ -372,19 +493,17 @@ fn provision_secrets(cli: &Cli, server: &str, vault: &Vault) -> Result<()> {
     if missing.is_empty() {
         return Ok(());
     }
-    let prompter = InquirePrompter::new(Arc::default());
-    refuse_missing_secrets_without_a_terminal(&prompter, server, &missing)?;
+    refuse_missing_secrets_without_a_terminal(prompter, &spec.name, &missing)?;
     for name in missing {
         eprintln!("Value references vault secret {{{{ {name} }}}} which is not stored yet.");
-        let ok =
-            crate::prompt::confirm(&prompter, format!("Add '{name}' to the vault now?"), true)?;
+        let ok = crate::prompt::confirm(prompter, format!("Add '{name}' to the vault now?"), true)?;
         if !ok {
             bail!(
                 "Vault secret '{name}' is required by the config; aborting. \
                  Add it later with `coyote --add-secret {name}`."
             );
         }
-        vault.add_secret(name, &prompter)?;
+        vault.add_secret(name, prompter)?;
     }
 
     Ok(())
@@ -503,7 +622,7 @@ fn save_config(path: &Path, config: &McpServersConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::conflict::prompt_script;
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use clap::Parser;
     use serial_test::serial;
@@ -609,5 +728,122 @@ mod tests {
              Re-run in a terminal or pass --mcp-force."
         );
         assert_eq!(mcp_json(&dir), before);
+    }
+
+    fn repl_spec(args: &[&str], command: &[&str]) -> McpAddSpec {
+        let words: Vec<String> = args.iter().map(ToString::to_string).collect();
+        let line = McpAddLine::parse_words(&words).unwrap();
+        McpAddSpec::from_line(line, command.iter().map(ToString::to_string).collect())
+    }
+
+    #[test]
+    #[serial]
+    fn add_server_writes_an_http_server_with_its_headers() {
+        let dir = config_dir_with_server("add-http", "github");
+        let spec = repl_spec(
+            &[
+                "notion",
+                "--url",
+                "https://mcp.notion.test/mcp",
+                "--header",
+                "X-Team: docs",
+            ],
+            &[],
+        );
+        let vault = Vault::init_bare().unwrap();
+
+        let outcome = add_server(&spec, &vault, &ScriptedPrompter::refusing()).unwrap();
+
+        assert_eq!(outcome, AddOutcome::Added(dir.path.join("mcp.json")));
+        let cfg = load_config_raw(&dir.path.join("mcp.json")).unwrap();
+        let server = &cfg.mcp_servers["notion"];
+        assert_eq!(server.transport_type, McpTransportType::Http);
+        assert_eq!(server.url.as_deref(), Some("https://mcp.notion.test/mcp"));
+        assert_eq!(
+            server.headers.as_ref().unwrap()["X-Team"],
+            "docs".to_string()
+        );
+        assert!(cfg.mcp_servers.contains_key("github"));
+    }
+
+    #[test]
+    #[serial]
+    fn add_server_asks_before_overwriting_and_a_no_writes_nothing() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let dir = config_dir_with_server("add-clash", "github");
+        let before = mcp_json(&dir);
+        let spec = repl_spec(&["github", "--url", "https://example.test/other"], &[]);
+        let vault = Vault::init_bare().unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let outcome = add_server(&spec, &vault, &prompter).unwrap();
+
+        assert_eq!(outcome, AddOutcome::Declined);
+        assert_eq!(
+            prompter.requests()[0].question,
+            format!(
+                "MCP server 'github' already exists in {}. Overwrite?",
+                dir.path.join("mcp.json").display()
+            )
+        );
+        assert_eq!(mcp_json(&dir), before);
+    }
+
+    #[test]
+    #[serial]
+    fn add_server_with_force_overwrites_without_asking() {
+        let dir = config_dir_with_server("add-force", "github");
+        let spec = repl_spec(
+            &["github", "--url", "https://example.test/other", "--force"],
+            &[],
+        );
+        let vault = Vault::init_bare().unwrap();
+
+        add_server(&spec, &vault, &ScriptedPrompter::refusing()).unwrap();
+
+        let cfg = load_config_raw(&dir.path.join("mcp.json")).unwrap();
+        assert_eq!(
+            cfg.mcp_servers["github"].url.as_deref(),
+            Some("https://example.test/other")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn without_a_terminal_a_repl_overwrite_is_refused_naming_force() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install_non_interactive();
+        let dir = config_dir_with_server("add-refused", "github");
+        let spec = repl_spec(&["github", "--url", "https://example.test/other"], &[]);
+        let vault = Vault::init_bare().unwrap();
+
+        let err = add_server(&spec, &vault, &ScriptedPrompter::refusing()).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "Refusing to overwrite MCP server 'github' non-interactively. \
+             Re-run in a terminal or pass --force."
+        );
+        assert!(mcp_json(&dir).contains("https://example.test/mcp"));
+    }
+
+    #[test]
+    fn a_stdio_add_without_a_command_names_the_callers_syntax() {
+        let cli =
+            Cli::try_parse_from(["coyote", "--mcp-add", "s", "--transport", "stdio"]).unwrap();
+        let err = build_server(&McpAddSpec::from_cli(&cli, "s")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "stdio MCP server requires a command. Pass it after `--`, e.g. \
+             `--mcp-add NAME -- npx some-server --flag`"
+        );
+
+        let err = build_server(&repl_spec(&["s", "--transport", "stdio"], &[])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "stdio MCP server requires a command. Pass it after `--`, e.g. \
+             `.mcp add NAME -- npx some-server --flag`"
+        );
     }
 }
