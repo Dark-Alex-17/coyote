@@ -331,9 +331,7 @@ pub(super) fn spawn_control_request(
         }
         ControlRequest::LoadPopup { id, generation } => {
             tasks.spawn(async move {
-                let result = popups::load(id, &control)
-                    .await
-                    .map_err(|err| format!("{err:#}"));
+                let result = catch_popup_load(popups::load(id, &control)).await;
                 let _ = tx.send(UiMsg::PopupLoaded {
                     id,
                     generation,
@@ -347,9 +345,7 @@ pub(super) fn spawn_control_request(
             generation,
         } => {
             tasks.spawn(async move {
-                let result = popups::load_detail(id, &control, &key)
-                    .await
-                    .map_err(|err| format!("{err:#}"));
+                let result = catch_popup_load(popups::load_detail(id, &control, &key)).await;
                 let _ = tx.send(UiMsg::PopupDetailLoaded {
                     id,
                     key,
@@ -380,15 +376,28 @@ pub(super) async fn catch_cancel(
     use futures_util::FutureExt;
     match std::panic::AssertUnwindSafe(cancel).catch_unwind().await {
         Ok(result) => result.map_err(|err| format!("{err:#}")),
-        Err(payload) => {
-            let reason = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("no message");
-            Err(format!("cancel task panicked: {reason}"))
-        }
+        Err(payload) => Err(format!("cancel task panicked: {}", panic_reason(&*payload))),
     }
+}
+
+/// Runs a pop-up load, a panic inside it reported as the error the
+/// pop-up's notice shows rather than leaving it loading for good.
+pub(super) async fn catch_popup_load<T>(
+    load: impl Future<Output = Result<T>>,
+) -> Result<T, String> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(load).catch_unwind().await {
+        Ok(result) => result.map_err(|err| format!("{err:#}")),
+        Err(payload) => Err(format!("pop-up load panicked: {}", panic_reason(&*payload))),
+    }
+}
+
+fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 /// A session id that can name a file under the child session root and

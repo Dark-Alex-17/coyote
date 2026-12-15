@@ -2,7 +2,7 @@ use super::*;
 use crate::config::{AppConfig, AppState, WorkingMode};
 use crate::prompt::PromptMemory;
 use crate::tui::cells::Cell;
-use crate::tui::control::{ControlRequest, spawn_control_request};
+use crate::tui::control::{ControlRequest, catch_popup_load, spawn_control_request};
 use crate::tui::events::{Clock, ManualClock};
 use crate::tui::sink::UiMsg;
 use crate::tui::{App, Command, FooterInfo, Overlay};
@@ -334,6 +334,33 @@ fn a_failed_load_says_why() {
     app.handle_msg(mcp_loaded(1, Err("no config")));
     assert_eq!(open_popups(&app), [PopupId::Mcp]);
     assert_eq!(notices(&app), ["Cannot load the pop-up: no config"]);
+}
+
+/// A loader that panics is reported like one that failed, so the
+/// pop-up is not left loading with nothing said.
+#[test]
+fn a_load_that_panics_says_why() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(catch_popup_load::<PopupData>(async {
+        panic!("the loader broke p4l")
+    }));
+    assert_eq!(
+        result.as_ref().map(|_| ()),
+        Err(&"pop-up load panicked: the loader broke p4l".to_string())
+    );
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Mcp,
+        generation: 1,
+        result,
+    });
+    assert_eq!(
+        notices(&app),
+        ["Cannot load the pop-up: pop-up load panicked: the loader broke p4l"]
+    );
 }
 
 /// Once the exit has begun there is no context to load from, so no
