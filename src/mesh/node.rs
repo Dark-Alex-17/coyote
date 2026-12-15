@@ -20287,6 +20287,47 @@ mod tests {
             pair.relay.stop().await;
         }
 
+        /// A farewell that arrives over a link marks the sender's row left when the row
+        /// was last heard well before it, and keeps the row.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_farewell_marks_a_row_heard_well_before_it_left() {
+            let started = started_runtime("node-farewell-marks-left").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let sighting =
+                crate::mesh::test_support::derived_sighting("node-farewell-marks-left-peer", None);
+            let (destination, identity) = (
+                sighting.destination_hash.clone(),
+                sighting.identity_hash.clone(),
+            );
+            runtime
+                .peers()
+                .observe(sighting, SystemTime::now() - Duration::from_secs(600));
+            assert_eq!(runtime.peers().get(&destination).unwrap().left_at, None);
+
+            PeerSurface::note_farewell(
+                slot.as_ref(),
+                Farewell {
+                    source_identity: identity,
+                    source_destination: destination.clone(),
+                    message_id: "leaving".to_string(),
+                    sent_at: SystemTime::now(),
+                    received_at: SystemTime::now(),
+                    via: PeerVia::Direct,
+                },
+            );
+
+            let row = runtime.peers().get(&destination).expect("the row stays");
+            let left_at = row.left_at.expect("the farewell marks the row left");
+            assert!(
+                left_at > row.last_seen,
+                "{left_at:?} after {:?}",
+                row.last_seen
+            );
+            assert!(slot.stop().await.unwrap());
+        }
+
         /// A has a question open with B when B leaves; B's next start announces, and A's
         /// owner gets one idle line saying B is back and the question is still open. The
         /// mark is gone with that announce, so the next one says nothing.
@@ -21415,6 +21456,40 @@ mod tests {
         assert_eq!(silent.runtime.joined_at(), joined_at);
         silent.runtime.shutdown().await.unwrap();
         silent.relay_handle.abort();
+    }
+
+    /// The floor holds an announce sent five seconds short of `REANNOUNCE_FLOOR_SECS` ago
+    /// back, sending nothing, and lets one sent a second past it through.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn announce_now_holds_inside_the_reannounce_floor_and_sends_once_past_it() {
+        install_log_collector();
+        let started = started_runtime("node-reannounce-floor-edge").await;
+        let runtime = &started.runtime;
+        let hash8 = short(&runtime.current_destination_hash()).to_string();
+
+        runtime.destination.lock().await.last_announce =
+            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS - 5));
+        let before = debug_snapshot().len();
+        assert!(!runtime.announce_now().await.unwrap(), "inside the floor");
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            announces_since(before, &hash8),
+            0,
+            "nothing sent inside the floor"
+        );
+
+        runtime.destination.lock().await.last_announce =
+            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
+        let before = debug_snapshot().len();
+        assert!(runtime.announce_now().await.unwrap(), "past the floor");
+        wait_until("the announce past the floor", || {
+            announces_since(before, &hash8) == 1
+        })
+        .await;
+
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
     }
 
     /// One connect announce per pending interface: the client's first `Connected` is its
@@ -22948,6 +23023,86 @@ mod tests {
                 assert!(budget.take(Instant::now()), "nothing was taken");
             }
             runtime.shutdown().await.unwrap();
+        }
+
+        /// Each budget grants its cap within an hour and refuses the next take; an hour
+        /// after the first take that one stops counting and frees a slot.
+        #[test]
+        fn each_greeting_budget_grants_its_cap_an_hour_and_frees_a_slot_an_hour_on() {
+            assert_eq!(RECONNECT_GREETINGS_PER_HOUR, 4);
+            assert_eq!(MOVE_GREETINGS_PER_HOUR, 8);
+            let start = Instant::now();
+            for (mut budget, cap) in [
+                (GreetingBudget::default(), RECONNECT_GREETINGS_PER_HOUR),
+                (GreetingBudget::moves(), MOVE_GREETINGS_PER_HOUR),
+            ] {
+                let minute = |n: u64| start + Duration::from_secs(60 * n);
+                for n in 0..cap as u64 {
+                    assert!(budget.take(minute(n)), "take {n} of {cap}");
+                }
+                assert!(!budget.take(minute(cap as u64)), "past the cap of {cap}");
+                assert!(
+                    !budget.take(start + Duration::from_secs(3599)),
+                    "the first take still counts a second short of the hour"
+                );
+                assert!(
+                    budget.take(start + Duration::from_secs(3600)),
+                    "an hour after the first take its slot is free"
+                );
+                assert!(
+                    !budget.take(start + Duration::from_secs(3600)),
+                    "and only that one"
+                );
+            }
+        }
+
+        /// The interface watcher greets the change `MoveGreeting` decided through
+        /// `greet_upstream_change`, reading this host's addresses each poll, and a change
+        /// that names a network move draws on the moves budget.
+        #[test]
+        fn the_watcher_greets_a_decided_network_change_on_the_moves_budget() {
+            use crate::mesh::test_support::read_source;
+            let node = read_source(Path::new("src/mesh/node.rs"));
+            let body = |signature: &str| {
+                node.split_once(signature)
+                    .and_then(|(_, rest)| rest.split_once("\n}\n"))
+                    .unwrap_or_else(|| panic!("node.rs defines {signature}"))
+                    .0
+            };
+            let watcher = body("async fn watch_interfaces(");
+            assert!(
+                watcher.contains("host_addresses"),
+                "the poll reads the addresses"
+            );
+            let decided = watcher
+                .find("move_greeting.decide(")
+                .expect("the watcher decides what a move greets");
+            let greeted = watcher
+                .find("greet_upstream_change(")
+                .expect("the watcher greets an upstream change");
+            assert!(decided < greeted, "the decided change is the one greeted");
+
+            let greeting = body("async fn greet_upstream_change(");
+            let pick = greeting
+                .split_once("let budget = if change.network_changed.is_empty() {")
+                .expect("the budget is picked by whether the network changed")
+                .1;
+            let (empty, changed) = pick
+                .split_once("} else {")
+                .expect("both arms of the budget pick");
+            assert_eq!(empty.trim(), "reconnects");
+            assert!(changed.trim_start().starts_with("moves"), "{changed}");
+        }
+
+        /// The installed slot runs the interface watcher only for a node with interfaces
+        /// to watch, and the watcher is what greets a network change: a node joined the
+        /// usual way has them.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_started_runtime_has_interfaces_for_the_watcher() {
+            let started = started_runtime("node-watched-interfaces").await;
+            assert!(!started.runtime.watched_interfaces().is_empty());
+            started.runtime.shutdown().await.unwrap();
         }
     }
 
@@ -24860,6 +25015,108 @@ mod tests {
             node.stop().await;
         }
 
+        /// A node named in `mesh.propagation_nodes` that never announces is filed from
+        /// the answer to the path request made for it, and a sync fetches from it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_configured_propagation_node_is_fetched_from() {
+            use crate::mesh::propagation::pn_announce_app_data;
+
+            // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the fake matches it.
+            let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+            fake.listener
+                .transport
+                .set_destination_announce_app_data(
+                    &fake.listener.dest,
+                    Some(pn_announce_app_data(true, 0, 256)),
+                )
+                .await;
+            let started =
+                started_runtime_on_with("node-configured-pn-fetch", fake.listener.port, |config| {
+                    config.propagation_nodes = vec![fake.hex()];
+                })
+                .await;
+            let runtime = started.runtime.clone();
+            assert!(
+                runtime.resolve_configured_propagation_nodes().await,
+                "the configured node answers its path request"
+            );
+
+            let sink = CountingSink::default();
+            fake.script.reply_with([rmpv::Value::Array(vec![])]);
+            let report = tokio::time::timeout(FETCH_DEADLINE, runtime.fetch_propagated(&sink))
+                .await
+                .expect("the fetch must finish within FETCH_DEADLINE")
+                .unwrap();
+            assert_eq!(report.node, fake.hex());
+            assert_eq!(report.listed, 0);
+
+            stop(&runtime).await;
+            fake.stop().await;
+        }
+
+        /// A message to a trusted peer nothing has a path to is held on the node named in
+        /// `mesh.propagation_nodes`, which receives it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_message_to_a_pathless_peer_is_held_on_the_configured_propagation_node() {
+            use crate::mesh::propagation::pn_announce_app_data;
+
+            let mut node = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+            node.transport
+                .set_destination_announce_app_data(
+                    &node.dest,
+                    Some(pn_announce_app_data(true, 0, 256)),
+                )
+                .await;
+            let hex = node.desc.address_hash.to_hex_string();
+            let started = started_runtime_on_with("node-configured-pn-post", node.port, |config| {
+                config.propagation_nodes = vec![hex.clone()];
+            })
+            .await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            wait_until("the configured node to be filed", || {
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
+            })
+            .await;
+
+            let peer = TransportIdentity::new_from_rand(OsRng);
+            let desc = SingleInputDestination::new(peer, session_destination_name("away")).desc;
+            let destination = desc.address_hash.to_hex_string();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: destination.clone(),
+                    identity_hash: desc.identity.address_hash.to_hex_string(),
+                    name_hash: hex_lower(desc.name.as_name_hash_slice()),
+                    public_key: Some(desc.identity.to_hex_string()),
+                    display_name: Some("Away".to_string()),
+                    protocol_version: 1,
+                    hops: 1,
+                },
+                SystemTime::now(),
+            );
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    &destination,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "held for later", None, None, None).unwrap();
+            let outcome = runtime.send_peer(&destination, &message).await.unwrap();
+            assert_eq!(outcome.via, PeerVia::StoreAndForward);
+            node.next_received().await;
+
+            assert!(slot.stop().await.unwrap());
+            node.stop().await;
+        }
+
         /// A row kept in `peers.json` from an earlier run, heard within `PEER_TTL`, is a
         /// known peer to the silent-LAN note of the node that loads it, which then has no
         /// note; one older than that is not.
@@ -25442,6 +25699,51 @@ mod tests {
             a.shutdown().await.unwrap();
             assert!(instances::live(&tmp.path.join("cache")).is_empty());
             relay_handle.abort();
+        }
+
+        /// The instance registry names sessions; it grants nothing. A row of an untrusted
+        /// identity stays refused while the registry lists its destination as running.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_live_registry_entry_does_not_make_an_untrusted_row_trusted() {
+            let started = started_runtime("node-registry-is-not-trust").await;
+            let runtime = &started.runtime;
+            let sighting = crate::mesh::test_support::derived_sighting(
+                "node-registry-is-not-trust-peer",
+                None,
+            );
+            let (destination, identity) = (
+                sighting.destination_hash.clone(),
+                sighting.identity_hash.clone(),
+            );
+            runtime.peers().observe(sighting, SystemTime::now());
+            instances::register(
+                &runtime.cache_dir,
+                &fresh_instance_id(),
+                instances::InstanceRow::started_now(
+                    destination.clone(),
+                    "elsewhere".to_string(),
+                    None,
+                ),
+            );
+
+            assert!(
+                runtime
+                    .registered_sessions()
+                    .running
+                    .contains_key(&destination),
+                "the registry lists the destination as running"
+            );
+            assert_ne!(
+                runtime.trust().authorize(&identity, &destination).decision,
+                Decision::Allow
+            );
+            let row = runtime.peers().get(&destination).expect("the row is filed");
+            assert!(runtime.trusted_contact(&destination, &row).is_err());
+            assert!(matches!(
+                runtime.contact(&destination, AskPolicy::HumanTyped).await,
+                Err(ContactRefusal::NotTrusted)
+            ));
+            runtime.shutdown().await.unwrap();
         }
     }
 

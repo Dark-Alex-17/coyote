@@ -1136,4 +1136,53 @@ mod tests {
             "a LAN first read with hosts is no transition"
         );
     }
+
+    /// A host that moves from Ethernet to Wi-Fi to a cafe network: each move is read as a
+    /// change of the interface's addresses, settles once the debounce passes, and is
+    /// greeted naming the interface at the poll after the one it was held back for.
+    #[tokio::test]
+    async fn a_host_network_change_settles_into_a_greeting() {
+        let transitions = InterfaceTransitions::default();
+        let mut poll = UpstreamPoll::new(None);
+        let mut settle = TransitionSettle::default();
+        let mut move_greeting = MoveGreeting::default();
+        let start = tokio::time::Instant::now();
+        let ethernet = addresses(&[("en0", [192, 168, 0, 10])]);
+        let wifi = addresses(&[("en0", [172, 20, 10, 4])]);
+        let cafe = addresses(&[("en0", [10, 42, 0, 17])]);
+        assert!(
+            poll.read(None, || ethernet, &transitions).await.is_empty(),
+            "the first reading only sets the watch"
+        );
+        for (minutes, network) in [(10, wifi), (20, cafe)] {
+            let seen = start + Duration::from_secs(60 * minutes);
+            let change = poll.read(None, || network, &transitions).await;
+            assert_eq!(change.network_changed, ["en0"], "move at {minutes} min");
+            let step = settle.observe(&change, seen);
+            assert!(
+                step.opens && step.settled.is_none(),
+                "move at {minutes} min"
+            );
+            let quiet_until = seen + GREETING_DEBOUNCE + SETTLE_READ;
+            let (first, settled) = settle
+                .observe(&UpstreamChange::default(), quiet_until)
+                .settled
+                .expect("the move settles once the debounce passes");
+            let client_greeted_at = Some(start);
+            assert!(
+                move_greeting
+                    .decide(settled, true, client_greeted_at, first)
+                    .is_empty(),
+                "the move at {minutes} min is held back a poll"
+            );
+            let greeted = move_greeting.decide(
+                UpstreamChange::default(),
+                true,
+                client_greeted_at,
+                quiet_until + UPSTREAM_POLL,
+            );
+            assert!(!greeted.is_empty(), "move at {minutes} min");
+            assert_eq!(greeted.network_changed, ["en0"], "move at {minutes} min");
+        }
+    }
 }
