@@ -452,8 +452,8 @@ mod main_screen_popups_and_chrome {
         let (mut pty, _guard, _dir) = boot_dry_run("probe-alt-s", "");
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
         assert!(
-            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{idle}"
+            squeezed(&idle).contains("?=keysAlt+T=tasksAlt+S=threadsAlt+X=todo"),
+            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo`:\n{idle}"
         );
 
         pty.send(ALT_S).unwrap();
@@ -2244,11 +2244,11 @@ mod surfaces_hints_and_anchored_wordmark {
     #[test]
     fn the_idle_hints_are_whole_at_every_width() {
         let (mut pty, _guard) = boot("probe-hints-widths", "", &[]);
-        let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Ctrl+X=todo"));
+        let full = repaint_until(&mut pty, 24, 80, |f| squeezed(f).contains("Alt+X=todo"));
         let frame = squeezed(&since(&pty, full));
         assert!(
-            frame.contains("?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todo"),
-            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo`:\n{frame}"
+            frame.contains("?=keysAlt+T=tasksAlt+S=threadsAlt+X=todo"),
+            "at 80 columns the idle hints are not `? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo`:\n{frame}"
         );
         let mut drafted = false;
         for (draft, cols) in [

@@ -1107,7 +1107,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .unwrap_or_default()
     };
     let with_notices =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+X = todo";
     let mut harness = Harness::standalone(80, 24);
     assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
 
@@ -1123,7 +1123,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
     harness.type_text("draft");
     assert_eq!(
         status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+X = todo"
     );
     press_ctrl(&mut harness, 'c');
 

@@ -193,11 +193,11 @@ const UI_PALETTE_COMMANDS: &[(&str, &str)] =
     &[(NOTIFICATIONS_COMMAND, "Open the notifications list")];
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
-const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Alt+X = todo";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
-const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";

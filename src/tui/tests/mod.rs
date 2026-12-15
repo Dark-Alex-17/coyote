@@ -7478,7 +7478,9 @@ fn question_mark_opens_the_key_help_and_esc_closes_it() {
     assert_eq!(harness.app.composer_text(), "why?");
 }
 
-/// Each chord either status row names is a key the help lists.
+/// Each chord either status row names is a key the help lists, and the
+/// todo entry names the key the help binds to the todo pop-up, as the
+/// `.info todo` tip does.
 #[test]
 fn the_idle_status_names_only_keys_the_help_lists() {
     let chords = |status: &'static str| -> Vec<&'static str> {
@@ -7487,11 +7489,22 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X"]);
+    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Alt+X"]);
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Ctrl+X"]
+        ["?", "Alt+T", "Alt+S", "Alt+X"]
     );
+    for status in [IDLE_STATUS, IDLE_STATUS_WITH_HELP] {
+        let todo = status
+            .split("  ")
+            .find_map(|entry| entry.strip_suffix(" = todo"))
+            .expect(status);
+        assert_eq!(
+            Some(todo),
+            keys::composer_keys(&keys::Action::ToggleTodoPopup),
+            "{status}"
+        );
+    }
     for chord in chords(IDLE_STATUS_WITH_HELP) {
         assert!(
             keys::KEY_HELP
