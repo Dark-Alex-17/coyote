@@ -333,7 +333,7 @@ fn a_failed_load_says_why() {
     app.open_popup(PopupId::Mcp, None);
     app.handle_msg(mcp_loaded(1, Err("no config")));
     assert_eq!(open_popups(&app), [PopupId::Mcp]);
-    assert_eq!(notices(&app), ["Cannot load the pop-up: no config"]);
+    assert_eq!(notices(&app), ["Cannot load the MCP servers: no config"]);
 }
 
 /// A loader that panics is reported like one that failed, so the
@@ -359,7 +359,7 @@ fn a_load_that_panics_says_why() {
     });
     assert_eq!(
         notices(&app),
-        ["Cannot load the pop-up: pop-up load panicked: the loader broke p4l"]
+        ["Cannot load the MCP servers: pop-up load panicked: the loader broke p4l"]
     );
 }
 
@@ -462,6 +462,30 @@ fn a_load_detail_outcome_loads_the_detail_of_that_row() {
         notices(&app),
         ["Cannot load the details of 'jira': server down"]
     );
+}
+
+/// A detail asked for before the pop-up closed is not handed to the
+/// one opened in its place.
+#[test]
+fn a_detail_asked_for_before_a_reopen_is_dropped() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.apply_popup_outcome(PopupOutcome::LoadDetail("github".to_string()));
+    app.apply_popup_outcome(PopupOutcome::Close);
+    app.open_popup(PopupId::Mcp, None);
+    for result in [
+        Ok(PopupDetail::Mcp(Default::default())),
+        Err("server down".to_string()),
+    ] {
+        app.handle_msg(UiMsg::PopupDetailLoaded {
+            id: PopupId::Mcp,
+            key: "github".to_string(),
+            generation: 2,
+            result,
+        });
+    }
+    assert!(app.popup_deliveries.is_empty());
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
 }
 
 /// `ToComposer` closes every pop-up and leaves the line in the composer

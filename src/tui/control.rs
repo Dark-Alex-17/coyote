@@ -248,6 +248,30 @@ impl PopupLoads {
     fn is_newest(&self, id: PopupId, generation: u64) -> bool {
         self.0.contains(&(id, generation))
     }
+
+    fn forget(&mut self, id: PopupId) {
+        self.0.retain(|(loaded, _)| *loaded != id);
+    }
+}
+
+/// What pop-up `id` shows, as named in a notice about it.
+fn popup_noun(id: PopupId) -> &'static str {
+    match id {
+        PopupId::Mcp => "MCP servers",
+        PopupId::Tools => "tools",
+        PopupId::Skills => "skills",
+        PopupId::Vault => "vault",
+        PopupId::Clients => "clients",
+        PopupId::Models => "models",
+        PopupId::Roles => "roles",
+        PopupId::Rags => "RAGs",
+        PopupId::Sessions => "sessions",
+        PopupId::Agents => "agents",
+        PopupId::SignIn => "sign-in",
+        PopupId::McpAdd => "new MCP server form",
+        PopupId::ClientAdd => "new client form",
+        PopupId::AgentVars => "agent variables",
+    }
 }
 
 /// The fork of the control context a roster cancel runs on: it carries
@@ -744,11 +768,14 @@ impl App {
     }
 
     /// Asks for the data of pop-up `id`; of the loads asked for one
-    /// pop-up, only the newest is handed to it.
+    /// pop-up, only the newest is handed to it. A detail asked for
+    /// before this opening belongs to a pop-up that is gone, so it is
+    /// dropped too.
     pub(super) fn load_popup(&mut self, id: PopupId) {
         self.popup_loads += 1;
         let generation = self.popup_loads;
         self.popup_data_loads.stamp(id, generation);
+        self.popup_detail_loads.forget(id);
         self.control_requests
             .push(ControlRequest::LoadPopup { id, generation });
     }
@@ -798,7 +825,7 @@ impl App {
             Err(err) => self.transcript.push_notice(
                 self.notice_merge_from(),
                 NoticeKind::ToolWarning,
-                format!("Cannot load the pop-up: {err}"),
+                format!("Cannot load the {}: {err}", popup_noun(id)),
             ),
         }
     }
