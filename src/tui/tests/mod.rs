@@ -7231,10 +7231,10 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X"]);
+    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X", "Alt+O"]);
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Ctrl+X"]
+        ["?", "Alt+T", "Alt+S", "Ctrl+X", "Alt+O"]
     );
     for chord in chords(IDLE_STATUS_WITH_HELP) {
         assert!(
@@ -7273,7 +7273,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
 fn the_idle_status_never_ends_in_a_cut_hint() {
     let harness = Harness::standalone(80, 24);
     let entries: Vec<&str> = IDLE_STATUS_WITH_HELP.split("  ").collect();
-    for width in 30..=60u16 {
+    for width in 30..=80u16 {
         let row = harness
             .app
             .status_text(width)
@@ -7287,6 +7287,51 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
             next == 0 || row.len() + next > usize::from(width),
             "{width}: {row:?} leaves room for the next hint"
         );
+    }
+}
+
+/// After Alt+O the row names every area's letter with its label where it
+/// fits, and the letters alone wherever the labelled row does not fit, with
+/// the reopen and cancel keys still on it; narrower still, whole entries drop
+/// from the right.
+#[test]
+fn the_leader_row_keeps_every_entry_at_80_columns_and_never_cuts_one() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt(KeyCode::Char('o')));
+    let row = |width: u16| {
+        harness
+            .app
+            .status_text(width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(row(120), LEADER_STATUS);
+    assert_eq!(row(80), LEADER_STATUS_COMPACT);
+    let compact: Vec<&str> = LEADER_STATUS_COMPACT.split("  ").collect();
+    assert_eq!(compact.len(), LEADER_STATUS.split("  ").count());
+    assert!(compact.contains(&"Alt+O last") && compact.contains(&"Esc cancel"));
+    for width in 30..=120u16 {
+        let row = row(width);
+        assert!(row.len() <= usize::from(width), "{width}: {row:?}");
+        let kept: Vec<&str> = row.split("  ").collect();
+        let full: Vec<&str> = LEADER_STATUS.split("  ").collect();
+        assert!(
+            kept == full || kept == compact[..kept.len()],
+            "{width}: {row:?} cuts an entry"
+        );
+    }
+}
+
+/// The idle row ends in the pop-ups chord, and after Alt+O the row
+/// lists each area's letter instead.
+#[test]
+fn the_idle_and_leader_rows_wide_and_narrow() {
+    for (width, height) in [(120, 36), (80, 24)] {
+        let mut harness = Harness::standalone(width, height);
+        harness.app.set_theme(Theme::fallback(true));
+        assert_welcome_snapshot(&format!("idle_row_{width}x{height}"), &harness.draw());
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_welcome_snapshot(&format!("leader_row_{width}x{height}"), &harness.draw());
     }
 }
 
@@ -7786,6 +7831,34 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
     assert!(harness.app.roster().is_none());
     assert!(harness.app.turn.is_some());
     assert!(harness.draw().contains("Esc to interrupt"));
+}
+
+/// An area pop-up or the sign-in pop-up opened over a running turn takes
+/// Esc, so the status row keeps the turn but stops offering the interrupt
+/// until the pop-up closes.
+#[test]
+fn a_popup_over_a_turn_hides_esc_to_interrupt_until_it_closes() {
+    for id in [PopupId::Tools, PopupId::SignIn] {
+        let mut harness = Harness::standalone(80, 24);
+        harness.app.begin_turn("work", false);
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+        harness.app.open_popup(id, None);
+        assert!(
+            matches!(
+                (&harness.app.overlay, id),
+                (Some(Overlay::Popup(_)), PopupId::Tools)
+                    | (Some(Overlay::SignIn(_)), PopupId::SignIn)
+            ),
+            "{id:?}"
+        );
+        let frame = harness.draw();
+        assert!(frame.contains("Working . 0s"), "{id:?}: {frame}");
+        assert!(!frame.contains("Esc to interrupt"), "{id:?}: {frame}");
+        harness.app.close_popups();
+        assert!(harness.app.overlay.is_none(), "{id:?}");
+        assert!(harness.app.turn.is_some(), "{id:?}");
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+    }
 }
 
 /// `q` and Alt+Q close the tasks pop-up opened over a draft: the draft is

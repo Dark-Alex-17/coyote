@@ -188,11 +188,17 @@ const KEYS_COMMAND: &str = "keys";
 const THREADS_COMMAND: &str = "threads";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
-const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
-const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+const IDLE_STATUS_WITH_HELP: &str =
+    "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
+/// The status row after Alt+O: the letter of each area's pop-up.
+const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
+/// The leader row where the full one does not fit. Ten area labels cannot
+/// share 80 columns with the other entries, so the letters stand alone.
+const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
@@ -224,6 +230,16 @@ fn hint_spans(entries: &[&'static str], width: usize, theme: &Theme) -> Vec<Span
         }
     }
     spans
+}
+
+/// The leader row's entries for a status row `width` columns wide.
+fn leader_entries(width: usize) -> Vec<&'static str> {
+    let row = if LEADER_STATUS.width() <= width {
+        LEADER_STATUS
+    } else {
+        LEADER_STATUS_COMPACT
+    };
+    row.split("  ").collect()
 }
 
 /// Rows of the rule under the transcript on a frame `area_height` tall
@@ -649,9 +665,11 @@ pub(crate) struct App {
     /// The overlays the open ones were opened from, the newest last;
     /// closing an overlay gives back the one under it.
     overlay_stack: Vec<Overlay>,
-    /// The pop-up opened last, kept once it is closed.
-    #[allow(dead_code)] // `TASK-1133` reopens it from the leader key
+    /// The area pop-up opened last, kept once it is closed; Alt+O twice
+    /// reopens it.
     last_popup: Option<PopupId>,
+    /// Whether Alt+O was the last key, so the next one picks a pop-up.
+    leader_armed: bool,
     /// The threads folded in the threads pop-up, by fold key; kept while
     /// the pop-up is closed.
     thread_folds: HashSet<String>,
@@ -779,6 +797,7 @@ impl App {
             overlay: None,
             overlay_stack: Vec::new(),
             last_popup: None,
+            leader_armed: false,
             thread_folds: HashSet::new(),
             roster_sources: RosterSources::default(),
             child_live: ChildLive::default(),
@@ -1099,7 +1118,19 @@ impl App {
                 .pager()
                 .is_some_and(|pager| pager.question_id().is_some()),
             composer_selection: self.composer.has_selection(),
+            leader_armed: self.leader_active(),
         }
+    }
+
+    /// Whether Alt+O still picks a pop-up: a question or a panel that
+    /// arrived after it takes the next key instead.
+    fn leader_active(&self) -> bool {
+        self.leader_armed
+            && self.prompts.is_empty()
+            && matches!(
+                self.overlay,
+                None | Some(Overlay::Popup(_) | Overlay::SignIn(_))
+            )
     }
 
     /// Whether the front question fits both the cap the frame allows and
@@ -1177,7 +1208,9 @@ impl App {
         } else {
             Overlay::Popup(popup)
         });
-        self.last_popup = Some(id);
+        if !id.opens_over_opener() {
+            self.last_popup = Some(id);
+        }
     }
 
     /// Closes every pop-up open, back to what the first was opened over.
@@ -1979,7 +2012,8 @@ impl App {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         self.settle_welcome_sweep();
-        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
+        // The Esc that backs out of the leader does nothing else.
+        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty() && !self.leader_active();
         // Like the composer's, a question field's selection takes the
         // first Esc, so the typed answer survives; the next one cancels.
         if esc
@@ -2001,6 +2035,7 @@ impl App {
             self.schedule_frame();
         }
         let action = keys::map_key(key, &self.key_context());
+        self.leader_armed = false;
         // An Esc with nothing to do but clear the selection stops there;
         // one that would interrupt, cancel or close goes on to do it.
         if cleared && esc && matches!(action, Action::IdleEsc | Action::Nothing) {
@@ -2614,6 +2649,21 @@ impl App {
                 self.pop_overlay();
                 None
             }
+            Action::ArmLeader => {
+                self.leader_armed = true;
+                None
+            }
+            Action::DisarmLeader => None,
+            Action::OpenPopup(id) => {
+                self.open_popup(id, None);
+                None
+            }
+            Action::OpenLastPopup => {
+                if let Some(id) = self.last_popup {
+                    self.open_popup(id, None);
+                }
+                None
+            }
             Action::Nothing => None,
         };
         self.settle_escalation_answers();
@@ -3101,7 +3151,9 @@ impl App {
     /// style changed, so a shared style would let a turn's first frame
     /// skip the letters it has in common with the hint and leave a torn
     /// word in the output stream. Modifiers survive `NO_COLOR`, so this
-    /// holds there too. The idle hint is fitted to `width` columns.
+    /// holds there too. The idle hint is fitted to `width` columns. After
+    /// Alt+O the row lists the pop-ups' letters even over a turn or a
+    /// pop-up, since the next key goes to the leader alone.
     fn status_text(&self, width: u16) -> Option<Line<'static>> {
         if self.exiting {
             return Some(Line::from(Span::styled(
@@ -3109,23 +3161,28 @@ impl App {
                 self.theme.status_runtime,
             )));
         }
+        if self.leader_active() {
+            return Some(Line::from(hint_spans(
+                &leader_entries(usize::from(width)),
+                usize::from(width),
+                &self.theme,
+            )));
+        }
         let Some(turn) = self.turn.as_ref() else {
-            // The key help and the tasks pop-up take the chords the idle
-            // hint names.
-            if !self.prompts.is_empty() || self.covers_transcript() {
+            if !self.prompts.is_empty() {
                 return None;
             }
-            let status = if self.key_context().question_mark_opens_help() {
-                IDLE_STATUS_WITH_HELP
-            } else {
-                IDLE_STATUS
+            let entries: Vec<&'static str> = match &self.overlay {
+                // A pop-up takes the chords the idle hint names and
+                // names its own keys instead.
+                Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => {
+                    popup.hint(width).split("  ").collect()
+                }
+                // The key help and the other panels over the transcript
+                // take those chords too.
+                _ if self.covers_transcript() => return None,
+                _ => self.idle_entries(),
             };
-            let mut entries: Vec<&'static str> = status.split("  ").collect();
-            if self.notices.store().unread() > 0
-                && let Some(threads) = entries.iter().position(|entry| *entry == THREADS_HINT)
-            {
-                entries.insert(threads + 1, NOTICES_HINT);
-            }
             return Some(Line::from(hint_spans(
                 &entries,
                 usize::from(width),
@@ -3155,8 +3212,26 @@ impl App {
         Some(Line::from(spans))
     }
 
-    /// Whether the key help or a pop-up is open over the transcript,
-    /// taking Esc and the panel chords.
+    /// The idle hint's entries: `?` first when it opens the key help, and
+    /// the notifications chord after the threads one while a notice is
+    /// unread.
+    fn idle_entries(&self) -> Vec<&'static str> {
+        let status = if self.key_context().question_mark_opens_help() {
+            IDLE_STATUS_WITH_HELP
+        } else {
+            IDLE_STATUS
+        };
+        let mut entries: Vec<&'static str> = status.split("  ").collect();
+        if self.notices.store().unread() > 0
+            && let Some(threads) = entries.iter().position(|entry| *entry == THREADS_HINT)
+        {
+            entries.insert(threads + 1, NOTICES_HINT);
+        }
+        entries
+    }
+
+    /// Whether the key help, a panel or a pop-up is open over the
+    /// transcript, taking Esc and the panel chords.
     fn covers_transcript(&self) -> bool {
         matches!(
             self.overlay,
@@ -3166,6 +3241,8 @@ impl App {
                     | Overlay::Threads(_)
                     | Overlay::Todo(_)
                     | Overlay::Notices(_)
+                    | Overlay::Popup(_)
+                    | Overlay::SignIn(_)
             )
         )
     }

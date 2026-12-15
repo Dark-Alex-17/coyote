@@ -2,7 +2,7 @@
 //! the action the app takes. Nothing here touches the terminal, so every
 //! binding is pinned by a plain table test.
 
-use super::popups::PopupKey;
+use super::popups::{PopupId, PopupKey};
 use crate::prompt::PromptAnswer;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
@@ -195,6 +195,9 @@ pub(crate) struct KeyContext {
     /// Whether the composer has text selected, with the mouse or
     /// Shift+Left/Right; Alt+C then copies it.
     pub(crate) composer_selection: bool,
+    /// Whether Alt+O was the last key: the next one picks a pop-up and
+    /// reaches nothing else.
+    pub(crate) leader_armed: bool,
 }
 
 impl KeyContext {
@@ -426,6 +429,14 @@ pub(crate) enum Action {
     PopupInput(PopupKey),
     /// Close the open pop-up, back to what it was opened from.
     PopupClose,
+    /// Wait for the key that picks a pop-up.
+    ArmLeader,
+    /// Back out of picking a pop-up.
+    DisarmLeader,
+    /// Open an area's pop-up in place of any pop-up open.
+    OpenPopup(PopupId),
+    /// Open the area pop-up opened last, if there was one.
+    OpenLastPopup,
     Nothing,
 }
 
@@ -449,6 +460,23 @@ pub(crate) enum HelpContext {
     TodoPopup,
     NoticeList,
     NoticeOpen,
+    /// The key after Alt+O.
+    Leader,
+    /// Every pop-up's keys, whichever area it shows.
+    Popups,
+    McpPopup,
+    ToolsPopup,
+    SkillsPopup,
+    VaultPopup,
+    ClientsPopup,
+    ModelsPopup,
+    RolesPopup,
+    RagsPopup,
+    SessionsPopup,
+    AgentsPopup,
+    PopupForm,
+    PopupDialog,
+    SignIn,
     KeyHelp,
 }
 
@@ -470,6 +498,21 @@ impl HelpContext {
             HelpContext::TodoPopup => "Todo pop-up",
             HelpContext::NoticeList => "Notifications",
             HelpContext::NoticeOpen => "Opened notification",
+            HelpContext::Leader => "After Alt+O",
+            HelpContext::Popups => "Pop-ups",
+            HelpContext::McpPopup => "MCP servers pop-up",
+            HelpContext::ToolsPopup => "Tools pop-up",
+            HelpContext::SkillsPopup => "Skills pop-up",
+            HelpContext::VaultPopup => "Vault pop-up",
+            HelpContext::ClientsPopup => "Clients pop-up",
+            HelpContext::ModelsPopup => "Models pop-up",
+            HelpContext::RolesPopup => "Roles pop-up",
+            HelpContext::RagsPopup => "RAGs pop-up",
+            HelpContext::SessionsPopup => "Sessions pop-up",
+            HelpContext::AgentsPopup => "Agents pop-up",
+            HelpContext::PopupForm => "Pop-up form",
+            HelpContext::PopupDialog => "Pop-up dialog",
+            HelpContext::SignIn => "Sign in pop-up",
             HelpContext::KeyHelp => "This help",
         }
     }
@@ -587,6 +630,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(Composer, "Alt+Z", "Mute or unmute notifications"),
         row(Composer, "Alt+A", "Open the notifications list"),
+        row(
+            Composer,
+            "Alt+O",
+            "Open a pop-up: its letter next, or Alt+O again for the last one",
+        ),
         row(Composer, "?", "Show this help, on an empty composer"),
         row(
             Composer,
@@ -927,6 +975,133 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "q / Alt+Q / Esc / Ctrl+C",
             "Close the notification and go back to the list",
         ),
+        row(Leader, "a", "Open the agents pop-up"),
+        row(Leader, "s", "Open the sessions pop-up"),
+        row(Leader, "o", "Open the models pop-up"),
+        row(Leader, "r", "Open the roles pop-up"),
+        row(Leader, "g", "Open the RAGs pop-up"),
+        row(Leader, "t", "Open the tools pop-up"),
+        row(Leader, "k", "Open the skills pop-up"),
+        row(Leader, "m", "Open the MCP servers pop-up"),
+        row(Leader, "v", "Open the vault pop-up"),
+        row(Leader, "c", "Open the clients pop-up"),
+        row(Leader, "Alt+O", "Open the pop-up opened last"),
+        row(Leader, "Esc", "Cancel; any other key cancels too"),
+        row(
+            Popups,
+            "Up / Down",
+            "Move the highlight, or scroll the details",
+        ),
+        row(
+            Popups,
+            "PgUp / PgDn",
+            "Move the highlight or scroll the details a page",
+        ),
+        row(
+            Popups,
+            "Left / Right",
+            "Go back to the list, or into the details",
+        ),
+        row(
+            Popups,
+            "Tab / Shift+Tab",
+            "Go to the next or previous pane or field",
+        ),
+        row(
+            Popups,
+            "Enter",
+            "Open the highlighted row, or run the highlighted action",
+        ),
+        row(
+            Popups,
+            "Space",
+            "Turn the highlighted row on or off, where it has a switch",
+        ),
+        row(Popups, "/", "Filter the list"),
+        row(
+            Popups,
+            "c",
+            "Put the highlighted action's command in the composer, without running it",
+        ),
+        row(Popups, "?", "Show this help, outside a filter or field"),
+        row(Popups, "Alt+O", "Open another pop-up in place of this one"),
+        row(
+            Popups,
+            "Esc",
+            "Clear the filter or leave the field, or else close the pop-up",
+        ),
+        row(
+            Popups,
+            "q / Alt+Q / Ctrl+C",
+            "Close the pop-up; in a filter or field, q is typed",
+        ),
+        row(McpPopup, "e / d", "Enable or disable the server"),
+        row(McpPopup, "a", "Sign in to the server"),
+        row(McpPopup, "n", "Add a server"),
+        row(McpPopup, "E", "Edit mcp.json"),
+        row(McpPopup, "v", "Add the vault secret the server is missing"),
+        row(ToolsPopup, "Space", "Turn the tool on or off"),
+        row(SkillsPopup, "Enter", "Load or unload the skill"),
+        row(SkillsPopup, "e", "Edit the skill in $EDITOR"),
+        row(SkillsPopup, "n", "Write a new skill"),
+        row(SkillsPopup, "D", "Delete the skill"),
+        row(VaultPopup, "r", "Reveal the secret"),
+        row(VaultPopup, "u", "Update the secret"),
+        row(VaultPopup, "n", "Add a secret"),
+        row(VaultPopup, "D", "Delete the secret"),
+        row(ClientsPopup, "a", "Sign in to the client"),
+        row(ClientsPopup, "m", "Show the client's models"),
+        row(ClientsPopup, "n", "Add a client"),
+        row(ClientsPopup, "D", "Remove the client"),
+        row(ModelsPopup, "Enter", "Use the model"),
+        row(RolesPopup, "Enter", "Use the role"),
+        row(RolesPopup, "x", "Exit the session"),
+        row(RolesPopup, "n", "Write a new role"),
+        row(RolesPopup, "D", "Delete the role"),
+        row(RagsPopup, "Enter", "Use the RAG, or start a temporary one"),
+        row(RagsPopup, "x", "Stop using the RAG"),
+        row(RagsPopup, "R", "Rebuild the RAG"),
+        row(RagsPopup, "e", "Edit the RAG's documents"),
+        row(RagsPopup, "s", "Show the sources of the last answer"),
+        row(RagsPopup, "i", "Show the RAG's info"),
+        row(RagsPopup, "n", "Make a new RAG"),
+        row(RagsPopup, "a", "Attach a RAG"),
+        row(
+            SessionsPopup,
+            "Enter",
+            "Switch to the session, or start a temporary one",
+        ),
+        row(SessionsPopup, "n", "Start a new named session"),
+        row(SessionsPopup, "x", "Exit the session"),
+        row(SessionsPopup, "D", "Delete the session"),
+        row(
+            AgentsPopup,
+            "Enter",
+            "Start the agent in a new session or a saved one",
+        ),
+        row(AgentsPopup, "i", "Show the running agent's info"),
+        row(AgentsPopup, "E", "Edit the agent's config"),
+        row(AgentsPopup, "x", "Exit the agent"),
+        row(
+            PopupForm,
+            "Tab / Shift+Tab",
+            "Go to the next or previous field",
+        ),
+        row(PopupForm, "Ctrl+S", "Save"),
+        row(
+            PopupForm,
+            "Delete",
+            "Remove the item under the cursor from a list field",
+        ),
+        row(PopupForm, "Esc", "Cancel the form"),
+        row(PopupDialog, "Up / Down", "Choose"),
+        row(PopupDialog, "Enter", "Confirm the choice"),
+        row(PopupDialog, "Esc", "Back out without choosing"),
+        row(SignIn, "Enter", "Sign in with the pasted code"),
+        row(SignIn, "y", "Copy the sign-in link"),
+        row(SignIn, "o", "Open the link in the browser again"),
+        row(SignIn, "p", "Paste the code instead"),
+        row(SignIn, "Ctrl+C", "Cancel the sign-in"),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
         row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
@@ -949,6 +1124,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         KeyCode::Char('z') if ctrl => return Action::Suspend,
         KeyCode::Char('l') if ctrl => return Action::ScheduleFrame,
         _ => {}
+    }
+    if ctx.leader_armed {
+        return leader_key(key, code);
     }
     let modal = match ctx.layer() {
         Layer::Overlay(OverlayKind::Pager(mode)) => {
@@ -1094,6 +1272,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
             KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
             KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
+            KeyCode::Char('o') if alt && !ctrl => Action::ArmLeader,
             KeyCode::Char('t') if ctrl => Action::OpenPager,
             // A band is the innermost thing open, so the quit chords
             // close it first, as Esc does.
@@ -1371,9 +1550,11 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
 /// A pop-up's keys: Ctrl+C and Alt+Q close it from any pane, and a
 /// lower-case `q` closes it too unless a filter or form field has the
 /// focus, which types it. Esc goes to the pop-up from any pane, so it can
-/// clear a filter or leave a field before it closes. The rest, a capital
-/// `Q` included, go to the pop-up, and nothing under it is reached. A
-/// letter keeps its case, told by the key as typed or by Shift.
+/// clear a filter or leave a field before it closes. Alt+O picks another
+/// pop-up, and `?` opens the key help outside a field. A field also gets
+/// the Ctrl chords, Ctrl+S for a form's save among them. The rest, a
+/// capital `Q` included, go to the pop-up, and nothing under it is
+/// reached. A letter keeps its case, told by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1382,10 +1563,13 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let typing = matches!(pane, PopupPane::Filter | PopupPane::Form);
     let popup_key = match code {
         KeyCode::Esc => PopupKey::Esc,
+        KeyCode::F(_) => return Action::Nothing,
         KeyCode::Char('c') if ctrl => return Action::PopupClose,
         KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
-        _ if ctrl || alt => return Action::Nothing,
+        KeyCode::Char('o') if alt && !ctrl => return Action::ArmLeader,
+        _ if alt || (ctrl && !typing) => return Action::Nothing,
         KeyCode::Char('q') if !typing && !upper => return Action::PopupClose,
+        KeyCode::Char('?') if !typing => return Action::ToggleHelp,
         KeyCode::Up => PopupKey::Up,
         KeyCode::Down => PopupKey::Down,
         KeyCode::PageUp => PopupKey::PageUp,
@@ -1403,6 +1587,30 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         _ => return Action::Nothing,
     };
     Action::PopupInput(popup_key)
+}
+
+/// The key after Alt+O: an area's letter opens its pop-up, Alt+O again
+/// the one opened last, and any other key backs out doing nothing else.
+fn leader_key(key: KeyEvent, code: KeyCode) -> Action {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let id = match code {
+        KeyCode::Esc => return Action::DisarmLeader,
+        KeyCode::Char('o') if alt && !ctrl => return Action::OpenLastPopup,
+        _ if ctrl || alt => return Action::Nothing,
+        KeyCode::Char('a') => PopupId::Agents,
+        KeyCode::Char('s') => PopupId::Sessions,
+        KeyCode::Char('o') => PopupId::Models,
+        KeyCode::Char('r') => PopupId::Roles,
+        KeyCode::Char('g') => PopupId::Rags,
+        KeyCode::Char('t') => PopupId::Tools,
+        KeyCode::Char('k') => PopupId::Skills,
+        KeyCode::Char('m') => PopupId::Mcp,
+        KeyCode::Char('v') => PopupId::Vault,
+        KeyCode::Char('c') => PopupId::Clients,
+        _ => return Action::Nothing,
+    };
+    Action::OpenPopup(id)
 }
 
 /// The pager's keys: less's motions over the text, a find field, Tab
@@ -1531,6 +1739,7 @@ mod tests {
         child_thread: false,
         question_pager: false,
         composer_selection: false,
+        leader_armed: false,
     };
 
     #[test]
@@ -3341,13 +3550,53 @@ mod tests {
         overlay: Some(OverlayKind::Help),
         ..RUNNING_TYPING
     };
+    const LEADER: KeyContext = KeyContext {
+        leader_armed: true,
+        ..IDLE
+    };
+    const POPUP_LIST: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Popup(PopupPane::List)),
+        ..IDLE
+    };
+    const POPUP_DETAIL: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Popup(PopupPane::Detail)),
+        ..IDLE
+    };
+    const POPUP_FILTER: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Popup(PopupPane::Filter)),
+        ..IDLE
+    };
+    const POPUP_FORM: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Popup(PopupPane::Form)),
+        ..IDLE
+    };
+    const POPUP_DIALOG: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Popup(PopupPane::Dialog)),
+        ..IDLE
+    };
+    const SIGN_IN: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::SignIn(PopupPane::Dialog)),
+        ..IDLE
+    };
 
     /// The contexts the key help is checked in, each with the help
     /// contexts whose rows apply there.
     fn swept_contexts() -> Vec<(KeyContext, Vec<HelpContext>)> {
         use HelpContext as H;
         let composer = [H::Anywhere, H::Transcript, H::Composer, H::ComposerEditing];
-        let groups: [(&[KeyContext], Vec<HelpContext>); 13] = [
+        let areas = [
+            H::McpPopup,
+            H::ToolsPopup,
+            H::SkillsPopup,
+            H::VaultPopup,
+            H::ClientsPopup,
+            H::ModelsPopup,
+            H::RolesPopup,
+            H::RagsPopup,
+            H::SessionsPopup,
+            H::AgentsPopup,
+        ];
+        let groups: [(&[KeyContext], Vec<HelpContext>); 19] = [
             (
                 &[
                     IDLE,
@@ -3399,6 +3648,21 @@ mod tests {
                 &[NOTICE_BODY, NOTICE_LIST],
                 vec![H::Anywhere, H::NoticeOpen],
             ),
+            (&[LEADER], vec![H::Anywhere, H::Leader]),
+            (
+                &[POPUP_LIST, POPUP_DETAIL],
+                [&[H::Anywhere, H::Popups], &areas[..]].concat(),
+            ),
+            (&[POPUP_FILTER], vec![H::Anywhere, H::Popups]),
+            (&[POPUP_FORM], vec![H::Anywhere, H::Popups, H::PopupForm]),
+            (
+                &[POPUP_DIALOG],
+                vec![H::Anywhere, H::Popups, H::PopupDialog],
+            ),
+            (
+                &[SIGN_IN],
+                vec![H::Anywhere, H::Popups, H::PopupDialog, H::SignIn],
+            ),
         ];
         let mut swept: Vec<(KeyContext, Vec<HelpContext>)> = groups
             .into_iter()
@@ -3424,6 +3688,9 @@ mod tests {
         let control = |code: KeyCode| press(code, KeyModifiers::CONTROL);
         let typed = |key: KeyEvent, ctx: KeyContext| (key, ctx, Action::ComposerInput(key));
         let cancelled = || Action::Answer(PromptAnswer::Cancelled);
+        let opens = |c: char, id: PopupId| (letter(c), LEADER, Action::OpenPopup(id));
+        let to_popup = Action::PopupInput;
+        let acts = |c: char| (letter(c), POPUP_LIST, Action::PopupInput(PopupKey::Act(c)));
         vec![
             (
                 H::Anywhere,
@@ -3608,6 +3875,14 @@ mod tests {
                 vec![
                     (alt(KeyCode::Char('a')), IDLE, Action::OpenNotices),
                     (alt(KeyCode::Char('a')), TYPING, Action::OpenNotices),
+                ],
+            ),
+            (
+                H::Composer,
+                "Alt+O",
+                vec![
+                    (alt(KeyCode::Char('o')), IDLE, Action::ArmLeader),
+                    (alt(KeyCode::Char('o')), PALETTE, Action::ArmLeader),
                 ],
             ),
             (
@@ -4484,6 +4759,268 @@ mod tests {
                     (ctrl('c'), NOTICE_LIST, Action::CloseNotice),
                 ],
             ),
+            (H::Leader, "a", vec![opens('a', PopupId::Agents)]),
+            (H::Leader, "s", vec![opens('s', PopupId::Sessions)]),
+            (H::Leader, "o", vec![opens('o', PopupId::Models)]),
+            (H::Leader, "r", vec![opens('r', PopupId::Roles)]),
+            (H::Leader, "g", vec![opens('g', PopupId::Rags)]),
+            (H::Leader, "t", vec![opens('t', PopupId::Tools)]),
+            (H::Leader, "k", vec![opens('k', PopupId::Skills)]),
+            (H::Leader, "m", vec![opens('m', PopupId::Mcp)]),
+            (H::Leader, "v", vec![opens('v', PopupId::Vault)]),
+            (H::Leader, "c", vec![opens('c', PopupId::Clients)]),
+            (
+                H::Leader,
+                "Alt+O",
+                vec![(alt(KeyCode::Char('o')), LEADER, Action::OpenLastPopup)],
+            ),
+            (
+                H::Leader,
+                "Esc",
+                vec![(plain(KeyCode::Esc), LEADER, Action::DisarmLeader)],
+            ),
+            (
+                H::Popups,
+                "Up / Down",
+                vec![
+                    (plain(KeyCode::Up), POPUP_LIST, to_popup(PopupKey::Up)),
+                    (plain(KeyCode::Down), POPUP_DETAIL, to_popup(PopupKey::Down)),
+                ],
+            ),
+            (
+                H::Popups,
+                "PgUp / PgDn",
+                vec![
+                    (
+                        plain(KeyCode::PageUp),
+                        POPUP_LIST,
+                        to_popup(PopupKey::PageUp),
+                    ),
+                    (
+                        plain(KeyCode::PageDown),
+                        POPUP_DETAIL,
+                        to_popup(PopupKey::PageDown),
+                    ),
+                ],
+            ),
+            (
+                H::Popups,
+                "Left / Right",
+                vec![
+                    (plain(KeyCode::Left), POPUP_DETAIL, to_popup(PopupKey::Left)),
+                    (plain(KeyCode::Right), POPUP_LIST, to_popup(PopupKey::Right)),
+                ],
+            ),
+            (
+                H::Popups,
+                "Tab / Shift+Tab",
+                vec![
+                    (plain(KeyCode::Tab), POPUP_LIST, to_popup(PopupKey::Tab)),
+                    (
+                        plain(KeyCode::BackTab),
+                        POPUP_DETAIL,
+                        to_popup(PopupKey::BackTab),
+                    ),
+                ],
+            ),
+            (
+                H::Popups,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (
+                H::Popups,
+                "Space",
+                vec![(letter(' '), POPUP_LIST, to_popup(PopupKey::Space))],
+            ),
+            (
+                H::Popups,
+                "/",
+                vec![(letter('/'), POPUP_LIST, to_popup(PopupKey::Filter))],
+            ),
+            (H::Popups, "c", vec![acts('c')]),
+            (
+                H::Popups,
+                "?",
+                vec![
+                    (letter('?'), POPUP_LIST, Action::ToggleHelp),
+                    (letter('?'), SIGN_IN, Action::ToggleHelp),
+                ],
+            ),
+            (
+                H::Popups,
+                "Alt+O",
+                vec![
+                    (alt(KeyCode::Char('o')), POPUP_LIST, Action::ArmLeader),
+                    (alt(KeyCode::Char('o')), POPUP_FORM, Action::ArmLeader),
+                ],
+            ),
+            (
+                H::Popups,
+                "Esc",
+                vec![
+                    (plain(KeyCode::Esc), POPUP_LIST, to_popup(PopupKey::Esc)),
+                    (plain(KeyCode::Esc), POPUP_FILTER, to_popup(PopupKey::Esc)),
+                ],
+            ),
+            (
+                H::Popups,
+                "q / Alt+Q / Ctrl+C",
+                vec![
+                    (letter('q'), POPUP_LIST, Action::PopupClose),
+                    (alt(KeyCode::Char('q')), POPUP_FILTER, Action::PopupClose),
+                    (ctrl('c'), POPUP_FORM, Action::PopupClose),
+                ],
+            ),
+            (H::McpPopup, "e / d", vec![acts('e'), acts('d')]),
+            (H::McpPopup, "a", vec![acts('a')]),
+            (H::McpPopup, "n", vec![acts('n')]),
+            (H::McpPopup, "E", vec![acts('E')]),
+            (H::McpPopup, "v", vec![acts('v')]),
+            (
+                H::ToolsPopup,
+                "Space",
+                vec![(letter(' '), POPUP_LIST, to_popup(PopupKey::Space))],
+            ),
+            (
+                H::SkillsPopup,
+                "Enter",
+                vec![(
+                    plain(KeyCode::Enter),
+                    POPUP_DETAIL,
+                    to_popup(PopupKey::Enter),
+                )],
+            ),
+            (H::SkillsPopup, "e", vec![acts('e')]),
+            (H::SkillsPopup, "n", vec![acts('n')]),
+            (H::SkillsPopup, "D", vec![acts('D')]),
+            (H::VaultPopup, "r", vec![acts('r')]),
+            (H::VaultPopup, "u", vec![acts('u')]),
+            (H::VaultPopup, "n", vec![acts('n')]),
+            (H::VaultPopup, "D", vec![acts('D')]),
+            (H::ClientsPopup, "a", vec![acts('a')]),
+            (H::ClientsPopup, "m", vec![acts('m')]),
+            (H::ClientsPopup, "n", vec![acts('n')]),
+            (H::ClientsPopup, "D", vec![acts('D')]),
+            (
+                H::ModelsPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (
+                H::RolesPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (H::RolesPopup, "x", vec![acts('x')]),
+            (H::RolesPopup, "n", vec![acts('n')]),
+            (H::RolesPopup, "D", vec![acts('D')]),
+            (
+                H::RagsPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (H::RagsPopup, "x", vec![acts('x')]),
+            (H::RagsPopup, "R", vec![acts('R')]),
+            (H::RagsPopup, "e", vec![acts('e')]),
+            (H::RagsPopup, "s", vec![acts('s')]),
+            (H::RagsPopup, "i", vec![acts('i')]),
+            (H::RagsPopup, "n", vec![acts('n')]),
+            (H::RagsPopup, "a", vec![acts('a')]),
+            (
+                H::SessionsPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (H::SessionsPopup, "n", vec![acts('n')]),
+            (H::SessionsPopup, "x", vec![acts('x')]),
+            (H::SessionsPopup, "D", vec![acts('D')]),
+            (
+                H::AgentsPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
+            ),
+            (H::AgentsPopup, "i", vec![acts('i')]),
+            (H::AgentsPopup, "E", vec![acts('E')]),
+            (H::AgentsPopup, "x", vec![acts('x')]),
+            (
+                H::PopupForm,
+                "Tab / Shift+Tab",
+                vec![
+                    (plain(KeyCode::Tab), POPUP_FORM, to_popup(PopupKey::Tab)),
+                    (
+                        plain(KeyCode::BackTab),
+                        POPUP_FORM,
+                        to_popup(PopupKey::BackTab),
+                    ),
+                ],
+            ),
+            (
+                H::PopupForm,
+                "Ctrl+S",
+                vec![(ctrl('s'), POPUP_FORM, to_popup(PopupKey::Text(ctrl('s'))))],
+            ),
+            (
+                H::PopupForm,
+                "Delete",
+                vec![(
+                    plain(KeyCode::Delete),
+                    POPUP_FORM,
+                    to_popup(PopupKey::Text(plain(KeyCode::Delete))),
+                )],
+            ),
+            (
+                H::PopupForm,
+                "Esc",
+                vec![(plain(KeyCode::Esc), POPUP_FORM, to_popup(PopupKey::Esc))],
+            ),
+            (
+                H::PopupDialog,
+                "Up / Down",
+                vec![
+                    (plain(KeyCode::Up), POPUP_DIALOG, to_popup(PopupKey::Up)),
+                    (plain(KeyCode::Down), POPUP_DIALOG, to_popup(PopupKey::Down)),
+                ],
+            ),
+            (
+                H::PopupDialog,
+                "Enter",
+                vec![(
+                    plain(KeyCode::Enter),
+                    POPUP_DIALOG,
+                    to_popup(PopupKey::Enter),
+                )],
+            ),
+            (
+                H::PopupDialog,
+                "Esc",
+                vec![(plain(KeyCode::Esc), POPUP_DIALOG, to_popup(PopupKey::Esc))],
+            ),
+            (
+                H::SignIn,
+                "Enter",
+                vec![(plain(KeyCode::Enter), SIGN_IN, to_popup(PopupKey::Enter))],
+            ),
+            (
+                H::SignIn,
+                "y",
+                vec![(letter('y'), SIGN_IN, to_popup(PopupKey::Act('y')))],
+            ),
+            (
+                H::SignIn,
+                "o",
+                vec![(letter('o'), SIGN_IN, to_popup(PopupKey::Act('o')))],
+            ),
+            (
+                H::SignIn,
+                "p",
+                vec![(letter('p'), SIGN_IN, to_popup(PopupKey::Act('p')))],
+            ),
+            (
+                H::SignIn,
+                "Ctrl+C",
+                vec![(ctrl('c'), SIGN_IN, Action::PopupClose)],
+            ),
             (
                 H::KeyHelp,
                 "j / k / Up / Down",
@@ -4541,6 +5078,16 @@ mod tests {
                 | Action::PopupChar(_)
                 | Action::PagerFindChar(_)
                 | Action::Nothing
+        )
+    }
+
+    /// A letter or a field's key handed to the open pop-up, which alone
+    /// knows what it does there; its area's help rows name the ones it
+    /// binds.
+    fn popup_decides(action: &Action) -> bool {
+        matches!(
+            action,
+            Action::PopupInput(PopupKey::Act(_) | PopupKey::Text(_))
         )
     }
 
@@ -4818,7 +5365,8 @@ mod tests {
     /// Every binding the key map reaches, in every swept context, is
     /// that key with that action among the replays of a help row
     /// applying there; modifiers the key map ignores for the key do not
-    /// count as a different key.
+    /// count as a different key. A key the open pop-up decides on is left
+    /// to its area's rows.
     #[test]
     fn every_binding_the_key_map_reaches_has_a_help_row() {
         let examples = help_examples();
@@ -4835,7 +5383,7 @@ mod tests {
                 .collect();
             for key in key_universe() {
                 let action = map_key(key, &ctx);
-                if passes_through(&action) {
+                if passes_through(&action) || popup_decides(&action) {
                     continue;
                 }
                 let named = normalise(without_ignored_modifiers(key, &ctx));
@@ -5367,6 +5915,98 @@ mod tests {
         }
     }
 
+    /// A form or filter field gets the Ctrl chords, so a form can save on
+    /// Ctrl+S, and `?`; a list ignores the chords and opens the help on
+    /// `?`. Ctrl+C closes from both.
+    #[test]
+    fn a_popup_field_takes_the_ctrl_chords_and_the_question_mark() {
+        let mark = plain(KeyCode::Char('?'));
+        for ctx in [POPUP_FORM, POPUP_FILTER] {
+            for key in [ctrl('s'), ctrl('u'), ctrl('w'), mark] {
+                assert_eq!(
+                    map_key(key, &ctx),
+                    Action::PopupInput(PopupKey::Text(key)),
+                    "{key:?} in {ctx:?}"
+                );
+            }
+            assert_eq!(map_key(ctrl('c'), &ctx), Action::PopupClose, "{ctx:?}");
+            assert_eq!(map_key(plain(KeyCode::F(2)), &ctx), Action::Nothing);
+        }
+        for ctx in [POPUP_LIST, POPUP_DETAIL, POPUP_DIALOG] {
+            assert_eq!(map_key(ctrl('s'), &ctx), Action::Nothing, "{ctx:?}");
+            assert_eq!(map_key(mark, &ctx), Action::ToggleHelp, "{ctx:?}");
+        }
+    }
+
+    /// Alt+O waits for a pop-up's letter on the composer, under a band and
+    /// in any pane of a pop-up; a question or another overlay keeps it.
+    #[test]
+    fn alt_o_arms_the_leader_from_the_composer_and_a_popup() {
+        let alt_o = press(KeyCode::Char('o'), KeyModifiers::ALT);
+        for ctx in [
+            IDLE,
+            TYPING,
+            RUNNING,
+            PALETTE,
+            SEARCH,
+            VI_NORMAL,
+            POPUP_LIST,
+            POPUP_DETAIL,
+            POPUP_FILTER,
+            POPUP_FORM,
+            POPUP_DIALOG,
+            SIGN_IN,
+        ] {
+            assert_eq!(map_key(alt_o, &ctx), Action::ArmLeader, "{ctx:?}");
+        }
+        for ctx in [CONFIRM, INPUT, SELECT, HELP, ROSTER, BROWSE, TODO, NOTICES] {
+            assert_ne!(map_key(alt_o, &ctx), Action::ArmLeader, "{ctx:?}");
+        }
+    }
+
+    /// Once armed, an area's letter opens its pop-up whatever its case,
+    /// Alt+O the last one and Esc backs out; any other key does nothing
+    /// but back out, and the terminal's own keys still work.
+    #[test]
+    fn the_leader_takes_one_key_and_reaches_nothing_else() {
+        let letter = |c: char| plain(KeyCode::Char(c));
+        let over_popup = KeyContext {
+            leader_armed: true,
+            ..POPUP_FORM
+        };
+        let cases = [
+            (letter('m'), Action::OpenPopup(PopupId::Mcp)),
+            (letter('M'), Action::OpenPopup(PopupId::Mcp)),
+            (
+                press(KeyCode::Char('m'), KeyModifiers::SHIFT),
+                Action::OpenPopup(PopupId::Mcp),
+            ),
+            (letter('g'), Action::OpenPopup(PopupId::Rags)),
+            (
+                press(KeyCode::Char('o'), KeyModifiers::ALT),
+                Action::OpenLastPopup,
+            ),
+            (plain(KeyCode::Esc), Action::DisarmLeader),
+            (letter('x'), Action::Nothing),
+            (letter('q'), Action::Nothing),
+            (letter('?'), Action::Nothing),
+            (plain(KeyCode::Enter), Action::Nothing),
+            (ctrl('c'), Action::Nothing),
+            (ctrl('m'), Action::Nothing),
+            (
+                press(KeyCode::Char('t'), KeyModifiers::ALT),
+                Action::Nothing,
+            ),
+            (ctrl('z'), Action::Suspend),
+            (ctrl('l'), Action::ScheduleFrame),
+        ];
+        for ctx in [LEADER, over_popup] {
+            for (key, expected) in &cases {
+                assert_eq!(map_key(*key, &ctx), *expected, "{key:?} in {ctx:?}");
+            }
+        }
+    }
+
     /// The todo pop-up scrolls and closes; no other key reaches the
     /// composer, the transcript or a panel under it.
     #[test]
@@ -5501,9 +6141,11 @@ mod tests {
 
     /// The contexts of the wiki's keys table, each with the test of
     /// whether a swept context is one its keys apply in.
-    const WIKI_CONTEXTS: [(&str, AppliesIn); 17] = [
+    const WIKI_CONTEXTS: [(&str, AppliesIn); 19] = [
         ("Anywhere", |_| true),
-        ("Transcript", |ctx| ctx.overlay.is_none()),
+        ("Transcript", |ctx| {
+            ctx.overlay.is_none() && !ctx.leader_armed
+        }),
         ("Confirm", |ctx| {
             matches!(ctx.modal, Some(ModalKind::Confirm { .. }))
         }),
@@ -5530,7 +6172,7 @@ mod tests {
             )
         }),
         ("Composer", |ctx| {
-            ctx.modal.is_none() && ctx.popup.is_none() && ctx.overlay.is_none()
+            ctx.modal.is_none() && ctx.popup.is_none() && ctx.overlay.is_none() && !ctx.leader_armed
         }),
         ("Roster", |ctx| ctx.overlay == Some(OverlayKind::Tasks)),
         ("Popup", |ctx| ctx.popup.is_some()),
@@ -5552,6 +6194,13 @@ mod tests {
         }),
         ("Transcript view", |ctx| {
             ctx.overlay == Some(OverlayKind::Pager(PagerMode::Browse))
+        }),
+        ("Leader", |ctx| ctx.leader_armed),
+        ("Pop-ups", |ctx| {
+            matches!(
+                ctx.overlay,
+                Some(OverlayKind::Popup(_) | OverlayKind::SignIn(_))
+            )
         }),
     ];
 

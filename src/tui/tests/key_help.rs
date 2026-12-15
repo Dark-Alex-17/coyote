@@ -390,3 +390,159 @@ fn the_key_help_lists_the_terminal_selection_and_the_copy_and_diagram_chords() {
         "Esc did not close the key help:\n{frame}"
     );
 }
+
+fn open_popup_id(harness: &Harness) -> Option<PopupId> {
+    match &harness.app.overlay {
+        Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => Some(popup.id()),
+        _ => None,
+    }
+}
+
+fn status(harness: &Harness) -> String {
+    harness
+        .app
+        .status_text(120)
+        .map(|line| line.to_string())
+        .unwrap_or_default()
+}
+
+/// Alt+O then each letter the leader row names opens that area's pop-up,
+/// and neither key reaches the draft.
+#[test]
+fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
+    let areas = [
+        ('a', PopupId::Agents),
+        ('s', PopupId::Sessions),
+        ('o', PopupId::Models),
+        ('r', PopupId::Roles),
+        ('g', PopupId::Rags),
+        ('t', PopupId::Tools),
+        ('k', PopupId::Skills),
+        ('m', PopupId::Mcp),
+        ('v', PopupId::Vault),
+        ('c', PopupId::Clients),
+    ];
+    for (letter, area) in areas {
+        assert!(
+            LEADER_STATUS
+                .split("  ")
+                .any(|entry| entry.starts_with(&format!("{letter} "))),
+            "{letter}: {LEADER_STATUS}"
+        );
+        let mut harness = Harness::standalone(80, 24);
+        harness.type_text("draft");
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_eq!(status(&harness), LEADER_STATUS);
+        assert_eq!(harness.press(KeyCode::Char(letter)), None);
+        assert_eq!(open_popup_id(&harness), Some(area), "{letter}");
+        assert_eq!(harness.app.composer_text(), "draft", "{letter}");
+    }
+}
+
+/// Alt+O twice reopens the area pop-up opened last, not a pop-up opened
+/// over it; with none opened yet it opens nothing.
+#[test]
+fn alt_o_twice_reopens_the_last_area_popup() {
+    let mut harness = Harness::standalone(80, 24);
+    let alt_o = alt(KeyCode::Char('o'));
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), None);
+    assert_eq!(status(&harness), IDLE_STATUS_WITH_HELP);
+
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('m'));
+    harness.app.open_popup(PopupId::McpAdd, None);
+    harness.app.close_popups();
+    assert_eq!(open_popup_id(&harness), None);
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Mcp));
+
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('t'));
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
+    assert!(
+        harness.app.overlay_stack.is_empty(),
+        "the tools pop-up opened over the MCP one"
+    );
+    harness.press(KeyCode::Esc);
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
+}
+
+/// Esc backs out of the leader and does nothing else: the turn runs on,
+/// the pop-up under it stays open and the draft is kept.
+#[test]
+fn esc_backs_out_of_the_leader_with_no_side_effect() {
+    let alt_o = alt(KeyCode::Char('o'));
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.begin_turn("work", false);
+    harness.app.handle_key(alt_o);
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert!(harness.app.turn.is_some(), "Esc interrupted the turn");
+    assert!(!status(&harness).contains("Esc cancel"));
+
+    let mut harness = Harness::standalone(80, 24);
+    harness.type_text("draft");
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.composer_text(), "draft");
+    assert_eq!(status(&harness), IDLE_STATUS);
+
+    harness.app.open_popup(PopupId::Vault, None);
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Esc);
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Vault));
+
+    // A key that picks nothing backs out too, and is not typed.
+    harness.app.close_popups();
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('x'));
+    assert_eq!(harness.app.composer_text(), "draft");
+    assert_eq!(open_popup_id(&harness), None);
+    harness.press(KeyCode::Char('x'));
+    assert_eq!(harness.app.composer_text(), "draftx");
+}
+
+/// A question that arrives between Alt+O and the next key takes that key:
+/// a letter opens no pop-up and Esc cancels the question.
+#[test]
+fn a_question_after_alt_o_takes_the_next_key() {
+    let alt_o = alt(KeyCode::Char('o'));
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    assert!(!status(&harness).contains("Esc cancel"));
+    harness.press(KeyCode::Char('m'));
+    assert_eq!(open_popup_id(&harness), None);
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+}
+
+/// An open pop-up's own hint replaces the idle chords it takes, and a
+/// pop-up picked from inside one replaces it.
+#[test]
+fn an_open_popup_names_its_own_keys_on_the_status_row() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.open_popup(PopupId::Tools, None);
+    let frame = harness.draw();
+    assert!(!frame.contains("Alt+T = tasks"), "{frame}");
+    let hint = match &harness.app.overlay {
+        Some(Overlay::Popup(popup)) => popup.hint(80),
+        _ => panic!("no pop-up open"),
+    };
+    assert_eq!(status(&harness), hint);
+    harness.app.handle_key(alt(KeyCode::Char('o')));
+    assert_eq!(status(&harness), LEADER_STATUS);
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Clients));
+    assert!(harness.app.overlay_stack.is_empty());
+}
