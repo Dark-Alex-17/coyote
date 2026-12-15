@@ -26,7 +26,7 @@ use self::prompt::ReplPrompt;
 
 use crate::client::native_format::with_native_format_fallback;
 use crate::client::{
-    Client, Message, MessageRole, Model, ProviderRefusal, call_chat_completions,
+    Client, Message, MessageRole, Model, ModelType, ProviderRefusal, call_chat_completions,
     call_chat_completions_streaming, call_chat_completions_streaming_quiet, init_client, oauth,
     refusal_category_label,
 };
@@ -128,6 +128,33 @@ pub(crate) const SET_USAGE: &str = "Usage: .set <key> <value>...";
 pub(crate) const TUI_REDRAW_SESSION_NOTE: &str = "The transcript already shows this session's history: scroll up, or press Ctrl+T for the transcript view.";
 pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
 const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
+const MODEL_USAGE: &str = "Usage: .model <name> (add a provider with .client add)";
+const MCP_USAGE: &str = r#"Usage:
+    .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
+    .mcp enable <server_name>       # Enable a single MCP server in the current context
+    .mcp disable <server_name>      # Disable a single MCP server in the current context"#;
+const TOOL_USAGE: &str = r#"Usage:
+    .tool enable <name>             # Enable a single tool in the current context
+    .tool disable <name>            # Disable a single tool in the current context"#;
+const ROLE_USAGE: &str = r#"Usage:
+    .role <name>                    # If the role exists, switch to it; otherwise, create a new role
+    .role <name> [text]...          # Temporarily switch to the role, send the text, and switch back"#;
+const SKILL_USAGE: &str = r#"Usage:
+    .skill loaded                   # List currently-loaded skills
+    .skill load <name>              # Load a skill into the current context
+    .skill unload <name>            # Unload a loaded skill
+    .skill <name>                   # Open the skill in $EDITOR; create with a scaffold if missing
+                                    # (Use `.edit skill <name>` to edit an existing skill without the create-if-missing behavior.)"#;
+const SESSION_USAGE: &str = r#"Usage:
+    .session                        # Start a temporary session
+    .session <name>                 # If the session exists, open it; otherwise, create a new session"#;
+const RAG_USAGE: &str = r#"Usage:
+    .rag                            # Start a temporary RAG
+    .rag <name>                     # If the RAG exists, use it; otherwise, create a new RAG
+    .rag attach <name>              # Attach to a pre-existing external RAG"#;
+const AGENT_USAGE: &str = "Usage: .agent <agent-name> [session-name] [key=value]...";
+const VAULT_USAGE: &str = "Usage: .vault <add|get|update|delete|list> [name]";
+const CLIENT_USAGE: &str = "Usage: .client add";
 
 /// Brackets one user-visible turn at an outer boundary (`ask`,
 /// `start_directive`, `shell_execute`): `enter` fires `turn.started`, and
@@ -1087,6 +1114,11 @@ async fn dispatch_repl_line(
     }
     match parse_command(line, prefix) {
         Some((cmd, args)) => match cmd.as_ref() {
+            name if let Some(usage) = help_usage(ctx, name, args) => {
+                // `io::stdout()` instead of `println!`: libtest diverts only the
+                // print macros, so a test capturing fd 1 sees this line.
+                writeln!(io::stdout(), "{}", ctx.render_hints(usage))?;
+            }
             ".help" => {
                 dump_repl_help(ctx.command_prefix());
             }
@@ -1100,10 +1132,7 @@ async fn dispatch_repl_line(
                     let app = Arc::clone(&ctx.app.config);
                     ctx.set_model_on_role_like(app.as_ref(), name)?;
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints("Usage: .model <name> (add a provider with .client add)")
-                ),
+                None => println!("{}", ctx.render_hints(MODEL_USAGE)),
             },
             ".authenticate" => {
                 let mut words = args.unwrap_or_default().split_whitespace();
@@ -1113,7 +1142,9 @@ async fn dispatch_repl_line(
                 }
                 let clients = ctx.app.config.clients.clone();
                 let (client_name, provider) = match named {
-                    Some(name) => resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?,
+                    Some(name) => {
+                        resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?
+                    }
                     None => {
                         let current_model = ctx.current_model().clone();
                         let app = Arc::clone(&ctx.app.config);
@@ -1154,10 +1185,8 @@ async fn dispatch_repl_line(
                                         server_name
                                     );
                                 }
-                                let url = spec
-                                    .url
-                                    .as_deref()
-                                    .expect("validated: remote spec has url");
+                                let url =
+                                    spec.url.as_deref().expect("validated: remote spec has url");
                                 let client_id =
                                     spec.oauth.as_ref().and_then(|o| o.client_id.as_deref());
                                 let callback_port =
@@ -1195,10 +1224,7 @@ async fn dispatch_repl_line(
                         }
                         "enable" | "disable" => {
                             if rest.is_empty() {
-                                println!(
-                                    "Usage: {} {sub} <server_name>",
-                                    ctx.render_hints(".mcp")
-                                );
+                                println!("Usage: {} {sub} <server_name>", ctx.render_hints(".mcp"));
                             } else {
                                 ctx.toggle_mcp_server(sub, rest, abort_signal.clone())
                                     .await?;
@@ -1207,15 +1233,7 @@ async fn dispatch_repl_line(
                         _ => unknown_command(ctx)?,
                     }
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
-    .mcp enable <server_name>       # Enable a single MCP server in the current context
-    .mcp disable <server_name>      # Disable a single MCP server in the current context"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(MCP_USAGE)),
             },
             ".tool" => match args {
                 Some(args) => {
@@ -1233,14 +1251,7 @@ async fn dispatch_repl_line(
                         _ => unknown_command(ctx)?,
                     }
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .tool enable <name>             # Enable a single tool in the current context
-    .tool disable <name>            # Disable a single tool in the current context"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(TOOL_USAGE)),
             },
             ".prompt" => {
                 let (words, _) = split_args_text(args.unwrap_or_default(), cfg!(windows));
@@ -1299,14 +1310,7 @@ async fn dispatch_repl_line(
                             .await?;
                     }
                 },
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .role <name>                    # If the role exists, switch to it; otherwise, create a new role
-    .role <name> [text]...          # Temporarily switch to the role, send the text, and switch back"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(ROLE_USAGE)),
             },
             ".skill" => {
                 let trimmed = args.map(str::trim).unwrap_or("");
@@ -1314,17 +1318,7 @@ async fn dispatch_repl_line(
                 let first = parts.next().unwrap_or("");
                 let rest = parts.next().map(str::trim).unwrap_or("");
                 match first {
-                    "" => println!(
-                        "{}",
-                        ctx.render_hints(
-                            r#"Usage:
-    .skill loaded                   # List currently-loaded skills
-    .skill load <name>              # Load a skill into the current context
-    .skill unload <name>            # Unload a loaded skill
-    .skill <name>                   # Open the skill in $EDITOR; create with a scaffold if missing
-                                    # (Use `.edit skill <name>` to edit an existing skill without the create-if-missing behavior.)"#
-                        )
-                    ),
+                    "" => println!("{}", ctx.render_hints(SKILL_USAGE)),
                     "loaded" => print!("{}", ctx.loaded_skills_listing()),
                     "load" => {
                         if rest.is_empty() {
@@ -1470,12 +1464,7 @@ async fn dispatch_repl_line(
                     }
                 }
                 None => {
-                    println!(
-                        "{}",
-                        ctx.render_hints(
-                            "Usage: .agent <agent-name> [session-name] [key=value]..."
-                        )
-                    )
+                    println!("{}", ctx.render_hints(AGENT_USAGE))
                 }
             },
             ".starter" => match args {
@@ -1787,14 +1776,8 @@ async fn dispatch_repl_line(
                         reset_continuation(ctx);
                         ctx.resume_auto_continue();
                         let input = Input::from_str(ctx, prompt, None)?;
-                        ask_with_branch(
-                            ctx,
-                            abort_signal.clone(),
-                            input,
-                            true,
-                            Some(Branch::Run),
-                        )
-                        .await?;
+                        ask_with_branch(ctx, abort_signal.clone(), input, true, Some(Branch::Run))
+                            .await?;
                     }
                     None => {
                         println!("{}", ctx.render_hints("Usage: .run <prompt>"))
@@ -1825,7 +1808,9 @@ async fn dispatch_repl_line(
                 _ => {
                     println!(
                         "{}",
-                        ctx.render_hints("Usage: .delete <role|session|rag|macro|skill|agent-data>")
+                        ctx.render_hints(
+                            "Usage: .delete <role|session|rag|macro|skill|agent-data>"
+                        )
                     )
                 }
             },
@@ -2036,10 +2021,7 @@ async fn dispatch_repl_line(
                     ctx.app.vault.list_secrets(true)?;
                 }
                 None | Some(_) => {
-                    println!(
-                        "{}",
-                        ctx.render_hints("Usage: .vault <add|get|update|delete|list> [name]")
-                    )
+                    println!("{}", ctx.render_hints(VAULT_USAGE))
                 }
             },
             ".mesh" => {
@@ -2052,7 +2034,7 @@ async fn dispatch_repl_line(
             }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
-                _ => println!("{}", ctx.render_hints("Usage: .client add")),
+                _ => println!("{}", ctx.render_hints(CLIENT_USAGE)),
             },
             _ => {
                 let name = cmd.strip_prefix('.').unwrap_or(&cmd);
@@ -2590,6 +2572,16 @@ pub(crate) fn repl_command_names() -> impl Iterator<Item = &'static str> {
     REPL_COMMANDS.iter().map(ReplCommand::name)
 }
 
+/// Whether the command named exactly `name` in the help table may run under
+/// `flags`; `false` for a name the table does not list.
+#[cfg_attr(not(test), expect(dead_code))] // the pop-ups grey disallowed actions with it
+pub(crate) fn command_allowed(name: &str, flags: StateFlags) -> bool {
+    REPL_COMMANDS
+        .iter()
+        .find(|cmd| cmd.name == name)
+        .is_some_and(|cmd| cmd.is_valid(flags))
+}
+
 fn dump_repl_help(prefix: CommandPrefix) {
     println!("{}", repl_help_text(prefix));
 }
@@ -2733,6 +2725,45 @@ fn split_first_arg(args: Option<&str>) -> Option<(&str, Option<&str>)> {
         Some((subcmd, args)) => (subcmd, Some(args.trim())),
         None => (v, None),
     })
+}
+
+/// The usage `.<cmd> help` prints. A role, session, RAG, agent, model or
+/// skill named 'help' that the command's own lookup would find wins, so the
+/// line runs the command on it instead.
+fn help_usage(ctx: &RequestContext, cmd: &str, args: Option<&str>) -> Option<&'static str> {
+    const HELP: &str = "help";
+    if args != Some(HELP) || has_named_entity(ctx, cmd, HELP) {
+        return None;
+    }
+    match cmd {
+        ".mcp" => Some(MCP_USAGE),
+        ".tool" => Some(TOOL_USAGE),
+        ".vault" => Some(VAULT_USAGE),
+        ".client" => Some(CLIENT_USAGE),
+        ".role" => Some(ROLE_USAGE),
+        ".skill" => Some(SKILL_USAGE),
+        ".session" => Some(SESSION_USAGE),
+        ".rag" => Some(RAG_USAGE),
+        ".agent" => Some(AGENT_USAGE),
+        ".model" => Some(MODEL_USAGE),
+        _ => None,
+    }
+}
+
+/// Whether `cmd`, given `name`, would find an existing entity by the same
+/// lookup its dispatch arm uses rather than create one or fail.
+fn has_named_entity(ctx: &RequestContext, cmd: &str, name: &str) -> bool {
+    match cmd {
+        ".role" => paths::has_role(name),
+        ".skill" => paths::has_skill(name),
+        ".session" => ctx.resolve_session_file(name).0.exists(),
+        ".rag" => ctx.rag_file(name).exists(),
+        ".agent" => config::list_agents_with_descriptions()
+            .iter()
+            .any(|(agent, _)| agent == name),
+        ".model" => Model::retrieve_model(&ctx.app.config, name, ModelType::Chat).is_ok(),
+        _ => false,
+    }
 }
 
 fn parse_prompt_call_args(words: &[String]) -> Result<HashMap<String, String>> {
@@ -11195,6 +11226,246 @@ local_hello() {\n\
         assert!(cmd.is_valid(StateFlags::empty()));
         assert!(!cmd.is_valid(StateFlags::SESSION));
         assert!(!cmd.is_valid(StateFlags::AGENT));
+    }
+
+    #[test]
+    fn command_allowed_follows_the_command_table() {
+        assert!(command_allowed(".role", StateFlags::empty()));
+        assert!(!command_allowed(".role", StateFlags::SESSION));
+        assert!(command_allowed(".rag attach", StateFlags::empty()));
+        assert!(!command_allowed(".rag attach", StateFlags::AGENT));
+    }
+
+    #[test]
+    fn command_allowed_refuses_a_name_the_table_does_not_list() {
+        assert!(!command_allowed(".nosuch", StateFlags::empty()));
+        assert!(!command_allowed(".rag atta", StateFlags::empty()));
+    }
+
+    /// `help_usage` for `.<cmd> help` with nothing named 'help' on disk.
+    fn fresh_help_usage(cmd: &str) -> Option<&'static str> {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        help_usage(&repl_ctx(), cmd, Some("help"))
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_help_selects_the_mcp_usage() {
+        assert_eq!(fresh_help_usage(".mcp"), Some(MCP_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn tool_help_selects_the_tool_usage() {
+        assert_eq!(fresh_help_usage(".tool"), Some(TOOL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn skill_help_selects_the_skill_usage() {
+        assert_eq!(fresh_help_usage(".skill"), Some(SKILL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn vault_help_selects_the_vault_usage() {
+        assert_eq!(fresh_help_usage(".vault"), Some(VAULT_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn client_help_selects_the_client_usage() {
+        assert_eq!(fresh_help_usage(".client"), Some(CLIENT_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn model_help_selects_the_model_usage() {
+        assert_eq!(fresh_help_usage(".model"), Some(MODEL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn role_help_selects_the_role_usage() {
+        assert_eq!(fresh_help_usage(".role"), Some(ROLE_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn rag_help_selects_the_rag_usage() {
+        assert_eq!(fresh_help_usage(".rag"), Some(RAG_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn session_help_selects_the_session_usage() {
+        assert_eq!(fresh_help_usage(".session"), Some(SESSION_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn agent_help_selects_the_agent_usage() {
+        assert_eq!(fresh_help_usage(".agent"), Some(AGENT_USAGE));
+    }
+
+    /// Dispatches `line` with fd 1 captured. The capture holds the
+    /// `io::stdout()` lock, so it has to live on the thread that runs the
+    /// command; `run_async` cannot host it. Text sent through `println!`
+    /// lands in libtest's buffer instead.
+    #[cfg(unix)]
+    fn repl_command_capturing_stdout(
+        ctx: &mut RequestContext,
+        line: &str,
+    ) -> (Result<bool>, String) {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (saved, mut reader) = crate::testing::capture_stdout();
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(repl_command(ctx, line));
+                    drop(saved);
+                    (result, crate::testing::read_all(&mut reader))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn help_through_dispatch_prints_the_usage_and_creates_nothing() {
+        let commands = [
+            ("mcp", MCP_USAGE),
+            ("tool", TOOL_USAGE),
+            ("skill", SKILL_USAGE),
+            ("vault", VAULT_USAGE),
+            ("client", CLIENT_USAGE),
+            ("model", MODEL_USAGE),
+            ("role", ROLE_USAGE),
+            ("rag", RAG_USAGE),
+            ("session", SESSION_USAGE),
+            ("agent", AGENT_USAGE),
+        ];
+        for (prefix, mark) in [(CommandPrefix::Dot, '.'), (CommandPrefix::Slash, '/')] {
+            for (name, usage) in commands {
+                let _guard = crate::testing::TestConfigDirGuard::new("repl");
+                let mut ctx = repl_ctx();
+                with_app_config(&mut ctx, |config| config.command_prefix = prefix);
+                let model_id = ctx.current_model().id();
+                let line = format!("{mark}{name} help");
+
+                let (result, out) = repl_command_capturing_stdout(&mut ctx, &line);
+
+                assert!(result.is_ok(), "{line}: {result:?}");
+                let rendered = ctx.render_hints(usage);
+                assert!(out.contains(rendered.as_ref()), "{line}: {out:?}");
+                if mark == '/' {
+                    assert!(!out.contains(&format!(".{name}")), "{line}: {out:?}");
+                }
+                assert!(!paths::has_role("help"), "{line}");
+                assert!(!ctx.resolve_session_file("help").0.exists(), "{line}");
+                assert!(!ctx.rag_file("help").exists(), "{line}");
+                assert!(ctx.role.is_none(), "{line}");
+                assert!(ctx.session.is_none(), "{line}");
+                assert!(ctx.rag.is_none(), "{line}");
+                assert!(ctx.agent.is_none(), "{line}");
+                assert_eq!(ctx.current_model().id(), model_id, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn help_usage_ignores_other_arguments_and_commands() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+
+        assert_eq!(help_usage(&ctx, ".role", None), None);
+        assert_eq!(help_usage(&ctx, ".role", Some("help me write")), None);
+        assert_eq!(help_usage(&ctx, ".mcp", Some("helper")), None);
+        assert_eq!(help_usage(&ctx, ".info", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn role_help_uses_a_role_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let role_path = paths::role_file("help");
+        std::fs::create_dir_all(role_path.parent().unwrap()).unwrap();
+        std::fs::write(&role_path, "You answer questions about help.").unwrap();
+        run_async(async {
+            let mut ctx = repl_ctx();
+            assert_eq!(help_usage(&ctx, ".role", Some("help")), None);
+
+            repl_command(&mut ctx, ".role help").await.unwrap();
+
+            assert_eq!(ctx.role.as_ref().map(|role| role.name()), Some("help"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn skill_help_uses_a_skill_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let skill_path = paths::skill_file("help");
+        std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+        std::fs::write(&skill_path, "---\nname: help\ndescription: d\n---\nbody\n").unwrap();
+
+        assert_eq!(help_usage(&repl_ctx(), ".skill", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn session_help_uses_a_session_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+        let (session_path, _) = ctx.resolve_session_file("help");
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(&session_path, "messages: []\n").unwrap();
+
+        assert_eq!(help_usage(&ctx, ".session", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn rag_help_uses_a_rag_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+        let rag_path = ctx.rag_file("help");
+        std::fs::create_dir_all(rag_path.parent().unwrap()).unwrap();
+        std::fs::write(&rag_path, "").unwrap();
+
+        assert_eq!(help_usage(&ctx, ".rag", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn agent_help_uses_an_agent_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        write_config_agent("help");
+
+        assert_eq!(help_usage(&repl_ctx(), ".agent", Some("help")), None);
+    }
+
+    /// The model registry is fixed for the whole test process, so a model
+    /// literally named 'help' cannot be planted; this pins that the gate
+    /// resolves model ids the way `.model` does.
+    #[test]
+    fn model_help_defers_to_a_model_the_model_command_resolves() {
+        let mut ctx = repl_ctx();
+        let id = "test-seeded:chat";
+        assert!(has_named_entity(&ctx, ".model", id));
+        assert!(!has_named_entity(&ctx, ".model", "help"));
+
+        run_async(repl_command(&mut ctx, &format!(".model {id}"))).unwrap();
+
+        assert_eq!(ctx.current_model().id(), id);
     }
 
     #[test]
