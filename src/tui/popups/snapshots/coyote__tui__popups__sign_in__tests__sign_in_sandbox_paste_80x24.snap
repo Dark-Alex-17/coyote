@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/sign_in.rs
+expression: "rows.join(\"\\n\")"
+---
+Loading...                                                                      
+                                                                                
+  ┌ Sign in to 'gemini' ─────────────────────────────── /authenticate gemini ┐  
+  │                                                                          │  
+  │ Sign-in link:                                                            │  
+  │ https://accounts.example.com/o/oauth2/auth?client_id=coyote&state=9f2c4… │  
+  │ Coyote is running inside a sandbox, so your browser cannot reach its     │  
+  │ callback at http://127.0.0.1:63066/callback. After you approve, the      │  
+  │ browser shows a connection error page: copy the full URL from its        │  
+  │ address bar and paste it below.                                          │  
+  │                                                                          │  
+  │ Callback URL *  ▸ ▏                                                      │  
+  │                                                                          │  
+  └ Enter sign in  Esc copy or open the link  Ctrl+C cancel ─────────────────┘  
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Enter sign in  Esc copy or open the link  Ctrl+C cancel                         
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

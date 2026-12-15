@@ -3351,6 +3351,19 @@ impl App {
             UiMsg::PopupPrompt { run, req, reply } => self.popup_prompt(run, req, reply),
             UiMsg::LendTerminal(job) => self.lend_requests.push(job),
             UiMsg::Copy(text) => self.copy_requests.push(text),
+            UiMsg::SignIn(sink::SignInMsg::Show(event, link)) => {
+                if matches!(event, crate::client::oauth::SignInEvent::Opened { .. })
+                    && !self.popup_open(PopupId::SignIn)
+                {
+                    self.open_popup(PopupId::SignIn, None);
+                }
+                if let Some(Popup::SignIn(state)) = self.open_popup_mut(PopupId::SignIn) {
+                    state.show(event, link);
+                }
+            }
+            // The loop copies the link itself; one drained with a turn's
+            // last messages is copied as any other text.
+            UiMsg::SignIn(sink::SignInMsg::Copy(url)) => self.copy_requests.push(url),
             UiMsg::ClipboardPasted(prepared) => self.paste_prepared(prepared),
             UiMsg::History(entries) => self.transcript.push_history(entries),
             UiMsg::ChildTranscriptFlushed { session_id } => {

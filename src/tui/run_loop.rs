@@ -7,13 +7,16 @@ use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
+use super::popups::Popup;
 use super::popups::run::{PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
-use super::sink::{LendJob, TuiPrompter, TuiSink, UiMsg, unattended_answer};
+use super::sink::{LendJob, SignInMsg, TuiPrompter, TuiSink, UiMsg, unattended_answer};
 use super::terminal::Screen;
-use super::{App, CONTROL_TASK_WAIT, Command, FooterInfo, events, queued, redirect, render};
+use super::{
+    App, CONTROL_TASK_WAIT, Command, FooterInfo, Overlay, events, queued, redirect, render,
+};
 use crate::client::Model;
 use crate::config::{CommandPrefix, ExitedSession, RequestContext};
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
@@ -378,6 +381,7 @@ pub(super) async fn finish_turn(
     quit_requested: bool,
 ) -> AfterTurn {
     immediate.turn_ended();
+    close_sign_in(app);
     match origin {
         TurnOrigin::Composer { command } => app.end_turn(command, outcome),
         TurnOrigin::Popup(run) => app.end_popup_run(run, outcome),
@@ -403,6 +407,24 @@ pub(super) async fn finish_turn(
     let next = app.queued.remove(0);
     carry_over(&returned.notification_queue, &app.queued);
     AfterTurn::Next(returned, next.text, next.images)
+}
+
+/// Takes down the sign-in pop-up a finished turn leaves open, disarmed
+/// first so closing it cancels nothing. A pop-up run's result reaches its
+/// opener only while that is open, so this goes before the result does.
+pub(super) fn close_sign_in(app: &mut App) {
+    for overlay in app.overlay.iter_mut().chain(app.overlay_stack.iter_mut()) {
+        if let Overlay::SignIn(popup) = overlay
+            && let Popup::SignIn(state) = &mut **popup
+        {
+            state.finish();
+        }
+    }
+    if matches!(app.overlay, Some(Overlay::SignIn(_))) {
+        app.pop_overlay();
+    }
+    app.overlay_stack
+        .retain(|overlay| !matches!(overlay, Overlay::SignIn(_)));
 }
 
 #[cfg(unix)]
@@ -775,10 +797,11 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     let auto_cancel = Arc::new(AtomicBool::new(false));
     let sink = Arc::new(TuiSink::new(tx.clone()));
     ctx.ui = Arc::clone(&sink) as Arc<dyn crate::turn::UiSink>;
-    ctx.prompter = Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)));
+    let abort = create_abort_signal();
+    ctx.prompter =
+        Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)).with_abort(abort.clone()));
     let _subscription = BusSubscription::new(sink as Arc<dyn EventSink>);
     let _mesh_notices = super::mesh_log::MeshNoticeLog::install(&ctx.app.mesh, tx.clone());
-    let abort = create_abort_signal();
     let mut app = App::new(
         Arc::new(SystemClock),
         Arc::clone(&ctx.app.config),
@@ -1423,6 +1446,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 // rewind's prefill replaces the composer, and the band
                 // must not keep a token range from the line it had.
                 app.refresh_palette(ctx.as_ref());
+            }
+            Step::Msg(Some(UiMsg::SignIn(SignInMsg::Copy(url)))) => {
+                copy_and_report(app, screen, &url, "the sign-in link", 0);
             }
             Step::Msg(Some(msg)) => app.handle_msg(msg),
             Step::Msg(None) => {}

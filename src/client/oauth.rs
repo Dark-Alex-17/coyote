@@ -27,7 +27,7 @@ use std::net::TcpListener;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use std::{env, fs};
+use std::{env, fmt, fs};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync;
 use url::Url;
@@ -242,7 +242,17 @@ pub struct OAuthTokens {
 
 const TOKEN_ENDPOINT_TIMEOUT: Duration = Duration::from_secs(30);
 
-const SIGN_IN_CANCELLED: &str = "Sign-in cancelled.";
+/// The error a sign-in ends with when the user cancels the wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SignInCancelled;
+
+impl fmt::Display for SignInCancelled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Sign-in cancelled. Nothing was saved.")
+    }
+}
+
+impl std::error::Error for SignInCancelled {}
 
 /// How a sign-in waits for the user to finish in the browser.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -254,7 +264,6 @@ pub enum CaptureMode {
 }
 
 #[derive(Debug, Clone)]
-#[expect(dead_code)] // `TASK-1140` reads these fields in the sign-in pop-up.
 pub enum SignInEvent {
     Opened {
         provider: String,
@@ -309,6 +318,15 @@ async fn wait_for_cancel(abort: &AbortSignal, ui: Option<&dyn SignInUi>) {
         None => wait_user_interrupt(Some(abort)).await,
     }
 }
+
+/// Tests never start a real browser.
+#[cfg(not(test))]
+fn open_in_browser(url: &str) {
+    let _ = open::that(url);
+}
+
+#[cfg(test)]
+fn open_in_browser(_url: &str) {}
 
 fn build_authorize_url(
     provider: &(impl OAuthProvider + ?Sized),
@@ -400,7 +418,7 @@ async fn run_pkce_flow(
         }
     }
 
-    let _ = open::that(&authorize_url);
+    open_in_browser(&authorize_url);
 
     let (code, returned_state) = match ui {
         Some(ui) => {
@@ -574,7 +592,7 @@ async fn run_device_code_flow(
 ) -> Result<()> {
     tokio::select! {
         result = poll_device_code(provider, client_name, ui) => result,
-        _ = wait_for_cancel(abort, ui) => bail!(SIGN_IN_CANCELLED),
+        _ = wait_for_cancel(abort, ui) => Err(SignInCancelled.into()),
     }
 }
 
@@ -693,7 +711,7 @@ async fn poll_device_code(
         }
     }
 
-    let _ = open::that(url_to_open);
+    open_in_browser(url_to_open);
 
     if ui.is_none() {
         println!("Waiting for authorization (polling every {interval}s)...\n");
@@ -1224,7 +1242,7 @@ async fn capture_with_ui(
     tokio::select! {
         captured = callback => captured,
         pasted = next_valid_paste => pasted,
-        _ = wait_abort_signal(abort) => bail!(SIGN_IN_CANCELLED),
+        _ = wait_abort_signal(abort) => Err(SignInCancelled.into()),
     }
 }
 
@@ -1239,7 +1257,7 @@ async fn listen_for_oauth_callback(
 
     tokio::select! {
         callback = accept_oauth_callback(redirect_uri) => callback,
-        _ = wait_user_interrupt(Some(abort)) => bail!(SIGN_IN_CANCELLED),
+        _ = wait_user_interrupt(Some(abort)) => Err(SignInCancelled.into()),
     }
 }
 
@@ -2483,6 +2501,10 @@ echo_pkce_in_token_exchange: true
                 })
                 .collect()
         }
+
+        fn events(&self) -> Vec<SignInEvent> {
+            self.events.lock().clone()
+        }
     }
 
     impl SignInUi for ScriptedSignInUi {
@@ -2630,7 +2652,8 @@ echo_pkce_in_token_exchange: true
         .expect("the abort must end the wait")
         .unwrap_err();
 
-        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        assert_eq!(err.to_string(), "Sign-in cancelled. Nothing was saved.");
         assert!(aborted_at.elapsed() < Duration::from_secs(1));
     }
 
@@ -2648,7 +2671,8 @@ echo_pkce_in_token_exchange: true
         .expect("the abort must end the wait")
         .unwrap_err();
 
-        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        assert_eq!(err.to_string(), "Sign-in cancelled. Nothing was saved.");
         assert!(aborted_at.elapsed() < Duration::from_secs(1));
     }
 
@@ -2676,7 +2700,8 @@ echo_pkce_in_token_exchange: true
         .expect("the abort must end the wait")
         .unwrap_err();
 
-        assert_eq!(err.to_string(), "Sign-in cancelled.");
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        assert_eq!(err.to_string(), "Sign-in cancelled. Nothing was saved.");
         assert!(aborted_at.elapsed() < Duration::from_secs(1));
     }
 
@@ -2722,6 +2747,296 @@ echo_pkce_in_token_exchange: true
         let rejections = ui.rejections();
         assert_eq!(rejections.len(), 1, "{rejections:?}");
         assert!(!rejections[0].contains("code-3q8z"), "{rejections:?}");
+    }
+
+    /// A prompter with a human at a terminal and `ui` drawing the sign-in.
+    struct SignInPrompter(ScriptedSignInUi);
+
+    impl fmt::Debug for SignInPrompter {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("SignInPrompter")
+        }
+    }
+
+    impl Prompter for SignInPrompter {
+        fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+            panic!("a sign-in with a UI asked the prompter: {req:?}")
+        }
+
+        fn reach(&self) -> Reach {
+            Reach::Human
+        }
+
+        fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+            Some(&self.0)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn sign_in_prompter() -> (SignInPrompter, sync::mpsc::UnboundedSender<String>) {
+        let (ui, pastes) = ScriptedSignInUi::new();
+        (SignInPrompter(ui), pastes)
+    }
+
+    fn provider_with(config: OAuthConfig, client_name: &str) -> OpenAICompatibleOAuthProvider {
+        OpenAICompatibleOAuthProvider {
+            config,
+            client_name: client_name.into(),
+            requires_issuer_stamp: false,
+        }
+    }
+
+    /// Answers every request with the JSON its path is routed to, `{}`
+    /// off the routes, and gives back the server's base URL.
+    async fn json_server(routes: &'static [(&'static str, &'static str)]) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let mut reader = BufReader::new(stream);
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).await.unwrap();
+                let mut length = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).await.unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':')
+                        && name.eq_ignore_ascii_case("content-length")
+                    {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).await.unwrap();
+                let path = request_line.split_whitespace().nth(1).unwrap_or_default();
+                let reply = routes
+                    .iter()
+                    .find(|(route, _)| *route == path)
+                    .map_or("{}", |(_, reply)| reply);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                reader
+                    .get_mut()
+                    .write_all(response.as_bytes())
+                    .await
+                    .unwrap();
+            }
+        });
+        base
+    }
+
+    /// The listener flow reports its link to the UI instead of printing
+    /// it, and a cancel ends it with the typed error.
+    #[tokio::test]
+    #[serial]
+    async fn a_sign_in_ui_gets_the_listener_link_and_nothing_is_printed() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let mut cfg = base_config();
+        cfg.redirect_port = None;
+        let provider = provider_with(cfg, "client-l");
+        let (prompter, _pastes) = sign_in_prompter();
+        let (abort, _) = abort_after(Duration::from_millis(100));
+
+        #[cfg(unix)]
+        let (saved, mut reader) = crate::testing::capture_stdout_and_stderr();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_pkce_flow(
+                &provider,
+                "client-l",
+                &prompter,
+                &Origin::detached(),
+                &abort,
+            ),
+        )
+        .await;
+        #[cfg(unix)]
+        {
+            drop(saved);
+            let printed = crate::testing::read_all(&mut reader);
+            assert!(!printed.contains("Open this URL"), "{printed}");
+            assert!(!printed.contains("Waiting for OAuth callback"), "{printed}");
+        }
+
+        let err = result.expect("the abort must end the wait").unwrap_err();
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        let events = prompter.0.events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [SignInEvent::Opened { client, url, mode: CaptureMode::Listener, .. }]
+                    if client == "client-l" && url.starts_with("https://base.example/authorize?")
+            ),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_sign_in_ui_in_a_sandbox_gets_the_paste_mode_and_its_hint() {
+        let _sandbox = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let provider = provider_with(base_config(), "client-s");
+        let (prompter, _pastes) = sign_in_prompter();
+        let (abort, _) = abort_after(Duration::from_millis(100));
+
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_pkce_flow(
+                &provider,
+                "client-s",
+                &prompter,
+                &Origin::detached(),
+                &abort,
+            ),
+        )
+        .await
+        .expect("the abort must end the wait")
+        .unwrap_err();
+
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        let events = prompter.0.events();
+        let hint = sandbox_paste_hint("http://127.0.0.1:1234/callback");
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    SignInEvent::Opened { mode: CaptureMode::SandboxPaste, .. },
+                    SignInEvent::Note(note),
+                ] if *note == hint
+            ),
+            "{events:?}"
+        );
+    }
+
+    /// A pasted code with no state signs in, with the skipped CSRF check
+    /// reported to the UI.
+    #[test]
+    #[serial]
+    fn a_paste_without_state_signs_in_and_notes_the_skipped_check() {
+        with_temp_cache(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let base =
+                    json_server(&[("/token", r#"{"access_token":"at","expires_in":3600}"#)]).await;
+                let mut cfg = base_config();
+                cfg.redirect_uri = Some("https://provider.example/callback".into());
+                cfg.redirect_port = None;
+                cfg.token_url = format!("{base}/token");
+                let provider = provider_with(cfg, "client-paste-note");
+                let (prompter, pastes) = sign_in_prompter();
+                pastes.send("code-only".to_string()).unwrap();
+
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    run_pkce_flow(
+                        &provider,
+                        "client-paste-note",
+                        &prompter,
+                        &Origin::detached(),
+                        &create_abort_signal(),
+                    ),
+                )
+                .await
+                .expect("the paste must end the wait")
+                .unwrap();
+
+                let events = prompter.0.events();
+                assert!(
+                    matches!(
+                        events.as_slice(),
+                        [
+                            SignInEvent::Opened { mode: CaptureMode::Paste, .. },
+                            SignInEvent::Note(note),
+                        ] if note == NO_STATE_WARNING
+                    ),
+                    "{events:?}"
+                );
+            });
+        });
+    }
+
+    /// The device-code flow shows its code to the UI and reports a
+    /// `slow_down` as a note instead of printing either.
+    #[tokio::test]
+    #[serial]
+    async fn a_sign_in_ui_gets_the_device_code_and_the_slow_down_note() {
+        let base = json_server(&[
+            (
+                "/device",
+                r#"{"device_code":"d","user_code":"U-1","verification_uri":"http://127.0.0.1:1/v","interval":0,"expires_in":60}"#,
+            ),
+            ("/token", r#"{"error":"slow_down"}"#),
+        ])
+        .await;
+        let mut cfg = base_config();
+        cfg.flow = OAuthFlow::DeviceCode;
+        cfg.device_authorization_url = Some(format!("{base}/device"));
+        cfg.token_url = format!("{base}/token");
+        let provider = provider_with(cfg, "client-d");
+        let (prompter, _pastes) = sign_in_prompter();
+        let origin = Origin::detached();
+        let abort = create_abort_signal();
+        // The slowed-down poll waits five seconds; the cancel ends it.
+        let cancel_on_the_note = async {
+            while !prompter
+                .0
+                .events()
+                .iter()
+                .any(|event| matches!(event, SignInEvent::Note(_)))
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            abort.set_ctrlc();
+        };
+
+        #[cfg(unix)]
+        let (saved, mut reader) = crate::testing::capture_stdout_and_stderr();
+        let (result, ()) = tokio::join!(
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                run_oauth_flow(&provider, "client-d", &prompter, &origin, &abort),
+            ),
+            cancel_on_the_note,
+        );
+        #[cfg(unix)]
+        {
+            drop(saved);
+            let printed = crate::testing::read_all(&mut reader);
+            assert!(!printed.contains("Enter code"), "{printed}");
+            assert!(!printed.contains("Server requested"), "{printed}");
+        }
+
+        let err = result.expect("the abort must end the wait").unwrap_err();
+        assert!(err.is::<SignInCancelled>(), "{err:?}");
+        let events = prompter.0.events();
+        assert!(
+            matches!(
+                events.as_slice(),
+                [
+                    SignInEvent::Opened {
+                        url,
+                        mode: CaptureMode::DeviceCode { code, uri },
+                        ..
+                    },
+                    SignInEvent::Note(note),
+                ] if code == "U-1"
+                    && uri == "http://127.0.0.1:1/v"
+                    && url == "http://127.0.0.1:1/v"
+                    && note == "Server requested slower polling; increasing interval to 5s."
+            ),
+            "{events:?}"
+        );
     }
 
     #[test]
