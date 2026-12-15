@@ -1115,7 +1115,9 @@ async fn dispatch_repl_line(
     match parse_command(line, prefix) {
         Some((cmd, args)) => match cmd.as_ref() {
             name if let Some(usage) = help_usage(ctx, name, args) => {
-                println!("{}", ctx.render_hints(usage));
+                // `io::stdout()` instead of `println!`: libtest diverts only the
+                // print macros, so a test capturing fd 1 sees this line.
+                writeln!(io::stdout(), "{}", ctx.render_hints(usage))?;
             }
             ".help" => {
                 dump_repl_help(ctx.command_prefix());
@@ -11248,62 +11250,134 @@ local_hello() {\n\
 
     #[test]
     #[serial]
-    fn mcp_help_prints_the_mcp_usage() {
+    fn mcp_help_selects_the_mcp_usage() {
         assert_eq!(fresh_help_usage(".mcp"), Some(MCP_USAGE));
     }
 
     #[test]
     #[serial]
-    fn tool_help_prints_the_tool_usage() {
+    fn tool_help_selects_the_tool_usage() {
         assert_eq!(fresh_help_usage(".tool"), Some(TOOL_USAGE));
     }
 
     #[test]
     #[serial]
-    fn skill_help_prints_the_skill_usage() {
+    fn skill_help_selects_the_skill_usage() {
         assert_eq!(fresh_help_usage(".skill"), Some(SKILL_USAGE));
     }
 
     #[test]
     #[serial]
-    fn vault_help_prints_the_vault_usage() {
+    fn vault_help_selects_the_vault_usage() {
         assert_eq!(fresh_help_usage(".vault"), Some(VAULT_USAGE));
     }
 
     #[test]
     #[serial]
-    fn client_help_prints_the_client_usage() {
+    fn client_help_selects_the_client_usage() {
         assert_eq!(fresh_help_usage(".client"), Some(CLIENT_USAGE));
     }
 
     #[test]
     #[serial]
-    fn model_help_prints_the_model_usage() {
+    fn model_help_selects_the_model_usage() {
         assert_eq!(fresh_help_usage(".model"), Some(MODEL_USAGE));
     }
 
     #[test]
     #[serial]
-    fn role_help_prints_the_role_usage() {
+    fn role_help_selects_the_role_usage() {
         assert_eq!(fresh_help_usage(".role"), Some(ROLE_USAGE));
     }
 
     #[test]
     #[serial]
-    fn rag_help_prints_the_rag_usage() {
+    fn rag_help_selects_the_rag_usage() {
         assert_eq!(fresh_help_usage(".rag"), Some(RAG_USAGE));
     }
 
     #[test]
     #[serial]
-    fn session_help_prints_the_session_usage() {
+    fn session_help_selects_the_session_usage() {
         assert_eq!(fresh_help_usage(".session"), Some(SESSION_USAGE));
     }
 
     #[test]
     #[serial]
-    fn agent_help_prints_the_agent_usage() {
+    fn agent_help_selects_the_agent_usage() {
         assert_eq!(fresh_help_usage(".agent"), Some(AGENT_USAGE));
+    }
+
+    /// Dispatches `line` with fd 1 captured. The capture holds the
+    /// `io::stdout()` lock, so it has to live on the thread that runs the
+    /// command; `run_async` cannot host it. Text sent through `println!`
+    /// lands in libtest's buffer instead.
+    #[cfg(unix)]
+    fn repl_command_capturing_stdout(
+        ctx: &mut RequestContext,
+        line: &str,
+    ) -> (Result<bool>, String) {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (saved, mut reader) = crate::testing::capture_stdout();
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(repl_command(ctx, line));
+                    drop(saved);
+                    (result, crate::testing::read_all(&mut reader))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn help_through_dispatch_prints_the_usage_and_creates_nothing() {
+        let commands = [
+            ("mcp", MCP_USAGE),
+            ("tool", TOOL_USAGE),
+            ("skill", SKILL_USAGE),
+            ("vault", VAULT_USAGE),
+            ("client", CLIENT_USAGE),
+            ("model", MODEL_USAGE),
+            ("role", ROLE_USAGE),
+            ("rag", RAG_USAGE),
+            ("session", SESSION_USAGE),
+            ("agent", AGENT_USAGE),
+        ];
+        for (prefix, mark) in [(CommandPrefix::Dot, '.'), (CommandPrefix::Slash, '/')] {
+            for (name, usage) in commands {
+                let _guard = crate::testing::TestConfigDirGuard::new("repl");
+                let mut ctx = repl_ctx();
+                with_app_config(&mut ctx, |config| config.command_prefix = prefix);
+                let model_id = ctx.current_model().id();
+                let line = format!("{mark}{name} help");
+
+                let (result, out) = repl_command_capturing_stdout(&mut ctx, &line);
+
+                assert!(result.is_ok(), "{line}: {result:?}");
+                let rendered = ctx.render_hints(usage);
+                assert!(out.contains(rendered.as_ref()), "{line}: {out:?}");
+                if mark == '/' {
+                    assert!(!out.contains(&format!(".{name}")), "{line}: {out:?}");
+                }
+                assert!(!paths::has_role("help"), "{line}");
+                assert!(!ctx.resolve_session_file("help").0.exists(), "{line}");
+                assert!(!ctx.rag_file("help").exists(), "{line}");
+                assert!(ctx.role.is_none(), "{line}");
+                assert!(ctx.session.is_none(), "{line}");
+                assert!(ctx.rag.is_none(), "{line}");
+                assert!(ctx.agent.is_none(), "{line}");
+                assert_eq!(ctx.current_model().id(), model_id, "{line}");
+            }
+        }
     }
 
     #[test]
