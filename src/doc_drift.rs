@@ -9475,17 +9475,15 @@ mod mesh_docs {
         lines[start..=end].join("\n")
     }
 
-    /// The Mesh page's lead carries the three setups of the decision tree, the trust sentence
-    /// and the one-command daemon setup; its Pages row for Mesh Deployment names the daemon;
-    /// the interfaces list spells `local` as the default ahead of `private` and `lan`; and the
-    /// Quick start points at the daemon setup.
+    /// The Mesh page's lead carries the decision tree, the trust sentence and the one-command
+    /// daemon setup; its Pages row for Mesh Deployment names the daemon; How it works says the
+    /// node joins only through rnsd; and the Quick start points at the daemon setup.
     #[test]
-    fn the_mesh_page_lead_carries_the_three_setups_and_the_pages_row_names_the_daemon() {
+    fn the_mesh_page_lead_carries_the_decision_tree_and_the_pages_row_names_the_daemon() {
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh.md"));
         let intro = flat(&lead(&page));
         for needle in [
-            "Running without rnsd",
             "lxmd",
             "mutually trusted",
             "interface-level switch",
@@ -9619,7 +9617,7 @@ mod mesh_docs {
             (
                 "render_on_preview",
                 "the_on_preview_names_the_local_rnsd_audience",
-                "\"{AUDIENCE_ROW_INDENT}{interface}{AUDIENCE_ROW_SEPARATOR}{}\", audience(interface)",
+                "\"{AUDIENCE_ROW_INDENT}local rnsd at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}\", config.rnsd.endpoint()",
             ),
             (
                 "render_on_preview",
@@ -10157,10 +10155,10 @@ mod mesh_docs {
             .filter(|line| line.starts_with("### "))
             .collect();
         assert_eq!(rungs.len(), 3, "the ladder has three rungs: {rungs:?}");
-        for (rung, needle) in rungs.iter().zip(["rnsd", "relay", "public"]) {
+        for (rung, needle) in rungs.iter().zip(["rnsd", "relay", "community"]) {
             assert!(
                 rung.contains(needle),
-                "ladder rung {rung:?} does not name {needle:?}; the order is local rnsd, team relay, public"
+                "ladder rung {rung:?} does not name {needle:?}; the order is local rnsd, team relay, community node"
             );
         }
         assert!(
