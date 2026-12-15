@@ -5,6 +5,7 @@
 use crate::tui::help::MARGIN;
 use crate::tui::hint_spans;
 use crate::tui::notice_center::side_by_side;
+use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -137,10 +138,30 @@ pub(crate) fn hub_panes(
     }
 }
 
+/// Whether the detail is opened, which on a narrow screen puts it in the
+/// list's place.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Fold {
+    pub(crate) detail_open: bool,
+}
+
+impl Fold {
+    /// Enter on the list opens the detail; Left or Esc from the opened
+    /// detail goes back to the list. Every other key is left to the pane
+    /// that has the focus.
+    pub(crate) fn on_key(&mut self, key: PopupKey) -> bool {
+        match key {
+            PopupKey::Enter if !self.detail_open => self.detail_open = true,
+            PopupKey::Left | PopupKey::Esc if self.detail_open => self.detail_open = false,
+            _ => return false,
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::popups::PopupKey;
     use crate::tui::popups::kit::actions::{Action, ActionList};
     use crate::tui::popups::kit::detail::{DetailPane, DetailView, Section};
     use crate::tui::popups::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
@@ -170,7 +191,7 @@ mod tests {
         list: FilterList,
         detail: DetailPane,
         actions: ActionList,
-        detail_open: bool,
+        fold: Fold,
     }
 
     fn draw(hub: &mut Hub, width: u16, height: u16, no_color: bool) -> Terminal<TestBackend> {
@@ -184,7 +205,7 @@ mod tests {
                 };
                 let buf = frame.buffer_mut();
                 let body = hub_frame(upper, buf, &hub.frame, &theme);
-                let panes = hub_panes(body, width, LIST_COLUMNS, hub.detail_open, buf, &theme);
+                let panes = hub_panes(body, width, LIST_COLUMNS, hub.fold.detail_open, buf, &theme);
                 if let Some(area) = panes.list {
                     FilterListView {
                         list: &mut hub.list,
@@ -316,7 +337,7 @@ mod tests {
             list: mcp_list(),
             detail: filesystem_detail(),
             actions: mcp_actions(),
-            detail_open: false,
+            fold: Fold::default(),
         }
     }
 
@@ -376,7 +397,7 @@ mod tests {
             list,
             detail,
             actions,
-            detail_open: false,
+            fold: Fold::default(),
         }
     }
 
@@ -392,7 +413,7 @@ mod tests {
     #[test]
     fn an_opened_section_scrolls_with_a_bar() {
         let mut hub = Hub {
-            detail_open: true,
+            fold: Fold { detail_open: true },
             ..mcp_hub()
         };
         hub.detail.set_focused(true);
@@ -419,16 +440,47 @@ mod tests {
     fn a_narrow_screen_folds_the_detail_over_the_list() {
         let mut hub = clients_hub();
         for (width, height) in [(120, 36), (80, 24)] {
-            hub.detail_open = false;
             insta::assert_snapshot!(
                 format!("clients_{width}x{height}"),
                 text(&draw(&mut hub, width, height, true))
             );
-            hub.detail_open = true;
+            assert!(hub.fold.on_key(PopupKey::Enter));
             insta::assert_snapshot!(
                 format!("clients_opened_{width}x{height}"),
                 text(&draw(&mut hub, width, height, true))
             );
+            assert!(hub.fold.on_key(PopupKey::Left));
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_detail_in_the_list_place_and_left_or_esc_closes_it() {
+        let theme = Theme::fallback(true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 24));
+        let body = Rect::new(2, 2, 76, 12);
+        let mut panes =
+            |fold: Fold| hub_panes(body, 80, LIST_COLUMNS, fold.detail_open, &mut buf, &theme);
+        let mut fold = Fold::default();
+        assert!(!fold.on_key(PopupKey::Left));
+        assert!(!fold.on_key(PopupKey::Esc));
+        assert!(!fold.on_key(PopupKey::Down));
+        assert!(panes(fold).detail.is_none());
+        assert!(panes(fold).list.is_some());
+
+        for back in [PopupKey::Left, PopupKey::Esc] {
+            assert!(fold.on_key(PopupKey::Enter));
+            assert!(!fold.on_key(PopupKey::Enter));
+            assert!(!fold.on_key(PopupKey::Down));
+            assert_eq!(
+                panes(fold),
+                Panes {
+                    list: None,
+                    detail: Some(body),
+                }
+            );
+            assert!(fold.on_key(back));
+            assert_eq!(panes(fold).detail, None);
+            assert!(panes(fold).list.is_some());
         }
     }
 

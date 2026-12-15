@@ -6,7 +6,7 @@ use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use crate::tui::thread_tree::window_start;
 use crate::utils::fuzzy_filter;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -159,8 +159,11 @@ impl FilterList {
 
     fn type_key(&mut self, event: KeyEvent) -> bool {
         let mut query = self.query.clone();
+        let chord = event
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match event.code {
-            KeyCode::Char(c) => query.push(c),
+            KeyCode::Char(c) if !chord => query.push(c),
             KeyCode::Backspace => {
                 query.pop();
             }
@@ -468,7 +471,6 @@ fn columns_of(text: &str) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crossterm::event::KeyModifiers;
 
     fn servers() -> FilterList {
         let row = |name: &str| {
@@ -513,6 +515,79 @@ mod tests {
             let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
             assert!(list.on_key(PopupKey::Text(key)));
         }
+    }
+
+    /// The row as it shows on screen, a double-width symbol taking the
+    /// cell it hides as well.
+    fn shown_row(buf: &Buffer, y: u16) -> String {
+        let mut line = String::new();
+        let mut x = 0;
+        while x < buf.area.width {
+            let symbol = buf[(x, y)].symbol();
+            line.push_str(symbol);
+            x += columns_of(symbol).max(1);
+        }
+        line.trim_end().to_string()
+    }
+
+    #[test]
+    fn double_width_cells_stay_inside_their_columns() {
+        let row = |cells: [&str; 3]| {
+            ListItem::Row(ListRow {
+                key: cells[0].to_string(),
+                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
+                faded: false,
+            })
+        };
+        let mut list = FilterList::new(vec![
+            Column::fixed("Name", 5),
+            Column::fixed("Size", 6).right_aligned(),
+            Column::flex("Note"),
+        ]);
+        list.set_items(vec![
+            row(["日本語テキスト", "数据库表", "ok"]),
+            row(["a日本", "数据", "x"]),
+            row(["aテスト", "表", "y"]),
+        ]);
+        let area = Rect::new(0, 0, 30, 4);
+        let mut buf = Buffer::empty(area);
+        FilterListView {
+            list: &mut list,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+
+        assert_eq!(
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>(),
+            [
+                "  Name    Size Note",
+                "▸ 日本…  数据… ok", // debris-exempt: the ellipsis marks a cut cell
+                "  a日本   数据 x",
+                "  aテ…      表 y", // debris-exempt: the ellipsis marks a cut cell
+            ]
+        );
+        for y in 1..area.height {
+            for x in [7, 14] {
+                assert_eq!(buf[(x, y)].symbol(), " ", "column edge {x} on row {y}");
+            }
+        }
+        assert_eq!(buf[(6, 1)].symbol(), "…"); // debris-exempt: the ellipsis marks a cut cell
+        assert_eq!(buf[(13, 1)].symbol(), "…"); // debris-exempt: the ellipsis marks a cut cell
+    }
+
+    #[test]
+    fn the_filter_ignores_control_and_alt_chords() {
+        let mut list = servers();
+        list.on_key(PopupKey::Filter);
+        type_text(&mut list, "git");
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            let chord = KeyEvent::new(KeyCode::Char('h'), modifiers);
+            assert!(!list.on_key(PopupKey::Text(chord)));
+        }
+        assert_eq!(list.query, "git");
+        assert_eq!(list.selected_key(), Some("github"));
     }
 
     #[test]

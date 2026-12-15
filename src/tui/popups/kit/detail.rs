@@ -274,8 +274,11 @@ impl DetailPane {
             );
         }
         if let Some(banner) = &self.banner {
-            lines.push(Line::default());
-            lines.extend(banner_lines(banner, width, theme));
+            let banner = banner_lines(banner, width, theme);
+            if !banner.is_empty() {
+                lines.push(Line::default());
+                lines.extend(banner);
+            }
         }
         for (index, section) in self.sections.iter().enumerate() {
             lines.push(Line::default());
@@ -606,5 +609,77 @@ mod tests {
                 "  Press v to add it.",
             ]
         );
+    }
+
+    #[test]
+    fn a_banner_without_paragraphs_takes_no_row() {
+        let mut pane = DetailPane::new("sqlite").section(Section::new("Server"));
+        pane.set_banner(Some(Banner {
+            kind: BannerKind::Ok,
+            paragraphs: Vec::new(),
+        }));
+        assert_eq!(lines(&mut pane, 4)[..3], ["sqlite", "", "Server"]);
+    }
+
+    fn coloured(pane: &mut DetailPane, area: Rect) -> Buffer {
+        let mut buf = Buffer::empty(area);
+        DetailView {
+            pane,
+            actions: None,
+            theme: &Theme::fallback(false),
+        }
+        .render(area, &mut buf);
+        buf
+    }
+
+    #[test]
+    fn each_banner_kind_takes_its_glyph_and_colour() {
+        let theme = Theme::fallback(false);
+        let kinds = [
+            (BannerKind::Ok, "✓", theme.thread_completed),
+            (BannerKind::Warn, "⚠", theme.thread_running),
+            (BannerKind::Error, "✗", theme.thread_failed),
+        ];
+        for (kind, glyph, style) in kinds {
+            let mut pane = DetailPane::new("sqlite");
+            pane.set_banner(Some(Banner {
+                kind,
+                paragraphs: vec!["Connected.".to_string()],
+            }));
+            let buf = coloured(&mut pane, Rect::new(0, 0, 32, 4));
+            for x in [0, 2] {
+                let cell = &buf[(x, 2)];
+                assert_eq!(cell.fg, style.fg.unwrap(), "{kind:?} column {x}");
+                assert!(
+                    cell.modifier.contains(Modifier::BOLD),
+                    "{kind:?} column {x}"
+                );
+            }
+            assert_eq!(buf[(0, 2)].symbol(), glyph);
+        }
+        assert_ne!(theme.thread_completed.fg, theme.thread_running.fg);
+        assert_ne!(theme.thread_running.fg, theme.thread_failed.fg);
+        assert_ne!(theme.thread_completed.fg, theme.thread_failed.fg);
+    }
+
+    #[test]
+    fn the_focused_heading_takes_the_selection_only_while_the_pane_is_focused() {
+        let theme = Theme::fallback(false);
+        let area = Rect::new(0, 0, 32, 12);
+        let heading_y = 7;
+        let mut pane = pane();
+        pane.set_focused(true);
+        let focused = coloured(&mut pane, area);
+        assert_eq!(focused[(0, heading_y)].symbol(), "▸");
+        for x in [0, 20] {
+            assert_eq!(focused[(x, heading_y)].bg, theme.selection.bg.unwrap());
+        }
+        assert_ne!(focused[(0, heading_y + 2)].bg, theme.selection.bg.unwrap());
+
+        pane.set_focused(false);
+        let unfocused = coloured(&mut pane, area);
+        for x in [0, 20] {
+            assert_ne!(unfocused[(x, heading_y)].bg, theme.selection.bg.unwrap());
+        }
     }
 }
