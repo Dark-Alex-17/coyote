@@ -300,7 +300,6 @@ mesh:
   announce: true                 # Announce this node so peers can see it (default: true); false = outbound-only, see peers without being seen; also turns the
                                  # automatic propagation sync off (`.mesh sync` still works)
   display_name: null             # Opt-in plaintext label carried in the announce (default: null = nothing but the protocol version is announced)
-  display_name_on_public: false  # Also carry display_name when any interface is type public (default: false; public presence is world-visible)
   about: null                    # One human-written line (up to 200 characters) on what this node's envoy can help with; carried on the status card to trusted
                                  # peers only, never in the announce (default: null = nothing)
   share_session_name: true       # Carry this session's name on the status card to trusted peers only; never in an announce, knock or message, never logged

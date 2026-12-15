@@ -1961,8 +1961,6 @@ impl MeshRuntime {
     }
 
     /// The configured display name, as the status card carries it to trusted peers.
-    /// `display_name_on_public` gates announces only; the card is exempt because it
-    /// reaches trusted destinations and nobody else.
     pub(crate) fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
     }

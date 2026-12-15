@@ -1,5 +1,4 @@
 use crate::config::MeshConfig;
-use crate::config::mesh_config::MeshInterface;
 use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
 
 use anyhow::{Result, bail};
@@ -175,23 +174,13 @@ pub(crate) fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// The display name is withheld when any configured interface is public unless the user
-/// opted in with `display_name_on_public`. A session running `agent` announces the name as
-/// `<display_name> . <agent>`; the label only decorates a name, so with no name announced
-/// there is no label either.
+/// A session running `agent` announces the display name as `<display_name> . <agent>`; the
+/// label only decorates a name, so with no name set there is no label either.
 pub(crate) fn announce_app_data(config: &MeshConfig, agent: Option<&str>) -> Result<Vec<u8>> {
-    let public = config
-        .interfaces()
-        .iter()
-        .any(|interface| matches!(interface, MeshInterface::Public { .. }));
-    let display_name = if public && !config.display_name_on_public {
-        None
-    } else {
-        config
-            .display_name
-            .as_deref()
-            .map(|name| with_agent_label(name, agent))
-    };
+    let display_name = config
+        .display_name
+        .as_deref()
+        .map(|name| with_agent_label(name, agent));
     AnnounceAppData {
         version: MESH_PROTOCOL_VERSION,
         display_name,
@@ -241,20 +230,6 @@ mod tests {
         let mut bytes = ANNOUNCE_MAGIC.to_vec();
         bytes.extend_from_slice(after_magic);
         bytes
-    }
-
-    fn private() -> MeshInterface {
-        MeshInterface::Private {
-            host: "relay.internal".to_string(),
-            port: 4242,
-        }
-    }
-
-    fn public() -> MeshInterface {
-        MeshInterface::Public {
-            host: "relay.example.com".to_string(),
-            port: 4242,
-        }
     }
 
     #[test]
@@ -594,29 +569,6 @@ mod tests {
         assert_eq!(session.messages().len(), 2);
     }
 
-    #[test]
-    fn public_interface_withholds_display_name_unless_opted_in() {
-        let base = MeshConfig {
-            display_name: Some("Alex".to_string()),
-            interfaces: vec![MeshInterface::Lan, public()],
-            display_name_on_public: false,
-            ..MeshConfig::default()
-        };
-        assert_eq!(decoded_name(&base), None);
-
-        let opted_in = MeshConfig {
-            display_name_on_public: true,
-            ..base.clone()
-        };
-        assert_eq!(decoded_name(&opted_in), Some("Alex".to_string()));
-
-        let private_only = MeshConfig {
-            interfaces: vec![MeshInterface::Lan, private()],
-            ..base
-        };
-        assert_eq!(decoded_name(&private_only), Some("Alex".to_string()));
-    }
-
     mod agent_label {
         use super::*;
 
@@ -651,23 +603,7 @@ mod tests {
         }
 
         #[test]
-        fn the_label_follows_the_name_on_public_and_never_stands_in_for_it() {
-            let withheld = MeshConfig {
-                interfaces: vec![MeshInterface::Lan, public()],
-                display_name_on_public: false,
-                ..named("alice")
-            };
-            assert_eq!(labelled(&withheld, "pr-reviewer"), None);
-
-            let opted_in = MeshConfig {
-                display_name_on_public: true,
-                ..withheld
-            };
-            assert_eq!(
-                labelled(&opted_in, "pr-reviewer").as_deref(),
-                Some("alice . pr-reviewer")
-            );
-
+        fn the_label_never_stands_in_for_an_unset_name() {
             assert_eq!(labelled(&MeshConfig::default(), "pr-reviewer"), None);
         }
 

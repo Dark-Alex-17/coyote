@@ -9,7 +9,7 @@
 //! instead of asserting it, and fails when the flag goes stale.
 
 use super::{Kind, Listed};
-use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
+use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::config::{MeshConfig, Session};
 use crate::mesh::access::{
     ACCESS_TYPE, AccessMessage, AccessOutcome, AccessRefusal, AccessRouting, ValidAccess,
@@ -135,8 +135,6 @@ enum Case {
     /// `announce_app_data` under a config, the display name policy.
     AnnouncePolicy {
         display_name: Option<&'static str>,
-        interfaces: Vec<MeshInterface>,
-        on_public: bool,
         expect: Option<&'static str>,
     },
     /// `PropagationNode::from_announce` over app data announced on `lxmf.propagation` or,
@@ -434,14 +432,10 @@ fn run(case: &Case) -> Result<(), String> {
         }
         Case::AnnouncePolicy {
             display_name,
-            interfaces,
-            on_public,
             expect,
         } => {
             let config = MeshConfig {
                 display_name: display_name.map(str::to_string),
-                interfaces: interfaces.clone(),
-                display_name_on_public: *on_public,
                 ..MeshConfig::default()
             };
             let bytes = announce_app_data(&config, None).map_err(|err| err.to_string())?;
@@ -1523,26 +1517,10 @@ fn encode(
     )
 }
 
-fn public() -> MeshInterface {
-    MeshInterface::Public {
-        host: "relay.example.com".to_string(),
-        port: 4242,
-    }
-}
-
-fn private() -> MeshInterface {
-    MeshInterface::Private {
-        host: "relay.internal".to_string(),
-        port: 4242,
-    }
-}
-
 fn policy(
     name: &'static str,
     kind: Kind,
     display_name: Option<&'static str>,
-    interfaces: Vec<MeshInterface>,
-    on_public: bool,
     expect: Option<&'static str>,
 ) -> Vector {
     row(
@@ -1550,8 +1528,6 @@ fn policy(
         kind,
         Case::AnnouncePolicy {
             display_name,
-            interfaces,
-            on_public,
             expect,
         },
     )
@@ -1904,59 +1880,15 @@ fn announce_vectors() -> Vec<Vector> {
             },
         ),
         policy(
-            "policy-without-a-display-name-on-lan-emits-none",
+            "policy-without-a-display-name-emits-none",
             Kind::Valid,
             None,
-            vec![MeshInterface::Lan],
-            false,
             None,
         ),
         policy(
-            "policy-with-a-display-name-on-lan-emits-it",
+            "policy-with-a-display-name-emits-it",
             Kind::Valid,
             Some("Alex"),
-            vec![MeshInterface::Lan],
-            false,
-            Some("Alex"),
-        ),
-        policy(
-            "policy-opted-in-on-public-without-a-name-emits-none",
-            Kind::Valid,
-            None,
-            vec![MeshInterface::Lan],
-            true,
-            None,
-        ),
-        policy(
-            "policy-on-lan-plus-public-withholds-the-display-name",
-            Kind::Invalid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, public()],
-            false,
-            None,
-        ),
-        policy(
-            "policy-on-a-public-interface-withholds-the-display-name",
-            Kind::Invalid,
-            Some("Alex"),
-            vec![public()],
-            false,
-            None,
-        ),
-        policy(
-            "policy-opted-in-on-public-emits-the-display-name",
-            Kind::Valid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, public()],
-            true,
-            Some("Alex"),
-        ),
-        policy(
-            "policy-on-a-private-interface-emits-the-display-name",
-            Kind::Valid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, private()],
-            false,
             Some("Alex"),
         ),
         row(

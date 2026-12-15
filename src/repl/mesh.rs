@@ -13343,12 +13343,7 @@ fn render_on_preview(
         ),
     });
     lines.push(match &config.display_name {
-        Some(name) if config.display_name_on_public => {
-            format!("  display name: '{name}', on every interface including public ones")
-        }
-        Some(name) => format!(
-            "  display name: '{name}' on lan and private interfaces; withheld on public ones"
-        ),
+        Some(name) => format!("  display name: '{name}', in every announce"),
         None => "  display name: none".to_string(),
     });
     lines.push(STATUS_CARD_PREVIEW_ROW.to_string());
@@ -17297,9 +17292,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(
-                "display name: 'Ann' on lan and private interfaces; withheld on public ones"
-            ),
+            text.contains("\n  display name: 'Ann', in every announce\n"),
             "{text}"
         );
         assert!(text.contains("lan: everyone on this LAN"), "{text}");

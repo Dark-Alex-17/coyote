@@ -68,7 +68,6 @@ pub struct MeshConfig {
     pub enabled: bool,
     pub announce: bool,
     pub display_name: Option<String>,
-    pub display_name_on_public: bool,
     /// One human-written line on what this node's envoy can help with; carried on the
     /// status card to trusted peers, never in the announce.
     pub about: Option<String>,
@@ -270,7 +269,6 @@ impl Default for MeshConfig {
             enabled: false,
             announce: true,
             display_name: None,
-            display_name_on_public: false,
             about: None,
             share_session_name: true,
             person_name: None,
@@ -699,10 +697,6 @@ pub fn mesh_settings_rows(mesh: &MeshConfig, with_interfaces: bool) -> Vec<(Stri
         "display_name",
         super::format_option_value(&mesh.display_name),
     );
-    row(
-        "display_name_on_public",
-        mesh.display_name_on_public.to_string(),
-    );
     row("about", super::format_option_value(&mesh.about));
     row("share_session_name", mesh.share_session_name.to_string());
     row("person_name", super::format_option_value(&mesh.person_name));
@@ -860,7 +854,6 @@ mod tests {
         assert!(!mesh.enabled);
         assert!(mesh.announce);
         assert_eq!(mesh.display_name, None);
-        assert!(!mesh.display_name_on_public);
         assert_eq!(mesh.about, None);
         assert!(
             mesh.share_session_name,
