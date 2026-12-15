@@ -1,12 +1,14 @@
 use super::*;
 use crate::config::CommandPrefix;
 use crate::config::child_sessions::{ChildMeta, ChildStatus};
+use crate::repl::info_output;
 use crate::tui::control::{
     cancel_context, catch_cancel, catch_child_load, settle_control_tasks, spawn_exit,
     spawn_popup_run,
 };
 use crate::tui::mesh_host::MeshHost;
-use crate::tui::popups::run::{PopupJob, PopupRun, RunId, TypedJob};
+use crate::tui::popups::RunResult;
+use crate::tui::popups::run::{PopupJob, PopupRun, RunId, TypedJob, result_banner};
 use crate::tui::rewind::rewind_barrier;
 use crate::tui::run_loop::{EXIT_TEARDOWN_WAIT, Join, join_unattended};
 use crate::tui::sink::PopupPrompter;
@@ -1205,6 +1207,48 @@ fn a_popup_line_runs_as_a_repl_command() {
             .unwrap();
         let error = outcome.error.expect("an unknown command fails the run");
         assert!(error.contains("Unknown command"), "{error}");
+        assert!(returned.prompter.as_any().is::<TuiPrompter>());
+    });
+}
+
+/// `.info` runs from a pop-up without error, and the info it prints shows
+/// as an ok banner.
+#[test]
+#[serial]
+fn a_popup_info_line_runs_and_its_info_shows_as_an_ok_banner() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-popup-info");
+        let mut ctx = chat_ctx();
+        let (tx, _rx) = seat_tui(&mut ctx);
+        assert!(rewind_barrier(".info", CommandPrefix::default(), &[], false).is_none());
+        let run = PopupRun {
+            id: RunId(6),
+            job: PopupJob::Line(".info".into()),
+        };
+        let (returned, outcome) = spawn_popup_run(ctx, create_abort_signal(), run, tx)
+            .await
+            .unwrap();
+        assert_eq!(outcome.error, None);
+        // `.info` prints with `print!`, which libtest diverts before it
+        // reaches fd 1, so `outcome.captured` is empty under the test
+        // harness. The banner is built from the text `.info` prints.
+        let info = info_output(&returned, None).await.unwrap();
+        let is_model_line = |line: &str| line.split_whitespace().eq(["model", "openai:test-model"]);
+        assert!(info.lines().any(is_model_line), "{info}");
+        let result = RunResult {
+            output: info,
+            error: outcome.error,
+            cancelled: false,
+        };
+        let banner = result_banner(&result).expect("the info output shows a banner");
+        // The kit module is private to the pop-ups, so its kind is named
+        // through `Debug` here.
+        assert_eq!(format!("{:?}", banner.kind), "Ok");
+        assert!(
+            banner.paragraphs.iter().any(|line| is_model_line(line)),
+            "{:?}",
+            banner.paragraphs
+        );
         assert!(returned.prompter.as_any().is::<TuiPrompter>());
     });
 }
