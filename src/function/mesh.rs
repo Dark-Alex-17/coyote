@@ -135,7 +135,7 @@ pub fn mesh_function_declarations() -> Vec<FunctionDeclaration> {
                  whether it is `reachable` right now, meaning a route to it is known, not that it is live \
                  (`false` when no path to it is known, its last link \
                  failed, it said it was leaving the mesh, or it is a session of yours that has ended; a path \
-                 the local rnsd already holds is asked for first, up to 2 s in all). A row \
+                 the local rnsd already holds is asked for first, up to 3 s in all). A row \
                  with `left_secs_ago` is a session that said it was leaving the mesh that many seconds \
                  ago and has not announced since. A row whose `user` is `you` is one of your own sessions \
                  on this computer, its `session` the name it runs under; with `session_gone: true` that \
