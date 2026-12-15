@@ -54,8 +54,8 @@ use crate::function::{
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType,
-    is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
+    McpMissingSecrets, McpServersConfig, is_auth_required_error, is_mcp_meta_function,
+    mcp_meta_function_names,
 };
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
@@ -130,6 +130,10 @@ mod overview_roles;
 mod overview_sessions;
 mod overview_skills;
 mod overview_tools;
+
+#[cfg(test)]
+pub(crate) use overview_mcp::McpToolDetail;
+pub(crate) use overview_mcp::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
 
 /// How often `cancel_background_tasks_and_wait` re-checks the supervisor
 /// for agents still running after the cancel.
@@ -2497,71 +2501,32 @@ impl RequestContext {
     }
 
     pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
-        if let Some(secrets) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.blocked.get(name))
-        {
-            bail!("{}", self.mcp_missing_secrets_message(name, secrets));
-        }
-        let Some(spec) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.mcp_servers.get(name))
-        else {
-            bail!(
-                "MCP server '{name}' is not configured. Run `{}` to see what's available",
-                self.render_hints(".list mcp-servers")
-            );
-        };
-        let Some(handle) = self.tool_scope.mcp_runtime.servers.get(name).cloned() else {
-            bail!(
-                "MCP server '{name}' is not running. Enable it with `{} {name}`.",
-                self.render_hints(".mcp enable")
-            );
-        };
-
-        let transport = match spec.transport_type {
-            McpTransportType::Stdio => "stdio",
-            McpTransportType::Http => "http",
-            McpTransportType::Sse => "sse",
-        };
-        let info = handle.peer_info();
-        let features =
-            McpServerFeatures::from_capabilities(name, info.as_ref().map(|i| &i.capabilities));
+        let detail = self.mcp_server_detail(name).await?;
         let mut capabilities: Vec<String> = vec![];
-        if features.tools {
+        if detail.serves_tools {
             capabilities.push("tools".to_string());
         }
-        if features.resources {
-            let resources = handle.list_all_resources().await;
-            let templates = handle.list_all_resource_templates().await;
-            let any_failed = resources.is_err() || templates.is_err();
-            let count = resources.map(|r| r.len()).unwrap_or_default()
-                + templates.map(|t| t.len()).unwrap_or_default();
+        if detail.resources != McpListing::NotDeclared {
+            let count = detail.resources.count() + detail.resource_templates.count();
+            let any_failed =
+                [detail.resources, detail.resource_templates].contains(&McpListing::Failed);
             if count > 0 {
                 capabilities.push(format!("resources ({count})"));
             } else if any_failed {
                 capabilities.push("resources (declared, list failed)".to_string());
             }
         }
-        if features.prompts {
-            match handle.list_all_prompts().await {
-                Ok(prompts) if prompts.is_empty() => {}
-                Ok(prompts) => capabilities.push(format!("prompts ({})", prompts.len())),
-                Err(_) => {
-                    capabilities.push("prompts (declared, list failed)".to_string());
-                }
-            }
+        match detail.prompts {
+            McpListing::NotDeclared | McpListing::Listed(0) => {}
+            McpListing::Listed(count) => capabilities.push(format!("prompts ({count})")),
+            McpListing::Failed => capabilities.push("prompts (declared, list failed)".to_string()),
         }
 
         const INFO_LABEL_WIDTH: usize = 15;
         let mut out = String::new();
         out.push_str(&format!(
-            "{:<INFO_LABEL_WIDTH$}{name} ({transport}, connected)\n",
-            "server"
+            "{:<INFO_LABEL_WIDTH$}{name} ({}, connected)\n",
+            "server", detail.transport
         ));
         out.push_str(&format!(
             "{:<INFO_LABEL_WIDTH$}{}\n",
@@ -2569,14 +2534,11 @@ impl RequestContext {
             capabilities.join(", ")
         ));
 
-        let filter = self.tool_scope.mcp_runtime.tool_filters.get(name);
-        let layers: Vec<(String, String)> = filter
-            .map(|f| {
-                f.layers()
-                    .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let layers: Vec<(String, String)> = detail
+            .filter_layers
+            .iter()
+            .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
+            .collect();
         if layers.is_empty() {
             out.push_str(&format!(
                 "{:<INFO_LABEL_WIDTH$}(none, all tools allowed)\n",
@@ -2599,58 +2561,48 @@ impl RequestContext {
             }
         }
 
-        let tools = handle
-            .list_all_tools()
-            .await
-            .with_context(|| format!("Failed to list tools on MCP server '{name}'"))?;
-        let mut names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        names.sort_unstable();
-        let allowed = names
+        let allowed = detail
+            .tools
             .iter()
-            .filter(|tool| filter.is_none_or(|f| f.allows(tool)))
+            .filter(|tool| matches!(tool.access, McpToolAccess::Allowed(_)))
             .count();
         out.push_str(&format!(
             "\ntools ({allowed} allowed / {} total)\n",
-            names.len()
+            detail.tools.len()
         ));
-        let name_width = names
+        let name_width = detail
+            .tools
             .iter()
-            .map(|tool| tool.chars().count())
+            .map(|tool| tool.name.chars().count())
             .max()
             .unwrap_or_default();
         let allowed_marker = "✓".green().bold().to_string();
         let hidden_marker = "✗".red().bold().to_string();
-        for tool in &names {
-            let explained = filter.map(|f| f.allows_explain(tool));
-            match explained {
-                None => out.push_str(&format!("  {allowed_marker} {tool}\n")),
-                Some(Ok(matches)) => {
+        for tool in &detail.tools {
+            let name = &tool.name;
+            match &tool.access {
+                McpToolAccess::Allowed(matches) if matches.is_empty() => {
+                    out.push_str(&format!("  {allowed_marker} {name}\n"));
+                }
+                McpToolAccess::Allowed(matches) => {
                     let chain: Vec<String> = matches
                         .iter()
-                        .map(|(source, pattern)| format!("{pattern} ({})", source.short_label()))
+                        .map(|(pattern, layer)| format!("{pattern} ({layer})"))
                         .collect();
-                    if chain.is_empty() {
-                        out.push_str(&format!("  {allowed_marker} {tool}\n"));
-                    } else {
-                        out.push_str(&format!(
-                            "  {allowed_marker} {tool:<name_width$}  {}\n",
-                            chain.join(" ∧ ")
-                        ));
-                    }
+                    out.push_str(&format!(
+                        "  {allowed_marker} {name:<name_width$}  {}\n",
+                        chain.join(" ∧ ")
+                    ));
                 }
-                Some(Err(source)) => out.push_str(&format!(
-                    "  {hidden_marker} {tool:<name_width$}  hidden by {} layer\n",
-                    source.short_label()
+                McpToolAccess::Hidden(layer) => out.push_str(&format!(
+                    "  {hidden_marker} {name:<name_width$}  hidden by {layer} layer\n"
                 )),
             }
         }
-        if let Some(f) = filter {
-            for (source, pattern) in f.dead_context_patterns(&names) {
-                out.push_str(&format!(
-                    "⚠ {} pattern '{pattern}' matches no allowed tools\n",
-                    source.short_label()
-                ));
-            }
+        for (layer, pattern) in &detail.dead_patterns {
+            out.push_str(&format!(
+                "⚠ {layer} pattern '{pattern}' matches no allowed tools\n"
+            ));
         }
 
         Ok(out)
@@ -4220,7 +4172,7 @@ impl RequestContext {
         name: &str,
         abort_signal: AbortSignal,
     ) -> Result<()> {
-        let name = name.trim();
+        let name = crate::repl::unquote_word(name.trim());
         let enable = match action {
             "enable" => true,
             "disable" => false,

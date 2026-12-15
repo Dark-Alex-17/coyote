@@ -1224,7 +1224,7 @@ async fn dispatch_repl_line(
                             if rest.is_empty() {
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
-                                let server_name = rest;
+                                let server_name = unquote_word(rest);
                                 let spec = mcp_auth_server_spec(ctx, server_name)?;
                                 if !spec.is_remote() {
                                     bail!(
@@ -2880,22 +2880,24 @@ fn prompt_missing_args(
         .collect()
 }
 
+/// `word` without one pair of single or double quotes around it.
+pub(crate) fn unquote_word(word: &str) -> &str {
+    if ((word.starts_with('"') && word.ends_with('"'))
+        || (word.starts_with('\'') && word.ends_with('\'')))
+        && word.len() >= 2
+    {
+        &word[1..word.len() - 1]
+    } else {
+        word
+    }
+}
+
 pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut unbalance: Option<char> = None;
     let mut prev_char: Option<char> = None;
     let mut text_starts_at = None;
-    let unquote_word = |word: &str| {
-        if ((word.starts_with('"') && word.ends_with('"'))
-            || (word.starts_with('\'') && word.ends_with('\'')))
-            && word.len() >= 2
-        {
-            word[1..word.len() - 1].to_string()
-        } else {
-            word.to_string()
-        }
-    };
     let chars: Vec<(usize, char)> = line.char_indices().collect();
 
     for (i, &(offset, char)) in chars.iter().enumerate() {
@@ -2920,7 +2922,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
                             text_starts_at = Some(offset + 1);
                             break;
                         }
-                        words.push(unquote_word(&word));
+                        words.push(unquote_word(&word).to_string());
                         word.clear();
                     }
                 }
@@ -2942,7 +2944,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     }
 
     if !word.is_empty() && word != "--" {
-        words.push(unquote_word(&word));
+        words.push(unquote_word(&word).to_string());
     }
     let text = match text_starts_at {
         Some(start) => &line[start..],

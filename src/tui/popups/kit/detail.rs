@@ -1,6 +1,5 @@
 //! The highlighted row's detail: scrolling, collapsible sections and a
 //! banner.
-#![allow(dead_code)] // `TASK-1141` uses the kit first, from the MCP pop-up
 
 use super::actions::{ActionList, ActionListView};
 use crate::tui::notices::cut;
