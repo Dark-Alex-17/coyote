@@ -1,6 +1,7 @@
 use super::cells::{Cell, LineCache, ToolStatus};
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
+use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
 use super::roster::{RosterRow, RosterSources};
@@ -219,6 +220,58 @@ pub(super) enum ControlRequest {
         file: PathBuf,
         generation: u64,
     },
+    LoadPopup {
+        id: PopupId,
+        generation: u64,
+    },
+    LoadDetail {
+        id: PopupId,
+        key: String,
+        generation: u64,
+    },
+}
+
+/// The generation of the newest load asked for each pop-up. A pop-up
+/// opened over another keeps its opener's load current, so a load is
+/// stale only once a newer one was asked for the same pop-up.
+#[derive(Debug, Default)]
+pub(super) struct PopupLoads(Vec<(PopupId, u64)>);
+
+impl PopupLoads {
+    fn stamp(&mut self, id: PopupId, generation: u64) {
+        match self.0.iter_mut().find(|(loaded, _)| *loaded == id) {
+            Some(entry) => entry.1 = generation,
+            None => self.0.push((id, generation)),
+        }
+    }
+
+    fn is_newest(&self, id: PopupId, generation: u64) -> bool {
+        self.0.contains(&(id, generation))
+    }
+
+    fn forget(&mut self, id: PopupId) {
+        self.0.retain(|(loaded, _)| *loaded != id);
+    }
+}
+
+/// What pop-up `id` shows, as named in a notice about it.
+fn popup_noun(id: PopupId) -> &'static str {
+    match id {
+        PopupId::Mcp => "MCP servers",
+        PopupId::Tools => "tools",
+        PopupId::Skills => "skills",
+        PopupId::Vault => "vault",
+        PopupId::Clients => "clients",
+        PopupId::Models => "models",
+        PopupId::Roles => "roles",
+        PopupId::Rags => "RAGs",
+        PopupId::Sessions => "sessions",
+        PopupId::Agents => "agents",
+        PopupId::SignIn => "sign-in",
+        PopupId::McpAdd => "new MCP server form",
+        PopupId::ClientAdd => "new client form",
+        PopupId::AgentVars => "agent variables",
+    }
 }
 
 /// The fork of the control context a roster cancel runs on: it carries
@@ -300,6 +353,31 @@ pub(super) fn spawn_control_request(
                 });
             });
         }
+        ControlRequest::LoadPopup { id, generation } => {
+            tasks.spawn(async move {
+                let result = catch_popup_load(popups::load(id, &control)).await;
+                let _ = tx.send(UiMsg::PopupLoaded {
+                    id,
+                    generation,
+                    result,
+                });
+            });
+        }
+        ControlRequest::LoadDetail {
+            id,
+            key,
+            generation,
+        } => {
+            tasks.spawn(async move {
+                let result = catch_popup_load(popups::load_detail(id, &control, &key)).await;
+                let _ = tx.send(UiMsg::PopupDetailLoaded {
+                    id,
+                    key,
+                    generation,
+                    result,
+                });
+            });
+        }
     }
 }
 
@@ -322,15 +400,28 @@ pub(super) async fn catch_cancel(
     use futures_util::FutureExt;
     match std::panic::AssertUnwindSafe(cancel).catch_unwind().await {
         Ok(result) => result.map_err(|err| format!("{err:#}")),
-        Err(payload) => {
-            let reason = payload
-                .downcast_ref::<&str>()
-                .copied()
-                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                .unwrap_or("no message");
-            Err(format!("cancel task panicked: {reason}"))
-        }
+        Err(payload) => Err(format!("cancel task panicked: {}", panic_reason(&*payload))),
     }
+}
+
+/// Runs a pop-up load, a panic inside it reported as the error the
+/// pop-up's notice shows rather than leaving it loading for good.
+pub(super) async fn catch_popup_load<T>(
+    load: impl Future<Output = Result<T>>,
+) -> Result<T, String> {
+    use futures_util::FutureExt;
+    match std::panic::AssertUnwindSafe(load).catch_unwind().await {
+        Ok(result) => result.map_err(|err| format!("{err:#}")),
+        Err(payload) => Err(format!("pop-up load panicked: {}", panic_reason(&*payload))),
+    }
+}
+
+fn panic_reason(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 /// A session id that can name a file under the child session root and
@@ -674,6 +765,104 @@ impl App {
             file,
             generation,
         });
+    }
+
+    /// Asks for the data of pop-up `id`; of the loads asked for one
+    /// pop-up, only the newest is handed to it. A detail asked for
+    /// before this opening belongs to a pop-up that is gone, so it is
+    /// dropped too.
+    pub(super) fn load_popup(&mut self, id: PopupId) {
+        self.popup_loads += 1;
+        let generation = self.popup_loads;
+        self.popup_data_loads.stamp(id, generation);
+        self.popup_detail_loads.forget(id);
+        self.control_requests
+            .push(ControlRequest::LoadPopup { id, generation });
+    }
+
+    /// Asks for the detail of the row with `key` in the pop-up on top.
+    pub(super) fn load_popup_detail(&mut self, key: String) {
+        if self.control.is_none() {
+            return;
+        }
+        let id = match &self.overlay {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.id(),
+            _ => return,
+        };
+        self.popup_loads += 1;
+        let generation = self.popup_loads;
+        self.popup_detail_loads.stamp(id, generation);
+        self.control_requests.push(ControlRequest::LoadDetail {
+            id,
+            key,
+            generation,
+        });
+    }
+
+    /// Hands loaded data to pop-up `id` when it is still open and the
+    /// load is the newest asked for it; anything else is dropped.
+    pub(super) fn popup_loaded(
+        &mut self,
+        id: PopupId,
+        generation: u64,
+        result: Result<PopupData, String>,
+    ) {
+        if let Err(err) = &result {
+            warn!("Failed to load the {id:?} pop-up: {err}");
+        }
+        if !self.popup_data_loads.is_newest(id, generation) {
+            return;
+        }
+        let Some(popup) = self.open_popup_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(data) => {
+                popup.set_data(data);
+                #[cfg(test)]
+                self.popup_deliveries.push((id, generation));
+            }
+            Err(err) => self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                format!("Cannot load the {}: {err}", popup_noun(id)),
+            ),
+        }
+    }
+
+    /// Hands a row's loaded detail to pop-up `id` on the terms
+    /// `popup_loaded` hands it data.
+    pub(super) fn popup_detail_loaded(
+        &mut self,
+        id: PopupId,
+        key: &str,
+        generation: u64,
+        result: Result<PopupDetail, String>,
+    ) {
+        if let Err(err) = &result {
+            warn!("Failed to load the detail of {key:?} in the {id:?} pop-up: {err}");
+        }
+        if !self.popup_detail_loads.is_newest(id, generation) {
+            return;
+        }
+        let Some(popup) = self.open_popup_mut(id) else {
+            return;
+        };
+        match result {
+            Ok(detail) => {
+                popup.set_detail(key, detail);
+                #[cfg(test)]
+                self.popup_deliveries.push((id, generation));
+            }
+            Err(err) => self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                format!(
+                    "Cannot load the details of '{}': {err}",
+                    render::plain_text(key)
+                ),
+            ),
+        }
     }
 
     /// Every thread of the session as a tree, from the child-session

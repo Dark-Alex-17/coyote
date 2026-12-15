@@ -71,7 +71,7 @@ use child_live::{ChildLive, ChildThread, ToolEnd};
 use command_timing::Timing;
 use composer::Composer;
 use context::{CtxSnapshot, SAVED_SESSION_LINE, divider_text};
-use control::{ControlRequest, cancel_report, is_plain_session_id};
+use control::{ControlRequest, PopupLoads, cancel_report, is_plain_session_id};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
@@ -675,6 +675,13 @@ pub(crate) struct App {
     thread_folds: HashSet<String>,
     /// The generation of the newest child read asked for.
     child_reads: u64,
+    /// The generation of the newest pop-up load asked for, data or detail.
+    popup_loads: u64,
+    popup_data_loads: PopupLoads,
+    popup_detail_loads: PopupLoads,
+    /// Each pop-up load handed to its pop-up, by pop-up and generation.
+    #[cfg(test)]
+    popup_deliveries: Vec<(PopupId, u64)>,
     roster_sources: RosterSources,
     /// Each spawned child's tool calls and graph nodes as they happen.
     child_live: ChildLive,
@@ -807,6 +814,11 @@ impl App {
             control_tasks: JoinSet::new(),
             command_running: false,
             child_reads: 0,
+            popup_loads: 0,
+            popup_data_loads: PopupLoads::default(),
+            popup_detail_loads: PopupLoads::default(),
+            #[cfg(test)]
+            popup_deliveries: Vec::new(),
             escalation_answers: Vec::new(),
         })
     }
@@ -1192,8 +1204,17 @@ impl App {
     }
 
     /// Opens pop-up `id`: over the pop-up open when `id` opens over its
-    /// opener, in place of it and anything it opened otherwise.
+    /// opener, in place of it and anything it opened otherwise. Nothing
+    /// opens once the exit has begun, as there is no context to load from.
     fn open_popup(&mut self, id: PopupId, filter: Option<String>) {
+        if self.control.is_none() {
+            self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                "Pop-ups cannot open while the session is ending".to_string(),
+            );
+            return;
+        }
         if !id.opens_over_opener() {
             self.close_popups();
         }
@@ -1206,6 +1227,20 @@ impl App {
         if !id.opens_over_opener() {
             self.last_popup = Some(id);
         }
+        self.load_popup(id);
+    }
+
+    /// The open pop-up `id`, on top or under the pop-ups it opened.
+    fn open_popup_mut(&mut self, id: PopupId) -> Option<&mut Popup> {
+        self.overlay
+            .iter_mut()
+            .chain(self.overlay_stack.iter_mut())
+            .find_map(|overlay| match overlay {
+                Overlay::Popup(popup) | Overlay::SignIn(popup) if popup.id() == id => {
+                    Some(&mut **popup)
+                }
+                _ => None,
+            })
     }
 
     /// Closes every pop-up open, back to what the first was opened over.
@@ -1226,16 +1261,27 @@ impl App {
             Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.on_key(key, &cx),
             _ => return None,
         };
+        self.apply_popup_outcome(outcome)
+    }
+
+    fn apply_popup_outcome(&mut self, outcome: PopupOutcome) -> Option<Command> {
         match outcome {
-            PopupOutcome::None
-            | PopupOutcome::Open { .. }
-            | PopupOutcome::LoadDetail(_)
-            | PopupOutcome::Run(_)
-            | PopupOutcome::Leave(_)
-            | PopupOutcome::ToComposer(_) => None,
+            PopupOutcome::None | PopupOutcome::Run(_) | PopupOutcome::Leave(_) => None,
+            PopupOutcome::Open { id, filter } => {
+                self.open_popup(id, filter);
+                None
+            }
             PopupOutcome::Close => {
                 self.pop_overlay();
                 None
+            }
+            PopupOutcome::LoadDetail(key) => {
+                self.load_popup_detail(key);
+                None
+            }
+            PopupOutcome::ToComposer(line) => {
+                self.close_popups();
+                self.next_step_to_composer(&line)
             }
         }
     }
@@ -3115,6 +3161,17 @@ impl App {
                     self.read_open_child(session_id, file);
                 }
             }
+            UiMsg::PopupLoaded {
+                id,
+                generation,
+                result,
+            } => self.popup_loaded(id, generation, result),
+            UiMsg::PopupDetailLoaded {
+                id,
+                key,
+                generation,
+                result,
+            } => self.popup_detail_loaded(id, &key, generation, result),
             UiMsg::TaskCancelled { id, result } => {
                 let (kind, text) = cancel_report(&id, &result);
                 self.transcript

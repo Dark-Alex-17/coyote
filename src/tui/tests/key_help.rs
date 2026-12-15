@@ -429,7 +429,7 @@ fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
                 .any(|entry| entry.starts_with(&format!("{letter} "))),
             "{letter}: {LEADER_STATUS}"
         );
-        let mut harness = Harness::standalone(80, 24);
+        let mut harness = Harness::with_control(80, 24);
         harness.type_text("draft");
         assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
         assert_eq!(status(&harness), LEADER_STATUS);
@@ -443,7 +443,7 @@ fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
 /// over it; with none opened yet it opens nothing.
 #[test]
 fn alt_o_twice_reopens_the_last_area_popup() {
-    let mut harness = Harness::standalone(80, 24);
+    let mut harness = Harness::with_control(80, 24);
     let alt_o = alt(KeyCode::Char('o'));
     harness.app.handle_key(alt_o);
     harness.app.handle_key(alt_o);
@@ -521,7 +521,7 @@ fn a_question_after_alt_o_takes_the_next_key() {
 /// An open pop-up's own hint replaces the idle chords it takes.
 #[test]
 fn an_open_popup_names_its_own_keys_on_the_status_row() {
-    let mut harness = Harness::standalone(80, 24);
+    let mut harness = Harness::with_control(80, 24);
     harness.app.open_popup(PopupId::Tools, None);
     let frame = harness.draw();
     assert!(!frame.contains("Alt+T = tasks"), "{frame}");
@@ -538,7 +538,7 @@ fn an_open_popup_names_its_own_keys_on_the_status_row() {
 #[test]
 fn alt_o_inside_a_popup_does_nothing() {
     for id in [PopupId::Tools, PopupId::McpAdd, PopupId::SignIn] {
-        let mut harness = Harness::standalone(80, 24);
+        let mut harness = Harness::with_control(80, 24);
         harness.type_text("draft");
         harness.app.open_popup(id, None);
         let pane = harness.app.key_context().overlay;
