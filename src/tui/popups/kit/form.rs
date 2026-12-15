@@ -118,8 +118,10 @@ impl Field {
     }
 
     /// A choice of `options`, which must not be empty, starting on the
-    /// one at `chosen`.
+    /// one at `chosen`, or on the last when `chosen` is past it.
     pub(crate) fn select(label: &str, options: &[&str], chosen: usize) -> Self {
+        debug_assert!(!options.is_empty(), "a select needs an option");
+        let chosen = chosen.min(options.len().saturating_sub(1));
         let options = options.iter().map(|option| option.to_string()).collect();
         Self::new(label, Kind::Select { options, chosen })
     }
@@ -263,7 +265,7 @@ impl FormState {
     /// Applies a key; `false` when the form has no use for it, as with
     /// Esc or an action letter. Tab and Down move to the next input,
     /// wrapping at the end; sections, notes and locked fields are
-    /// passed over.
+    /// passed over. Delete on a list item removes the item.
     pub(crate) fn handle(&mut self, key: PopupKey) -> bool {
         match key {
             PopupKey::Tab | PopupKey::Down => self.step(true),
@@ -272,7 +274,9 @@ impl FormState {
             PopupKey::Right => self.turn(true),
             PopupKey::Enter => self.enter(),
             PopupKey::Space => self.type_key(KeyEvent::from(KeyCode::Char(' '))),
-            PopupKey::Text(key) => self.type_key(key),
+            PopupKey::Text(key) => {
+                (key.code == KeyCode::Delete && self.remove_item()) || self.type_key(key)
+            }
             PopupKey::Act(_)
             | PopupKey::PageUp
             | PopupKey::PageDown
@@ -282,12 +286,13 @@ impl FormState {
     }
 
     /// Whether every required field is filled. If one is not, the first
-    /// empty one takes the focus and shows an error.
+    /// empty one takes the focus and shows an error. Locked fields are
+    /// not the user's to fill, so they never fail it.
     pub(crate) fn submit(&mut self) -> bool {
         let Some(field) = self
             .fields
             .iter()
-            .position(|field| field.required && field.is_empty())
+            .position(|field| field.required && !field.locked && field.is_empty())
         else {
             return true;
         };
@@ -304,7 +309,8 @@ impl FormState {
     }
 
     /// Removes the focused list item, moving the focus to the row after
-    /// it; `false` when the focus is not on an item.
+    /// it; `false` when the focus is not on an item. `handle` calls it
+    /// for Delete.
     pub(crate) fn remove_item(&mut self) -> bool {
         let Some(stop) = self.focus else {
             return false;
@@ -479,7 +485,7 @@ impl FormState {
         for (field, entry) in self.fields.iter().enumerate() {
             match &entry.kind {
                 Kind::Section => {
-                    if !rows.is_empty() {
+                    if rows.last().is_some_and(|row| !matches!(row, Row::Blank)) {
                         rows.push(Row::Blank);
                     }
                     rows.push(Row::Section(field));
@@ -1080,6 +1086,43 @@ mod tests {
     }
 
     #[test]
+    fn a_locked_required_field_does_not_block_saving() {
+        let mut state = FormState::new(vec![
+            Field::text("Scope", "").required().locked(),
+            Field::text("Name", "docs").required(),
+        ]);
+        assert!(state.submit());
+        assert_eq!(focused(&state), ("Name", 0));
+    }
+
+    #[test]
+    fn a_banner_over_a_leading_section_leaves_one_blank_row() {
+        let mut state = FormState::new(vec![
+            Field::section("Variables"),
+            Field::text("audience", ""),
+        ]);
+        state.set_banner(Some("1 required variable is empty".to_string()));
+        let rows = state.rows(60);
+        assert!(matches!(rows[0], Row::Banner { .. }));
+        assert!(matches!(rows[1], Row::Blank));
+        assert!(matches!(rows[2], Row::Section(0)));
+    }
+
+    #[test]
+    fn a_select_starts_on_its_last_option_when_chosen_is_past_it() {
+        let mut state = FormState::new(vec![Field::select("Transport", &["stdio", "http"], 5)]);
+        assert_eq!(
+            state.value("Transport"),
+            Some(Value::Text("http".to_string()))
+        );
+        assert!(state.handle(PopupKey::Right));
+        assert_eq!(
+            state.value("Transport"),
+            Some(Value::Text("stdio".to_string()))
+        );
+    }
+
+    #[test]
     fn an_appended_field_appears_last_and_takes_focus() {
         let mut state = FormState::new(vec![
             Field::text("Name", "docs"),
@@ -1156,6 +1199,14 @@ mod tests {
             state.value("Arguments"),
             Some(Value::Items(vec!["--db".into(), "b".into()]))
         );
+
+        assert!(state.handle(key(KeyCode::Delete)));
+        assert_eq!(
+            state.value("Arguments"),
+            Some(Value::Items(vec!["--db".into()]))
+        );
+        assert_eq!(focused(&state), ("Arguments", 1));
+        assert!(!state.handle(key(KeyCode::Delete)));
     }
 
     /// With the last input focused the window reaches the end, so the
