@@ -1500,6 +1500,7 @@ mod tests {
     use serial_test::serial;
     use std::env;
     use std::time::Instant;
+    use tokio::io::AsyncReadExt;
 
     fn with_temp_cache<F: FnOnce()>(f: F) {
         struct Restore {
@@ -2514,6 +2515,106 @@ echo_pkce_in_token_exchange: true
             setter.set_ctrlc();
         });
         (abort, Instant::now() + delay)
+    }
+
+    async fn send_to_loopback(redirect_uri: &str, request_path: &str) -> String {
+        let authority = redirect_uri.parse::<Url>().unwrap().authority().to_string();
+        let mut stream = loop {
+            match tokio::net::TcpStream::connect(&authority).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        };
+        stream
+            .write_all(
+                format!("GET {request_path} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        response
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_ui_wait_returns_the_browser_callback() {
+        let redirect_uri = unused_loopback_redirect();
+        let (ui, _pastes) = ScriptedSignInUi::new();
+        let client_uri = redirect_uri.clone();
+        let client = tokio::spawn(async move {
+            send_to_loopback(&client_uri, "/callback?code=code-8m3w&state=state-8m3w").await
+        });
+
+        let (code, state) = tokio::time::timeout(
+            Duration::from_secs(5),
+            capture_with_ui(&ui, Some(&redirect_uri), &create_abort_signal()),
+        )
+        .await
+        .expect("the callback must end the wait")
+        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("the client must read the response")
+            .unwrap();
+
+        assert_eq!(code, "code-8m3w");
+        assert_eq!(state.as_deref(), Some("state-8m3w"));
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(ui.rejections().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_listener_wait_returns_the_browser_callback() {
+        let redirect_uri = unused_loopback_redirect();
+        let client_uri = redirect_uri.clone();
+        let client = tokio::spawn(async move {
+            send_to_loopback(&client_uri, "/callback?code=code-2h7c&state=state-2h7c").await
+        });
+
+        let (code, state) = tokio::time::timeout(
+            Duration::from_secs(5),
+            listen_for_oauth_callback(&redirect_uri, &create_abort_signal()),
+        )
+        .await
+        .expect("the callback must end the wait")
+        .unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("the client must read the response")
+            .unwrap();
+
+        assert_eq!(code, "code-2h7c");
+        assert_eq!(state, "state-2h7c");
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn a_listener_wait_answers_404_off_the_callback_path_and_keeps_waiting() {
+        let redirect_uri = unused_loopback_redirect();
+        let client_uri = redirect_uri.clone();
+        let client = tokio::spawn(async move {
+            let stray = send_to_loopback(&client_uri, "/favicon.ico").await;
+            let callback =
+                send_to_loopback(&client_uri, "/callback?code=code-5r1j&state=state-5r1j").await;
+            (stray, callback)
+        });
+
+        let (code, state) = tokio::time::timeout(
+            Duration::from_secs(5),
+            listen_for_oauth_callback(&redirect_uri, &create_abort_signal()),
+        )
+        .await
+        .expect("the callback must end the wait")
+        .unwrap();
+        let (stray, callback) = tokio::time::timeout(Duration::from_secs(5), client)
+            .await
+            .expect("the client must read both responses")
+            .unwrap();
+
+        assert!(stray.starts_with("HTTP/1.1 404 Not Found"), "{stray}");
+        assert!(callback.starts_with("HTTP/1.1 200 OK"), "{callback}");
+        assert_eq!(code, "code-5r1j");
+        assert_eq!(state, "state-5r1j");
     }
 
     #[tokio::test]
