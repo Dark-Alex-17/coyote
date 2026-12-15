@@ -57,7 +57,7 @@ use crate::config::{AppConfig, RequestContext, jobs_enabled, vision_unsupported_
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
-use crate::prompt::{PromptAction, PromptAnswer, PromptMemory};
+use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::repl::{
     PasteOutcome, PreparedPaste, is_command, place_prepared_paste, recorded_placeholder_indices,
 };
@@ -77,7 +77,9 @@ pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
 use history::ComposerHistory;
-use keys::{Action, KeyContext, Layer, NoticeFocus, OverlayKind, PagerMode, PopupKind, ViMode};
+use keys::{
+    Action, KeyContext, Layer, NoticeFocus, OverlayKind, PagerMode, PopupKind, PopupPane, ViMode,
+};
 #[cfg(test)]
 pub(crate) use lend::OwnerGuard;
 use lend::{Owner, owner};
@@ -89,19 +91,20 @@ use modal::{PendingPrompt, PromptModal};
 use notice_center::{NoticeCenter, NoticeCenterView, NoticeList};
 use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
-use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome};
+use popups::run::{PopupJob, PopupQuestion, PopupRun, RunId, stay_blocked};
+use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui_textarea::TextArea;
 pub(crate) use redirect::{CAPTURE_LIMIT, output_captured};
 use render::Renderer;
 pub(crate) use render::plain_text;
-use rewind::opens_exchange;
+use rewind::{opens_exchange, rewind_barrier};
 use roster::{RosterPopup, RosterRow, RosterSources, RosterState};
 pub use run_loop::{ensure_tty, run};
 use selection::{Pos, Region, Release, SelectionState};
@@ -186,6 +189,8 @@ const WELCOME_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 /// help, the other the thread picker, and neither reaches the REPL.
 const KEYS_COMMAND: &str = "keys";
 const THREADS_COMMAND: &str = "threads";
+/// The status row of a pop-up whose data failed to load.
+const LOAD_FAILED_HINT: &str = "r retry  Esc close";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
 const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
@@ -439,6 +444,18 @@ fn shown_pager<'a>(
     })
 }
 
+/// A pop-up whose data failed to load: its rows cleared, and why in
+/// place of the loading line.
+fn draw_load_failed(frame: &mut Frame, area: Rect, reason: &str, theme: &Theme) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(reason.to_string(), theme.thread_failed))
+            .wrap(Wrap { trim: false })
+            .style(theme.surface_raised),
+        area,
+    );
+}
+
 struct TurnStatus {
     started: Instant,
     busy: Option<String>,
@@ -498,6 +515,9 @@ pub(crate) enum Command {
     /// Take the chosen exchanges out of the session and the transcript
     /// and give the oldest one's prompt back to the composer.
     Rewind(RewindTarget),
+    /// Run a pop-up's action on the context, as a turn that leaves no
+    /// cell and reports to the pop-up.
+    RunPopup(PopupRun),
 }
 
 /// The kind of question an escalated `question` asks, from the `[kind] `
@@ -682,6 +702,18 @@ pub(crate) struct App {
     /// Each pop-up load handed to its pop-up, by pop-up and generation.
     #[cfg(test)]
     popup_deliveries: Vec<(PopupId, u64)>,
+    /// Why an open pop-up's data failed to load, shown in its place until
+    /// it is loaded again.
+    popup_load_failures: Vec<(PopupId, String)>,
+    /// How many pop-up actions were asked for; each gets the next id.
+    popup_runs: u64,
+    /// The pop-up action running, and the pop-up it reports to.
+    popup_run: Option<(RunId, PopupId)>,
+    /// A question the running action asked, and the pop-up it shows over.
+    popup_question: Option<(PopupId, PopupQuestion)>,
+    /// Each result handed to a pop-up: its output and its error.
+    #[cfg(test)]
+    popup_results: Vec<(PopupId, String, Option<String>)>,
     roster_sources: RosterSources,
     /// Each spawned child's tool calls and graph nodes as they happen.
     child_live: ChildLive,
@@ -819,6 +851,12 @@ impl App {
             popup_detail_loads: PopupLoads::default(),
             #[cfg(test)]
             popup_deliveries: Vec::new(),
+            popup_load_failures: Vec::new(),
+            popup_runs: 0,
+            popup_run: None,
+            popup_question: None,
+            #[cfg(test)]
+            popup_results: Vec::new(),
             escalation_answers: Vec::new(),
         })
     }
@@ -1122,7 +1160,7 @@ impl App {
             focused: self.transcript.focused(),
             popup: self.popup(),
             vi: self.vi_mode,
-            overlay: self.overlay.as_ref().map(Overlay::kind),
+            overlay: self.overlay_kind(),
             child_thread: self
                 .pager()
                 .is_some_and(|pager| pager.child_session().is_some()),
@@ -1165,10 +1203,29 @@ impl App {
 
     fn layer(&self) -> Layer {
         keys::layer(
-            self.overlay.as_ref().map(Overlay::kind),
+            self.overlay_kind(),
             self.prompts.front().map(PendingPrompt::kind),
             self.popup(),
         )
+    }
+
+    /// The open overlay's kind. A pop-up showing why its load failed
+    /// takes its keys as a list does, and one showing a question as the
+    /// question's field or choice does.
+    fn overlay_kind(&self) -> Option<OverlayKind> {
+        let kind = self.overlay.as_ref().map(Overlay::kind)?;
+        let pane = self.top_popup().and_then(|id| {
+            if self.popup_load_failure(id).is_some() {
+                Some(PopupPane::List)
+            } else {
+                self.popup_question_over(id).map(PopupQuestion::pane)
+            }
+        });
+        Some(match (kind, pane) {
+            (OverlayKind::Popup(_), Some(pane)) => OverlayKind::Popup(pane),
+            (OverlayKind::SignIn(_), Some(pane)) => OverlayKind::SignIn(pane),
+            (kind, _) => kind,
+        })
     }
 
     /// The pager on screen, as `shown_pager` finds it.
@@ -1201,6 +1258,8 @@ impl App {
     /// Closes the open overlay, giving back the one it was opened from.
     fn pop_overlay(&mut self) {
         self.overlay = self.overlay_stack.pop();
+        let open: Vec<PopupId> = self.open_popup_ids().collect();
+        self.popup_load_failures.retain(|(id, _)| open.contains(id));
     }
 
     /// Opens pop-up `id`: over the pop-up open when `id` opens over its
@@ -1228,6 +1287,7 @@ impl App {
             self.last_popup = Some(id);
         }
         self.load_popup(id);
+        self.settle_popup_question();
     }
 
     /// The open pop-up `id`, on top or under the pop-ups it opened.
@@ -1250,13 +1310,67 @@ impl App {
         }
     }
 
-    /// Hands `key` to the open pop-up and does what it asks.
+    /// The pop-ups open, on top or under the pop-ups they opened.
+    fn open_popup_ids(&self) -> impl Iterator<Item = PopupId> + '_ {
+        self.overlay
+            .iter()
+            .chain(&self.overlay_stack)
+            .filter_map(|overlay| match overlay {
+                Overlay::Popup(popup) | Overlay::SignIn(popup) => Some(popup.id()),
+                _ => None,
+            })
+    }
+
+    fn popup_open(&self, id: PopupId) -> bool {
+        self.open_popup_ids().any(|open| open == id)
+    }
+
+    /// The pop-up on top, when the top overlay is one.
+    fn top_popup(&self) -> Option<PopupId> {
+        match &self.overlay {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => Some(popup.id()),
+            _ => None,
+        }
+    }
+
+    fn popup_load_failure(&self, id: PopupId) -> Option<&str> {
+        self.popup_load_failures
+            .iter()
+            .find(|(failed, _)| *failed == id)
+            .map(|(_, reason)| reason.as_str())
+    }
+
+    fn popup_question_over(&self, id: PopupId) -> Option<&PopupQuestion> {
+        self.popup_question
+            .as_ref()
+            .filter(|(opener, _)| *opener == id)
+            .map(|(_, question)| question)
+    }
+
+    /// Hands `key` to the open pop-up and does what it asks. A pop-up
+    /// whose load failed takes only `r` to load again and Esc to close,
+    /// and a question over it takes every key until it is answered.
     fn popup_input(&mut self, key: PopupKey) -> Option<Command> {
-        let cx = PopupCx {
-            width: self.frame_area.map_or(0, |area| area.width),
-            turn_running: self.turn.is_some(),
-            run_in_flight: false,
-        };
+        let id = self.top_popup()?;
+        if self.popup_load_failure(id).is_some() {
+            match key {
+                PopupKey::Act('r') => self.load_popup(id),
+                PopupKey::Esc => self.pop_overlay(),
+                _ => {}
+            }
+            return None;
+        }
+        if let Some((opener, question)) = self.popup_question.as_mut()
+            && *opener == id
+        {
+            if let Some(answer) = question.on_key(key)
+                && let Some((_, question)) = self.popup_question.take()
+            {
+                question.answer(answer);
+            }
+            return None;
+        }
+        let cx = self.popup_cx();
         let outcome = match self.overlay.as_mut() {
             Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.on_key(key, &cx),
             _ => return None,
@@ -1264,9 +1378,47 @@ impl App {
         self.apply_popup_outcome(outcome)
     }
 
+    /// What the open pop-up's keys may depend on beyond its own state.
+    fn popup_cx(&self) -> PopupCx {
+        PopupCx {
+            width: self.frame_area.map_or(0, |area| area.width),
+            turn_running: self.turn.is_some() && self.popup_run.is_none(),
+            run_in_flight: self.popup_run.is_some(),
+        }
+    }
+
     fn apply_popup_outcome(&mut self, outcome: PopupOutcome) -> Option<Command> {
         match outcome {
-            PopupOutcome::None | PopupOutcome::Run(_) | PopupOutcome::Leave(_) => None,
+            PopupOutcome::None => None,
+            PopupOutcome::Run(job) => {
+                let opener = self.top_popup()?;
+                if let Some(reason) = self.popup_run_refusal() {
+                    self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+                    return None;
+                }
+                if let PopupJob::Line(line) = &job {
+                    // The line leaves no command cell, so the rewind
+                    // picker could never stop at it.
+                    debug_assert!(
+                        rewind_barrier(line, self.config.command_prefix, &self.macros, true)
+                            .is_none(),
+                        "a pop-up ran a line the rewind picker must stop at"
+                    );
+                }
+                self.popup_runs += 1;
+                let id = RunId(self.popup_runs);
+                self.popup_run = Some((id, opener));
+                Some(Command::RunPopup(PopupRun { id, job }))
+            }
+            PopupOutcome::Leave(line) => {
+                if let Some(reason) = self.popup_run_refusal() {
+                    let opener = self.top_popup()?;
+                    self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+                    return None;
+                }
+                self.close_popups();
+                Some(Command::Submit(line, Vec::new()))
+            }
             PopupOutcome::Open { id, filter } => {
                 self.open_popup(id, filter);
                 None
@@ -1283,6 +1435,86 @@ impl App {
                 self.close_popups();
                 self.next_step_to_composer(&line)
             }
+        }
+    }
+
+    /// Why a pop-up's action cannot have the context now, if it cannot.
+    fn popup_run_refusal(&self) -> Option<&'static str> {
+        stay_blocked(&self.popup_cx())
+    }
+
+    /// Hands an action's output and error to pop-up `id`, if it is open.
+    fn hand_popup_result(&mut self, id: PopupId, output: String, error: Option<String>) {
+        #[cfg(test)]
+        self.popup_results.push((id, output.clone(), error.clone()));
+        if let Some(popup) = self.open_popup_mut(id) {
+            popup.on_result(RunResult {
+                output,
+                error,
+                cancelled: false,
+            });
+        }
+    }
+
+    /// The loop had no context to run action `run` on: it went to a turn
+    /// or to the exit after the action was asked for. Only a turn has a
+    /// reason to wait for.
+    pub(crate) fn popup_run_not_started(&mut self, run: RunId) {
+        let Some((id, opener)) = self.popup_run else {
+            return;
+        };
+        if id == run {
+            self.popup_run = None;
+            if let Some(reason) = self.popup_run_refusal() {
+                self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+            }
+        }
+    }
+
+    /// Shows the question action `run` asked over the pop-up that ran it.
+    /// The modal asks it instead when that pop-up has closed or is under
+    /// another, another question is up, or the pop-up does not ask its
+    /// kind.
+    fn popup_prompt(
+        &mut self,
+        run: RunId,
+        req: Box<PromptRequest>,
+        reply: mpsc::Sender<PromptAnswer>,
+    ) {
+        let opener = self
+            .popup_run
+            .filter(|(id, _)| *id == run && self.popup_question.is_none())
+            .map(|(_, opener)| opener)
+            .filter(|opener| self.top_popup() == Some(*opener));
+        let asked = match opener {
+            Some(opener) => PopupQuestion::new(req, reply).map(|question| (opener, question)),
+            None => Err((req, reply)),
+        };
+        match asked {
+            Ok(asked) => self.popup_question = Some(asked),
+            Err((req, reply)) => self.enqueue_prompt(*req, reply),
+        }
+    }
+
+    /// Hands the question over a pop-up that has since closed, or that
+    /// another pop-up now covers, to the modal: it only shows and takes
+    /// keys over the top pop-up, and its asker waits for an answer.
+    fn settle_popup_question(&mut self) {
+        let orphaned = self
+            .popup_question
+            .as_ref()
+            .is_some_and(|(opener, _)| self.top_popup() != Some(*opener));
+        if orphaned && let Some((_, question)) = self.popup_question.take() {
+            let (req, reply) = question.into_request();
+            self.enqueue_prompt(*req, reply);
+        }
+    }
+
+    /// Gives the question over a pop-up its unattended answer; used when
+    /// the UI is about to go away without a human to ask.
+    pub(crate) fn abandon_popup_question(&mut self) {
+        if let Some((_, question)) = self.popup_question.take() {
+            question.abandon();
         }
     }
 
@@ -2708,6 +2940,7 @@ impl App {
             Action::Nothing => None,
         };
         self.settle_escalation_answers();
+        self.settle_popup_question();
         self.schedule_frame();
         command
     }
@@ -3115,6 +3348,7 @@ impl App {
                 }
             }
             UiMsg::Prompt { req, reply } => self.enqueue_prompt(*req, reply),
+            UiMsg::PopupPrompt { run, req, reply } => self.popup_prompt(run, req, reply),
             UiMsg::LendTerminal(job) => self.lend_requests.push(job),
             UiMsg::Copy(text) => self.copy_requests.push(text),
             UiMsg::ClipboardPasted(prepared) => self.paste_prepared(prepared),
@@ -3186,6 +3420,7 @@ impl App {
                 next_step,
             } => self.file_notice(source, who, summary, body, next_step),
         }
+        self.settle_popup_question();
         self.schedule_frame();
     }
 
@@ -3228,7 +3463,11 @@ impl App {
                 // A pop-up takes the chords the idle hint names and
                 // names its own keys instead.
                 Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => {
-                    popup.hint(width).split("  ").collect()
+                    let hint = match self.popup_load_failure(popup.id()) {
+                        Some(_) => LOAD_FAILED_HINT,
+                        None => popup.hint(width),
+                    };
+                    hint.split("  ").collect()
                 }
                 // The key help and the other panels over the transcript
                 // take those chords too.
@@ -3523,7 +3762,20 @@ impl App {
                     upper,
                 ),
                 Overlay::Popup(popup) | Overlay::SignIn(popup) => {
-                    popup.render(frame, upper, &self.theme);
+                    let id = popup.id();
+                    match self
+                        .popup_load_failures
+                        .iter()
+                        .find(|(failed, _)| *failed == id)
+                    {
+                        Some((_, reason)) => draw_load_failed(frame, upper, reason, &self.theme),
+                        None => popup.render(frame, upper, &self.theme),
+                    }
+                    if let Some((opener, question)) = &self.popup_question
+                        && *opener == id
+                    {
+                        question.render(frame, upper, &self.theme);
+                    }
                 }
             }
         }

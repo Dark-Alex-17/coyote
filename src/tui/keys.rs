@@ -1023,6 +1023,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "c",
             "Put the highlighted action's command in the composer, without running it",
         ),
+        row(Popups, "r", "Load a pop-up that failed to load again"),
         row(Popups, "?", "Show this help, outside a filter or field"),
         row(
             Popups,
@@ -4837,6 +4838,7 @@ mod tests {
                 vec![(letter('/'), POPUP_LIST, to_popup(PopupKey::Filter))],
             ),
             (H::Popups, "c", vec![acts('c')]),
+            (H::Popups, "r", vec![acts('r')]),
             (
                 H::Popups,
                 "?",
