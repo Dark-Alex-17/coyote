@@ -139,6 +139,7 @@ use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -241,6 +242,10 @@ impl MeshPaths {
 /// The translation `MeshRuntime::start` applies to a `mesh.fetch.inbox_dir` that does
 /// not exist; `paths::translate_sandboxed_home_dir` by default, a stand-in in tests.
 pub(crate) type InboxDirTranslation = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
+
+/// Route work `MeshRuntime::spawn_with_routes` runs, boxed because it borrows the runtime
+/// and a transport the task looked up itself, which an opaque future cannot name.
+type RouteWork<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
 pub(crate) struct NodeOptions {
     pub connect_timeout: Duration,
@@ -2156,12 +2161,7 @@ impl MeshRuntime {
             .peers
             .snapshot()
             .into_iter()
-            .filter(|peer| {
-                self.trust
-                    .authorize(&peer.identity_hash, &peer.destination_hash)
-                    .decision
-                    == Decision::Allow
-            })
+            .filter(|peer| self.trusts_row(peer))
             .map(|peer| peer.destination_hash)
             .collect();
         wanted.extend(
@@ -2185,33 +2185,31 @@ impl MeshRuntime {
         }
         let reconnected = change.reconnected.clone();
         let moved = !change.network_changed.is_empty();
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            let mut affected: Vec<Affected> = reconnected
-                .iter()
-                .cloned()
-                .map(Affected::Interface)
-                .collect();
-            if moved {
-                affected = vec![Affected::Everything];
-            }
-            for affected in &affected {
-                let marked = routes.destinations_over(affected).await;
-                debug!(
-                    "Mesh marked {} path(s) over {affected:?} suspect",
-                    marked.len()
-                );
-                runtime.route_book.mark(marked);
-            }
-            let wanted = runtime.return_home_wanted();
-            for returned in &reconnected {
-                routes
-                    .return_home_rnsd(returned, &wanted, &runtime.return_home_asked)
-                    .await;
-            }
+        self.spawn_with_routes(move |runtime, routes| {
+            Box::pin(async move {
+                let mut affected: Vec<Affected> = reconnected
+                    .iter()
+                    .cloned()
+                    .map(Affected::Interface)
+                    .collect();
+                if moved {
+                    affected = vec![Affected::Everything];
+                }
+                for affected in &affected {
+                    let marked = routes.destinations_over(affected).await;
+                    debug!(
+                        "Mesh marked {} path(s) over {affected:?} suspect",
+                        marked.len()
+                    );
+                    runtime.route_book.mark(marked);
+                }
+                let wanted = runtime.return_home_wanted();
+                for returned in &reconnected {
+                    routes
+                        .return_home_rnsd(returned, &wanted, &runtime.return_home_asked)
+                        .await;
+                }
+            })
         });
         if !change.reconnected.is_empty() {
             self.warm_held_paths_in_background(false);
@@ -2261,40 +2259,32 @@ impl MeshRuntime {
     /// After rnsd's interfaces `down` went down: what each offered is remembered, so return
     /// home asks over it only for what it reaches shorter once it is back.
     fn after_upstream_down(self: &Arc<Self>, down: Vec<String>) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            runtime.routes(&transport).remember_rnsd_offers(&down).await;
+        self.spawn_with_routes(move |_, routes| {
+            Box::pin(async move { routes.remember_rnsd_offers(&down).await })
         });
     }
 
     /// `after_upstream_down` for this node's own in-process interface `iface`.
     fn after_interface_down(self: &Arc<Self>, iface: AddressHash) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            runtime.routes(&transport).remember_own_offers(iface).await;
+        self.spawn_with_routes(move |_, routes| {
+            Box::pin(async move { routes.remember_own_offers(iface).await })
         });
     }
 
     /// `after_upstream_down` for LAN interfaces that went from reaching someone to reaching
     /// nobody (`lost`, as `lan_presence` names them).
     fn after_lan_lost(self: &Arc<Self>, lost: Vec<LanId>) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            for lan in lost {
-                match lan {
-                    LanId::RnsdAuto => {
-                        routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
+        self.spawn_with_routes(move |_, routes| {
+            Box::pin(async move {
+                for lan in lost {
+                    match lan {
+                        LanId::RnsdAuto => {
+                            routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
+                        }
+                        LanId::InProcess(host) => routes.remember_own_offers(host).await,
                     }
-                    LanId::InProcess(host) => routes.remember_own_offers(host).await,
                 }
-            }
+            })
         });
     }
 
@@ -2306,27 +2296,25 @@ impl MeshRuntime {
         if first_sighting {
             self.begin_return_home_transition();
         }
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            let wanted = runtime.return_home_wanted();
-            for lan in gained {
-                debug!("Mesh LAN interface {lan} reaches hosts again");
-                match lan {
-                    LanId::RnsdAuto => {
-                        routes
-                            .return_home_rnsd(RNSD_LAN, &wanted, &runtime.return_home_asked)
-                            .await;
-                    }
-                    LanId::InProcess(host) => {
-                        routes
-                            .return_home_in_process(host, &wanted, &runtime.return_home_asked)
-                            .await;
+        self.spawn_with_routes(move |runtime, routes| {
+            Box::pin(async move {
+                let wanted = runtime.return_home_wanted();
+                for lan in gained {
+                    debug!("Mesh LAN interface {lan} reaches hosts again");
+                    match lan {
+                        LanId::RnsdAuto => {
+                            routes
+                                .return_home_rnsd(RNSD_LAN, &wanted, &runtime.return_home_asked)
+                                .await;
+                        }
+                        LanId::InProcess(host) => {
+                            routes
+                                .return_home_in_process(host, &wanted, &runtime.return_home_asked)
+                                .await;
+                        }
                     }
                 }
-            }
+            })
         });
     }
 
@@ -2334,16 +2322,7 @@ impl MeshRuntime {
     /// channel by its hash, and the local rnsd's AutoInterfaces (`RNSD_LAN`) as its latest
     /// reading had them, with no call. `None` for a count that could not be read.
     pub(crate) async fn lan_presence(&self) -> Vec<(LanId, Option<u64>)> {
-        let hosts: Vec<AddressHash> = self
-            .interfaces
-            .lock()
-            .await
-            .iter()
-            .filter_map(|iface| match iface {
-                JoinedInterface::Lan { host, .. } => Some(*host),
-                _ => None,
-            })
-            .collect();
+        let hosts = self.lan_hosts().await;
         let mut counts = Vec::new();
         if let Some(transport) = self.transport_handle().await {
             for host in hosts {
@@ -2369,6 +2348,20 @@ impl MeshRuntime {
         counts
     }
 
+    /// The host hash of every in-process `lan` interface joined: the hash the transport
+    /// counts that interface's peers under.
+    async fn lan_hosts(&self) -> Vec<AddressHash> {
+        self.interfaces
+            .lock()
+            .await
+            .iter()
+            .filter_map(|iface| match iface {
+                JoinedInterface::Lan { host, .. } => Some(*host),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Runs route work off the caller as a task the node owns: registered, and ended when
     /// the node stops, so nothing drops or asks for a path after it.
     fn spawn_route_work<F, Fut>(self: &Arc<Self>, work: F)
@@ -2386,6 +2379,29 @@ impl MeshRuntime {
         }));
     }
 
+    /// `spawn_route_work` for work that needs the node's routes: the transport is looked up
+    /// on the spawned task, and the work is skipped when the node has none.
+    fn spawn_with_routes<F>(self: &Arc<Self>, work: F)
+    where
+        F: for<'a> FnOnce(&'a Arc<Self>, Routes<'a>) -> RouteWork<'a> + Send + 'static,
+    {
+        self.spawn_route_work(move |runtime| async move {
+            let Some(transport) = runtime.transport_handle().await else {
+                return;
+            };
+            work(&runtime, runtime.routes(&transport)).await;
+        });
+    }
+
+    /// Whether this node's trust policy allows the session a peer row names, the sessions
+    /// return home and announce weighing look after.
+    fn trusts_row(&self, peer: &PeerRecord) -> bool {
+        self.trust
+            .authorize(&peer.identity_hash, &peer.destination_hash)
+            .decision
+            == Decision::Allow
+    }
+
     /// Whether an announce for `destination` is worth weighing against the path held: some
     /// interface is down (rnsd's upstream or one of this node's own), and the destination
     /// is a session this node trusts or a filed propagation node, the ones a stale route
@@ -2399,12 +2415,10 @@ impl MeshRuntime {
             });
         something_down
             && (self.propagation_nodes.holds(destination, SystemTime::now())
-                || self.peers.get(destination).is_some_and(|peer| {
-                    self.trust
-                        .authorize(&peer.identity_hash, &peer.destination_hash)
-                        .decision
-                        == Decision::Allow
-                }))
+                || self
+                    .peers
+                    .get(destination)
+                    .is_some_and(|peer| self.trusts_row(&peer)))
     }
 
     /// Starts a new transition for return home: the destinations it asked are forgotten,
@@ -2424,17 +2438,15 @@ impl MeshRuntime {
     /// disconnect: its return is a transition of its own.
     fn after_interface_back(self: &Arc<Self>, iface: AddressHash) {
         self.begin_return_home_transition();
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            let marked = routes.own_destinations_over(iface).await;
-            runtime.route_book.mark(marked);
-            let wanted = runtime.return_home_wanted();
-            routes
-                .return_home_in_process(iface, &wanted, &runtime.return_home_asked)
-                .await;
+        self.spawn_with_routes(move |runtime, routes| {
+            Box::pin(async move {
+                let marked = routes.own_destinations_over(iface).await;
+                runtime.route_book.mark(marked);
+                let wanted = runtime.return_home_wanted();
+                routes
+                    .return_home_in_process(iface, &wanted, &runtime.return_home_asked)
+                    .await;
+            })
         });
     }
 
@@ -2477,16 +2489,7 @@ impl MeshRuntime {
     /// no AutoInterface adds nothing. With them, whether the local rnsd has a TCP client
     /// interface online. `effort` says how long the rnsd read may take.
     pub(crate) async fn lan_readings(&self, effort: ReadEffort) -> LanReadings {
-        let lan_hosts: Vec<AddressHash> = self
-            .interfaces
-            .lock()
-            .await
-            .iter()
-            .filter_map(|iface| match iface {
-                JoinedInterface::Lan { host, .. } => Some(*host),
-                _ => None,
-            })
-            .collect();
+        let lan_hosts = self.lan_hosts().await;
         let transport = self.transport.lock().await.clone();
         lan_readings(transport.as_deref(), &lan_hosts, self.rnsd_known(), effort).await
     }
@@ -4759,13 +4762,10 @@ async fn receive_announces(
         {
             let destination = desc.address_hash;
             let arrival = AddressHash::new_from_slice(&event.interface);
-            runtime.spawn_route_work(move |runtime| async move {
-                if let Some(transport) = runtime.transport_handle().await {
-                    runtime
-                        .routes(&transport)
-                        .prefer_up(&destination, arrival)
-                        .await;
-                }
+            runtime.spawn_with_routes(move |_, routes| {
+                Box::pin(async move {
+                    routes.prefer_up(&destination, arrival).await;
+                })
             });
         }
         if propagation_nodes.observe_announce(
