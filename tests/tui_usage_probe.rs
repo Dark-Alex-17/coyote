@@ -3629,26 +3629,26 @@ mod popup_leader {
         quit_and_check(&mut pty);
     }
 
-    /// Inside a pop-up Alt+O arms the leader too, and a letter replaces
-    /// the open pop-up rather than stacking on it: one Esc is back at
-    /// the composer.
+    /// Inside a pop-up Alt+O does nothing: the pop-up stays open with its
+    /// own hint, a letter after it opens no other pop-up, and one Esc is
+    /// back at the empty composer.
     #[test]
-    fn alt_o_inside_a_popup_replaces_it() {
+    fn alt_o_inside_a_popup_does_nothing() {
         let (mut pty, _guard) = boot("probe-leader-inside");
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
         let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
         key(&mut pty, ALT_O);
-        let armed = frame(&mut pty, 36, 120, |f| f.contains(LEADER_ROW));
+        let after = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
         assert!(
-            armed.contains(LEADER_ROW),
-            "Alt+O inside a pop-up did not arm the leader:\n{armed}"
+            after.contains(LOADING) && after.contains("Escclose") && !after.contains(LEADER_ROW),
+            "Alt+O inside a pop-up did more than nothing:\n{after}"
         );
         key(&mut pty, b"o");
-        let swapped = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let letter = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
         assert!(
-            swapped.contains(LOADING) && !swapped.contains(LEADER_ROW),
-            "Alt+O o inside a pop-up did not open the next one:\n{swapped}"
+            letter.contains(LOADING) && !letter.contains(LEADER_ROW),
+            "a letter after Alt+O inside a pop-up closed it or armed the leader:\n{letter}"
         );
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| {
@@ -3656,7 +3656,7 @@ mod popup_leader {
         });
         assert!(
             back.contains(EMPTY_COMPOSER) && !back.contains(LOADING),
-            "one Esc did not get back to the composer, so the pop-ups stacked:\n{back}"
+            "one Esc did not get back to the empty composer:\n{back}"
         );
         quit_and_check(&mut pty);
     }

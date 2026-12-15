@@ -459,21 +459,18 @@ fn alt_o_twice_reopens_the_last_area_popup() {
     harness.app.handle_key(alt_o);
     assert_eq!(open_popup_id(&harness), Some(PopupId::Mcp));
 
+    harness.press(KeyCode::Esc);
     harness.app.handle_key(alt_o);
     harness.press(KeyCode::Char('t'));
     assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
-    assert!(
-        harness.app.overlay_stack.is_empty(),
-        "the tools pop-up opened over the MCP one"
-    );
     harness.press(KeyCode::Esc);
     harness.app.handle_key(alt_o);
     harness.app.handle_key(alt_o);
     assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
 }
 
-/// Esc backs out of the leader and does nothing else: the turn runs on,
-/// the pop-up under it stays open and the draft is kept.
+/// Esc backs out of the leader and does nothing else: the turn runs on
+/// and the draft is kept.
 #[test]
 fn esc_backs_out_of_the_leader_with_no_side_effect() {
     let alt_o = alt(KeyCode::Char('o'));
@@ -491,13 +488,7 @@ fn esc_backs_out_of_the_leader_with_no_side_effect() {
     assert_eq!(harness.app.composer_text(), "draft");
     assert_eq!(status(&harness), IDLE_STATUS);
 
-    harness.app.open_popup(PopupId::Vault, None);
-    harness.app.handle_key(alt_o);
-    harness.press(KeyCode::Esc);
-    assert_eq!(open_popup_id(&harness), Some(PopupId::Vault));
-
     // A key that picks nothing backs out too, and is not typed.
-    harness.app.close_popups();
     harness.app.handle_key(alt_o);
     harness.press(KeyCode::Char('x'));
     assert_eq!(harness.app.composer_text(), "draft");
@@ -527,8 +518,7 @@ fn a_question_after_alt_o_takes_the_next_key() {
     assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
 }
 
-/// An open pop-up's own hint replaces the idle chords it takes, and a
-/// pop-up picked from inside one replaces it.
+/// An open pop-up's own hint replaces the idle chords it takes.
 #[test]
 fn an_open_popup_names_its_own_keys_on_the_status_row() {
     let mut harness = Harness::standalone(80, 24);
@@ -540,9 +530,28 @@ fn an_open_popup_names_its_own_keys_on_the_status_row() {
         _ => panic!("no pop-up open"),
     };
     assert_eq!(status(&harness), hint);
-    harness.app.handle_key(alt(KeyCode::Char('o')));
-    assert_eq!(status(&harness), LEADER_STATUS);
-    harness.press(KeyCode::Char('c'));
-    assert_eq!(open_popup_id(&harness), Some(PopupId::Clients));
-    assert!(harness.app.overlay_stack.is_empty());
+}
+
+/// Alt+O inside a pop-up does nothing: the pop-up stays open on the same
+/// pane with its own hint on the status row, nothing is typed, and a
+/// letter after it opens no other pop-up.
+#[test]
+fn alt_o_inside_a_popup_does_nothing() {
+    for id in [PopupId::Tools, PopupId::McpAdd, PopupId::SignIn] {
+        let mut harness = Harness::standalone(80, 24);
+        harness.type_text("draft");
+        harness.app.open_popup(id, None);
+        let pane = harness.app.key_context().overlay;
+        let hint = status(&harness);
+
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_eq!(open_popup_id(&harness), Some(id));
+        assert_eq!(harness.app.key_context().overlay, pane, "{id:?}");
+        assert_eq!(status(&harness), hint, "{id:?}");
+        assert_ne!(status(&harness), LEADER_STATUS, "{id:?}");
+
+        harness.press(KeyCode::Char('m'));
+        assert_eq!(open_popup_id(&harness), Some(id), "{id:?}");
+        assert_eq!(harness.app.composer_text(), "draft", "{id:?}");
+    }
 }

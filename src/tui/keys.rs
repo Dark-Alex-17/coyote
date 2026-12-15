@@ -1024,7 +1024,6 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Put the highlighted action's command in the composer, without running it",
         ),
         row(Popups, "?", "Show this help, outside a filter or field"),
-        row(Popups, "Alt+O", "Open another pop-up in place of this one"),
         row(
             Popups,
             "Esc",
@@ -1550,11 +1549,11 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
 /// A pop-up's keys: Ctrl+C and Alt+Q close it from any pane, and a
 /// lower-case `q` closes it too unless a filter or form field has the
 /// focus, which types it. Esc goes to the pop-up from any pane, so it can
-/// clear a filter or leave a field before it closes. Alt+O picks another
-/// pop-up, and `?` opens the key help outside a field. A field also gets
-/// the Ctrl chords, Ctrl+S for a form's save among them. The rest, a
-/// capital `Q` included, go to the pop-up, and nothing under it is
-/// reached. A letter keeps its case, told by the key as typed or by Shift.
+/// clear a filter or leave a field before it closes. `?` opens the key
+/// help outside a field. A field also gets the Ctrl chords, Ctrl+S for a
+/// form's save among them. The rest, a capital `Q` included, go to the
+/// pop-up, and nothing under it is reached. A letter keeps its case, told
+/// by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1566,7 +1565,6 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         KeyCode::F(_) => return Action::Nothing,
         KeyCode::Char('c') if ctrl => return Action::PopupClose,
         KeyCode::Char('q') if alt && !ctrl => return Action::PopupClose,
-        KeyCode::Char('o') if alt && !ctrl => return Action::ArmLeader,
         _ if alt || (ctrl && !typing) => return Action::Nothing,
         KeyCode::Char('q') if !typing && !upper => return Action::PopupClose,
         KeyCode::Char('?') if !typing => return Action::ToggleHelp,
@@ -4849,14 +4847,6 @@ mod tests {
             ),
             (
                 H::Popups,
-                "Alt+O",
-                vec![
-                    (alt(KeyCode::Char('o')), POPUP_LIST, Action::ArmLeader),
-                    (alt(KeyCode::Char('o')), POPUP_FORM, Action::ArmLeader),
-                ],
-            ),
-            (
-                H::Popups,
                 "Esc",
                 vec![
                     (plain(KeyCode::Esc), POPUP_LIST, to_popup(PopupKey::Esc)),
@@ -5938,18 +5928,16 @@ mod tests {
         }
     }
 
-    /// Alt+O waits for a pop-up's letter on the composer, under a band and
-    /// in any pane of a pop-up; a question or another overlay keeps it.
+    /// Alt+O waits for a pop-up's letter on the composer and under a band.
+    /// Every pane of a pop-up swallows it, so it types nothing into a
+    /// field; a question or another overlay keeps it.
     #[test]
-    fn alt_o_arms_the_leader_from_the_composer_and_a_popup() {
+    fn alt_o_arms_the_leader_from_the_composer_and_does_nothing_in_a_popup() {
         let alt_o = press(KeyCode::Char('o'), KeyModifiers::ALT);
+        for ctx in [IDLE, TYPING, RUNNING, PALETTE, SEARCH, VI_NORMAL] {
+            assert_eq!(map_key(alt_o, &ctx), Action::ArmLeader, "{ctx:?}");
+        }
         for ctx in [
-            IDLE,
-            TYPING,
-            RUNNING,
-            PALETTE,
-            SEARCH,
-            VI_NORMAL,
             POPUP_LIST,
             POPUP_DETAIL,
             POPUP_FILTER,
@@ -5957,7 +5945,7 @@ mod tests {
             POPUP_DIALOG,
             SIGN_IN,
         ] {
-            assert_eq!(map_key(alt_o, &ctx), Action::ArmLeader, "{ctx:?}");
+            assert_eq!(map_key(alt_o, &ctx), Action::Nothing, "{ctx:?}");
         }
         for ctx in [CONFIRM, INPUT, SELECT, HELP, ROSTER, BROWSE, TODO, NOTICES] {
             assert_ne!(map_key(alt_o, &ctx), Action::ArmLeader, "{ctx:?}");
@@ -5970,10 +5958,6 @@ mod tests {
     #[test]
     fn the_leader_takes_one_key_and_reaches_nothing_else() {
         let letter = |c: char| plain(KeyCode::Char(c));
-        let over_popup = KeyContext {
-            leader_armed: true,
-            ..POPUP_FORM
-        };
         let cases = [
             (letter('m'), Action::OpenPopup(PopupId::Mcp)),
             (letter('M'), Action::OpenPopup(PopupId::Mcp)),
@@ -6000,10 +5984,8 @@ mod tests {
             (ctrl('z'), Action::Suspend),
             (ctrl('l'), Action::ScheduleFrame),
         ];
-        for ctx in [LEADER, over_popup] {
-            for (key, expected) in &cases {
-                assert_eq!(map_key(*key, &ctx), *expected, "{key:?} in {ctx:?}");
-            }
+        for (key, expected) in &cases {
+            assert_eq!(map_key(*key, &LEADER), *expected, "{key:?}");
         }
     }
 
