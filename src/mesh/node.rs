@@ -15857,7 +15857,6 @@ mod tests {
         // `.mesh off` then `.mesh on` on B: the slot's stop writes the peer table.
         let mut relay_announces = relay.announces().await;
         assert!(slot_b.stop().await.unwrap());
-        relay.forget_path(&to_b).await;
         b.restart_on(relay.port).await;
         TransportRelay::heard_from(&mut relay_announces, &to_b).await;
         let peers_b = b.runtime.peers();

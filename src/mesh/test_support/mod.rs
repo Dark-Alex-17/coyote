@@ -467,17 +467,7 @@ impl TransportRelay {
                 .await
                 .spawn(tcp, TcpServer::spawn);
             match first_bind.await.expect("the relay reports its first bind") {
-                Ok(()) => {
-                    // Nodes join the relay as rnsd's local clients, so its server is
-                    // the shared instance: an announce from one client then reaches the
-                    // others at once, as rnsd sends it, not on the retransmit delay.
-                    transport
-                        .iface_manager()
-                        .lock()
-                        .await
-                        .set_shared_instance(iface, true);
-                    break (iface, status);
-                }
+                Ok(()) => break (iface, status),
                 // The server reports the bind error as its Display text, not as an
                 // `io::Error`, so the kind is read off the OS message.
                 Err(err) if err.contains("Address already in use") => {
@@ -515,16 +505,6 @@ impl TransportRelay {
     /// test waits for so none is missed.
     pub(crate) async fn announces(&self) -> broadcast::Receiver<AnnounceEvent> {
         self.transport.recv_announces().await
-    }
-
-    /// Drops the relay's path to `destination`, as rnsd culls the paths over a local
-    /// client that went away. A client that rejoins within the same second announces
-    /// with the same emission time as the path the relay holds, so without this the
-    /// relay keeps routing to the dead connection and never reports the new announce.
-    pub(crate) async fn forget_path(&self, destination: &str) {
-        self.transport
-            .expire_path(&AddressHash::new_from_hex_string(destination).unwrap())
-            .await;
     }
 
     /// Dials the server listening on loopback `port` from the relay, so a node joined
