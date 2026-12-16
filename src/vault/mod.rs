@@ -1,3 +1,4 @@
+mod references;
 mod utils;
 
 use std::env;
@@ -6,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::config::paths;
 use crate::sandbox::SANDBOX_ENV_FLAG;
+pub(crate) use references::{Owner, Place, Reference, references};
 pub(crate) use utils::MissingSecretSentinels;
 pub use utils::create_vault_password_file;
 pub use utils::interpolate_secrets;
@@ -97,6 +99,14 @@ impl Vault {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sandboxed() -> Self {
+        Self {
+            sandbox_mode: true,
+            ..Self::default()
+        }
+    }
+
     pub fn init(config: &AppConfig) -> Result<Self> {
         let mut vault = Self::init_lenient(config);
         if !vault.sandbox_mode
@@ -152,6 +162,18 @@ impl Vault {
             SupportedProvider::AzureKeyVault { provider_def } => provider_def,
             SupportedProvider::Gopass { provider_def } => provider_def,
             SupportedProvider::OnePassword { provider_def } => provider_def,
+        }
+    }
+
+    /// What the secrets are kept in, as a user would name it.
+    pub(crate) fn provider_label(&self) -> &'static str {
+        match &self.provider {
+            SupportedProvider::Local { .. } => "local vault",
+            SupportedProvider::AwsSecretsManager { .. } => "AWS Secrets Manager",
+            SupportedProvider::GcpSecretManager { .. } => "GCP Secret Manager",
+            SupportedProvider::AzureKeyVault { .. } => "Azure Key Vault",
+            SupportedProvider::Gopass { .. } => "gopass",
+            SupportedProvider::OnePassword { .. } => "1Password",
         }
     }
 
@@ -228,14 +250,25 @@ impl Vault {
         }
         require_human(prompter, format_args!("update secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
+        self.update_secret_value(secret_name, &secret_value)?;
+        println!("✓ Secret '{secret_name}' updated in the vault.");
+
+        Ok(())
+    }
+
+    /// [`Self::update_secret`] with a value the caller already holds.
+    /// Unlike [`Self::set_secret_value`] it replaces a value the vault
+    /// already has.
+    pub(crate) fn update_secret_value(&self, secret_name: &str, secret_value: &str) -> Result<()> {
+        if self.sandbox_mode {
+            bail!(
+                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
+            );
+        }
         let h = Handle::current();
         tokio::task::block_in_place(|| {
-            h.block_on(
-                self.provider_ref()
-                    .update_secret(secret_name, &secret_value),
-            )
+            h.block_on(self.provider_ref().update_secret(secret_name, secret_value))
         })?;
-        println!("✓ Secret '{secret_name}' updated in the vault.");
 
         Ok(())
     }
@@ -571,10 +604,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn setting_a_value_is_refused_in_sandbox() {
-        let vault = Vault {
-            sandbox_mode: true,
-            ..Vault::default()
-        };
+        let vault = Vault::sandboxed();
 
         let err = vault.set_secret_value("direct", "s3cret").unwrap_err();
 
@@ -583,6 +613,26 @@ mod tests {
                 .contains("Vault management is disabled in sandbox mode"),
             "{err}"
         );
+        let err = vault.update_secret_value("direct", "s3cret").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Vault management is disabled in sandbox mode"),
+            "{err}"
+        );
+    }
+
+    /// Setting a name the vault already has is refused; updating it
+    /// replaces the value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_value_updated_directly_replaces_the_old_one() {
+        let store = TempLocalVault::new("update-value");
+        store.vault.set_secret_value("direct", "first").unwrap();
+
+        assert!(store.vault.set_secret_value("direct", "second").is_err());
+        store.vault.update_secret_value("direct", "second").unwrap();
+
+        assert_eq!(store.vault.get_secret("direct", false).unwrap(), "second");
     }
 
     #[test]

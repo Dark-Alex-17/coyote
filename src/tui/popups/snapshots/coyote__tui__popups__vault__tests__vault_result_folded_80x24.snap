@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/vault.rs
+expression: narrow
+---
+"                                                                                "
+" ┌ Vault ─────────────────────────────────────────────────── /vault · Alt+O v ┐ "
+" │ DOCS_TOKEN                                                                 │ "
+" │                                                                           ┃│ "
+" │ ✓ Secret 'DOCS_TOKEN' updated in the vault.                               ┃│ "
+" │                                                                           ┃│ "
+" │ Value                                                                     ┃│ "
+" │ •••••••••••••••• (hidden: r to reveal)                                    ││ "
+" │                                                                           ││ "
+" │ ────────────────────────────────────────────────────────────────────────── │ "
+" │ r        reveal (.vault get DOCS_TOKEN)                                    │ "
+" │ u        update (.vault update DOCS_TOKEN)                                 │ "
+" │ n        add a secret (.vault add)                                         │ "
+" │ D        delete (.vault delete DOCS_TOKEN)                                 │ "
+" └ Esc back  ? keys ──────────────────────────────────────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

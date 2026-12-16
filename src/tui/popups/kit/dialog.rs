@@ -1,5 +1,4 @@
 //! A confirmation asked over a pop-up.
-#![allow(dead_code)] // `TASK-1144` uses it first, from the Vault pop-up
 
 use super::frame::{HintLadder, hint_line};
 use crate::tui::help::MARGIN;

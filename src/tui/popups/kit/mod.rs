@@ -4,8 +4,8 @@
 
 pub(crate) mod actions;
 pub(crate) mod detail;
-mod dialog;
-mod form;
+pub(crate) mod dialog;
+pub(crate) mod form;
 pub(crate) mod frame;
 pub(crate) mod list;
 
