@@ -555,7 +555,7 @@ const REMOVE: usize = 1;
 fn remove_dialog(client: &Client, config_path: &str) -> Dialog {
     let name = &client.name;
     let mut body = vec![format!(
-        "Removes the '{name}' entry from '{config_path}' and keeps a backup of the file."
+        "Removes '{name}' from the config file and keeps a backup."
     )];
     match client.models.len() {
         0 => {}
@@ -608,6 +608,7 @@ mod tests {
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::sandbox::SANDBOX_ENV_FLAG;
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
+    use crate::tui::popups::Popup;
     use crate::tui::popups::run::{ANOTHER_RUN, BannerKind, DetachedJob, WAIT_FOR_REPLY};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -620,6 +621,7 @@ mod tests {
     const BELOW_UPPER: u16 = 8;
     const CONFIG_PATH: &str = "~/.config/coyote/config.yaml";
     const CANCELLED: &str = "Sign-in cancelled. Nothing was saved.";
+    const RESTART: &str = "Restart coyote for the change to take effect.";
     const SECRET: &str = "sk-very-secret-value";
 
     const CONFIG: &str = "\
@@ -924,6 +926,25 @@ clients:
         assert_eq!(disabled(&state, "a"), None);
     }
 
+    /// The App tells an open pop-up of a turn through `Popup::on_context`.
+    #[test]
+    fn the_turn_state_hook_recomputes_sign_in_and_remove() {
+        let mut popup = Popup::Clients(state());
+        let reasons = |popup: &Popup| {
+            let Popup::Clients(state) = popup else {
+                panic!("the pop-up is not Clients");
+            };
+            (disabled(state, "a"), disabled(state, "D"))
+        };
+        popup.on_context(&PopupCx {
+            turn_running: true,
+            ..cx(120)
+        });
+        assert_eq!(reasons(&popup), (Some(WAIT_FOR_REPLY.to_string()), None));
+        popup.on_context(&cx(120));
+        assert_eq!(reasons(&popup), (None, None));
+    }
+
     #[test]
     fn remove_confirmed_while_another_action_runs_runs_nothing_and_says_why() {
         let mut state = state();
@@ -950,6 +971,24 @@ clients:
         assert_eq!(disabled(&state, "a").as_deref(), Some(ANOTHER_RUN));
     }
 
+    /// Removes `groq` through the pop-up's dialog and job, returning the
+    /// pop-up and the job's output.
+    fn remove_groq_through_the_popup() -> (State, String) {
+        let mut data = data();
+        data.clients[3].name = "groq".to_string();
+        let mut state = state_with(data);
+        for _ in 0..3 {
+            press(&mut state, PopupKey::Down);
+        }
+        press(&mut state, PopupKey::Act('D'));
+        press(&mut state, PopupKey::Down);
+        let job = detached(press(&mut state, PopupKey::Enter));
+        let refusing = ScriptedPrompter::refusing();
+        let output = job(&AppState::test_default(), &refusing).unwrap();
+        assert!(refusing.requests().is_empty());
+        (state, output)
+    }
+
     /// The pop-up's remove leaves the same file and backup as `.client
     /// remove` answered yes.
     #[test]
@@ -962,18 +1001,7 @@ clients:
             assert_eq!(paths::config_file(), path);
             fs::write(&path, CONFIG).unwrap();
             if popup {
-                let mut data = data();
-                data.clients[3].name = "groq".to_string();
-                let mut state = state_with(data);
-                for _ in 0..3 {
-                    press(&mut state, PopupKey::Down);
-                }
-                press(&mut state, PopupKey::Act('D'));
-                press(&mut state, PopupKey::Down);
-                let job = detached(press(&mut state, PopupKey::Enter));
-                let refusing = ScriptedPrompter::refusing();
-                job(&AppState::test_default(), &refusing).unwrap();
-                assert!(refusing.requests().is_empty());
+                remove_groq_through_the_popup();
             } else {
                 let yes = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]);
                 remove_client(&path, "groq", Some(&yes)).unwrap();
@@ -987,6 +1015,63 @@ clients:
         let from_repl = removed_by("clients-repl-remove", false);
         assert_eq!(from_popup, from_repl);
         assert!(!String::from_utf8_lossy(&from_popup.0).contains("name: groq"));
+    }
+
+    #[test]
+    #[serial]
+    fn a_remove_shows_the_restart_it_needs() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("clients-popup-restart");
+        fs::write(guard.path.join("config.yaml"), CONFIG).unwrap();
+        let (mut state, output) = remove_groq_through_the_popup();
+        assert!(output.contains(RESTART), "{output}");
+
+        state.on_result(RunResult {
+            output,
+            error: None,
+            cancelled: false,
+        });
+        let banner = state.banner.as_ref().unwrap();
+        assert_eq!(banner.kind, BannerKind::Ok);
+        assert!(banner.paragraphs.iter().any(|p| p == RESTART), "{banner:?}");
+        let shown = draw(&state, 120, 36);
+        assert!(shown.contains(RESTART), "{shown}");
+    }
+
+    /// Sign-in state comes from the token file of each OAuth client; the
+    /// seeded model registry gives `claude` embedding models only, so it
+    /// counts no chat models.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn load_reads_each_oauth_clients_sign_in_from_its_token_file() {
+        let _guard = TestConfigDirGuard::new("clients-popup-oauth");
+        let clients = json!([
+            { "type": "claude", "auth": "oauth" },
+            { "type": "claude", "name": "home", "auth": "oauth" },
+        ]);
+        let ctx = context(serde_json::from_value(clients).unwrap());
+        let signed_in = |data: &Data, name: &str| data.client(Some(name)).unwrap().auth;
+
+        let before = load(&ctx).await.unwrap();
+        assert_eq!(
+            signed_in(&before, "claude"),
+            Login::OAuth { signed_in: false }
+        );
+
+        let token = paths::token_file("claude");
+        fs::create_dir_all(token.parent().unwrap()).unwrap();
+        fs::write(
+            &token,
+            json!({ "access_token": "token", "expires_at": 0 }).to_string(),
+        )
+        .unwrap();
+        let after = load(&ctx).await.unwrap();
+        assert_eq!(
+            signed_in(&after, "claude"),
+            Login::OAuth { signed_in: true }
+        );
+        assert_eq!(signed_in(&after, "home"), Login::OAuth { signed_in: false });
+        assert!(after.client(Some("claude")).unwrap().models.is_empty());
     }
 
     /// `load` reads the references from the config file remove edits and
