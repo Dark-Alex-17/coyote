@@ -453,6 +453,7 @@ impl Popup {
         match self {
             Popup::Mcp(state) => state.on_context(cx),
             Popup::Vault(state) => state.on_context(cx),
+            Popup::Clients(state) => state.on_context(cx),
             _ => {}
         }
     }
