@@ -393,6 +393,14 @@ impl Data {
         let name = name?;
         self.skills.iter().find(|skill| skill.name == name)
     }
+
+    /// One global skill `name`, allowed and not loaded.
+    #[cfg(test)]
+    pub(crate) fn with_skill(name: &str) -> Self {
+        Self {
+            skills: vec![tests::entry(name, false, false, "")],
+        }
+    }
 }
 
 #[cfg(test)]
@@ -414,7 +422,7 @@ mod tests {
     const NOT_ENABLED: &str = "not enabled in this context";
     const SKILLS_OFF: &str = "skills are disabled in this context";
 
-    fn entry(name: &str, workspace: bool, loaded: bool, description: &str) -> Entry {
+    pub(super) fn entry(name: &str, workspace: bool, loaded: bool, description: &str) -> Entry {
         let path = if workspace {
             format!(".coyote/skills/{name}/SKILL.md")
         } else {
