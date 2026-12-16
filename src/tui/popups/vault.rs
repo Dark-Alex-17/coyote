@@ -246,7 +246,9 @@ impl State {
         list.set_items(rows);
         list.set_footer(Line::raw(format!("{count} · {}", data.provider)));
         self.revealed = None;
-        self.revealing = None;
+        if self.revealing.is_some() && self.revealing != self.selected() {
+            self.revealing = None;
+        }
         self.data = Some(Box::new(data));
     }
 
@@ -269,8 +271,11 @@ impl State {
 
     /// The vault's own success line starts with the check mark the
     /// banner draws, so the banner leaves it out. The banner sits in the
-    /// detail pane, so a folded screen opens it in the list's place.
+    /// detail pane, so a folded screen opens it in the list's place. A
+    /// result means the run is over, so the actions are no longer blocked
+    /// by it; a turn still running is seen again on the next key.
     pub(crate) fn on_result(&mut self, result: RunResult) {
+        self.blocked = None;
         self.banner = result_banner(&result).map(|mut banner| {
             if banner.kind == BannerKind::Ok
                 && let Some(first) = banner.paragraphs.first_mut()
@@ -704,14 +709,22 @@ fn save_job(name: String, value: Secret, replace: bool) -> PopupJob {
     }))
 }
 
-/// Deletes the secret; the vault prints the line the banner shows.
 fn delete_job(name: String) -> PopupJob {
     PopupJob::Call(Box::new(move |ctx| {
         Box::pin(async move {
             ctx.app.vault.delete_secret(&name)?;
-            Ok(String::new())
+            Ok(deleted_text(&name, crate::tui::output_captured()))
         })
     }))
+}
+
+/// The vault prints its own line, which a captured run already shows.
+fn deleted_text(name: &str, captured: bool) -> String {
+    if captured {
+        String::new()
+    } else {
+        format!("Secret '{name}' deleted from the vault.")
+    }
 }
 
 /// The form boxed in the middle of `upper`, as tall as its rows need, on
@@ -770,7 +783,7 @@ mod tests {
     use super::*;
     use crate::config::{AppState, WorkingMode};
     use crate::testing::{TempLocalVault, TestConfigDirGuard};
-    use crate::tui::popups::run::TypedJob;
+    use crate::tui::popups::run::{ANOTHER_RUN, TypedJob};
     use crate::vault::Vault;
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
@@ -1057,6 +1070,70 @@ mod tests {
                 paragraphs: vec!["Secret 'DOCS_TOKEN' deleted from the vault.".to_string()],
             })
         );
+    }
+
+    #[test]
+    fn a_run_result_lifts_the_block_its_run_set() {
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        let running = PopupCx {
+            run_in_flight: true,
+            ..cx(120)
+        };
+        state.on_key(PopupKey::Act('u'), &running);
+        let blocked = draw(&state, 120, 36);
+        assert!(blocked.contains(ANOTHER_RUN), "{blocked}");
+
+        state.on_result(RunResult {
+            output: "✓ Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            error: None,
+            cancelled: false,
+        });
+        let after = draw(&state, 120, 36);
+        assert!(!after.contains(ANOTHER_RUN), "{after}");
+    }
+
+    #[test]
+    fn a_reveal_asked_for_during_a_run_survives_the_reload_after_it() {
+        let reloaded = state(&SECRETS);
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('r'));
+        state.set_data(*reloaded.data.unwrap());
+        state.set_detail(
+            "DOCS_TOKEN",
+            Detail {
+                value: Revealed("tok-123".to_string()),
+            },
+        );
+        let shown = draw(&state, 120, 36);
+        assert!(shown.contains("tok-123"), "{shown}");
+    }
+
+    #[test]
+    fn a_reveal_for_a_secret_the_reload_removed_is_dropped() {
+        let reloaded = state(&["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]);
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('r'));
+        state.set_data(*reloaded.data.unwrap());
+        state.set_detail(
+            "DOCS_TOKEN",
+            Detail {
+                value: Revealed("tok-123".to_string()),
+            },
+        );
+        assert!(state.revealed.is_none());
+        assert!(!draw(&state, 120, 36).contains("tok-123"));
+    }
+
+    #[test]
+    fn a_delete_names_the_secret_only_when_the_vault_line_is_not_captured() {
+        assert_eq!(
+            deleted_text("DOCS_TOKEN", false),
+            "Secret 'DOCS_TOKEN' deleted from the vault."
+        );
+        assert_eq!(deleted_text("DOCS_TOKEN", true), "");
     }
 
     #[test]
