@@ -1,13 +1,19 @@
-use super::Engine;
+use super::{Engine, convert};
+use crate::runs::model::RunsSnapshot;
 use crate::runs::paths::RunsPaths;
+use crate::runs::watcher::{RunsSource, Watcher, log_line};
 use crate::utils::fs::{ExclusiveLock, create_private_dir_all, write_private_atomic};
 use anyhow::{Context, Result, anyhow, bail};
-use pueue_lib::Settings;
+use pueue_lib::{Settings, State};
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::process;
 use std::time::Duration;
+
+/// pueue's state file in the engine dir. `build_settings` leaves
+/// `compress_state_file` off, which would rename it.
+const STATE_FILE: &str = "state.json";
 
 /// The daemon that last started on the runs dir. The file outlives it, so
 /// it is only current while that daemon still answers.
@@ -41,6 +47,17 @@ pub(crate) async fn run_daemon() -> Result<()> {
         })?;
     let settings = build_settings(&paths)?;
     log_to_daemon_log(&paths)?;
+    let mut log = start_daemon_log(&paths, &settings)?;
+    let before_restart = match runs_before_restore(&paths) {
+        Ok(runs) => Some(runs),
+        Err(error) => {
+            log_line(
+                &mut log,
+                &format!("{error:#}; run hooks start from the runs as restored"),
+            );
+            None
+        }
+    };
 
     let settings_file = paths.settings_file();
     settings
@@ -53,9 +70,119 @@ pub(crate) async fn run_daemon() -> Result<()> {
     write_private_atomic(&paths.daemon_info(), serde_json::to_vec_pretty(&info)?)
         .with_context(|| format!("Failed to write '{}'", paths.daemon_info().display()))?;
 
+    // Spawned first: `run` serves until the process exits.
+    let mut supervisor_log = log
+        .try_clone()
+        .with_context(|| format!("Failed to open '{}'", paths.daemon_log().display()))?;
+    let watching =
+        tokio::spawn(Watcher::new(before_restart, log).run(DaemonRuns::new(paths.clone())));
+    tokio::spawn(async move {
+        let ended = match watching.await {
+            Ok(()) => "returned".to_string(),
+            Err(error) => format!("failed: {error}"),
+        };
+        log_line(
+            &mut supervisor_log,
+            &format!("The run watcher {ended}; run hooks no longer fire"),
+        );
+    });
     pueue::daemon::run(Some(settings_file), None, false)
         .await
         .map_err(|error| anyhow!("The runs daemon stopped: {error:#}"))
+}
+
+/// Opens the daemon log for the watcher, after a line naming the daemon
+/// that is starting.
+fn start_daemon_log(paths: &RunsPaths, settings: &Settings) -> Result<File> {
+    let mut log = open_daemon_log(paths)?;
+    log_line(
+        &mut log,
+        &format!(
+            "Coyote {} runs daemon starting (pid {}) on {}",
+            env!("CARGO_PKG_VERSION"),
+            process::id(),
+            daemon_address(settings)
+        ),
+    );
+    Ok(log)
+}
+
+fn daemon_address(settings: &Settings) -> String {
+    #[cfg(unix)]
+    if let Some(socket) = &settings.shared.unix_socket_path {
+        return socket.display().to_string();
+    }
+    format!("{}:{}", settings.shared.host, settings.shared.port)
+}
+
+/// The runs as the last daemon left them. pueue's restore then marks the
+/// runs it cut off as killed and pauses every group holding a queued run,
+/// so comparing the two tells the watcher what the restart did.
+fn runs_before_restore(paths: &RunsPaths) -> Result<RunsSnapshot> {
+    let file = paths.engine_dir().join(STATE_FILE);
+    let text = match std::fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(RunsSnapshot::default());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("Failed to read '{}'", file.display()));
+        }
+    };
+    let state: State = serde_json::from_str(&text)
+        .with_context(|| format!("Failed to parse '{}'", file.display()))?;
+    Ok(convert::snapshot(&state, paths))
+}
+
+/// The watcher's connection to the daemon it runs in, made on first use
+/// and again after any failure.
+struct DaemonRuns {
+    paths: RunsPaths,
+    engine: Option<Engine>,
+}
+
+impl DaemonRuns {
+    fn new(paths: RunsPaths) -> Self {
+        Self {
+            paths,
+            engine: None,
+        }
+    }
+
+    async fn connection(&mut self) -> Result<Engine> {
+        match self.engine.take() {
+            Some(engine) => Ok(engine),
+            None => Engine::connect(&self.paths).await,
+        }
+    }
+}
+
+impl RunsSource for DaemonRuns {
+    async fn snapshot(&mut self) -> Result<RunsSnapshot> {
+        let mut engine = self.connection().await?;
+        let snapshot = snapshot_off_runtime(&mut engine).await;
+        if snapshot.is_ok() {
+            self.engine = Some(engine);
+        }
+        snapshot
+    }
+
+    async fn resume_group(&mut self, name: &str) -> Result<()> {
+        let mut engine = self.connection().await?;
+        engine.start_group(name).await?;
+        self.engine = Some(engine);
+        Ok(())
+    }
+}
+
+/// `Engine::snapshot` with the run records read on the blocking pool, so a
+/// slow disk never holds up the daemon serving clients on this runtime.
+async fn snapshot_off_runtime(engine: &mut Engine) -> Result<RunsSnapshot> {
+    let state = engine.state().await?;
+    let paths = engine.paths.clone();
+    tokio::task::spawn_blocking(move || convert::snapshot(&state, &paths))
+        .await
+        .context("Reading the run records failed")
 }
 
 /// Creates the runs dir owner-only, and tightens one an older or foreign
@@ -164,4 +291,245 @@ fn redirect_stderr(file: File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::test_support::TempDir;
+    use crate::runs::model::{GroupStatus, RunGroup, RunId, RunStatus};
+    use chrono::Local;
+    use pueue_lib::{Group, Task, TaskStatus};
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_daemon_log_opens_with_the_version_pid_and_socket() {
+        let dir = TempDir::new("runs-daemon-startup");
+        let paths = RunsPaths::under(&dir.path);
+        create_runs_dir(&paths).unwrap();
+        let settings = build_settings(&paths).unwrap();
+
+        drop(start_daemon_log(&paths, &settings).unwrap());
+
+        let log = std::fs::read_to_string(paths.daemon_log()).unwrap();
+        assert_eq!(log.lines().count(), 1, "{log}");
+        assert!(log.contains(env!("CARGO_PKG_VERSION")), "{log}");
+        assert!(log.contains(&format!("(pid {})", process::id())), "{log}");
+        #[cfg(unix)]
+        assert!(
+            log.contains(&paths.socket_path().display().to_string()),
+            "{log}"
+        );
+        #[cfg(windows)]
+        assert!(
+            log.contains(&format!("127.0.0.1:{}", settings.shared.port)),
+            "{log}"
+        );
+    }
+
+    #[test]
+    fn the_runs_before_the_restore_are_read_from_the_saved_state() {
+        let dir = TempDir::new("runs-daemon-before-restore");
+        let paths = RunsPaths::under(&dir.path);
+        assert_eq!(
+            runs_before_restore(&paths).unwrap(),
+            RunsSnapshot::default()
+        );
+
+        let now = Local::now();
+        let mut task = Task::new(
+            "true".to_string(),
+            PathBuf::from("/work"),
+            HashMap::from([(convert::RUN_ID_ENV.to_string(), "3".to_string())]),
+            "reviews".to_string(),
+            TaskStatus::Running {
+                enqueued_at: now,
+                start: now,
+            },
+            Vec::new(),
+            0,
+            None,
+        );
+        task.id = 4;
+        let state = State {
+            tasks: [(4, task)].into(),
+            groups: [(
+                "reviews".to_string(),
+                Group {
+                    status: pueue_lib::GroupStatus::Running,
+                    parallel_tasks: 2,
+                },
+            )]
+            .into(),
+        };
+        let state_file = paths.engine_dir().join(STATE_FILE);
+        std::fs::create_dir_all(paths.engine_dir()).unwrap();
+        std::fs::write(&state_file, serde_json::to_string(&state).unwrap()).unwrap();
+
+        let runs = runs_before_restore(&paths).unwrap();
+
+        assert_eq!(
+            runs.groups,
+            [RunGroup {
+                name: "reviews".to_string(),
+                status: GroupStatus::Running,
+                parallel: 2,
+            }]
+        );
+        let statuses: Vec<(RunId, RunStatus)> =
+            runs.runs.iter().map(|run| (run.id, run.status)).collect();
+        assert_eq!(statuses, [(RunId(3), RunStatus::Running)]);
+
+        std::fs::write(&state_file, "{").unwrap();
+        assert!(runs_before_restore(&paths).is_err());
+    }
+
+    #[cfg(unix)]
+    mod watcher {
+        use super::super::*;
+        use crate::config::paths as config_paths;
+        use crate::runs::engine::AddSpec;
+        use crate::runs::engine::test_daemon::TestDaemon;
+        use crate::runs::model::RunId;
+        use crate::runs::records::{self, RunMeta};
+        use crate::testing::TestConfigDirGuard;
+        use serial_test::serial;
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        const HOOK_DEADLINE: Duration = Duration::from_secs(20);
+
+        fn spec(paths: &RunsPaths) -> AddSpec {
+            AddSpec {
+                run_id: RunId(1),
+                envs: HashMap::new(),
+                group: "default".to_string(),
+                label: Some("nightly".to_string()),
+                priority: None,
+                enqueue_at: None,
+                stashed: false,
+                start_immediately: false,
+                dependencies: Vec::new(),
+                cwd: paths.dir().to_path_buf(),
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_completed_run_fires_the_global_hook_with_the_run_env_and_record() {
+            let config = TestConfigDirGuard::new("runs-watcher-hook");
+            let env_out = config.path.join("hook-env");
+            let payload_out = config.path.join("hook-payload");
+            let command = format!(
+                "cp \"$COYOTE_HOOK_PAYLOAD_FILE\" '{payload}.tmp' && mv '{payload}.tmp' '{payload}'; \
+                 env > '{env}.tmp' && mv '{env}.tmp' '{env}'",
+                payload = payload_out.display(),
+                env = env_out.display()
+            );
+            std::fs::write(
+                config_paths::config_file(),
+                format!(
+                    "hooks:\n  run.completed:\n    - name: env-dump\n      command: {}\n",
+                    serde_json::to_string(&command).unwrap()
+                ),
+            )
+            .unwrap();
+            let daemon = TestDaemon::start().await;
+            let paths = daemon.paths().clone();
+            let meta = RunMeta {
+                agent: Some("reviewer".to_string()),
+                label: Some("nightly".to_string()),
+                cwd: paths.dir().to_path_buf(),
+                ..RunMeta::default()
+            };
+            records::write_meta(&paths, RunId(1), &meta).unwrap();
+            let watcher = Watcher::new(
+                Some(RunsSnapshot::default()),
+                open_daemon_log(&paths).unwrap(),
+            );
+            let watching = tokio::spawn(watcher.run(DaemonRuns::new(paths.clone())));
+            let mut engine = Engine::connect(&paths).await.unwrap();
+
+            engine.add_with_command(spec(&paths), "true").await.unwrap();
+
+            let deadline = Instant::now() + HOOK_DEADLINE;
+            while !env_out.exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the run.completed hook did not run within {HOOK_DEADLINE:?}; daemon log:\n{}",
+                    std::fs::read_to_string(paths.daemon_log()).unwrap_or_default()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            watching.abort();
+
+            let record = engine.snapshot().await.unwrap().runs.remove(0);
+            let env_dump = std::fs::read_to_string(&env_out).unwrap();
+            let envs: HashMap<&str, &str> = env_dump
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .collect();
+            let log_path = record.log_path.display().to_string();
+            for (name, value) in [
+                ("COYOTE_EVENT", "run.completed"),
+                ("COYOTE_RUN_ID", "1"),
+                ("COYOTE_RUN_GROUP", "default"),
+                ("COYOTE_RUN_LABEL", "nightly"),
+                ("COYOTE_RUN_STATUS", "success"),
+                ("COYOTE_RUN_PREVIOUS_STATUS", "running"),
+                ("COYOTE_RUN_EXIT_CODE", "0"),
+                ("COYOTE_RUN_AGENT", "reviewer"),
+                ("COYOTE_RUN_LOG_PATH", log_path.as_str()),
+            ] {
+                assert_eq!(envs.get(name), Some(&value), "{name} in:\n{env_dump}");
+            }
+            let duration = envs.get("COYOTE_RUN_DURATION_MS").copied();
+            assert!(
+                duration.is_some_and(|ms| ms.parse::<u64>().is_ok()),
+                "COYOTE_RUN_DURATION_MS={duration:?}"
+            );
+            let payload: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&payload_out).unwrap()).unwrap();
+            assert_eq!(payload, serde_json::to_value(&record).unwrap());
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_failing_run_hook_is_written_to_the_daemon_log() {
+            let _config = TestConfigDirGuard::new("runs-watcher-failing-hook");
+            std::fs::write(
+                config_paths::config_file(),
+                "hooks:\n  run.completed:\n    - name: exit-three\n      command: 'exit 3'\n",
+            )
+            .unwrap();
+            let daemon = TestDaemon::start().await;
+            let paths = daemon.paths().clone();
+            let watcher = Watcher::new(
+                Some(RunsSnapshot::default()),
+                open_daemon_log(&paths).unwrap(),
+            );
+            let watching = tokio::spawn(watcher.run(DaemonRuns::new(paths.clone())));
+            let mut engine = Engine::connect(&paths).await.unwrap();
+
+            engine.add_with_command(spec(&paths), "true").await.unwrap();
+
+            let expected = "run.completed for run 1: Hook 'run.completed.exit-three' in";
+            let deadline = Instant::now() + HOOK_DEADLINE;
+            let line = loop {
+                let log = std::fs::read_to_string(paths.daemon_log()).unwrap_or_default();
+                if let Some(line) = log.lines().find(|line| line.contains(expected)) {
+                    break line.to_string();
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "no hook failure in the daemon log within {HOOK_DEADLINE:?}:\n{log}"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            };
+            watching.abort();
+
+            assert!(line.ends_with(" ended with exit status: 3"), "{line}");
+        }
+    }
 }
