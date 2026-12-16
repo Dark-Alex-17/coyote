@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/sign_in.rs
+expression: "rows.join(\"\\n\")"
+---
+Loading...                                                                                                              
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                  ┌ Sign in to 'claude' ─────────────────────────────────────── /authenticate claude ┐                  
+                  │                                                                                  │                  
+                  │ Your browser should have opened the sign-in page. If it didn't, open this link:  │                  
+                  │ https://claude.example.com/oauth/authorize?client_id=coyote&state=4b1e8c2d9a7f3… │                  
+                  │ After you approve, the page shows a code. Copy it and paste it here.             │                  
+                  │                                                                                  │                  
+                  │ Code or URL *   ▸ x7Kp2Qa9#4b1e▏                                                 │                  
+                  │                   The code, code#state, or the callback URL.                     │                  
+                  │                                                                                  │                  
+                  └ Enter sign in  Esc copy or open the link  Ctrl+C cancel ─────────────────────────┘                  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Enter sign in  Esc copy or open the link  Ctrl+C cancel                                                                 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

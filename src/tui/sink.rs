@@ -8,7 +8,7 @@ use super::popups::run::RunId;
 use super::popups::{PopupData, PopupDetail, PopupId};
 use super::run_now::CommandOutput;
 use crate::client::SseEvent;
-use crate::client::oauth::SignInUi;
+use crate::client::oauth::{SignInEvent, SignInUi};
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::NoticeSource;
 use crate::config::todo::TodoItem;
@@ -24,9 +24,9 @@ use std::fmt;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Everything the UI loop reacts to besides terminal input.
 #[derive(Debug)]
@@ -153,6 +153,8 @@ pub(crate) enum UiMsg {
     /// Text `.copy` puts on the clipboard. Fd 1 is a turn's capture pipe,
     /// so the loop copies it over the screen's descriptor as Alt+C does.
     Copy(String),
+    /// An OAuth sign-in's step for its pop-up, or the link it asks to copy.
+    SignIn(SignInMsg),
     /// What the paste key read off the clipboard, read and saved on a
     /// worker thread; its images are numbered when it lands.
     ClipboardPasted(crate::repl::PreparedPaste),
@@ -218,6 +220,32 @@ pub(crate) struct LendJob(pub(crate) Box<dyn FnOnce(&super::TtyHandles) + Send>)
 impl fmt::Debug for LendJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LendJob")
+    }
+}
+
+/// Between an OAuth sign-in and the pop-up that draws it.
+#[derive(Debug)]
+pub(crate) enum SignInMsg {
+    /// A step of the sign-in; an `Opened` step brings the way back to it.
+    Show(SignInEvent, Option<SignInLink>),
+    /// The sign-in link to put on the clipboard, copied over the screen's
+    /// descriptor as `Copy` is.
+    Copy(String),
+}
+
+/// How the sign-in pop-up reaches the flow it draws: where a submitted
+/// paste goes, the abort that cancels the flow, and the loop's inbox.
+pub(crate) struct SignInLink {
+    pub(crate) pastes: UnboundedSender<String>,
+    pub(crate) abort: Option<AbortSignal>,
+    pub(crate) tx: UnboundedSender<UiMsg>,
+}
+
+impl fmt::Debug for SignInLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInLink")
+            .field("cancellable", &self.abort.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -587,11 +615,26 @@ pub(crate) struct TuiPrompter {
     /// Set once the UI is going away without a human to ask: every prompt
     /// gets its [`unattended_answer`] at once.
     auto_cancel: Arc<AtomicBool>,
+    /// What a sign-in's cancel trips: the abort the loop's turns and
+    /// pop-up runs share.
+    abort: Option<AbortSignal>,
+    /// The pastes of the sign-in shown last, until its flow takes them.
+    pastes: Mutex<Option<UnboundedReceiver<String>>>,
 }
 
 impl TuiPrompter {
     pub(crate) fn new(tx: UnboundedSender<UiMsg>, auto_cancel: Arc<AtomicBool>) -> Self {
-        Self { tx, auto_cancel }
+        Self {
+            tx,
+            auto_cancel,
+            abort: None,
+            pastes: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_abort(mut self, abort: AbortSignal) -> Self {
+        self.abort = Some(abort);
+        self
     }
 }
 
@@ -620,9 +663,38 @@ impl Prompter for TuiPrompter {
         Ok(reply_rx.recv().unwrap_or(unattended))
     }
 
+    fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+        Some(self)
+    }
+
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+impl SignInUi for TuiPrompter {
+    fn show(&self, event: SignInEvent) {
+        let link = matches!(event, SignInEvent::Opened { .. }).then(|| {
+            let (pastes, received) = unbounded_channel();
+            *self.pastes.lock().unwrap_or_else(PoisonError::into_inner) = Some(received);
+            SignInLink {
+                pastes,
+                abort: self.abort.clone(),
+                tx: self.tx.clone(),
+            }
+        });
+        // The loop has gone away only during teardown, when nothing is
+        // left to draw the sign-in.
+        let _ = self.tx.send(UiMsg::SignIn(SignInMsg::Show(event, link)));
+    }
+
+    fn pastes(&self) -> UnboundedReceiver<String> {
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| unbounded_channel().1)
     }
 }
 

@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/sign_in.rs
+expression: "rows.join(\"\\n\")"
+---
+Loading...                                                                                                              
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                  ┌ Sign in to 'gemini' ─────────────────────────────────────── /authenticate gemini ┐                  
+                  │                                                                                  │                  
+                  │ Your browser should have opened the sign-in page. If it didn't, open this link:  │                  
+                  │ https://accounts.example.com/o/oauth2/auth?client_id=coyote&state=9f2c4e1a7b3d5… │                  
+                  │                                                                                  │                  
+                  │ ⟳ Waiting for your browser to send you back to coyote  12s                       │                  
+                  │                                                                                  │                  
+                  └ y copy link  o open again  p paste instead  Ctrl+C cancel ───────────────────────┘                  
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+y copy link  o open again  p paste instead  Ctrl+C cancel                                                               
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0
