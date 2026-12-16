@@ -375,7 +375,12 @@ fn the_lower_pane_frames() {
         ],
     );
     harness.press(KeyCode::Char('i'));
-    insta::assert_snapshot!("runs_details_120x36", harness.draw());
+    let details = harness.draw();
+    assert!(
+        details.contains("error: gh: HTTP 502 while fetching pull request files"),
+        "{details}"
+    );
+    insta::assert_snapshot!("runs_details_120x36", details);
 
     let mut harness = logged_harness(80, 24);
     harness.press(KeyCode::Tab);
@@ -426,6 +431,24 @@ fn scrolling_down_to_the_end_follows_again() {
     assert!(!harness.app.runs.following());
     harness.press(KeyCode::PageDown);
     assert!(harness.app.runs.following());
+}
+
+/// A log that fits the pane is already at its end, so scrolling up moves
+/// nothing and the log keeps following as it grows past the pane.
+#[test]
+fn scrolling_up_a_short_log_keeps_following() {
+    for up in [KeyEvent::from(KeyCode::PageUp), ctrl(KeyCode::Char('p'))] {
+        let mut harness = runs_harness(120, 36, dashboard());
+        open(&mut harness);
+        log_tail(&mut harness, 56, review_log()[..2].to_vec());
+        harness.draw();
+        harness.press_event(up);
+        assert!(harness.app.runs.following(), "{up:?}");
+
+        log_tail(&mut harness, 56, review_log());
+        let frame = harness.draw();
+        assert!(frame.contains("gh pr diff 1690"), "{frame}");
+    }
 }
 
 /// A narrow screen showing the runs tab has no log on screen to scroll, so
@@ -508,6 +531,60 @@ fn tab_cycles_the_three_panes() {
     for expected in [Pane::Groups, Pane::Lower, Pane::Runs] {
         harness.press(KeyCode::BackTab);
         assert_eq!(harness.app.runs.focus(), expected);
+    }
+}
+
+/// A wide screen too short for the lower pane leaves it out of the Tab
+/// cycle, so the focus never rests on a pane that is not drawn.
+#[test]
+fn tab_skips_a_lower_pane_with_no_room() {
+    let mut harness = runs_harness(120, 18, dashboard());
+    open(&mut harness);
+    log_tail(&mut harness, 56, review_log());
+    let frame = harness.draw();
+    assert!(!frame.contains("gh pr diff 1690"), "{frame}");
+    for expected in [Pane::Groups, Pane::Runs] {
+        harness.press(KeyCode::Tab);
+        assert_eq!(harness.app.runs.focus(), expected);
+    }
+    for expected in [Pane::Groups, Pane::Runs] {
+        harness.press(KeyCode::BackTab);
+        assert_eq!(harness.app.runs.focus(), expected);
+    }
+}
+
+/// Bidi controls and invisible characters in a record's task, group and
+/// agent reach neither the table nor the details.
+#[test]
+fn record_cells_draw_no_bidi_or_invisible_characters() {
+    let mut harness = runs_harness(
+        120,
+        36,
+        RunsSnapshot {
+            groups: vec![group("ev\u{2066}il", GroupStatus::Running, 1)],
+            runs: vec![started(
+                run(
+                    7,
+                    "ev\u{2066}il",
+                    RunStatus::Running,
+                    "fix\u{202E}cod",
+                    Some("sp\u{2028}y"),
+                ),
+                30,
+            )],
+        },
+    );
+    open(&mut harness);
+    let dashboard = harness.draw();
+    harness.press(KeyCode::Char('i'));
+    let details = harness.draw();
+    for frame in [dashboard, details] {
+        assert!(frame.contains("fixcod"), "{frame}");
+        assert!(frame.contains("evil"), "{frame}");
+        assert!(frame.contains("spy"), "{frame}");
+        for hidden in ['\u{202E}', '\u{2066}', '\u{2028}'] {
+            assert!(!frame.contains(hidden), "{hidden:?} in\n{frame}");
+        }
     }
 }
 

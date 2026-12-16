@@ -1,6 +1,6 @@
 ---
 source: src/tui/tests/runs.rs
-expression: harness.draw()
+expression: details
 ---
 "                                                                                                                        "
 " ┌Runs────────────────────────────────────────────────────────────────────────────── 3 running · 1 paused · 3 waiting ┐ "
@@ -21,13 +21,13 @@ expression: harness.draw()
 " │                        │ run 49 · details ────────────────────────────────────────────────────────────────── i log │ "
 " │                        │ status     ✗ failed (1)                                                                   │ "
 " │                        │ task       web-app/pr:809#jdoe@a1b2c3d4                                                   │ "
-" │                        │ group      reviews                                                                        │ "
-" │                        │ agent      pr-reviewer                                                                    │ "
-" │                        │ model      -                                                                              │ "
+" │                        │ agent      pr-reviewer · group reviews · model -                                          │ "
 " │                        │ cwd        /work                                                                          │ "
 " │                        │ times      created Dec 13 18:10 · started Dec 13 18:20 · ended Dec 13 18:32 · time 12m02s │ "
 " │                        │ after      -                                                                              │ "
 " │                        │ log        /logs/49.log                                                                   │ "
+" │                        │ last line  error: gh: HTTP 502 while fetching pull request files                          │ "
+" │                        │                                                                                           │ "
 " └j/k move  ^N/^P scroll  f follow  i details  Tab pane  q/Esc close──────────────────────────────────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"

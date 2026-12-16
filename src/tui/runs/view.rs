@@ -76,6 +76,7 @@ pub(in crate::tui) struct RunsView<'a> {
 impl Widget for RunsView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         self.screen.extent.take();
+        self.screen.lower_dropped.set(false);
         let area = area.intersection(*buf.area()).inner(MARGIN);
         if area.is_empty() {
             return;
@@ -133,6 +134,7 @@ impl Widget for RunsView<'_> {
             0
         };
         if lower_height < LOWER_MIN_ROWS + 1 {
+            screen.lower_dropped.set(true);
             self.render_runs(right, buf);
             return;
         }
@@ -534,6 +536,12 @@ impl RunsView<'_> {
             let ids: Vec<String> = run.after.iter().map(RunId::to_string).collect();
             ids.join(", ")
         };
+        let agent = [
+            text(run.agent.as_deref()),
+            format!("group {}", strip_control(&run.group)),
+            format!("model {}", text(run.model.as_deref())),
+        ]
+        .join(SEPARATOR);
         let mut fields = vec![
             (
                 "status",
@@ -541,9 +549,7 @@ impl RunsView<'_> {
                 status_style,
             ),
             ("task", task_text(run), Style::new()),
-            ("group", strip_control(&run.group), Style::new()),
-            ("agent", text(run.agent.as_deref()), Style::new()),
-            ("model", text(run.model.as_deref()), Style::new()),
+            ("agent", agent, Style::new()),
             (
                 "cwd",
                 strip_control(&run.cwd.display().to_string()),

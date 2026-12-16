@@ -114,6 +114,9 @@ pub(super) struct RunsScreen {
     scroll: LowerScroll,
     /// Written by each frame, which alone knows the pane's height.
     extent: Cell<LowerExtent>,
+    /// Set by a frame whose side-by-side layout had no room for the lower
+    /// pane, so Tab does not focus a pane that is not on screen.
+    lower_dropped: Cell<bool>,
     /// What the last action said, shown in the title until a key moves on.
     message: Option<String>,
     /// Why the last poll found no daemon; shown in place of the empty state.
@@ -255,11 +258,15 @@ impl RunsScreen {
 
     /// Moves the focus to the next pane, or the one before when `back`.
     fn cycle_focus(&mut self, back: bool) {
-        self.focus = match (self.focus, back) {
+        let next = |pane| match (pane, back) {
             (Pane::Groups, false) | (Pane::Lower, true) => Pane::Runs,
             (Pane::Runs, false) | (Pane::Groups, true) => Pane::Lower,
             (Pane::Lower, false) | (Pane::Runs, true) => Pane::Groups,
         };
+        self.focus = next(self.focus);
+        if self.focus == Pane::Lower && self.lower_dropped.get() {
+            self.focus = next(self.focus);
+        }
     }
 
     /// A new highlight shows its run's log from the bottom, following.
@@ -271,8 +278,9 @@ impl RunsScreen {
         self.highlight = id;
     }
 
-    /// Scrolls the lower pane `delta` lines. Scrolling up stops a log
-    /// following and scrolling down to its last line follows it again.
+    /// Scrolls the lower pane `delta` lines. A log follows exactly while the
+    /// view rests on its last line, so scrolling up a log that fits the pane
+    /// keeps following.
     fn scroll_lower(&mut self, delta: i32) {
         let extent = self.extent.get();
         if extent.rows == 0 {
@@ -289,7 +297,7 @@ impl RunsScreen {
             .min(bottom);
         self.scroll = LowerScroll {
             top,
-            following: delta > 0 && top == bottom,
+            following: top == bottom,
         };
     }
 
