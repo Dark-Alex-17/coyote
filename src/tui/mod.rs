@@ -472,6 +472,9 @@ pub(crate) enum Command {
     Quit,
     Suspend,
     OpenEditor,
+    /// Edit the runs screen's new-run box text in `$EDITOR`; the loop
+    /// sends what comes back as `RunsMsg::Edited`.
+    EditNewRun(String),
     Redraw,
     /// Put a row's output on the clipboard; the notice of how it went
     /// names `from` and the `dropped` bytes the row no longer held.
@@ -584,6 +587,9 @@ pub(crate) struct App {
     /// is the exit's late output.
     exit_first_cell: usize,
     footer: FooterInfo,
+    /// The active agent, never a role: what the runs screen's new-run box
+    /// prefills as `-a`. The footer's name may be a role's instead.
+    agent: Option<String>,
     usage: String,
     /// The agent, session, role and RAG the composer's top rule names,
     /// as the REPL's prompt does.
@@ -749,6 +755,7 @@ impl App {
             exiting: false,
             exit_first_cell: 0,
             footer,
+            agent: None,
             usage: String::new(),
             context_label: None,
             ctx_snapshot: None,
@@ -928,6 +935,7 @@ impl App {
     /// messages join the session, so it lags a turn behind.
     pub(crate) fn sync_from_ctx(&mut self, ctx: &mut RequestContext) {
         self.footer = FooterInfo::from_ctx(ctx);
+        self.agent = ctx.agent.as_ref().map(|agent| agent.name().to_string());
         self.context_label = ctx.context_label(&ctx.app.config);
         let model = ctx.current_model();
         self.images_refused = (!model.supports_vision()).then(|| vision_unsupported_message(model));
@@ -1788,11 +1796,11 @@ impl App {
                         | OverlayKind::Threads
                         | OverlayKind::Todo
                         | OverlayKind::Notices
-                        | OverlayKind::Notice(_)
-                        | OverlayKind::Runs,
+                        | OverlayKind::Notice(_),
                     ) => {
                         return None;
                     }
+                    Layer::Overlay(OverlayKind::Runs) => self.runs.paste(&text),
                     // A confirm has no field, and the composer is hidden
                     // under the modal: a paste there would land where the
                     // user cannot see it.
@@ -2387,8 +2395,7 @@ impl App {
             }
             Action::RunsKey(key) => {
                 let outcome = runs::runs_key(&mut self.runs, key);
-                self.carry_out_runs(outcome);
-                None
+                self.carry_out_runs(outcome)
             }
             Action::ToggleHelp => {
                 if matches!(self.overlay, Some(Overlay::Help(_))) {
@@ -2739,18 +2746,35 @@ impl App {
         }
     }
 
-    fn carry_out_runs(&mut self, outcome: RunsOutcome) {
-        match outcome {
-            RunsOutcome::None => {}
-            RunsOutcome::Close => self.close_runs(),
+    fn carry_out_runs(&mut self, outcome: RunsOutcome) -> Option<Command> {
+        let command = match outcome {
+            RunsOutcome::None => None,
+            RunsOutcome::Close => {
+                self.close_runs();
+                None
+            }
             RunsOutcome::SetComposer(text) => {
                 self.close_runs();
                 self.set_composer_text(&text);
+                None
             }
-            RunsOutcome::Perform(action) => self.runs.perform(action),
-            RunsOutcome::Help => self.push_overlay(Overlay::Help(Help::default())),
-        }
+            RunsOutcome::Perform(action) => {
+                self.runs.perform(action);
+                None
+            }
+            RunsOutcome::Help => {
+                self.push_overlay(Overlay::Help(Help::default()));
+                None
+            }
+            RunsOutcome::NewRun => {
+                self.runs
+                    .open_new_run(self.agent.as_deref(), &self.footer.model);
+                None
+            }
+            RunsOutcome::OpenEditor(text) => Some(Command::EditNewRun(text)),
+        };
         self.schedule_frame();
+        command
     }
 
     fn file_notice(
@@ -3431,9 +3455,14 @@ impl App {
                 ),
             }
         }
-        // Over the transcript only, so it never covers the todo panel's border.
-        let toast_area = (transcript.width >= TOAST_MIN_COLUMNS && self.layer() == Layer::Composer)
-            .then_some(transcript);
+        // Over the transcript only, so it never covers the todo panel's
+        // border, or over the runs screen while it is open.
+        let toast_area = match self.layer() {
+            Layer::Composer => Some(transcript),
+            Layer::Overlay(OverlayKind::Runs) => Some(upper),
+            _ => None,
+        }
+        .filter(|area| area.width >= TOAST_MIN_COLUMNS);
         self.notices.draw_toast(
             frame.buffer_mut(),
             toast_area,

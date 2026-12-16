@@ -28,7 +28,7 @@ expression: confirm
 " │                        │                                                                                           │ "
 " │                        │                                                                                           │ "
 " │                        │                                                                                           │ "
-" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close───────────────────────────┘ "
+" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  n new  / filter  ? keys  q/Esc close────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 "                                                                                                                        "

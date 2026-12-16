@@ -28,7 +28,7 @@ expression: details
 " │                        │ log        /logs/49.log                                                                   │ "
 " │                        │ last line  error: gh: HTTP 502 while fetching pull request files                          │ "
 " │                        │                                                                                           │ "
-" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close───────────────────────────┘ "
+" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  n new  / filter  ? keys  q/Esc close────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 "                                                                                                                        "

@@ -16,7 +16,7 @@ expression: harness.draw()
 " │ 54   ◦ queued      summarize what changed in ~/code/fo… default   -        │ "
 " │ 57   ◷ waiting     dependency audit (after 54)          default   -        │ "
 " │ + 2 older finished runs                                                    │ "
-" └j/k move  Space actions  / filter  ? keys  q/Esc close──────────────────────┘ "
+" └j/k move  Space actions  n new  / filter  ? keys  q/Esc close───────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "                                                                                "

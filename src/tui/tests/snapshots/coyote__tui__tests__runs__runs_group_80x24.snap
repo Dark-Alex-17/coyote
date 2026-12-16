@@ -16,7 +16,7 @@ expression: harness.draw()
 " │                                                                            │ "
 " │                                                                            │ "
 " │                                                                            │ "
-" └j/k move  Space actions  / filter  ? keys  q/Esc close──────────────────────┘ "
+" └j/k move  Space actions  n new  / filter  ? keys  q/Esc close───────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "                                                                                "

@@ -12,13 +12,14 @@ pub(super) use feed::RunsFeed;
 pub(super) use feed::{BoxFuture, RunsBackend};
 pub(super) use view::RunsView;
 
-use crate::repl::runs::{Verb, command_line};
+use crate::repl::runs::{Verb, command_line, completions};
 use crate::runs::actions::{ActionReport, RunsAction};
 use crate::runs::format::strip_control;
 use crate::runs::log::sanitize;
 use crate::runs::model::{
     GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot, finished_view,
 };
+use crate::runs::submit::SubmitRequest;
 use crate::tui::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::cell::Cell;
@@ -28,6 +29,9 @@ use std::cell::Cell;
 const FINISHED_SHOWN: usize = 5;
 /// The letters that act on the highlighted run or group without the menu.
 const DIRECT_KEYS: [char; 9] = ['p', 's', 'x', 'd', 'r', 'S', 'e', '+', '-'];
+/// What a command line pasted or edited into the new-run box may start
+/// with besides the box's own label; the box drops it.
+const CLI_SUBMIT_PREFIX: &str = "coyote --run";
 
 /// What the feed and the actions the screen started report back.
 #[derive(Debug)]
@@ -39,8 +43,12 @@ pub(crate) enum RunsMsg {
         lines: Vec<String>,
     },
     ActionDone(ActionReport),
-    #[cfg_attr(not(test), expect(dead_code))] // removed once the new-run box reports its submit
+    /// The new-run box queued run `id`.
     Submitted(RunId),
+    /// Why the new-run box's submit failed.
+    SubmitFailed(String),
+    /// The new-run box's text as `$EDITOR` gave it back.
+    Edited(String),
     /// The open screen's poll could not reach the daemon; the runs are
     /// cleared and this says why.
     Unreachable(String),
@@ -54,6 +62,10 @@ pub(super) enum RunsOutcome {
     Perform(RunsAction),
     /// Open the key help over the screen.
     Help,
+    /// Open the new-run box, prefilled from the app's agent and model.
+    NewRun,
+    /// Edit this new-run box text in `$EDITOR`.
+    OpenEditor(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -330,6 +342,149 @@ impl Menu {
     }
 }
 
+/// The new-run box: the arguments typed after `.runs submit`.
+#[derive(Debug, Clone, Default)]
+struct NewRun {
+    text: String,
+    /// A byte offset into `text`, on a char boundary.
+    cursor: usize,
+    /// Whether its submit is on the way to the daemon; Enter waits for it.
+    pending: bool,
+    /// Why the last parse or submit failed, shown under the text.
+    error: Option<String>,
+}
+
+impl NewRun {
+    fn with_text(text: String) -> Self {
+        Self {
+            cursor: text.len(),
+            text,
+            ..Self::default()
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.text.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn backspace(&mut self) {
+        if let Some(c) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= c.len_utf8();
+            self.text.remove(self.cursor);
+        }
+    }
+
+    fn delete(&mut self) {
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        }
+    }
+
+    fn left(&mut self) {
+        if let Some(c) = self.text[..self.cursor].chars().next_back() {
+            self.cursor -= c.len_utf8();
+        }
+    }
+
+    fn right(&mut self) {
+        if let Some(c) = self.text[self.cursor..].chars().next() {
+            self.cursor += c.len_utf8();
+        }
+    }
+
+    /// Completes the word before the cursor as the composer completes it
+    /// after `.runs submit`: the one candidate in full, or what all the
+    /// candidates share.
+    fn complete(&mut self) {
+        let before = &self.text[..self.cursor];
+        let start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(at, c)| at + c.len_utf8());
+        let typed = &before[start..];
+        let earlier = shell_words::split(&before[..start]).unwrap_or_else(|_| {
+            before[..start]
+                .split_whitespace()
+                .map(str::to_string)
+                .collect()
+        });
+        let label = submit_label();
+        let mut args: Vec<&str> = label.split_whitespace().skip(1).collect();
+        args.extend(earlier.iter().map(String::as_str));
+        args.push(typed);
+        let candidates: Vec<String> = completions(&args)
+            .into_iter()
+            .map(|(value, _)| value)
+            .filter(|value| value.starts_with(typed))
+            .collect();
+        let fill = match candidates.as_slice() {
+            [] => return,
+            [one] => {
+                let word = shell_words::quote(one.trim_end()).into_owned();
+                if word.ends_with('/') {
+                    word
+                } else {
+                    format!("{word} ")
+                }
+            }
+            many => common_prefix(many),
+        };
+        if fill.len() > typed.len() {
+            self.text.replace_range(start..self.cursor, &fill);
+            self.cursor = start + fill.len();
+        }
+    }
+}
+
+/// `.runs submit`, the label the new-run box's text follows.
+fn submit_label() -> String {
+    command_line(Verb::Submit, "")
+}
+
+/// `text` as one line for the new-run box, without a leading `.runs
+/// submit` or `coyote --run`, which the box's label already stands for.
+fn box_text(text: &str) -> String {
+    let line = strip_control(
+        &text
+            .trim_end_matches(['\r', '\n'])
+            .replace(['\r', '\n', '\t'], " "),
+    );
+    let label = submit_label();
+    let trimmed = line.trim_start();
+    for prefix in [label.as_str(), CLI_SUBMIT_PREFIX] {
+        if let Some(rest) = trimmed.strip_prefix(prefix)
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return rest.trim_start().to_string();
+        }
+    }
+    line
+}
+
+fn common_prefix(words: &[String]) -> String {
+    let mut prefix = String::new();
+    for c in words[0].chars() {
+        prefix.push(c);
+        if !words.iter().all(|word| word.starts_with(&prefix)) {
+            prefix.pop();
+            break;
+        }
+    }
+    prefix
+}
+
+/// The first line of `err` that says something, as the box shows it.
+fn error_line(err: &anyhow::Error) -> String {
+    let text = format!("{err:#}");
+    strip_control(
+        text.lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or_default(),
+    )
+}
+
 /// What sits over the panes and takes the keys before them.
 #[derive(Debug, Clone, Default)]
 enum Dialog {
@@ -342,6 +497,7 @@ enum Dialog {
         command: Command,
         back: Option<Menu>,
     },
+    NewRun(NewRun),
 }
 
 /// The screen's state, kept while it is closed: the latest snapshot also
@@ -353,6 +509,9 @@ pub(super) struct RunsScreen {
     /// The selected group by name; None lists every group's runs.
     group: Option<String>,
     highlight: Option<RunId>,
+    /// A run the new-run box just queued, which the next snapshot may not
+    /// hold yet; the highlight stays on it until one does.
+    awaited: Option<RunId>,
     focus: Pane,
     log_tail: Option<(RunId, Vec<String>)>,
     lower: LowerMode,
@@ -428,6 +587,12 @@ impl RunsScreen {
             RunsMsg::Snapshot(snapshot) => {
                 self.snapshot = snapshot;
                 self.unreachable = None;
+                if self
+                    .awaited
+                    .is_some_and(|id| self.snapshot.runs.iter().any(|run| run.id == id))
+                {
+                    self.awaited = None;
+                }
                 self.settle();
             }
             RunsMsg::LogTail { id, lines } => {
@@ -453,8 +618,30 @@ impl RunsScreen {
                 self.refresh();
             }
             RunsMsg::Submitted(id) => {
+                if matches!(self.dialog, Dialog::NewRun(_)) {
+                    self.dialog = Dialog::None;
+                }
+                self.close_full_log();
+                self.focus = Pane::Runs;
+                self.awaited = Some(id);
                 self.set_highlight(Some(id));
+                self.sync_feed();
                 self.refresh();
+            }
+            RunsMsg::SubmitFailed(reason) => match &mut self.dialog {
+                Dialog::NewRun(new_run) => {
+                    new_run.pending = false;
+                    new_run.error = Some(reason);
+                }
+                _ => self.message = Some(reason),
+            },
+            RunsMsg::Edited(text) => {
+                if let Dialog::NewRun(new_run) = &mut self.dialog {
+                    *new_run = NewRun {
+                        pending: new_run.pending,
+                        ..NewRun::with_text(box_text(&text))
+                    };
+                }
             }
             RunsMsg::Unreachable(reason) => {
                 self.snapshot = RunsSnapshot::default();
@@ -468,6 +655,70 @@ impl RunsScreen {
     pub(super) fn perform(&self, action: RunsAction) {
         if let Some(feed) = &self.feed {
             feed.perform(action);
+        }
+    }
+
+    /// Opens the new-run box on `--run-group <selected> -a <agent> -m
+    /// <model>`, leaving out what is not set.
+    pub(super) fn open_new_run(&mut self, agent: Option<&str>, model: &str) {
+        let mut args: Vec<String> = Vec::new();
+        if let Some(group) = &self.group {
+            args.push(Target::Group(group.clone()).args());
+        }
+        if let Some(agent) = agent {
+            args.push(format!("-a {}", shell_words::quote(agent)));
+        }
+        if !model.is_empty() {
+            args.push(format!("-m {}", shell_words::quote(model)));
+        }
+        let mut text = args.join(" ");
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        self.message = None;
+        self.dialog = Dialog::NewRun(NewRun::with_text(text));
+    }
+
+    /// A paste lands in the new-run box when it is open and is dropped
+    /// otherwise.
+    pub(super) fn paste(&mut self, text: &str) {
+        if let Dialog::NewRun(new_run) = &mut self.dialog {
+            new_run.insert(&box_text(text));
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_run_text(&self) -> Option<&str> {
+        match &self.dialog {
+            Dialog::NewRun(new_run) => Some(&new_run.text),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_run_error(&self) -> Option<&str> {
+        match &self.dialog {
+            Dialog::NewRun(new_run) => new_run.error.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Parses the box's text as `.runs submit` would and hands the submit
+    /// to the feed, which reports `RunsMsg::Submitted` or
+    /// `RunsMsg::SubmitFailed`; a parse error stays under the text.
+    fn submit_new_run(&self, new_run: &mut NewRun) {
+        let parsed = shell_words::split(&new_run.text)
+            .map_err(anyhow::Error::from)
+            .and_then(|tokens| SubmitRequest::from_args(&tokens));
+        match parsed {
+            Ok(request) => {
+                new_run.pending = true;
+                new_run.error = None;
+                if let Some(feed) = &self.feed {
+                    feed.submit(RunsAction::Submit(Box::new(request)));
+                }
+            }
+            Err(err) => new_run.error = Some(error_line(&err)),
         }
     }
 
@@ -810,7 +1061,7 @@ impl RunsScreen {
         let rows = self.rows().0;
         if !self
             .highlight
-            .is_some_and(|id| rows.iter().any(|run| run.id == id))
+            .is_some_and(|id| self.awaited == Some(id) || rows.iter().any(|run| run.id == id))
         {
             self.set_highlight(rows.first().map(|run| run.id));
         }
@@ -848,9 +1099,9 @@ fn dropped(old: &[String], new: &[String]) -> usize {
         .unwrap_or(old.len())
 }
 
-/// What `key` does on the runs screen. A confirm, then the menu, then
-/// filter typing take the key first; Esc backs out of one layer at a time,
-/// and Ctrl+C and Alt+R close the screen from any.
+/// What `key` does on the runs screen. The new-run box, a confirm, then
+/// the menu, then filter typing take the key first; Esc backs out of one
+/// layer at a time, and Ctrl+C and Alt+R close the screen from any.
 pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -861,6 +1112,7 @@ pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
         _ => {}
     }
     match std::mem::take(&mut screen.dialog) {
+        Dialog::NewRun(new_run) => return new_run_key(screen, key, new_run),
         Dialog::Confirm { command, back } => return confirm_key(screen, key, command, back),
         Dialog::Menu(menu) => return menu_key(screen, key, menu),
         Dialog::None => {}
@@ -873,6 +1125,7 @@ pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
         KeyCode::Esc => return back_out(screen),
         KeyCode::Char('q') if plain => return back_out(screen),
         KeyCode::Char('?') if plain => return RunsOutcome::Help,
+        KeyCode::Char('n') if plain => return RunsOutcome::NewRun,
         KeyCode::Char(' ') if plain => screen.open_menu(),
         KeyCode::Char(key) if plain && DIRECT_KEYS.contains(&key) => return screen.direct(key),
         KeyCode::Enter if screen.full_log => {}
@@ -899,6 +1152,34 @@ pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
         KeyCode::Char('i') if plain => screen.toggle_lower(),
         _ => {}
     }
+    RunsOutcome::None
+}
+
+/// Typing into the new-run box: Enter submits unless a submit is already
+/// on its way, Tab completes, Ctrl+E hands the text to `$EDITOR` and Esc
+/// drops the box.
+fn new_run_key(screen: &mut RunsScreen, key: KeyEvent, mut new_run: NewRun) -> RunsOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Esc => return RunsOutcome::None,
+        KeyCode::Enter if !new_run.pending => screen.submit_new_run(&mut new_run),
+        KeyCode::Tab => new_run.complete(),
+        KeyCode::Char('e') if ctrl && !alt => {
+            let text = new_run.text.clone();
+            screen.dialog = Dialog::NewRun(new_run);
+            return RunsOutcome::OpenEditor(text);
+        }
+        KeyCode::Backspace => new_run.backspace(),
+        KeyCode::Delete => new_run.delete(),
+        KeyCode::Left => new_run.left(),
+        KeyCode::Right => new_run.right(),
+        KeyCode::Home => new_run.cursor = 0,
+        KeyCode::End => new_run.cursor = new_run.text.len(),
+        KeyCode::Char(typed) if !ctrl && !alt => new_run.insert(typed.encode_utf8(&mut [0; 4])),
+        _ => {}
+    }
+    screen.dialog = Dialog::NewRun(new_run);
     RunsOutcome::None
 }
 

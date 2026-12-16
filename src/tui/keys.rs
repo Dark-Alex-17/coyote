@@ -925,17 +925,27 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             RunsScreen,
             "Tab / Shift+Tab",
-            "Move to the next or previous pane",
+            "Move to the next or previous pane; in the new-run box Tab completes",
         ),
         row(
             RunsScreen,
             "Enter",
-            "Open the full log of the run, or select the group",
+            "Open the full log of the run, select the group, or queue the new run",
         ),
         row(
             RunsScreen,
             "Space",
             "Open the actions menu for the highlighted run or group",
+        ),
+        row(
+            RunsScreen,
+            "n",
+            "Open the new-run box, prefilled with the group, agent and model",
+        ),
+        row(
+            RunsScreen,
+            "Ctrl+E",
+            "In the new-run box, edit its text in $EDITOR",
         ),
         row(
             RunsScreen,
@@ -982,7 +992,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             RunsScreen,
             "Esc / q",
-            "Back out of the confirm, menu, filter or full log, else close the screen",
+            "Back out of the confirm, menu, filter or full log, else close the screen; Esc cancels the new-run box",
         ),
         row(RunsScreen, "Ctrl+C / Alt+R", "Close the runs screen"),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
@@ -4536,6 +4546,8 @@ mod tests {
             ),
             (H::RunsScreen, "Enter", runs(&[plain(KeyCode::Enter)])),
             (H::RunsScreen, "Space", runs(&[letter(' ')])),
+            (H::RunsScreen, "n", runs(&[letter('n')])),
+            (H::RunsScreen, "Ctrl+E", runs(&[ctrl('e')])),
             (H::RunsScreen, "p / s", runs(&[letter('p'), letter('s')])),
             (H::RunsScreen, "x / d", runs(&[letter('x'), letter('d')])),
             (H::RunsScreen, "r", runs(&[letter('r')])),
@@ -5654,10 +5666,12 @@ mod tests {
 
     /// The keys table of the wiki's `TUI.md` agrees with the key map
     /// both ways: each chord it lists does something in a context its
-    /// row names, each key help replay that binds a key is listed, case
-    /// kept, under a context covering the replay's and does there what
-    /// the replay does, and no context lists a chord twice. Runs only
-    /// with `COYOTE_WIKI_DIR` set, since the wiki is a separate clone.
+    /// row names (a runs screen chord need only reach the screen, whose
+    /// own tests hold its bindings), each key help replay that binds a
+    /// key is listed, case kept, under a context covering the replay's
+    /// and does there what the replay does, and no context lists a chord
+    /// twice. Runs only with `COYOTE_WIKI_DIR` set, since the wiki is a
+    /// separate clone.
     #[test]
     fn the_wiki_keys_table_matches_the_key_map_both_ways() {
         let Some(wiki) = wiki_dir() else { return };
@@ -5692,10 +5706,11 @@ mod tests {
         for (label, chord) in &documented {
             let contexts = wiki_context(label);
             for key in wiki_chord(chord) {
-                if contexts
-                    .iter()
-                    .all(|ctx| passes_through(&map_key(key, ctx)))
-                {
+                let binds = |ctx: &KeyContext| match *label {
+                    "Runs screen" => map_key(key, ctx) == Action::RunsKey(key),
+                    _ => !passes_through(&map_key(key, ctx)),
+                };
+                if !contexts.iter().any(binds) {
                     unbound.push(format!("{label}: {chord} ({key:?})"));
                 }
             }

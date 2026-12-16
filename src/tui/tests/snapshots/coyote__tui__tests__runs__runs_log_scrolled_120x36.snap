@@ -28,7 +28,7 @@ expression: harness.draw()
 " │                        │ 13:05:50 Call fs_grep "ledger_id" in migrations/ (pass 10)                                │ "
 " │                        │ 13:05:51 Call fs_grep "ledger_id" in migrations/ (pass 11)                                │ "
 " │                        │ 13:05:52 Call fs_grep "ledger_id" in migrations/ (pass 12)                                │ "
-" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close───────────────────────────┘ "
+" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  n new  / filter  ? keys  q/Esc close────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 "                                                                                                                        "

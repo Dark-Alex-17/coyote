@@ -1,4 +1,5 @@
 use super::*;
+use crate::hooks::HookEvent;
 use crate::mesh::test_support::TempDir;
 use crate::runs::actions::{ActionReport, Outcome, OutcomeKind, RunsAction};
 use crate::runs::engine::test_daemon::TestDaemon;
@@ -8,6 +9,7 @@ use crate::runs::paths::RunsPaths;
 use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome, runs_key};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::sync::Notify;
 
 /// How long a test waits for the feed before it is declared stuck.
 const FEED_WAIT: Duration = Duration::from_secs(10);
@@ -704,10 +706,11 @@ fn the_key_help_lists_the_runs_screen_keys() {
         .map(|row| row.keys)
         .collect();
     assert_eq!(keys::HelpContext::RunsScreen.title(), "Runs screen");
-    for keys in ["Space", "x / d", "S / e", "+ / -", "c", "?", "Esc / q"] {
+    for keys in [
+        "Space", "n", "Ctrl+E", "x / d", "S / e", "+ / -", "c", "?", "Esc / q",
+    ] {
         assert!(rows.contains(&keys), "{keys:?} in {rows:?}");
     }
-    assert!(!rows.contains(&"n"), "{rows:?}");
     assert!(
         !rows
             .iter()
@@ -1148,6 +1151,10 @@ struct FakeBackend {
     performed: AtomicUsize,
     /// How long each action takes to report, as a slow daemon's would.
     perform_delay: Duration,
+    /// Each action waits for a permit here before it reports.
+    release: Option<Arc<Notify>>,
+    /// The run each action reports it queued, as a submit does.
+    queued: Option<RunId>,
     actions: parking_lot::Mutex<Vec<RunsAction>>,
 }
 
@@ -1174,14 +1181,26 @@ impl RunsBackend for FakeBackend {
         self.performed.fetch_add(1, Ordering::SeqCst);
         self.actions.lock().push(action);
         let delay = self.perform_delay;
+        let release = self.release.clone();
+        let outcome = match self.queued {
+            Some(id) => Outcome {
+                id: Some(id),
+                kind: OutcomeKind::Ok,
+                message: format!("Run {id} queued"),
+            },
+            None => Outcome {
+                id: None,
+                kind: OutcomeKind::Ok,
+                message: "listed the groups".to_string(),
+            },
+        };
         Box::pin(async move {
             tokio::time::sleep(delay).await;
+            if let Some(release) = release {
+                release.notified().await;
+            }
             Ok(ActionReport {
-                outcomes: vec![Outcome {
-                    id: None,
-                    kind: OutcomeKind::Ok,
-                    message: "listed the groups".to_string(),
-                }],
+                outcomes: vec![outcome],
                 data: None,
             })
         })
@@ -1402,4 +1421,297 @@ async fn the_footer_poll_reads_a_daemon_and_never_starts_one() {
         other => panic!("not a snapshot: {other:?}"),
     }
     assert!(!paths.dir().exists());
+}
+
+const REVIEW_ARGS: &str = r#"--agent-variable pr https://github.com/acme/example-api/pull/1692 "Review this pull request""#;
+
+/// The dashboard with the reviews group selected, for an app whose agent
+/// is `pr-reviewer`.
+fn on_reviews_with_agent(width: u16, height: u16) -> Harness {
+    let footer = FooterInfo {
+        who: Some("pr-reviewer".to_string()),
+        model: "claude:claude-sonnet-5-5".to_string(),
+        session: None,
+    };
+    let mut harness = Harness::new(width, height, plain_config(), footer);
+    harness.app.agent = Some("pr-reviewer".to_string());
+    harness.app.wall_origin = wall();
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(dashboard())));
+    open(&mut harness);
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Down);
+    harness
+}
+
+/// The new-run box open on the dashboard with nothing selected, for an
+/// app with no agent: its text starts as `-m openai:test-model `.
+fn new_run_box() -> Harness {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.press(KeyCode::Char('n'));
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model ")
+    );
+    harness
+}
+
+#[test]
+fn n_opens_the_new_run_box_prefilled_with_the_group_agent_and_model() {
+    let mut harness = on_reviews_with_agent(120, 36);
+    harness.press(KeyCode::Char('n'));
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("--run-group reviews -a pr-reviewer -m claude:claude-sonnet-5-5 ")
+    );
+    harness.type_text(REVIEW_ARGS);
+    insta::assert_snapshot!("runs_new_run_120x36", harness.draw());
+}
+
+#[test]
+fn esc_cancels_the_new_run_box_and_ctrl_c_closes_the_screen_under_it() {
+    let mut harness = new_run_box();
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.runs.new_run_text(), None);
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+
+    harness.press(KeyCode::Char('n'));
+    harness.type_text("q?");
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model q?")
+    );
+    harness.press_event(ctrl(KeyCode::Char('c')));
+    assert_eq!(harness.app.layer(), Layer::Composer);
+    open(&mut harness);
+    assert_eq!(harness.app.runs.new_run_text(), None);
+}
+
+#[test]
+fn a_pasted_or_edited_submit_line_loses_its_prefix() {
+    let mut harness = new_run_box();
+    harness.press(KeyCode::Home);
+    harness
+        .app
+        .handle_input(TermInput::Paste(".runs submit -a x \"hi\" ".to_string()));
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-a x \"hi\" -m openai:test-model ")
+    );
+
+    for (edited, kept) in [
+        ("coyote --run --run-label y go\n", "--run-label y go"),
+        (".runs submit\n-a x\nhi\n", "-a x hi"),
+        ("coyote --run-label y go", "coyote --run-label y go"),
+    ] {
+        harness
+            .app
+            .handle_msg(UiMsg::Runs(RunsMsg::Edited(edited.to_string())));
+        assert_eq!(harness.app.runs.new_run_text(), Some(kept), "{edited:?}");
+    }
+}
+
+#[test]
+fn ctrl_e_hands_the_box_text_to_the_editor() {
+    let mut harness = new_run_box();
+    assert_eq!(
+        harness.press_event(ctrl(KeyCode::Char('e'))),
+        Some(Command::EditNewRun("-m openai:test-model ".to_string()))
+    );
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model ")
+    );
+}
+
+#[test]
+fn a_parse_error_shows_under_the_box_and_keeps_the_text() {
+    let mut harness = new_run_box();
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        harness.app.runs.new_run_error(),
+        Some("--run requires a prompt argument; REPL mode is not supported")
+    );
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model ")
+    );
+
+    harness.type_text("\"hi");
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        harness.app.runs.new_run_error(),
+        Some("missing closing quote")
+    );
+
+    for _ in 0..3 {
+        harness.press(KeyCode::Backspace);
+    }
+    harness.press(KeyCode::Home);
+    harness.type_text("--run-priority high ");
+    harness.press(KeyCode::Enter);
+    let error = harness.app.runs.new_run_error().unwrap().to_string();
+    assert!(error.starts_with("error: invalid value 'high'"), "{error}");
+    let frame = harness.draw();
+    assert!(frame.contains("error: invalid value 'high'"), "{frame}");
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("--run-priority high -m openai:test-model ")
+    );
+
+    harness.app.handle_msg(UiMsg::Runs(RunsMsg::SubmitFailed(
+        "no such group".to_string(),
+    )));
+    assert_eq!(harness.app.runs.new_run_error(), Some("no such group"));
+    assert!(harness.draw().contains("no such group"));
+}
+
+#[test]
+fn tab_completes_a_flag_in_the_new_run_box() {
+    let mut harness = new_run_box();
+    harness.type_text("--run-gr");
+    harness.press(KeyCode::Tab);
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model --run-group ")
+    );
+}
+
+/// Run 58 queued in the reviews group.
+fn with_run_58(mut snapshot: RunsSnapshot) -> (RunsSnapshot, RunRecord) {
+    let queued = run(
+        58,
+        "reviews",
+        RunStatus::Queued,
+        "example-api/pr:1692#review",
+        Some("pr-reviewer"),
+    );
+    snapshot.runs.push(queued.clone());
+    (snapshot, queued)
+}
+
+async fn next_submit_result(rx: &mut UnboundedReceiver<UiMsg>) -> RunsMsg {
+    loop {
+        let msg = next_runs_msg(rx).await;
+        if matches!(msg, RunsMsg::Submitted(_) | RunsMsg::SubmitFailed(_)) {
+            break msg;
+        }
+    }
+}
+
+/// Enter submits through the feed; the box closes, the new run takes the
+/// highlight, and the RunQueued notice the feed would file for it, which
+/// the test delivers itself, shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_submit_closes_the_box_and_highlights_the_new_run() {
+    let backend = Arc::new(FakeBackend {
+        snapshot: dashboard(),
+        queued: Some(RunId(58)),
+        ..FakeBackend::default()
+    });
+    let mut harness = on_reviews_with_agent(120, 36);
+    let mut rx = with_feed(&mut harness, &backend);
+    harness.press(KeyCode::Char('n'));
+    harness.type_text(REVIEW_ARGS);
+    harness.press(KeyCode::Enter);
+
+    let result = next_submit_result(&mut rx).await;
+    assert!(
+        matches!(result, RunsMsg::Submitted(RunId(58))),
+        "{result:?}"
+    );
+    assert!(matches!(
+        backend.actions.lock().as_slice(),
+        [RunsAction::Submit(request)] if request.group == "reviews"
+            && request.agent.as_deref() == Some("pr-reviewer")
+    ));
+    harness.app.handle_msg(UiMsg::Runs(result));
+    assert_eq!(harness.app.runs.new_run_text(), None);
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));
+
+    let (snapshot, queued) = with_run_58(dashboard());
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(snapshot)));
+    harness.app.handle_msg(UiMsg::RunNotice {
+        hook: HookEvent::RunQueued,
+        run: Box::new(queued),
+    });
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));
+    insta::assert_snapshot!("runs_new_run_queued_120x36", harness.draw());
+}
+
+/// A snapshot read before the submit landed does not take the highlight
+/// off the run just queued.
+#[test]
+fn a_snapshot_without_the_new_run_keeps_its_highlight() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Submitted(RunId(58))));
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(dashboard())));
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));
+
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(with_run_58(dashboard()).0)));
+    harness.press(KeyCode::Down);
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(dashboard())));
+    assert_ne!(harness.app.runs.highlighted(), Some(RunId(58)));
+}
+
+/// While the daemon is still on a submit the screen draws and takes keys,
+/// the box stays open and a second Enter submits nothing more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_submit_never_holds_up_the_screen() {
+    let release = Arc::new(Notify::new());
+    let backend = Arc::new(FakeBackend {
+        snapshot: dashboard(),
+        queued: Some(RunId(58)),
+        release: Some(Arc::clone(&release)),
+        ..FakeBackend::default()
+    });
+    let mut harness = runs_harness(120, 36, dashboard());
+    let mut rx = with_feed(&mut harness, &backend);
+    open(&mut harness);
+    harness.press(KeyCode::Char('n'));
+    harness.type_text("hello");
+    harness.press(KeyCode::Enter);
+    let deadline = Instant::now() + FEED_WAIT;
+    while backend.performed.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the submit never reached the daemon"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for _ in 0..20 {
+        harness.render();
+        harness.press(KeyCode::Left);
+        harness.press(KeyCode::Right);
+    }
+    harness.press(KeyCode::Enter);
+    harness.type_text("!");
+    let frame = harness.draw();
+    assert!(frame.contains("Queueing..."), "{frame}");
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("-m openai:test-model hello!")
+    );
+
+    release.notify_one();
+    let result = next_submit_result(&mut rx).await;
+    harness.app.handle_msg(UiMsg::Runs(result));
+    assert_eq!(harness.app.runs.new_run_text(), None);
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));
+    assert_eq!(backend.performed.load(Ordering::SeqCst), 1);
 }
