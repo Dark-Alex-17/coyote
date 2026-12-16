@@ -1029,6 +1029,39 @@ fn stay_actions_follow_a_popup_run_without_a_key() {
     }
 }
 
+/// A pop-up's Stay actions are enabled again with no key pressed when the
+/// loop drops its action before starting it.
+#[test]
+fn stay_actions_follow_a_dropped_popup_run_without_a_key() {
+    for (id, label) in STAY_LABELS {
+        let mut app = app_with_mcp_server();
+        open_with_stay_action(&mut app, id);
+        let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
+            panic!("the action did not run");
+        };
+        assert_stay_shown(&mut app, label, Some(ANOTHER_RUN));
+        app.popup_run_not_started(run.id);
+        assert_stay_shown(&mut app, label, None);
+    }
+}
+
+/// A pop-up covered by another when a reply starts shows its Stay actions
+/// disabled once uncovered, with no key pressed.
+#[test]
+fn a_covered_popup_learns_of_a_turn() {
+    let mut app = app_with_mcp_server();
+    open_with_stay_action(&mut app, PopupId::Mcp);
+    app.apply_popup_outcome(PopupOutcome::Open {
+        id: PopupId::McpAdd,
+        filter: None,
+    });
+    assert_eq!(open_popups(&app), [PopupId::McpAdd, PopupId::Mcp]);
+    app.begin_turn("explain", false);
+    press(&mut app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    assert_stay_shown(&mut app, "enable", Some(WAIT_FOR_REPLY));
+}
+
 /// With the pop-up that ran it closed, an action's output and error land
 /// in the transcript the way a turn's do.
 #[test]
