@@ -14,6 +14,7 @@ use super::submit::{SubmitRequest, capture_env};
 use crate::cli::Cli;
 use crate::config::Config;
 use anyhow::{Context, Result};
+use chrono::Local;
 use nu_ansi_term::{Color, Style};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -173,6 +174,8 @@ pub(crate) struct Outcome {
 pub(crate) enum ReportData {
     Groups(Vec<GroupSummary>),
     Run(Box<RunRecord>),
+    List(list::RunList),
+    Show(Box<list::RunDetail>),
 }
 
 /// The result of an action. A batch acts on every id it can and reports
@@ -206,15 +209,22 @@ impl ActionReport {
             ReportData::Run(record) => {
                 serde_json::to_string(record).expect("a run record serialises")
             }
+            ReportData::List(runs) => list::list_json(runs),
+            ReportData::Show(detail) => {
+                serde_json::to_string(&detail.record).expect("a run record serialises")
+            }
         };
         Some(json)
     }
 
-    /// The data as text, when it is more than the outcome lines say.
-    pub(crate) fn text(&self, colour: bool) -> Option<String> {
+    /// The data as text, when it is more than the outcome lines say. A
+    /// `width` fits the run list to that many columns; `None` never cuts.
+    pub(crate) fn text(&self, colour: bool, width: Option<usize>) -> Option<String> {
         match self.data.as_ref()? {
             ReportData::Groups(groups) => Some(groups_table(groups, colour)),
             ReportData::Run(_) => None,
+            ReportData::List(runs) => list::list_text(runs, &Local::now(), colour, width),
+            ReportData::Show(detail) => Some(list::show_text(detail, &Local::now())),
         }
     }
 }
@@ -722,7 +732,7 @@ mod tests {
         };
 
         assert_eq!(report.json().unwrap(), serde_json::to_string(&run).unwrap());
-        assert_eq!(report.text(false), None);
+        assert_eq!(report.text(false, None), None);
         assert_eq!(
             ActionReport::failed(None, OutcomeKind::Refused, "no".to_string()).json(),
             None
@@ -899,7 +909,10 @@ nightly-builds  running  2         0        0       0"
             data: Some(ReportData::Groups(sample())),
         };
 
-        assert_eq!(report.text(false), Some(groups_table(&sample(), false)));
+        assert_eq!(
+            report.text(false, None),
+            Some(groups_table(&sample(), false))
+        );
         assert_eq!(report.json(), Some(groups_json(&sample())));
         assert_eq!(report.exit_code(), 0);
     }

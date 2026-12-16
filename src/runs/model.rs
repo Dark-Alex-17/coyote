@@ -218,7 +218,6 @@ pub(crate) struct FinishedView<'a> {
 
 /// Every unfinished run plus the `last_n` most recently ended finished
 /// runs of each group.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn finished_view(runs: &[RunRecord], last_n: usize) -> FinishedView<'_> {
     let mut finished_by_group: BTreeMap<&str, Vec<&RunRecord>> = BTreeMap::new();
     for run in runs.iter().filter(|run| run.status.is_finished()) {
