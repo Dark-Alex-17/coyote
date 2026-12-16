@@ -32,8 +32,10 @@ pub(crate) struct SkillRow {
 impl RequestContext {
     /// Every installed skill, workspace ones first, each with the reason
     /// `.skill load` or `.skill unload` would refuse it here, checked the
-    /// way `load_skill_repl` checks. Fails when the skill settings do not
-    /// resolve, which fails every load too.
+    /// way `load_skill_repl` checks. The pop-up lists loaded skills first,
+    /// then workspace first within each group, and relies on this order.
+    /// Fails when the skill settings do not resolve, which fails every load
+    /// too.
     pub(crate) fn skill_rows(&self) -> Result<Vec<SkillRow>> {
         let flags = self.state();
         let policy = SkillPolicy::effective(
@@ -109,4 +111,156 @@ fn shown_path(path: &Path) -> String {
                 .map(|rest| rest.display().to_string())
         })
         .unwrap_or_else(|| home_relative(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, AppState, WorkingMode};
+    use crate::testing::TestConfigDirGuard;
+    use serial_test::serial;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn write(file: PathBuf, contents: &[u8]) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, contents).unwrap();
+    }
+
+    fn global_skill(name: &str, front_matter: &str) {
+        write(
+            paths::skill_file(name),
+            format!("---\n{front_matter}\n---\nBody.\n").as_bytes(),
+        );
+    }
+
+    fn workspace_skill(name: &str, front_matter: &str) {
+        write(
+            paths::workspace_skill_file(name),
+            format!("---\n{front_matter}\n---\nBody.\n").as_bytes(),
+        );
+    }
+
+    fn context(config: AppConfig) -> RequestContext {
+        let app = AppState {
+            config: Arc::new(config),
+            ..AppState::test_default()
+        };
+        RequestContext::new(Arc::new(app), WorkingMode::Repl)
+    }
+
+    fn reasons(ctx: &RequestContext) -> Vec<(String, Option<&'static str>)> {
+        ctx.skill_rows()
+            .unwrap()
+            .into_iter()
+            .map(|row| (row.name, row.disallowed))
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn workspace_skills_come_first_and_shadow_global_ones() {
+        let _guard = TestConfigDirGuard::new("skill-rows-order");
+        global_skill("alpha", "description: Global alpha");
+        global_skill("shared", "description: Global shared");
+        workspace_skill("shared", "description: Workspace shared");
+        workspace_skill("zeta", "description: Workspace zeta");
+
+        let rows = context(AppConfig::default()).skill_rows().unwrap();
+        let listed: Vec<(&str, bool, &str)> = rows
+            .iter()
+            .map(|row| (row.name.as_str(), row.workspace, row.description.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("shared", true, "Workspace shared"),
+                ("zeta", true, "Workspace zeta"),
+                ("alpha", false, "Global alpha"),
+            ]
+        );
+        assert_eq!(
+            rows[0].path,
+            shown_path(&paths::workspace_skill_file("shared"))
+        );
+        assert!(rows.iter().all(|row| row.disallowed.is_none()));
+    }
+
+    #[test]
+    #[serial]
+    fn function_calling_off_refuses_every_load() {
+        let _guard = TestConfigDirGuard::new("skill-rows-no-functions");
+        global_skill("alpha", "description: Alpha");
+        let ctx = context(AppConfig {
+            function_calling_support: false,
+            ..AppConfig::default()
+        });
+        assert_eq!(
+            reasons(&ctx),
+            [("alpha".to_string(), Some("function calling is disabled"))]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_skill_needing_mcp_is_refused_while_mcp_is_off() {
+        let _guard = TestConfigDirGuard::new("skill-rows-no-mcp");
+        global_skill("alpha", "description: Alpha");
+        global_skill("beta", "description: Beta\nenabled_mcp_servers: github");
+        let ctx = context(AppConfig {
+            mcp_server_support: false,
+            ..AppConfig::default()
+        });
+        assert_eq!(
+            reasons(&ctx),
+            [
+                ("alpha".to_string(), None),
+                (
+                    "beta".to_string(),
+                    Some("needs MCP servers, which are disabled")
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn an_unreadable_skill_file_refuses_the_load() {
+        let _guard = TestConfigDirGuard::new("skill-rows-unreadable");
+        global_skill("alpha", "description: Alpha");
+        write(paths::skill_file("broken"), &[0xff, 0xfe, 0x00, 0x80]);
+        let ctx = context(AppConfig::default());
+        assert_eq!(
+            reasons(&ctx),
+            [
+                ("alpha".to_string(), None),
+                ("broken".to_string(), Some("its SKILL.md can't be read")),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_loaded_skill_gets_no_load_reason() {
+        let _guard = TestConfigDirGuard::new("skill-rows-loaded");
+        global_skill("alpha", "description: Alpha");
+        global_skill("beta", "description: Beta");
+        let mut ctx = context(AppConfig {
+            function_calling_support: false,
+            ..AppConfig::default()
+        });
+        ctx.skill_registry
+            .insert(Skill::load("alpha").unwrap())
+            .unwrap();
+        let rows = ctx.skill_rows().unwrap();
+        assert!(rows[0].loaded);
+        assert_eq!(
+            reasons(&ctx),
+            [
+                ("alpha".to_string(), None),
+                ("beta".to_string(), Some("function calling is disabled")),
+            ]
+        );
+    }
 }

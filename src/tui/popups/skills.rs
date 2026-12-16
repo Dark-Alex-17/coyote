@@ -1,5 +1,6 @@
 //! The skills pop-up: each installed skill, whether it is loaded and what
 //! loading it grants, and the action that loads or unloads it.
+//! Loaded skills come first, then workspace first within each group.
 
 use super::kit::Banner;
 use super::kit::actions::{Action, ActionList};
@@ -497,7 +498,7 @@ mod tests {
         }
     }
 
-    fn draw(state: &State, width: u16, height: u16) -> String {
+    fn terminal(state: &State, width: u16, height: u16) -> Terminal<TestBackend> {
         let theme = Theme::fallback(true);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -509,7 +510,11 @@ mod tests {
                 state.render(frame, upper, &theme);
             })
             .unwrap();
-        terminal.backend().to_string()
+        terminal
+    }
+
+    fn draw(state: &State, width: u16, height: u16) -> String {
+        terminal(state, width, height).backend().to_string()
     }
 
     fn call(outcome: PopupOutcome) -> TypedJob {
@@ -576,6 +581,54 @@ mod tests {
         let narrow = draw(&state, 80, 24);
         assert_hint_row_whole(&narrow, MOVE);
         insta::assert_snapshot!("skills_80x24", narrow);
+    }
+
+    #[test]
+    fn workspace_skills_come_first_within_each_group() {
+        let mut state = state_with(Data {
+            skills: vec![
+                entry("ws-new", true, false, ""),
+                entry("ws-on", true, true, ""),
+                entry("g-on", false, true, ""),
+                entry("g-new", false, false, ""),
+            ],
+        });
+        let mut order = vec![state.selected().unwrap()];
+        loop {
+            press(&mut state, PopupKey::Down);
+            let now = state.selected().unwrap();
+            if order.contains(&now) {
+                break;
+            }
+            order.push(now);
+        }
+        assert_eq!(order, ["ws-on", "g-on", "ws-new", "g-new"]);
+    }
+
+    #[test]
+    fn a_disallowed_row_is_drawn_faded_and_an_allowed_one_is_not() {
+        let state = state_with(data());
+        let terminal = terminal(&state, 120, 36);
+        let buffer = terminal.backend().buffer();
+        let faded = Theme::fallback(true).faded.add_modifier;
+        assert!(!faded.is_empty());
+        let cell_of = |text: &str| {
+            (0..buffer.area.height)
+                .find_map(|y| {
+                    let row: String = (0..buffer.area.width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect();
+                    let byte = row.find(text)?;
+                    Some((u16::try_from(row[..byte].chars().count()).unwrap(), y))
+                })
+                .unwrap_or_else(|| panic!("'{text}' is not drawn"))
+        };
+        for text in ["release-notes", NOT_ENABLED] {
+            assert!(buffer[cell_of(text)].modifier.contains(faded), "{text}");
+        }
+        for text in ["git-workflow", "Branches, commits and PRs"] {
+            assert!(!buffer[cell_of(text)].modifier.contains(faded), "{text}");
+        }
     }
 
     #[test]
