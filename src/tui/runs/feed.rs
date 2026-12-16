@@ -267,16 +267,23 @@ async fn poll(
 }
 
 /// Sends each event that may file a notice, and returns false once the UI's
-/// inbox is closed. A queued run counts only when this process submitted it.
+/// inbox is closed. A queued run counts only when it first appears and this
+/// process submitted it.
 async fn send_run_notices(
     backend: &Arc<dyn RunsBackend>,
     ui: &UnboundedSender<UiMsg>,
     events: Vec<RunEvent>,
 ) -> bool {
-    for RunEvent { hook, run, .. } in events {
+    for RunEvent {
+        hook,
+        run,
+        previous,
+        ..
+    } in events
+    {
         let notifies = match hook {
             HookEvent::RunCompleted | HookEvent::RunFailed | HookEvent::RunInterrupted => true,
-            HookEvent::RunQueued => {
+            HookEvent::RunQueued if previous.is_none() => {
                 let call = Arc::clone(backend);
                 let id = run.id;
                 let submitter = on_work_thread(move || call.submitter_pid(id)).await;
@@ -430,5 +437,23 @@ mod tests {
         .await;
 
         assert_eq!(notices, [(2, HookEvent::RunCompleted)]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_run_queued_again_after_a_stash_files_no_second_queued_notice() {
+        let submitters = HashMap::from([(RunId(1), std::process::id())]);
+
+        let notices = notices_over(
+            vec![
+                Ok(snapshot(Vec::new())),
+                Ok(snapshot(vec![record(1, "default", RunStatus::Queued)])),
+                Ok(snapshot(vec![record(1, "default", RunStatus::Stashed)])),
+                Ok(snapshot(vec![record(1, "default", RunStatus::Queued)])),
+            ],
+            submitters,
+        )
+        .await;
+
+        assert_eq!(notices, [(1, HookEvent::RunQueued)]);
     }
 }
