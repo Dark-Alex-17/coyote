@@ -452,6 +452,7 @@ impl Popup {
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
         match self {
             Popup::Mcp(state) => state.on_context(cx),
+            Popup::Skills(state) => state.on_context(cx),
             Popup::Vault(state) => state.on_context(cx),
             Popup::Clients(state) => state.on_context(cx),
             _ => {}
