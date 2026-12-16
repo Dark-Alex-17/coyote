@@ -133,7 +133,10 @@ fn list_row(tool: &ToolRow) -> ListItem {
 
 fn subtitle(tool: &ToolRow) -> String {
     let source = match &tool.source {
-        ToolSource::Alias(tools) => return format!("Alias of {}", tools.join(", ")),
+        ToolSource::Alias(tools) => {
+            let names: Vec<String> = tools.iter().map(|name| format!("'{name}'")).collect();
+            return format!("Alias of {}", names.join(", "));
+        }
         ToolSource::BuiltIn => "Built-in".to_string(),
         ToolSource::Mcp(server) => format!("MCP server '{server}'"),
     };
@@ -225,7 +228,7 @@ impl State {
             let group = match &tool.source {
                 ToolSource::Alias(_) => "Aliases".to_string(),
                 ToolSource::BuiltIn => "Built-in".to_string(),
-                ToolSource::Mcp(server) => format!("MCP · {server}"),
+                ToolSource::Mcp(server) => format!("MCP · '{server}'"),
             };
             if heading.as_ref() != Some(&group) {
                 items.push(ListItem::Group(group.clone()));
@@ -267,7 +270,7 @@ impl State {
         }
         match key {
             PopupKey::Space if !self.detail_focused => self.toggle(),
-            PopupKey::Act('c') => self
+            PopupKey::Act('c') if !self.detail_focused => self
                 .toggle_action()
                 .and_then(|action| action.command)
                 .map_or(PopupOutcome::None, PopupOutcome::ToComposer),
@@ -627,7 +630,7 @@ mod tests {
         let ctx = ctx();
         for (width, height) in [(120, 36), (80, 24)] {
             let mut state = loaded(&ctx);
-            select(&mut state, "fs_read", width);
+            select(&mut state, "execute_command", width);
             insta::assert_snapshot!(
                 format!("tools_{width}x{height}"),
                 text(&draw(&state, width, height))
@@ -724,6 +727,34 @@ mod tests {
         ));
         let screen = text(&draw(&state, 120, 36));
         assert!(screen.contains(&format!("toggle: {MCP_TOOL}")), "{screen}");
+    }
+
+    #[test]
+    fn the_focused_detail_ignores_the_copy_key() {
+        let mut state = loaded(&ctx());
+        select(&mut state, "execute_command", 120);
+        press(&mut state, PopupKey::Enter, 120);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c'), 120),
+            PopupOutcome::None
+        ));
+        press(&mut state, PopupKey::Left, 120);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c'), 120),
+            PopupOutcome::ToComposer(line) if line == ".tool disable execute_command"
+        ));
+    }
+
+    #[test]
+    fn the_server_and_the_alias_tools_are_quoted() {
+        let mut state = loaded(&ctx());
+        select(&mut state, "fs", 120);
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains("MCP · 'filesystem'"), "{screen}");
+        assert!(
+            screen.contains("Alias of 'fs_read', 'fs_write', 'fs_ls'"),
+            "{screen}"
+        );
     }
 
     #[test]
