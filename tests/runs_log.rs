@@ -361,3 +361,190 @@ fn wait_on_a_group_waits_for_each_of_its_unfinished_runs() {
     assert!(lines[0].starts_with(&format!("run {first} ended: success after ")));
     assert!(lines[1].starts_with(&format!("run {second} ended: success after ")));
 }
+
+// Usage-probe delta: edge cases from the spec not covered above.
+
+#[test]
+fn the_log_of_an_unfinished_run_has_a_header_and_no_footer() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let gate = sandbox.config_dir().join("gate");
+    let child = gated_child(sandbox, "gated.sh", &gate);
+    let id = submit(sandbox, &child);
+    wait_for_running(sandbox, 1);
+    let deadline = Instant::now() + RUN_DEADLINE;
+    let output = loop {
+        let output = coyote(sandbox, &["--run-log", &id.to_string()]);
+        if text(&output.stdout).lines().count() >= 2 || Instant::now() >= deadline {
+            break output;
+        }
+        thread::sleep(POLL);
+    };
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "{stdout}");
+    assert_header(lines[0], id);
+    assert_eq!(unstamped(lines[1]), "first");
+    assert!(!stdout.contains(" ended: "), "{stdout}");
+    fs::write(&gate, "").unwrap();
+    let waited = coyote(sandbox, &["--run-wait", &id.to_string()]);
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+}
+
+#[test]
+fn lines_beyond_the_log_length_prints_the_whole_log() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let child = child_script(sandbox, "two.sh", "printf 'one\\ntwo\\n'");
+    let id = submit(sandbox, &child);
+    let waited = coyote(sandbox, &["--run-wait", &id.to_string()]);
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+
+    let output = coyote(
+        sandbox,
+        &["--run-log", &id.to_string(), "--run-lines", "50"],
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    assert_header(lines[0], id);
+    assert_eq!(unstamped(lines[1]), "one");
+    assert_eq!(unstamped(lines[2]), "two");
+    assert_success_footer(lines[3], id);
+}
+
+#[test]
+fn following_a_finished_run_prints_its_log_and_footer_and_exits_0() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let child = child_script(sandbox, "done.sh", "echo done");
+    let id = submit(sandbox, &child);
+    let waited = coyote(sandbox, &["--run-wait", &id.to_string()]);
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+
+    let output = coyote(sandbox, &["--run-follow", &id.to_string()]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert_header(lines[0], id);
+    assert_eq!(unstamped(lines[1]), "done");
+    assert_success_footer(lines[2], id);
+}
+
+#[test]
+fn following_a_failed_run_prints_a_failed_footer() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let child = child_script(sandbox, "fail.sh", "echo boom\nexit 3");
+    let id = submit(sandbox, &child);
+    let _ = coyote(sandbox, &["--run-wait", &id.to_string()]);
+
+    let output = coyote(sandbox, &["--run-follow", &id.to_string()]);
+
+    let stdout = text(&output.stdout);
+    let last = stdout.lines().last().unwrap_or_default();
+    assert!(
+        last.starts_with(&format!("── run {id} ended: failed (3) after ")) && last.ends_with(" ──"), // debris-exempt
+        "{}",
+        describe(&output)
+    );
+}
+
+#[test]
+fn following_or_waiting_on_an_unknown_run_fails_on_stderr() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    default_group(sandbox);
+
+    for args in [&["--run-follow", "99"][..], &["--run-wait", "99"][..]] {
+        let output = coyote(sandbox, args);
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{args:?}\n{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains("no run 99"),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+    }
+}
+
+#[test]
+fn waiting_on_an_already_finished_run_returns_its_outcome_at_once() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let failing = child_script(sandbox, "fail.sh", "exit 3");
+    let id = submit(sandbox, &failing).to_string();
+    let _ = coyote(sandbox, &["--run-wait", &id]);
+
+    let again = coyote(sandbox, &["--run-wait", &id]);
+
+    assert_eq!(again.status.code(), Some(1), "{}", describe(&again));
+    assert!(
+        text(&again.stderr).starts_with(&format!("error: run {id} ended: failed (3) after ")),
+        "{}",
+        describe(&again)
+    );
+}
+
+#[test]
+fn wait_on_a_group_exits_1_when_one_of_its_runs_fails() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let gate = sandbox.config_dir().join("gate");
+    let ok = gated_child(sandbox, "gated.sh", &gate);
+    let failing = child_script(
+        sandbox,
+        "gated_fail.sh",
+        &format!(
+            "while [ ! -e '{}' ]; do sleep 0.05; done\nexit 3",
+            gate.display()
+        ),
+    );
+    submit(sandbox, &ok);
+    submit(sandbox, &failing);
+    wait_for_running(sandbox, 1);
+
+    let mut wait = Spawned::start(sandbox, &["--run-wait", "--run-group", "default"]);
+    fs::write(&gate, "").unwrap();
+
+    assert_eq!(wait.wait().code(), Some(1));
+}
+
+#[test]
+fn wait_on_a_group_with_nothing_unfinished_exits_0_at_once() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let ok = child_script(sandbox, "ok.sh", "exit 0");
+    let id = submit(sandbox, &ok).to_string();
+    let waited = coyote(sandbox, &["--run-wait", &id]);
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+
+    let started = Instant::now();
+    let output = coyote(sandbox, &["--run-wait", "--run-group", "default"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(started.elapsed() < Duration::from_secs(30));
+}
+
+#[test]
+fn wait_with_neither_ids_nor_a_group_is_a_usage_error_not_a_hang() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    default_group(sandbox);
+    let mut wait = Spawned::start(sandbox, &["--run-wait"]);
+
+    let status = wait.wait();
+
+    assert_ne!(status.code(), Some(0), "an empty --run-wait succeeded");
+}
