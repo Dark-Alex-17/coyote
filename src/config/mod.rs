@@ -526,6 +526,19 @@ impl Default for Config {
 #[serde(default)]
 pub struct RunsConfig {
     pub env: RunsEnvConfig,
+    pub notifications: RunNotifications,
+}
+
+/// Which background runs file a notice in the full-screen UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunNotifications {
+    /// Finished, failed and killed runs, and runs this UI queued.
+    #[default]
+    All,
+    /// Failed and killed runs only.
+    Failures,
+    Off,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -2244,6 +2257,35 @@ clients:
         );
         let kept = Config::load_from_str("runs:\n  env:\n    exclude: []\n").unwrap();
         assert!(kept.runs.env.exclude.is_empty());
+    }
+
+    #[test]
+    fn runs_notifications_default_to_all_and_read_each_value() {
+        assert_eq!(RunNotifications::default(), RunNotifications::All);
+        assert_eq!(
+            Config::load_from_str("{}").unwrap().runs.notifications,
+            RunNotifications::All
+        );
+        for (value, wanted) in [
+            ("all", RunNotifications::All),
+            ("failures", RunNotifications::Failures),
+            ("off", RunNotifications::Off),
+        ] {
+            let cfg = Config::load_from_str(&format!("runs:\n  notifications: {value}\n")).unwrap();
+            assert_eq!(cfg.runs.notifications, wanted, "{value}");
+        }
+        assert!(Config::load_from_str("runs:\n  notifications: some\n").is_err());
+    }
+
+    #[test]
+    fn config_template_and_example_document_runs_notifications() {
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        for text in [CONFIG_TEMPLATE, example.as_str()] {
+            assert!(
+                text.contains("\n  notifications: all # "),
+                "runs.notifications is not documented"
+            );
+        }
     }
 
     #[test]

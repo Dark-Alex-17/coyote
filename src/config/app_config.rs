@@ -3,7 +3,7 @@ use crate::hooks::HooksMap;
 use crate::render::{MarkdownRender, RenderOptions};
 use crate::utils::{IS_STDOUT_TERMINAL, NO_COLOR, decode_bin, drain_stale_tty_input, get_env_name};
 
-use super::{CommandPrefix, MeshConfig, RoundChains, UiMode, paths};
+use super::{CommandPrefix, MeshConfig, RoundChains, RunsConfig, UiMode, paths};
 use anyhow::{Context, Result, anyhow, bail};
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
@@ -61,6 +61,9 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub mesh: MeshConfig,
+
+    #[serde(default)]
+    pub runs: RunsConfig,
 
     pub auto_continue: bool,
     pub max_auto_continues: usize,
@@ -185,6 +188,8 @@ impl Default for AppConfig {
             hooks: Default::default(),
 
             mesh: Default::default(),
+
+            runs: Default::default(),
 
             auto_continue: false,
             max_auto_continues: 10,
@@ -311,6 +316,8 @@ impl AppConfig {
             hooks: config.hooks,
 
             mesh: config.mesh,
+
+            runs: config.runs,
 
             auto_continue: config.auto_continue,
             max_auto_continues: config.max_auto_continues,
@@ -870,7 +877,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, UiKind};
+    use crate::config::{Config, RunNotifications, UiKind};
 
     fn cached_editor() -> Option<String> {
         super::super::EDITOR.get().cloned().flatten()
@@ -1295,6 +1302,23 @@ mod tests {
         let app = AppConfig::from_config(cfg).unwrap();
 
         assert_eq!(app.command_prefix, CommandPrefix::Slash);
+    }
+
+    #[test]
+    fn from_config_copies_runs() {
+        let cfg = Config {
+            model_id: "test-model".to_string(),
+            runs: RunsConfig {
+                notifications: RunNotifications::Failures,
+                ..RunsConfig::default()
+            },
+            clients: vec![ClientConfig::default()],
+            ..Config::default()
+        };
+
+        let app = AppConfig::from_config(cfg).unwrap();
+
+        assert_eq!(app.runs.notifications, RunNotifications::Failures);
     }
 
     #[test]

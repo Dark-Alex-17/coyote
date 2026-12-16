@@ -32,6 +32,10 @@ pub enum NoticeSource {
     Job,
     #[serde(rename = "job_failed")]
     JobFailed,
+    Run,
+    /// A background run that failed or was killed.
+    #[serde(rename = "run_failed")]
+    RunFailed,
     /// A kind written by a newer version; drawn as a mesh notice. The kind
     /// it had is not kept, so saving the session writes it back as `unknown`.
     #[serde(other)]
@@ -51,6 +55,8 @@ impl NoticeSource {
             NoticeSource::Escalation => "Envoy needs you",
             NoticeSource::Job => "Job finished",
             NoticeSource::JobFailed => "Job failed",
+            NoticeSource::Run => "Run",
+            NoticeSource::RunFailed => "Run failed",
         }
     }
 
@@ -64,8 +70,8 @@ impl NoticeSource {
             NoticeSource::Relay => "⇄",
             NoticeSource::Mesh | NoticeSource::Unknown => "◆",
             NoticeSource::Escalation => "?",
-            NoticeSource::Job => "✓",
-            NoticeSource::JobFailed => "✗",
+            NoticeSource::Job | NoticeSource::Run => "✓",
+            NoticeSource::JobFailed | NoticeSource::RunFailed => "✗",
         }
     }
 
@@ -80,6 +86,8 @@ impl NoticeSource {
             | NoticeSource::Mesh
             | NoticeSource::Job
             | NoticeSource::JobFailed
+            | NoticeSource::Run
+            | NoticeSource::RunFailed
             | NoticeSource::Unknown => false,
         }
     }
@@ -176,6 +184,11 @@ impl Notice {
     pub fn with_next_step(mut self, next_step: Option<String>) -> Self {
         self.next_step = next_step;
         self.cleaned()
+    }
+
+    pub fn with_read(mut self, read: bool) -> Self {
+        self.read = read;
+        self
     }
 
     pub fn id(&self) -> &str {
@@ -585,6 +598,8 @@ mod tests {
             Escalation,
             Job,
             JobFailed,
+            Run,
+            RunFailed,
         ] {
             let wanted = matches!(source, Escalation | Knock | Access);
             assert_eq!(notice(source, 0).needs_you, wanted, "{source:?}");
@@ -605,6 +620,8 @@ mod tests {
             (Escalation, "Envoy needs you"),
             (Job, "Job finished"),
             (JobFailed, "Job failed"),
+            (Run, "Run"),
+            (RunFailed, "Run failed"),
         ];
         for (source, label) in labels {
             assert_eq!(source.label(), label);
@@ -690,6 +707,37 @@ mod tests {
         let reloaded: NoticeStore = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reloaded.newest_first()[0].source, NoticeSource::JobFailed);
         assert_eq!(NoticeSource::JobFailed.glyph(), "✗");
+    }
+
+    #[test]
+    fn run_notices_save_under_kinds_of_their_own() {
+        let saved = r#"- id: n1
+  source: run
+  who: run 3
+  summary: Run 3 queued
+  needs_you: false
+  read: true
+  received: 1700000000
+- id: n2
+  source: run_failed
+  who: run 4
+  summary: Run 4 failed
+  needs_you: false
+  read: false
+  received: 1700000100
+"#;
+        let store: NoticeStore = serde_yaml::from_str(saved).unwrap();
+        let notices = store.newest_first();
+        assert_eq!(notices[0].source, NoticeSource::RunFailed);
+        assert_eq!(notices[1].source, NoticeSource::Run);
+        assert_eq!(store.unread(), 1);
+        assert_eq!(serde_yaml::to_string(&store).unwrap(), saved);
+    }
+
+    #[test]
+    fn a_notice_can_be_filed_already_read() {
+        assert!(notice(NoticeSource::Run, 0).with_read(true).read);
+        assert!(!notice(NoticeSource::Run, 0).with_read(false).read);
     }
 
     #[test]

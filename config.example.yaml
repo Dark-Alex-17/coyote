@@ -313,6 +313,7 @@ child_sessions: null             # null = enabled; false = never persist child s
 runs:
   env:
     exclude: ['*_TOKEN', '*_SECRET', '*_KEY', '*_API_KEY', '*PASSWORD*', '*_CREDENTIALS'] # The default; [] keeps every variable
+  notifications: all # Full-screen UI notices: all, failures (failed or killed runs only) or off
 
 # ---- Workspace Instructions ----
 # Human-curated project instructions injected read-only into the system prompt, in full.
