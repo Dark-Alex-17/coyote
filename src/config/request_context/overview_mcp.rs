@@ -92,8 +92,9 @@ fn transport_label(transport: &McpTransportType) -> &'static str {
 }
 
 /// The `mcpServers` entries of the user's and the workspace's mcp.json as
-/// written, before vault secrets are put in; a workspace entry wins, as it
-/// does when the servers load. A file that cannot be read adds nothing.
+/// written, before vault secrets are put in. A workspace entry replaces a
+/// user entry of the same name even when the loader would reject it and
+/// keep the user one. A file that cannot be read adds nothing.
 fn written_servers(no_workspace_mcp: bool) -> Map<String, Value> {
     let workspace = (!no_workspace_mcp)
         .then(paths::workspace_mcp_config_file)

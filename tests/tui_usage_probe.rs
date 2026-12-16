@@ -3747,7 +3747,7 @@ mod mcp_popup_bare_command {
     //! vault secret is missing shows the refusal in the pane with a `v`
     //! action that opens the vault, `c` puts the row's command in the
     //! composer, and `n` opens the add form over the list. The config
-    //! pins `command_prefix: slash`, the spelling the spec uses.
+    //! pins `command_prefix: slash` so the bare command is `/mcp`.
     use std::fs;
 
     use super::common::pty::Pty;
@@ -3764,8 +3764,6 @@ mod mcp_popup_bare_command {
     fn boot(scenario: &str, blocked: &[&str]) -> (Pty, TempDirGuard) {
         let dir = fresh_config_dir(scenario);
         let guard = TempDirGuard(dir.clone());
-        // The spec spells the bare command `/mcp`, so the probe uses the
-        // slash prefix.
         write_dry_run_config_with(&dir, "command_prefix: slash\n");
         let mut servers = vec![
             "\"alpha-srv\": {\"type\": \"stdio\", \"command\": \"echo\", \"args\": [\"hi\"]}"
