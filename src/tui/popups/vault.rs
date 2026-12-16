@@ -113,8 +113,8 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The screen width as of the last key, which decides whether a run
-    /// result needs the folded detail opened to show.
+    /// The screen width as of the last context, which decides whether a
+    /// run result needs the folded detail opened to show.
     width: u16,
     banner: Option<Banner>,
     /// The highlighted secret's value, once `r` brought it; moving the
@@ -122,7 +122,8 @@ pub(crate) struct State {
     revealed: Option<(String, Revealed)>,
     /// The secret `r` asked for, until its value arrives.
     revealing: Option<String>,
-    /// Why the actions that run on the context cannot, as of the last key.
+    /// Why the actions that run on the context cannot, as of the last
+    /// context the pop-up was told of.
     blocked: Option<&'static str>,
 }
 
@@ -261,8 +262,7 @@ impl State {
     }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
-        self.blocked = stay_blocked(cx);
-        self.width = cx.width;
+        self.on_context(cx);
         match self.mode {
             Mode::List => self.list_key(key, cx.width),
             Mode::Form(_) => self.form_key(key),
@@ -270,13 +270,15 @@ impl State {
         }
     }
 
+    pub(crate) fn on_context(&mut self, cx: &PopupCx) {
+        self.blocked = stay_blocked(cx);
+        self.width = cx.width;
+    }
+
     /// The vault's own success line starts with the check mark the
     /// banner draws, so the banner leaves it out. The banner sits in the
-    /// detail pane, so a folded screen opens it in the list's place. A
-    /// result means the run is over, so the actions are no longer blocked
-    /// by it; a turn still running is seen again on the next key.
+    /// detail pane, so a folded screen opens it in the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
-        self.blocked = None;
         self.banner = result_banner(&result).map(|mut banner| {
             if banner.kind == BannerKind::Ok
                 && let Some(first) = banner.paragraphs.first_mut()
@@ -507,13 +509,26 @@ impl State {
         PopupOutcome::Run(save_job(name, value, replace))
     }
 
+    /// Closes the dialog and runs the delete, unless the context is busy,
+    /// which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(DELETE)) => PopupOutcome::Run(delete_job(name.clone())),
+            Some(DialogAnswer::Chose(DELETE)) => match self.blocked {
+                Some(reason) => {
+                    self.mode = Mode::List;
+                    self.on_result(RunResult {
+                        output: String::new(),
+                        error: Some(reason.to_string()),
+                        cancelled: false,
+                    });
+                    return PopupOutcome::None;
+                }
+                None => PopupOutcome::Run(delete_job(name.clone())),
+            },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
         self.mode = Mode::List;
@@ -784,7 +799,7 @@ mod tests {
     use super::*;
     use crate::config::{AppState, WorkingMode};
     use crate::testing::{TempLocalVault, TestConfigDirGuard};
-    use crate::tui::popups::run::{ANOTHER_RUN, TypedJob};
+    use crate::tui::popups::run::{ANOTHER_RUN, TypedJob, WAIT_FOR_REPLY};
     use crate::vault::Vault;
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
@@ -1074,14 +1089,14 @@ mod tests {
     }
 
     #[test]
-    fn a_run_result_lifts_the_block_its_run_set() {
+    fn the_end_of_a_run_lifts_the_block_it_set() {
         let mut state = state(&SECRETS);
         press(&mut state, PopupKey::Down);
         let running = PopupCx {
             run_in_flight: true,
             ..cx(120)
         };
-        state.on_key(PopupKey::Act('u'), &running);
+        state.on_context(&running);
         let blocked = draw(&state, 120, 36);
         assert!(blocked.contains(ANOTHER_RUN), "{blocked}");
 
@@ -1090,8 +1105,34 @@ mod tests {
             error: None,
             cancelled: false,
         });
+        state.on_context(&cx(120));
         let after = draw(&state, 120, 36);
         assert!(!after.contains(ANOTHER_RUN), "{after}");
+    }
+
+    #[test]
+    fn delete_confirmed_on_a_busy_context_runs_nothing_and_says_why() {
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('D'));
+        press(&mut state, PopupKey::Down);
+        let busy = PopupCx {
+            turn_running: true,
+            ..cx(120)
+        };
+        state.on_context(&busy);
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &busy),
+            PopupOutcome::None
+        ));
+        assert_eq!(state.pane(), PopupPane::List);
+        assert_eq!(
+            state.banner,
+            Some(Banner {
+                kind: BannerKind::Error,
+                paragraphs: vec![WAIT_FOR_REPLY.to_string()],
+            })
+        );
     }
 
     #[test]

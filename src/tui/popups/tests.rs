@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{AppConfig, AppState, WorkingMode};
 use crate::events::Origin;
+use crate::mcp::McpServersConfig;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::tui::cells::Cell;
 use crate::tui::control::{ControlRequest, TurnOutcome, catch_popup_load, spawn_control_request};
@@ -13,6 +14,7 @@ use kit::{Action, ActionList, ActionListView, BannerKind, DetailPane, DetailView
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use run::{ANOTHER_RUN, PopupJob, RunId, WAIT_FOR_REPLY, result_banner, stay_blocked};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
@@ -932,6 +934,99 @@ fn an_idle_popup_leaves_stay_actions_enabled() {
             .and_then(|action| action.command.as_deref()),
         Some(".info")
     );
+}
+
+/// An app whose MCP pop-up loads one server, left out for a missing
+/// secret, so its row has a Stay action.
+fn app_with_mcp_server() -> App {
+    let mut app = app();
+    let blocked = BTreeMap::from([("sqlite".to_string(), vec!["SQLITE_DB_PATH".to_string()])]);
+    app.control = Some(Arc::new(RequestContext::new(
+        Arc::new(AppState {
+            mcp_config: Some(McpServersConfig {
+                blocked,
+                ..McpServersConfig::default()
+            }),
+            ..AppState::test_default()
+        }),
+        WorkingMode::Repl,
+    )));
+    app
+}
+
+/// Opens pop-up `id` and hands it data with a Stay action as the loop
+/// would, then draws it once so it knows the screen's width.
+fn open_with_stay_action(app: &mut App, id: PopupId) {
+    app.open_popup(id, None);
+    let mut requests = app.take_control_requests();
+    let msg = match id {
+        PopupId::Vault => UiMsg::PopupLoaded {
+            id,
+            generation: 1,
+            result: Ok(PopupData::Vault(vault::Data::default())),
+        },
+        _ => run_request(app, requests.remove(0)),
+    };
+    app.handle_msg(msg);
+    screen(app, 120, 36);
+}
+
+/// The Stay action `label` shows on the pop-up's screen, disabled with
+/// `reason` when there is one.
+fn assert_stay_shown(app: &mut App, label: &str, reason: Option<&str>) {
+    let rows = screen(app, 120, 36).join("\n");
+    let shown = match reason {
+        Some(reason) => format!("{label}: {reason}"),
+        None => format!("{label} (."),
+    };
+    assert!(rows.contains(&shown), "{rows}");
+    for blocked in [WAIT_FOR_REPLY, ANOTHER_RUN] {
+        assert_eq!(rows.contains(blocked), reason == Some(blocked), "{rows}");
+    }
+}
+
+const STAY_LABELS: [(PopupId, &str); 2] =
+    [(PopupId::Mcp, "enable"), (PopupId::Vault, "add a secret")];
+
+/// A pop-up open when a reply starts shows its Stay actions disabled with
+/// no key pressed, and enabled again once the reply ends.
+#[test]
+fn stay_actions_follow_a_turn_without_a_key() {
+    for (id, label) in STAY_LABELS {
+        let mut app = app_with_mcp_server();
+        open_with_stay_action(&mut app, id);
+        assert_stay_shown(&mut app, label, None);
+        app.begin_turn("explain", false);
+        assert_stay_shown(&mut app, label, Some(WAIT_FOR_REPLY));
+        app.end_turn(false, &TurnOutcome::default());
+        assert_stay_shown(&mut app, label, None);
+    }
+}
+
+/// A pop-up opened while a reply runs shows its Stay actions disabled
+/// before any key.
+#[test]
+fn a_popup_opened_during_a_turn_shows_its_stay_actions_disabled() {
+    for (id, label) in STAY_LABELS {
+        let mut app = app_with_mcp_server();
+        app.begin_turn("explain", false);
+        open_with_stay_action(&mut app, id);
+        assert_stay_shown(&mut app, label, Some(WAIT_FOR_REPLY));
+    }
+}
+
+/// A pop-up's Stay actions are disabled while its action runs and
+/// enabled again once the action reports, with no key pressed.
+#[test]
+fn stay_actions_follow_a_popup_run_without_a_key() {
+    for (id, label) in STAY_LABELS {
+        let mut app = app_with_mcp_server();
+        open_with_stay_action(&mut app, id);
+        let run = start_run(&mut app, ".info");
+        assert_stay_shown(&mut app, label, Some(ANOTHER_RUN));
+        app.end_popup_run(run, &TurnOutcome::default());
+        assert_stay_shown(&mut app, label, None);
+    }
 }
 
 /// With the pop-up that ran it closed, an action's output and error land
