@@ -66,6 +66,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".list tools", Timing::Now),
     (".list mcp-servers", Timing::Now),
     (".list bundles", Timing::Now),
+    (".list runs", Timing::Now),
     (".sources rag", Timing::Now),
     (".skill loaded", Timing::Now),
     (".set", Timing::Deferred),
