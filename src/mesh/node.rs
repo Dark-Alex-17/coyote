@@ -1961,7 +1961,7 @@ impl MeshRuntime {
             Box::pin(async move {
                 let wanted = runtime.return_home_wanted();
                 for lan in gained {
-                    debug!("Mesh LAN {lan} reaches hosts again");
+                    debug!("Mesh LAN interface {lan} reaches hosts again");
                     match lan {
                         LanId::RnsdAuto => {
                             routes
@@ -2127,7 +2127,7 @@ impl MeshRuntime {
         let known = knows_peers(self.listed_peers().iter().map(|peer| peer.last_seen), now);
         let note = lan_silent_note(known, relay_online, has_lan);
         debug!(
-            "Mesh silent-LAN note for {asked}: knows_peers {known}, relay_online {relay_online}, has_lan {has_lan}; rnsd {}{}; {}",
+            "Mesh silent-LAN note for {asked}: knows_peers {known}, on_relay {relay_online}, has_lan {has_lan}; rnsd {}{}; {}",
             match reading {
                 None => "not attached".to_string(),
                 Some(None) => "never reached (read as no relay and a LAN)".to_string(),

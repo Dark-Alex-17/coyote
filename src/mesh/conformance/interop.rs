@@ -751,7 +751,7 @@ fn unix_nanos() -> u128 {
 }
 
 /// A `discovery_port` and `data_port` for an rnsd AutoInterface of this run's own: the
-/// host's own rnsd or `lan` interface holds the defaults. AutoInterface also binds the
+/// host's own rnsd may already hold the defaults. AutoInterface also binds the
 /// port after `discovery_port` for unicast discovery, so that one is held free too, and
 /// all three are bound before any is released.
 fn auto_interface_ports() -> (u16, u16) {
