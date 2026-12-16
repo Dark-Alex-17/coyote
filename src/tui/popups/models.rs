@@ -27,15 +27,22 @@ const HINTS: [&str; 2] = [
     "↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close", // debris-exempt: the arrows are the keys
     "↑↓ move  Enter use  ? keys  Esc close", // debris-exempt: the arrows are the keys
 ];
+/// The narrowest list that keeps the prices and reasoning levels; a
+/// narrower one gives their room to the model ids.
+const FULL_LIST_COLUMNS: u16 = 100;
 const COLUMNS: [Column; 8] = [
     Column::fixed("", 1),
     Column::flex("Model"),
     Column::fixed("Context", 8).right_aligned(),
     Column::fixed("Output", 7).right_aligned(),
-    Column::fixed("$/M in", 7).right_aligned(),
-    Column::fixed("$/M out", 7).right_aligned(),
+    Column::fixed("$/M in", 7)
+        .right_aligned()
+        .hidden_below(FULL_LIST_COLUMNS),
+    Column::fixed("$/M out", 7)
+        .right_aligned()
+        .hidden_below(FULL_LIST_COLUMNS),
     Column::fixed("Can", 6),
-    Column::fixed("Reasoning", 16),
+    Column::fixed("Reasoning", 16).hidden_below(FULL_LIST_COLUMNS),
 ];
 const CURRENT_MARK: &str = "●";
 const UNKNOWN: &str = "-";
@@ -549,8 +556,8 @@ mod tests {
 
     /// Every row's `Can` and `Reasoning` cells start at the columns of
     /// their labels, whatever the width of the glyphs before them. The
-    /// rows are read top to bottom, in the fixture's order, as the ids
-    /// may be cut short at the narrow width.
+    /// rows are read top to bottom, in the fixture's order. The narrow
+    /// width hides `Reasoning`, so only `Can` is checked there.
     #[test]
     fn the_capability_and_reasoning_columns_line_up() {
         let mut app = app();
@@ -566,7 +573,10 @@ mod tests {
             let header_at = rows.iter().position(|row| row.contains(" Can ")).unwrap();
             let header = &rows[header_at];
             let can = column_of(header, " Can ") + 1;
-            let reasoning = column_of(header, "Reasoning");
+            let reasoning = header
+                .contains("Reasoning")
+                .then(|| column_of(header, "Reasoning"));
+            assert_eq!(reasoning.is_some(), width >= 120, "{header}");
             let model_rows = rows[header_at + 1..]
                 .iter()
                 .take_while(|row| !row.contains("current "))
@@ -589,7 +599,9 @@ mod tests {
                     &row[start..]
                 };
                 assert!(cells_from(can).starts_with(&glyphs), "{width}: {row}");
-                assert!(cells_from(reasoning).starts_with(levels), "{width}: {row}");
+                if let Some(reasoning) = reasoning {
+                    assert!(cells_from(reasoning).starts_with(levels), "{width}: {row}");
+                }
                 checked += 1;
             }
             assert!(

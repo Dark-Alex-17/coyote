@@ -4,13 +4,13 @@ expression: "rows.join(\"\\n\")"
 ---
                                                                                 
  ┌ Models ────────────────────────────────────────────────── /model · Alt+O o ┐ 
- │     Model         Context  Output  $/M in $/M out Can    Reasoning         │ 
+ │     Model                                          Context  Output Can     │ 
  │ ── openai ──────────────────────────────────────────────────────────────── │ 
- │ ▸ ● openai:gpt-…       1M     32k    2.00    8.00 👁 ⚒    -                 │ 
- │     openai:gpt-…        -       -       -       -        -                 │ 
+ │ ▸ ● openai:gpt-4.1                                      1M     32k 👁 ⚒     │ 
+ │     openai:gpt-legacy                                    -       -         │ 
  │ ── gemini (needs sign-in) ──────────────────────────────────────────────── │ 
- │     gemini:gemi…       1M     65k    0.30    2.50 👁 ⚒ 🧠  low medium high   │ 
- │     gemini:gemi…       1M      8k    0.10    0.40 👁 ⚒    -                 │ 
+ │     gemini:gemini-2.5-flash                             1M     65k 👁 ⚒ 🧠   │ 
+ │     gemini:gemini-2.0-flash                             1M      8k 👁 ⚒     │ 
  │                                                                            │ 
  │ current openai:gpt-4.1 · applies to session 'parser-fix'                   │ 
  │                                                                            │ 

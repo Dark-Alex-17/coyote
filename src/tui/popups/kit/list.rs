@@ -36,6 +36,8 @@ pub(crate) struct Column {
     label: &'static str,
     width: ColumnWidth,
     right_aligned: bool,
+    /// The narrowest list that still shows the column.
+    min_list_width: u16,
 }
 
 impl Column {
@@ -44,6 +46,7 @@ impl Column {
             label,
             width: ColumnWidth::Fixed(width),
             right_aligned: false,
+            min_list_width: 0,
         }
     }
 
@@ -52,12 +55,22 @@ impl Column {
             label,
             width: ColumnWidth::Flex,
             right_aligned: false,
+            min_list_width: 0,
         }
     }
 
     pub(crate) const fn right_aligned(self) -> Self {
         Self {
             right_aligned: true,
+            ..self
+        }
+    }
+
+    /// Drops the column, label, cells and width, from a list narrower
+    /// than `list_width` columns.
+    pub(crate) const fn hidden_below(self, list_width: u16) -> Self {
+        Self {
+            min_list_width: list_width,
             ..self
         }
     }
@@ -272,11 +285,14 @@ impl FilterList {
             .collect()
     }
 
-    /// Each column's width in a list `width` columns wide.
-    fn widths(&self, width: u16) -> Vec<u16> {
+    /// Each column's width in a list `width` columns wide, `None` for a
+    /// column hidden at that width.
+    fn widths(&self, width: u16) -> Vec<Option<u16>> {
+        let shown = |column: &Column| width >= column.min_list_width;
         let fixed: u16 = self
             .columns
             .iter()
+            .filter(|column| shown(column))
             .map(|column| match column.width {
                 ColumnWidth::Fixed(width) => width + 1,
                 ColumnWidth::Flex => 0,
@@ -287,9 +303,11 @@ impl FilterList {
             .max(FLEX_MIN_COLUMNS);
         self.columns
             .iter()
-            .map(|column| match column.width {
-                ColumnWidth::Fixed(width) => width,
-                ColumnWidth::Flex => flex,
+            .map(|column| {
+                shown(column).then_some(match column.width {
+                    ColumnWidth::Fixed(width) => width,
+                    ColumnWidth::Flex => flex,
+                })
             })
             .collect()
     }
@@ -401,10 +419,17 @@ fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
     }
 }
 
-fn draw_header(buf: &mut Buffer, area: Rect, columns: &[Column], widths: &[u16], theme: &Theme) {
+fn draw_header(
+    buf: &mut Buffer,
+    area: Rect,
+    columns: &[Column],
+    widths: &[Option<u16>],
+    theme: &Theme,
+) {
     let style = theme.faded.add_modifier(Modifier::BOLD);
     let mut x = area.x + MARK_COLUMNS;
-    for (column, &width) in columns.iter().zip(widths) {
+    for (column, width) in columns.iter().zip(widths) {
+        let Some(width) = *width else { continue };
         draw_cell(
             buf,
             x,
@@ -440,7 +465,7 @@ fn draw_row(
     area: Rect,
     row: &ListRow,
     columns: &[Column],
-    widths: &[u16],
+    widths: &[Option<u16>],
     selected: bool,
     theme: &Theme,
 ) {
@@ -449,7 +474,8 @@ fn draw_row(
         buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.option_highlight);
     }
     let mut x = area.x + MARK_COLUMNS;
-    for ((cell, column), &width) in row.cells.iter().zip(columns).zip(widths) {
+    for ((cell, column), width) in row.cells.iter().zip(columns).zip(widths) {
+        let Some(width) = *width else { continue };
         let style = if row.faded {
             theme.faded.patch(cell.style)
         } else {
@@ -601,6 +627,46 @@ mod tests {
         }
         assert_eq!(buf[(6, 1)].symbol(), "…"); // debris-exempt: the ellipsis marks a cut cell
         assert_eq!(buf[(13, 1)].symbol(), "…"); // debris-exempt: the ellipsis marks a cut cell
+    }
+
+    #[test]
+    fn a_column_hidden_below_a_width_gives_its_room_to_the_flex_column() {
+        let mut list = FilterList::new(vec![
+            Column::flex("Name"),
+            Column::fixed("Size", 4).hidden_below(30),
+            Column::fixed("Note", 4),
+        ]);
+        list.set_items(vec![ListItem::Row(ListRow {
+            key: "alpha".to_string(),
+            cells: ["alpha", "1234", "ok"]
+                .map(|cell| Span::raw(cell.to_string()))
+                .to_vec(),
+            faded: false,
+        })]);
+        let mut shown_at = |width: u16| {
+            let area = Rect::new(0, 0, width, 2);
+            let mut buf = Buffer::empty(area);
+            FilterListView {
+                list: &mut list,
+                theme: &Theme::fallback(true),
+            }
+            .render(area, &mut buf);
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            shown_at(30),
+            [
+                "  Name              Size Note",
+                "▸ alpha             1234 ok",
+            ]
+        );
+        assert_eq!(
+            shown_at(29),
+            ["  Name                  Note", "▸ alpha                 ok"]
+        );
     }
 
     #[test]
