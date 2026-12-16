@@ -9172,12 +9172,32 @@ mod tests {
         async fn restart_b(&mut self) {
             let mut relay_announces = self.relay.announces().await;
             assert!(self.app_b.mesh.stop().await.unwrap());
+            // An announce made within the farewell's whole second reads as made before it
+            // and keeps the mark, so B comes back in a later second.
+            let peers_a = self.a.runtime.peers();
+            wait_until("A to mark B left from its farewell", || {
+                peers_a
+                    .get(&self.to_b)
+                    .is_some_and(|row| row.left_at.is_some())
+            })
+            .await;
+            let left_at = peers_a.get(&self.to_b).and_then(|row| row.left_at).unwrap();
+            let next_second = Duration::from_secs(
+                left_at
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs()
+                    + 1,
+            );
+            let now = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            tokio::time::sleep(next_second.saturating_sub(now)).await;
             self.b.restart_on(self.relay.port).await;
             self.app_b.mesh.install(self.b.runtime.clone()).unwrap();
             TransportRelay::heard_from(&mut relay_announces, &self.to_b).await;
             // B's stop said goodbye to A, which tries nothing over a link to B until it
             // has filed B's next announce.
-            let peers_a = self.a.runtime.peers();
             wait_until("A to file B's announce and lift its farewell", || {
                 peers_a
                     .get(&self.to_b)

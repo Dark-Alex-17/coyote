@@ -2185,6 +2185,17 @@ mod network {
         panic!("{count} knock(s) were never filed");
     }
 
+    /// Sleeps into the next whole wall-clock second. An announce stamp is cut to whole
+    /// seconds, so an announce in the farewell's second reads as made before it and
+    /// keeps the mark.
+    async fn sleep_into_the_next_second() {
+        let into = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        tokio::time::sleep(Duration::from_nanos(u64::from(1_000_000_000 - into))).await;
+    }
+
     /// A card from a session A trusts is kept as that session's and its person's
     /// advertised names; after B revokes A, an hour of the triggers A's background
     /// fetch answers to (B's announces every ten minutes) files nothing at B: no status
@@ -2592,6 +2603,7 @@ mod network {
             ),
             crate::mesh::peers::LeftMark::Marked
         );
+        sleep_into_the_next_second().await;
         b_rt.announce_on_connect().await.unwrap();
         let started = Instant::now();
         while a_rt.who_at(&b_dest).to_string() != "Beatrice / named-session" {
@@ -2603,6 +2615,19 @@ mod network {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert_eq!(status_requests(a_rt), 1);
+        // An announce B made before the mark, forwarded late by the relay, may name B
+        // without lifting it; the fresh one does.
+        while a_rt
+            .peers()
+            .get(&b_dest)
+            .is_some_and(|row| row.left_at.is_some())
+        {
+            assert!(
+                started.elapsed() < Duration::from_secs(10),
+                "B's fresh announce never lifted the mark"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
 
         assert_eq!(
             a_rt.peers().mark_left(
