@@ -850,6 +850,19 @@ clients:
             .join(" ")
     }
 
+    /// Fails unless the hub's bottom border row starts with `first_hint` and
+    /// runs to the corner, so nothing was drawn over it.
+    fn assert_hint_row_whole(screen: &str, first_hint: &str) {
+        let start = format!(" \u{2514} {first_hint}");
+        let hint_row = screen
+            .lines()
+            .map(|row| row.trim_matches('"'))
+            .find(|row| row.starts_with(&start))
+            .unwrap_or_else(|| panic!("no whole hub hint row in\n{screen}"));
+        assert!(hint_row.trim_end().ends_with('\u{2518}'), "{screen}");
+        assert!(!hint_row.contains("Esc keep"), "{screen}");
+    }
+
     #[test]
     fn remove_shows_every_reference_and_leaves_the_hub_frame_whole() {
         let references: Vec<String> = [
@@ -876,15 +889,38 @@ clients:
             let shown = dialog_paragraph(&screen, header);
             assert!(shown.starts_with(&references.join(", ")), "{screen}");
             assert!(screen.contains("Remove 'gemini'"), "{screen}");
-            let hint_row = screen
-                .lines()
-                .map(|row| row.trim_matches('"'))
-                .find(|row| row.contains("Esc close"))
-                .unwrap_or_else(|| panic!("no hub hint row in\n{screen}"));
-            assert!(hint_row.starts_with(" └ ↑↓ move"), "{screen}");
-            assert!(hint_row.trim_end().ends_with('┘'), "{screen}");
-            assert!(!hint_row.contains("Esc keep"), "{screen}");
+            assert_hint_row_whole(&screen, MOVE);
         }
+    }
+
+    #[test]
+    fn no_clients_says_none_are_configured() {
+        let state = state_with(Data {
+            clients: vec![],
+            ..data()
+        });
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains("No clients are configured"), "{wide}");
+        assert_hint_row_whole(&wide, MOVE);
+        let narrow = draw(&state, 80, 24);
+        assert_hint_row_whole(&narrow, MOVE);
+        insta::assert_snapshot!("clients_empty_120x36", wide);
+        insta::assert_snapshot!("clients_empty_80x24", narrow);
+    }
+
+    #[test]
+    fn a_filter_that_matches_nothing_says_no_matches() {
+        let mut state = State::new(OpenOpts {
+            filter: Some("zzz".to_string()),
+        });
+        state.set_data(data());
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains("No matches"), "{wide}");
+        assert_hint_row_whole(&wide, MOVE);
+        let narrow = draw(&state, 80, 24);
+        assert_hint_row_whole(&narrow, MOVE);
+        insta::assert_snapshot!("clients_no_matches_120x36", wide);
+        insta::assert_snapshot!("clients_no_matches_80x24", narrow);
     }
 
     #[test]
@@ -1106,17 +1142,34 @@ clients:
         fs::write(guard.path.join("config.yaml"), CONFIG).unwrap();
         let (mut state, output) = remove_groq_through_the_popup();
         assert!(output.contains(RESTART), "{output}");
+        let output = output.replace(&guard.path.display().to_string(), "~/.config/coyote");
 
         state.on_result(RunResult {
-            output,
+            output: output.clone(),
             error: None,
             cancelled: false,
         });
         let banner = state.banner.as_ref().unwrap();
         assert_eq!(banner.kind, BannerKind::Ok);
         assert!(banner.paragraphs.iter().any(|p| p == RESTART), "{banner:?}");
-        let shown = draw(&state, 120, 36);
-        assert!(shown.contains(RESTART), "{shown}");
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains(RESTART), "{wide}");
+        assert_hint_row_whole(&wide, MOVE);
+        insta::assert_snapshot!("clients_removed_120x36", wide);
+
+        fs::write(guard.path.join("config.yaml"), CONFIG).unwrap();
+        let (mut narrow, _) = remove_groq_through_the_popup();
+        narrow.on_context(&cx(80));
+        narrow.on_result(RunResult {
+            output,
+            error: None,
+            cancelled: false,
+        });
+        assert_eq!(narrow.pane(), PopupPane::Detail);
+        let folded = draw(&narrow, 80, 24);
+        assert!(folded.contains(RESTART), "{folded}");
+        assert_hint_row_whole(&folded, "Esc back");
+        insta::assert_snapshot!("clients_removed_80x24", folded);
     }
 
     /// Sign-in state comes from the token file of each OAuth client; the
