@@ -14928,6 +14928,179 @@ mod tests {
         assert_eq!(peers.get(&a_destination).unwrap().left_at, None);
     }
 
+    /// A trusted row heard from a plain announce emitted and received at `at(2_000)`,
+    /// which teaches a clock offset of nothing, then marked left by a farewell stamped
+    /// `at(LEFT_SECS)`.
+    struct LeftRow {
+        peers: PeerTable,
+        trust: Arc<TrustStore>,
+        hooks: MeshHooks,
+        sink: Arc<RecordingHookSink>,
+        destination: String,
+        identity_hex: String,
+        name_hex: String,
+        app_data: Vec<u8>,
+        _dirs: (TempDir, TempDir),
+    }
+
+    impl LeftRow {
+        const LEFT_SECS: u64 = 2_010;
+
+        fn at(secs: u64) -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs)
+        }
+
+        fn new(tag: &str) -> Self {
+            let origin = OriginName([0x5d_u8; NAME_HASH_LEN]);
+            let identity = TransportIdentity::new_from_rand(OsRng);
+            let identity_hex = identity.address_hash().to_hex_string();
+            let destination =
+                destination_address(&origin.0, identity.address_hash()).to_hex_string();
+            let app_data = AnnounceAppData {
+                version: MESH_PROTOCOL_VERSION,
+                display_name: Some("Ada".to_string()),
+            }
+            .encode()
+            .unwrap();
+            let tmp = TempDir::new(tag);
+            let peers = PeerTable::load(tmp.path.join("peers.json"), Self::at(1_000)).unwrap();
+            let (trust, trust_dir) = TrustList::default()
+                .destination(&destination, &identity_hex)
+                .open(&format!("{tag}-trust"));
+            let hooks = MeshHooks::default();
+            let sink = RecordingHookSink::attach(&hooks);
+            let row = Self {
+                peers,
+                trust,
+                hooks,
+                sink,
+                destination,
+                identity_hex,
+                name_hex: hex_lower(&origin.0),
+                app_data,
+                _dirs: (tmp, trust_dir),
+            };
+            assert_eq!(
+                row.file_stamped(2, false, 2_000, 1, 2_000),
+                Some(PeerChange::Added)
+            );
+            row.sink.drain();
+            assert_eq!(
+                row.peers.mark_left(
+                    &row.destination,
+                    FarewellTime::Stamped(Self::at(Self::LEFT_SECS))
+                ),
+                LeftMark::Marked
+            );
+            row
+        }
+
+        fn file_stamped(
+            &self,
+            hops: u8,
+            path_response: bool,
+            emitted_secs: u64,
+            blob_tag: u8,
+            received_secs: u64,
+        ) -> Option<PeerChange> {
+            let mut filer = AnnounceFiler {
+                peers: &self.peers,
+                trust: &self.trust,
+                hooks: &self.hooks,
+                throttle: DiscoveredThrottle::default(),
+            };
+            filer.file_stamped(
+                AnnouncedDestination::without_key(
+                    self.destination.clone(),
+                    self.identity_hex.clone(),
+                    self.name_hex.clone(),
+                ),
+                &self.app_data,
+                hops,
+                path_response,
+                AnnounceStamp {
+                    emitted: 1_790_000_000 + emitted_secs,
+                    blob: [blob_tag; 10],
+                },
+                Self::at(received_secs),
+            )
+        }
+
+        fn trust_seen(&self) -> SystemTime {
+            self.trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == self.destination)
+                .expect("the trusted record is listed")
+                .last_seen_at
+        }
+    }
+
+    /// A fresh plain announce the instance made no later than its farewell, as a relay
+    /// forwards one on its retransmit delay, arrives after the mark: the route follows it,
+    /// while the mark, `last_seen` and the trust list's sighting stay, nothing fires and
+    /// no presence is recorded.
+    #[test]
+    fn a_plain_announce_made_by_the_farewell_follows_the_route_and_keeps_the_left_mark() {
+        let row = LeftRow::new("node-announce-before-farewell");
+        for (emitted, blob_tag, hops) in [(2_008, 2, 4), (LeftRow::LEFT_SECS, 3, 5)] {
+            assert_eq!(
+                row.file_stamped(hops, false, emitted, blob_tag, 2_011),
+                Some(PeerChange::Refreshed)
+            );
+            let record = row.peers.get(&row.destination).unwrap();
+            assert_eq!(
+                record.left_at,
+                Some(LeftRow::at(LeftRow::LEFT_SECS)),
+                "an announce emitted at {emitted} keeps the mark"
+            );
+            assert_eq!(record.hops, hops, "the route facts follow it");
+            assert_eq!(record.last_seen, LeftRow::at(2_000));
+        }
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+        assert!(row.sink.drain().is_empty(), "nothing fires");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_011))),
+            LeftMark::Marked,
+            "neither announce is presence"
+        );
+    }
+
+    /// A fresh path response made before the farewell, though about now by the learnt
+    /// offset, follows the route and is no presence.
+    #[test]
+    fn a_path_response_made_before_the_farewell_follows_the_route_and_is_no_presence() {
+        let row = LeftRow::new("node-path-response-before-farewell");
+        assert_eq!(
+            row.file_stamped(4, true, 2_008, 2, 2_011),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.hops, 4, "the route facts follow it");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_011))),
+            LeftMark::Marked,
+            "the response is no presence"
+        );
+    }
+
+    #[test]
+    fn an_announce_made_after_the_farewell_lifts_the_left_mark() {
+        let row = LeftRow::new("node-announce-after-farewell");
+        assert_eq!(
+            row.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_011));
+    }
+
     /// An announce the peer sent as a path response says where a known peer is, not that
     /// it is alive: the row's route facts follow it, its `last_seen` and the trust list's
     /// sighting do not, and no discovery fires. A plain announce after it is a sighting
