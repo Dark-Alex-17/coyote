@@ -686,9 +686,9 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
     }
 
-    /// Enter leaves with the `.model` line and `c` puts it in the
-    /// composer; the id goes in as it is, since the `.model` command
-    /// takes the rest of its line unquoted.
+    /// Enter is a Leave with the `.model` line and `c` a ToComposer with
+    /// it; no action runs a `PopupJob`. The id goes in as it is, since
+    /// the `.model` command takes the rest of its line unquoted.
     #[test]
     fn enter_uses_the_model_and_c_puts_its_line_in_the_composer() {
         let mut state = loaded(None);
@@ -706,6 +706,60 @@ mod tests {
         assert!(matches!(
             state.on_key(PopupKey::Act('c'), &CX),
             PopupOutcome::ToComposer(line) if line == ".model local:my \"odd\" model"
+        ));
+    }
+
+    /// Every key, in the list and in the filter, each pressed on a fresh
+    /// pop-up so a key that closes or leaves does not hide the next.
+    #[test]
+    fn no_key_runs_a_popup_job() {
+        let text = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        let keys: Vec<PopupKey> = [
+            PopupKey::Enter,
+            PopupKey::Space,
+            PopupKey::Tab,
+            PopupKey::BackTab,
+            PopupKey::Up,
+            PopupKey::Down,
+            PopupKey::PageUp,
+            PopupKey::PageDown,
+            PopupKey::Left,
+            PopupKey::Right,
+            PopupKey::Filter,
+            PopupKey::Esc,
+            PopupKey::Text(text),
+        ]
+        .into_iter()
+        .chain(('!'..='~').map(PopupKey::Act))
+        .collect();
+        for pane in [PopupPane::List, PopupPane::Filter] {
+            for &key in &keys {
+                let mut state = loaded(None);
+                if pane == PopupPane::Filter {
+                    state.on_key(PopupKey::Filter, &CX);
+                }
+                assert_eq!(state.pane(), pane);
+                assert!(
+                    !matches!(state.on_key(key, &CX), PopupOutcome::Run(_)),
+                    "{key:?} in {pane:?} ran a job"
+                );
+            }
+        }
+    }
+
+    /// A filtered Enter hands the keys back to the list, and the next
+    /// Enter sends the top match's `.model` line.
+    #[test]
+    fn enter_after_a_filter_sends_the_top_match() {
+        let top = shown_keys(&mut loaded(Some("flash"))).remove(0);
+        let mut app = app();
+        open(&mut app);
+        press(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "flash");
+        assert!(press(&mut app, KeyCode::Enter).is_none());
+        assert!(matches!(
+            press(&mut app, KeyCode::Enter),
+            Some(Command::Submit(line, files)) if line == format!(".model {top}") && files.is_empty()
         ));
     }
 
