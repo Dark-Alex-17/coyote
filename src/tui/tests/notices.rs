@@ -1019,30 +1019,30 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .map(|line| line.to_string())
             .unwrap_or_default()
     };
-    let with_notices =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
-    let mut harness = Harness::standalone(80, 24);
-    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+    let with_notices = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Ctrl+X = todo";
+    let mut harness = Harness::standalone(100, 24);
+    assert_eq!(status(&harness, 100), IDLE_STATUS_WITH_HELP);
 
     file(&mut harness, NoticeSource::Job, "job_1", "done");
-    assert_eq!(status(&harness, 80), with_notices);
+    assert_eq!(status(&harness, 100), with_notices);
     assert!(harness.draw().contains(with_notices));
-    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications";
+    let without_todo =
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs";
     assert_eq!(status(&harness, without_todo.len() as u16), without_todo);
     assert_eq!(
         status(&harness, without_todo.len() as u16 - 1),
-        "? = keys  Alt+T = tasks  Alt+S = threads"
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications"
     );
     harness.type_text("draft");
     assert_eq!(
-        status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
+        status(&harness, 100),
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Ctrl+X = todo"
     );
     press_ctrl(&mut harness, 'c');
 
     open_the_list(&mut harness);
     harness.press(KeyCode::Esc);
-    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+    assert_eq!(status(&harness, 100), IDLE_STATUS_WITH_HELP);
     assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
 }
 

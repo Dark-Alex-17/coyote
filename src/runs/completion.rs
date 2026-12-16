@@ -16,7 +16,6 @@ const BUDGET: Duration = Duration::from_millis(300);
 static TUI_SNAPSHOT: RwLock<Option<RunsSnapshot>> = RwLock::new(None);
 
 /// Called by the TUI's runs feed with every snapshot it fetches.
-#[cfg_attr(not(test), expect(dead_code))] // removed once the TUI runs feed uses it
 pub(crate) fn cache_snapshot(snapshot: RunsSnapshot) {
     *TUI_SNAPSHOT.write() = Some(snapshot);
 }

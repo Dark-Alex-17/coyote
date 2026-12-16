@@ -2,14 +2,14 @@
 //! (`coyote --runs-daemon`) schedules them; `engine` is the only code that
 //! talks to it.
 
-mod actions;
+pub(crate) mod actions;
 pub(crate) mod cli;
-mod completion;
+pub(crate) mod completion;
 pub(crate) mod engine;
 pub(crate) mod exec;
-mod format;
-mod log;
-mod model;
+pub(crate) mod format;
+pub(crate) mod log;
+pub(crate) mod model;
 pub(crate) mod paths;
 mod records;
 mod submit;

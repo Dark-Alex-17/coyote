@@ -5,6 +5,7 @@
 
 use super::pager::ChildEntry;
 use super::run_now::CommandOutput;
+use super::runs::RunsMsg;
 use crate::client::SseEvent;
 use crate::config::AppConfig;
 use crate::config::child_sessions::ChildSessionRoot;
@@ -184,6 +185,8 @@ pub(crate) enum UiMsg {
         /// prefix is applied when it is handed to the composer.
         next_step: Option<String>,
     },
+    /// What the runs feed or a runs action reports, for the runs screen.
+    Runs(RunsMsg),
 }
 
 /// The job behind [`UiMsg::LendTerminal`]; its result travels back to
