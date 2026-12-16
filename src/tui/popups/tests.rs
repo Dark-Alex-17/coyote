@@ -1,10 +1,15 @@
 use super::*;
+use crate::cli::McpAddLine;
 use crate::config::{AppConfig, AppState, WorkingMode};
 use crate::events::Origin;
 use crate::mcp::McpServersConfig;
-use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
+use crate::mcp::manage::McpAddSpec;
+use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest, Prompter, Reach};
+use crate::testing::{TempLocalVault, TestConfigDirGuard};
 use crate::tui::cells::Cell;
-use crate::tui::control::{ControlRequest, TurnOutcome, catch_popup_load, spawn_control_request};
+use crate::tui::control::{
+    ControlRequest, TurnOutcome, catch_popup_load, spawn_control_request, spawn_detached_run,
+};
 use crate::tui::events::{Clock, ManualClock};
 use crate::tui::rewind::rewind_barrier;
 use crate::tui::sink::UiMsg;
@@ -13,7 +18,11 @@ use crossterm::event::{KeyCode, KeyModifiers};
 use kit::{Action, ActionList, ActionListView, BannerKind, DetailPane, DetailView};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use run::{ANOTHER_RUN, PopupJob, RunId, WAIT_FOR_REPLY, result_banner, stay_blocked};
+use run::{
+    ANOTHER_RUN, DetachedJob, PopupJob, PopupRun, RunId, WAIT_FOR_REPLY, detached_blocked,
+    result_banner, stay_blocked,
+};
+use serial_test::serial;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -988,30 +997,39 @@ fn assert_stay_shown(app: &mut App, label: &str, reason: Option<&str>) {
 const STAY_LABELS: [(PopupId, &str); 2] =
     [(PopupId::Mcp, "enable"), (PopupId::Vault, "add a secret")];
 
-/// A pop-up open when a reply starts shows its Stay actions disabled with
-/// no key pressed, and enabled again once the reply ends.
+/// What a reply running does to each Stay action: one that needs the
+/// context waits for it, and the vault's writes, which run without it,
+/// stay enabled.
+const DURING_A_TURN: [(PopupId, &str, Option<&str>); 2] = [
+    (PopupId::Mcp, "enable", Some(WAIT_FOR_REPLY)),
+    (PopupId::Vault, "add a secret", None),
+];
+
+/// A pop-up open when a reply starts shows its Stay actions that need the
+/// context disabled with no key pressed, and enabled again once the reply
+/// ends.
 #[test]
 fn stay_actions_follow_a_turn_without_a_key() {
-    for (id, label) in STAY_LABELS {
+    for (id, label, reason) in DURING_A_TURN {
         let mut app = app_with_mcp_server();
         open_with_stay_action(&mut app, id);
         assert_stay_shown(&mut app, label, None);
         app.begin_turn("explain", false);
-        assert_stay_shown(&mut app, label, Some(WAIT_FOR_REPLY));
+        assert_stay_shown(&mut app, label, reason);
         app.end_turn(false, &TurnOutcome::default());
         assert_stay_shown(&mut app, label, None);
     }
 }
 
-/// A pop-up opened while a reply runs shows its Stay actions disabled
-/// before any key.
+/// A pop-up opened while a reply runs shows its Stay actions that need
+/// the context disabled before any key.
 #[test]
 fn a_popup_opened_during_a_turn_shows_its_stay_actions_disabled() {
-    for (id, label) in STAY_LABELS {
+    for (id, label, reason) in DURING_A_TURN {
         let mut app = app_with_mcp_server();
         app.begin_turn("explain", false);
         open_with_stay_action(&mut app, id);
-        assert_stay_shown(&mut app, label, Some(WAIT_FOR_REPLY));
+        assert_stay_shown(&mut app, label, reason);
     }
 }
 
@@ -1327,4 +1345,266 @@ fn popup_run_error_banner_snapshots() {
             rows.join("\n")
         );
     }
+}
+
+/// A prompter with a human behind it, so a job's questions may be asked;
+/// a pop-up's run asks them in the pop-up, never here.
+#[derive(Debug)]
+struct Human;
+
+impl Prompter for Human {
+    fn prompt(&self, req: PromptRequest) -> anyhow::Result<PromptAnswer> {
+        panic!("a pop-up run's question reached the seated prompter: {req:?}")
+    }
+
+    fn reach(&self) -> Reach {
+        Reach::Human
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+fn idle_job() -> PopupJob {
+    PopupJob::Detached(Box::new(|_, _| Ok(String::new())))
+}
+
+/// The detached job `command` asks the loop to run.
+fn detached_run(command: Option<Command>) -> (RunId, DetachedJob) {
+    match command {
+        Some(Command::RunPopup(PopupRun {
+            id,
+            job: PopupJob::Detached(job),
+        })) => (id, job),
+        other => panic!("no detached run was asked for: {other:?}"),
+    }
+}
+
+/// Runs `job` on its own task as the loop does and hands App what it
+/// brought back.
+async fn finish_detached(app: &mut App, state: &Arc<AppState>, id: RunId, job: DetachedJob) {
+    let (tx, _rx) = unbounded_channel();
+    let outcome = spawn_detached_run(Arc::clone(state), Arc::new(Human), id, job, tx)
+        .await
+        .expect("the job finishes");
+    app.finish_popup_run(id, &outcome);
+}
+
+fn mcp_add_spec(name: &str) -> McpAddSpec {
+    let words = [name, "--url", "https://mcp.notes.test/mcp"].map(str::to_string);
+    McpAddSpec::from_line(McpAddLine::parse_words(&words).unwrap(), Vec::new())
+}
+
+fn mcp_added(name: &str, guard: &TestConfigDirGuard) -> String {
+    format!(
+        "MCP server '{name}' added to {}.\nRestart coyote to load it.",
+        guard.path.join("mcp.json").display()
+    )
+}
+
+/// Hands the open vault pop-up the vault's secrets as load `generation`.
+async fn load_vault(app: &mut App, state: &Arc<AppState>, generation: u64) {
+    let ctx = RequestContext::new(Arc::clone(state), WorkingMode::Repl);
+    let data = vault::load(&ctx).await.expect("the vault loads");
+    app.take_control_requests();
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Vault,
+        generation,
+        result: Ok(PopupData::Vault(data)),
+    });
+    screen(app, 120, 36);
+}
+
+fn type_keys(app: &mut App, text: &str) {
+    for c in text.chars() {
+        press(app, KeyCode::Char(c), KeyModifiers::NONE);
+    }
+}
+
+#[test]
+fn only_another_action_blocks_a_detached_one() {
+    let cx = |turn_running, run_in_flight| PopupCx {
+        width: 120,
+        turn_running,
+        run_in_flight,
+    };
+    assert_eq!(detached_blocked(&cx(false, false)), None);
+    assert_eq!(detached_blocked(&cx(true, false)), None);
+    assert_eq!(detached_blocked(&cx(false, true)), Some(ANOTHER_RUN));
+    assert_eq!(detached_blocked(&cx(true, true)), Some(ANOTHER_RUN));
+}
+
+/// A detached action starts while a reply runs and holds off every other
+/// action until it reports; the reply keeps running throughout, so an
+/// action that needs the context still waits for it.
+#[test]
+fn a_detached_action_runs_beside_a_reply_and_holds_off_the_others() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    let Some(Command::RunPopup(run)) = app.apply_popup_outcome(PopupOutcome::Run(idle_job()))
+    else {
+        panic!("the detached action did not run");
+    };
+    assert_eq!(
+        format!("{run:?}"),
+        "PopupRun { id: RunId(1), job: \"Detached\" }"
+    );
+    let cx = app.popup_cx();
+    assert!(cx.turn_running && cx.run_in_flight);
+    assert_eq!(app.apply_popup_outcome(PopupOutcome::Run(idle_job())), None);
+    assert_eq!(run_line(&mut app, ".mcp enable 'sqlite'"), None);
+    assert_eq!(
+        app.popup_results,
+        [result("", Some(ANOTHER_RUN)), result("", Some(ANOTHER_RUN))]
+    );
+
+    app.finish_popup_run(run.id, &TurnOutcome::default());
+    assert!(app.turn.is_some());
+    assert_eq!(run_line(&mut app, ".mcp enable 'sqlite'"), None);
+    assert_eq!(app.popup_results[3], result("", Some(WAIT_FOR_REPLY)));
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    assert_eq!(id, RunId(2));
+}
+
+/// An action running on the context holds off a detached one.
+#[test]
+fn a_context_action_running_holds_off_a_detached_one() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let run = start_run(&mut app, ".info");
+    assert_eq!(app.apply_popup_outcome(PopupOutcome::Run(idle_job())), None);
+    assert_eq!(app.popup_results, [result("", Some(ANOTHER_RUN))]);
+    app.end_popup_run(run, &TurnOutcome::default());
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    assert_eq!(id, RunId(2));
+}
+
+/// With a reply running, Vault add and delete write the vault, show
+/// their result in the pop-up's banner and leave the reply alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+async fn vault_add_and_delete_run_while_a_reply_runs() {
+    let _config = TestConfigDirGuard::new("popup-detached-vault");
+    let store = TempLocalVault::new("popup-detached-vault");
+    let state = Arc::new(AppState {
+        vault: Arc::new(store.vault.clone()),
+        ..AppState::test_default()
+    });
+    let mut app = app();
+    app.begin_turn("explain", false);
+    let cells = app.transcript.len();
+    app.open_popup(PopupId::Vault, None);
+    load_vault(&mut app, &state, 1).await;
+
+    press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+    type_keys(&mut app, "NEW");
+    press(&mut app, KeyCode::Tab, KeyModifiers::NONE);
+    type_keys(&mut app, "value");
+    let (id, job) = detached_run(press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL));
+    finish_detached(&mut app, &state, id, job).await;
+    let added = "Secret 'NEW' added to the vault.";
+    assert_eq!(
+        app.popup_results,
+        [(PopupId::Vault, added.to_string(), None)]
+    );
+    assert!(screen(&mut app, 120, 36).join("\n").contains(added));
+    assert_eq!(store.vault.get_secret("NEW", false).unwrap(), "value");
+
+    load_vault(&mut app, &state, 2).await;
+    press(&mut app, KeyCode::Char('D'), KeyModifiers::NONE);
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    let (id, job) = detached_run(press(&mut app, KeyCode::Enter, KeyModifiers::NONE));
+    finish_detached(&mut app, &state, id, job).await;
+    let deleted = "Secret 'NEW' deleted from the vault.";
+    assert_eq!(
+        app.popup_results[1],
+        (PopupId::Vault, deleted.to_string(), None)
+    );
+    assert!(screen(&mut app, 120, 36).join("\n").contains(deleted));
+    assert!(store.vault.list_secrets(false).unwrap().is_empty());
+
+    assert!(app.turn.is_some());
+    assert_eq!(app.transcript.len(), cells);
+}
+
+/// With a reply running, an MCP add writes its server and reports in the
+/// banner of the pop-up that ran it; the reply's cells are untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+async fn mcp_add_runs_while_a_reply_runs() {
+    let guard = TestConfigDirGuard::new("popup-detached-mcp-add");
+    let state = Arc::new(AppState::test_default());
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    let cells = app.transcript.len();
+
+    let (id, job) = detached_run(
+        app.apply_popup_outcome(PopupOutcome::Run(mcp::add_server_job(mcp_add_spec(
+            "notes",
+        )))),
+    );
+    finish_detached(&mut app, &state, id, job).await;
+    let added = mcp_added("notes", &guard);
+    assert_eq!(app.popup_results, [result(&added, None)]);
+    let shown = RunResult {
+        output: added,
+        error: None,
+        cancelled: false,
+    };
+    let rows = banner_screen(&shown, 120, 12);
+    assert!(rows[row_with(&rows, "MCP server 'notes' added to")].starts_with('✓'));
+    row_with(&rows, "Restart coyote to load it.");
+    let written = std::fs::read_to_string(guard.path.join("mcp.json")).unwrap();
+    assert!(written.contains("https://mcp.notes.test/mcp"), "{written}");
+
+    assert!(app.turn.is_some());
+    assert_eq!(app.transcript.len(), cells);
+    assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+    assert!(errors(&app).is_empty(), "{:?}", errors(&app));
+}
+
+/// The overwrite question an MCP add asks shows inside the pop-up that
+/// ran it, never in the modal, and its answer reaches the add.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+async fn a_question_from_a_detached_action_is_answered_inside_the_popup() {
+    let guard = TestConfigDirGuard::new("popup-detached-question");
+    std::fs::write(
+        guard.path.join("mcp.json"),
+        r#"{"mcpServers":{"notes":{"type":"http","url":"https://old.test/mcp"}}}"#,
+    )
+    .unwrap();
+    let state = Arc::new(AppState::test_default());
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    let (id, job) = detached_run(
+        app.apply_popup_outcome(PopupOutcome::Run(mcp::add_server_job(mcp_add_spec(
+            "notes",
+        )))),
+    );
+    let (tx, mut rx) = unbounded_channel();
+    let handle = spawn_detached_run(Arc::clone(&state), Arc::new(Human), id, job, tx);
+    let asked = rx.recv().await.expect("the add asks first");
+    assert!(matches!(asked, UiMsg::PopupPrompt { run, .. } if run == id));
+    app.handle_msg(asked);
+    assert!(app.prompts.is_empty());
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+    let rows = screen(&mut app, 120, 36);
+    row_with(&rows, "MCP server 'notes' already exists");
+
+    press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.popup_question.is_none());
+    let outcome = handle.await.expect("the job finishes");
+    app.finish_popup_run(id, &outcome);
+    assert_eq!(
+        app.popup_results,
+        [result(&mcp_added("notes", &guard), None)]
+    );
+    let written = std::fs::read_to_string(guard.path.join("mcp.json")).unwrap();
+    assert!(written.contains("https://mcp.notes.test/mcp"), "{written}");
 }

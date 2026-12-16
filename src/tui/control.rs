@@ -1,7 +1,7 @@
 use super::cells::{Cell, LineCache, ToolStatus};
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
-use super::popups::run::{PopupJob, PopupRun, RunId};
+use super::popups::run::{DetachedJob, PopupJob, PopupRun, RunId};
 use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
@@ -15,9 +15,10 @@ use super::{
     render,
 };
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
-use crate::config::{RequestContext, publish_mesh_snapshot};
+use crate::config::{AppState, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
+use crate::prompt::Prompter;
 use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
@@ -155,6 +156,9 @@ pub(crate) fn spawn_popup_run(
                 .await
                 .map(|exit| (exit, String::new())),
             PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
+            PopupJob::Detached(job) => {
+                job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
+            }
         };
         publish_mesh_snapshot(&seated, TurnState::idle_now());
         drop(seated);
@@ -175,6 +179,32 @@ pub(crate) fn spawn_popup_run(
             },
         };
         (ctx, outcome)
+    })
+}
+
+/// Runs a pop-up's action that needs no context on its own task, beside
+/// a turn if one runs, under the same runtime rule as [`spawn_turn`].
+/// Its questions go to the pop-up through a [`PopupPrompter`]. Nothing is
+/// captured: the turn's capture holds fds 1 and 2.
+pub(crate) fn spawn_detached_run(
+    app: Arc<AppState>,
+    prompter: Arc<dyn Prompter>,
+    id: RunId,
+    job: DetachedJob,
+    ui: UnboundedSender<UiMsg>,
+) -> JoinHandle<TurnOutcome> {
+    spawn_work(async move {
+        let prompter = PopupPrompter::new(id, ui, prompter);
+        match job(&app, &prompter) {
+            Ok(captured) => TurnOutcome {
+                captured,
+                ..TurnOutcome::default()
+            },
+            Err(err) => TurnOutcome {
+                error: Some(crate::utils::pretty_error(&err)),
+                ..TurnOutcome::default()
+            },
+        }
     })
 }
 
@@ -565,15 +595,22 @@ impl App {
         self.schedule_frame();
     }
 
-    /// Hands what pop-up action `run` brought back to the pop-up that ran
-    /// it, which then loads its data again. With that pop-up closed, the
-    /// transcript shows it as `end_turn` shows a turn's output and error.
+    /// Closes the status row's run of pop-up action `run` and reports
+    /// what it brought back.
     pub(crate) fn end_popup_run(&mut self, run: RunId, outcome: &TurnOutcome) {
         let turn = self.turn.take();
         self.close_stream();
         if let Some(turn) = &turn {
             self.fail_unreported_tools(turn.first_cell);
         }
+        self.finish_popup_run(run, outcome);
+    }
+
+    /// Hands what pop-up action `run` brought back to the pop-up that ran
+    /// it, which then loads its data again. With that pop-up closed, the
+    /// transcript shows it as `end_turn` shows a turn's output and error.
+    /// A detached action ends here alone, leaving any turn running.
+    pub(crate) fn finish_popup_run(&mut self, run: RunId, outcome: &TurnOutcome) {
         let output = render::plain_text(&outcome.captured).trim_end().to_string();
         let error = outcome.error.as_deref().map(render::plain_text);
         let opener = match self.popup_run {

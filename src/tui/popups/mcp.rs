@@ -10,6 +10,7 @@ use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
     McpListing, McpServerDetail, McpServerRow, McpToolAccess, RequestContext, live_prefix,
 };
+use crate::mcp::manage::{AddOutcome, McpAddSpec, add_server};
 use crate::tui::keys::PopupPane;
 use crate::tui::theme::Theme;
 use ratatui::Frame;
@@ -103,6 +104,22 @@ fn command(text: &str) -> String {
 /// The REPL line running `.mcp <verb>` on `name`, if it can be quoted.
 fn mcp_line(verb: &str, name: &str) -> Option<String> {
     quoted(name).map(|name| command(&format!("mcp {verb} {name}")))
+}
+
+/// Writes `spec` to its mcp.json without the context, so it may run
+/// beside a turn. An overwrite asks first, inside the pop-up.
+#[cfg_attr(not(test), expect(dead_code))] // `TASK-1145` calls this from the add form
+pub(crate) fn add_server_job(spec: McpAddSpec) -> PopupJob {
+    PopupJob::Detached(Box::new(move |app, prompter| {
+        let name = &spec.name;
+        Ok(match add_server(&spec, &app.vault, prompter)? {
+            AddOutcome::Added(path) => format!(
+                "MCP server '{name}' added to {}.\nRestart coyote to load it.",
+                path.display()
+            ),
+            AddOutcome::Declined => format!("Kept the existing MCP server '{name}'."),
+        })
+    }))
 }
 
 /// Whether the server runs, leaving out the secrets it lacks.

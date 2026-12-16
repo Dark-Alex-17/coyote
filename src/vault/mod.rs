@@ -274,6 +274,14 @@ impl Vault {
     }
 
     pub fn delete_secret(&self, secret_name: &str) -> Result<()> {
+        self.delete_secret_value(secret_name)?;
+        println!("✓ Secret '{secret_name}' deleted from the vault.");
+
+        Ok(())
+    }
+
+    /// [`Self::delete_secret`] without its printed line.
+    pub(crate) fn delete_secret_value(&self, secret_name: &str) -> Result<()> {
         if self.sandbox_mode {
             bail!(
                 "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
@@ -281,7 +289,6 @@ impl Vault {
         }
         let h = Handle::current();
         tokio::task::block_in_place(|| h.block_on(self.provider_ref().delete_secret(secret_name)))?;
-        println!("✓ Secret '{secret_name}' deleted from the vault.");
 
         Ok(())
     }
