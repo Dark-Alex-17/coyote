@@ -815,14 +815,15 @@ impl Drop for PortOccupant {
 }
 
 #[test]
-fn a_live_daemon_whose_record_is_missing_or_unreadable_is_reused() {
-    let sandbox = AutostartSandbox::new("cache");
+fn an_idle_daemon_whose_record_is_missing_or_unreadable_is_replaced_and_the_record_rewritten() {
+    let mut sandbox = AutostartSandbox::new("cache");
     let runs_dir = sandbox.sandbox().runs_dir();
     let first = sandbox.run(&[LIST_RUN_GROUPS]);
     assert!(first.status.success(), "{}", describe(&first));
-    let pid = daemon_info_pid(&runs_dir).unwrap();
 
     for record in [None, Some("garbage{")] {
+        let old_pid = daemon_info_pid(&runs_dir).unwrap();
+        sandbox.watch(old_pid);
         let info_path = runs_dir.join("daemon.json");
         match record {
             None => fs::remove_file(&info_path).unwrap(),
@@ -832,13 +833,13 @@ fn a_live_daemon_whose_record_is_missing_or_unreadable_is_reused() {
         let output = sandbox.run(&[LIST_RUN_GROUPS]);
 
         assert!(output.status.success(), "{}", describe(&output));
-        assert!(started_pids(&output).is_empty(), "{}", describe(&output));
+        assert!(output.stderr.is_empty(), "{}", describe(&output));
         assert_eq!(text(&output.stdout), DEFAULT_GROUP_TABLE);
-        assert!(pid_alive(pid), "the serving daemon {pid} was stopped");
-        assert_eq!(
-            fs::read_to_string(runs_dir.join("daemon.pid")).unwrap(),
-            pid.to_string()
-        );
+        let new_pid = daemon_info_pid(&runs_dir).unwrap();
+        assert_ne!(new_pid, old_pid);
+        assert_eq!(daemon_info_version(&runs_dir), env!("CARGO_PKG_VERSION"));
+        assert!(!pid_alive(old_pid), "the old daemon {old_pid} is still up");
+        assert!(pid_alive(new_pid));
     }
 }
 

@@ -358,7 +358,7 @@ async fn queue_run(
         engine.add(spec).await
     }
     .await;
-    discard_record_on_error(paths, id, added)?;
+    discard_record_on_error(paths, id, added).await?;
 
     let snapshot = engine.snapshot().await?;
     let record = snapshot
@@ -370,13 +370,26 @@ async fn queue_run(
     Ok(Ok((record, snapshot)))
 }
 
-/// Removes the record of a run the daemon did not queue. The removal is best
-/// effort, so the caller sees the error that left the record orphaned.
-fn discard_record_on_error<T>(paths: &RunsPaths, id: RunId, result: Result<T>) -> Result<T> {
-    if result.is_err() {
+/// Removes the record of a run the daemon did not queue. An add whose answer
+/// was lost may still have queued the run, so the record stays unless the
+/// daemon, asked again on a new connection, does not list it. The removal is
+/// best effort, so the caller sees the error that left the record orphaned.
+async fn discard_record_on_error<T>(paths: &RunsPaths, id: RunId, result: Result<T>) -> Result<T> {
+    if result.is_err() && !daemon_may_list(paths, id).await {
         let _ = records::remove(paths, id);
     }
     result
+}
+
+/// False only when the daemon answers with a snapshot that lacks run `id`.
+async fn daemon_may_list(paths: &RunsPaths, id: RunId) -> bool {
+    let Ok(mut engine) = Engine::connect(paths).await else {
+        return true;
+    };
+    match engine.snapshot().await {
+        Ok(snapshot) => snapshot.runs.iter().any(|run| run.id == id),
+        Err(_) => true,
+    }
 }
 
 /// `no run 9 (runs 1-58 exist; removed runs are gone for good)`.
@@ -540,6 +553,7 @@ fn outcomes_json(outcomes: &[Outcome]) -> String {
 mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
+    use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::RunGroup;
     use crate::runs::model::test_support::record;
     use anyhow::anyhow;
@@ -950,27 +964,63 @@ nightly-builds  running  2         0        0       0"
         assert_eq!(report.exit_code(), 1);
     }
 
-    #[test]
-    fn a_run_the_daemon_refused_leaves_no_record() {
-        let dir = TempDir::new("runs-add-refused");
+    #[tokio::test]
+    async fn a_run_the_daemon_refused_leaves_no_record() {
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+        let id = records::allocate_id(paths).unwrap();
+        records::write_stdin(paths, id, b"input").unwrap();
+
+        let error = discard_record_on_error(paths, id, Err::<(), _>(anyhow!("refused"))).await;
+
+        assert_eq!(error.unwrap_err().to_string(), "refused");
+        assert_eq!(records::read_stdin(paths, id).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_run_queued_before_its_answer_was_lost_keeps_its_record() {
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+        let id = records::allocate_id(paths).unwrap();
+        records::write_stdin(paths, id, b"input").unwrap();
+        daemon
+            .add_stashed(&[("COYOTE_RUN_ID", &id.to_string())])
+            .await;
+
+        let error =
+            discard_record_on_error(paths, id, Err::<(), _>(anyhow!("socket closed"))).await;
+
+        assert_eq!(error.unwrap_err().to_string(), "socket closed");
+        assert_eq!(
+            records::read_stdin(paths, id).unwrap(),
+            Some(b"input".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_add_keeps_the_record_when_the_daemon_cannot_be_asked() {
+        let dir = TempDir::new("runs-add-unreachable");
         let paths = RunsPaths::under(&dir.path);
         let id = records::allocate_id(&paths).unwrap();
         records::write_stdin(&paths, id, b"input").unwrap();
 
-        let error = discard_record_on_error(&paths, id, Err::<(), _>(anyhow!("refused")));
+        let error = discard_record_on_error(&paths, id, Err::<(), _>(anyhow!("no daemon"))).await;
 
-        assert_eq!(error.unwrap_err().to_string(), "refused");
-        assert_eq!(records::read_stdin(&paths, id).unwrap(), None);
+        assert!(error.is_err());
+        assert_eq!(
+            records::read_stdin(&paths, id).unwrap(),
+            Some(b"input".to_vec())
+        );
     }
 
-    #[test]
-    fn a_queued_run_keeps_its_record() {
+    #[tokio::test]
+    async fn a_queued_run_keeps_its_record() {
         let dir = TempDir::new("runs-add-queued");
         let paths = RunsPaths::under(&dir.path);
         let id = records::allocate_id(&paths).unwrap();
         records::write_stdin(&paths, id, b"input").unwrap();
 
-        discard_record_on_error(&paths, id, Ok(())).unwrap();
+        discard_record_on_error(&paths, id, Ok(())).await.unwrap();
 
         assert_eq!(
             records::read_stdin(&paths, id).unwrap(),
