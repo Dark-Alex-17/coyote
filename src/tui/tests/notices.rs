@@ -5,12 +5,16 @@ use crate::config::mesh_envoy::{answer_command, escalation_line};
 use crate::config::notices::{
     BODY_MAX_BYTES, ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeStore,
 };
+use crate::config::{RunNotifications, RunsConfig};
+use crate::hooks::HookEvent;
 use crate::mesh::MeshSlot;
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::notify::{
     NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
 };
+use crate::runs::model::test_support::record;
+use crate::runs::model::{RunRecord, RunStatus};
 use crate::tui::mesh_log::MeshNoticeLog;
 use crate::tui::notices::{
     TOAST_FADE, TOAST_MIN_COLUMNS, TOAST_QUEUE_MAX, TOAST_SHOW, TOAST_TEXT_LINES, TOAST_WIDTH,
@@ -2623,4 +2627,165 @@ fn c_spells_the_command_in_the_slash_prefix() {
     open_the_selected(&mut harness);
     harness.press(KeyCode::Char('c'));
     assert_eq!(harness.app.composer_text(), "/mesh envoy answer q-1 \"\"");
+}
+
+fn run_notices(notifications: RunNotifications) -> Harness {
+    let config = Arc::new(AppConfig {
+        runs: RunsConfig {
+            notifications,
+            ..RunsConfig::default()
+        },
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    Harness::new(80, 24, config, footer)
+}
+
+/// What the runs feed sends for one step of run `id`.
+fn file_run(harness: &mut Harness, hook: HookEvent, id: u64, status: RunStatus) {
+    harness.app.handle_msg(UiMsg::RunNotice {
+        hook,
+        run: Box::new(record(id, "default", status)),
+    });
+}
+
+/// Every run step that may notify, in the order the feed would send them.
+fn file_every_run_step(harness: &mut Harness) {
+    file_run(harness, HookEvent::RunQueued, 1, RunStatus::Queued);
+    file_run(harness, HookEvent::RunCompleted, 2, RunStatus::Success);
+    file_run(harness, HookEvent::RunFailed, 3, RunStatus::Failed);
+    file_run(harness, HookEvent::RunInterrupted, 4, RunStatus::Killed);
+}
+
+fn filed(harness: &Harness) -> Vec<(NoticeSource, String, bool)> {
+    let mut notices: Vec<(NoticeSource, String, bool)> = harness
+        .app
+        .notices
+        .store()
+        .newest_first()
+        .into_iter()
+        .map(|notice| (notice.source(), notice.summary().to_string(), notice.read()))
+        .collect();
+    notices.reverse();
+    notices
+}
+
+#[test]
+fn every_run_step_files_its_notice_when_all_are_asked_for() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_every_run_step(&mut harness);
+    assert_eq!(
+        filed(&harness),
+        [
+            (NoticeSource::Run, "Run 1 queued".to_string(), true),
+            (NoticeSource::Run, "Run 2 finished".to_string(), false),
+            (NoticeSource::RunFailed, "Run 3 failed".to_string(), false),
+            (
+                NoticeSource::RunFailed,
+                "Run 4 was killed".to_string(),
+                false
+            ),
+        ]
+    );
+    assert_eq!(harness.app.notices.store().unread(), 3);
+}
+
+#[test]
+fn failures_files_only_failed_and_killed_runs() {
+    let mut harness = run_notices(RunNotifications::Failures);
+    file_every_run_step(&mut harness);
+    assert_eq!(
+        filed(&harness),
+        [
+            (NoticeSource::RunFailed, "Run 3 failed".to_string(), false),
+            (
+                NoticeSource::RunFailed,
+                "Run 4 was killed".to_string(),
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn off_files_no_run_notice() {
+    let mut harness = run_notices(RunNotifications::Off);
+    file_every_run_step(&mut harness);
+    let frame = harness.draw();
+    assert!(harness.app.notices.store().is_empty());
+    assert!(!toast_shown(&harness), "{frame}");
+}
+
+#[test]
+fn the_other_run_steps_file_nothing() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunStarted, 1, RunStatus::Running);
+    file_run(&mut harness, HookEvent::RunPaused, 1, RunStatus::Paused);
+    file_run(&mut harness, HookEvent::RunResumed, 1, RunStatus::Running);
+    file_run(&mut harness, HookEvent::RunStashed, 2, RunStatus::Stashed);
+    file_run(&mut harness, HookEvent::RunRemoved, 2, RunStatus::Stashed);
+    assert!(harness.app.notices.store().is_empty());
+}
+
+#[test]
+fn a_run_this_ui_queued_toasts_but_is_never_unread() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunQueued, 7, RunStatus::Queued);
+    let frame = harness.draw();
+    assert!(toast_shown(&harness), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 7 queued"), "{frame}");
+    assert_eq!(harness.app.notices.store().unread(), 0);
+    assert!(!frame.contains("notifications ●"), "{frame}");
+}
+
+#[test]
+fn a_muted_run_notice_draws_no_toast_but_still_counts() {
+    let mut harness = run_notices(RunNotifications::All);
+    harness.press_event(alt(KeyCode::Char('z')));
+    file_run(&mut harness, HookEvent::RunCompleted, 2, RunStatus::Success);
+    let frame = harness.draw();
+    assert!(!toast_shown(&harness), "{frame}");
+    assert_eq!(harness.app.notices.store().unread(), 1);
+    assert!(frame.contains("● 1 (muted)"), "{frame}");
+}
+
+#[test]
+fn a_finished_run_toasts_in_the_completed_colour() {
+    let mut harness = run_notices(RunNotifications::All);
+    harness.app.handle_msg(UiMsg::RunNotice {
+        hook: HookEvent::RunCompleted,
+        run: Box::new(RunRecord {
+            label: Some("nightly-tests".to_string()),
+            ..record(12, "default", RunStatus::Success)
+        }),
+    });
+    let frame = harness.draw();
+    assert_welcome_snapshot("run_finished_toast_80x24", &frame);
+    assert!(row_text(&harness, 0).contains("✓ Run"), "{frame}");
+    assert!(row_text(&harness, 1).contains("nightly-tests"), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 12 finished"), "{frame}");
+
+    harness.app.set_no_color(false);
+    harness.render();
+    let glyph = cell_at(&harness, 0, "✓ Run");
+    assert_eq!(glyph.fg, harness.app.theme.notice_event.fg.unwrap());
+}
+
+#[test]
+fn a_failed_run_toasts_in_the_failed_colour() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunFailed, 13, RunStatus::Failed);
+    let frame = harness.draw();
+    assert_welcome_snapshot("run_failed_toast_80x24", &frame);
+    assert!(row_text(&harness, 0).contains("✗ Run failed"), "{frame}");
+    assert!(row_text(&harness, 1).contains("default"), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 13 failed"), "{frame}");
+
+    harness.app.set_no_color(false);
+    harness.render();
+    let glyph = cell_at(&harness, 0, "✗ Run failed");
+    assert_eq!(glyph.fg, harness.app.theme.notice_failed.fg.unwrap());
 }

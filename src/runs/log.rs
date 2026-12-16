@@ -110,7 +110,6 @@ fn last_lines(text: &str, n: usize) -> &str {
 /// end of the file is read, a chunk at a time, and never more than
 /// `TAIL_LIMIT` bytes of it. A run that has not started has no log file
 /// yet, which reads as no lines.
-#[cfg_attr(not(test), expect(dead_code))] // removed once the runs feed reads its log tail here
 pub(crate) fn tail_lines(record: &RunRecord, n: usize, keep_sgr: bool) -> Result<Vec<String>> {
     let context = || {
         format!(

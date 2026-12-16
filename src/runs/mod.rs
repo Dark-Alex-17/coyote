@@ -11,9 +11,9 @@ pub(crate) mod format;
 pub(crate) mod log;
 pub(crate) mod model;
 pub(crate) mod paths;
-mod records;
+pub(crate) mod records;
 mod submit;
-mod watcher;
+pub(crate) mod watcher;
 
 #[cfg(test)]
 mod tests {
