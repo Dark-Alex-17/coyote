@@ -426,7 +426,8 @@ pub struct ChatCompletionsData {
     pub history_uses_default_ttl: bool,
     /// Asks for a text-only response while the tools stay declared: the
     /// response right after a round that handed the model a mid-turn user
-    /// message. Only set when `functions` is Some.
+    /// message. Only set when `functions` is Some, and only the Claude
+    /// Messages format clients read it.
     pub forbid_tool_calls: bool,
 }
 

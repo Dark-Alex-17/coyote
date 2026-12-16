@@ -567,7 +567,7 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
-        forbid_tool_calls,
+        forbid_tool_calls: _,
     } = data;
 
     let messages_len = messages.len();
@@ -726,9 +726,6 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
                 })
             })
             .collect();
-    }
-    if forbid_tool_calls {
-        body["tool_choice"] = "none".into();
     }
     if let Some(StructuredOutputSpec { name, schema }) = structured_output {
         body["response_format"] = json!({
@@ -913,7 +910,7 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
-        forbid_tool_calls,
+        forbid_tool_calls: _,
     } = data;
 
     let messages_len = messages.len();
@@ -1040,9 +1037,6 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
                 tool
             })
             .collect();
-    }
-    if forbid_tool_calls {
-        body["tool_choice"] = "none".into();
     }
     if let Some(StructuredOutputSpec { name, schema }) = structured_output {
         body["text"]["format"] = json!({
@@ -1790,23 +1784,6 @@ mod tests {
         functions: Option<Vec<FunctionDeclaration>>,
     ) -> Value {
         build_responses_body_for(&Model::new("openai", "gpt-test"), tool_results, functions)
-    }
-
-    #[test]
-    fn a_text_only_request_sends_tool_choice_none_with_the_tools() {
-        let model = Model::new("openai", "gpt-test");
-
-        let chat = openai_build_chat_completions_body(tools_data(true), &model);
-        assert_eq!(chat["tool_choice"], "none", "body: {chat}");
-        assert!(chat["tools"].is_array(), "body: {chat}");
-        let responses = openai_build_responses_body(tools_data(true), &model);
-        assert_eq!(responses["tool_choice"], "none", "body: {responses}");
-        assert!(responses["tools"].is_array(), "body: {responses}");
-
-        let chat = openai_build_chat_completions_body(tools_data(false), &model);
-        assert!(chat.get("tool_choice").is_none(), "body: {chat}");
-        let responses = openai_build_responses_body(tools_data(false), &model);
-        assert!(responses.get("tool_choice").is_none(), "body: {responses}");
     }
 
     #[test]
@@ -3958,6 +3935,28 @@ mod tests {
             body.to_string(),
             r#"{"model":"gpt-test","input":[{"role":"user","content":"hello"}],"store":false,"include":["reasoning.encrypted_content"]}"#
         );
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_chat_body_unchanged() {
+        let model = Model::new("openai", "gpt-test");
+        let body = |forbid| openai_build_chat_completions_body(tools_data(forbid), &model);
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_responses_body_unchanged() {
+        let model = Model::new("openai", "gpt-test");
+        let body = |forbid| openai_build_responses_body(tools_data(forbid), &model);
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
     }
 }
 

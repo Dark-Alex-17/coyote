@@ -646,7 +646,6 @@ pub(crate) fn overlay_hand_owned(hand: ModelData, api: ModelData) -> ModelData {
         no_stream: hand.no_stream || api.no_stream,
         no_system_message: hand.no_system_message || api.no_system_message,
         no_user_after_tool: hand.no_user_after_tool || api.no_user_after_tool,
-        no_tool_choice_none: hand.no_tool_choice_none || api.no_tool_choice_none,
         system_prompt_prefix: hand.system_prompt_prefix.or(api.system_prompt_prefix),
         max_tokens_per_chunk: hand.max_tokens_per_chunk.or(api.max_tokens_per_chunk),
         default_chunk_size: hand.default_chunk_size.or(api.default_chunk_size),
@@ -1006,7 +1005,6 @@ mod tests {
             "no_stream",
             "no_system_message",
             "no_user_after_tool",
-            "no_tool_choice_none",
         ];
         let raw: serde_yaml::Value = serde_yaml::from_str(QUIRKS_YAML).unwrap();
         for provider in raw.as_sequence().unwrap() {
@@ -1374,17 +1372,6 @@ rules:
         assert!(overlay_hand_owned(enabled.clone(), disabled.clone()).supports_structured_output);
         assert!(overlay_hand_owned(disabled.clone(), enabled).supports_structured_output);
         assert!(!overlay_hand_owned(disabled.clone(), disabled).supports_structured_output);
-    }
-
-    #[test]
-    fn overlay_hand_owned_ors_no_tool_choice_none() {
-        let mut opted_out = ModelData::new("m");
-        opted_out.no_tool_choice_none = true;
-        let default = ModelData::new("m");
-
-        assert!(overlay_hand_owned(opted_out.clone(), default.clone()).no_tool_choice_none);
-        assert!(overlay_hand_owned(default.clone(), opted_out).no_tool_choice_none);
-        assert!(!overlay_hand_owned(default.clone(), default).no_tool_choice_none);
     }
 
     #[test]

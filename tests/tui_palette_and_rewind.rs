@@ -392,14 +392,13 @@ mod palette_and_rewind {
             );
         }
         // Both drafts sat on the queue when the tool round ended, so the
-        // request after it (the text-only one that answers them) carries
-        // both, the turn then resumes, and nothing is left to run as a turn
-        // of its own.
+        // request after it carries both and nothing is left to run as a
+        // turn of its own.
         let bodies = fake.bodies();
-        assert_eq!(fake.served(), 3, "served count:\n{bodies:#?}");
+        assert_eq!(fake.served(), 2, "served count:\n{bodies:#?}");
         assert_eq!(
             bodies.len(),
-            3,
+            2,
             "the queued drafts should ride the tool-round request, not open turns:\n{bodies:#?}"
         );
         assert!(
@@ -875,7 +874,6 @@ mod rewind_macros_and_queue_drain {
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
             sleep_call(&tool_b),
-            Reply::Text("noted live-line".to_string()),
             Reply::Text("done-two".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
@@ -959,9 +957,9 @@ mod rewind_macros_and_queue_drain {
         );
         assert_eq!(
             bodies.len(),
-            4,
+            3,
             "unexpected request count (the interrupted turn's line opened a turn, or the \
-         second turn's line became a prompt of its own; its reply request is the third):\n{}",
+         second turn's line became a prompt of its own):\n{}",
             bodies.join("\n---\n")
         );
         assert!(
@@ -1039,7 +1037,6 @@ mod rewind_macros_and_queue_drain {
         let tool_a = dir.join("tool-a");
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
-            Reply::Text("noted k4e-m".to_string()),
             Reply::Text("done-one".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
@@ -1072,7 +1069,7 @@ mod rewind_macros_and_queue_drain {
         wait_until_no_pending(&mut pty);
 
         let bodies = fake.bodies();
-        assert_eq!(bodies.len(), 3, "{}", bodies.join("\n---\n"));
+        assert_eq!(bodies.len(), 2, "{}", bodies.join("\n---\n"));
         assert!(
             bodies[1].contains("follow-up k4e-m"),
             "the queued line did not ride the tool round:\n{}",
@@ -2414,7 +2411,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let fake = FakeLlm::start(vec![
             Reply::Text("older-reply-k7m".to_string()),
             sleep_call(&tool_a),
-            Reply::Text("ghost-answer-k7m".to_string()),
             Reply::Text("tool-reply-k7m".to_string()),
             Reply::Text("unexpected-reply-k7m".to_string()),
         ]);
@@ -2450,7 +2446,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         wait_for_squeezed_after(&mut pty, "tool-reply-k7m", turn_at, "the tool turn's reply");
         wait_until_no_pending(&mut pty);
         let bodies = fake.bodies();
-        assert_eq!(bodies.len(), 4, "{}", bodies.join("\n---\n"));
+        assert_eq!(bodies.len(), 3, "{}", bodies.join("\n---\n"));
         assert!(
             bodies[2].contains("ghost-k7m"),
             "the queued line did not ride the tool round:\n{}",
@@ -2525,10 +2521,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         if flat.contains("Rewindto") {
             misses.push(format!("the picker is still up after Enter:\n{frame}"));
         }
-        if flat.contains("\u{258E}opener-k7m")
-            || flat.contains("tool-reply-k7m")
-            || flat.contains("ghost-answer-k7m")
-        {
+        if flat.contains("\u{258E}opener-k7m") || flat.contains("tool-reply-k7m") {
             misses.push(format!(
                 "choosing the opener did not pop the tool turn:\n{frame}"
             ));
@@ -2553,7 +2546,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         quit_clearing_any_draft(&mut pty);
         assert_eq!(
             fake.served(),
-            4,
+            3,
             "the rewind opened a request of its own:\n{}",
             fake.bodies().join("\n---\n")
         );
@@ -3066,7 +3059,6 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let tool_a = dir.join("tool-a");
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
-            Reply::Text("noted-queued-k7s".to_string()),
             Reply::Text("done-first-k7s".to_string()),
             Reply::Text("done-second-k7s".to_string()),
         ]);
@@ -3167,10 +3159,10 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
                 ));
             }
         }
-        if bodies.len() > 3 {
+        if bodies.len() > 2 {
             misses.push(format!(
                 "a request opened on its own after the tool turn:\n{}",
-                bodies[3]
+                bodies[2]
             ));
         }
         let frame = repainted_frame_after_resize(&mut pty, 40, 100);
@@ -3187,7 +3179,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
             wait_for_squeezed_after(&mut pty, "done-second-k7s", next_at, "the draft's own turn");
             pty.read_for(Duration::from_millis(500));
             let bodies = fake.bodies();
-            if bodies.len() != 4 || !bodies[3].contains("draft-b-k7s") {
+            if bodies.len() != 3 || !bodies[2].contains("draft-b-k7s") {
                 misses.push(format!(
                     "Enter on the surviving draft did not open its own request:\n{}",
                     bodies.join("\n---\n")
@@ -3300,8 +3292,7 @@ mod sent_line_failed_macro_and_sigterm {
     /// prompt cells with a faded `(sent mid-turn)` marker. Alt+Up on the
     /// empty composer brings nothing back. A later `late-three` is queued,
     /// Alt+Up pulls THAT line (not a sent one) into the composer, Enter
-    /// re-queues it, and releasing B sends it. Each delivery is followed by
-    /// a text-only request for the reply, so five requests in all. Each
+    /// re-queues it, and releasing B sends it; three requests in all. Each
     /// drained line reaches the model as its result's notification copy and
     /// once more in the user turn right after that result.
     #[test]
@@ -3312,9 +3303,7 @@ mod sent_line_failed_macro_and_sigterm {
         let tool_b = dir.join("tool-b");
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
-            Reply::Text("noted-w3s".to_string()),
             sleep_call(&tool_b),
-            Reply::Text("noted-late-w3s".to_string()),
             Reply::Text("done-w3s".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
@@ -3343,8 +3332,7 @@ mod sent_line_failed_macro_and_sigterm {
             "two lines queued while tool A slept did not show `pending: 2`:\n{frame}"
         );
 
-        // Release A: the queue is drained into request 2, which answers in
-        // text; request 3 asks for B.
+        // Release A: the queue is drained into request 2, which asks for B.
         fs::write(dir.join("tool-a-release"), b"").unwrap();
         wait_for_file(
             &mut pty,
@@ -3372,9 +3360,9 @@ mod sent_line_failed_macro_and_sigterm {
              still running):\n{frame}"
             ));
         }
-        if fake.served() != 3 {
+        if fake.served() != 2 {
             misses.push(format!(
-                "expected three requests after tool A was released, got {}",
+                "expected two requests after tool A was released, got {}",
                 fake.served()
             ));
         }
@@ -3431,7 +3419,7 @@ mod sent_line_failed_macro_and_sigterm {
                 "after Alt+Up took the only queued line the strip still shows `pending:`:\n{frame}"
             ));
         }
-        if fake.served() != 3 {
+        if fake.served() != 2 {
             misses.push(format!(
                 "Alt+Up moved the turn on ({} requests served)",
                 fake.served()
@@ -3447,14 +3435,14 @@ mod sent_line_failed_macro_and_sigterm {
             ));
         }
 
-        // Release B; the re-queued line rides request 4.
+        // Release B; the re-queued line rides request 3.
         fs::write(dir.join("tool-b-release"), b"").unwrap();
         wait_for_squeezed_after(&mut pty, "done-w3s", turn_at, "the turn's final reply");
         wait_until_no_pending(&mut pty);
         let bodies = fake.bodies();
-        if bodies.len() != 5 {
+        if bodies.len() != 3 {
             misses.push(format!(
-                "expected five requests, got {}:\n{}",
+                "expected three requests, got {}:\n{}",
                 bodies.len(),
                 bodies.join("\n---\n")
             ));
@@ -3469,27 +3457,27 @@ mod sent_line_failed_macro_and_sigterm {
                     ));
                 }
             }
-            let times = bodies[3].matches("late-three-w3").count();
+            let times = bodies[2].matches("late-three-w3").count();
             if times != MID_TURN_COPIES {
                 misses.push(format!(
-                    "the line re-queued during tool B appears {times} times in request 4; \
+                    "the line re-queued during tool B appears {times} times in request 3; \
                      expected {MID_TURN_COPIES} (notification copy + user turn):\n{}",
-                    bodies[3]
+                    bodies[2]
                 ));
             }
             // A resurrected line would be sent again as a new user message.
             for line in ["sent-one-w3", "sent-two-w3"] {
-                let times = bodies[3].matches(line).count();
+                let times = bodies[2].matches(line).count();
                 if times != MID_TURN_COPIES {
                     misses.push(format!(
-                        "`{line}` appears {times} times in request 4; expected {MID_TURN_COPIES} \
+                        "`{line}` appears {times} times in request 3; expected {MID_TURN_COPIES} \
                          (notification copy + user turn); more means it was sent again, fewer \
                          means the user turn is missing:\n{}",
-                        bodies[3]
+                        bodies[2]
                     ));
                 }
             }
-            let rows = messages(&bodies[3]);
+            let rows = messages(&bodies[2]);
             let drained = rows
                 .iter()
                 .position(|r| r.0 == "tool" && r.1.contains("sent-one-w3"));
@@ -3508,7 +3496,7 @@ mod sent_line_failed_macro_and_sigterm {
                     "the message after the drained round's tool result is not a user turn \
                      carrying the two-message header and both lines oldest first \
                      (got {next:?}):\n{}",
-                    bodies[3]
+                    bodies[2]
                 ));
             }
             let last_tool = rows.iter().rposition(|r| r.0 == "tool");
@@ -3523,7 +3511,7 @@ mod sent_line_failed_macro_and_sigterm {
                 misses.push(format!(
                     "the message after the last tool result is not a user turn carrying the \
                      mid-turn header and `late-three-w3` (got {next:?}):\n{}",
-                    bodies[3]
+                    bodies[2]
                 ));
             }
         }

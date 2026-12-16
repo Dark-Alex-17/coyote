@@ -736,7 +736,7 @@ fn build_chat_completions_body(
 /// (e.g. openai.gpt-*), and text blocks mixed with toolResult blocks for
 /// non-Claude models, so both cache points and the user's mid-turn text are
 /// only sent to Anthropic models.
-fn is_anthropic_model(model: &Model) -> bool {
+pub(super) fn is_anthropic_model(model: &Model) -> bool {
     let name = model.real_name();
     name.contains("anthropic.") || name.contains("claude")
 }

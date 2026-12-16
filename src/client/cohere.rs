@@ -56,9 +56,6 @@ pub(super) fn prepare_chat_completions(
     {
         obj.insert("p".to_string(), top_p);
     }
-    if body["tool_choice"] == "none" {
-        body["tool_choice"] = "NONE".into();
-    }
 
     let mut request_data = RequestData::new(url, body);
 
@@ -478,7 +475,7 @@ mod tests {
     }
 
     #[test]
-    fn a_text_only_request_sends_cohere_tool_choice_none() {
+    fn forbid_tool_calls_leaves_the_chat_body_unchanged() {
         let client = CohereClient {
             app_config: Arc::new(AppConfig::default()),
             config: CohereConfig {
@@ -488,12 +485,15 @@ mod tests {
             },
             model: Model::new("cohere-test", "command-test"),
         };
+        let body = |forbid| {
+            prepare_chat_completions(&client, tools_data(forbid))
+                .unwrap()
+                .body
+        };
 
-        let body = prepare_chat_completions(&client, tools_data(true)).unwrap().body;
-        assert_eq!(body["tool_choice"], "NONE", "body: {body}");
-        assert!(body["tools"].is_array(), "body: {body}");
-
-        let body = prepare_chat_completions(&client, tools_data(false)).unwrap().body;
-        assert!(body.get("tool_choice").is_none(), "body: {body}");
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
     }
 }

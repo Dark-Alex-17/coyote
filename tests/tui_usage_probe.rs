@@ -1815,8 +1815,7 @@ mod session_undo_and_rename {
     /// After a tool turn that took a line mid-turn, one `.undo` puts the line
     /// back in the composer; sending it again goes to the model once, as a
     /// user prompt after the kept opener, with nothing of the reply that
-    /// followed the line (the text-only answer to it included) and every
-    /// tool call still answered by its result.
+    /// followed the line and every tool call still answered by its result.
     #[test]
     fn a_resent_line_after_undo_reaches_the_model_once_without_the_undone_reply() {
         let dir = fresh_config_dir("probe-undo-resend");
@@ -1824,7 +1823,6 @@ mod session_undo_and_rename {
         let tool_a = dir.join("tool-a");
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
-            Reply::Text("forced-answer-p7q".to_string()),
             Reply::Text("undone-reply-p7q".to_string()),
             Reply::Text("fresh-reply-p7q".to_string()),
         ]);
@@ -1858,7 +1856,7 @@ mod session_undo_and_rename {
         wait_until_no_pending(&mut pty);
         assert_eq!(
             fake.served(),
-            3,
+            2,
             "the mid-turn line went out as its own turn"
         );
 
@@ -1885,8 +1883,8 @@ mod session_undo_and_rename {
         quit_declining_save(&mut pty);
 
         let bodies = fake.bodies();
-        assert_eq!(bodies.len(), 4, "{bodies:?}");
-        let last = &bodies[3];
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        let last = &bodies[2];
         let rows = messages(last);
         let users: Vec<&str> = rows
             .iter()
@@ -1909,10 +1907,6 @@ mod session_undo_and_rename {
         assert!(
             !last.contains("undone-reply-p7q"),
             "the reply that followed the undone line still reached the model: {rows:?}"
-        );
-        assert!(
-            !last.contains("forced-answer-p7q"),
-            "the reply to the undone line still reached the model: {rows:?}"
         );
         let called: Vec<&String> = rows.iter().flat_map(|r| r.2.iter()).collect();
         let answered: Vec<&String> = rows.iter().filter_map(|r| r.3.as_ref()).collect();
@@ -2371,9 +2365,8 @@ mod drained_undo_and_unsaved_exit {
     use super::common::tui_harness::*;
 
     /// A tool sleeps while two lines are typed, so both ride the request
-    /// after its result, which asks for one text-only answer to both. The
-    /// first `.undo` takes both lines, that answer and the reply that
-    /// followed them off the screen, keeps the opener, and hands the
+    /// after its result. The first `.undo` takes both lines and the reply
+    /// that followed them off the screen, keeps the opener, and hands the
     /// lines back in the composer; the second takes the opener back. A line
     /// sent next reaches the model with none of the undone text.
     #[test]
@@ -2383,7 +2376,6 @@ mod drained_undo_and_unsaved_exit {
         let tool_a = dir.join("tool-a");
         let fake = FakeLlm::start(vec![
             sleep_call(&tool_a),
-            Reply::Text("forced-answer-d4n".to_string()),
             Reply::Text("after-reply-d4n".to_string()),
             Reply::Text("fresh-reply-d4n".to_string()),
         ]);
@@ -2414,7 +2406,7 @@ mod drained_undo_and_unsaved_exit {
         fs::write(dir.join("tool-a-release"), b"").unwrap();
         wait_for_squeezed_after(&mut pty, "after-reply-d4n", turn_at, "the reply");
         wait_until_no_pending(&mut pty);
-        assert_eq!(fake.served(), 3, "the two lines did not ride one request");
+        assert_eq!(fake.served(), 2, "the two lines did not ride one request");
 
         clear_any_draft(&mut pty);
         pty.send(b".undo\r").unwrap();
@@ -2428,7 +2420,6 @@ mod drained_undo_and_unsaved_exit {
         );
         assert!(
             !flat.contains("after-reply-d4n")
-                && !flat.contains("forced-answer-d4n")
                 && flat.matches("mid-one-d4n").count() == 1
                 && flat.matches("mid-two-d4n").count() == 1,
             "one undo left a drained line or its reply on screen:\n{frame}"
@@ -2456,13 +2447,12 @@ mod drained_undo_and_unsaved_exit {
         quit_declining_save(&mut pty);
 
         let bodies = fake.bodies();
-        assert_eq!(bodies.len(), 4, "{bodies:?}");
-        let last = &bodies[3];
+        assert_eq!(bodies.len(), 3, "{bodies:?}");
+        let last = &bodies[2];
         for undone in [
             "opener-d4n",
             "mid-one-d4n",
             "mid-two-d4n",
-            "forced-answer-d4n",
             "after-reply-d4n",
         ] {
             assert!(

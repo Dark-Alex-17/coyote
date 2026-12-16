@@ -224,11 +224,9 @@ impl TurnDriver<'_> {
             if forced && tool_results.is_empty() && !abort_signal.aborted_ctrlc() {
                 if has_visible_text(&output) {
                     input.attach_forced_reply(output);
-                    mid_turn = None;
                 }
                 // An empty forced reply attaches nothing: the same rounds go
-                // again with tools allowed, and `mid_turn` stays so the next
-                // response is checked for a reply.
+                // again with tools allowed.
                 continue;
             }
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
@@ -275,17 +273,23 @@ impl TurnDriver<'_> {
                         .unwrap_or_default();
                     input = input.merge_tool_results(output, tool_results);
                     if !delivered.is_empty() {
-                        let mut messages = mid_turn.take().map(|s| s.messages).unwrap_or_default();
-                        messages.extend(delivered);
-                        mid_turn = Some(MidTurnReply {
-                            messages,
-                            reminders: 0,
-                        });
+                        let model = input.role().model();
+                        let forces = model.forces_mid_turn_reply() && !app.dry_run;
+                        let reminds = model.reminds_unanswered_mid_turn_messages();
                         // The forced request goes out before any checkpoint:
                         // its reply has to land on the round still in flight.
-                        if input.role().model().accepts_tool_choice_none() && !app.dry_run {
+                        if forces {
                             input.set_reply_only(true);
                             continue;
+                        }
+                        if reminds {
+                            let mut messages =
+                                mid_turn.take().map(|s| s.messages).unwrap_or_default();
+                            messages.extend(delivered);
+                            mid_turn = Some(MidTurnReply {
+                                messages,
+                                reminders: 0,
+                            });
                         }
                     }
                     let (next, checkpoint) = ctx.maybe_checkpoint_tool_loop(input)?;
@@ -1203,7 +1207,7 @@ mod tests {
         .expect("the two-round turn did not finish within 5s");
 
         assert_eq!(outcome, TurnOutcome::Completed);
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     /// One tool round through `eval_tool_calls`, so a queued user line is
@@ -1251,11 +1255,19 @@ mod tests {
         .expect("the scripted turn did not finish within 5s")
     }
 
+    fn claude_ctx() -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.model = Model::new("claude", "claude-sonnet-4-5");
+        ctx
+    }
+
     #[tokio::test]
     #[serial]
     async fn a_delivered_message_gets_a_text_only_request_and_its_reply_is_kept() {
-        let mut ctx = silent_ctx();
-        ctx.session = Some(Session::default());
+        let mut ctx = claude_ctx();
+        let mut session = Session::default();
+        session.set_model(ctx.model.clone());
+        ctx.session = Some(session);
         ctx.notification_queue
             .push(SystemNotification::user_message("status?"));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1314,7 +1326,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn ctrl_c_during_the_text_only_request_ends_the_turn() {
-        let mut ctx = silent_ctx();
+        let mut ctx = claude_ctx();
         ctx.notification_queue
             .push(SystemNotification::user_message("status?"));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1362,7 +1374,7 @@ mod tests {
         let mut ctx = silent_ctx();
         let mut data = ModelData::new("small-window");
         data.max_input_tokens = Some(8_000);
-        let model = Model::from_config("openai", &[data]).remove(0);
+        let model = Model::from_config("claude", &[data]).remove(0);
         ctx.model = model.clone();
         let mut session = Session::default();
         session.set_model(model);
@@ -1420,8 +1432,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn an_empty_forced_reply_is_retried_with_tools_and_then_reminded() {
-        let mut ctx = silent_ctx();
+    async fn an_empty_forced_reply_is_retried_with_tools_and_not_reminded() {
+        let mut ctx = claude_ctx();
         ctx.notification_queue
             .push(SystemNotification::user_message("status?"));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1445,10 +1457,7 @@ mod tests {
                 }
                 4 => {
                     assert!(!input.reply_only());
-                    assert_eq!(
-                        last_result(input).unanswered_user_messages,
-                        vec!["status?".to_string()]
-                    );
+                    assert!(last_result(input).unanswered_user_messages.is_empty());
                     boxed_completion(async { Ok(("done".to_string(), vec![])) })
                 }
                 n => panic!("unexpected call {n}"),
@@ -1471,7 +1480,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn without_tool_choice_none_tool_only_rounds_get_at_most_two_reminders() {
+    async fn claude_on_bedrock_gets_at_most_two_reminders_over_tool_only_rounds() {
         let mut ctx = bedrock_ctx();
         let reminded = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&reminded);
@@ -1500,7 +1509,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn without_tool_choice_none_a_visible_reply_stops_the_reminders() {
+    async fn claude_on_bedrock_stops_being_reminded_after_a_visible_reply() {
         let mut ctx = bedrock_ctx();
         let reminded = Arc::new(Mutex::new(Vec::new()));
         let record = Arc::clone(&reminded);
@@ -1529,8 +1538,42 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_message_queued_during_the_forced_request_is_forced_at_the_next_round() {
+    async fn an_openai_model_gets_neither_a_forced_request_nor_reminders() {
         let mut ctx = silent_ctx();
+        ctx.model = Model::new("openai", "gpt-4o");
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            assert!(!input.reply_only());
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                2 => {
+                    assert_eq!(
+                        last_result(input).user_messages,
+                        vec!["status?".to_string()]
+                    );
+                    tool_round(ctx, "")
+                }
+                3 => {
+                    assert!(last_result(input).unanswered_user_messages.is_empty());
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+                n => panic!("unexpected call {n}"),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_message_queued_during_the_forced_request_is_forced_at_the_next_round() {
+        let mut ctx = claude_ctx();
         ctx.notification_queue
             .push(SystemNotification::user_message("first?"));
         let calls = Arc::new(AtomicUsize::new(0));
@@ -1584,7 +1627,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn two_messages_in_one_round_get_one_forced_request() {
-        let mut ctx = silent_ctx();
+        let mut ctx = claude_ctx();
         ctx.notification_queue
             .push(SystemNotification::user_message("first?"));
         ctx.notification_queue

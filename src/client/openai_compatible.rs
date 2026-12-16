@@ -392,6 +392,32 @@ mod tests {
     }
 
     #[test]
+    fn forbid_tool_calls_leaves_both_wire_bodies_unchanged() {
+        for wire in [WireApi::Chat, WireApi::Responses] {
+            let client = make_client(compat_config(Some(wire)));
+            let body = |forbid| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(prepare_chat_completions(
+                        &client,
+                        &ReqwestClient::new(),
+                        tools_data(forbid),
+                    ))
+                    .unwrap()
+                    .0
+                    .body
+            };
+
+            let forced = body(true);
+            assert_eq!(forced, body(false), "{wire:?}");
+            assert!(forced.get("tool_choice").is_none(), "{forced}");
+            assert!(forced["tools"].is_array(), "{forced}");
+        }
+    }
+
+    #[test]
     fn bogus_wire_api_is_a_config_error() {
         let err = serde_yaml::from_str::<OpenAICompatibleConfig>("wire_api: bogus")
             .unwrap_err()

@@ -1133,17 +1133,14 @@ mod queue_vi_and_headless {
     /// only in requests.
     const RESUME_MARK: &str = "Automatic message from coyote, not from the user";
 
-    /// A line sent during a tool round makes the next request forbid tool
-    /// calls; its text reply is shown as assistant text, and the request
-    /// after it allows tools again and ends with the resume prompt. The
-    /// saved session keeps the reply and never the resume prompt, and a
+    /// On Claude, a line sent during a tool round makes the next request
+    /// forbid tool calls; its text reply is shown as assistant text, and the
+    /// request after it allows tools again and ends with the resume prompt.
+    /// The saved session keeps the reply and never the resume prompt, and a
     /// resumed session shows the reply.
-    fn a_line_sent_mid_turn_gets_a_visible_reply(
-        scenario: &str,
-        write_config: WriteConfig,
-        tool_choice_none: serde_json::Value,
-    ) {
-        let dir = fresh_config_dir(scenario);
+    #[test]
+    fn a_line_sent_mid_turn_gets_a_visible_reply() {
+        let dir = fresh_config_dir("forced-reply-claude");
         let _guard = TempDirGuard(dir.clone());
         let tool_a = dir.join("tool-a");
         let fake = FakeLlm::start(vec![
@@ -1151,7 +1148,7 @@ mod queue_vi_and_headless {
             Reply::Text("noted, still on it f7r".to_string()),
             Reply::Text("all done f7r".to_string()),
         ]);
-        write_config(&dir, &fake);
+        write_fake_claude_config(&dir, &fake);
         replace_in_config(&dir, "save_session: false", "save_session: true");
         write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
         let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
@@ -1180,7 +1177,12 @@ mod queue_vi_and_headless {
             "the line did not ride the tool round:\n{}",
             bodies[1]
         );
-        assert_eq!(forced["tool_choice"], tool_choice_none, "{}", bodies[1]);
+        assert_eq!(
+            forced["tool_choice"],
+            serde_json::json!({"type": "none"}),
+            "{}",
+            bodies[1]
+        );
         assert!(
             forced["tools"].is_array(),
             "the tools were not declared:\n{}",
@@ -1189,6 +1191,19 @@ mod queue_vi_and_headless {
         assert!(
             !forced["messages"].to_string().contains("cache_control"),
             "the forced request marked a message for caching:\n{}",
+            bodies[1]
+        );
+        let last_tool_cached = forced["tools"]
+            .as_array()
+            .and_then(|tools| tools.last())
+            .is_some_and(|tool| tool["cache_control"].is_object());
+        let last_system_cached = forced["system"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .is_some_and(|block| block["cache_control"].is_object());
+        assert!(
+            last_tool_cached || last_system_cached,
+            "the forced request dropped the tools and system cache marks:\n{}",
             bodies[1]
         );
         let resumed: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
@@ -1228,22 +1243,43 @@ mod queue_vi_and_headless {
         quit_and_check(&mut pty);
     }
 
+    /// Only Claude through Anthropic's API is forced: on an
+    /// OpenAI-compatible model the request carrying a line sent mid-turn
+    /// leaves tool_choice unset and no text-only request follows it.
     #[test]
-    fn a_line_sent_mid_turn_gets_a_visible_reply_claude() {
-        a_line_sent_mid_turn_gets_a_visible_reply(
-            "forced-reply-claude",
-            write_fake_claude_config,
-            serde_json::json!({"type": "none"}),
-        );
-    }
+    fn a_line_sent_mid_turn_is_not_forced_on_an_openai_compatible_model() {
+        let dir = fresh_config_dir("unforced-openai");
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("all done u5n".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
 
-    #[test]
-    fn a_line_sent_mid_turn_gets_a_visible_reply_openai() {
-        a_line_sent_mid_turn_gets_a_visible_reply(
-            "forced-reply-openai",
-            write_fake_llm_config,
-            serde_json::json!("none"),
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work u5n\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
         );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going u5n\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done u5n", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 2, "{}", bodies.join("\n---\n"));
+        assert!(bodies[1].contains("how is it going u5n"), "{}", bodies[1]);
+        let after: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(after.get("tool_choice").is_none(), "{}", bodies[1]);
+        quit_and_check(&mut pty);
     }
 
     /// A root agent that may spawn agents on the `fake` client, and the
@@ -2726,7 +2762,6 @@ mod editor_status_history_reset_and_bare_agent {
             Reply::Text("reply-two-w4q".to_string()),
             Reply::Text("reply-three-w4q".to_string()),
             sleep_call(&tool),
-            Reply::Text("noted-held-w4q".to_string()),
             Reply::Text("done-w4q".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
@@ -2800,11 +2835,9 @@ mod editor_status_history_reset_and_bare_agent {
         wait_for_squeezed_after(&mut pty, "done-w4q", turn_at, "the turn's final reply");
         pty.read_for(Duration::from_millis(1200));
         let bodies = fake.bodies();
-        // The fifth request is the text-only one that answers the held
-        // draft; the sixth resumes the turn.
-        if bodies.len() != 6 {
+        if bodies.len() != 5 {
             misses.push(format!(
-                "expected six requests, got {}:\n{}",
+                "expected five requests, got {}:\n{}",
                 bodies.len(),
                 bodies.join("\n---\n")
             ));

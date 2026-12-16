@@ -1641,9 +1641,9 @@ mod suspend_and_signals {
     /// away queues the line (the strip above the field shows `pending: 1`
     /// and the text) and never ends the turn or the process. Once the tool
     /// is released the driver hands the queued line to the model at the
-    /// tool-round boundary, so the fake serves exactly three requests: the
-    /// second carries the draft and asks for the text-only reply to it, the
-    /// third resumes the turn. The strip is gone and the composer is empty.
+    /// tool-round boundary, so the fake serves exactly two requests, the
+    /// second carrying the draft, the strip is gone and the composer is
+    /// empty.
     #[test]
     fn enter_on_a_draft_while_a_tool_sleeps_queues_it_and_the_model_gets_it_next_round() {
         let dir = fresh_config_dir("enter-mid-tool");
@@ -1654,7 +1654,6 @@ mod suspend_and_signals {
                 name: "fixture_sleep".to_string(),
                 arguments: format!("{{\"marker\": \"{}\"}}", marker.display()),
             },
-            Reply::Text("noted r12-d".to_string()),
             Reply::Text("fixture done r12-a".to_string()),
         ]);
         write_fake_llm_config_with(&dir, &fake, "");
@@ -1708,7 +1707,7 @@ mod suspend_and_signals {
         pty.read_for(Duration::from_millis(800));
         assert_eq!(
             fake.served(),
-            3,
+            2,
             "the queued line did not ride into the tool round as a notification"
         );
         let bodies = fake.bodies();

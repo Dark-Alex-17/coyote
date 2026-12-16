@@ -456,7 +456,7 @@ pub fn gemini_build_chat_completions_body(
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
-        forbid_tool_calls,
+        forbid_tool_calls: _,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -644,9 +644,6 @@ pub fn gemini_build_chat_completions_body(
             })
             .collect();
         body["tools"] = json!([{ "functionDeclarations": function_declarations }]);
-    }
-    if forbid_tool_calls {
-        body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
     }
 
     Ok(body)
@@ -1737,41 +1734,48 @@ mod tests {
     }
 
     #[test]
-    fn a_text_only_request_forbids_tools_on_every_vertex_family() {
-        let client = |name: &str, model: &str| VertexAIClient {
-            model: Model::new(name, model),
-            ..mistral_client(name)
+    fn a_text_only_request_forbids_tools_on_vertex_claude() {
+        let claude = VertexAIClient {
+            model: Model::new("vertex-claude-none-test", "claude-sonnet-4"),
+            ..mistral_client("vertex-claude-none-test")
         };
-        let claude = client("vertex-claude-none-test", "claude-sonnet-4");
-        let gemini = client("vertex-gemini-none-test", "gemini-2.5-pro");
-        let mistral = mistral_client("vertex-mistral-none-test");
-        let body = |client: &VertexAIClient, category, forbid| {
-            prepare_chat_completions(client, tools_data(forbid), category)
+        let body = |forbid| {
+            prepare_chat_completions(&claude, tools_data(forbid), &ModelCategory::Claude)
                 .unwrap()
                 .body
         };
 
-        let claude_body = body(&claude, &ModelCategory::Claude, true);
-        assert_eq!(claude_body["tool_choice"], json!({ "type": "none" }), "{claude_body}");
-        assert!(claude_body["tools"].is_array(), "{claude_body}");
-        assert!(
-            !claude_body["messages"].to_string().contains("cache_control"),
-            "{claude_body}"
-        );
-        let gemini_body = body(&gemini, &ModelCategory::Gemini, true);
-        assert_eq!(
-            gemini_body["toolConfig"],
-            json!({ "functionCallingConfig": { "mode": "NONE" } }),
-            "{gemini_body}"
-        );
-        assert!(gemini_body["tools"].is_array(), "{gemini_body}");
-        let mistral_body = body(&mistral, &ModelCategory::Mistral, true);
-        assert_eq!(mistral_body["tool_choice"], "none", "{mistral_body}");
-        assert!(mistral_body["tools"].is_array(), "{mistral_body}");
+        let forced = body(true);
+        assert_eq!(forced["tool_choice"], json!({ "type": "none" }), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
+        assert!(!forced["messages"].to_string().contains("cache_control"), "{forced}");
+        assert!(body(false).get("tool_choice").is_none());
+    }
 
-        assert!(body(&claude, &ModelCategory::Claude, false).get("tool_choice").is_none());
-        assert!(body(&gemini, &ModelCategory::Gemini, false).get("toolConfig").is_none());
-        assert!(body(&mistral, &ModelCategory::Mistral, false).get("tool_choice").is_none());
+    #[test]
+    fn forbid_tool_calls_leaves_the_gemini_body_unchanged() {
+        let model = Model::new("vertexai", "gemini-test");
+        let body = |forbid| gemini_build_chat_completions_body(tools_data(forbid), &model).unwrap();
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("toolConfig").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_vertex_mistral_body_unchanged() {
+        let client = mistral_client("vertex-mistral-forbid-test");
+        let body = |forbid| {
+            prepare_chat_completions(&client, tools_data(forbid), &ModelCategory::Mistral)
+                .unwrap()
+                .body
+        };
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
     }
 
     #[test]

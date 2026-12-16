@@ -301,12 +301,27 @@ impl Model {
         }
     }
 
-    /// Whether a request may forbid tool calls for one response (tool_choice
-    /// none) while tools stay declared. Bedrock Converse has no such choice, and
-    /// `no_tool_choice_none` opts a model out; either way a message typed
-    /// mid-turn is answered through reminders instead.
-    pub fn accepts_tool_choice_none(&self) -> bool {
-        !self.data.no_tool_choice_none && self.provider() != "bedrock"
+    /// Whether a message typed mid-turn is answered by a request that forbids
+    /// tool calls for one response (tool_choice none) while tools stay
+    /// declared. Only Claude through Anthropic's Messages API (the claude
+    /// provider and Vertex AI's Claude models), which often answers such a
+    /// message only in hidden thinking.
+    pub fn forces_mid_turn_reply(&self) -> bool {
+        match self.provider() {
+            "claude" => true,
+            "vertexai" => {
+                ModelCategory::from_str(self.real_name()).ok() == Some(ModelCategory::Claude)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a message typed mid-turn that the model left unanswered is
+    /// repeated to it on the next rounds. Only Claude on Bedrock, which shares
+    /// the hidden-thinking habit but whose Converse API cannot forbid tool
+    /// calls for one response.
+    pub fn reminds_unanswered_mid_turn_messages(&self) -> bool {
+        self.provider() == "bedrock" && super::bedrock::is_anthropic_model(self)
     }
 
     pub fn system_prompt_prefix(&self) -> Option<&str> {
@@ -456,8 +471,6 @@ pub struct ModelData {
     pub(crate) no_system_message: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_user_after_tool: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) no_tool_choice_none: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) system_prompt_prefix: Option<String>,
 
@@ -829,23 +842,35 @@ reasoning_levels: [none, low, medium, high]
     }
 
     #[test]
-    fn model_data_reads_no_tool_choice_none() {
-        let data: ModelData = serde_yaml::from_str("name: x\nno_tool_choice_none: true\n").unwrap();
-        assert!(data.no_tool_choice_none);
+    fn mid_turn_reply_is_forced_only_for_claude_through_anthropics_api() {
+        assert!(Model::new("claude", "claude-sonnet-4-5").forces_mid_turn_reply());
+        assert!(Model::new("vertexai", "claude-sonnet-4-5@20250929").forces_mid_turn_reply());
+        assert!(!Model::new("vertexai", "gemini-2.5-pro").forces_mid_turn_reply());
+        assert!(!Model::new("vertexai", "mistral-large").forces_mid_turn_reply());
+        assert!(!Model::new("openai", "gpt-4o").forces_mid_turn_reply());
+        assert!(!Model::new("openai-compatible", "claude-sonnet-4-5").forces_mid_turn_reply());
+        assert!(!Model::new("gemini", "gemini-2.5-pro").forces_mid_turn_reply());
+        assert!(!Model::new("cohere", "command-r").forces_mid_turn_reply());
+        assert!(
+            !Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0")
+                .forces_mid_turn_reply()
+        );
     }
 
     #[test]
-    fn tool_choice_none_is_refused_on_bedrock_and_by_opted_out_models() {
-        assert!(Model::new("openai", "gpt-4o").accepts_tool_choice_none());
-        assert!(Model::new("claude", "claude-sonnet-4-5").accepts_tool_choice_none());
+    fn unanswered_mid_turn_messages_are_repeated_only_to_claude_on_bedrock() {
+        for name in [
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ] {
+            assert!(Model::new("bedrock", name).reminds_unanswered_mid_turn_messages());
+        }
         assert!(
-            !Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0")
-                .accepts_tool_choice_none()
+            !Model::new("bedrock", "mistral.mistral-large-2402-v1:0")
+                .reminds_unanswered_mid_turn_messages()
         );
-
-        let mut opted_out = Model::new("openai", "gpt-4o");
-        opted_out.data.no_tool_choice_none = true;
-        assert!(!opted_out.accepts_tool_choice_none());
+        assert!(!Model::new("claude", "claude-sonnet-4-5").reminds_unanswered_mid_turn_messages());
+        assert!(!Model::new("openai", "gpt-4o").reminds_unanswered_mid_turn_messages());
     }
 
     #[test]
