@@ -6725,7 +6725,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.rnsd`.",
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
-        "`.mesh config show` lists your whole user hash, session hash and session id and the interfaces that came up (`local rnsd at 127.0.0.1:37428 connected`; on Linux and Android `local rnsd at @rns/default`, the abstract socket, in place of the address).",
+        "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
         "`Local rnsd at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
@@ -13423,7 +13423,7 @@ mod mesh_docs {
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
             "the rows kept from an earlier run included",
-            "when it sits on a relay, that is the local rnsd reports a `TCPClientInterface` online",
+            "when it sits on a relay, that is when the local rnsd reports a `TCPClientInterface` online",
             "A relay that is configured but not connected does not count.",
             "one whose local rnsd runs no AutoInterface, on relays alone",
             "A session with an empty peer table on a LAN-only rnsd, with no relay up, still gets the sentence when it asks.",
