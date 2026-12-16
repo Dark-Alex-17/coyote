@@ -332,6 +332,67 @@ fn a_submit_to_a_missing_group_fails_and_queues_nothing() {
 }
 
 #[test]
+fn a_submit_after_a_known_and_an_unknown_run_fails_and_queues_nothing_more() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let first = coyote(sandbox, &["--run", "--run-stashed", "first"], None, None);
+    assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
+
+    let output = coyote(
+        sandbox,
+        &["--run", "--run-after", "1,99", "second"],
+        None,
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(output.stdout.is_empty(), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).starts_with("error: no run 99 ("),
+        "{}",
+        describe(&output)
+    );
+    assert!(!record_dir(sandbox, 2).exists());
+    let next = coyote(
+        sandbox,
+        &["--run", "--json", "--run-stashed", "third"],
+        None,
+        None,
+    );
+    assert_eq!(next.status.code(), Some(0), "{}", describe(&next));
+    let record: Value = serde_json::from_slice(&next.stdout).unwrap();
+    assert_eq!(record["id"], 2, "the refused submit used up an id");
+}
+
+#[test]
+fn a_submit_modifier_without_run_or_a_bad_value_is_rejected_by_clap() {
+    let sandbox = RunsSandbox::new("cache");
+
+    for args in [
+        &["--run-label", "demo", "x"][..],
+        &["--run-delay", "10m", "x"],
+        &["--run", "--run-priority", "high", "x"],
+        &["--run", "--run-after", "first", "x"],
+    ] {
+        let output = coyote(&sandbox, args, None, None);
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{args:?}\n{}", describe(&output));
+        assert!(
+            text(&output.stderr).starts_with("error: "),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+    }
+    assert!(!sandbox.runs_dir().exists());
+}
+
+#[test]
 fn a_submit_after_an_unknown_run_fails_and_queues_nothing() {
     let sandbox = AutostartSandbox::new("cache");
     let sandbox = sandbox.sandbox();
