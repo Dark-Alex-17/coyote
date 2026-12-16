@@ -63,6 +63,9 @@ pub(crate) enum OverlayKind {
     Notices,
     /// One notification opened from the list, over it or beside it.
     Notice(NoticeFocus),
+    /// The runs screen, over the transcript like the notifications; its
+    /// keys are its own (`tui::runs::runs_key`).
+    Runs,
 }
 
 /// Which of an opened notification and the list beside it takes the keys.
@@ -327,6 +330,10 @@ pub(crate) enum Action {
     TodoPopupBottom,
     /// Open the tasks pop-up, or close it when it is open.
     ToggleRoster,
+    /// Open the runs screen, or close it when it is open.
+    ToggleRuns,
+    /// A key for the runs screen, which maps it itself.
+    RunsKey(KeyEvent),
     /// Open the key help, or close it when it is open.
     ToggleHelp,
     /// Move the key help by this many lines, down when positive.
@@ -559,6 +566,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Composer, "Ctrl+T", "Open the transcript view"),
         row(Composer, "Alt+T", "Show or hide the tasks pop-up"),
         row(Composer, "Alt+S", "Open the threads pop-up"),
+        row(Composer, "Alt+R", "Show or hide the runs screen"),
         row(
             Composer,
             "Alt+X",
@@ -939,6 +947,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Todo) => return todo_key(key, code),
         Layer::Overlay(OverlayKind::Notices) => return notices_key(key, code),
         Layer::Overlay(OverlayKind::Notice(focus)) => return notice_key(key, code, focus),
+        Layer::Overlay(OverlayKind::Runs) => return Action::RunsKey(key),
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
@@ -1067,6 +1076,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         None => match code {
             KeyCode::Char('t') if alt && !ctrl => Action::ToggleRoster,
             KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
+            KeyCode::Char('r') if alt && !ctrl => Action::ToggleRuns,
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
             KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
             KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
@@ -3524,6 +3534,11 @@ mod tests {
                     IDLE,
                     Action::OpenThreads,
                 )],
+            ),
+            (
+                H::Composer,
+                "Alt+R",
+                vec![(alt(KeyCode::Char('r')), IDLE, Action::ToggleRuns)],
             ),
             (
                 H::Composer,

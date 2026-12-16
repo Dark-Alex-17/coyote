@@ -8,6 +8,7 @@ use super::pager::session_entries;
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
+use super::runs::RunsFeed;
 use super::sink::{LendJob, TuiPrompter, TuiSink, UiMsg, unattended_answer};
 use super::terminal::Screen;
 use super::{App, CONTROL_TASK_WAIT, Command, FooterInfo, events, queued, redirect, render};
@@ -17,6 +18,7 @@ use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
+use crate::runs::paths::RunsPaths;
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
@@ -750,6 +752,8 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // does: the palette's command set in particular, which is otherwise
     // the bare one until the first command hands the context back.
     app.sync_from_ctx(&mut ctx);
+    app.runs
+        .attach(RunsFeed::start(RunsPaths::resolve(), tx.clone()));
     // A session resumed at launch shows its history, as the REPL prints it.
     if let Some(session) = &ctx.session {
         let (compressed, active) = crate::repl::replay::snapshot(session);
