@@ -14,8 +14,8 @@ use std::fs;
 pub(crate) struct McpServerRow {
     pub(crate) name: String,
     pub(crate) enabled_here: bool,
-    /// `None` for a server left out for missing secrets, whose entry is
-    /// not loaded.
+    /// Taken from the written mcp.json entry for a server left out for
+    /// missing secrets; `None` when neither names a known transport.
     pub(crate) transport: Option<&'static str>,
     /// The command line of a stdio server, or the URL of a remote one, as
     /// written in mcp.json, so a vault placeholder is never resolved.
@@ -115,6 +115,11 @@ fn written_servers(no_workspace_mcp: bool) -> Map<String, Value> {
     servers
 }
 
+fn written_transport(entry: &Value) -> Option<McpTransportType> {
+    let transport = entry.get("type")?;
+    serde_json::from_value(transport.clone()).ok()
+}
+
 fn written_target(entry: &Value, remote: bool) -> Option<String> {
     if remote {
         return entry.get("url")?.as_str().map(str::to_string);
@@ -188,9 +193,16 @@ impl RequestContext {
                     list.iter().any(|s| s.trim() == "all") || self.mcp_list_covers(list, &name)
                 });
             let spec = mcp_config.mcp_servers.get(&name);
-            let target = spec
-                .zip(written.get(&name))
-                .and_then(|(spec, entry)| written_target(entry, spec.is_remote()));
+            let entry = written.get(&name);
+            let transport = spec
+                .map(|spec| spec.transport_type.clone())
+                .or_else(|| entry.and_then(written_transport));
+            let target = transport
+                .as_ref()
+                .zip(entry)
+                .and_then(|(transport, entry)| {
+                    written_target(entry, *transport != McpTransportType::Stdio)
+                });
             let running = self.mcp_server_running(&name);
             let needs_sign_in = spec.is_some_and(|spec| {
                 needs_sign_in(
@@ -203,7 +215,7 @@ impl RequestContext {
             });
             rows.push(McpServerRow {
                 enabled_here,
-                transport: spec.map(|spec| transport_label(&spec.transport_type)),
+                transport: transport.as_ref().map(transport_label),
                 target,
                 running,
                 tool_count: None,
@@ -347,6 +359,7 @@ mod tests {
     use crate::testing::TestConfigDirGuard;
     use indexmap::IndexMap;
     use serial_test::serial;
+    use std::collections::BTreeMap;
     use std::sync::Arc;
 
     const NOW: i64 = 1_000_000;
@@ -454,6 +467,37 @@ mod tests {
         assert_eq!(
             rows[0].target.as_deref(),
             Some("db-mcp --token {{DB_TOKEN}}")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_server_left_out_for_missing_secrets_shows_its_written_kind_and_command() {
+        let guard = TestConfigDirGuard::new("mcp-overview-blocked");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"sqlite":{"type":"stdio","command":"mcp-sqlite","args":["--db","{{SQLITE_DB_PATH}}"]}}}"#,
+        )
+        .unwrap();
+        let app = AppState {
+            mcp_config: Some(McpServersConfig {
+                blocked: BTreeMap::from([(
+                    "sqlite".to_string(),
+                    vec!["SQLITE_DB_PATH".to_string()],
+                )]),
+                ..McpServersConfig::default()
+            }),
+            ..AppState::test_default()
+        };
+        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(rows[0].name, "sqlite");
+        assert_eq!(rows[0].transport, Some("stdio"));
+        assert_eq!(
+            rows[0].target.as_deref(),
+            Some("mcp-sqlite --db {{SQLITE_DB_PATH}}")
         );
     }
 }

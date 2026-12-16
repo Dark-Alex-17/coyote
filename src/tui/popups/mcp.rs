@@ -35,7 +35,7 @@ const HINTS: HintLadder = &[
     &[MOVE, "Enter open", "? keys", "Esc close"],
 ];
 const STATUS_HINT: &str = "Esc close  ? keys";
-const LIST_COLUMNS: u16 = 60;
+const LIST_COLUMNS: u16 = 62;
 const NO_COUNT: &str = "-";
 const NOT_OAUTH: &str = "stdio servers don't use OAuth";
 const UNQUOTABLE: &str = "its name has both ' and \" in it";
@@ -178,13 +178,23 @@ fn tools_section(detail: &McpServerDetail) -> Section {
         })
 }
 
-fn server_section(server: &McpServerRow, detail: Option<&McpServerDetail>) -> Option<Section> {
+fn server_section(
+    server: &McpServerRow,
+    detail: Option<&McpServerDetail>,
+    scope: Option<&str>,
+) -> Option<Section> {
     let mut section = Section::new("Server");
     let mut empty = true;
     if is_stdio(server)
         && let Some(target) = &server.target
     {
         section = section.field("command", target.clone());
+        empty = false;
+    }
+    if server.enabled_here
+        && let Some(scope) = scope
+    {
+        section = section.field("enabled in", scope.to_string());
         empty = false;
     }
     if let Some(detail) = detail {
@@ -217,7 +227,11 @@ fn not_running_text(server: &McpServerRow) -> &'static str {
     }
 }
 
-fn detail_pane(server: &McpServerRow, detail: Option<&McpServerDetail>) -> DetailPane {
+fn detail_pane(
+    server: &McpServerRow,
+    detail: Option<&McpServerDetail>,
+    scope: Option<&str>,
+) -> DetailPane {
     let mut pane = DetailPane::new(server.name.clone()).status(Span::raw(format!(
         "{} {}",
         enabled_mark(server),
@@ -229,7 +243,7 @@ fn detail_pane(server: &McpServerRow, detail: Option<&McpServerDetail>) -> Detai
             _ => pane.subtitle(transport),
         };
     }
-    if let Some(section) = server_section(server, detail) {
+    if let Some(section) = server_section(server, detail, scope) {
         pane = pane.section(section);
     }
     let Some(detail) = detail else {
@@ -497,7 +511,11 @@ impl State {
 
     fn rebuild_detail(&mut self) {
         let mut pane = match self.selected() {
-            Some(server) => detail_pane(server, self.details.get(&server.name)),
+            Some(server) => detail_pane(
+                server,
+                self.details.get(&server.name),
+                self.scope.as_deref(),
+            ),
             None if self.servers.as_ref().is_some_and(Vec::is_empty) => {
                 empty_pane("No MCP servers are configured.")
             }
@@ -515,10 +533,15 @@ impl State {
     }
 
     /// The selected server's actions, each one that runs on the context
-    /// disabled while the context is away.
+    /// disabled while the context is away. The arrow and Enter rows name
+    /// keys `on_key` handles; neither fires an action.
     fn actions(&self) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Some(server) = self.selected() {
+            if server.running && !self.detail_focused {
+                let into = "into this pane: expand tools, resources, prompts";
+                actions.push(Action::new("→", into)); // debris-exempt: the arrow is the key
+            }
             let stay = |verb: &str, label: &str, key: &'static str, reason: Option<&str>| {
                 let line = mcp_line(verb, &server.name);
                 let disabled = reason
@@ -536,8 +559,9 @@ impl State {
                 stay("enable", "enable", "e", None)
             };
             // A server left out for missing secrets has no loaded entry to
-            // tell whether it signs in at all.
-            let sign_in = server.transport.map(|_| {
+            // sign in with until its secrets are in the vault.
+            let signs_in = server.transport.is_some() && server.missing_secrets.is_empty();
+            let sign_in = signs_in.then(|| {
                 let not_oauth = is_stdio(server).then_some(NOT_OAUTH);
                 stay("auth", "sign in", "a", not_oauth)
             });
@@ -553,6 +577,12 @@ impl State {
                     "v",
                     format!("add '{secret}' to the vault (opens Vault)"),
                 ));
+            }
+            if !server.running {
+                actions.push(Action {
+                    disabled: Some("not running".to_string()),
+                    ..Action::new("Enter", "resources, prompts and tools")
+                });
             }
         }
         actions.push(Action {
@@ -571,6 +601,7 @@ impl State {
         if c == 'c' {
             return actions
                 .into_iter()
+                .filter(|action| matches!(action.key, "e" | "d" | "a"))
                 .find_map(|action| action.command)
                 .map_or(PopupOutcome::None, PopupOutcome::ToComposer);
         }
@@ -684,7 +715,8 @@ mod tests {
         };
         let sqlite = McpServerRow {
             missing_secrets: vec![SQLITE_SECRET.to_string()],
-            ..row("sqlite", None)
+            target: Some("mcp-sqlite --db {{SQLITE_DB_PATH}}".to_string()),
+            ..row("sqlite", Some("stdio"))
         };
         let filesystem_detail = McpServerDetail {
             resources: McpListing::Listed(3),
@@ -935,6 +967,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c_copies_only_the_selected_servers_own_command() {
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data {
+            servers: vec![row("it's \"db\"", Some("http"))],
+            ..Data::default()
+        });
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c'), 120),
+            PopupOutcome::None
+        ));
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data::default());
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c'), 120),
+            PopupOutcome::None
+        ));
+    }
+
+    #[test]
+    fn the_arrow_and_enter_rows_fire_nothing() {
+        let mut state = hub();
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains("into this pane"), "{screen}");
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('→'), 120), // debris-exempt: the arrow is the key
+            PopupOutcome::None
+        ));
+        select(&mut state, "notes", 120);
+        let actions = state.actions();
+        let enter = actions.iter().find(|action| action.key == "Enter");
+        assert!(
+            enter.is_some_and(|row| row.command.is_none() && row.disabled.is_some()),
+            "{enter:?}"
+        );
     }
 
     #[test]

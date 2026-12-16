@@ -10063,6 +10063,16 @@ local_hello() {\n\
     }
 
     #[test]
+    fn unquote_word_strips_only_a_matched_pair_of_quotes() {
+        assert_eq!(unquote_word("'my db'"), "my db");
+        assert_eq!(unquote_word("\"it's db\""), "it's db");
+        assert_eq!(unquote_word("'my db\""), "'my db\"");
+        assert_eq!(unquote_word("'"), "'");
+        assert_eq!(unquote_word("\""), "\"");
+        assert_eq!(unquote_word(""), "");
+    }
+
+    #[test]
     fn test_split_args_text() {
         assert_eq!(split_args_text("", false), (vec![], ""));
         assert_eq!(

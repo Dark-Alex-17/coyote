@@ -308,6 +308,14 @@ fn a_bare_command_whose_switch_is_off_is_sent() {
 }
 
 #[test]
+fn a_bare_mcp_opens_its_popup_unforced() {
+    assert!(PopupId::Mcp.opens_on_bare_command());
+    let mut app = app();
+    assert_eq!(send(&mut app, ".mcp"), None);
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+}
+
+#[test]
 fn a_bare_command_with_its_switch_on_opens_the_popup() {
     let _forced = force_open_on_bare_command(PopupId::Mcp);
     let mut app = app();

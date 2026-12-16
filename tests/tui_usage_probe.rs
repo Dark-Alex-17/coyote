@@ -3756,6 +3756,7 @@ mod mcp_popup_bare_command {
     const MCP_POPUP: &str = "MCPservers";
     const EMPTY_COMPOSER: &str = "Typeapromptora";
     const LOADING: &str = "Loading...";
+    const VAULT_POPUP: &str = "Vault";
     const SECRET: &str = "K7_PROBE_SECRET";
 
     /// Boots the TUI on a config dir whose `mcp.json` holds a plain stdio
@@ -3835,7 +3836,7 @@ mod mcp_popup_bare_command {
             open.contains("2configured"),
             "the footer does not count the configured servers:\n{open}"
         );
-        let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', "");
+        let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', ""); // debris-exempt: the arrows are the keys
         assert!(open.contains(&hint), "hint row cut at 120:\n{open}");
         let narrow = frame(&mut pty, 24, 80, |f| f.contains(MCP_POPUP));
         assert!(narrow.contains(&hint), "hint row cut at 80:\n{narrow}");
@@ -3850,7 +3851,7 @@ mod mcp_popup_bare_command {
 
     /// `e` on a server whose vault secret is missing shows the refusal in
     /// the pane, naming the server and secret, with a `v` action; `v`
-    /// replaces the pop-up with the vault.
+    /// replaces the pop-up with the vault, loading or loaded.
     #[test]
     fn enabling_a_server_missing_a_secret_shows_the_refusal_and_v_opens_the_vault() {
         let (mut pty, _guard) = boot("probe-mcp-refused", &["vault-srv"]);
@@ -3871,9 +3872,11 @@ mod mcp_popup_bare_command {
             "the refusal has no `v` action:\n{refused}"
         );
         key(&mut pty, b"v");
-        let vault = frame(&mut pty, 36, 120, |f| !f.contains(MCP_POPUP));
+        let shows_vault =
+            |f: &str| !f.contains(MCP_POPUP) && (f.contains(LOADING) || f.contains(VAULT_POPUP));
+        let vault = frame(&mut pty, 36, 120, shows_vault);
         assert!(
-            !vault.contains(MCP_POPUP) && vault.contains(LOADING),
+            shows_vault(&vault),
             "`v` did not replace the MCP pop-up with the vault:\n{vault}"
         );
         key(&mut pty, ESC);
@@ -3906,18 +3909,17 @@ mod mcp_popup_bare_command {
         quit_and_check(&mut pty);
     }
 
-    /// `n` opens the add form over the list and Esc pops back to it; `c`
-    /// closes the pop-up and puts the row's `.mcp` command in the composer.
+    /// `n` opens the add form over the list, a pop-up whose hint still
+    /// offers Esc, and Esc pops back to it; `c` closes the pop-up and puts
+    /// the row's `.mcp` command in the composer.
     #[test]
     fn n_pushes_the_add_form_and_c_fills_the_composer() {
         let (mut pty, _guard) = boot("probe-mcp-n-c", &[]);
         let _ = open_with_bare_mcp(&mut pty);
         key(&mut pty, b"n");
-        let add = frame(&mut pty, 36, 120, |f| !f.contains(MCP_POPUP));
-        assert!(
-            !add.contains(MCP_POPUP),
-            "`n` did not open the add form:\n{add}"
-        );
+        let shows_add = |f: &str| !f.contains(MCP_POPUP) && f.contains("Esc");
+        let add = frame(&mut pty, 36, 120, shows_add);
+        assert!(shows_add(&add), "`n` did not open the add form:\n{add}");
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
