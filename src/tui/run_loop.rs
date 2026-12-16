@@ -8,7 +8,7 @@ use super::pager::session_entries;
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
-use super::runs::RunsFeed;
+use super::runs::{RunsFeed, RunsMsg};
 use super::sink::{LendJob, TuiPrompter, TuiSink, UiMsg, unattended_answer};
 use super::terminal::Screen;
 use super::{App, CONTROL_TASK_WAIT, Command, FooterInfo, events, queued, redirect, render};
@@ -1319,8 +1319,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             app.schedule_frame();
                         }
                     }
-                    Some(Command::OpenEditor) => {
-                        let text = app.composer_text();
+                    Some(command @ (Command::OpenEditor | Command::EditNewRun(_))) => {
+                        let (text, for_new_run) = match command {
+                            Command::EditNewRun(text) => (text, true),
+                            _ => (app.composer_text(), false),
+                        };
                         let tty = TtyHandles { _private: () };
                         match app.config.editor() {
                             Ok(_) if !editor_can_open(task.is_some(), tty.has_terminal()) => {
@@ -1333,6 +1336,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                     })
                                     .await;
                                 match edited {
+                                    Ok(Ok(edited)) if for_new_run => {
+                                        app.handle_msg(UiMsg::Runs(RunsMsg::Edited(edited)))
+                                    }
                                     Ok(Ok(edited)) => app.set_composer_text(&edited),
                                     Ok(Err(err)) => app.handle_msg(UiMsg::Notice {
                                         kind: NoticeKind::ToolWarning,

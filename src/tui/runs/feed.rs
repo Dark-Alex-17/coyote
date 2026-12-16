@@ -9,6 +9,7 @@ use crate::hooks::HookEvent;
 use crate::runs::actions::{self, ActionReport, Outcome, OutcomeKind, RunsAction};
 use crate::runs::completion;
 use crate::runs::engine::Engine;
+use crate::runs::format::strip_control;
 use crate::runs::log::tail_lines;
 use crate::runs::model::{RunId, RunRecord, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
@@ -161,6 +162,37 @@ impl RunsFeed {
                         data: None,
                     });
                 let _ = ui.send(UiMsg::Runs(RunsMsg::ActionDone(report)));
+            })
+        });
+    }
+
+    /// Performs a submit and reports the queued run's id as
+    /// `RunsMsg::Submitted`, or anything else as `RunsMsg::SubmitFailed`.
+    pub(super) fn submit(&self, action: RunsAction) {
+        let backend = Arc::clone(&self.backend);
+        let ui = self.ui.clone();
+        on_work_thread(move || {
+            Box::pin(async move {
+                let msg = match backend.perform(action).await {
+                    Ok(report) => match report.outcomes.as_slice() {
+                        [
+                            Outcome {
+                                id: Some(id),
+                                kind: OutcomeKind::Ok,
+                                ..
+                            },
+                        ] => RunsMsg::Submitted(*id),
+                        outcomes => RunsMsg::SubmitFailed(
+                            outcomes
+                                .iter()
+                                .map(|outcome| strip_control(&outcome.message))
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                        ),
+                    },
+                    Err(err) => RunsMsg::SubmitFailed(strip_control(&format!("{err:#}"))),
+                };
+                let _ = ui.send(UiMsg::Runs(msg));
             })
         });
     }

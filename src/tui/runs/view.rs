@@ -2,9 +2,12 @@
 //! notifications list, with the groups on the left and the selected group's
 //! runs on the right, over the highlighted run's log or details. A narrow
 //! box shows only the focused pane, under a strip naming the three. The
-//! actions menu and the confirms are drawn over the panes, centred.
+//! actions menu, the confirms and the new-run box are drawn over the
+//! panes, centred.
 
-use super::{Command, Dialog, LowerExtent, LowerMode, Menu, Pane, RunsScreen, Target};
+use super::{
+    Command, Dialog, LowerExtent, LowerMode, Menu, NewRun, Pane, RunsScreen, Target, submit_label,
+};
 use crate::function::jobs::JOB_KILL_GRACE;
 use crate::runs::format::{
     MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
@@ -22,7 +25,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const TITLE: &str = "Runs";
 const SELECTED_MARK: &str = "▸";
@@ -45,12 +48,12 @@ const NO_LOG: &str = "No log yet";
 const DETAILS_KEY_COLUMNS: usize = 10;
 
 const HINTS: &[&str] = &[
-    "j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close",
-    "j/k move  Space actions  / filter  ? keys  q/Esc close",
+    "j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  n new  / filter  ? keys  q/Esc close",
+    "j/k move  Space actions  n new  / filter  ? keys  q/Esc close",
     "j/k  Space  ?  Esc",
 ];
-/// Only closing does anything before the first run.
-const EMPTY_HINTS: &[&str] = &["q/Esc close", "Esc close"];
+/// Only a new run and closing do anything before the first run.
+const EMPTY_HINTS: &[&str] = &["n new  q/Esc close", "Esc close"];
 const FULL_LOG_HINTS: &[&str] = &[
     "j/k scroll  PgUp/PgDn page  f follow  Space actions  q/Esc back",
     "j/k scroll  f follow  Esc back",
@@ -68,6 +71,15 @@ const MENU_COLUMNS: u16 = 58;
 /// A group's menu is wider for its longer commands.
 const GROUP_MENU_COLUMNS: u16 = 78;
 const CONFIRM_COLUMNS: u16 = 58;
+const NEW_RUN_COLUMNS: u16 = 96;
+const NEW_RUN_TITLE: &str = "New run";
+/// How many rows the new-run box's text wraps over.
+const NEW_RUN_ROWS: usize = 3;
+const NEW_RUN_NOTE: &str = "Ctrl+E edits in $EDITOR";
+const NEW_RUN_HINTS: &[&str] = &[
+    "Enter queue  Tab complete  Ctrl+E $EDITOR  Esc cancel",
+    "Enter queue  Esc cancel",
+];
 /// Where an option's text starts in a menu row, after the mark and key.
 const OPTION_TEXT_COLUMN: usize = 5;
 /// Where every other dialog line starts.
@@ -666,7 +678,78 @@ impl RunsView<'_> {
             Dialog::None => {}
             Dialog::Menu(menu) => self.render_menu(menu, within, buf),
             Dialog::Confirm { command, .. } => self.render_confirm(command, within, buf),
+            Dialog::NewRun(new_run) => self.render_new_run(new_run, within, buf),
         }
+    }
+
+    /// The arguments after the fixed `.runs submit` label in a framed
+    /// field, a line on what the box does, and the last error under them.
+    fn render_new_run(&self, new_run: &NewRun, within: Rect, buf: &mut Buffer) {
+        let theme = self.theme;
+        let width = NEW_RUN_COLUMNS.min(within.width);
+        let room = usize::from(width.saturating_sub(2));
+        let field = room.saturating_sub(DIALOG_INDENT.len() * 2);
+        let frame = theme.notice_frame;
+        let label = format!("┌ {} ", submit_label());
+        let note = format!(" {NEW_RUN_NOTE} ");
+        let label_width = label.width();
+        let mut top = vec![Span::raw(DIALOG_INDENT), Span::styled(label, frame)];
+        match field.checked_sub(label_width + note.width() + 1) {
+            Some(rule) => {
+                top.push(Span::styled("─".repeat(rule), frame));
+                top.push(Span::styled(note, theme.faded));
+                top.push(Span::styled("┐", frame));
+            }
+            None => top.push(Span::styled(
+                format!("{}┐", "─".repeat(field.saturating_sub(label_width + 1))),
+                frame,
+            )),
+        }
+        let mut lines = vec![Line::from(top)];
+        let text_width = field.saturating_sub(4).max(1);
+        for (row, caret) in field_rows(&new_run.text, new_run.cursor, text_width) {
+            let mut spans = vec![Span::raw(DIALOG_INDENT), Span::styled("│ ", frame)];
+            let used = row.width();
+            match caret {
+                Some(at) => {
+                    let caret_end = at + row[at..].chars().next().map_or(0, char::len_utf8);
+                    spans.push(Span::raw(row[..at].to_string()));
+                    spans.push(Span::styled(
+                        row[at..caret_end].to_string(),
+                        Style::new().add_modifier(Modifier::REVERSED),
+                    ));
+                    spans.push(Span::raw(row[caret_end..].to_string()));
+                }
+                None => spans.push(Span::raw(row.clone())),
+            }
+            spans.push(Span::raw(" ".repeat(text_width.saturating_sub(used))));
+            spans.push(Span::styled(" │", frame));
+            lines.push(Line::from(spans));
+        }
+        lines.push(Line::from(vec![
+            Span::raw(DIALOG_INDENT),
+            Span::styled(format!("└{}┘", "─".repeat(field.saturating_sub(2))), frame),
+        ]));
+        lines.push(Line::default());
+        let about = format!(
+            "Same as typing {} ... in the composer. Long prompts: -f prompt.md.",
+            submit_label()
+        );
+        let wrap_width = field.max(1);
+        for piece in textwrap::wrap(&about, wrap_width) {
+            lines.push(indented(piece.into_owned(), theme.faded, room));
+        }
+        if new_run.pending {
+            lines.push(indented("Queueing...".to_string(), theme.faded, room));
+        } else if let Some(error) = &new_run.error {
+            for piece in textwrap::wrap(error, wrap_width) {
+                lines.push(indented(piece.into_owned(), theme.thread_failed, room));
+            }
+        }
+        let block = Block::bordered()
+            .title(Span::styled(NEW_RUN_TITLE, theme.heading))
+            .title_bottom(Line::styled(fitting_hint(width, NEW_RUN_HINTS), DIM));
+        draw_dialog(within, width, block, &lines, theme, buf);
     }
 
     /// The rows of the menu, each with its key and `.runs` command, and
@@ -973,6 +1056,35 @@ fn indented(text: String, style: Style, room: usize) -> Line<'static> {
         Span::raw(DIALOG_INDENT),
         Span::styled(fit_width(&text, width), style),
     ])
+}
+
+/// `text` cut into rows `width` columns wide, each with the byte offset of
+/// the cursor's cell when it holds it, as the `NEW_RUN_ROWS` rows that end
+/// with the cursor's row or start the text. A cursor at the end sits on a
+/// space after the text.
+fn field_rows(text: &str, cursor: usize, width: usize) -> Vec<(String, Option<usize>)> {
+    let mut rows: Vec<(String, Option<usize>)> = vec![(String::new(), None)];
+    let mut used = 0;
+    let mut cursor_row = 0;
+    for (at, c) in text.char_indices().chain([(text.len(), ' ')]) {
+        let cells = c.width().unwrap_or(0);
+        if used > 0 && used + cells > width {
+            rows.push((String::new(), None));
+            used = 0;
+        }
+        let index = rows.len() - 1;
+        let row = &mut rows[index];
+        if at == cursor {
+            row.1 = Some(row.0.len());
+            cursor_row = index;
+        }
+        row.0.push(c);
+        used += cells;
+    }
+    let first = (cursor_row + 1).saturating_sub(NEW_RUN_ROWS);
+    let mut shown: Vec<_> = rows.into_iter().skip(first).take(NEW_RUN_ROWS).collect();
+    shown.resize(NEW_RUN_ROWS, (String::new(), None));
+    shown
 }
 
 fn key_value(key: &str, value: String, style: Style, room: usize, theme: &Theme) -> Line<'static> {
