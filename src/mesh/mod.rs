@@ -53,7 +53,7 @@ mod sent_threads;
 mod session_directory;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tcp_client_state;
 mod token_bucket;
 pub(crate) mod trust;
