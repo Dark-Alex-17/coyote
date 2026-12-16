@@ -11,7 +11,9 @@ use std::fmt::Display;
 use std::fs::{self, File};
 use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::iter::Peekable;
 use std::path::Path;
+use std::str::Chars;
 use std::time::Duration;
 
 /// How often following and waiting look at a run again.
@@ -23,10 +25,10 @@ pub(crate) fn header<Tz: TimeZone>(record: &RunRecord, now: &DateTime<Tz>, colou
 where
     Tz::Offset: Display,
 {
-    let mut fields = vec![format!("run {}", record.id), record.group.clone()];
-    fields.extend(record.label.clone());
-    fields.extend(record.agent.clone());
-    fields.extend(record.model.clone());
+    let mut fields = vec![format!("run {}", record.id), clean(&record.group)];
+    fields.extend(record.label.as_deref().map(clean));
+    fields.extend(record.agent.as_deref().map(clean));
+    fields.extend(record.model.as_deref().map(clean));
     if let Some(started) = record.started_at {
         fields.push(format!("started {}", started_text(started, now)));
     }
@@ -47,7 +49,7 @@ pub(crate) fn ended_text(record: &RunRecord) -> Option<String> {
         }
         _ => format!("run {id} ended: {status}"),
     };
-    Some(text)
+    Some(clean(&text))
 }
 
 /// `ended_text` as a rule like the header's.
@@ -108,7 +110,7 @@ pub(crate) fn write_log(
 ) -> Result<()> {
     writeln!(sink, "{}", header(record, &Local::now(), colour))?;
     let log = read_log(record, last_n)?;
-    sink.write_all(shown(&log, colour).as_bytes())?;
+    sink.write_all(sanitize(&log, colour).as_bytes())?;
     if !log.is_empty() && !log.ends_with('\n') {
         writeln!(sink)?;
     }
@@ -182,7 +184,7 @@ impl LogTail {
         self.offset += read as u64;
         if let Some(end) = self.partial.iter().rposition(|&byte| byte == b'\n') {
             let lines: Vec<u8> = self.partial.drain(..=end).collect();
-            sink.write_all(shown(&String::from_utf8_lossy(&lines), colour).as_bytes())?;
+            sink.write_all(sanitize(&String::from_utf8_lossy(&lines), colour).as_bytes())?;
         }
         Ok(())
     }
@@ -191,61 +193,96 @@ impl LogTail {
     fn write_rest(&mut self, colour: bool, sink: &mut impl Write) -> Result<()> {
         if !self.partial.is_empty() {
             let rest = String::from_utf8_lossy(&self.partial).into_owned();
-            writeln!(sink, "{}", shown(&rest, colour))?;
+            writeln!(sink, "{}", sanitize(&rest, colour))?;
             self.partial.clear();
         }
         Ok(())
     }
 }
 
-fn shown(text: &str, colour: bool) -> String {
-    if colour {
-        text.to_string()
-    } else {
-        strip_ansi(text)
+/// A record field made safe for the one-line header and footer: no escape
+/// sequences or controls, and line breaks and tabs become spaces.
+fn clean(field: &str) -> String {
+    sanitize(field, false).replace(['\n', '\t'], " ")
+}
+
+/// Text from a run made safe for a terminal. Only SGR colour sequences
+/// survive, and only with `keep_sgr`; every other escape sequence and every
+/// control character but tab and newline is dropped, so a log cannot move
+/// the cursor, set the title or write the clipboard.
+fn sanitize(text: &str, keep_sgr: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => escape(&mut chars, keep_sgr, &mut out),
+            '\u{9b}' => {
+                csi(&mut chars);
+            }
+            '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
+            '\t' | '\n' => out.push(c),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Consumes what follows an ESC, writing it back only when it is an SGR
+/// sequence and `keep_sgr` is set.
+fn escape(chars: &mut Peekable<Chars>, keep_sgr: bool, out: &mut String) {
+    match chars.peek() {
+        Some('[') => {
+            chars.next();
+            if let Some(params) = csi(chars)
+                && keep_sgr
+            {
+                out.push_str(&format!("\x1b[{params}m"));
+            }
+        }
+        Some(']' | 'P' | 'X' | '^' | '_') => {
+            chars.next();
+            skip_string(chars);
+        }
+        Some(' '..='/') => {
+            while chars.next_if(|c| (' '..='/').contains(c)).is_some() {}
+            chars.next_if(|c| ('0'..='~').contains(c));
+        }
+        Some('0'..='~') => {
+            chars.next();
+        }
+        _ => {}
     }
 }
 
-/// Drops terminal escape sequences: CSI (colours, cursor moves), OSC
-/// (titles, links) and the short forms such as a charset switch.
-fn strip_ansi(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
+/// Consumes a CSI body after its introducer and returns the parameters when
+/// it is an SGR sequence (digits, `;` and `:` ending in `m`).
+fn csi(chars: &mut Peekable<Chars>) -> Option<String> {
+    let mut params = String::new();
+    while let Some(c) = chars.next_if(|c| (' '..='?').contains(c)) {
+        params.push(c);
+    }
+    let last = chars.next_if(|c| ('@'..='~').contains(c))?;
+    let sgr = last == 'm'
+        && params
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ';' || c == ':');
+    sgr.then_some(params)
+}
+
+/// Consumes an OSC, DCS, SOS, PM or APC body up to BEL or ST. Without a
+/// terminator the body runs to the end of the text, and all of it is dropped.
+fn skip_string(chars: &mut Peekable<Chars>) {
     while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            out.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('[') => {
-                for c in chars.by_ref() {
-                    if ('\x40'..='\x7e').contains(&c) {
-                        break;
-                    }
-                }
-            }
-            Some(']') => {
-                while let Some(c) = chars.next() {
-                    if c == '\x07' {
-                        break;
-                    }
-                    if c == '\x1b' {
-                        chars.next();
-                        break;
-                    }
-                }
-            }
-            Some(' '..='/') => {
-                for c in chars.by_ref() {
-                    if !(' '..='/').contains(&c) {
-                        break;
-                    }
-                }
+        match c {
+            '\x07' | '\u{9c}' => return,
+            '\x1b' => {
+                chars.next_if_eq(&'\\');
+                return;
             }
             _ => {}
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -358,11 +395,110 @@ mod tests {
     #[test]
     fn colour_sequences_are_stripped_without_colour() {
         assert_eq!(
-            strip_ansi("\x1b[1;31mred\x1b[0m plain \x1b(Bx\x1b]0;title\x07y\x1b]8;;u\x1b\\z"),
+            sanitize(
+                "\x1b[1;31mred\x1b[0m plain \x1b(Bx\x1b]0;title\x07y\x1b]8;;u\x1b\\z",
+                false
+            ),
             "red plain xyz"
         );
-        assert_eq!(shown("\x1b[31mred\x1b[0m", false), "red");
-        assert_eq!(shown("\x1b[31mred\x1b[0m", true), "\x1b[31mred\x1b[0m");
+        assert_eq!(sanitize("\x1b[31mred\x1b[0m", false), "red");
+    }
+
+    #[test]
+    fn colour_keeps_sgr_sequences_and_nothing_else() {
+        let sgr = "\x1b[31mred\x1b[0m \x1b[38:5:208mx\x1b[m";
+        assert_eq!(sanitize(sgr, true), sgr);
+        assert_eq!(sanitize(sgr, false), "red x");
+    }
+
+    #[test]
+    fn osc_sequences_are_removed_with_or_without_colour() {
+        for colour in [true, false] {
+            assert_eq!(sanitize("a\x1b]52;c;aGVsbG8=\x07b", colour), "ab");
+            assert_eq!(sanitize("a\x1b]0;pwned\x1b\\b", colour), "ab");
+            assert_eq!(
+                sanitize("a\x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\", colour),
+                "alink"
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_and_screen_sequences_are_removed_with_colour() {
+        assert_eq!(
+            sanitize("a\x1b[2Ab\x1b[Hc\x1b[2Jd\x1b[?25le\x1b[1;31;2Hf", true),
+            "abcdef"
+        );
+    }
+
+    #[test]
+    fn device_and_private_strings_and_short_escapes_are_removed() {
+        for colour in [true, false] {
+            assert_eq!(
+                sanitize(
+                    "a\x1bPq#0\x1b\\b\x1bXsos\x1b\\c\x1b^pm\x1b\\d\x1b_apc\x07e",
+                    colour
+                ),
+                "abcde"
+            );
+            assert_eq!(sanitize("a\x1b7b\x1bcc\x1b(Bd\x1bMe", colour), "abcde");
+        }
+    }
+
+    #[test]
+    fn bare_controls_are_removed_but_tab_and_newline_kept() {
+        for colour in [true, false] {
+            assert_eq!(
+                sanitize("a\rb\x07c\x08d\x7fe\x1b\tf\ng\x00", colour),
+                "abcde\tf\ng"
+            );
+        }
+    }
+
+    #[test]
+    fn c1_controls_are_removed_with_their_bodies() {
+        for colour in [true, false] {
+            assert_eq!(sanitize("a\u{9b}2Ab\u{9b}31mc", colour), "abc");
+            assert_eq!(sanitize("a\u{9d}52;c;aGVsbG8=\u{9c}b", colour), "ab");
+            assert_eq!(sanitize("a\u{90}q\u{9c}b\u{85}c\u{8d}d", colour), "abcd");
+        }
+    }
+
+    #[test]
+    fn an_unterminated_string_sequence_drops_the_rest() {
+        for colour in [true, false] {
+            assert_eq!(sanitize("a\x1b]52;c;aGVsbG8=\nsecret\n", colour), "a");
+            assert_eq!(sanitize("a\x1bPq secret", colour), "a");
+        }
+    }
+
+    #[test]
+    fn record_fields_cannot_break_or_escape_the_header_and_footer() {
+        let run = RunRecord {
+            label: Some("pr\x1b]52;c;aGVsbG8=\x07:1".to_string()),
+            agent: Some("\x1b[31mreviewer\x1b[0m\nnext".to_string()),
+            model: Some("m\x1b[2A\tx\u{9b}2A".to_string()),
+            ..finished(RunStatus::Success, Some(0))
+        };
+        let now = Utc::now();
+
+        let plain = header(&run, &now, false);
+        assert!(!plain.contains(['\x1b', '\n', '\u{9b}']), "{plain:?}");
+        assert!(plain.contains("pr:1 · reviewer next · m x"), "{plain:?}"); // debris-exempt
+        assert_eq!(
+            header(&run, &now, true),
+            Style::new().dimmed().paint(plain).to_string()
+        );
+
+        let group = RunRecord {
+            group: "g\x1b]0;t\x07\nh".to_string(),
+            ..run
+        };
+        assert_eq!(
+            footer(&group, false).as_deref(),
+            Some("── run 52 ended: success after 7m25s ──") // debris-exempt
+        );
+        assert!(header(&group, &now, false).contains("run 52 · g h ·")); // debris-exempt
     }
 
     #[test]
