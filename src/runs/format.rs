@@ -7,7 +7,6 @@ use std::fmt::Display;
 use std::time::Duration;
 
 /// The status word, with the exit code of a failed run: `failed (1)`.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn status_text(record: &RunRecord) -> String {
     match (record.status, record.exit_code) {
         (RunStatus::Failed, Some(code)) => format!("failed ({code})"),
@@ -16,7 +15,6 @@ pub(crate) fn status_text(record: &RunRecord) -> String {
 }
 
 /// `0m43s`, `12m02s`, or `1h05m09s` from an hour on.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn duration_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -29,7 +27,6 @@ pub(crate) fn duration_text(duration: Duration) -> String {
 
 /// When a run started, in `now`'s time zone: `13:05:40` on `now`'s day,
 /// `Dec 13 18:20` on any other.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn started_text<Tz: TimeZone>(started: DateTime<Utc>, now: &DateTime<Tz>) -> String
 where
     Tz::Offset: Display,
