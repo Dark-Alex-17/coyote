@@ -1103,6 +1103,46 @@ fn with_its_popup_closed_an_action_reports_to_the_transcript() {
     assert!(app.take_control_requests().is_empty());
 }
 
+/// A detached action that ends mid-reply with its pop-up closed cuts the
+/// reply, so the rest of the reply streams below its notice and error.
+#[test]
+fn a_detached_report_lands_between_the_parts_of_a_streaming_reply() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.begin_turn("explain", false);
+    app.handle_msg(UiMsg::TextDelta("First part.\n".to_string()));
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    app.apply_popup_outcome(PopupOutcome::Close);
+    app.finish_popup_run(
+        id,
+        &TurnOutcome {
+            captured: "Added 'notes'\n".to_string(),
+            error: Some("Restart failed".to_string()),
+            ..TurnOutcome::default()
+        },
+    );
+    app.handle_msg(UiMsg::TextDelta("Second part.".to_string()));
+
+    let tail: Vec<String> = app.transcript.cells()[app.transcript.len() - 4..]
+        .iter()
+        .map(|cell| match cell {
+            Cell::Assistant { source, .. } => format!("reply: {source}"),
+            Cell::Notice { text, .. } => format!("notice: {text}"),
+            Cell::Error { text, .. } => format!("error: {text}"),
+            _ => "another cell".to_string(),
+        })
+        .collect();
+    assert_eq!(
+        tail,
+        [
+            "reply: First part.\n",
+            "notice: Added 'notes'",
+            "error: Restart failed",
+            "reply: Second part.",
+        ]
+    );
+}
+
 /// A field a running action asks for shows inside its pop-up, which stays
 /// open, and takes the typed answer.
 #[test]
@@ -1649,4 +1689,36 @@ async fn a_question_from_a_detached_action_is_answered_inside_the_popup() {
     );
     let written = std::fs::read_to_string(guard.path.join("mcp.json")).unwrap();
     assert!(written.contains("https://mcp.notes.test/mcp"), "{written}");
+}
+
+/// Declining the overwrite question leaves mcp.json as it was and tells
+/// the pop-up the existing server was kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+#[serial]
+async fn a_declined_overwrite_keeps_the_existing_server() {
+    let guard = TestConfigDirGuard::new("popup-detached-declined");
+    let existing = r#"{"mcpServers":{"notes":{"type":"http","url":"https://old.test/mcp"}}}"#;
+    std::fs::write(guard.path.join("mcp.json"), existing).unwrap();
+    let state = Arc::new(AppState::test_default());
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let (id, job) = detached_run(
+        app.apply_popup_outcome(PopupOutcome::Run(mcp::add_server_job(mcp_add_spec(
+            "notes",
+        )))),
+    );
+    let (tx, mut rx) = unbounded_channel();
+    let handle = spawn_detached_run(Arc::clone(&state), Arc::new(Human), id, job, tx);
+    app.handle_msg(rx.recv().await.expect("the add asks first"));
+
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(app.popup_question.is_none());
+    let outcome = handle.await.expect("the job finishes");
+    app.finish_popup_run(id, &outcome);
+    assert_eq!(
+        app.popup_results,
+        [result("Kept the existing MCP server 'notes'.", None)]
+    );
+    let written = std::fs::read_to_string(guard.path.join("mcp.json")).unwrap();
+    assert_eq!(written, existing);
 }

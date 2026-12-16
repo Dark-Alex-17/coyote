@@ -627,6 +627,9 @@ impl App {
                 self.load_popup(opener);
             }
             None => {
+                if self.turn.is_some() {
+                    self.transcript.cut_stream();
+                }
                 if !output.is_empty() {
                     self.transcript
                         .push(Cell::notice(NoticeKind::Routing, output));
