@@ -425,7 +425,7 @@ impl PeerTable {
         self.route_alive.lock().keys().cloned().collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
         self.announce_clocks
             .lock()
