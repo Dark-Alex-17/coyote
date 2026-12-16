@@ -9,8 +9,7 @@ use crate::hooks::HookEvent;
 use crate::runs::actions::{self, ActionReport, Outcome, OutcomeKind, RunsAction};
 use crate::runs::completion;
 use crate::runs::engine::Engine;
-use crate::runs::format::strip_control;
-use crate::runs::log::read_log;
+use crate::runs::log::tail_lines;
 use crate::runs::model::{RunId, RunRecord, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
 use crate::runs::records;
@@ -66,12 +65,7 @@ impl RunsBackend for EngineBackend {
     }
 
     fn log_tail(&self, run: RunRecord, lines: usize) -> BoxFuture<Result<Vec<String>>> {
-        Box::pin(async move {
-            Ok(read_log(&run, Some(lines))?
-                .lines()
-                .map(strip_control)
-                .collect())
-        })
+        Box::pin(async move { tail_lines(&run, lines, true) })
     }
 
     fn perform(&self, action: RunsAction) -> BoxFuture<Result<ActionReport>> {
