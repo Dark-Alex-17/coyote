@@ -552,30 +552,34 @@ fn model_names(models: &[String]) -> String {
 /// The remove dialog's option that removes; the one before it keeps.
 const REMOVE: usize = 1;
 
+/// The references come first, as one paragraph under a header that counts
+/// them, because the dialog cuts its body from the bottom when the screen
+/// is short and the count still says how many there are.
 fn remove_dialog(client: &Client, config_path: &str) -> Dialog {
     let name = &client.name;
-    let mut body = vec![format!(
-        "Removes '{name}' from the config file and keeps a backup."
-    )];
-    match client.models.len() {
-        0 => {}
-        1 => body.push("Its model leaves the model list after a restart.".to_string()),
-        count => body.push(format!(
-            "Its {count} models leave the model list after a restart."
-        )),
-    }
-    match &client.references {
-        None => body.push(format!(
+    let mut body = match &client.references {
+        None => vec![format!(
             "'{config_path}' does not load, so what uses it can't be checked."
-        )),
+        )],
         Some(references) if references.is_empty() => {
-            body.push("No default model, role or agent uses it.".to_string());
+            vec!["No default model, role or agent uses it.".to_string()]
         }
         Some(references) => {
-            body.push("Still uses it (change these after restarting):".to_string());
-            body.extend(references.iter().map(|reference| format!("  {reference}")));
+            let things = match references.len() {
+                1 => "1 thing".to_string(),
+                count => format!("{count} things"),
+            };
+            vec![
+                format!("Still used by {things} (change these after restarting):"),
+                references.join(", "),
+            ]
         }
-    }
+    };
+    body.push(match client.models.len() {
+        0 => "The config file keeps a backup.".to_string(),
+        1 => "Its model leaves the model list; a backup is kept.".to_string(),
+        count => format!("Its {count} models leave the model list; a backup is kept."),
+    });
     Dialog::new(
         format!("Remove client '{name}'?"),
         body,
@@ -816,6 +820,83 @@ clients:
             wide.contains("'~/.config/coyote/config.yaml' does not load"),
             "{wide}"
         );
+    }
+
+    /// The dialog rows from the one starting with `header` to the next
+    /// blank, cut to the dialog's text column, joined with spaces so text
+    /// wrapped at a space reads as it was written.
+    fn dialog_paragraph(screen: &str, header: &str) -> String {
+        let rows: Vec<&str> = screen.lines().map(|row| row.trim_matches('"')).collect();
+        let start = rows
+            .iter()
+            .position(|row| row.contains(header))
+            .unwrap_or_else(|| panic!("no '{header}' row in\n{screen}"));
+        let column = rows[start][..rows[start].find(header).unwrap()]
+            .chars()
+            .count();
+        let text_width = 60;
+        rows[start + 1..]
+            .iter()
+            .map(|row| {
+                row.chars()
+                    .skip(column)
+                    .take(text_width)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .take_while(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn remove_shows_every_reference_and_leaves_the_hub_frame_whole() {
+        let references: Vec<String> = [
+            "the default model 'gemini:gemini-2.5-pro'",
+            "role 'writer'",
+            "role 'coder'",
+            "role 'critic'",
+            "role 'planner'",
+            "role 'translator'",
+            "agent 'researcher'",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut data = data();
+        data.clients[2].references = Some(references.clone());
+        let mut state = state_with(data);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('D'));
+
+        for (width, height) in [(80, 24), (120, 36)] {
+            let screen = draw(&state, width, height);
+            let header = "Still used by 7 things (change these after restarting):";
+            let shown = dialog_paragraph(&screen, header);
+            assert!(shown.starts_with(&references.join(", ")), "{screen}");
+            assert!(screen.contains("Remove 'gemini'"), "{screen}");
+            let hint_row = screen
+                .lines()
+                .map(|row| row.trim_matches('"'))
+                .find(|row| row.contains("Esc close"))
+                .unwrap_or_else(|| panic!("no hub hint row in\n{screen}"));
+            assert!(hint_row.starts_with(" └ ↑↓ move"), "{screen}");
+            assert!(hint_row.trim_end().ends_with('┘'), "{screen}");
+            assert!(!hint_row.contains("Esc keep"), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_single_reference_is_counted_as_one_thing() {
+        let mut data = data();
+        data.clients[2].references = Some(vec!["role 'writer'".to_string()]);
+        let mut state = state_with(data);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('D'));
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains("Still used by 1 thing (change"), "{wide}");
     }
 
     #[test]
@@ -1075,7 +1156,7 @@ clients:
     }
 
     /// `load` reads the references from the config file remove edits and
-    /// from the roles in that same config dir, and keeps no key.
+    /// from the roles and agents in that same config dir, and keeps no key.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn load_reads_the_config_file_remove_edits_and_keeps_no_secret() {
@@ -1089,6 +1170,10 @@ clients:
             "---\nmodel: groq:llama-3.3-70b\n---\nAnswer quickly.\n",
         )
         .unwrap();
+        let agent = paths::agent_config_file("sql");
+        assert!(agent.starts_with(&guard.path));
+        fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        fs::write(&agent, "name: sql\nmodel: groq:llama-3.3-70b\n").unwrap();
         let clients = json!([
             { "type": "openai", "api_key": SECRET },
             { "type": "openai-compatible", "name": "groq" },
@@ -1104,6 +1189,7 @@ clients:
                 &[
                     "the default model 'groq:llama-3.3-70b'".to_string(),
                     "role 'fast'".to_string(),
+                    "agent 'sql'".to_string(),
                 ][..]
             )
         );
