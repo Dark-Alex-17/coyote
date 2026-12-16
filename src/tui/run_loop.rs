@@ -1297,11 +1297,17 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 app.abandon_popup_question();
                 immediate.clear();
                 purge_turn_queue(&task);
+                if matches!(task, Some(Task::Turn { .. })) {
+                    abort.set_ctrlc();
+                }
                 // A detached action may be writing the vault or a config
-                // file; it gets a short wait to finish before the loop
-                // leaves.
+                // file; it gets a short wait to finish, alongside the
+                // stopping turn's own, before the loop leaves.
+                let mut waited = Vec::new();
                 if let Some(run) = detached.take() {
-                    match join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await.0 {
+                    let (joined, late) = join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await;
+                    waited = late;
+                    match joined {
                         Join::Finished(_) => {}
                         Join::Panicked(err) => warn!("A pop-up action failed at exit: {err}"),
                         Join::TimedOut => warn!("A pop-up action was still running at exit"),
@@ -1309,8 +1315,8 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 }
                 return match task.take() {
                     Some(Task::Turn { handle, .. }) => {
-                        abort.set_ctrlc();
                         let (joined, late) = join_unattended(handle, rx, EXIT_CANCEL_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, _)) => {
                                 mesh.after_line(&returned, true);
@@ -1324,6 +1330,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     }
                     Some(Task::Exit(handle)) => {
                         let (joined, late) = join_unattended(handle, rx, EXIT_TEARDOWN_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, result, captured)) => {
                                 Leave::Finished(result, captured, returned.exited_session)
