@@ -116,7 +116,6 @@ impl SubmitRequest {
 
     /// A fresh submit of a stored run, into the default group and with no
     /// delay; `--run-env` values given as is were never stored.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once rerunning a run uses it
     pub(crate) fn from_meta(meta: &RunMeta, stdin: Option<Vec<u8>>) -> Self {
         Self {
             argv: meta.argv.clone(),
