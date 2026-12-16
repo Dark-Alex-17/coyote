@@ -10467,6 +10467,29 @@ local_hello() {\n\
         });
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn list_runs_and_list_runs_group_print_the_runs_list() {
+        let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
+        daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;
+        let paths = daemon.paths();
+        let cache_dir = paths.dir().parent().unwrap().to_path_buf();
+        let _cache = EnvVarGuard::set(get_env_name("cache_dir"), &cache_dir);
+        let ctx = ctx_with_hooks(&[], "list-runs");
+
+        for (args, group) in [
+            ("runs", None),
+            ("runs default", Some("default")),
+            ("runs  reviews ", Some("reviews")),
+        ] {
+            assert_eq!(
+                list_output(&ctx, Some(args)).await.unwrap(),
+                runs::list_text(paths, group).await.unwrap(),
+                "{args}"
+            );
+        }
+    }
+
     #[test]
     fn redraw_session_with_an_empty_session_succeeds() {
         run_async(async {

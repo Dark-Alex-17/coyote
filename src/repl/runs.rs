@@ -410,7 +410,7 @@ pub(crate) async fn list_output(group: Option<&str>) -> Result<String> {
     list_text(&RunsPaths::resolve(), group).await
 }
 
-async fn list_text(paths: &RunsPaths, group: Option<&str>) -> Result<String> {
+pub(super) async fn list_text(paths: &RunsPaths, group: Option<&str>) -> Result<String> {
     let mut args = vec!["coyote".to_string(), "--list-runs".to_string()];
     if let Some(group) = group {
         args.extend(["--run-group".to_string(), group.to_string()]);
@@ -429,10 +429,16 @@ async fn list_text(paths: &RunsPaths, group: Option<&str>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::mesh::test_support::TempDir;
     use crate::repl::mesh::capture::{self, Stream};
     use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::RunId;
     use serial_test::serial;
+    #[cfg(unix)]
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
     use std::time::Duration;
 
@@ -463,6 +469,74 @@ mod tests {
         let _capture = capture::install();
         run_with(paths, tui, args).await;
         capture::lines()
+    }
+
+    /// Where run `id` logs, as `.runs show` reports it.
+    async fn run_log_path(paths: &RunsPaths, id: RunId) -> std::path::PathBuf {
+        let report = actions::perform(paths, RunsAction::Show(id)).await.unwrap();
+        let record: serde_json::Value =
+            serde_json::from_str(&report.json().expect("show reports the run")).unwrap();
+        record["log_path"]
+            .as_str()
+            .expect("the run record names its log")
+            .into()
+    }
+
+    /// Puts fd 1 back when dropped, even when the test panics.
+    #[cfg(unix)]
+    struct RestoreStdout(OwnedFd);
+
+    #[cfg(unix)]
+    impl Drop for RestoreStdout {
+        fn drop(&mut self) {
+            std::io::stdout().flush().unwrap();
+            // SAFETY: both descriptors are open; dup2 takes no pointers.
+            assert_ne!(
+                unsafe { libc::dup2(self.0.as_raw_fd(), libc::STDOUT_FILENO) },
+                -1
+            );
+        }
+    }
+
+    /// What `.runs <args>` wrote to fd 1 and what it printed. The log
+    /// action writes through `io::stdout()` on a blocking-pool thread, so
+    /// `testing::capture_stdout`, which holds that lock, would deadlock it.
+    #[cfg(unix)]
+    async fn stdout_and_printed(
+        paths: &RunsPaths,
+        tui: bool,
+        args: &str,
+    ) -> (String, Vec<(Stream, String)>) {
+        let dir = TempDir::new("repl-runs-stdout");
+        let path = dir.path.join("stdout");
+        let file = std::fs::File::create(&path).unwrap();
+        std::io::stdout().flush().unwrap();
+        // SAFETY: dup takes no pointers; the result is checked.
+        let saved = unsafe { libc::dup(libc::STDOUT_FILENO) };
+        assert_ne!(saved, -1);
+        // SAFETY: `saved` was just created by dup and nothing else owns it.
+        let restore = RestoreStdout(unsafe { OwnedFd::from_raw_fd(saved) });
+        // SAFETY: both descriptors are open; dup2 takes no pointers.
+        assert_ne!(
+            unsafe { libc::dup2(file.as_raw_fd(), libc::STDOUT_FILENO) },
+            -1
+        );
+        let lines = printed(paths, tui, args).await;
+        drop(restore);
+        (std::fs::read_to_string(&path).unwrap(), lines)
+    }
+
+    /// The header and the two log lines out of a capture of the whole
+    /// process's fd 1, which also holds libtest's and other tests' output.
+    #[cfg(unix)]
+    fn log_block(capture: &str) -> Vec<&str> {
+        let lines: Vec<&str> = capture.lines().collect();
+        let at = lines
+            .iter()
+            .position(|line| *line == "first log line")
+            .unwrap_or_else(|| panic!("no log line in {capture:?}"));
+        assert!(at > 0 && at + 1 < lines.len(), "{capture:?}");
+        lines[at - 1..=at + 1].to_vec()
     }
 
     /// What `coyote <flags>` prints for the report of the same action.
@@ -755,7 +829,35 @@ mod tests {
         assert_eq!(lines, [out(TUI_HINT)]);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
+    #[serial]
+    async fn in_the_tui_follow_prints_what_runs_log_prints() {
+        let daemon = TestDaemon::start().await;
+        daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;
+        let paths = daemon.paths();
+        let log_path = run_log_path(paths, RunId(1)).await;
+        std::fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+        std::fs::write(&log_path, "first log line\nsecond log line\n").unwrap();
+
+        let (logged, log_lines) = stdout_and_printed(paths, false, "log 1").await;
+        let (followed, follow_lines) = tokio::time::timeout(
+            Duration::from_secs(30),
+            stdout_and_printed(paths, true, "follow 1"),
+        )
+        .await
+        .expect("a follow in the TUI returns at once");
+
+        let followed_block = log_block(&followed);
+        assert!(followed_block[0].contains("run 1"), "{followed:?}");
+        assert_eq!(followed_block[1..], ["first log line", "second log line"]);
+        assert_eq!(followed_block, log_block(&logged));
+        assert!(log_lines.is_empty(), "{log_lines:?}");
+        assert_eq!(follow_lines, [out(TUI_HINT)]);
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn list_runs_prints_what_list_runs_prints() {
         let daemon = TestDaemon::start().await;
         daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;
