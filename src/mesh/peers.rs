@@ -425,6 +425,14 @@ impl PeerTable {
         self.route_alive.lock().keys().cloned().collect()
     }
 
+    #[cfg(test)]
+    pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
+        self.announce_clocks
+            .lock()
+            .get(destination_hash)
+            .map(|clock| clock.latest_emitted)
+    }
+
     /// Holds `route_alive` so a test can see what waits on it. The holder may probe the
     /// row lock only with `try_lock` (`row_lock_is_held`), since production takes `inner`
     /// before `route_alive`.

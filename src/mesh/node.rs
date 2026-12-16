@@ -19141,8 +19141,15 @@ mod tests {
                     stamp_value: None,
                 }
             };
-            let before_b_asked = unix_now();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Just past the newest emission A holds for B: B's request then follows it on
+            // B's clock by any offset A learnt, even one taught only by a late announce.
+            let before_b_asked = pair
+                .a
+                .runtime
+                .peers()
+                .latest_emitted(&to_b)
+                .expect("A holds B's announce time") as f64
+                + 0.01;
             status_round_trip(&pair.slot_b, &pair.slot_a).await;
             pair.hooks_a.drain();
 
