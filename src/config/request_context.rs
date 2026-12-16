@@ -134,6 +134,7 @@ mod overview_tools;
 #[cfg(test)]
 pub(crate) use overview_mcp::McpToolDetail;
 pub(crate) use overview_mcp::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
+pub(crate) use overview_tools::{ToolRow, ToolSource};
 
 /// How often `cancel_background_tasks_and_wait` re-checks the supervisor
 /// for agents still running after the cancel.
@@ -2478,8 +2479,7 @@ impl RequestContext {
                 )
             );
         }
-        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
-        match self.select_functions(&role) {
+        match self.next_request_tools()? {
             None => Ok("No tools enabled for the next request.\n".to_string()),
             Some(functions) => {
                 let mut names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
@@ -2498,6 +2498,12 @@ impl RequestContext {
                 Ok(out)
             }
         }
+    }
+
+    /// The tools the next request declares, as `.info tools` lists them.
+    fn next_request_tools(&self) -> Result<Option<Vec<FunctionDeclaration>>> {
+        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
+        Ok(self.select_functions(&role))
     }
 
     pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
@@ -4034,7 +4040,41 @@ impl RequestContext {
         }
     }
 
+    /// The enabled-tools list of the layer `.tool` writes to.
+    fn layer_enabled_tools(&self) -> Option<Vec<String>> {
+        if let Some(session) = &self.session {
+            session.enabled_tools()
+        } else if let Some(agent) = &self.agent {
+            agent.enabled_tools()
+        } else if let Some(role) = &self.role {
+            role.enabled_tools()
+        } else {
+            self.app.config.enabled_tools.clone()
+        }
+    }
+
+    /// Why `.tool disable` refuses `name`: `list` turns it on only through
+    /// an alias in `mapping_tools`.
+    fn tool_alias_refusal(&self, list: &[String], name: &str) -> Option<String> {
+        let named = list
+            .iter()
+            .any(|s| matches!(s.trim(), "all") || s.trim() == name);
+        (!named && self.tool_list_covers(list, name)).then(|| {
+            format!(
+                "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
+                 Disable the alias instead, or set the list explicitly with `{}`.",
+                self.render_hints(".set enabled_tools")
+            )
+        })
+    }
+
     pub fn toggle_tool(&mut self, action: &str, name: &str) -> Result<()> {
+        println!("{}", self.toggle_tool_message(action, name)?);
+        Ok(())
+    }
+
+    /// Runs `.tool <action> <name>` and gives back what it reports.
+    pub(crate) fn toggle_tool_message(&mut self, action: &str, name: &str) -> Result<String> {
         let name = name.trim();
         let enable = match action {
             "enable" => true,
@@ -4070,26 +4110,17 @@ impl RequestContext {
             );
         }
 
-        let current: Option<Vec<String>> = if let Some(session) = &self.session {
-            session.enabled_tools()
-        } else if let Some(agent) = &self.agent {
-            agent.enabled_tools()
-        } else if let Some(role) = &self.role {
-            role.enabled_tools()
-        } else {
-            self.app.config.enabled_tools.clone()
-        };
+        let current = self.layer_enabled_tools();
         let layer = self.write_layer_label();
 
+        let mut note = None;
         let new_list: Vec<String> = if enable {
             match current {
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
-                    println!("Tool '{name}' is already enabled ('all' is set).");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled ('all' is set)."));
                 }
                 Some(list) if self.tool_list_covers(&list, name) => {
-                    println!("Tool '{name}' is already enabled.");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled."));
                 }
                 Some(mut list) => {
                     list.push(name.to_string());
@@ -4097,10 +4128,9 @@ impl RequestContext {
                 }
                 None => {
                     if self.agent.is_some() {
-                        println!(
+                        return Ok(format!(
                             "Tool '{name}' is already enabled (no filter is set; the agent's full tool pool is active)."
-                        );
-                        return Ok(());
+                        ));
                     }
                     vec![name.to_string()]
                 }
@@ -4111,28 +4141,30 @@ impl RequestContext {
                     if self.agent.is_some() {
                         let mut materialized = pool;
                         materialized.retain(|v| v != name);
-                        println!(
+                        note = Some(format!(
                             "Note: no filter was set; materialized the agent's pool into {} concrete tools.",
                             materialized.len()
-                        );
+                        ));
 
                         materialized
                     } else {
-                        println!("No tools are enabled in this context; nothing to disable.");
-                        return Ok(());
+                        return Ok(
+                            "No tools are enabled in this context; nothing to disable.".to_string()
+                        );
                     }
                 }
                 Some(list) if list.is_empty() => {
-                    println!("No tools are enabled in this context; nothing to disable.");
-                    return Ok(());
+                    return Ok(
+                        "No tools are enabled in this context; nothing to disable.".to_string()
+                    );
                 }
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
                     let mut materialized = pool;
                     materialized.retain(|v| v != name);
-                    println!(
+                    note = Some(format!(
                         "Note: expanded 'all' into {} concrete tools.",
                         materialized.len()
-                    );
+                    ));
 
                     materialized
                 }
@@ -4140,15 +4172,10 @@ impl RequestContext {
                     if list.iter().any(|s| s.trim() == name) {
                         list.retain(|s| s.trim() != name);
                         list
-                    } else if self.tool_list_covers(&list, name) {
-                        bail!(
-                            "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
-                             Disable the alias instead, or set the list explicitly with `{}`.",
-                            self.render_hints(".set enabled_tools")
-                        );
+                    } else if let Some(refusal) = self.tool_alias_refusal(&list, name) {
+                        bail!("{refusal}");
                     } else {
-                        println!("Tool '{name}' is not enabled; nothing to do.");
-                        return Ok(());
+                        return Ok(format!("Tool '{name}' is not enabled; nothing to do."));
                     }
                 }
             }
@@ -4161,9 +4188,11 @@ impl RequestContext {
         }
 
         let verb = if enable { "Enabled" } else { "Disabled" };
-        println!("✓ {verb} tool '{name}' ({layer}).");
-
-        Ok(())
+        let done = format!("✓ {verb} tool '{name}' ({layer}).");
+        Ok(match note {
+            Some(note) => format!("{note}\n{done}"),
+            None => done,
+        })
     }
 
     pub async fn toggle_mcp_server(
@@ -21654,6 +21683,29 @@ mod tests {
         assert_eq!(
             todo_lines, sorted,
             "expected todo__ entries to be alphabetically sorted, got: {todo_lines:?}"
+        );
+    }
+
+    #[test]
+    fn tools_info_lists_exactly_the_role_selection() {
+        let mut ctx = create_test_ctx();
+        for name in ["web_search", "fs_read", "execute_command"] {
+            ctx.tool_scope
+                .functions
+                .append_declaration(FunctionDeclaration {
+                    name: name.to_string(),
+                    description: String::new(),
+                    parameters: Default::default(),
+                    agent: false,
+                });
+        }
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["web_search".to_string(), "fs_read".to_string()]));
+        ctx.role = Some(role);
+
+        assert_eq!(
+            ctx.tools_info().unwrap(),
+            "Tools enabled for the next request: 2\n\n  fs_read\n  web_search\n"
         );
     }
 

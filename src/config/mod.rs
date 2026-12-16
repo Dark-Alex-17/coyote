@@ -97,6 +97,7 @@ pub use self::request_context::{
     should_inject_skill_instructions,
 };
 pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
+pub(crate) use self::request_context::{ToolRow, ToolSource};
 pub use self::reserved_agents::{
     BuiltinAgentSource, BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason,
     builtin_agent_description, builtin_agent_dir, builtin_agent_tool_runtime,
