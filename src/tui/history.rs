@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+use crate::mcp::manage::line_holds_literal_secret;
 use crate::utils::fs::{create_private_dir_all, write_private_atomic};
 
 const CAPACITY: usize = 1000;
@@ -43,9 +44,9 @@ fn cap(entries: &mut Vec<String>) {
 }
 
 /// Pushes `line` unless it repeats the newest entry, the way a shell's
-/// history skips an immediate repeat.
+/// history skips an immediate repeat, or holds a literal MCP secret.
 fn push_entry(entries: &mut Vec<String>, line: &str) {
-    if entries.last().is_some_and(|last| last == line) {
+    if entries.last().is_some_and(|last| last == line) || line_holds_literal_secret(line) {
         return;
     }
     entries.push(line.to_string());
@@ -241,5 +242,35 @@ mod tests {
         assert_eq!(history.search("git"), ["git log", "git status"]);
         assert_eq!(history.search(""), ["git log", "cargo test", "git status"]);
         assert!(history.search("zzz").is_empty());
+    }
+
+    #[test]
+    fn mcp_add_lines_with_literal_secrets_are_not_recorded() {
+        let dir = ScratchDirGuard::new("history-secrets");
+        let path = dir.path.join("history");
+        let excluded = ".mcp add x --client-secret sk-1";
+        let kept = ".mcp add x --client-secret {{S}}";
+        append(&path, excluded).unwrap();
+        append(&path, kept).unwrap();
+        let mut history = ComposerHistory::default();
+        history.push(excluded);
+        history.push(kept);
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("sk-1"),
+            "the secret line was saved to the file"
+        );
+        assert!(
+            text.contains(kept),
+            "the kept line is missing from the file"
+        );
+        assert!(
+            !history.entries.iter().any(|entry| entry.contains("sk-1")),
+            "the secret line was pushed"
+        );
+        assert!(history.entries == [kept], "the kept line was not pushed");
+        let reloaded = ComposerHistory::load(&path).unwrap();
+        assert!(reloaded.entries == [kept], "the file holds other entries");
     }
 }
