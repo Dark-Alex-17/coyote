@@ -1301,8 +1301,8 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     abort.set_ctrlc();
                 }
                 // A detached action may be writing the vault or a config
-                // file; it gets a short wait to finish, alongside the
-                // stopping turn's own, before the loop leaves.
+                // file; it gets a short wait of its own to finish, before
+                // the stopping turn gets its wait.
                 let mut waited = Vec::new();
                 if let Some(run) = detached.take() {
                     let (joined, late) = join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await;
