@@ -292,17 +292,19 @@ fn each_area_command_names_its_popup() {
     }
 }
 
-/// With its switch off a bare area command reaches the REPL, so
-/// `.session` still starts a temporary session there. The MCP pop-up is
-/// built, so its switch is on.
+/// A bare area command whose switch is off reaches the REPL and opens no
+/// pop-up.
 #[test]
-fn with_every_switch_off_a_bare_command_is_sent() {
-    for id in AREAS.into_iter().filter(|id| *id != PopupId::Mcp) {
-        assert!(!id.opens_on_bare_command(), "{id:?}");
+fn a_bare_command_whose_switch_is_off_is_sent() {
+    for (name, id) in BARE_COMMANDS {
+        if id.opens_on_bare_command() {
+            continue;
+        }
+        let line = format!(".{name}");
+        let mut app = app();
+        assert_eq!(send(&mut app, &line), submitted(&line), "{id:?}");
+        assert!(app.overlay.is_none(), "{id:?}");
     }
-    let mut app = app();
-    assert_eq!(send(&mut app, ".session"), submitted(".session"));
-    assert!(app.overlay.is_none());
 }
 
 #[test]

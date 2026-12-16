@@ -1,8 +1,9 @@
 //! What the MCP servers pop-up lists, read from the context.
 
 use super::{RequestContext, configured_mcp_server_ids};
+use crate::client::oauth::OAuthTokens;
 use crate::config::RoleLike;
-use crate::mcp::{McpServerFeatures, McpTransportType, oauth};
+use crate::mcp::{McpServer, McpServerFeatures, McpTransportType, oauth};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
@@ -87,11 +88,33 @@ fn transport_label(transport: &McpTransportType) -> &'static str {
     }
 }
 
-/// No token saved, or one that has expired with nothing to refresh it.
-fn needs_sign_in(server: &str) -> bool {
-    oauth::saved_mcp_token(server).is_none_or(|token| {
-        token.expires_at <= Utc::now().timestamp() && token.refresh_token.is_none()
-    })
+/// A stopped remote server with no `Authorization` header needs sign-in
+/// when its saved token has expired with no refresh token, or when it has
+/// no token and either has an `oauth` entry or is enabled here (it failed
+/// to start). A server that is running, local, header-authenticated or
+/// holding a usable or refreshable token does not.
+fn needs_sign_in(
+    spec: &McpServer,
+    enabled_here: bool,
+    running: bool,
+    token: Option<&OAuthTokens>,
+    now: i64,
+) -> bool {
+    if !spec.is_remote() || running {
+        return false;
+    }
+    let header_auth = spec.headers.as_ref().is_some_and(|headers| {
+        headers
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case("authorization"))
+    });
+    if header_auth {
+        return false;
+    }
+    match token {
+        Some(token) => token.expires_at <= now && token.refresh_token.is_none(),
+        None => spec.oauth.is_some() || enabled_here,
+    }
 }
 
 impl RequestContext {
@@ -115,6 +138,7 @@ impl RequestContext {
             self.app.config.enabled_mcp_servers.clone()
         };
         let skill_mcps = self.skill_mcp_servers();
+        let now = Utc::now().timestamp();
         let mut rows = Vec::with_capacity(names.len());
         for name in names {
             let enabled_here = skill_mcps.contains(name.as_str())
@@ -137,6 +161,15 @@ impl RequestContext {
                 Some(handle) => handle.list_all_tools().await.ok().map(|tools| tools.len()),
                 None => None,
             };
+            let needs_sign_in = spec.is_some_and(|spec| {
+                needs_sign_in(
+                    spec,
+                    enabled_here,
+                    handle.is_some(),
+                    oauth::saved_mcp_token(&name).as_ref(),
+                    now,
+                )
+            });
             rows.push(McpServerRow {
                 enabled_here,
                 transport: spec.map(|spec| transport_label(&spec.transport_type)),
@@ -144,7 +177,7 @@ impl RequestContext {
                 running: handle.is_some(),
                 tool_count,
                 missing_secrets: mcp_config.blocked.get(&name).cloned().unwrap_or_default(),
-                needs_sign_in: spec.is_some_and(|spec| spec.is_remote()) && needs_sign_in(&name),
+                needs_sign_in,
                 name,
             });
         }
@@ -272,5 +305,89 @@ impl RequestContext {
             tools,
             dead_patterns,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mcp::McpOAuthConfig;
+    use indexmap::IndexMap;
+
+    const NOW: i64 = 1_000_000;
+
+    fn server(transport_type: McpTransportType) -> McpServer {
+        McpServer {
+            transport_type,
+            command: None,
+            args: None,
+            env: None,
+            cwd: None,
+            url: Some("https://mcp.example.com".to_string()),
+            headers: None,
+            oauth: None,
+            allowed_tools: None,
+            initialize_timeout: None,
+        }
+    }
+
+    fn with_oauth(mut spec: McpServer) -> McpServer {
+        spec.oauth = Some(McpOAuthConfig {
+            client_id: Some("client".to_string()),
+            client_secret: None,
+            callback_port: None,
+            redirect_host: None,
+        });
+        spec
+    }
+
+    fn token(expires_at: i64, refresh_token: Option<&str>) -> OAuthTokens {
+        OAuthTokens {
+            access_token: "access".to_string(),
+            refresh_token: refresh_token.map(str::to_string),
+            expires_at,
+            account_id: None,
+            issuer: None,
+        }
+    }
+
+    #[test]
+    fn an_authorization_header_never_needs_sign_in() {
+        for key in ["Authorization", "authorization"] {
+            let mut spec = with_oauth(server(McpTransportType::Http));
+            spec.headers = Some(IndexMap::from([(key.to_string(), "Bearer x".to_string())]));
+            assert!(!needs_sign_in(&spec, true, false, None, NOW), "{key}");
+        }
+    }
+
+    #[test]
+    fn an_enabled_stopped_remote_server_without_a_token_needs_sign_in() {
+        let spec = server(McpTransportType::Http);
+        assert!(needs_sign_in(&spec, true, false, None, NOW));
+    }
+
+    #[test]
+    fn a_remote_server_not_enabled_without_oauth_or_token_does_not() {
+        let spec = server(McpTransportType::Sse);
+        assert!(!needs_sign_in(&spec, false, false, None, NOW));
+    }
+
+    #[test]
+    fn an_expired_token_needs_sign_in_unless_it_can_refresh() {
+        let spec = with_oauth(server(McpTransportType::Http));
+        let expired = token(NOW - 1, None);
+        assert!(needs_sign_in(&spec, false, false, Some(&expired), NOW));
+        let refreshable = token(NOW - 1, Some("refresh"));
+        assert!(!needs_sign_in(&spec, false, false, Some(&refreshable), NOW));
+        let live = token(NOW + 60, None);
+        assert!(!needs_sign_in(&spec, false, false, Some(&live), NOW));
+    }
+
+    #[test]
+    fn a_running_or_stdio_server_never_needs_sign_in() {
+        let remote = with_oauth(server(McpTransportType::Http));
+        assert!(!needs_sign_in(&remote, true, true, None, NOW));
+        let stdio = with_oauth(server(McpTransportType::Stdio));
+        assert!(!needs_sign_in(&stdio, true, false, None, NOW));
     }
 }
