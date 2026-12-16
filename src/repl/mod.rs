@@ -8,6 +8,7 @@ mod placeholder_edit;
 mod printer;
 mod prompt;
 pub(crate) mod replay;
+pub(crate) mod runs;
 
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
@@ -199,7 +200,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 82]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -296,6 +297,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh config",
             "Show your mesh settings and replace your mesh key",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".runs",
+            "List the runs commands: show, follow and control the queued runs",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -2050,6 +2056,12 @@ async fn dispatch_repl_line(
                     .await
                     .map_err(MeshVerbError::wrap)?;
             }
+            ".runs" => {
+                if ctx.macro_flag {
+                    bail!("Cannot perform this operation because you are in a macro")
+                }
+                runs::run(args).await;
+            }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
                 _ => println!("{}", ctx.render_hints("Usage: .client add")),
@@ -2393,11 +2405,15 @@ pub(crate) async fn info_output(ctx: &RequestContext, args: Option<&str>) -> Res
 pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Result<String> {
     match args.map(str::trim) {
         Some("prompts") => Ok(ctx.mcp_prompts_listing().await),
+        Some("runs") => runs::list_output(None).await,
+        Some(kind) if kind.starts_with("runs ") => {
+            runs::list_output(Some(kind["runs ".len()..].trim())).await
+        }
         Some(kind) => ctx.assets_listing(kind),
         None => Ok(format!(
             "{}\n",
             ctx.render_hints(
-                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles>"
+                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|runs [GROUP]>"
             )
         )),
     }
@@ -9834,8 +9850,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_81_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 81);
+    fn repl_commands_has_82_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 82);
     }
 
     #[test]
@@ -10422,6 +10438,32 @@ local_hello() {\n\
 
             let err = result.expect_err("no session to replay");
             assert!(err.to_string().contains(".redraw"), "{err}");
+        });
+    }
+
+    #[test]
+    fn runs_inside_a_macro_bails_like_mesh() {
+        run_async(async {
+            let mut ctx = ctx_with_hooks(&[], "runs-macro");
+            ctx.macro_flag = true;
+            for line in [".runs show 1", ".mesh status"] {
+                let result =
+                    Box::pin(run_repl_command(&mut ctx, create_abort_signal(), line)).await;
+                let err = result.expect_err("a macro cannot run it");
+                assert!(
+                    err.to_string().contains("you are in a macro"),
+                    "{line}: {err}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn list_usage_names_runs() {
+        run_async(async {
+            let ctx = ctx_with_hooks(&[], "list-usage");
+            let usage = list_output(&ctx, None).await.unwrap();
+            assert!(usage.contains("|runs [GROUP]>"), "{usage}");
         });
     }
 

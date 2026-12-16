@@ -12,7 +12,7 @@ pub(crate) mod log;
 pub(crate) mod model;
 pub(crate) mod paths;
 pub(crate) mod records;
-mod submit;
+pub(crate) mod submit;
 pub(crate) mod watcher;
 
 #[cfg(test)]

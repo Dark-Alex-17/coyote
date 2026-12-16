@@ -108,7 +108,6 @@ impl SubmitRequest {
     }
 
     /// The submit `args` ask for, as typed after `coyote --run`.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once the REPL's run submission uses it
     pub(crate) fn from_args(args: &[String]) -> Result<Self> {
         let mut full = vec!["coyote".to_string(), "--run".to_string()];
         full.extend_from_slice(args);
@@ -117,8 +116,8 @@ impl SubmitRequest {
         Self::new(&cli, &full[1..], None, &cwd, Local::now())
     }
 
-    /// A fresh submit of a stored run, into the default group and with no
-    /// delay; `--run-env` values given as is were never stored.
+    /// A fresh submit of a stored run, with no delay; `--run-env` values
+    /// given as is were never stored.
     pub(crate) fn from_meta(meta: &RunMeta, stdin: Option<Vec<u8>>) -> Self {
         Self {
             argv: meta.argv.clone(),
