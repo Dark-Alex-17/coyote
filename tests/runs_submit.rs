@@ -450,18 +450,30 @@ fn a_delayed_run_is_waiting() {
 }
 
 #[test]
-fn a_submit_without_a_prompt_fails_like_headless() {
+fn a_submit_without_a_prompt_fails_like_headless_does() {
     let sandbox = RunsSandbox::new("cache");
 
     let output = coyote(&sandbox, &["--run", "-a", "probe"], None, None);
+    let headless = coyote(&sandbox, &["--headless", "-a", "probe"], None, None);
 
     assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert_eq!(
+        output.status.code(),
+        headless.status.code(),
+        "{}\n{}",
+        describe(&output),
+        describe(&headless)
+    );
     assert!(output.stdout.is_empty(), "{}", describe(&output));
-    assert!(
-        text(&output.stderr)
-            .contains("--run requires a prompt argument; REPL mode is not supported"),
+    assert_eq!(
+        text(&output.stderr),
+        "error: --run requires a prompt argument; REPL mode is not supported\n",
         "{}",
         describe(&output)
+    );
+    assert_eq!(
+        text(&output.stderr).replace("error: --run", "Error: --headless"),
+        text(&headless.stderr),
     );
     assert!(!sandbox.runs_dir().join("daemon.json").exists());
 }
@@ -754,21 +766,60 @@ fn every_run_flag_and_json_are_stripped_from_the_stored_argv() {
 }
 
 #[test]
-fn a_submit_without_a_prompt_exits_like_headless_does() {
-    let sandbox = RunsSandbox::new("cache");
+fn a_submit_after_a_known_run_records_the_dependency() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let first = coyote(sandbox, &["--run", "--run-stashed", "first"], None, None);
+    assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
 
-    let run = coyote(&sandbox, &["--run", "-a", "probe"], None, None);
-    let headless = coyote(&sandbox, &["--headless", "-a", "probe"], None, None);
+    let output = coyote(
+        sandbox,
+        &[
+            "--run",
+            "--json",
+            "--run-stashed",
+            "--run-after",
+            "1",
+            "second",
+        ],
+        None,
+        None,
+    );
 
-    assert_eq!(
-        run.status.code(),
-        headless.status.code(),
-        "{}\n{}",
-        describe(&run),
-        describe(&headless)
-    );
-    assert_eq!(
-        text(&run.stderr).replace("--run", "--headless"),
-        text(&headless.stderr),
-    );
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(record["id"], 2);
+    assert_eq!(record["after"], serde_json::json!([1]));
+    assert_eq!(record["argv"], serde_json::json!(["second"]));
+}
+
+#[test]
+fn a_malformed_run_env_or_a_missing_run_cwd_fails_and_queues_nothing() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    let missing = sandbox.config_dir().join("no-such-dir");
+    let missing = missing.display().to_string();
+
+    for args in [
+        &["--run", "--run-env", "NOEQUALS", "x"][..],
+        &["--run", "--run-cwd", &missing, "x"],
+    ] {
+        let output = coyote(sandbox, args, None, None);
+
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+        assert!(output.stdout.is_empty(), "{args:?}\n{}", describe(&output));
+        assert!(
+            text(&output.stderr).starts_with("error: "),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+    }
+    assert!(!sandbox.runs_dir().join("records").exists());
+    assert_eq!(default_group(sandbox)["queued"], 0);
 }

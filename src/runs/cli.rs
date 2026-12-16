@@ -4,16 +4,21 @@ use super::actions::{self, OutcomeKind, RunsAction};
 use super::paths::RunsPaths;
 use crate::cli::Cli;
 use crate::utils::NO_COLOR;
-use anyhow::Result;
 
 /// Performs the runs action `cli` asks for and returns the exit code: 0 when
-/// every run it named was found and acted on, 1 otherwise. `None` when `cli`
-/// asks for no runs action, so main carries on.
-pub(crate) async fn handle(cli: &Cli) -> Result<Option<i32>> {
-    let Some(action) = RunsAction::from_cli(cli)? else {
-        return Ok(None);
+/// every run it named was found and acted on, 1 otherwise, including when the
+/// action cannot be built or performed. `None` when `cli` asks for no runs
+/// action, so main carries on.
+pub(crate) async fn handle(cli: &Cli) -> Option<i32> {
+    let action = match RunsAction::from_cli(cli) {
+        Ok(Some(action)) => action,
+        Ok(None) => return None,
+        Err(err) => return Some(fail(&err)),
     };
-    let report = actions::perform(&RunsPaths::resolve(), action).await?;
+    let report = match actions::perform(&RunsPaths::resolve(), action).await {
+        Ok(report) => report,
+        Err(err) => return Some(fail(&err)),
+    };
     for outcome in &report.outcomes {
         match outcome.kind {
             OutcomeKind::Ok if !cli.json => println!("{}", outcome.message),
@@ -31,5 +36,10 @@ pub(crate) async fn handle(cli: &Cli) -> Result<Option<i32>> {
     if let Some(data) = data {
         println!("{data}");
     }
-    Ok(Some(report.exit_code()))
+    Some(report.exit_code())
+}
+
+fn fail(err: &anyhow::Error) -> i32 {
+    eprintln!("error: {err:#}");
+    1
 }

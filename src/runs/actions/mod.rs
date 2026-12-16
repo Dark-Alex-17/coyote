@@ -294,26 +294,30 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
     let dependencies = engine.task_ids(&request.after).await?;
 
     let id = records::allocate_id(paths)?;
-    records::write_meta(paths, id, &request.meta(&captured))?;
-    if let Some(input) = &request.stdin {
-        records::write_stdin(paths, id, input)?;
-    }
+    let meta = request.meta(&captured);
+    let stdin = request.stdin;
     let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
     envs.extend(request.literal_env);
-    let added = engine
-        .add(AddSpec {
-            run_id: id,
-            envs,
-            group: request.group,
-            label: request.label,
-            priority: Some(request.priority),
-            enqueue_at: request.enqueue_at,
-            stashed: request.stashed,
-            start_immediately: request.start_immediately,
-            dependencies,
-            cwd: request.cwd,
-        })
-        .await;
+    let spec = AddSpec {
+        run_id: id,
+        envs,
+        group: request.group,
+        label: request.label,
+        priority: Some(request.priority),
+        enqueue_at: request.enqueue_at,
+        stashed: request.stashed,
+        start_immediately: request.start_immediately,
+        dependencies,
+        cwd: request.cwd,
+    };
+    let added = async {
+        records::write_meta(paths, id, &meta)?;
+        if let Some(input) = &stdin {
+            records::write_stdin(paths, id, input)?;
+        }
+        engine.add(spec).await
+    }
+    .await;
     discard_record_on_error(paths, id, added)?;
 
     let snapshot = engine.snapshot().await?;

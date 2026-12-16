@@ -103,11 +103,7 @@ impl RunsPaths {
     #[cfg(unix)]
     pub(crate) fn check_socket_path(&self) -> Result<PathBuf> {
         let socket = self.socket_path();
-        check_socket_length(&socket)?;
-        if let Some(dir) = self.fallback_dir(&socket) {
-            check_private_dir(dir, current_uid())?;
-        }
-        check_socket_owner(&socket, current_uid())?;
+        check_socket(&socket, self.fallback_dir(&socket), current_uid())?;
         Ok(socket)
     }
 
@@ -116,13 +112,7 @@ impl RunsPaths {
     #[cfg(unix)]
     pub(crate) fn check_socket_path_before_start(&self) -> Result<()> {
         let socket = self.socket_path();
-        let fallback_missing = self.fallback_dir(&socket).is_some_and(|dir| {
-            matches!(std::fs::symlink_metadata(dir), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        });
-        if fallback_missing {
-            return check_socket_length(&socket);
-        }
-        self.check_socket_path().map(drop)
+        check_socket_before_start(&socket, self.fallback_dir(&socket), current_uid())
     }
 
     /// `check_socket_path` for a daemon about to listen, which first
@@ -146,6 +136,26 @@ impl RunsPaths {
 fn current_uid() -> u32 {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
+}
+
+#[cfg(unix)]
+fn check_socket(socket: &Path, fallback_dir: Option<&Path>, uid: u32) -> Result<()> {
+    check_socket_length(socket)?;
+    if let Some(dir) = fallback_dir {
+        check_private_dir(dir, uid)?;
+    }
+    check_socket_owner(socket, uid)
+}
+
+#[cfg(unix)]
+fn check_socket_before_start(socket: &Path, fallback_dir: Option<&Path>, uid: u32) -> Result<()> {
+    let fallback_missing = fallback_dir.is_some_and(|dir| {
+        matches!(std::fs::symlink_metadata(dir), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+    });
+    if fallback_missing {
+        return check_socket_length(socket);
+    }
+    check_socket(socket, fallback_dir, uid)
 }
 
 #[cfg(unix)]
@@ -223,6 +233,28 @@ fn check_socket_owner(socket: &Path, uid: u32) -> Result<()> {
 mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
+
+    /// A temp root under `/tmp` rather than `TMPDIR`, so a socket inside it stays
+    /// under SOCKET_PATH_LIMIT however long the runner's TMPDIR is.
+    struct ShortDir {
+        path: PathBuf,
+    }
+
+    impl ShortDir {
+        fn new() -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = PathBuf::from(format!("/tmp/cr-{}-{seq}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for ShortDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     #[test]
     fn a_short_runs_dir_keeps_its_socket_inside() {
@@ -339,5 +371,33 @@ mod tests {
         assert!(refusal(&link, uid).contains("not a directory"));
         assert!(refusal(&file, uid).contains("not a directory"));
         assert!(refusal(&private, uid.wrapping_add(1)).contains("owned by uid"));
+    }
+
+    #[test]
+    fn a_missing_fallback_dir_passes_before_start_when_the_socket_is_short_enough() {
+        let root = ShortDir::new();
+        let fallback = root.path.join("sockets");
+        let socket = fallback.join("daemon.sock");
+        assert!(socket.as_os_str().len() <= SOCKET_PATH_LIMIT, "{socket:?}");
+
+        check_socket_before_start(&socket, Some(&fallback), current_uid()).unwrap();
+    }
+
+    #[test]
+    fn an_open_fallback_dir_is_refused_before_start() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = ShortDir::new();
+        let fallback = root.path.join("sockets");
+        std::fs::create_dir(&fallback).unwrap();
+        std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let error = check_socket_before_start(
+            &fallback.join("daemon.sock"),
+            Some(&fallback),
+            current_uid(),
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("mode is 755"), "{error:#}");
     }
 }
