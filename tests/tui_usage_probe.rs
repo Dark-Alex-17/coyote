@@ -4124,6 +4124,287 @@ for line in sys.stdin:
     }
 }
 
+mod mcp_add_form {
+    //! The MCP add form (`n` in the MCP pop-up) as a first-time user meets
+    //! it: Tab walks the fields, Left/Right picks the transport, Ctrl+S
+    //! saves. Bad name, header and env values are refused under their own
+    //! field with nothing written; a saved server is written to mcp.json,
+    //! the result dialog says to restart, and the MCP list the form returns
+    //! to lists it; a typed `{{NAME}}` is marked as missing from the vault;
+    //! a missing env secret is asked inside the pop-up and stored.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const ADD_FORM: &str = "AddanMCPserver";
+    const TAB: &[u8] = b"\t";
+    const RIGHT: &[u8] = b"\x1b[C";
+    const CTRL_S: &[u8] = b"\x13";
+    const ALT_O: &[u8] = b"\x1bo";
+
+    /// Boots the TUI on a config dir whose `mcp.json` holds one plain
+    /// stdio server, `alpha-srv`, and an empty vault.
+    fn boot(scenario: &str) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        secure_vault_password_file(&dir);
+        fs::write(
+            dir.join("mcp.json"),
+            "{\"mcpServers\": {\"alpha-srv\": {\"type\": \"stdio\", \"command\": \"echo\", \"args\": [\"hi\"]}}}\n",
+        )
+        .unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// Alt+O m, then `n`: returns the empty add form.
+    fn open_form(pty: &mut Pty) -> String {
+        key(pty, ALT_O);
+        key(pty, b"m");
+        let list = frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("alpha-srv")
+        });
+        assert!(
+            list.contains("alpha-srv"),
+            "Alt+O m did not list alpha-srv:\n{list}"
+        );
+        key(pty, b"n");
+        let form = frame(pty, 36, 120, |f| f.contains(ADD_FORM));
+        assert!(
+            form.contains(ADD_FORM),
+            "`n` did not open the add form:\n{form}"
+        );
+        form
+    }
+
+    fn typed(pty: &mut Pty, text: &str) {
+        pty.send(text.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+    }
+
+    fn tabs(pty: &mut Pty, n: usize) {
+        for _ in 0..n {
+            key(pty, TAB);
+        }
+    }
+
+    /// Fills a stdio form: name, then Transport, Save to, Command; then
+    /// `env` entries under Environment (Arguments and Working dir left
+    /// blank). Leaves the focus on the field after the last entry.
+    fn fill_stdio(pty: &mut Pty, name: &str, command: &str, env: &[&str]) {
+        typed(pty, name);
+        tabs(pty, 3);
+        typed(pty, command);
+        if !env.is_empty() {
+            tabs(pty, 3);
+            for entry in env {
+                typed(pty, entry);
+                key(pty, TAB);
+            }
+        }
+    }
+
+    fn mcp_json(guard: &TempDirGuard) -> String {
+        fs::read_to_string(guard.0.join("mcp.json")).unwrap()
+    }
+
+    /// Spec: Save writes the server, the result shows the restart reminder, and
+    /// "the saved server appears in the MCP list after reload".
+    #[test]
+    fn a_saved_stdio_server_is_written_and_listed_in_the_mcp_popup() {
+        let (mut pty, guard) = boot("probe-mcp-add-save");
+        let _ = open_form(&mut pty);
+        fill_stdio(&mut pty, "probe-new", "echo", &["LOG_LEVEL=info"]);
+        key(&mut pty, CTRL_S);
+        let done = frame(&mut pty, 36, 120, |f| {
+            f.contains("Restartcoyote") && f.contains("Enterok")
+        });
+        assert!(
+            done.contains("'probe-new'") && done.contains("Restartcoyotetoloadit"),
+            "the result dialog does not name 'probe-new' with the restart reminder:\n{done}"
+        );
+        assert!(
+            done.contains("Untilthenitislistedas'restartneeded'"),
+            "the result dialog does not say how the list shows 'probe-new':\n{done}"
+        );
+        let written: serde_json::Value = serde_json::from_str(&mcp_json(&guard)).unwrap();
+        let server = &written["mcpServers"]["probe-new"];
+        assert_eq!(server["command"], "echo", "mcp.json: {written}");
+        assert_eq!(server["env"]["LOG_LEVEL"], "info", "mcp.json: {written}");
+        assert!(
+            written["mcpServers"]["alpha-srv"].is_object(),
+            "the existing server was lost: {written}"
+        );
+        key(&mut pty, b"\r");
+        let list = frame(&mut pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("probe-newstdiorestartneeded")
+        });
+        assert!(
+            list.contains(MCP_POPUP) && list.contains("probe-newstdiorestartneeded"),
+            "Enter on the result did not list 'probe-new' as 'restart needed':\n{list}"
+        );
+        // Closing and opening the pop-up again reloads it.
+        key(&mut pty, ESC);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let again = frame(&mut pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("probe-new")
+        });
+        assert!(
+            again.contains("probe-new"),
+            "a reopened MCP pop-up does not list 'probe-new':\n{again}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Spec: invalid name, header and env values show under their
+    /// own field, and nothing is written.
+    #[test]
+    fn bad_name_env_and_header_are_refused_under_their_own_fields() {
+        let (mut pty, guard) = boot("probe-mcp-add-invalid");
+        let before = mcp_json(&guard);
+        let _ = open_form(&mut pty);
+        fill_stdio(&mut pty, "bad name", "echo", &["NOEQUALS"]);
+        key(&mut pty, CTRL_S);
+        let refused = frame(&mut pty, 36, 120, |f| f.matches('✗').count() >= 2);
+        let name_row = refused.find("Name*").expect("no Name row");
+        let env_row = refused.find("Environment").expect("no Environment row");
+        let name_err = refused[name_row..].find('✗').map(|at| at + name_row);
+        assert!(
+            name_err.is_some_and(|at| at < refused.find("Transport").unwrap_or(usize::MAX)),
+            "the bad name is not refused under Name:\n{refused}"
+        );
+        assert!(
+            refused[env_row..].contains("✗") && refused[env_row..].contains("NOEQUALS"),
+            "the bad env value is not refused under Environment:\n{refused}"
+        );
+        assert_eq!(mcp_json(&guard), before, "a refused save wrote mcp.json");
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
+
+        // http: a header without `Name: Value`.
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(ADD_FORM));
+        typed(&mut pty, "probe-http");
+        key(&mut pty, TAB);
+        key(&mut pty, RIGHT);
+        let http = frame(&mut pty, 36, 120, |f| f.contains("URL*"));
+        assert!(
+            http.contains("URL*") && http.contains("Headers") && !http.contains("Command*"),
+            "Right on Transport did not swap in the http fields:\n{http}"
+        );
+        tabs(&mut pty, 2);
+        typed(&mut pty, "https://mcp.example.com/x");
+        key(&mut pty, TAB);
+        typed(&mut pty, "NoColon");
+        key(&mut pty, TAB);
+        key(&mut pty, CTRL_S);
+        let refused = frame(&mut pty, 36, 120, |f| f.contains('✗'));
+        let headers = refused.find("Headers").expect("no Headers row");
+        assert!(
+            refused[headers..].contains("✗") && refused[headers..].contains("'NoColon'"),
+            "the bad header is not refused under Headers:\n{refused}"
+        );
+        assert!(
+            !refused[..headers].contains('✗'),
+            "a field above Headers was refused too:\n{refused}"
+        );
+        assert_eq!(mcp_json(&guard), before, "a refused save wrote mcp.json");
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Spec: "`{{NAME}}` values are marked as in the vault or
+    /// missing." A reference typed into the form is marked missing.
+    #[test]
+    fn a_typed_secret_reference_is_marked_as_not_in_the_vault() {
+        let (mut pty, _guard) = boot("probe-mcp-add-marker");
+        let _ = open_form(&mut pty);
+        fill_stdio(
+            &mut pty,
+            "probe-mark",
+            "echo",
+            &["TOKEN={{PROBE_MARK_SECRET}}"],
+        );
+        let form = frame(&mut pty, 36, 120, |f| f.contains("notinvault"));
+        assert!(
+            form.contains("notinvault"),
+            "the typed {{{{PROBE_MARK_SECRET}}}} is not marked as missing from the vault:\n{form}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Spec: a missing env secret is asked inside the pop-up on
+    /// save, stored in the vault, and named in the result; nothing is
+    /// printed outside the pop-up.
+    #[test]
+    fn a_missing_env_secret_is_asked_in_the_popup_and_stored() {
+        let (mut pty, guard) = boot("probe-mcp-add-secret");
+        let _ = open_form(&mut pty);
+        fill_stdio(
+            &mut pty,
+            "probe-sec",
+            "echo",
+            &["TOKEN={{PROBE_ADD_SECRET}}"],
+        );
+        key(&mut pty, CTRL_S);
+        let asked = frame(&mut pty, 36, 120, |f| {
+            f.contains("PROBE_ADD_SECRET") && f.contains("Yes")
+        });
+        assert!(
+            asked.contains(ADD_FORM)
+                && asked.contains("'PROBE_ADD_SECRET'")
+                && asked.contains("Yes"),
+            "the missing secret was not asked inside the form:\n{asked}"
+        );
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("secretvalue"));
+        typed(&mut pty, "probe-value-123");
+        let masked = frame(&mut pty, 36, 120, |f| f.contains("secretvalue"));
+        assert!(
+            !masked.contains("probe-value-123"),
+            "the secret value is shown in clear:\n{masked}"
+        );
+        key(&mut pty, b"\r");
+        let done = frame(&mut pty, 36, 120, |f| f.contains("Enterok"));
+        assert!(
+            done.contains("'probe-sec'") && done.contains("'PROBE_ADD_SECRET'"),
+            "the result does not name the server and the stored secret:\n{done}"
+        );
+        let written = mcp_json(&guard);
+        assert!(
+            written.contains("{{PROBE_ADD_SECRET}}"),
+            "mcp.json: {written}"
+        );
+        assert!(
+            !written.contains("probe-value-123"),
+            "the secret leaked into mcp.json"
+        );
+        assert!(
+            !pty.transcript().contains("Value references vault secret"),
+            "the add printed the vault notice outside the pop-up"
+        );
+        key(&mut pty, b"\r");
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod mcp_popup_probe_delta {
     //! The MCP servers pop-up with quoted names, the filter and a narrow
     //! terminal: a `c` line for a name with a space and a quote reaches

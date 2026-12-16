@@ -348,22 +348,26 @@ fn notes(spec: &McpAddSpec, secrets: &[String]) -> Vec<String> {
     notes
 }
 
-/// A list field of `items`, each item that refers to a secret marked
-/// with whether the vault has every one it names.
+/// Whether the vault has every secret `item` refers to; `None` when it
+/// refers to none.
+fn secret_tag(item: &str, secrets: &[String]) -> Option<Tag> {
+    let names = references([item]);
+    if names.is_empty() {
+        None
+    } else if names.iter().all(|name| secrets.contains(name)) {
+        Some(Tag::Ok(IN_VAULT.to_string()))
+    } else {
+        Some(Tag::Warn(NOT_IN_VAULT.to_string()))
+    }
+}
+
 fn list(label: &str, items: &[String], secrets: &[String]) -> Field {
     let texts: Vec<&str> = items.iter().map(String::as_str).collect();
     let mut field = Field::list(label, &texts);
     for (at, item) in items.iter().enumerate() {
-        let names = references([item.as_str()]);
-        if names.is_empty() {
-            continue;
+        if let Some(tag) = secret_tag(item, secrets) {
+            field = field.tag(at, tag);
         }
-        let tag = if names.iter().all(|name| secrets.contains(name)) {
-            Tag::Ok(IN_VAULT.to_string())
-        } else {
-            Tag::Warn(NOT_IN_VAULT.to_string())
-        };
-        field = field.tag(at, tag);
     }
     field
 }
@@ -480,6 +484,7 @@ impl State {
                 body.push(String::new());
                 body.extend(rest);
             }
+            body.push("Until then it is listed as 'restart needed'.".to_string());
             Dialog::new("Server added", body, Vec::new(), RESULT_HINTS)
         };
         self.mode = Mode::Result(Box::new(dialog));
@@ -542,18 +547,35 @@ impl State {
                 self.save()
             }
             _ => {
-                if form.handle(key)
-                    && let Some(Value::Text(chosen)) = form.value(TRANSPORT)
+                if !form.handle(key) {
+                    return PopupOutcome::None;
+                }
+                if let Some(Value::Text(chosen)) = form.value(TRANSPORT)
                     && TRANSPORTS.get(self.draft.transport) != Some(&chosen.as_str())
                 {
                     self.rebuild();
                     if let Mode::Form(form) = &mut self.mode {
                         form.handle(PopupKey::Tab);
                     }
+                } else {
+                    self.remark();
                 }
                 PopupOutcome::None
             }
         }
+    }
+
+    /// Marks the references and writes the notes again from what the form
+    /// holds now, so a `{{NAME}}` is marked as it is typed.
+    fn remark(&mut self) {
+        let (Mode::Form(form), Some(data)) = (&mut self.mode, &self.data) else {
+            return;
+        };
+        self.draft.read(form, data);
+        for label in [ARGUMENTS, ENVIRONMENT, HEADERS] {
+            form.set_tags(label, |item| secret_tag(item, &data.secrets));
+        }
+        form.set_notes(&notes(&self.draft.spec(), &data.secrets));
     }
 
     /// Runs the add once the form is filled and every field reads, else
@@ -792,6 +814,29 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_reference_is_marked_and_noted_at_once() {
+        let mut state = state();
+        type_text(&mut state, "probe");
+        tab(&mut state, 3);
+        type_text(&mut state, "echo");
+        tab(&mut state, 3);
+        assert!(!draw(&state, 120, 36).contains("not in vault"));
+        type_text(&mut state, "TOKEN={{PROBE_SECRET}}");
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains("not in vault"), "{wide}");
+        assert!(
+            wide.contains("On save, coyote asks for 'PROBE_SECRET' and adds it to the vault."),
+            "{wide}"
+        );
+
+        tab(&mut state, 1);
+        type_text(&mut state, "B={{DOCS_TOKEN}}");
+        let wide = draw(&state, 120, 36);
+        assert_eq!(wide.matches("in vault").count(), 2, "{wide}");
+        assert_eq!(wide.matches("On save, coyote asks").count(), 1, "{wide}");
+    }
+
+    #[test]
     fn an_invalid_name_shows_under_the_name() {
         let mut state = with_draft(docs_search());
         assert!(matches!(press(&mut state, save()), PopupOutcome::None));
@@ -988,6 +1033,10 @@ mod tests {
             "{wide}"
         );
         assert!(wide.contains("Restart coyote to load it."), "{wide}");
+        assert!(
+            wide.contains("Until then it is listed as 'restart needed'."),
+            "{wide}"
+        );
         insta::assert_snapshot!("mcp_added_120x36", wide);
         insta::assert_snapshot!("mcp_added_80x24", draw(&state, 80, 24));
 

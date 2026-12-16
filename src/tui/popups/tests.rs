@@ -946,8 +946,10 @@ fn an_idle_popup_leaves_stay_actions_enabled() {
 }
 
 /// An app whose MCP pop-up loads one server, left out for a missing
-/// secret, so its row has a Stay action.
-fn app_with_mcp_server() -> App {
+/// secret, so its row has a Stay action. The guard keeps any mcp.json
+/// outside the test from adding rows.
+fn app_with_mcp_server() -> (App, TestConfigDirGuard) {
+    let guard = TestConfigDirGuard::new("popup-stay-mcp");
     let mut app = app();
     let blocked = BTreeMap::from([("sqlite".to_string(), vec!["SQLITE_DB_PATH".to_string()])]);
     app.control = Some(Arc::new(RequestContext::new(
@@ -960,7 +962,7 @@ fn app_with_mcp_server() -> App {
         }),
         WorkingMode::Repl,
     )));
-    app
+    (app, guard)
 }
 
 /// Opens pop-up `id` and hands it data with a Stay action as the loop
@@ -1009,9 +1011,10 @@ const DURING_A_TURN: [(PopupId, &str, Option<&str>); 2] = [
 /// context disabled with no key pressed, and enabled again once the reply
 /// ends.
 #[test]
+#[serial]
 fn stay_actions_follow_a_turn_without_a_key() {
     for (id, label, reason) in DURING_A_TURN {
-        let mut app = app_with_mcp_server();
+        let (mut app, _config) = app_with_mcp_server();
         open_with_stay_action(&mut app, id);
         assert_stay_shown(&mut app, label, None);
         app.begin_turn("explain", false);
@@ -1024,9 +1027,10 @@ fn stay_actions_follow_a_turn_without_a_key() {
 /// A pop-up opened while a reply runs shows its Stay actions that need
 /// the context disabled before any key.
 #[test]
+#[serial]
 fn a_popup_opened_during_a_turn_shows_its_stay_actions_disabled() {
     for (id, label, reason) in DURING_A_TURN {
-        let mut app = app_with_mcp_server();
+        let (mut app, _config) = app_with_mcp_server();
         app.begin_turn("explain", false);
         open_with_stay_action(&mut app, id);
         assert_stay_shown(&mut app, label, reason);
@@ -1036,9 +1040,10 @@ fn a_popup_opened_during_a_turn_shows_its_stay_actions_disabled() {
 /// A pop-up's Stay actions are disabled while its action runs and
 /// enabled again once the action reports, with no key pressed.
 #[test]
+#[serial]
 fn stay_actions_follow_a_popup_run_without_a_key() {
     for (id, label) in STAY_LABELS {
-        let mut app = app_with_mcp_server();
+        let (mut app, _config) = app_with_mcp_server();
         open_with_stay_action(&mut app, id);
         let run = start_run(&mut app, ".info");
         assert_stay_shown(&mut app, label, Some(ANOTHER_RUN));
@@ -1050,9 +1055,10 @@ fn stay_actions_follow_a_popup_run_without_a_key() {
 /// A pop-up's Stay actions are enabled again with no key pressed when the
 /// loop drops its action before starting it.
 #[test]
+#[serial]
 fn stay_actions_follow_a_dropped_popup_run_without_a_key() {
     for (id, label) in STAY_LABELS {
-        let mut app = app_with_mcp_server();
+        let (mut app, _config) = app_with_mcp_server();
         open_with_stay_action(&mut app, id);
         let Some(Command::RunPopup(run)) = run_line(&mut app, ".info") else {
             panic!("the action did not run");
@@ -1066,8 +1072,9 @@ fn stay_actions_follow_a_dropped_popup_run_without_a_key() {
 /// A pop-up covered by another when a reply starts shows its Stay actions
 /// disabled once uncovered, with no key pressed.
 #[test]
+#[serial]
 fn a_covered_popup_learns_of_a_turn() {
-    let mut app = app_with_mcp_server();
+    let (mut app, _config) = app_with_mcp_server();
     open_with_stay_action(&mut app, PopupId::Mcp);
     app.apply_popup_outcome(PopupOutcome::Open {
         id: PopupId::McpAdd,

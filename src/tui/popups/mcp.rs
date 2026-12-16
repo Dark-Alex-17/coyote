@@ -41,6 +41,7 @@ const LIST_COLUMNS: u16 = 62;
 const NO_COUNT: &str = "-";
 const NOT_OAUTH: &str = "stdio servers don't use OAuth";
 const UNQUOTABLE: &str = "its name has both ' and \" in it";
+const NOT_LOADED: &str = "Restart coyote to load it";
 
 #[derive(Debug, Default)]
 pub(crate) struct Data {
@@ -125,6 +126,8 @@ pub(crate) fn add_server_job(spec: McpAddSpec) -> PopupJob {
 fn run_state(server: &McpServerRow) -> &'static str {
     if server.running {
         "running"
+    } else if server.restart_needed {
+        "restart needed"
     } else if server.needs_sign_in {
         "needs sign-in"
     } else if server.enabled_here {
@@ -244,7 +247,9 @@ fn server_section(
 
 /// Why the server is not running, for one that is not.
 fn not_running_text(server: &McpServerRow) -> &'static str {
-    if server.needs_sign_in {
+    if server.restart_needed {
+        "Not running: restart coyote to load it."
+    } else if server.needs_sign_in {
         "Not running: sign in first."
     } else if server.enabled_here {
         "Not running."
@@ -620,6 +625,7 @@ impl State {
             let stay = |verb: &str, label: &str, key: &'static str, reason: Option<&str>| {
                 let line = mcp_line(verb, &server.name);
                 let disabled = reason
+                    .or(server.restart_needed.then_some(NOT_LOADED))
                     .or(line.is_none().then_some(UNQUOTABLE))
                     .or(self.blocked);
                 Action {
@@ -713,11 +719,13 @@ mod tests {
     use crate::config::test_fixtures::{FixtureServer, add_fixture_server};
     use crate::config::{AppConfig, AppState, McpRuntime, McpToolDetail, WorkingMode};
     use crate::mcp::{McpServer, McpServersConfig, McpTransportType};
+    use crate::testing::TestConfigDirGuard;
     use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
     use crate::tui::popups::{self, PopupData};
     use crate::utils::create_abort_signal;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serial_test::serial;
     use std::sync::Arc;
 
     /// Rows under the pop-up's area: the hint row, the composer and the
@@ -743,6 +751,7 @@ mod tests {
             tool_count: None,
             missing_secrets: Vec::new(),
             needs_sign_in: false,
+            restart_needed: false,
         }
     }
 
@@ -1162,6 +1171,34 @@ mod tests {
     }
 
     #[test]
+    fn a_server_written_since_startup_needs_a_restart_before_its_actions() {
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data {
+            servers: vec![McpServerRow {
+                restart_needed: true,
+                ..row("probe-new", Some("http"))
+            }],
+            ..Data::default()
+        });
+        for key in ['e', 'a'] {
+            assert!(matches!(
+                press(&mut state, PopupKey::Act(key), 120),
+                PopupOutcome::None
+            ));
+        }
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains("restart needed"), "{screen}");
+        assert!(
+            screen.contains(&format!("enable: {NOT_LOADED}")),
+            "{screen}"
+        );
+        assert!(
+            screen.contains(&format!("sign in: {NOT_LOADED}")),
+            "{screen}"
+        );
+    }
+
+    #[test]
     fn stay_actions_show_why_they_are_blocked() {
         for (turn_running, run_in_flight, reason) in
             [(true, false, WAIT_FOR_REPLY), (false, true, ANOTHER_RUN)]
@@ -1350,7 +1387,9 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn the_popup_loads_configured_servers_and_shows_them() {
+        let _config = TestConfigDirGuard::new("mcp-popup-load");
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
