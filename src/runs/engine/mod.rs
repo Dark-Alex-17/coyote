@@ -165,18 +165,20 @@ impl Engine {
     /// The connection proves the daemon is alive, so `daemon.json` is its
     /// own record. An outdated daemon with active runs keeps serving,
     /// because a shutdown kills running runs and interrupts queued and
-    /// delayed ones.
+    /// delayed ones. A missing or unreadable record leaves the version
+    /// unknown, which counts as outdated; the replacement writes a fresh
+    /// record.
     async fn replace_if_outdated(mut self, paths: &RunsPaths) -> Result<Self> {
-        let Some(recorded) = recorded_version(paths) else {
-            return Ok(self);
-        };
-        if recorded == env!("CARGO_PKG_VERSION") {
+        let recorded = recorded_version(paths);
+        if recorded.as_deref() == Some(env!("CARGO_PKG_VERSION")) {
             return Ok(self);
         }
         if self.has_active_runs().await? {
-            eprintln!(
-                "The runs daemon is from Coyote {recorded}; it updates when the active runs finish."
-            );
+            if let Some(recorded) = recorded {
+                eprintln!(
+                    "The runs daemon is from Coyote {recorded}; it updates when the active runs finish."
+                );
+            }
             return Ok(self);
         }
         #[cfg(unix)]

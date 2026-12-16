@@ -8,7 +8,10 @@ use crate::config::Config;
 use crate::sandbox::SANDBOX_ENV_FLAG;
 use crate::utils::{glob_matches, is_url, resolve_home_dir};
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Days, Local, NaiveDateTime, NaiveTime, TimeDelta, TimeZone};
+use chrono::{
+    DateTime, Days, FixedOffset, Local, MappedLocalTime, NaiveDateTime, NaiveTime, Offset,
+    TimeDelta, TimeZone,
+};
 use clap::builder::ValueRange;
 use clap::{Arg, Command, CommandFactory, Parser};
 use is_terminal::IsTerminal;
@@ -246,26 +249,27 @@ fn parse_run_env(specs: &[String]) -> Result<(BTreeMap<String, String>, Vec<Stri
 
 /// When a run delayed by `spec` starts: `10m`, `2h` from `now`; `22:00` at
 /// its next occurrence; `2026-12-15T09:00` in local time.
-fn parse_delay(spec: &str, now: DateTime<Local>) -> Result<DateTime<Local>> {
+fn parse_delay<Tz: TimeZone>(spec: &str, now: DateTime<Tz>) -> Result<DateTime<Tz>> {
     if let Some(delay) = parse_duration(spec) {
         return now
             .checked_add_signed(delay)
             .with_context(|| format!("--run-delay '{spec}' is out of range"));
     }
+    let zone = now.timezone();
     if let Ok(time) = NaiveTime::parse_from_str(spec, "%H:%M") {
         let today = now.date_naive().and_time(time);
-        let at = local_time(spec, today)?;
+        let at = local_time(spec, &zone, today)?;
         if at > now {
             return Ok(at);
         }
         let tomorrow = today
             .checked_add_days(Days::new(1))
             .with_context(|| format!("--run-delay '{spec}' is out of range"))?;
-        return local_time(spec, tomorrow);
+        return local_time(spec, &zone, tomorrow);
     }
     for format in ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"] {
         if let Ok(at) = NaiveDateTime::parse_from_str(spec, format) {
-            return local_time(spec, at);
+            return local_time(spec, &zone, at);
         }
     }
     bail!(
@@ -285,12 +289,27 @@ fn parse_duration(spec: &str) -> Option<TimeDelta> {
     }
 }
 
-/// The earlier of two readings of a time the clocks pass twice.
-fn local_time(spec: &str, at: NaiveDateTime) -> Result<DateTime<Local>> {
-    Local
-        .from_local_datetime(&at)
-        .earliest()
-        .with_context(|| format!("--run-delay '{spec}' does not exist in the local time zone"))
+/// The earlier of two readings of a time the clocks pass twice. A time the
+/// clocks skip is read with the offset in force before the skip, which moves
+/// it forward by the skip's length: 02:30 in a 02:00 to 03:00 skip is 03:30.
+fn local_time<Tz: TimeZone>(spec: &str, zone: &Tz, at: NaiveDateTime) -> Result<DateTime<Tz>> {
+    match zone.from_local_datetime(&at) {
+        MappedLocalTime::Single(time) | MappedLocalTime::Ambiguous(time, _) => Ok(time),
+        MappedLocalTime::None => {
+            let out_of_range = || anyhow!("--run-delay '{spec}' is out of range");
+            // Reading `at` with either offset beside the skip lands on the other
+            // side of it, so two lookups find both; the skip moves clocks forward,
+            // so the earlier offset is the smaller.
+            let first = zone.offset_from_utc_datetime(&at).fix();
+            let second = at
+                .checked_sub_offset(first)
+                .map(|utc| zone.offset_from_utc_datetime(&utc).fix())
+                .ok_or_else(out_of_range)?;
+            let before = std::cmp::min_by_key(first, second, FixedOffset::local_minus_utc);
+            let utc = at.checked_sub_offset(before).ok_or_else(out_of_range)?;
+            Ok(zone.from_utc_datetime(&utc))
+        }
+    }
 }
 
 fn absolute(path: &Path, cwd: &Path) -> PathBuf {
@@ -876,6 +895,94 @@ mod tests {
 
         assert_eq!(at, Local.with_ymd_and_hms(2026, 12, 15, 9, 0, 0).unwrap());
         assert_eq!(with_seconds.second(), 30);
+    }
+
+    /// UTC+1 until 2026-03-29 01:00 UTC, then UTC+2, so local clocks jump
+    /// from 02:00 to 03:00 that night.
+    #[derive(Debug, Clone, Copy)]
+    struct SpringForward;
+
+    impl SpringForward {
+        fn offsets() -> [FixedOffset; 2] {
+            [
+                FixedOffset::east_opt(3600).unwrap(),
+                FixedOffset::east_opt(7200).unwrap(),
+            ]
+        }
+    }
+
+    impl TimeZone for SpringForward {
+        type Offset = FixedOffset;
+
+        fn from_offset(_offset: &FixedOffset) -> Self {
+            Self
+        }
+
+        fn offset_from_local_date(
+            &self,
+            local: &chrono::NaiveDate,
+        ) -> MappedLocalTime<FixedOffset> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(
+            &self,
+            local: &NaiveDateTime,
+        ) -> MappedLocalTime<FixedOffset> {
+            let fits: Vec<FixedOffset> = Self::offsets()
+                .into_iter()
+                .filter(|&offset| {
+                    local
+                        .checked_sub_offset(offset)
+                        .is_some_and(|utc| self.offset_from_utc_datetime(&utc) == offset)
+                })
+                .collect();
+            match fits[..] {
+                [] => MappedLocalTime::None,
+                [offset] => MappedLocalTime::Single(offset),
+                [first, second, ..] => MappedLocalTime::Ambiguous(first, second),
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> FixedOffset {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
+            let switch =
+                NaiveDateTime::parse_from_str("2026-03-29T01:00", "%Y-%m-%dT%H:%M").unwrap();
+            let [before, after] = Self::offsets();
+            if *utc < switch { before } else { after }
+        }
+    }
+
+    #[test]
+    fn a_time_the_clocks_skip_rolls_forward_by_the_skip() {
+        let rolled = SpringForward
+            .with_ymd_and_hms(2026, 3, 29, 3, 30, 0)
+            .unwrap();
+        let evening = SpringForward
+            .with_ymd_and_hms(2026, 3, 28, 20, 0, 0)
+            .unwrap();
+        let past_midnight = SpringForward
+            .with_ymd_and_hms(2026, 3, 29, 0, 30, 0)
+            .unwrap();
+
+        assert!(
+            SpringForward
+                .with_ymd_and_hms(2026, 3, 29, 2, 30, 0)
+                .single()
+                .is_none()
+        );
+        assert_eq!(parse_delay("02:30", evening).unwrap(), rolled);
+        assert_eq!(parse_delay("02:30", past_midnight).unwrap(), rolled);
+        assert_eq!(parse_delay("2026-03-29T02:30", evening).unwrap(), rolled);
+        assert_eq!(
+            parse_delay("01:30", past_midnight).unwrap(),
+            SpringForward
+                .with_ymd_and_hms(2026, 3, 29, 1, 30, 0)
+                .unwrap()
+        );
     }
 
     #[test]
