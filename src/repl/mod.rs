@@ -75,10 +75,10 @@ use log::warn;
 use parking_lot::RwLock;
 use reedline::CursorConfig;
 use reedline::{
-    ColumnarMenu, EditCommand, EditMode, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-    Keybindings, Reedline, ReedlineEvent, ReedlineMenu, ValidationResult, Validator, Vi,
-    default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    default_vi_visual_keybindings,
+    ColumnarMenu, EditCommand, EditMode, Emacs, FileBackedHistory, History, HistoryItem,
+    HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Keybindings, Reedline, ReedlineEvent,
+    ReedlineMenu, SearchQuery, ValidationResult, Validator, Vi, default_emacs_keybindings,
+    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
 };
 use reedline::{MenuBuilder, Signal};
 use sha2::{Digest, Sha256};
@@ -953,7 +953,7 @@ impl Repl {
             let ctx = ctx.read();
             let history_path = paths::repl_history_file(&ctx.session);
             if let Ok(history) = FileBackedHistory::with_file(1000, history_path) {
-                editor = editor.with_history(Box::new(history));
+                editor = editor.with_history(Box::new(SecretFilteringHistory(history)));
             }
         }
 
@@ -1081,6 +1081,60 @@ impl Validator for ReplValidator {
         } else {
             ValidationResult::Complete
         }
+    }
+}
+
+/// Keeps `.mcp add` lines that hold a literal secret out of the history.
+struct SecretFilteringHistory(FileBackedHistory);
+
+impl History for SecretFilteringHistory {
+    /// A skipped line comes back without an id, as `FileBackedHistory` returns
+    /// an immediate repeat, so reedline never updates or loads it by id.
+    fn save(&mut self, item: HistoryItem) -> reedline::Result<HistoryItem> {
+        if mcp::manage::line_holds_literal_secret(&item.command_line) {
+            return Ok(HistoryItem { id: None, ..item });
+        }
+        self.0.save(item)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.0.load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.0.count(query)
+    }
+
+    fn count_all(&self) -> reedline::Result<i64> {
+        self.0.count_all()
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.0.search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.0.update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.0.clear()
+    }
+
+    fn delete(&mut self, id: HistoryItemId) -> reedline::Result<()> {
+        self.0.delete(id)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.0.session()
     }
 }
 
@@ -15930,5 +15984,33 @@ local_hello() {\n\
 
             assert_eq!(format!("{err:#}"), "Aborted.");
         });
+    }
+
+    #[test]
+    fn mcp_add_lines_with_literal_secrets_stay_out_of_the_history_file() {
+        let dir = crate::testing::ScratchDirGuard::new("repl-history-secrets");
+        let path = dir.path.join("history");
+        let excluded = ".mcp add x --header 'Authorization: Bearer sk-1' --url https://h";
+        let fenced = "::: /mcp add y --client-secret sk-1 :::";
+        let kept = ".mcp add x --header 'Authorization: Bearer {{TOKEN}}' --url https://h";
+        let mut history =
+            SecretFilteringHistory(FileBackedHistory::with_file(1000, path.clone()).unwrap());
+
+        for line in [excluded, fenced] {
+            let skipped = history.save(HistoryItem::from_command_line(line)).unwrap();
+            assert!(skipped.id.is_none(), "the secret line was given an id");
+        }
+        assert!(
+            history
+                .save(HistoryItem::from_command_line(kept))
+                .unwrap()
+                .id
+                .is_some()
+        );
+        history.sync().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-1"), "the secret line was saved");
+        assert!(text.contains(kept), "the kept line is missing");
     }
 }

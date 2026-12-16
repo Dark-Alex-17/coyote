@@ -359,6 +359,94 @@ pub(crate) fn parse_header(h: &str) -> Result<(String, String)> {
     Ok((name.to_string(), value.trim_start_matches(' ').to_string()))
 }
 
+/// Whether `line`, fenced or not, is a `.mcp add` or `/mcp add` line whose
+/// client secret, env value or header value is not a vault reference. A line
+/// that does not parse counts as holding one.
+pub(crate) fn line_holds_literal_secret(line: &str) -> bool {
+    let line = crate::repl::unfence(line).trim();
+    let Some(args) = line
+        .strip_prefix(".mcp")
+        .or_else(|| line.strip_prefix("/mcp"))
+    else {
+        return false;
+    };
+    if !args.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = args.trim_start().splitn(2, char::is_whitespace);
+    if parts.next() != Some("add") {
+        return false;
+    }
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    if rest.is_empty() {
+        return false;
+    }
+    let (words, command) = crate::repl::split_args_text(rest, cfg!(windows));
+    if has_unclosed_quote(&rest[..rest.len() - command.len()]) {
+        return true;
+    }
+    if words.iter().any(|w| w == "-h" || w == "--help") && !names_secret_flag(&words) {
+        return false;
+    }
+    let Ok(parsed) = McpAddLine::parse_words(&words) else {
+        return true;
+    };
+    parsed
+        .client_secret
+        .as_deref()
+        .is_some_and(|value| !is_whole_secret_ref(value))
+        || parsed.env.iter().any(|pair| {
+            pair.split_once('=')
+                .is_none_or(|(_, value)| !is_whole_secret_ref(value))
+        })
+        || parsed.header.iter().any(|header| {
+            header
+                .split_once(':')
+                .is_none_or(|(_, value)| !is_header_secret_ref(value))
+        })
+}
+
+fn names_secret_flag(words: &[String]) -> bool {
+    words.iter().any(|word| {
+        ["--client-secret", "--env", "--header"]
+            .iter()
+            .any(|flag| word.starts_with(flag))
+    })
+}
+
+/// Mirrors the quote tracking of `split_args_text`, which drops an unclosed
+/// quote's state without reporting it.
+fn has_unclosed_quote(text: &str) -> bool {
+    let mut open: Option<char> = None;
+    for c in text.chars() {
+        match open {
+            Some(quote) if quote == c => open = None,
+            Some(_) => {}
+            None if matches!(c, '\'' | '"' | '`') => open = Some(c),
+            None => {}
+        }
+    }
+    open.is_some()
+}
+
+fn is_whole_secret_ref(value: &str) -> bool {
+    let value = value.trim();
+    matches!(SECRET_RE.find(value), Ok(Some(m)) if m.start() == 0 && m.end() == value.len())
+}
+
+/// A reference alone or after one auth-scheme word, as in `Bearer {{TOKEN}}`.
+fn is_header_secret_ref(value: &str) -> bool {
+    let value = value.trim();
+    is_whole_secret_ref(value)
+        || value
+            .split_once(char::is_whitespace)
+            .is_some_and(|(scheme, reference)| {
+                !scheme.is_empty()
+                    && scheme.chars().all(|c| c.is_ascii_alphabetic())
+                    && is_whole_secret_ref(reference)
+            })
+}
+
 fn build_server(spec: &McpAddSpec) -> Result<McpServer> {
     let has_command = !spec.command.is_empty();
     let has_url = spec.url.is_some();
@@ -943,5 +1031,81 @@ mod tests {
             "stdio MCP server requires a command. Pass it after `--`, e.g. \
              `.mcp add NAME -- npx some-server --flag`"
         );
+    }
+
+    fn assert_flags(cases: &[(&str, bool)]) {
+        for (index, (rest, expected)) in cases.iter().enumerate() {
+            for prefix in [".mcp", "/mcp"] {
+                let line = format!("{prefix} {rest}");
+                for (form, text) in [
+                    ("bare", line.clone()),
+                    ("single-line fenced", format!("::: {line} :::")),
+                    ("multi-line fenced", format!(":::\n{line}\n:::")),
+                ] {
+                    assert_eq!(
+                        line_holds_literal_secret(&text),
+                        *expected,
+                        "case {index} with the '{prefix}' prefix, {form}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn line_holds_literal_secret_flags_literal_values_and_keeps_references() {
+        assert_flags(&[
+            (
+                "add x --header 'Authorization: Bearer sk-1' --url https://h",
+                true,
+            ),
+            (
+                "add x --header 'Authorization: Bearer {{TOKEN}}' --url https://h",
+                false,
+            ),
+            ("add x --header 'X-Key: {{KEY}}' --url https://h", false),
+            (
+                "add x --header 'X-Key: two words {{KEY}}' --url https://h",
+                true,
+            ),
+            ("add x --client-secret s", true),
+            ("add x\n--client-secret s", true),
+            ("add x --client-secret {{S}}", false),
+            ("add x --client-secret '{{S}}x'", true),
+            ("add x --env K=v", true),
+            ("add x --env K={{V}}", false),
+            ("add x --client-secret s --help", true),
+            ("add x --client-secret=s --help", true),
+            ("add x --env K=v -h", true),
+            ("add x --header 'X-Key: k' --help", true),
+            ("add notes -- python3 x.py", false),
+            ("add notes -- python3 -c 'it''s", false),
+            ("add notes --url https://h", false),
+        ]);
+    }
+
+    #[test]
+    fn line_holds_literal_secret_fails_closed_on_unparsable_lines() {
+        assert_flags(&[
+            ("add x --bogus 1", true),
+            ("add x --header 'Authorization: Bearer {{TOKEN}}", true),
+            ("add --force", true),
+            ("add x --env K", true),
+            ("add x --header NoColon", true),
+        ]);
+    }
+
+    #[test]
+    fn line_holds_literal_secret_ignores_other_lines() {
+        assert_flags(&[("add", false), ("add --help", false), ("add -h", false)]);
+        for line in [
+            "hello",
+            ".mcp auth x",
+            ".model foo",
+            ".mcpadd x --client-secret s",
+            "",
+        ] {
+            assert!(!line_holds_literal_secret(line));
+        }
     }
 }
