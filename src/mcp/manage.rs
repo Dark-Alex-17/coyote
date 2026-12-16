@@ -359,11 +359,11 @@ pub(crate) fn parse_header(h: &str) -> Result<(String, String)> {
     Ok((name.to_string(), value.trim_start_matches(' ').to_string()))
 }
 
-/// Whether `line` is a `.mcp add` or `/mcp add` line whose client secret,
-/// env value or header value is not a vault reference. A line that does not
-/// parse counts as holding one.
+/// Whether `line`, fenced or not, is a `.mcp add` or `/mcp add` line whose
+/// client secret, env value or header value is not a vault reference. A line
+/// that does not parse counts as holding one.
 pub(crate) fn line_holds_literal_secret(line: &str) -> bool {
-    let line = line.trim();
+    let line = crate::repl::unfence(line).trim();
     let Some(args) = line
         .strip_prefix(".mcp")
         .or_else(|| line.strip_prefix("/mcp"))
@@ -385,7 +385,7 @@ pub(crate) fn line_holds_literal_secret(line: &str) -> bool {
     if has_unclosed_quote(&rest[..rest.len() - command.len()]) {
         return true;
     }
-    if words.iter().any(|w| w == "-h" || w == "--help") {
+    if words.iter().any(|w| w == "-h" || w == "--help") && !names_secret_flag(&words) {
         return false;
     }
     let Ok(parsed) = McpAddLine::parse_words(&words) else {
@@ -404,6 +404,14 @@ pub(crate) fn line_holds_literal_secret(line: &str) -> bool {
                 .split_once(':')
                 .is_none_or(|(_, value)| !is_header_secret_ref(value))
         })
+}
+
+fn names_secret_flag(words: &[String]) -> bool {
+    words.iter().any(|word| {
+        ["--client-secret", "--env", "--header"]
+            .iter()
+            .any(|flag| word.starts_with(flag))
+    })
 }
 
 /// Mirrors the quote tracking of `split_args_text`, which drops an unclosed
@@ -1029,11 +1037,17 @@ mod tests {
         for (index, (rest, expected)) in cases.iter().enumerate() {
             for prefix in [".mcp", "/mcp"] {
                 let line = format!("{prefix} {rest}");
-                assert_eq!(
-                    line_holds_literal_secret(&line),
-                    *expected,
-                    "case {index} with the '{prefix}' prefix"
-                );
+                for (form, text) in [
+                    ("bare", line.clone()),
+                    ("single-line fenced", format!("::: {line} :::")),
+                    ("multi-line fenced", format!(":::\n{line}\n:::")),
+                ] {
+                    assert_eq!(
+                        line_holds_literal_secret(&text),
+                        *expected,
+                        "case {index} with the '{prefix}' prefix, {form}"
+                    );
+                }
             }
         }
     }
@@ -1055,10 +1069,15 @@ mod tests {
                 true,
             ),
             ("add x --client-secret s", true),
+            ("add x\n--client-secret s", true),
             ("add x --client-secret {{S}}", false),
             ("add x --client-secret '{{S}}x'", true),
             ("add x --env K=v", true),
             ("add x --env K={{V}}", false),
+            ("add x --client-secret s --help", true),
+            ("add x --client-secret=s --help", true),
+            ("add x --env K=v -h", true),
+            ("add x --header 'X-Key: k' --help", true),
             ("add notes -- python3 x.py", false),
             ("add notes -- python3 -c 'it''s", false),
             ("add notes --url https://h", false),

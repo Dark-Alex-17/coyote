@@ -15991,14 +15991,15 @@ local_hello() {\n\
         let dir = crate::testing::ScratchDirGuard::new("repl-history-secrets");
         let path = dir.path.join("history");
         let excluded = ".mcp add x --header 'Authorization: Bearer sk-1' --url https://h";
+        let fenced = "::: /mcp add y --client-secret sk-1 :::";
         let kept = ".mcp add x --header 'Authorization: Bearer {{TOKEN}}' --url https://h";
         let mut history =
             SecretFilteringHistory(FileBackedHistory::with_file(1000, path.clone()).unwrap());
 
-        let skipped = history
-            .save(HistoryItem::from_command_line(excluded))
-            .unwrap();
-        assert!(skipped.id.is_none(), "the secret line was given an id");
+        for line in [excluded, fenced] {
+            let skipped = history.save(HistoryItem::from_command_line(line)).unwrap();
+            assert!(skipped.id.is_none(), "the secret line was given an id");
+        }
         assert!(
             history
                 .save(HistoryItem::from_command_line(kept))

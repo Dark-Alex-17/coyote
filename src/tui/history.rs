@@ -249,12 +249,14 @@ mod tests {
         let dir = ScratchDirGuard::new("history-secrets");
         let path = dir.path.join("history");
         let excluded = ".mcp add x --client-secret sk-1";
+        let fenced = "::: .mcp add y --client-secret sk-1 :::";
+        let multi_line_fenced = ":::\n/mcp add z\n--env K=sk-1\n:::";
         let kept = ".mcp add x --client-secret {{S}}";
-        append(&path, excluded).unwrap();
-        append(&path, kept).unwrap();
         let mut history = ComposerHistory::default();
-        history.push(excluded);
-        history.push(kept);
+        for line in [excluded, fenced, multi_line_fenced, kept] {
+            append(&path, line).unwrap();
+            history.push(line);
+        }
 
         let text = fs::read_to_string(&path).unwrap();
         assert!(
