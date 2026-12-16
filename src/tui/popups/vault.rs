@@ -1,12 +1,13 @@
 //! The vault pop-up: its secrets, what refers to each, and the actions
 //! that reveal, add, update and delete them.
 
-use super::kit::{
-    Action, ActionList, Banner, BannerKind, Column, DetailPane, DetailView, Dialog, DialogAnswer,
-    DialogOption, DialogView, Field, FilterList, FilterListView, Fold, FormState, FormView,
-    HintLadder, HubFrame, ListItem, ListRow, Secret, Section, Value, hint_line, hub_frame,
-    hub_panes,
-};
+use super::kit::actions::{Action, ActionList};
+use super::kit::detail::{DetailPane, DetailView, Section};
+use super::kit::dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
+use super::kit::form::{Field, FormState, FormView, Secret, Value};
+use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_panes};
+use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
+use super::kit::{Banner, BannerKind};
 use super::run::{PopupJob, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
