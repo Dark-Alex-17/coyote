@@ -6,13 +6,6 @@ use crate::cli::Cli;
 use crate::utils::NO_COLOR;
 use anyhow::Result;
 
-/// True when `cli` asks for a runs action. Main handles those before stdin
-/// and lets them through the `--json` prompt check. `--run` is tested
-/// first, so this never reads the piped input `--run` keeps.
-pub(crate) fn is_runs_invocation(cli: &Cli) -> bool {
-    cli.run || matches!(RunsAction::from_cli(cli), Ok(Some(_)))
-}
-
 /// Performs the runs action `cli` asks for and returns the exit code: 0 when
 /// every run it named was found and acted on, 1 otherwise. `None` when `cli`
 /// asks for no runs action, so main carries on.

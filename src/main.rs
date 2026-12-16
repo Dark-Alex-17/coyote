@@ -220,7 +220,7 @@ async fn async_main() -> Result<()> {
     }
 
     if cli.json {
-        if text.is_none() && cli.file.is_empty() && !runs::cli::is_runs_invocation(&cli) {
+        if text.is_none() && cli.file.is_empty() {
             bail!("--json requires a prompt (argument, -f, or stdin)");
         }
 

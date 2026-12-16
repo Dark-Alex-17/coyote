@@ -300,7 +300,7 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
     }
     let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
     envs.extend(request.literal_env);
-    engine
+    let added = engine
         .add(AddSpec {
             run_id: id,
             envs,
@@ -313,7 +313,8 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
             dependencies,
             cwd: request.cwd,
         })
-        .await?;
+        .await;
+    discard_record_on_error(paths, id, added)?;
 
     let snapshot = engine.snapshot().await?;
     let record = snapshot
@@ -330,6 +331,15 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
         }],
         data: Some(ReportData::Run(Box::new(record))),
     })
+}
+
+/// Removes the record of a run the daemon did not queue. The removal is best
+/// effort, so the caller sees the error that left the record orphaned.
+fn discard_record_on_error<T>(paths: &RunsPaths, id: RunId, result: Result<T>) -> Result<T> {
+    if result.is_err() {
+        let _ = records::remove(paths, id);
+    }
+    result
 }
 
 /// `no run 9 (runs 1-58 exist; removed runs are gone for good)`.
@@ -476,8 +486,10 @@ fn groups_json(groups: &[GroupSummary]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::test_support::TempDir;
     use crate::runs::model::RunGroup;
     use crate::runs::model::test_support::record;
+    use anyhow::anyhow;
     use clap::Parser;
     use serde_json::json;
 
@@ -846,6 +858,34 @@ nightly-builds  running  2         0        0       0"
     #[test]
     fn no_groups_is_an_empty_list() {
         assert_eq!(groups_json(&[]), r#"{"groups":[]}"#);
+    }
+
+    #[test]
+    fn a_run_the_daemon_refused_leaves_no_record() {
+        let dir = TempDir::new("runs-add-refused");
+        let paths = RunsPaths::under(&dir.path);
+        let id = records::allocate_id(&paths).unwrap();
+        records::write_stdin(&paths, id, b"input").unwrap();
+
+        let error = discard_record_on_error(&paths, id, Err::<(), _>(anyhow!("refused")));
+
+        assert_eq!(error.unwrap_err().to_string(), "refused");
+        assert_eq!(records::read_stdin(&paths, id).unwrap(), None);
+    }
+
+    #[test]
+    fn a_queued_run_keeps_its_record() {
+        let dir = TempDir::new("runs-add-queued");
+        let paths = RunsPaths::under(&dir.path);
+        let id = records::allocate_id(&paths).unwrap();
+        records::write_stdin(&paths, id, b"input").unwrap();
+
+        discard_record_on_error(&paths, id, Ok(())).unwrap();
+
+        assert_eq!(
+            records::read_stdin(&paths, id).unwrap(),
+            Some(b"input".to_vec())
+        );
     }
 
     #[test]

@@ -145,7 +145,6 @@ pub(crate) fn remove_child_pgid(paths: &RunsPaths, id: RunId) -> Result<()> {
 }
 
 /// Removes every file of the run. A run with no record is left as is.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
 pub(crate) fn remove(paths: &RunsPaths, id: RunId) -> Result<()> {
     let dir = record_dir(paths, id);
     ignore_missing(std::fs::remove_dir_all(&dir), &dir)

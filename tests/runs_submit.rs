@@ -665,3 +665,110 @@ fn a_missing_socket_dir_is_no_refusal() {
         "Queued run 1 in group default (0/1 running)\n"
     );
 }
+
+#[test]
+fn a_clock_time_or_a_date_time_delay_is_waiting() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+
+    for delay in ["22:00", "2099-12-15T09:00"] {
+        let output = coyote(
+            sandbox,
+            &["--run", "--json", "--run-delay", delay, "x"],
+            None,
+            None,
+        );
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{delay}\n{}",
+            describe(&output)
+        );
+        let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(record["status"], "waiting", "{delay}");
+    }
+}
+
+#[test]
+fn an_unparsable_delay_fails_and_queues_nothing() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+
+    let output = coyote(
+        sandbox,
+        &["--run", "--run-delay", "whenever", "x"],
+        None,
+        None,
+    );
+
+    assert_ne!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(output.stdout.is_empty(), "{}", describe(&output));
+    assert!(!text(&output.stderr).is_empty(), "{}", describe(&output));
+    assert!(!sandbox.runs_dir().join("records").exists());
+}
+
+#[test]
+fn every_run_flag_and_json_are_stripped_from_the_stored_argv() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let work = work_dir(sandbox);
+    let first = coyote(sandbox, &["--run", "--run-stashed", "first"], None, None);
+    assert_eq!(first.status.code(), Some(0), "{}", describe(&first));
+    let prompt = "line one\n  \"double\" 'single' $HOME `tick` \\back\n";
+    let work_arg = work.display().to_string();
+
+    let output = coyote(
+        sandbox,
+        &[
+            "--run",
+            "--json",
+            "--run-stashed",
+            "--run-group",
+            "default",
+            "--run-label=demo",
+            "--run-after",
+            "1",
+            "--run-priority",
+            "3",
+            "--run-env",
+            "FOO=bar",
+            "--run-cwd",
+            &work_arg,
+            "-a",
+            "probe",
+            prompt,
+        ],
+        None,
+        None,
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(record["id"], 2);
+    assert_eq!(record["label"], "demo");
+    assert_eq!(record["prompt"], prompt);
+    let meta = read_meta(sandbox, 2);
+    assert_eq!(meta["argv"], serde_json::json!(["-a", "probe", prompt]));
+    assert_eq!(meta["cwd"], work_arg);
+}
+
+#[test]
+fn a_submit_without_a_prompt_exits_like_headless_does() {
+    let sandbox = RunsSandbox::new("cache");
+
+    let run = coyote(&sandbox, &["--run", "-a", "probe"], None, None);
+    let headless = coyote(&sandbox, &["--headless", "-a", "probe"], None, None);
+
+    assert_eq!(
+        run.status.code(),
+        headless.status.code(),
+        "{}\n{}",
+        describe(&run),
+        describe(&headless)
+    );
+    assert_eq!(
+        text(&run.stderr).replace("--run", "--headless"),
+        text(&headless.stderr),
+    );
+}

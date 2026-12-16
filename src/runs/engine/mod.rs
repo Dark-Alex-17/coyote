@@ -148,13 +148,13 @@ impl Engine {
         })
         .await
         .context("The runs daemon autostart lock wait failed")??;
-        // A refused socket path would refuse the started daemon too, and
-        // would leave the reason in the daemon log instead of here.
-        #[cfg(unix)]
-        paths.check_socket_path_before_start()?;
         let engine = match Self::connect(paths).await {
             Ok(engine) => engine.replace_if_outdated(paths).await?,
             Err(_) => {
+                // A refused socket path would refuse the started daemon too,
+                // and would leave the reason in the daemon log instead of here.
+                #[cfg(unix)]
+                paths.check_socket_path_before_start()?;
                 let (engine, pid) = start_daemon(paths).await?;
                 eprintln!("Started the runs daemon (pid {pid})");
                 engine
@@ -179,6 +179,8 @@ impl Engine {
             );
             return Ok(self);
         }
+        #[cfg(unix)]
+        paths.check_socket_path_before_start()?;
         self.shutdown().await?;
         drop(self);
         wait_until_stopped(paths).await?;

@@ -249,7 +249,9 @@ fn parse_run_env(specs: &[String]) -> Result<(BTreeMap<String, String>, Vec<Stri
 /// its next occurrence; `2026-12-15T09:00` in local time.
 fn parse_delay(spec: &str, now: DateTime<Local>) -> Result<DateTime<Local>> {
     if let Some(delay) = parse_duration(spec) {
-        return Ok(now + delay);
+        return now
+            .checked_add_signed(delay)
+            .with_context(|| format!("--run-delay '{spec}' is out of range"));
     }
     if let Ok(time) = NaiveTime::parse_from_str(spec, "%H:%M") {
         let today = now.date_naive().and_time(time);
@@ -879,7 +881,16 @@ mod tests {
 
     #[test]
     fn a_delay_that_is_no_time_is_refused() {
-        for spec in ["", "soon", "10", "-5m", "10y", "25:00", "2026-13-01T09:00"] {
+        for spec in [
+            "",
+            "soon",
+            "10",
+            "-5m",
+            "10y",
+            "4294967295d",
+            "25:00",
+            "2026-13-01T09:00",
+        ] {
             let error = parse_delay(spec, noon()).err();
             assert!(error.is_some(), "{spec:?}");
         }
