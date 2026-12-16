@@ -73,7 +73,6 @@ impl Item {
 
 /// A mark at the right of a list item, such as whether the secret it
 /// names is in the vault.
-#[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
 pub(crate) enum Tag {
     Ok(String),
     Warn(String),
@@ -126,12 +125,10 @@ impl Field {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn section(title: &str) -> Self {
         Self::new(title, Kind::Section)
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn note(text: &str) -> Self {
         Self::new(text, Kind::Note)
     }
@@ -153,20 +150,18 @@ impl Field {
     /// A choice of `options`, starting on the one at `chosen`, or on the
     /// last when `chosen` is past it. With no options it shows and gives
     /// an empty value.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn select(label: &str, options: &[&str], chosen: usize) -> Self {
         let chosen = chosen.min(options.len().saturating_sub(1));
         let options = options.iter().map(|option| option.to_string()).collect();
         Self::new(label, Kind::Select { options, chosen })
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
+    #[allow(dead_code)] // `TASK-1154` drops this once a pop-up uses it
     pub(crate) fn toggle(label: &str, on: bool) -> Self {
         Self::new(label, Kind::Toggle(on))
     }
 
     /// Repeatable items, followed by a row that adds one.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn list(label: &str, items: &[&str]) -> Self {
         Self::new(
             label,
@@ -186,20 +181,17 @@ impl Field {
     }
 
     /// Shown faded while the field is empty.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn placeholder(mut self, text: &str) -> Self {
         self.placeholder = Some(text.to_string());
         self
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn help(mut self, text: &str) -> Self {
         self.help = Some(text.to_string());
         self
     }
 
     /// Marks a list's item at `item`.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn tag(mut self, item: usize, tag: Tag) -> Self {
         if let Kind::List(items) = &mut self.kind
             && let Some(item) = items.get_mut(item)

@@ -108,7 +108,6 @@ fn mcp_line(verb: &str, name: &str) -> Option<String> {
 
 /// Writes `spec` to its mcp.json without the context, so it may run
 /// beside a turn. An overwrite asks first, inside the pop-up.
-#[cfg_attr(not(test), expect(dead_code))] // `TASK-1145` calls this from the add form
 pub(crate) fn add_server_job(spec: McpAddSpec) -> PopupJob {
     PopupJob::Detached(Box::new(move |app, prompter| {
         let name = &spec.name;
