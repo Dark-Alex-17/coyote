@@ -4704,6 +4704,71 @@ local_hello() {\n\
     }
 
     #[tokio::test]
+    async fn mcp_auth_takes_a_quoted_name_like_an_unquoted_one() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let stdio = mcp::McpServer {
+            transport_type: mcp::McpTransportType::Stdio,
+            command: Some("echo".to_string()),
+            args: None,
+            env: None,
+            cwd: None,
+            url: None,
+            headers: None,
+            oauth: None,
+            allowed_tools: None,
+            initialize_timeout: None,
+        };
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            mcp_servers: [
+                ("local".to_string(), stdio.clone()),
+                ("it's local".to_string(), stdio),
+            ]
+            .into_iter()
+            .collect(),
+            blocked: [
+                ("github".to_string(), secrets.clone()),
+                ("it's db".to_string(), secrets.clone()),
+            ]
+            .into(),
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        for name in ["github", "local", "ghost"] {
+            let unquoted = repl_command(&mut ctx, &format!(".mcp auth {name}"))
+                .await
+                .unwrap_err()
+                .to_string();
+            for quoted in [format!("'{name}'"), format!("\"{name}\"")] {
+                let err = repl_command(&mut ctx, &format!(".mcp auth {quoted}"))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(err, unquoted, "{quoted}");
+            }
+        }
+
+        let err = repl_command(&mut ctx, ".mcp auth \"it's db\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, ctx.mcp_missing_secrets_message("it's db", &secrets));
+        let err = repl_command(&mut ctx, ".mcp auth \"it's local\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("MCP server 'it's local' uses stdio transport;"),
+            "{err}"
+        );
+        let err = repl_command(&mut ctx, ".mcp auth \"it's gone\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "MCP server 'it's gone' not found in mcp.json.");
+    }
+
+    #[tokio::test]
     async fn mcp_auth_missing_secrets_hint_follows_command_prefix() {
         let secrets = vec!["GITHUB_TOKEN".to_string()];
         let mut app = AppState::test_default();

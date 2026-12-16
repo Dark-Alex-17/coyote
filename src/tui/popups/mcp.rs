@@ -258,6 +258,11 @@ fn detail_pane(
         pane = pane.section(section);
     }
     let Some(detail) = detail else {
+        if server.running {
+            return pane.section(
+                Section::new("Capabilities").text("Running; its capabilities could not be listed."),
+            );
+        }
         if !server.missing_secrets.is_empty() {
             return pane;
         }
@@ -547,19 +552,38 @@ impl State {
     }
 
     /// The rows under the detail: the pane's own keys while it has focus,
-    /// else the list's actions.
+    /// else the list's actions. With focus, a server showing a result
+    /// banner or missing secrets keeps its e/d/a and v rows too, since the
+    /// banner's text names those keys.
     fn actions(&self) -> Vec<Action> {
         if !self.detail_focused {
             return self.list_actions();
         }
+        let key = self.selected_key();
+        let has_banner = self
+            .banner
+            .as_deref()
+            .is_some_and(|(server, _)| key.as_ref() == Some(server));
+        let has_missing = self
+            .selected()
+            .is_some_and(|server| !server.missing_secrets.is_empty());
+        let server_rows = if has_banner || has_missing {
+            self.list_actions()
+                .into_iter()
+                .filter(|action| matches!(action.key, "e" | "d" | "a" | "v"))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let detail = self.detail.borrow();
         let toggle = detail.focused_section().map(|(heading, open)| {
             let verb = if open { "collapse" } else { "expand" };
             let name = heading.split_once(" (").map_or(heading, |(name, _)| name);
             Action::new("Enter", format!("{verb} {name}"))
         });
-        toggle
+        server_rows
             .into_iter()
+            .chain(toggle)
             .chain([
                 Action::new("↑↓ PgUp", "scroll"), // debris-exempt: the arrows are the keys
                 Action::new("←", "back to the list"), // debris-exempt: the arrow is the key
@@ -935,6 +959,76 @@ mod tests {
             } => assert_eq!(filter.as_deref(), Some(SQLITE_SECRET)),
             _ => panic!("v must open the vault"),
         }
+    }
+
+    #[test]
+    fn the_vault_row_stays_beside_a_refusal_at_80_columns() {
+        let mut state = hub();
+        select(&mut state, "sqlite", 80);
+        press(&mut state, PopupKey::Act('e'), 80);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some(missing_secret_message()),
+            cancelled: false,
+        });
+        let screen = text(&draw(&state, 80, 24));
+        assert!(screen.contains("has no secret named"), "{screen}");
+        assert!(screen.contains("add 'SQLITE_DB_PATH'"), "{screen}");
+    }
+
+    #[test]
+    fn the_sign_in_row_stays_beside_a_failed_sign_in_at_80_columns() {
+        let mut state = hub();
+        select(&mut state, "github", 80);
+        press(&mut state, PopupKey::Act('a'), 80);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("Sign-in failed. Press a to try again.".to_string()),
+            cancelled: false,
+        });
+        let screen = text(&draw(&state, 80, 24));
+        assert!(screen.contains("Press a to try again"), "{screen}");
+        assert!(screen.contains("sign in"), "{screen}");
+        assert!(state.actions().iter().any(|action| action.key == "a"));
+    }
+
+    #[test]
+    fn a_running_server_without_a_detail_says_its_listing_failed() {
+        let running = McpServerRow {
+            enabled_here: true,
+            running: true,
+            ..row("probe", Some("stdio"))
+        };
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data {
+            servers: vec![running],
+            scope: None,
+            details: vec![detail("probe", &[("ping", "")])],
+        });
+        assert!(!text(&draw(&state, 120, 36)).contains("could not be listed"));
+        state.set_detail("probe", Detail { server: None });
+        let screen = text(&draw(&state, 120, 36));
+        assert!(
+            screen.contains("Running; its capabilities could not be listed."),
+            "{screen}"
+        );
+        assert!(!screen.contains("Not running"), "{screen}");
+
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data {
+            servers: vec![McpServerRow {
+                enabled_here: true,
+                running: true,
+                ..row("probe", Some("stdio"))
+            }],
+            scope: None,
+            details: Vec::new(),
+        });
+        let screen = text(&draw(&state, 120, 36));
+        assert!(
+            screen.contains("Running; its capabilities could not be listed."),
+            "{screen}"
+        );
     }
 
     #[test]

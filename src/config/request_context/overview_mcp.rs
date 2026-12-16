@@ -51,8 +51,8 @@ impl McpListing {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum McpToolAccess {
-    /// Callable; the first pattern each filter layer matched it with, by
-    /// layer label, empty when the server is not filtered.
+    /// Callable; (pattern, layer label) pairs, the first pattern each
+    /// filter layer matched it with, empty when the server is not filtered.
     Allowed(Vec<(String, &'static str)>),
     /// Left out by the layer with this label.
     Hidden(&'static str),
