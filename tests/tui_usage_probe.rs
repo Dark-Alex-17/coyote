@@ -4314,6 +4314,442 @@ mod mcp_popup_probe_delta {
     }
 }
 
+mod models_popup {
+    //! The Models pop-up as a first-time user meets it: a bare `.model`
+    //! (or Alt+O o) opens a table of the chat models with a "Can" column,
+    //! `/` filters it in the order the `.model ` completion offers, Enter
+    //! switches to the chosen model, and `.model <id>` still switches at
+    //! once without a pop-up.
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const EMPTY_COMPOSER: &str = "Typeapromptora.command";
+    /// The pop-up's hint row, whitespace squeezed out.
+    const HINT: &str = "\u{2191}\u{2193}move/filterEnteruse";
+    const TITLE: &str = "\u{250c}Models";
+    /// Chat models in config order, then an embedding model the table
+    /// must leave out.
+    const MODELS: &str = "\x20     - name: gamma-xl-p7m\n\
+         \x20       max_input_tokens: 100000\n\
+         \x20       reasoning_levels: [low, high]\n\
+         \x20     - name: alpha-max-p7m\n\
+         \x20       max_input_tokens: 100000\n\
+         \x20     - name: max-alpha-p7m\n\
+         \x20       max_input_tokens: 100000\n\
+         \x20       supports_vision: true\n\
+         \x20     - name: max-embed-p7m\n\
+         \x20       type: embedding\n\
+         \x20       max_input_tokens: 2048\n\
+         \x20       default_chunk_size: 1000\n\
+         \x20       max_batch_size: 100\n";
+    const CHAT_IDS: [&str; 4] = [
+        "dryrun:dry-model",
+        "dryrun:gamma-xl-p7m",
+        "dryrun:alpha-max-p7m",
+        "dryrun:max-alpha-p7m",
+    ];
+
+    fn boot(scenario: &str, rows: u16, cols: u16) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_config(&dir, &format!("{MODELS}save_session: false\n"));
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(rows, cols).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// The ids of `ids` in the order a frame draws them.
+    fn order_in(frame: &str, ids: &[&str]) -> Vec<String> {
+        let mut hits: Vec<(usize, String)> = ids
+            .iter()
+            .filter_map(|id| frame.find(&squeezed(id)).map(|at| (at, id.to_string())))
+            .collect();
+        hits.sort();
+        hits.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// A bare `.model` opens the pop-up over a cleared composer: every
+    /// chat model, a "Can" header, no embedding model. Esc goes back to
+    /// the composer with the model unchanged.
+    #[test]
+    fn a_bare_dot_model_opens_the_table_of_chat_models() {
+        let (mut pty, _guard) = boot("probe-models-bare", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("max-alpha-p7m")
+        });
+        assert!(
+            open.contains(TITLE),
+            "a bare `.model` opened no Models pop-up:\n{open}"
+        );
+        for id in CHAT_IDS {
+            let name = id.split(':').nth(1).unwrap();
+            assert!(open.contains(name), "the table lacks {id}:\n{open}");
+        }
+        assert!(
+            !open.contains("max-embed-p7m"),
+            "the table lists an embedding model:\n{open}"
+        );
+        assert!(open.contains("Can"), "no Can column header:\n{open}");
+        assert!(open.contains(HINT), "the hint row is not whole:\n{open}");
+        assert!(
+            !open.contains("Unknowncommand") && !open.contains("Usage:"),
+            "the bare line also reached the REPL:\n{open}"
+        );
+
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(TITLE)
+        });
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(TITLE),
+            "Esc did not close the pop-up back to the empty composer:\n{back}"
+        );
+        assert!(
+            back.contains("dryrun:dry-model.nosession"),
+            "closing the pop-up changed the model:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Alt+O o opens the same pop-up; at 80x24 its hint row is whole.
+    #[test]
+    fn alt_o_o_opens_it_and_80_columns_keep_the_hint_row_whole() {
+        let (mut pty, _guard) = boot("probe-models-alt-o", 24, 80);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        let open = frame(&mut pty, 24, 80, |f| {
+            f.contains(TITLE) && f.contains("dry-model")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O o opened no Models pop-up:\n{open}"
+        );
+        assert!(
+            open.contains("\u{2191}\u{2193}move/filterEnteruse") && open.contains("Escclose"),
+            "the hint row at 80 columns is cut:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 24, 80, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// `/` and a query narrow the table to the models the `.model `
+    /// completion offers for the same query, in the same order.
+    #[test]
+    fn the_filter_matches_the_completion_order() {
+        let (mut pty, _guard) = boot("probe-models-filter", 36, 120);
+        pty.send(b".model max").unwrap();
+        let palette = frame(&mut pty, 36, 120, |f| f.contains("max-alpha-p7m"));
+        // `dryrun:dry-model` cannot match `max`; leave it out so the footer
+        // that names it is not read as a row.
+        let matching = &CHAT_IDS[1..];
+        let completion = order_in(&palette, matching);
+        assert!(
+            completion.len() == 3,
+            "the `.model max` completion does not offer the three matches:\n{palette}"
+        );
+        // Esc closes the palette; Ctrl+C then clears the draft.
+        key(&mut pty, ESC);
+        clear_any_draft(&mut pty);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"/");
+        pty.send(b"max").unwrap();
+        let filtered = frame(&mut pty, 36, 120, |f| {
+            f.contains("/max") && f.contains("3of4")
+        });
+        assert!(
+            filtered.contains("3of4"),
+            "`max` does not narrow the table to its three matches:\n{filtered}"
+        );
+        let popup = order_in(&filtered, matching);
+        assert_eq!(
+            popup, completion,
+            "the pop-up filter order differs from the completion:\npopup:\n{filtered}\ncompletion:\n{palette}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_declining_save(&mut pty);
+    }
+
+    /// Enter on a filtered row closes the pop-up and switches to that
+    /// model, as `.model <id>` would.
+    #[test]
+    fn enter_switches_to_the_chosen_model() {
+        let (mut pty, _guard) = boot("probe-models-enter", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"/");
+        pty.send(b"gamma").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| {
+            f.contains("gamma-xl-p7m") && !f.contains("alpha-max-p7m")
+        });
+        // The first Enter hands the keys back from the filter to the list.
+        key(&mut pty, b"\r");
+        key(&mut pty, b"\r");
+        let after = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains("dryrun:gamma-xl-p7m.nosession")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains("dryrun:gamma-xl-p7m.nosession"),
+            "Enter did not close the pop-up and switch the footer's model:\n{after}"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// A query that matches nothing leaves an empty table; Enter on it
+    /// switches nothing and the pop-up still closes.
+    #[test]
+    fn enter_on_an_empty_filter_switches_nothing() {
+        let (mut pty, _guard) = boot("probe-models-empty", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"/");
+        pty.send(b"zzqqj").unwrap();
+        let empty = frame(&mut pty, 36, 120, |f| f.contains("/zzqqj"));
+        for id in CHAT_IDS {
+            let name = id.split(':').nth(1).unwrap();
+            assert!(
+                !empty.contains(&format!("dryrun:{name}"))
+                    || empty.contains(&format!("current{id}")),
+                "a model row survived a query matching nothing:\n{empty}"
+            );
+        }
+        key(&mut pty, b"\r");
+        key(&mut pty, b"\r");
+        let still = frame(&mut pty, 36, 120, |f| f.contains("dryrun:dry-model"));
+        assert!(
+            still.contains("dryrun:dry-model.nosession"),
+            "Enter on an empty table changed the model:\n{still}"
+        );
+        for _ in 0..3 {
+            let at = repaint_in_place(&mut pty);
+            if !squeezed(&since(&pty, at)).contains(TITLE) {
+                break;
+            }
+            key(&mut pty, ESC);
+        }
+        let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(TITLE),
+            "Esc did not get back to the composer:\n{back}"
+        );
+        let transcript = quit_and_check(&mut pty);
+        assert!(!transcript.contains("panicked"), "{transcript}");
+    }
+
+    /// `?` inside the pop-up lists the keys it binds.
+    #[test]
+    fn question_mark_lists_the_popup_keys() {
+        let (mut pty, _guard) = boot("probe-models-help", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"?");
+        let help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        for (label, what) in [("Enter", "Enter"), ("/", "the filter key")] {
+            assert!(help.contains(label), "the key help lacks {what}:\n{help}");
+        }
+        assert!(
+            help.to_lowercase().contains("model"),
+            "the key help says nothing about the model choice:\n{help}"
+        );
+        for _ in 0..3 {
+            key(&mut pty, ESC);
+        }
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// `.model <id>` with an argument still switches at once, with no
+    /// pop-up.
+    #[test]
+    fn dot_model_with_an_id_switches_without_a_popup() {
+        let (mut pty, _guard) = boot("probe-models-arg", 36, 120);
+        pty.send(b".model dryrun:alpha-max-p7m\r").unwrap();
+        let after = frame(&mut pty, 36, 120, |f| {
+            f.contains("dryrun:alpha-max-p7m.nosession")
+        });
+        assert!(
+            after.contains("dryrun:alpha-max-p7m.nosession") && !after.contains(TITLE),
+            "`.model <id>` did not switch at once without a pop-up:\n{after}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// With `command_prefix: both`, a bare `/model` (the slash spelling)
+    /// opens the same pop-up.
+    #[test]
+    fn a_bare_slash_model_opens_the_popup() {
+        let dir = fresh_config_dir("probe-models-slash");
+        let _guard = TempDirGuard(dir.clone());
+        write_config(
+            &dir,
+            &format!("{MODELS}save_session: false\ncommand_prefix: both\n"),
+        );
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"/model\r").unwrap();
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("max-alpha-p7m")
+        });
+        assert!(
+            open.contains(TITLE) && open.contains("gamma-xl-p7m"),
+            "a bare `/model` opened no Models pop-up:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// The "Can" column carries the `/model` glyphs: the vision model
+    /// shows the eye, a model with reasoning levels lists them.
+    #[test]
+    fn the_can_column_shows_the_model_glyphs() {
+        let (mut pty, _guard) = boot("probe-models-glyphs", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("max-alpha-p7m")
+        });
+        let row = open
+            .split("max-alpha-p7m")
+            .nth(1)
+            .map(|rest| rest.chars().take(40).collect::<String>())
+            .unwrap_or_default();
+        assert!(
+            row.contains('\u{1f441}'),
+            "the vision model's row has no eye glyph:\n{open}"
+        );
+        let gamma = open
+            .split("gamma-xl-p7m")
+            .nth(1)
+            .map(|rest| rest.chars().take(60).collect::<String>())
+            .unwrap_or_default();
+        assert!(
+            gamma.contains("low") && gamma.contains("high"),
+            "the reasoning model's row lacks its levels:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// `c` on a row closes the pop-up and leaves `.model <id>` in the
+    /// composer without running it.
+    #[test]
+    fn c_puts_the_model_line_in_the_composer() {
+        let (mut pty, _guard) = boot("probe-models-c", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"/");
+        pty.send(b"alpha-max").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("1of4"));
+        key(&mut pty, b"\r");
+        key(&mut pty, b"c");
+        let after = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains(".modeldryrun:alpha-max-p7m")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains(".modeldryrun:alpha-max-p7m"),
+            "`c` did not put `.model dryrun:alpha-max-p7m` in the composer:\n{after}"
+        );
+        assert!(
+            after.contains("dryrun:dry-model.nosession"),
+            "`c` ran the switch instead of only filling the composer:\n{after}"
+        );
+        // Esc closes the completion palette the draft opened; the draft is
+        // then cleared on the way out.
+        key(&mut pty, ESC);
+        quit_declining_save(&mut pty);
+    }
+
+    /// Enter while a reply streams does not switch the model under the
+    /// running turn: the action says "Wait for the reply to finish".
+    #[test]
+    fn enter_mid_turn_leaves_the_running_turn_on_its_model() {
+        use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+        let dir = fresh_config_dir("probe-models-midturn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![
+            Reply::Streamed(vec![
+                Chunk::Text("part one mm7 ".to_string()),
+                Chunk::WaitFor(release.clone()),
+                Chunk::Text("reply done mm7".to_string()),
+            ]),
+            Reply::Text("spare mm7".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        let path = dir.join("config.yaml");
+        let config = std::fs::read_to_string(&path).unwrap().replace(
+            "      - name: fake-model\n",
+            "      - name: fake-other\n        max_input_tokens: 100000\n      - name: fake-model\n",
+        );
+        std::fs::write(&path, config).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+
+        let turn_at = pty.raw().len();
+        pty.send(b"hello mm7\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "partonemm7", turn_at, "the held stream");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("fake-other")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O o mid-turn opened no pop-up:\n{open}"
+        );
+        key(&mut pty, b"/");
+        pty.send(b"other").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("/other"));
+        key(&mut pty, b"\r");
+        key(&mut pty, b"\r");
+        let during = frame(&mut pty, 36, 120, |f| f.contains("Waitforthereplytofinish"));
+        assert!(
+            !during.contains("fake:fake-other.nosession"),
+            "the model switched under the running turn:\n{during}"
+        );
+        assert!(
+            during.contains("Waitforthereplytofinish") && during.contains(TITLE),
+            "Enter mid-turn did not stay in the pop-up with the wait reason:\n{during}"
+        );
+        std::fs::write(&release, b"").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("yourturn"));
+        for _ in 0..2 {
+            let at = repaint_in_place(&mut pty);
+            if !squeezed(&since(&pty, at)).contains(TITLE) {
+                break;
+            }
+            key(&mut pty, ESC);
+        }
+        wait_for_squeezed_after(&mut pty, "replydonemm7", turn_at, "the reply");
+        let end = frame(&mut pty, 36, 120, |f| f.contains("nosession"));
+        assert!(
+            end.contains("fake:fake-model.nosession"),
+            "the blocked switch still changed the model:\n{end}"
+        );
+        let transcript = quit_declining_save(&mut pty);
+        assert!(!transcript.contains("panicked"), "{transcript}");
+    }
+}
+
 mod chart_hint_never_stored {
     //! The chart hint rides on each request only: a session saved after a
     //! hinted turn holds no hint, and resuming it in a fresh process sends

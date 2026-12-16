@@ -35,6 +35,8 @@ pub(crate) struct Column {
     label: &'static str,
     width: ColumnWidth,
     right_aligned: bool,
+    /// The narrowest list that still shows the column.
+    min_list_width: u16,
 }
 
 impl Column {
@@ -43,6 +45,7 @@ impl Column {
             label,
             width: ColumnWidth::Fixed(width),
             right_aligned: false,
+            min_list_width: 0,
         }
     }
 
@@ -51,12 +54,22 @@ impl Column {
             label,
             width: ColumnWidth::Flex,
             right_aligned: false,
+            min_list_width: 0,
         }
     }
 
     pub(crate) const fn right_aligned(self) -> Self {
         Self {
             right_aligned: true,
+            ..self
+        }
+    }
+
+    /// Drops the column, label, cells and width, from a list narrower
+    /// than `list_width` columns.
+    pub(crate) const fn hidden_below(self, list_width: u16) -> Self {
+        Self {
+            min_list_width: list_width,
             ..self
         }
     }
@@ -88,6 +101,8 @@ pub(crate) struct FilterList {
     footer: Option<Line<'static>>,
     query: String,
     filtering: bool,
+    /// Whether a filter lists its matches best first, without the groups.
+    ranked: bool,
     selected: Option<String>,
     /// Rows of the last frame drawn, what a page step moves by.
     page: usize,
@@ -101,9 +116,17 @@ impl FilterList {
             footer: None,
             query: String::new(),
             filtering: false,
+            ranked: false,
             selected: None,
             page: 0,
         }
+    }
+
+    /// Lists a filter's matches in `fuzzy_filter`'s order, best first, with
+    /// no group headings; with no filter the rows keep their order.
+    pub(crate) fn ranked(mut self) -> Self {
+        self.ranked = true;
+        self
     }
 
     /// Replaces the rows, keeping the selection on its row if it is still
@@ -219,8 +242,17 @@ impl FilterList {
     }
 
     /// The items shown, in their order: the rows the filter lets through
-    /// and the groups that still have one of them.
+    /// and the groups that still have one of them, or in a ranked list the
+    /// matching rows alone, best first.
     fn shown(&self) -> Vec<&ListItem> {
+        if self.ranked && !self.query.is_empty() {
+            let rows = self
+                .items
+                .iter()
+                .filter(|item| matches!(item, ListItem::Row(_)))
+                .collect();
+            return fuzzy_filter(rows, |item| item_key(item), &self.query);
+        }
         let matches = self.matches();
         let mut shown = Vec::new();
         let mut group = None;
@@ -252,11 +284,14 @@ impl FilterList {
             .collect()
     }
 
-    /// Each column's width in a list `width` columns wide.
-    fn widths(&self, width: u16) -> Vec<u16> {
+    /// Each column's width in a list `width` columns wide, `None` for a
+    /// column hidden at that width.
+    fn widths(&self, width: u16) -> Vec<Option<u16>> {
+        let shown = |column: &Column| width >= column.min_list_width;
         let fixed: u16 = self
             .columns
             .iter()
+            .filter(|column| shown(column))
             .map(|column| match column.width {
                 ColumnWidth::Fixed(width) => width + 1,
                 ColumnWidth::Flex => 0,
@@ -267,9 +302,11 @@ impl FilterList {
             .max(FLEX_MIN_COLUMNS);
         self.columns
             .iter()
-            .map(|column| match column.width {
-                ColumnWidth::Fixed(width) => width,
-                ColumnWidth::Flex => flex,
+            .map(|column| {
+                shown(column).then_some(match column.width {
+                    ColumnWidth::Fixed(width) => width,
+                    ColumnWidth::Flex => flex,
+                })
             })
             .collect()
     }
@@ -354,6 +391,13 @@ fn take_row(area: &mut Rect) -> Rect {
     row
 }
 
+fn item_key(item: &ListItem) -> &str {
+    match item {
+        ListItem::Row(row) => &row.key,
+        ListItem::Group(label) => label,
+    }
+}
+
 /// `/ query` with the count of matching rows at the right, or a prompt
 /// while the filter is still empty.
 fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
@@ -374,10 +418,17 @@ fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
     }
 }
 
-fn draw_header(buf: &mut Buffer, area: Rect, columns: &[Column], widths: &[u16], theme: &Theme) {
+fn draw_header(
+    buf: &mut Buffer,
+    area: Rect,
+    columns: &[Column],
+    widths: &[Option<u16>],
+    theme: &Theme,
+) {
     let style = theme.faded.add_modifier(Modifier::BOLD);
     let mut x = area.x + MARK_COLUMNS;
-    for (column, &width) in columns.iter().zip(widths) {
+    for (column, width) in columns.iter().zip(widths) {
+        let Some(width) = *width else { continue };
         draw_cell(
             buf,
             x,
@@ -413,7 +464,7 @@ fn draw_row(
     area: Rect,
     row: &ListRow,
     columns: &[Column],
-    widths: &[u16],
+    widths: &[Option<u16>],
     selected: bool,
     theme: &Theme,
 ) {
@@ -422,7 +473,8 @@ fn draw_row(
         buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.option_highlight);
     }
     let mut x = area.x + MARK_COLUMNS;
-    for ((cell, column), &width) in row.cells.iter().zip(columns).zip(widths) {
+    for ((cell, column), width) in row.cells.iter().zip(columns).zip(widths) {
+        let Some(width) = *width else { continue };
         let style = if row.faded {
             theme.faded.patch(cell.style)
         } else {
@@ -577,6 +629,46 @@ mod tests {
     }
 
     #[test]
+    fn a_column_hidden_below_a_width_gives_its_room_to_the_flex_column() {
+        let mut list = FilterList::new(vec![
+            Column::flex("Name"),
+            Column::fixed("Size", 4).hidden_below(30),
+            Column::fixed("Note", 4),
+        ]);
+        list.set_items(vec![ListItem::Row(ListRow {
+            key: "alpha".to_string(),
+            cells: ["alpha", "1234", "ok"]
+                .map(|cell| Span::raw(cell.to_string()))
+                .to_vec(),
+            faded: false,
+        })]);
+        let mut shown_at = |width: u16| {
+            let area = Rect::new(0, 0, width, 2);
+            let mut buf = Buffer::empty(area);
+            FilterListView {
+                list: &mut list,
+                theme: &Theme::fallback(true),
+            }
+            .render(area, &mut buf);
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            shown_at(30),
+            [
+                "  Name              Size Note",
+                "▸ alpha             1234 ok",
+            ]
+        );
+        assert_eq!(
+            shown_at(29),
+            ["  Name                  Note", "▸ alpha                 ok"]
+        );
+    }
+
+    #[test]
     fn the_filter_ignores_control_and_alt_chords() {
         let mut list = servers();
         list.on_key(PopupKey::Filter);
@@ -670,5 +762,51 @@ mod tests {
 
         list.set_items(vec![row("github"), row("sqlite"), row("filesystem")]);
         assert_eq!(list.selected_key(), Some("sqlite"));
+    }
+
+    /// A ranked list shows a filter's matches best first and drops the
+    /// group headings; moving follows that order, and clearing the filter
+    /// brings the groups back.
+    #[test]
+    fn a_ranked_filter_lists_the_best_match_first_without_groups() {
+        let row = |name: &str| {
+            ListItem::Row(ListRow {
+                key: name.to_string(),
+                cells: vec![Span::raw(name.to_string())],
+                faded: false,
+            })
+        };
+        let mut list = FilterList::new(vec![Column::flex("Model")]).ranked();
+        list.set_items(vec![
+            ListItem::Group("gemini".to_string()),
+            row("gemini:fast-light-ash"),
+            row("gemini:gemini-2.5-pro"),
+            ListItem::Group("local".to_string()),
+            row("local:flash"),
+        ]);
+        list.on_key(PopupKey::Filter);
+        type_text(&mut list, "flash");
+
+        assert_eq!(list.selected_key(), Some("local:flash"));
+        assert_eq!(
+            lines(&mut list)[..4],
+            [
+                "/ flash▏                          2 of 3",
+                "  Model",
+                "▸ local:flash",
+                "  gemini:fast-light-ash",
+            ]
+        );
+        assert!(list.on_key(PopupKey::Down));
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
+        assert!(list.on_key(PopupKey::Down));
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
+
+        assert!(list.on_key(PopupKey::Esc));
+        assert_eq!(
+            lines(&mut list)[1],
+            "── gemini ──────────────────────────────"
+        );
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
     }
 }

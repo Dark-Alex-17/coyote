@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/models.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ Models ────────────────────────────────────────────────────────────────────────────────────────── /model · Alt+O o ┐ 
+ │     Model                                                 Context  Output  $/M in $/M out Can    Reasoning         │ 
+ │ ── openai ──────────────────────────────────────────────────────────────────────────────────────────────────────── │ 
+ │ ▸ ● openai:gpt-4.1                                             1M     32k    2.00    8.00 👁 ⚒    -                 │ 
+ │     openai:gpt-legacy                                           -       -       -       -        -                 │ 
+ │ ── gemini (needs sign-in) ──────────────────────────────────────────────────────────────────────────────────────── │ 
+ │     gemini:gemini-2.5-flash                                    1M     65k    0.30    2.50 👁 ⚒ 🧠  low medium high   │ 
+ │     gemini:gemini-2.0-flash                                    1M      8k    0.10    0.40 👁 ⚒    -                 │ 
+ │     gemini:gemini-2.0-flash-lite                               1M      8k    0.07    0.30 👁 ⚒    -                 │ 
+ │     gemini:gemini-2.5-pro                                      1M     65k    1.25   10.00 👁 ⚒ 🧠  low medium high   │ 
+ │ ── openrouter ──────────────────────────────────────────────────────────────────────────────────────────────────── │ 
+ │     openrouter:google/gemini-2.5-flash                         1M     65k    0.30    2.50 👁 ⚒ 🧠  low medium high   │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │                                                                                                                    │ 
+ │ current openai:gpt-4.1 · Enter use (.model <id>) · applies to session 'parser-fix'                                 │ 
+ └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close                                                          
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

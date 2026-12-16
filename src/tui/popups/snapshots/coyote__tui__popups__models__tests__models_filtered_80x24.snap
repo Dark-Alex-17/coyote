@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/models.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Models ────────────────────────────────────────────────── /model · Alt+O o ┐ 
+ │ / flash▏                                                            4 of 7 │ 
+ │     Model                                          Context  Output Can     │ 
+ │ ▸   gemini:gemini-2.5-flash                             1M     65k 👁 ⚒ 🧠   │ 
+ │     gemini:gemini-2.0-flash                             1M      8k 👁 ⚒     │ 
+ │     gemini:gemini-2.0-flash-lite                        1M      8k 👁 ⚒     │ 
+ │     openrouter:google/gemini-2.5-flash                  1M     65k 👁 ⚒ 🧠   │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │ current openai:gpt-4.1 · applies to session 'parser-fix'                   │ 
+ └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close                  
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0
