@@ -16,21 +16,45 @@ pub(crate) const ELLIPSIS: char = '…'; // debris-exempt
 pub(crate) const MISSING: &str = "-";
 
 /// `text` without control characters, bidi embeddings, overrides and
-/// isolates, or zero-width characters, so a label, prompt or log line cannot
-/// move the cursor, restyle the terminal, or reorder or hide the text around it.
+/// isolates, zero-width characters or line and paragraph separators, so a
+/// label, prompt or log line cannot move the cursor, restyle the terminal, or
+/// reorder or hide the text around it.
 pub(crate) fn strip_control(text: &str) -> String {
     text.chars()
-        .filter(|&c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '\u{200B}'..='\u{200F}'
-                        | '\u{202A}'..='\u{202E}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{FEFF}'
-                )
-        })
+        .filter(|&c| !c.is_control() && !is_invisible_format(c))
         .collect()
+}
+
+/// Whether `c` is in Unicode general category Cf (format: bidi marks,
+/// zero-width and other invisible characters) or is U+2028 or U+2029.
+/// The ranges are Cf as of Unicode 16; a test holds them to the regex
+/// crate's tables.
+pub(crate) fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{AD}'
+            | '\u{600}'..='\u{605}'
+            | '\u{61C}'
+            | '\u{6DD}'
+            | '\u{70F}'
+            | '\u{890}'..='\u{891}'
+            | '\u{8E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{2028}'..='\u{2029}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
 }
 
 /// `text` cut to `width` columns, ending in an ellipsis when cut. A `width`
@@ -225,6 +249,52 @@ mod tests {
             strip_control("caf\u{e9} \u{2014} \u{2070}"),
             "caf\u{e9} \u{2014} \u{2070}"
         );
+    }
+
+    #[test]
+    fn stripping_drops_every_format_character_and_the_line_separators() {
+        let named = [
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2067}',
+            '\u{2068}',
+            '\u{2069}',
+            '\u{061C}',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2062}',
+            '\u{2063}',
+            '\u{2064}',
+            '\u{00AD}',
+            '\u{200B}',
+            '\u{200E}',
+            '\u{FEFF}',
+            '\u{E0041}',
+        ];
+        for c in named {
+            assert_eq!(
+                strip_control(&format!("a{c}b")),
+                "ab",
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
+    }
+
+    #[test]
+    fn the_format_ranges_are_unicode_cf_and_the_two_separators() {
+        let cf = fancy_regex::Regex::new(r"^[\p{Cf}\x{2028}\x{2029}]$").unwrap();
+        let mut buf = [0; 4];
+        for c in (0..=u32::from(char::MAX)).filter_map(char::from_u32) {
+            assert_eq!(
+                is_invisible_format(c),
+                cf.is_match(c.encode_utf8(&mut buf)).unwrap(),
+                "U+{:04X}",
+                u32::from(c)
+            );
+        }
     }
 
     #[test]

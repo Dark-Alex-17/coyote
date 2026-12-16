@@ -1,20 +1,23 @@
 //! How the runs screen is drawn: a box over the transcript like the
 //! notifications list, with the groups on the left and the selected group's
-//! runs on the right.
+//! runs on the right, over the highlighted run's log or details. A narrow
+//! box shows only the focused pane, under a strip naming the three.
 
-use super::{Pane, RunsScreen};
+use super::{LowerExtent, LowerMode, Pane, RunsScreen};
 use crate::runs::format::{
     MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
     task_text,
 };
-use crate::runs::model::{GroupStatus, GroupSummary, RunRecord, RunStatus};
+use crate::runs::log::sanitize;
+use crate::runs::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus};
 use crate::tui::help::{MARGIN, fitting_hint};
 use crate::tui::theme::{DIM, Theme};
 use crate::tui::thread_tree::window_start;
+use ansi_to_tui::IntoText;
 use chrono::{DateTime, Local, Utc};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Widget};
 use unicode_width::UnicodeWidthStr;
@@ -28,11 +31,21 @@ const ALL_GROUPS: &str = "all";
 const GROUPS_COLUMNS: u16 = 25;
 /// Under this width the runs table drops its agent and start columns.
 const FULL_TABLE_MIN_COLUMNS: u16 = 90;
+/// Under this width the box shows one pane at a time under a tab strip.
+const SIDE_BY_SIDE_MIN_COLUMNS: u16 = 100;
+/// The lower pane is left out when it would show fewer lines than this.
+const LOWER_MIN_ROWS: u16 = 3;
 const TASK_MIN_COLUMNS: usize = 12;
 const NO_RUNS: &str = "No runs yet. Start one with: coyote --run -a <agent> \"<prompt>\"";
 const NO_GROUP_RUNS: &str = "No runs in this group";
+const NO_LOG: &str = "No log yet";
+const DETAILS_KEY_COLUMNS: usize = 10;
 
-const HINTS: &[&str] = &["j/k move  Tab pane  q/Esc close", "j/k  Tab  Esc"];
+const HINTS: &[&str] = &[
+    "j/k move  ^N/^P scroll  f follow  i details  Tab pane  q/Esc close",
+    "j/k move  ^N/^P scroll  Tab pane  q/Esc close",
+    "j/k  Tab  Esc",
+];
 /// Only closing does anything before the first run.
 const EMPTY_HINTS: &[&str] = &["q/Esc close", "Esc close"];
 
@@ -62,6 +75,8 @@ pub(in crate::tui) struct RunsView<'a> {
 
 impl Widget for RunsView<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
+        self.screen.extent.take();
+        self.screen.lower_dropped.set(false);
         let area = area.intersection(*buf.area()).inner(MARGIN);
         if area.is_empty() {
             return;
@@ -93,30 +108,101 @@ impl Widget for RunsView<'_> {
         if inner.is_empty() {
             return;
         }
+        if area.width < SIDE_BY_SIDE_MIN_COLUMNS {
+            self.render_narrow(inner, buf);
+            return;
+        }
         let groups_width = GROUPS_COLUMNS.min(inner.width / 2);
         let groups = Rect {
             width: groups_width,
             ..inner
         };
-        let runs = Rect {
+        let right = Rect {
             x: inner.x + groups_width,
             width: inner.width - groups_width,
             ..inner
         };
-        self.render_groups(groups, buf);
+        let separator = Block::new()
+            .borders(Borders::RIGHT)
+            .border_style(theme.faded);
+        let groups_inner = separator.inner(groups);
+        separator.render(groups, buf);
+        self.render_groups(groups_inner, buf);
+        let lower_height = if screen.highlight.is_some() {
+            (right.height / 2).saturating_sub(2)
+        } else {
+            0
+        };
+        if lower_height < LOWER_MIN_ROWS + 1 {
+            screen.lower_dropped.set(true);
+            self.render_runs(right, buf);
+            return;
+        }
+        let runs = Rect {
+            height: right.height - lower_height,
+            ..right
+        };
+        let lower = Rect {
+            y: runs.bottom(),
+            height: lower_height,
+            ..right
+        };
         self.render_runs(runs, buf);
+        self.render_lower(lower, buf);
     }
 }
 
 impl RunsView<'_> {
-    fn render_groups(&self, area: Rect, buf: &mut Buffer) {
+    /// The tab strip, a rule, and under them the focused pane alone.
+    fn render_narrow(&self, inner: Rect, buf: &mut Buffer) {
+        let theme = self.theme;
+        let screen = self.screen;
+        let lower_name = match screen.lower {
+            LowerMode::Log => "LOG",
+            LowerMode::Details => "DETAILS",
+        };
+        let mut x = inner.x + 1;
+        for (pane, name) in [
+            (Pane::Groups, GROUPS_TITLE),
+            (Pane::Runs, "RUNS"),
+            (Pane::Lower, lower_name),
+        ] {
+            let label = format!(" {name} ");
+            let style = if pane == screen.focus {
+                pane_title(true, theme).patch(theme.selection)
+            } else {
+                pane_title(false, theme)
+            };
+            let room = usize::from(inner.right().saturating_sub(x));
+            x = buf.set_stringn(x, inner.y, &label, room, style).0 + 1;
+        }
+        if inner.height < 3 {
+            return;
+        }
+        let rule = Rect {
+            y: inner.y + 1,
+            height: 1,
+            ..inner
+        };
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(theme.faded)
+            .render(rule, buf);
+        let body = Rect {
+            y: inner.y + 2,
+            height: inner.height - 2,
+            ..inner
+        };
+        match screen.focus {
+            Pane::Groups => self.render_groups(body, buf),
+            Pane::Runs => self.render_runs(body, buf),
+            Pane::Lower => self.render_lower(body, buf),
+        }
+    }
+
+    fn render_groups(&self, inner: Rect, buf: &mut Buffer) {
         let theme = self.theme;
         let focused = self.screen.focus == Pane::Groups;
-        let block = Block::new()
-            .borders(Borders::RIGHT)
-            .border_style(theme.faded);
-        let inner = block.inner(area);
-        block.render(area, buf);
         if inner.is_empty() {
             return;
         }
@@ -334,6 +420,185 @@ impl RunsView<'_> {
             buf.set_stringn(x, row.y, fit_width(&text, room), room, style);
             x = x.saturating_add(u16::try_from(column.width + 1).unwrap_or(u16::MAX));
         }
+    }
+
+    /// The highlighted run's log or details under a rule naming the run.
+    /// Each frame records the pane's size for the scroll keys.
+    fn render_lower(&self, area: Rect, buf: &mut Buffer) {
+        let screen = self.screen;
+        let theme = self.theme;
+        let Some(run) = screen
+            .highlight
+            .and_then(|id| screen.snapshot.runs.iter().find(|run| run.id == id))
+        else {
+            return;
+        };
+        if area.height < 2 || area.width < 4 {
+            return;
+        }
+        let body = Rect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width - 2,
+            height: area.height - 1,
+        };
+        let rows = usize::from(body.height);
+        let lines = match screen.lower {
+            LowerMode::Log => self
+                .log_of(run.id)
+                .iter()
+                .map(|line| log_line(line))
+                .collect(),
+            LowerMode::Details => self.details_lines(run),
+        };
+        let total = lines.len();
+        screen.extent.set(LowerExtent { total, rows });
+        let bottom = total.saturating_sub(rows);
+        let following = screen.lower == LowerMode::Log && screen.scroll.following;
+        let top = if following {
+            bottom
+        } else {
+            screen.scroll.top.min(bottom)
+        };
+
+        let (title, right, right_style) = match screen.lower {
+            LowerMode::Details => (
+                format!("run {}{SEPARATOR}details", run.id),
+                "i log".to_string(),
+                DIM,
+            ),
+            LowerMode::Log => {
+                let mut title = format!("run {}{SEPARATOR}{}", run.id, task_text(run));
+                if let Some(agent) = &run.agent {
+                    title.push_str(SEPARATOR);
+                    title.push_str(&strip_control(agent));
+                }
+                if following {
+                    (title, "following".to_string(), theme.thread_completed)
+                } else if total == 0 {
+                    (title, "f follows".to_string(), DIM)
+                } else {
+                    let last = (top + rows).min(total);
+                    let right = format!("lines {}-{last} of {total}{SEPARATOR}f follows", top + 1);
+                    (title, right, DIM)
+                }
+            }
+        };
+        let right = format!(" {right} ");
+        let room = usize::from(area.width).saturating_sub(right.width() + 4);
+        Block::new()
+            .borders(Borders::TOP)
+            .border_style(theme.faded)
+            .title(Line::styled(
+                format!(" {} ", fit_width(&title, room)),
+                pane_title(screen.focus == Pane::Lower, theme),
+            ))
+            .title(Line::styled(right, right_style).right_aligned())
+            .render(Rect { height: 1, ..area }, buf);
+
+        if lines.is_empty() {
+            buf.set_stringn(body.x, body.y, NO_LOG, usize::from(body.width), theme.faded);
+        }
+        for (y, line) in (body.y..body.bottom()).zip(lines.iter().skip(top)) {
+            buf.set_line(body.x, y, line, body.width);
+        }
+    }
+
+    /// The lines the feed last read from run `id`'s log, or none when it
+    /// last read another run's.
+    fn log_of(&self, id: RunId) -> &[String] {
+        match &self.screen.log_tail {
+            Some((shown, lines)) if *shown == id => lines,
+            _ => &[],
+        }
+    }
+
+    /// What `--run-show` tells of `run`, a field a line, and the last line
+    /// of its log.
+    fn details_lines(&self, run: &RunRecord) -> Vec<Line<'static>> {
+        let theme = self.theme;
+        let (glyph, status_style) = status_look(run.status, theme);
+        let text = |value: Option<&str>| value.map_or_else(|| MISSING.to_string(), strip_control);
+        let at = |time: Option<DateTime<Utc>>| {
+            time.map_or_else(|| MISSING.to_string(), |time| started_text(time, &self.now))
+        };
+        let times = [
+            ("created", at(Some(run.created_at))),
+            ("started", at(run.started_at)),
+            ("ended", at(run.ended_at)),
+            ("time", elapsed_text(run, self.now.with_timezone(&Utc))),
+        ]
+        .map(|(key, value)| format!("{key} {value}"))
+        .join(SEPARATOR);
+        let after = if run.after.is_empty() {
+            MISSING.to_string()
+        } else {
+            let ids: Vec<String> = run.after.iter().map(RunId::to_string).collect();
+            ids.join(", ")
+        };
+        let agent = [
+            text(run.agent.as_deref()),
+            format!("group {}", strip_control(&run.group)),
+            format!("model {}", text(run.model.as_deref())),
+        ]
+        .join(SEPARATOR);
+        let mut fields = vec![
+            (
+                "status",
+                format!("{glyph} {}", status_text(run)),
+                status_style,
+            ),
+            ("task", task_text(run), Style::new()),
+            ("agent", agent, Style::new()),
+            (
+                "cwd",
+                strip_control(&run.cwd.display().to_string()),
+                Style::new(),
+            ),
+            ("times", times, Style::new()),
+            ("after", after, Style::new()),
+            (
+                "log",
+                strip_control(&run.log_path.display().to_string()),
+                Style::new(),
+            ),
+        ];
+        if let Some(last) = self.log_of(run.id).last() {
+            fields.push(("last line", sanitize(last, false), Style::new()));
+        }
+        fields
+            .into_iter()
+            .map(|(key, value, style)| {
+                Line::from(vec![
+                    Span::styled(format!("{key:<DETAILS_KEY_COLUMNS$} "), theme.faded),
+                    Span::styled(value, style),
+                ])
+            })
+            .collect()
+    }
+}
+
+/// One log line, already through `sanitize`, with its SGR colours as
+/// styles. Each line is parsed alone, so a colour left on at its end stops
+/// there. Concealed text is shown, and a reset background shows the pane's.
+fn log_line(text: &str) -> Line<'static> {
+    let clean = |style: Style| {
+        let mut style = style.remove_modifier(Modifier::HIDDEN);
+        if style.bg == Some(Color::Reset) {
+            style.bg = None;
+        }
+        style
+    };
+    match text.into_text() {
+        Ok(parsed) => {
+            let mut line = parsed.lines.into_iter().next().unwrap_or_default();
+            line.style = clean(line.style);
+            for span in &mut line.spans {
+                span.style = clean(span.style);
+            }
+            line
+        }
+        Err(_) => Line::raw(sanitize(text, false)),
     }
 }
 
