@@ -152,13 +152,13 @@ pub(crate) fn spawn_popup_run(
         let mut seated = PopupPrompter::seat(&mut ctx, id, ui);
         publish_mesh_snapshot(&seated, TurnState::working_now());
         let result = match job {
+            PopupJob::Detached(job) => {
+                job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
+            }
             PopupJob::Line(line) => Box::pin(run_repl_command(&mut seated, abort, &line))
                 .await
                 .map(|exit| (exit, String::new())),
             PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
-            PopupJob::Detached(job) => {
-                job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
-            }
         };
         publish_mesh_snapshot(&seated, TurnState::idle_now());
         drop(seated);
