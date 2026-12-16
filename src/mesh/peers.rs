@@ -572,6 +572,34 @@ impl PeerTable {
             })
     }
 
+    /// Whether `stamp` was emitted no later than the row's farewell, its `left_at` moved
+    /// onto the instance's clock by the learnt offset, or taken as it stands without one.
+    /// Such an announce was made before the instance left, however late a relay forwards
+    /// it, so it says only where the instance was. A row not marked left never is. An
+    /// emission is cut to whole seconds, so a return within the farewell's second reads
+    /// as made before it and stays left until the next announce.
+    pub(crate) fn emitted_before_left(
+        &self,
+        destination_hash: &str,
+        stamp: &AnnounceStamp,
+    ) -> bool {
+        let Some(left_at) = self
+            .inner
+            .lock()
+            .get(destination_hash)
+            .and_then(|record| record.left_at)
+        else {
+            return false;
+        };
+        let offset = self
+            .announce_clocks
+            .lock()
+            .get(destination_hash)
+            .and_then(AnnounceClock::offset)
+            .unwrap_or(0);
+        emitted_millis(stamp.emitted) <= unix_millis(left_at).saturating_sub(offset)
+    }
+
     /// Notes that a route to `destination_hash` was heard at `at` from a path response
     /// that may be a stored copy: the row does not age out for `PEER_TTL` after it.
     pub(crate) fn note_route_alive(&self, destination_hash: &str, at: SystemTime) {

@@ -3811,7 +3811,9 @@ impl AnnounceFiler<'_> {
     /// only and reads `None`: it is no sighting. A path response for a known row that the
     /// instance did not make about now, by the learnt clock offset, refreshes the route
     /// without counting as presence: a relay may answer from a copy this run never heard,
-    /// stored before the instance left.
+    /// stored before the instance left. So does an announce of either kind made no later
+    /// than the row's farewell, which a relay may forward after it: it leaves the mark in
+    /// place.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -3826,11 +3828,12 @@ impl AnnounceFiler<'_> {
             self.follow_replay(announced, app_data, hops);
             return None;
         }
-        let change = if path_response
-            && self.peers.get(&destination_hash).is_some()
-            && !self
-                .peers
-                .emission_is_current(&destination_hash, &stamp, now)
+        let change = if self.peers.emitted_before_left(&destination_hash, &stamp)
+            || (path_response
+                && self.peers.get(&destination_hash).is_some()
+                && !self
+                    .peers
+                    .emission_is_current(&destination_hash, &stamp, now))
         {
             self.follow_path_response(announced, app_data, hops, now)
         } else if path_response {
@@ -3844,7 +3847,7 @@ impl AnnounceFiler<'_> {
     }
 
     /// `file_path_response` for a known row without the presence: route facts and the
-    /// key-change check only.
+    /// key-change check only. An announce made before the row's farewell files this way too.
     fn follow_path_response(
         &mut self,
         announced: AnnouncedDestination,
@@ -3868,7 +3871,7 @@ impl AnnounceFiler<'_> {
         self.peers
             .note_route_alive(&announced.destination_hash, now);
         debug!(
-            "Followed the route to session {} from a path response it may not have made now",
+            "Followed the route to session {} from an announce it may not have made now",
             short(&announced.destination_hash)
         );
         self.note_key_change(&announced.identity_hash, &announced.name_hash, now);
@@ -4158,7 +4161,10 @@ async fn receive_announces(
                 now,
             )
             .is_some();
-        if had_left && filed && !event.is_path_response {
+        let still_left = peers
+            .get(&destination)
+            .is_some_and(|row| row.left_at.is_some());
+        if had_left && filed && !event.is_path_response && !still_left {
             note_return(&runtime, &destination);
         }
         if filed && let Some(runtime) = runtime.upgrade() {
