@@ -629,7 +629,7 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
         let value = ask_secret_value(prompter)?;
         vault.set_secret_value(name, &value)?;
         if spec.source.reports_added_secrets() {
-            println!("✓ Secret '{name}' added to the vault.");
+            println!("✓ Secret '{name}' added to the vault."); // debris-exempt: keeps the CLI output identical
         }
     }
 

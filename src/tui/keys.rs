@@ -1087,6 +1087,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Tab / Shift+Tab",
             "Go to the next or previous field",
         ),
+        row(
+            PopupForm,
+            "Left / Right",
+            "Change the choice in a select field",
+        ),
         row(PopupForm, "Ctrl+S", "Save"),
         row(
             PopupForm,
@@ -4945,6 +4950,14 @@ mod tests {
                         POPUP_FORM,
                         to_popup(PopupKey::BackTab),
                     ),
+                ],
+            ),
+            (
+                H::PopupForm,
+                "Left / Right",
+                vec![
+                    (plain(KeyCode::Left), POPUP_FORM, to_popup(PopupKey::Left)),
+                    (plain(KeyCode::Right), POPUP_FORM, to_popup(PopupKey::Right)),
                 ],
             ),
             (
