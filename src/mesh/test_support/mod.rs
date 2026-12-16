@@ -517,6 +517,16 @@ impl TransportRelay {
         self.transport.recv_announces().await
     }
 
+    /// Drops the relay's path to `destination`, as rnsd culls the paths over a local
+    /// client that went away. A client that rejoins within the same second announces
+    /// with the same emission time as the path the relay holds, so without this the
+    /// relay keeps routing to the dead connection and never reports the new announce.
+    pub(crate) async fn forget_path(&self, destination: &str) {
+        self.transport
+            .expire_path(&AddressHash::new_from_hex_string(destination).unwrap())
+            .await;
+    }
+
     /// Dials the server listening on loopback `port` from the relay, so a node joined
     /// to the relay reaches whatever listens there through it.
     pub(crate) async fn dial(&self, port: u16) {
