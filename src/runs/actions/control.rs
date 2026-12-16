@@ -20,6 +20,10 @@ const KILL_POLL: Duration = Duration::from_millis(150);
 /// Added to the kill grace, so a run's wrapper, which waits that grace
 /// before it kills its child outright, ends before the kill does it.
 const KILL_SLACK: Duration = Duration::from_secs(2);
+/// How long a pause waits for the wrapper of a run that has just started
+/// to record its child's process group.
+const CHILD_WAIT: Duration = Duration::from_secs(2);
+const CHILD_POLL: Duration = Duration::from_millis(50);
 
 /// Starts queued and stashed runs and resumes paused ones. With no `ids`,
 /// resumes `group`; with `ids`, the group is ignored.
@@ -40,13 +44,13 @@ pub(super) async fn start(
             continue;
         };
         let outcome = match run.status {
-            RunStatus::Paused => {
-                resume(engine, paths, id).await?;
-                ok(id, format!("Resumed run {id}"))
-            }
+            RunStatus::Paused => settled(
+                id,
+                resume(engine, paths, id).await,
+                format!("Resumed run {id}"),
+            ),
             RunStatus::Queued | RunStatus::Waiting | RunStatus::Stashed => {
-                engine.start(&[id]).await?;
-                ok(id, format!("Started run {id}"))
+                settled(id, engine.start(&[id]).await, format!("Started run {id}"))
             }
             RunStatus::Running => refused(id, format!("run {id} is already running")),
             _ => ended(run),
@@ -76,12 +80,20 @@ async fn start_group(
         .collect();
     engine.start_group(&name).await?;
     let resumed = engine.snapshot().await?;
+    let mut outcomes = vec![Outcome {
+        id: None,
+        kind: OutcomeKind::Ok,
+        message: format!("Resumed group {name}"),
+    }];
     for id in paused {
         if find(&resumed, id).is_some_and(|run| run.status == RunStatus::Running) {
-            freeze(engine, paths, id).await?;
+            let outcome = freeze(engine, paths, id).await;
+            if outcome.kind != OutcomeKind::Ok {
+                outcomes.push(outcome);
+            }
         }
     }
-    Ok(whole(OutcomeKind::Ok, format!("Resumed group {name}")))
+    Ok(report(outcomes))
 }
 
 /// Freezes running runs. With no `ids`, stops `group` starting new runs
@@ -103,10 +115,7 @@ pub(super) async fn pause(
             continue;
         };
         let outcome = match run.status {
-            RunStatus::Running => {
-                freeze(engine, paths, id).await?;
-                ok(id, format!("Paused run {id}"))
-            }
+            RunStatus::Running => freeze(engine, paths, id).await,
             RunStatus::Paused => refused(id, format!("run {id} is already paused")),
             RunStatus::Queued | RunStatus::Waiting | RunStatus::Stashed => refused(
                 id,
@@ -197,27 +206,29 @@ pub(super) async fn kill(
 
     // Taken off the queue first, so none of them starts in a slot a killed
     // run frees.
-    let removable: Vec<RunId> = unstarted.iter().map(|(_, run)| run.id).collect();
-    let removed = remove_from_engine(engine, paths, &removable).await?;
-    for (slot, run) in unstarted {
-        let id = run.id;
-        outcomes[slot] = Some(if removed.contains(&id) {
-            ok(
-                id,
-                format!(
-                    "Removed from queue run {id} ({}, never started)",
-                    run.status.as_str()
-                ),
-            )
-        } else {
-            not_removed(id)
-        });
+    let removals: Vec<(RunId, String)> = unstarted
+        .iter()
+        .map(|(_, run)| {
+            let message = format!(
+                "Removed from queue run {} ({}, never started)",
+                run.id,
+                run.status.as_str()
+            );
+            (run.id, message)
+        })
+        .collect();
+    let removed = remove_runs(engine, paths, removals).await;
+    for ((slot, _), outcome) in unstarted.into_iter().zip(removed) {
+        outcomes[slot] = Some(outcome);
     }
 
     let runs: Vec<&RunRecord> = started.iter().map(|(_, run)| *run).collect();
-    stop(engine, paths, &runs).await?;
-    for (slot, run) in started {
-        outcomes[slot] = Some(ok(run.id, killed_message(run)));
+    let stopped = match stop(engine, paths, &runs).await {
+        Ok(stopped) => stopped,
+        Err(err) => runs.iter().map(|run| failed(run.id, &err)).collect(),
+    };
+    for ((slot, _), outcome) in started.into_iter().zip(stopped) {
+        outcomes[slot] = Some(outcome);
     }
     Ok(report(outcomes.into_iter().flatten().collect()))
 }
@@ -225,19 +236,38 @@ pub(super) async fn kill(
 /// Marks the runs killed and stops them: SIGTERM, which each run's wrapper
 /// passes on to its child, then an outright kill of whichever outlives the
 /// grace. A paused run is resumed first so it can act on the SIGTERM.
-/// Windows has no SIGTERM, so the kill is outright at once.
-async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Result<()> {
+/// Windows has no SIGTERM, so the kill is outright at once. Returns one
+/// outcome per run, in order; a run that ended since `runs` was read is
+/// refused rather than marked killed.
+async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Result<Vec<Outcome>> {
     if runs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    let ids: Vec<RunId> = runs.iter().map(|run| run.id).collect();
+    let snapshot = engine.snapshot().await?;
+    let mut outcomes = Vec::new();
+    let mut live = Vec::new();
+    for run in runs {
+        match find(&snapshot, run.id) {
+            Some(now) if now.status.is_finished() => outcomes.push(ended(now)),
+            Some(now) => {
+                live.push(now);
+                outcomes.push(ok(run.id, killed_message(run)));
+            }
+            None => outcomes.push(not_found(run.id, &snapshot)),
+        }
+    }
+    if live.is_empty() {
+        return Ok(outcomes);
+    }
+    let ids: Vec<RunId> = live.iter().map(|run| run.id).collect();
     for &id in &ids {
         records::mark_killed(paths, id)?;
     }
     if !cfg!(unix) {
-        return engine.kill(&ids, None).await;
+        engine.kill(&ids, None).await?;
+        return Ok(outcomes);
     }
-    let paused: Vec<RunId> = runs
+    let paused: Vec<RunId> = live
         .iter()
         .filter(|run| run.status == RunStatus::Paused)
         .map(|run| run.id)
@@ -258,10 +288,11 @@ async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Re
             .filter(|&id| find(&snapshot, id).is_some_and(|run| !run.status.is_finished()))
             .collect();
         if going.is_empty() {
-            return Ok(());
+            return Ok(outcomes);
         }
         if Instant::now() >= deadline {
-            return engine.kill(&going, None).await;
+            engine.kill(&going, None).await?;
+            return Ok(outcomes);
         }
         tokio::time::sleep(KILL_POLL).await;
     }
@@ -276,30 +307,39 @@ pub(super) async fn rerun(
     let snapshot = engine.snapshot().await?;
     let mut outcomes = Vec::new();
     for id in unique(ids) {
-        let Some(run) = find(&snapshot, id) else {
-            outcomes.push(not_found(id, &snapshot));
-            continue;
-        };
-        let Some(meta) = records::read_meta(paths, id)? else {
-            outcomes.push(refused(id, format!("run {id} has no record to rerun")));
-            continue;
-        };
-        let request = SubmitRequest {
-            group: run.group.clone(),
-            ..SubmitRequest::from_meta(&meta, records::read_stdin(paths, id)?)
-        };
-        match queue_run(paths, request, Some(id)).await? {
-            Ok((record, _)) => outcomes.push(ok(
-                id,
-                format!(
-                    "Queued run {} in group {} (rerun of {id})",
-                    record.id, record.group
-                ),
-            )),
-            Err(refusals) => outcomes.extend(refusals),
+        match find(&snapshot, id) {
+            None => outcomes.push(not_found(id, &snapshot)),
+            Some(run) => match requeue(paths, run).await {
+                Ok(requeued) => outcomes.extend(requeued),
+                Err(err) => outcomes.push(failed(id, &err)),
+            },
         }
     }
     Ok(report(outcomes))
+}
+
+async fn requeue(paths: &RunsPaths, run: &RunRecord) -> Result<Vec<Outcome>> {
+    let id = run.id;
+    let Some(meta) = records::read_meta(paths, id)? else {
+        return Ok(vec![refused(
+            id,
+            format!("run {id} has no record to rerun"),
+        )]);
+    };
+    let request = SubmitRequest {
+        group: run.group.clone(),
+        ..SubmitRequest::from_meta(&meta, records::read_stdin(paths, id)?)
+    };
+    Ok(match queue_run(paths, request, Some(id)).await? {
+        Ok((record, _)) => vec![ok(
+            id,
+            format!(
+                "Queued run {} in group {} (rerun of {id})",
+                record.id, record.group
+            ),
+        )],
+        Err(refusals) => refusals,
+    })
 }
 
 /// Removes runs that are not running or paused, with their records and
@@ -311,55 +351,67 @@ pub(super) async fn remove(
 ) -> Result<ActionReport> {
     let snapshot = engine.snapshot().await?;
     let ids = unique(ids);
-    let removable: Vec<RunId> = ids
+    let mut outcomes: Vec<Option<Outcome>> = vec![None; ids.len()];
+    let mut removable = Vec::new();
+    for (slot, &id) in ids.iter().enumerate() {
+        match find(&snapshot, id) {
+            None => outcomes[slot] = Some(not_found(id, &snapshot)),
+            Some(run) if matches!(run.status, RunStatus::Running | RunStatus::Paused) => {
+                outcomes[slot] = Some(refused(
+                    id,
+                    format!(
+                        "run {id} is {}; kill it first (--run-kill {id})",
+                        run.status.as_str()
+                    ),
+                ));
+            }
+            Some(_) => removable.push((slot, id)),
+        }
+    }
+    let removals = removable
         .iter()
-        .copied()
-        .filter(|&id| {
-            find(&snapshot, id)
-                .is_some_and(|run| !matches!(run.status, RunStatus::Running | RunStatus::Paused))
-        })
+        .map(|&(_, id)| (id, format!("Removed run {id}")))
         .collect();
-    let removed = remove_from_engine(engine, paths, &removable).await?;
-    let outcomes = ids
-        .into_iter()
-        .map(|id| match find(&snapshot, id) {
-            None => not_found(id, &snapshot),
-            Some(run) if matches!(run.status, RunStatus::Running | RunStatus::Paused) => refused(
-                id,
-                format!(
-                    "run {id} is {}; kill it first (--run-kill {id})",
-                    run.status.as_str()
-                ),
-            ),
-            Some(_) if removed.contains(&id) => ok(id, format!("Removed run {id}")),
-            Some(_) => not_removed(id),
-        })
-        .collect();
-    Ok(report(outcomes))
+    let removed = remove_runs(engine, paths, removals).await;
+    for ((slot, _), outcome) in removable.into_iter().zip(removed) {
+        outcomes[slot] = Some(outcome);
+    }
+    Ok(report(outcomes.into_iter().flatten().collect()))
 }
 
-/// Removes `ids` from the engine, which deletes their logs, and deletes the
-/// records of those it removed. The engine keeps a run that another run
-/// waits on.
-async fn remove_from_engine(
+/// Removes the runs from the engine, which deletes their logs, then
+/// deletes the records of those it removed, and returns one outcome per
+/// run, in order: its message when removed. The runs go in one request
+/// because the engine keeps a run that another run waits on unless that
+/// run is removed with it.
+async fn remove_runs(
     engine: &mut Engine,
     paths: &RunsPaths,
-    ids: &[RunId],
-) -> Result<HashSet<RunId>> {
-    if ids.is_empty() {
-        return Ok(HashSet::new());
+    runs: Vec<(RunId, String)>,
+) -> Vec<Outcome> {
+    if runs.is_empty() {
+        return Vec::new();
     }
-    engine.remove(ids).await?;
-    let snapshot = engine.snapshot().await?;
-    let removed: HashSet<RunId> = ids
-        .iter()
-        .copied()
-        .filter(|&id| find(&snapshot, id).is_none())
-        .collect();
-    for &id in &removed {
-        records::remove(paths, id)?;
-    }
-    Ok(removed)
+    let ids: Vec<RunId> = runs.iter().map(|(id, _)| *id).collect();
+    let request = engine.remove(&ids).await;
+    let snapshot = match engine.snapshot().await {
+        Ok(snapshot) => snapshot,
+        Err(err) => return ids.iter().map(|&id| failed(id, &err)).collect(),
+    };
+    runs.into_iter()
+        .map(|(id, done)| {
+            if find(&snapshot, id).is_some() {
+                return match &request {
+                    Err(err) => failed(id, err),
+                    Ok(()) => refused(
+                        id,
+                        format!("run {id} was not removed; remove the runs that wait on it first"),
+                    ),
+                };
+            }
+            settled(id, records::remove(paths, id), done)
+        })
+        .collect()
 }
 
 pub(super) async fn stash(engine: &mut Engine, ids: Vec<RunId>) -> Result<ActionReport> {
@@ -369,8 +421,7 @@ pub(super) async fn stash(engine: &mut Engine, ids: Vec<RunId>) -> Result<Action
         let outcome = match find(&snapshot, id) {
             None => not_found(id, &snapshot),
             Some(run) if run.status == RunStatus::Queued => {
-                engine.stash(&[id]).await?;
-                ok(id, format!("Stashed run {id}"))
+                settled(id, engine.stash(&[id]).await, format!("Stashed run {id}"))
             }
             Some(run) if run.status.is_finished() => ended(run),
             Some(run) => refused(
@@ -392,10 +443,11 @@ pub(super) async fn enqueue(engine: &mut Engine, ids: Vec<RunId>) -> Result<Acti
     for id in unique(ids) {
         let outcome = match find(&snapshot, id) {
             None => not_found(id, &snapshot),
-            Some(run) if run.status == RunStatus::Stashed => {
-                engine.enqueue(&[id]).await?;
-                ok(id, format!("Enqueued run {id}"))
-            }
+            Some(run) if run.status == RunStatus::Stashed => settled(
+                id,
+                engine.enqueue(&[id]).await,
+                format!("Enqueued run {id}"),
+            ),
             Some(run) if run.status.is_finished() => ended(run),
             Some(run) => refused(
                 id,
@@ -459,9 +511,44 @@ async fn resume(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Result<()>
     engine.start(&[id]).await
 }
 
-async fn freeze(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Result<()> {
-    engine.pause(&[id]).await?;
-    signal_child(paths, id, ChildSignal::Stop)
+/// Pauses a running run. The engine's pause stops only the run's wrapper,
+/// so on Unix a run whose wrapper has not yet recorded its child's group
+/// is refused rather than left with its child still going.
+async fn freeze(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Outcome {
+    let frozen: Result<bool> = async {
+        if cfg!(unix) && recorded_child_group(paths, id, CHILD_WAIT).await?.is_none() {
+            return Ok(false);
+        }
+        engine.pause(&[id]).await?;
+        signal_child(paths, id, ChildSignal::Stop)?;
+        Ok(true)
+    }
+    .await;
+    match frozen {
+        Ok(true) => ok(id, format!("Paused run {id}")),
+        Ok(false) => refused(
+            id,
+            format!("run {id} has not started its child yet; try again"),
+        ),
+        Err(err) => failed(id, &err),
+    }
+}
+
+/// The run child's process group, waiting up to `limit` for the wrapper
+/// to record it.
+async fn recorded_child_group(
+    paths: &RunsPaths,
+    id: RunId,
+    limit: Duration,
+) -> Result<Option<u32>> {
+    let deadline = Instant::now() + limit;
+    loop {
+        let pgid = records::read_child_pgid(paths, id)?;
+        if pgid.is_some() || Instant::now() >= deadline {
+            return Ok(pgid);
+        }
+        tokio::time::sleep(CHILD_POLL).await;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -584,6 +671,20 @@ fn refused(id: RunId, message: String) -> Outcome {
     }
 }
 
+/// An error acting on one run of a batch, which the rest of the batch
+/// outlives.
+fn failed(id: RunId, err: &anyhow::Error) -> Outcome {
+    refused(id, format!("run {id}: {err:#}"))
+}
+
+/// `message` when the action on `id` succeeded, its error otherwise.
+fn settled(id: RunId, result: Result<()>, message: String) -> Outcome {
+    match result {
+        Ok(()) => ok(id, message),
+        Err(err) => failed(id, &err),
+    }
+}
+
 fn not_found(id: RunId, snapshot: &RunsSnapshot) -> Outcome {
     Outcome {
         id: Some(id),
@@ -599,16 +700,10 @@ fn ended(run: &RunRecord) -> Outcome {
     )
 }
 
-fn not_removed(id: RunId) -> Outcome {
-    refused(
-        id,
-        format!("run {id} was not removed; remove the runs that wait on it first"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::test_support::TempDir;
     use crate::runs::model::test_support::record;
     use crate::runs::model::{GroupStatus, RunGroup};
 
@@ -623,6 +718,36 @@ mod tests {
         assert_eq!(child_group(u32::MAX, own), None);
         assert_eq!(child_group(2, own), Some(2));
         assert_eq!(child_group(31337, own), Some(31337));
+    }
+
+    #[tokio::test]
+    async fn a_child_group_never_recorded_is_none_once_the_wait_is_over() {
+        let dir = TempDir::new("runs-control-no-pgid");
+        let paths = RunsPaths::under(&dir.path);
+        let limit = Duration::from_millis(200);
+        let started = Instant::now();
+
+        let pgid = recorded_child_group(&paths, RunId(7), limit).await.unwrap();
+
+        assert_eq!(pgid, None);
+        assert!(started.elapsed() >= limit);
+    }
+
+    #[tokio::test]
+    async fn a_child_group_recorded_during_the_wait_is_returned() {
+        let dir = TempDir::new("runs-control-late-pgid");
+        let paths = RunsPaths::under(&dir.path);
+        let writer = paths.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            records::write_child_pgid(&writer, RunId(7), 31337).unwrap();
+        });
+
+        let pgid = recorded_child_group(&paths, RunId(7), Duration::from_secs(5))
+            .await
+            .unwrap();
+
+        assert_eq!(pgid, Some(31337));
     }
 
     #[test]

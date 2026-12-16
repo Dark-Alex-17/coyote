@@ -13,6 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::runs::{AutostartSandbox, RunsSandbox};
+use pueue_lib::message::GroupRequest;
+use pueue_lib::network::socket::ConnectionSettings;
+use pueue_lib::secret::read_shared_secret;
+use pueue_lib::{Client, Response, Settings};
 use serde_json::Value;
 
 const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
@@ -88,6 +92,28 @@ fn sleeper(sandbox: &RunsSandbox, name: &str, pid_file: &Path, prelude: &str) ->
 fn start_daemon(sandbox: &RunsSandbox) {
     let output = coyote(sandbox, &["--list-run-groups"]);
     assert!(output.status.success(), "{}", describe(&output));
+}
+
+/// Adds run group `name` through the engine's own client, since
+/// `--run-group-add` does not add groups yet.
+fn add_group(sandbox: &RunsSandbox, name: &str) {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let response = runtime.block_on(async {
+        let (settings, _) = Settings::read(&Some(sandbox.runs_dir().join("pueue.yml"))).unwrap();
+        let secret = read_shared_secret(&settings.shared.shared_secret_path()).unwrap();
+        let connection = ConnectionSettings::try_from(settings.shared).unwrap();
+        let mut client = Client::new(connection, &secret, false).await.unwrap();
+        let request = GroupRequest::Add {
+            name: name.to_string(),
+            parallel_tasks: Some(1),
+        };
+        client.send_request(request).await.unwrap();
+        client.receive_response().await.unwrap()
+    });
+    assert!(matches!(response, Response::Success(_)), "{response:?}");
 }
 
 /// Queues a run of `child` with `extra` flags before the prompt and returns
@@ -211,6 +237,134 @@ fn a_child_that_ignores_sigterm_is_killed_with_its_whole_group() {
     assert_printed(&output, 0, &format!("Killed run {id} (default)\n"), "");
     wait_for_status(sandbox, id, "killed");
     wait_until("the child's group to end", || !group_alive(pgid));
+}
+
+#[test]
+fn a_group_kill_stops_its_running_run_and_takes_its_queued_one_off_the_queue() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    let pid_file = sandbox.config_dir().join("group-kill.pid");
+    let child = sleeper(sandbox, "group-kill.sh", &pid_file, "");
+    let running = submit(sandbox, &child, &[]);
+    let pgid = child_pid(&pid_file);
+    let _guard = GroupGuard(pgid);
+    let queued = submit(sandbox, &child, &[]);
+
+    let output = coyote(sandbox, &["--run-kill", "--run-group", "default"]);
+
+    assert_printed(
+        &output,
+        0,
+        &format!(
+            "Killed run {running} (default)\n\
+             Removed from queue run {queued} (queued, never started)\n"
+        ),
+        "",
+    );
+    assert_eq!(show(sandbox, running)["status"], "killed");
+    assert!(!exists(sandbox, queued));
+    wait_until("the child's group to end", || !group_alive(pgid));
+}
+
+#[test]
+fn a_group_kill_takes_a_queued_run_and_the_run_waiting_on_it_off_the_queue() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    let pid_file = sandbox.config_dir().join("chain-kill.pid");
+    let child = sleeper(sandbox, "chain-kill.sh", &pid_file, "");
+    let running = submit(sandbox, &child, &[]);
+    let pgid = child_pid(&pid_file);
+    let _guard = GroupGuard(pgid);
+    let first = submit(sandbox, &child, &[]);
+    let second = submit(sandbox, &child, &["--run-after", &first.to_string()]);
+
+    let output = coyote(sandbox, &["--run-kill", "--run-group", "default"]);
+
+    assert_printed(
+        &output,
+        0,
+        &format!(
+            "Killed run {running} (default)\n\
+             Removed from queue run {first} (queued, never started)\n\
+             Removed from queue run {second} (waiting, never started)\n"
+        ),
+        "",
+    );
+    assert!(!exists(sandbox, first));
+    assert!(!exists(sandbox, second));
+    wait_until("the child's group to end", || !group_alive(pgid));
+}
+
+#[test]
+fn removing_a_queued_run_with_the_run_waiting_on_it_removes_both() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    let pid_file = sandbox.config_dir().join("chain-remove.pid");
+    let child = sleeper(sandbox, "chain-remove.sh", &pid_file, "");
+    let running = submit(sandbox, &child, &[]);
+    let pgid = child_pid(&pid_file);
+    let _guard = GroupGuard(pgid);
+    let first = submit(sandbox, &child, &[]);
+    let second = submit(sandbox, &child, &["--run-after", &first.to_string()]);
+
+    let output = coyote(
+        sandbox,
+        &["--run-remove", &first.to_string(), &second.to_string()],
+    );
+
+    assert_printed(
+        &output,
+        0,
+        &format!("Removed run {first}\nRemoved run {second}\n"),
+        "",
+    );
+    assert!(!exists(sandbox, first));
+    assert!(!exists(sandbox, second));
+    let output = coyote(sandbox, &["--run-kill", &running.to_string()]);
+    assert!(output.status.success(), "{}", describe(&output));
+    wait_until("the child's group to end", || !group_alive(pgid));
+}
+
+#[test]
+fn a_group_action_on_a_missing_group_is_refused() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+
+    for flag in ["--run-kill", "--run-pause", "--run-start", "--run-clean"] {
+        let output = coyote(sandbox, &[flag, "--run-group", "nosuch"]);
+
+        assert_printed(
+            &output,
+            1,
+            "",
+            "error: no run group nosuch (create it with --run-group-add nosuch)\n",
+        );
+    }
+}
+
+#[test]
+fn killing_a_paused_run_ends_it_and_its_child() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    let pid_file = sandbox.config_dir().join("paused.pid");
+    let child = sleeper(sandbox, "paused.sh", &pid_file, "");
+    let id = submit(sandbox, &child, &[]);
+    let pid = child_pid(&pid_file);
+    let _guard = GroupGuard(pid);
+    let paused = coyote(sandbox, &["--run-pause", &id.to_string()]);
+    assert_printed(&paused, 0, &format!("Paused run {id}\n"), "");
+    wait_until("the child to stop", || process_state(pid).starts_with('T'));
+
+    let killed = coyote(sandbox, &["--run-kill", &id.to_string()]);
+
+    assert_printed(&killed, 0, &format!("Killed run {id} (default)\n"), "");
+    wait_for_status(sandbox, id, "killed");
+    wait_until("the child's group to end", || !group_alive(pid));
 }
 
 #[test]
@@ -464,6 +618,31 @@ fn remove_and_clean_delete_records_and_logs_and_ids_are_never_reissued() {
 
     let next = submit(sandbox, &child, &["--run-stashed"]);
     assert_eq!(next, cleaned + 1);
+}
+
+#[test]
+fn a_group_clean_removes_only_that_groups_finished_runs() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    start_daemon(sandbox);
+    add_group(sandbox, "nightly");
+    let child = child_script(sandbox, "quick.sh", "true");
+    let kept = submit(sandbox, &child, &[]);
+    let cleaned = submit(sandbox, &child, &["--run-group", "nightly"]);
+    let waited = coyote(
+        sandbox,
+        &["--run-wait", &kept.to_string(), &cleaned.to_string()],
+    );
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+    let record_dir = |id: u64| sandbox.runs_dir().join("records").join(id.to_string());
+
+    let output = coyote(sandbox, &["--run-clean", "--run-group", "nightly"]);
+
+    assert_printed(&output, 0, "Removed 1 finished run in group nightly\n", "");
+    assert!(!exists(sandbox, cleaned));
+    assert!(!record_dir(cleaned).exists());
+    assert_eq!(show(sandbox, kept)["status"], "success");
+    assert!(record_dir(kept).exists());
 }
 
 #[test]
