@@ -3513,8 +3513,8 @@ mod popup_leader {
         "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsAlt+OlastEsccancel";
     const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsCtrl+X=todoAlt+O=pop-ups";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
-    /// What a pop-up with no data yet draws.
-    const LOADING: &str = "Loading...";
+    /// The title of the MCP pop-up that Alt+O `m` opens.
+    const MCP_POPUP: &str = "MCPservers";
 
     fn boot(scenario: &str) -> (Pty, TempDirGuard) {
         let dir = fresh_config_dir(scenario);
@@ -3557,7 +3557,7 @@ mod popup_leader {
             "Esc did not put the idle row and the empty composer back:\n{back}"
         );
         assert!(
-            !back.contains("Esccancel") && !back.contains(LOADING),
+            !back.contains("Esccancel") && !back.contains(MCP_POPUP),
             "Esc after Alt+O left the leader armed or opened a pop-up:\n{back}"
         );
         quit_and_check(&mut pty);
@@ -3587,9 +3587,9 @@ mod popup_leader {
         let (mut pty, _guard) = boot("probe-leader-m");
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let open = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let open = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            open.contains(LOADING),
+            open.contains(MCP_POPUP),
             "Alt+O m did not open a pop-up:\n{open}"
         );
         assert!(
@@ -3603,18 +3603,18 @@ mod popup_leader {
 
         key(&mut pty, ESC);
         let closed = frame(&mut pty, 36, 120, |f| {
-            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+            f.contains(EMPTY_COMPOSER) && !f.contains(MCP_POPUP)
         });
         assert!(
-            closed.contains(EMPTY_COMPOSER) && !closed.contains(LOADING),
+            closed.contains(EMPTY_COMPOSER) && !closed.contains(MCP_POPUP),
             "Esc did not close the pop-up back to the composer:\n{closed}"
         );
 
         key(&mut pty, ALT_O);
         key(&mut pty, ALT_O);
-        let again = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let again = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            again.contains(LOADING) && again.contains("Escclose"),
+            again.contains(MCP_POPUP) && again.contains("Escclose"),
             "Alt+O Alt+O did not reopen the last pop-up:\n{again}"
         );
         key(&mut pty, ESC);
@@ -3630,25 +3630,25 @@ mod popup_leader {
         let (mut pty, _guard) = boot("probe-leader-inside");
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         key(&mut pty, ALT_O);
-        let after = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let after = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            after.contains(LOADING) && after.contains("Escclose") && !after.contains(LEADER_ROW),
+            after.contains(MCP_POPUP) && after.contains("Escclose") && !after.contains(LEADER_ROW),
             "Alt+O inside a pop-up did more than nothing:\n{after}"
         );
         key(&mut pty, b"o");
-        let letter = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let letter = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            letter.contains(LOADING) && !letter.contains(LEADER_ROW),
+            letter.contains(MCP_POPUP) && !letter.contains(LEADER_ROW),
             "a letter after Alt+O inside a pop-up closed it or armed the leader:\n{letter}"
         );
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| {
-            f.contains(EMPTY_COMPOSER) && !f.contains(LOADING)
+            f.contains(EMPTY_COMPOSER) && !f.contains(MCP_POPUP)
         });
         assert!(
-            back.contains(EMPTY_COMPOSER) && !back.contains(LOADING),
+            back.contains(EMPTY_COMPOSER) && !back.contains(MCP_POPUP),
             "one Esc did not get back to the empty composer:\n{back}"
         );
         quit_and_check(&mut pty);
@@ -3674,16 +3674,16 @@ mod popup_leader {
             after_esc.contains("drafth7q")
                 && !after_esc.contains("drafth7qo")
                 && !after_esc.contains("drafth7q\u{f8}")
-                && !after_esc.contains(LOADING),
+                && !after_esc.contains(MCP_POPUP),
             "Alt+O Esc changed the draft or opened a pop-up:\n{after_esc}"
         );
 
         key(&mut pty, ALT_O);
         key(&mut pty, b"m");
-        let _ = frame(&mut pty, 36, 120, |f| f.contains(LOADING));
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         key(&mut pty, ESC);
         let after_popup = frame(&mut pty, 36, 120, |f| {
-            f.contains("drafth7q") && !f.contains(LOADING)
+            f.contains("drafth7q") && !f.contains(MCP_POPUP)
         });
         assert!(
             after_popup.contains("drafth7q")
@@ -3696,7 +3696,7 @@ mod popup_leader {
         key(&mut pty, b"x");
         let after_other = frame(&mut pty, 36, 120, |f| !f.contains("Esccancel"));
         assert!(
-            !after_other.contains("Esccancel") && !after_other.contains(LOADING),
+            !after_other.contains("Esccancel") && !after_other.contains(MCP_POPUP),
             "a key that names no pop-up left the leader armed or opened one:\n{after_other}"
         );
         assert!(
@@ -3718,7 +3718,7 @@ mod popup_leader {
             after.contains(EMPTY_COMPOSER) && !after.contains("Alt+Olast"),
             "Alt+O Alt+O on a cold start left the leader armed or lost the composer:\n{after}"
         );
-        if after.contains(LOADING) {
+        if after.contains(MCP_POPUP) {
             key(&mut pty, ESC);
         }
         key(&mut pty, b"?");
@@ -3737,6 +3737,579 @@ mod popup_leader {
         );
         key(&mut pty, ESC);
         let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+}
+
+mod mcp_popup_bare_command {
+    //! The MCP servers pop-up as a first-time user meets it from a bare
+    //! `/mcp`: the configured servers are listed, enabling a server whose
+    //! vault secret is missing shows the refusal in the pane with a `v`
+    //! action that opens the vault, `c` puts the row's command in the
+    //! composer, and `n` opens the add form over the list. The config
+    //! pins `command_prefix: slash` so the bare command is `/mcp`.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const EMPTY_COMPOSER: &str = "Typeapromptora";
+    const LOADING: &str = "Loading...";
+    const VAULT_POPUP: &str = "Vault";
+    const SECRET: &str = "K7_PROBE_SECRET";
+
+    /// Boots the TUI on a config dir whose `mcp.json` holds a plain stdio
+    /// server and one per entry of `blocked`, each referencing the vault
+    /// secret [`SECRET`], which is never set.
+    fn boot(scenario: &str, blocked: &[&str]) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut servers = vec![
+            "\"alpha-srv\": {\"type\": \"stdio\", \"command\": \"echo\", \"args\": [\"hi\"]}"
+                .to_string(),
+        ];
+        for name in blocked {
+            let key = serde_json::to_string(name).unwrap();
+            servers.push(format!(
+                "{key}: {{\"type\": \"stdio\", \"command\": \"echo\", \"args\": [\"x\"], \
+                 \"env\": {{\"PROBE_VAR\": \"{{{{{SECRET}}}}}\"}}}}"
+            ));
+        }
+        fs::write(
+            dir.join("mcp.json"),
+            format!("{{\"mcpServers\": {{{}}}}}\n", servers.join(", ")),
+        )
+        .unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// Types the bare `/mcp` and submits it; returns the open pop-up.
+    fn open_with_bare_mcp(pty: &mut Pty) -> String {
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("alpha-srv")
+        })
+    }
+
+    /// Moves the highlight down until the detail header names `name`.
+    fn highlight(pty: &mut Pty, name: &str) -> String {
+        let mut seen = String::new();
+        for _ in 0..6 {
+            key(pty, DOWN);
+            seen = frame(pty, 36, 120, |f| f.contains(MCP_POPUP));
+            if seen.contains(&format!("│{}", squeezed(name))) {
+                break;
+            }
+        }
+        seen
+    }
+
+    /// Bare `/mcp` opens the pop-up with every configured server listed,
+    /// the blocked one marked as missing its secret, and a hint row that
+    /// is whole at 120 and at 80 columns.
+    #[test]
+    fn bare_mcp_opens_the_popup_with_the_configured_servers() {
+        let (mut pty, _guard) = boot("probe-mcp-bare", &["vault-srv"]);
+        let open = open_with_bare_mcp(&mut pty);
+        assert!(
+            open.contains(MCP_POPUP) && open.contains("alpha-srv") && open.contains("vault-srv"),
+            "bare /mcp did not open the pop-up with both servers:\n{open}"
+        );
+        assert!(
+            open.contains("missingsecret"),
+            "the blocked server is not marked as missing a secret:\n{open}"
+        );
+        assert!(
+            open.contains("2configured"),
+            "the footer does not count the configured servers:\n{open}"
+        );
+        let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', ""); // debris-exempt: the arrows are the keys
+        assert!(open.contains(&hint), "hint row cut at 120:\n{open}");
+        let narrow = frame(&mut pty, 24, 80, |f| f.contains(MCP_POPUP));
+        assert!(narrow.contains(&hint), "hint row cut at 80:\n{narrow}");
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(MCP_POPUP),
+            "Esc did not close the pop-up:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// `e` on a server whose vault secret is missing shows the refusal in
+    /// the pane, naming the server and secret, with a `v` action; `v`
+    /// replaces the pop-up with the vault, loading or loaded.
+    #[test]
+    fn enabling_a_server_missing_a_secret_shows_the_refusal_and_v_opens_the_vault() {
+        let (mut pty, _guard) = boot("probe-mcp-refused", &["vault-srv"]);
+        let _ = open_with_bare_mcp(&mut pty);
+        let on_row = highlight(&mut pty, "vault-srv");
+        assert!(
+            on_row.contains("│vault-srv"),
+            "never highlighted vault-srv:\n{on_row}"
+        );
+        key(&mut pty, b"e");
+        let refused = frame(&mut pty, 36, 120, |f| f.contains("✗") && f.contains(SECRET));
+        assert!(
+            refused.contains("✗") && refused.contains("'vault-srv'") && refused.contains(SECRET),
+            "the refusal is not in the pane naming the server and secret:\n{refused}"
+        );
+        assert!(
+            refused.contains("│vadd"),
+            "the refusal has no `v` action:\n{refused}"
+        );
+        key(&mut pty, b"v");
+        let shows_vault =
+            |f: &str| !f.contains(MCP_POPUP) && (f.contains(LOADING) || f.contains(VAULT_POPUP));
+        let vault = frame(&mut pty, 36, 120, shows_vault);
+        assert!(
+            shows_vault(&vault),
+            "`v` did not replace the MCP pop-up with the vault:\n{vault}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// A server name with a space and a single quote reaches the REPL arm
+    /// whole: the refusal names that server, not an unconfigured one.
+    #[test]
+    fn enabling_a_server_whose_name_has_a_space_and_a_quote_reaches_that_server() {
+        let name = "it's a srv";
+        let (mut pty, _guard) = boot("probe-mcp-quoted", &[name]);
+        let _ = open_with_bare_mcp(&mut pty);
+        let on_row = highlight(&mut pty, name);
+        assert!(
+            on_row.contains("│it'sasrv"),
+            "never highlighted {name:?}:\n{on_row}"
+        );
+        key(&mut pty, b"e");
+        let refused = frame(&mut pty, 36, 120, |f| f.contains("✗"));
+        assert!(
+            refused.contains("'it'sasrv'") && refused.contains(SECRET),
+            "the refusal does not name {name:?} and its secret:\n{refused}"
+        );
+        assert!(
+            !refused.contains("notconfigured"),
+            "the name reached the REPL arm mangled:\n{refused}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `n` opens the add form over the list, a pop-up whose hint still
+    /// offers Esc, and Esc pops back to it; `c` closes the pop-up and puts
+    /// the row's `.mcp` command in the composer.
+    #[test]
+    fn n_pushes_the_add_form_and_c_fills_the_composer() {
+        let (mut pty, _guard) = boot("probe-mcp-n-c", &[]);
+        let _ = open_with_bare_mcp(&mut pty);
+        key(&mut pty, b"n");
+        let shows_add = |f: &str| !f.contains(MCP_POPUP) && f.contains("Esc");
+        let add = frame(&mut pty, 36, 120, shows_add);
+        assert!(shows_add(&add), "`n` did not open the add form:\n{add}");
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
+        assert!(
+            back.contains(MCP_POPUP) && back.contains("alpha-srv"),
+            "Esc did not pop back to the list:\n{back}"
+        );
+        key(&mut pty, b"c");
+        let composed = frame(&mut pty, 36, 120, |f| !f.contains(MCP_POPUP));
+        assert!(
+            !composed.contains(MCP_POPUP)
+                && composed.contains("mcp")
+                && composed.contains("alpha-srv"),
+            "`c` did not close the pop-up with the command in the composer:\n{composed}"
+        );
+        // The first Ctrl+C closes the palette band the `/` line raised.
+        let mut cleared = String::new();
+        for _ in 0..3 {
+            key(&mut pty, CTRL_C);
+            cleared = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+            if cleared.contains(EMPTY_COMPOSER) {
+                break;
+            }
+        }
+        assert!(
+            cleared.contains(EMPTY_COMPOSER),
+            "Ctrl+C did not clear the composed line:\n{composed}\n---\n{cleared}"
+        );
+        quit_and_check(&mut pty);
+    }
+}
+
+mod mcp_popup_live_server {
+    //! The MCP servers pop-up against a server that really starts: a tiny
+    //! stdio MCP server (a Python script written into the scenario dir)
+    //! that answers `initialize` and `tools/list` with two tools. `e`
+    //! enables it from the list, the row then shows it running with its
+    //! tool count, the detail pane lists its tools, `d` disables it again,
+    //! and `?` shows the pop-up's keys. Both tests need `python3` on PATH.
+    use std::fs;
+    use std::process::Command;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const RIGHT: &[u8] = b"\x1b[C";
+
+    const STUB: &str = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        version = msg.get("params", {}).get("protocolVersion", "2024-11-05")
+        result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "probe-stub", "version": "1.0.0"}}
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        result = {"tools": [
+            {"name": "probe_tool_one", "description": "First probe tool", "inputSchema": schema},
+            {"name": "probe_tool_two", "description": "Second probe tool", "inputSchema": schema}]}
+    elif method == "ping":
+        result = {}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                          "error": {"code": -32601, "message": "no such method"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+    fn boot(scenario: &str) -> (Pty, TempDirGuard) {
+        let python = Command::new("python3").arg("-c").arg("pass").status();
+        assert!(
+            python.is_ok_and(|s| s.success()),
+            "python3 must be on PATH: the live MCP server stub is a Python script"
+        );
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let stub = dir.join("stub_mcp.py");
+        fs::write(&stub, STUB).unwrap();
+        let server = serde_json::json!({
+            "mcpServers": {
+                "live-srv": {"type": "stdio", "command": "python3", "args": [stub.to_string_lossy()]}
+            }
+        });
+        fs::write(dir.join("mcp.json"), server.to_string()).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open(pty: &mut Pty) -> String {
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("live-srv")
+        })
+    }
+
+    /// `e` starts the server: the row moves under `Enabled here`, shows it
+    /// running with its two tools, and the footer counts one running.
+    /// The detail pane lists the tools once expanded; `d` turns it off.
+    #[test]
+    fn enabling_a_live_server_shows_it_running_with_its_tools_and_d_turns_it_off() {
+        let (mut pty, _guard) = boot("probe-mcp-live");
+        let first = open(&mut pty);
+        assert!(
+            first.contains("Notenabled") && first.contains("1configured"),
+            "a configured, not enabled server is not listed as such:\n{first}"
+        );
+        key(&mut pty, b"e");
+        let running = frame(&mut pty, 36, 120, |f| {
+            f.contains("live-srv") && f.contains("1running") && f.contains("Enabledhere")
+        });
+        assert!(
+            running.contains("1running") && running.contains("Enabledhere"),
+            "`e` did not leave the server running under `Enabled here`:\n{running}"
+        );
+        let tools = frame(&mut pty, 36, 120, |f| f.contains("Tools(2)"));
+        assert!(
+            tools.contains("Tools(2)"),
+            "the detail pane does not count the server's two tools:\n{tools}"
+        );
+        key(&mut pty, RIGHT);
+        key(&mut pty, b"\r");
+        let expanded = frame(&mut pty, 36, 120, |f| f.contains("probe_tool_one"));
+        assert!(
+            expanded.contains("probe_tool_one") && expanded.contains("probe_tool_two"),
+            "expanding Tools does not list the server's tools:\n{expanded}"
+        );
+        // Back to the list, then turn the server off.
+        key(&mut pty, b"\x1b[D");
+        key(&mut pty, b"\x1b[D");
+        key(&mut pty, b"d");
+        let off = frame(&mut pty, 36, 120, |f| f.contains("0running"));
+        assert!(
+            off.contains("0running") && off.contains("Notenabled"),
+            "`d` did not turn the server off:\n{off}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `?` inside the pop-up opens the key help, which has a section for
+    /// the MCP servers pop-up naming its actions; Esc returns to the list
+    /// rather than closing it.
+    #[test]
+    fn question_mark_inside_the_popup_lists_its_keys() {
+        let (mut pty, _guard) = boot("probe-mcp-help");
+        let _ = open(&mut pty);
+        key(&mut pty, b"?");
+        let section = "MCPserverspop-up";
+        let mut help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        for _ in 0..30 {
+            if help.contains(section) && help.contains("Addthevaultsecret") {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        }
+        assert!(
+            help.contains(section)
+                && help.contains("Enableordisabletheserver")
+                && help.contains("Addthevaultsecret"),
+            "the key help has no MCP servers pop-up section with its actions:\n{help}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
+        assert!(
+            back.contains(MCP_POPUP) && back.contains("live-srv"),
+            "Esc from key help did not return to the pop-up:\n{back}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
+mod mcp_popup_probe_delta {
+    //! Spec-first probes of the MCP servers pop-up for cases the other
+    //! modules leave open: a `c` line for a name with a space and a quote
+    //! reaches that server when submitted, `a` on a remote server whose
+    //! vault secret is missing reaches that server, `/` narrows the list,
+    //! and the missing-secret refusal keeps its `v` action at 80x24.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const SECRET: &str = "K9_DELTA_SECRET";
+
+    /// Boots the TUI on a config dir whose `mcp.json` holds `servers`,
+    /// each a `(name, json body)` pair; `SECRET` is never set.
+    fn boot(scenario: &str, servers: &[(&str, serde_json::Value)]) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let map: serde_json::Map<String, serde_json::Value> = servers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect();
+        let doc = serde_json::json!({ "mcpServers": map });
+        fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn plain() -> serde_json::Value {
+        serde_json::json!({"type": "stdio", "command": "echo", "args": ["hi"]})
+    }
+
+    fn blocked_stdio() -> serde_json::Value {
+        serde_json::json!({"type": "stdio", "command": "echo", "args": ["x"],
+            "env": {"PROBE_VAR": format!("{{{{{SECRET}}}}}")}})
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open(pty: &mut Pty, first: &str) -> String {
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let first = squeezed(first);
+        frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains(&first)
+        })
+    }
+
+    fn highlight(pty: &mut Pty, name: &str) -> String {
+        let want = format!("│{}", squeezed(name));
+        let mut seen = frame(pty, 36, 120, |f| f.contains(MCP_POPUP));
+        for _ in 0..6 {
+            if seen.contains(&want) {
+                break;
+            }
+            key(pty, DOWN);
+            seen = frame(pty, 36, 120, |f| f.contains(MCP_POPUP));
+        }
+        assert!(seen.contains(&want), "never highlighted {name:?}:\n{seen}");
+        seen
+    }
+
+    /// `c` on a row whose name has a space and a quote puts a line in the
+    /// composer that, once submitted as typed, reaches that same server.
+    #[test]
+    fn c_on_a_quoted_name_puts_a_line_that_reaches_that_server() {
+        let name = "it's a srv";
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-c",
+            &[("alpha-srv", plain()), (name, blocked_stdio())],
+        );
+        let _ = open(&mut pty, "alpha-srv");
+        let _ = highlight(&mut pty, name);
+        key(&mut pty, b"c");
+        let composed = frame(&mut pty, 36, 120, |f| !f.contains(MCP_POPUP));
+        assert!(
+            !composed.contains(MCP_POPUP) && composed.contains("it'sasrv"),
+            "`c` did not put a line naming {name:?} in the composer:\n{composed}"
+        );
+        // Close any palette band the `/` line raised, then submit.
+        key(&mut pty, ESC);
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let ran = frame(&mut pty, 36, 120, |f| {
+            f.contains(SECRET) || f.contains("not")
+        });
+        assert!(
+            ran.contains("'it'sasrv'") && ran.contains(SECRET),
+            "submitting the `c` line did not reach {name:?}:\n{composed}\n---\n{ran}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// `a` on a remote server runs the sign-in against that server even
+    /// when its name has a space and a quote: the failure names it rather
+    /// than an unknown server. The URL is a closed local port, so nothing
+    /// leaves the machine.
+    #[test]
+    fn a_on_a_remote_server_with_a_quoted_name_reaches_that_server() {
+        let name = "it's a db";
+        let remote = serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp"});
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-a",
+            &[("alpha-srv", plain()), (name, remote)],
+        );
+        let _ = open(&mut pty, "alpha-srv");
+        let row = highlight(&mut pty, name);
+        assert!(
+            row.contains("│asignin"),
+            "no `a` sign-in action on a remote server:\n{row}"
+        );
+        key(&mut pty, b"a");
+        let refused = frame(&mut pty, 36, 120, |f| {
+            f.contains("✗") || !f.contains(MCP_POPUP)
+        });
+        assert!(
+            refused.contains(MCP_POPUP)
+                && refused.contains("✗")
+                && refused.contains("127.0.0.1:1")
+                && !refused.contains("notfound")
+                && !refused.contains("notconfigured"),
+            "the name reached `.mcp auth` mangled:\n{refused}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `/` (offered on the hint row) narrows the list to matching names.
+    #[test]
+    fn slash_filters_the_server_list() {
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-filter",
+            &[("alpha-srv", plain()), ("zulu-tool", plain())],
+        );
+        let first = open(&mut pty, "alpha-srv");
+        assert!(
+            first.contains("zulu-tool"),
+            "both rows not listed:\n{first}"
+        );
+        key(&mut pty, b"/");
+        pty.send(b"zulu").unwrap();
+        let narrowed = frame(&mut pty, 36, 120, |f| !f.contains("alpha-srv"));
+        assert!(
+            narrowed.contains(MCP_POPUP)
+                && narrowed.contains("zulu-tool")
+                && !narrowed.contains("alpha-srv"),
+            "`/zulu` did not narrow the list to zulu-tool:\n{narrowed}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// At 80x24 (one pane at a time) the missing-secret refusal brings up
+    /// the server's pane with its `v` action, the hint row stays whole,
+    /// and `v` from there opens the vault.
+    #[test]
+    fn the_refusal_keeps_its_v_action_at_80x24() {
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-80",
+            &[("alpha-srv", plain()), ("vault-srv", blocked_stdio())],
+        );
+        pty.resize(24, 80).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 24, 80, |f| {
+            f.contains(MCP_POPUP) && f.contains("alpha-srv")
+        });
+        key(&mut pty, DOWN);
+        let on_row = frame(&mut pty, 24, 80, |f| f.contains("▸○vault-srv"));
+        assert!(
+            on_row.contains("▸○vault-srv"),
+            "never highlighted vault-srv:\n{on_row}"
+        );
+        key(&mut pty, b"e");
+        let narrow = frame(&mut pty, 24, 80, |f| f.contains("✗") && f.contains("│vadd"));
+        assert!(
+            narrow.contains("✗") && narrow.contains(SECRET) && narrow.contains("│vadd"),
+            "the refusal or its `v` action is gone at 80x24:\n{narrow}"
+        );
+        let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', ""); // debris-exempt: the arrows are the keys
+        assert!(narrow.contains(&hint), "hint row cut at 80x24:\n{narrow}");
+        key(&mut pty, b"v");
+        let vault = frame(&mut pty, 24, 80, |f| !f.contains(MCP_POPUP));
+        assert!(
+            !vault.contains(MCP_POPUP) && (vault.contains("Vault") || vault.contains("Loading")),
+            "`v` from the pane did not open the vault:\n{vault}"
+        );
+        key(&mut pty, ESC);
         quit_and_check(&mut pty);
     }
 }

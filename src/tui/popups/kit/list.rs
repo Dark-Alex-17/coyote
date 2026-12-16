@@ -1,5 +1,4 @@
 //! A list of grouped rows with a highlight and a `/` filter.
-#![allow(dead_code)] // `TASK-1141` uses the kit first, from the MCP pop-up
 
 use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;

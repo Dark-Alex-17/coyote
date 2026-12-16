@@ -425,6 +425,12 @@ fn mcp_token_key(server_name: &str) -> String {
     format!("mcp_{server_name}")
 }
 
+/// The token saved for `server_name`, read from disk as is: never
+/// refreshed, so reading it never reaches the network.
+pub(crate) fn saved_mcp_token(server_name: &str) -> Option<OAuthTokens> {
+    load_oauth_tokens(&mcp_token_key(server_name))
+}
+
 fn load_registration(server_name: &str) -> Option<McpRegistration> {
     let path = paths::oauth_tokens_dir().join(format!("mcp_{server_name}_registration.json"));
     let content = fs::read_to_string(path).ok()?;

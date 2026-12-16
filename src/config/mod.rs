@@ -87,6 +87,8 @@ pub(crate) use self::mesh_digest::MeshDigestDriver;
 pub(crate) use self::mesh_envoy::EnvoyRunner;
 pub(crate) use self::mesh_hooks::MeshHookBridge;
 pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
+#[cfg(test)]
+pub(crate) use self::request_context::McpToolDetail;
 pub(crate) use self::request_context::asset_table;
 #[allow(unused_imports)]
 pub use self::request_context::{
@@ -94,6 +96,7 @@ pub use self::request_context::{
     effective_max_concurrent_jobs, jobs_enabled, mesh_tools_available,
     should_inject_skill_instructions,
 };
+pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
 pub use self::reserved_agents::{
     BuiltinAgentSource, BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason,
     builtin_agent_description, builtin_agent_dir, builtin_agent_tool_runtime,

@@ -1,6 +1,5 @@
 //! The border every pop-up is drawn in, with its title, its command and
 //! its key hint.
-#![allow(dead_code)] // `TASK-1141` uses the kit first, from the MCP pop-up
 
 use crate::tui::help::MARGIN;
 use crate::tui::hint_spans;

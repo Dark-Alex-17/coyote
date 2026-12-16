@@ -1224,7 +1224,7 @@ async fn dispatch_repl_line(
                             if rest.is_empty() {
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
-                                let server_name = rest;
+                                let server_name = unquote_word(rest);
                                 let spec = mcp_auth_server_spec(ctx, server_name)?;
                                 if !spec.is_remote() {
                                     bail!(
@@ -2880,22 +2880,24 @@ fn prompt_missing_args(
         .collect()
 }
 
+/// `word` without one pair of single or double quotes around it.
+pub(crate) fn unquote_word(word: &str) -> &str {
+    if ((word.starts_with('"') && word.ends_with('"'))
+        || (word.starts_with('\'') && word.ends_with('\'')))
+        && word.len() >= 2
+    {
+        &word[1..word.len() - 1]
+    } else {
+        word
+    }
+}
+
 pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut unbalance: Option<char> = None;
     let mut prev_char: Option<char> = None;
     let mut text_starts_at = None;
-    let unquote_word = |word: &str| {
-        if ((word.starts_with('"') && word.ends_with('"'))
-            || (word.starts_with('\'') && word.ends_with('\'')))
-            && word.len() >= 2
-        {
-            word[1..word.len() - 1].to_string()
-        } else {
-            word.to_string()
-        }
-    };
     let chars: Vec<(usize, char)> = line.char_indices().collect();
 
     for (i, &(offset, char)) in chars.iter().enumerate() {
@@ -2920,7 +2922,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
                             text_starts_at = Some(offset + 1);
                             break;
                         }
-                        words.push(unquote_word(&word));
+                        words.push(unquote_word(&word).to_string());
                         word.clear();
                     }
                 }
@@ -2942,7 +2944,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     }
 
     if !word.is_empty() && word != "--" {
-        words.push(unquote_word(&word));
+        words.push(unquote_word(&word).to_string());
     }
     let text = match text_starts_at {
         Some(start) => &line[start..],
@@ -4699,6 +4701,71 @@ local_hello() {\n\
             .unwrap_err()
             .to_string();
         assert_eq!(err, "MCP server 'ghost' not found in mcp.json.");
+    }
+
+    #[tokio::test]
+    async fn mcp_auth_takes_a_quoted_name_like_an_unquoted_one() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let stdio = mcp::McpServer {
+            transport_type: mcp::McpTransportType::Stdio,
+            command: Some("echo".to_string()),
+            args: None,
+            env: None,
+            cwd: None,
+            url: None,
+            headers: None,
+            oauth: None,
+            allowed_tools: None,
+            initialize_timeout: None,
+        };
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            mcp_servers: [
+                ("local".to_string(), stdio.clone()),
+                ("it's local".to_string(), stdio),
+            ]
+            .into_iter()
+            .collect(),
+            blocked: [
+                ("github".to_string(), secrets.clone()),
+                ("it's db".to_string(), secrets.clone()),
+            ]
+            .into(),
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        for name in ["github", "local", "ghost"] {
+            let unquoted = repl_command(&mut ctx, &format!(".mcp auth {name}"))
+                .await
+                .unwrap_err()
+                .to_string();
+            for quoted in [format!("'{name}'"), format!("\"{name}\"")] {
+                let err = repl_command(&mut ctx, &format!(".mcp auth {quoted}"))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(err, unquoted, "{quoted}");
+            }
+        }
+
+        let err = repl_command(&mut ctx, ".mcp auth \"it's db\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, ctx.mcp_missing_secrets_message("it's db", &secrets));
+        let err = repl_command(&mut ctx, ".mcp auth \"it's local\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("MCP server 'it's local' uses stdio transport;"),
+            "{err}"
+        );
+        let err = repl_command(&mut ctx, ".mcp auth \"it's gone\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "MCP server 'it's gone' not found in mcp.json.");
     }
 
     #[tokio::test]
@@ -10058,6 +10125,16 @@ local_hello() {\n\
                 "{text}"
             );
         });
+    }
+
+    #[test]
+    fn unquote_word_strips_only_a_matched_pair_of_quotes() {
+        assert_eq!(unquote_word("'my db'"), "my db");
+        assert_eq!(unquote_word("\"it's db\""), "it's db");
+        assert_eq!(unquote_word("'my db\""), "'my db\"");
+        assert_eq!(unquote_word("'"), "'");
+        assert_eq!(unquote_word("\""), "\"");
+        assert_eq!(unquote_word(""), "");
     }
 
     #[test]

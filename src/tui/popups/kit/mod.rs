@@ -2,12 +2,12 @@
 //! pane, an action list, a form, a confirmation dialog and the frame
 //! around them.
 
-mod actions;
-mod detail;
+pub(crate) mod actions;
+pub(crate) mod detail;
 mod dialog;
 mod form;
-mod frame;
-mod list;
+pub(crate) mod frame;
+pub(crate) mod list;
 
 #[cfg(test)]
 pub(crate) use actions::{Action, ActionList, ActionListView};
