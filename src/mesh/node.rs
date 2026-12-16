@@ -1869,7 +1869,7 @@ impl MeshRuntime {
         }
     }
 
-    /// Whether held path refreshes ask rnsd at all: it is known.
+    /// Whether held path refreshes ask rnsd: only once its reader is known.
     fn asks_rnsd_for_held_paths(&self) -> bool {
         #[cfg(test)]
         if let Some(source) = self.held_path_source() {
