@@ -1,6 +1,6 @@
 //! What the MCP servers pop-up lists, read from the context.
 
-use super::{RequestContext, configured_mcp_server_ids};
+use super::{RequestContext, configured_mcp_server_ids, is_configured_mcp_server};
 use crate::client::oauth::OAuthTokens;
 use crate::config::{RoleLike, paths};
 use crate::mcp::{McpServer, McpServerFeatures, McpTransportType, oauth};
@@ -26,6 +26,8 @@ pub(crate) struct McpServerRow {
     pub(crate) tool_count: Option<usize>,
     pub(crate) missing_secrets: Vec<String>,
     pub(crate) needs_sign_in: bool,
+    /// In mcp.json but not loaded by this session.
+    pub(crate) restart_needed: bool,
 }
 
 /// What a running server answered when asked to list something.
@@ -115,6 +117,43 @@ fn written_servers(no_workspace_mcp: bool) -> Map<String, Value> {
     servers
 }
 
+/// The names in mcp.json a restart would load, by the startup loader's
+/// rules: valid user entries, then valid workspace entries, read only when
+/// the user file exists and is not blank. Secrets are not checked.
+fn loadable_servers(no_workspace_mcp: bool) -> Vec<String> {
+    let Some(user) = fs::read_to_string(paths::mcp_config_file())
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    let workspace = (!no_workspace_mcp)
+        .then(paths::workspace_mcp_config_file)
+        .flatten()
+        .and_then(|path| fs::read_to_string(path).ok());
+    let mut names = Vec::new();
+    for raw in std::iter::once(user).chain(workspace) {
+        let Some(Value::Object(entries)) = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|mut root| root.get_mut("mcpServers").map(Value::take))
+        else {
+            continue;
+        };
+        for (name, entry) in entries {
+            let valid = serde_json::from_value::<McpServer>(entry).is_ok_and(|mut spec| {
+                // `validate` prints a warning for an empty `allowedTools`, which
+                // would land on the TUI's screen; it does not affect validity.
+                spec.allowed_tools = None;
+                spec.validate(&name).is_ok()
+            });
+            if valid {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 fn written_transport(entry: &Value) -> Option<McpTransportType> {
     let transport = entry.get("type")?;
     serde_json::from_value(transport.clone()).ok()
@@ -165,13 +204,17 @@ fn needs_sign_in(
 }
 
 impl RequestContext {
-    /// Every configured server, loaded or left out for missing secrets,
-    /// by name. A saved sign-in is read as it is on disk, never refreshed.
+    /// Every configured server, loaded, left out for missing secrets, or in
+    /// mcp.json but not loaded when a restart would load it, by name. A saved
+    /// sign-in is read as it is on disk, never refreshed.
     pub(crate) fn mcp_overview(&self) -> Vec<McpServerRow> {
-        let Some(mcp_config) = &self.app.mcp_config else {
-            return Vec::new();
-        };
-        let mut names = configured_mcp_server_ids(mcp_config);
+        let mcp_config = self.app.mcp_config.as_ref();
+        let no_workspace_mcp = self.app.config.no_workspace_mcp;
+        let written = written_servers(no_workspace_mcp);
+        let mut names = mcp_config
+            .map(configured_mcp_server_ids)
+            .unwrap_or_default();
+        names.extend(loadable_servers(no_workspace_mcp));
         names.sort_unstable();
         names.dedup();
         let enabled = if self.agent_accepting_mcp_additions().is_some() {
@@ -184,7 +227,6 @@ impl RequestContext {
             self.app.config.enabled_mcp_servers.clone()
         };
         let skill_mcps = self.skill_mcp_servers();
-        let written = written_servers(self.app.config.no_workspace_mcp);
         let now = Utc::now().timestamp();
         let mut rows = Vec::with_capacity(names.len());
         for name in names {
@@ -192,7 +234,9 @@ impl RequestContext {
                 || enabled.as_ref().is_some_and(|list| {
                     list.iter().any(|s| s.trim() == "all") || self.mcp_list_covers(list, &name)
                 });
-            let spec = mcp_config.mcp_servers.get(&name);
+            let restart_needed =
+                !mcp_config.is_some_and(|config| is_configured_mcp_server(config, &name));
+            let spec = mcp_config.and_then(|config| config.mcp_servers.get(&name));
             let entry = written.get(&name);
             let transport = spec
                 .map(|spec| spec.transport_type.clone())
@@ -219,8 +263,11 @@ impl RequestContext {
                 target,
                 running,
                 tool_count: None,
-                missing_secrets: mcp_config.blocked.get(&name).cloned().unwrap_or_default(),
+                missing_secrets: mcp_config
+                    .and_then(|config| config.blocked.get(&name).cloned())
+                    .unwrap_or_default(),
                 needs_sign_in,
+                restart_needed,
                 name,
             });
         }
@@ -354,7 +401,7 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{AppState, WORKSPACE_COYOTE_DIR_NAME, WorkingMode};
     use crate::mcp::{McpOAuthConfig, McpServersConfig};
     use crate::testing::TestConfigDirGuard;
     use indexmap::IndexMap;
@@ -493,11 +540,118 @@ mod tests {
 
         let rows = ctx.mcp_overview();
 
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "sqlite");
+        assert!(!rows[0].restart_needed);
         assert_eq!(rows[0].transport, Some("stdio"));
         assert_eq!(
             rows[0].target.as_deref(),
             Some("mcp-sqlite --db {{SQLITE_DB_PATH}}")
         );
+    }
+
+    #[test]
+    #[serial]
+    fn a_server_written_after_startup_is_listed_as_needing_a_restart() {
+        let guard = TestConfigDirGuard::new("mcp-overview-written");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"alpha":{"type":"stdio","command":"echo"},"beta":{"type":"http","url":"https://beta.example.com"}}}"#,
+        )
+        .unwrap();
+        let mut alpha = server(McpTransportType::Stdio);
+        alpha.url = None;
+        alpha.command = Some("echo".to_string());
+        let loaded = AppState {
+            mcp_config: Some(McpServersConfig {
+                mcp_servers: IndexMap::from([("alpha".to_string(), alpha)]),
+                ..McpServersConfig::default()
+            }),
+            ..AppState::test_default()
+        };
+        let ctx = RequestContext::new(Arc::new(loaded), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(rows.len(), 2);
+        assert!(!rows[0].restart_needed);
+        assert_eq!(rows[1].name, "beta");
+        assert!(rows[1].restart_needed);
+        assert!(!rows[1].running);
+        assert_eq!(rows[1].transport, Some("http"));
+        assert_eq!(rows[1].target.as_deref(), Some("https://beta.example.com"));
+    }
+
+    #[test]
+    #[serial]
+    fn with_no_servers_loaded_the_written_ones_need_a_restart() {
+        let guard = TestConfigDirGuard::new("mcp-overview-none-loaded");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"alpha":{"type":"stdio","command":"echo","args":["hi"]}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].restart_needed);
+        assert_eq!(rows[0].target.as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    #[serial]
+    fn an_entry_a_restart_would_reject_is_not_listed() {
+        let guard = TestConfigDirGuard::new("mcp-overview-invalid");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"nocmd":{"type":"stdio"},"untyped":{"command":"echo"},"ok":{"type":"stdio","command":"echo","allowedTools":[]}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        let names: Vec<String> = ctx.mcp_overview().into_iter().map(|row| row.name).collect();
+
+        assert_eq!(names, ["ok"]);
+    }
+
+    #[test]
+    #[serial]
+    fn a_workspace_entry_without_a_user_mcp_json_is_not_listed() {
+        let guard = TestConfigDirGuard::new("mcp-overview-ws-only");
+        fs::write(
+            guard
+                .workspace_root()
+                .join(WORKSPACE_COYOTE_DIR_NAME)
+                .join("mcp.json"),
+            r#"{"mcpServers":{"ws":{"type":"stdio","command":"echo"}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        assert!(ctx.mcp_overview().is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn a_workspace_entry_beside_a_user_mcp_json_needs_a_restart() {
+        let guard = TestConfigDirGuard::new("mcp-overview-ws-and-user");
+        fs::write(guard.path.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(
+            guard
+                .workspace_root()
+                .join(WORKSPACE_COYOTE_DIR_NAME)
+                .join("mcp.json"),
+            r#"{"mcpServers":{"ws":{"type":"stdio","command":"echo"}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "ws");
+        assert!(rows[0].restart_needed);
     }
 }

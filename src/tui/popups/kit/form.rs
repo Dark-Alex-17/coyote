@@ -73,7 +73,6 @@ impl Item {
 
 /// A mark at the right of a list item, such as whether the secret it
 /// names is in the vault.
-#[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
 pub(crate) enum Tag {
     Ok(String),
     Warn(String),
@@ -126,12 +125,10 @@ impl Field {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn section(title: &str) -> Self {
         Self::new(title, Kind::Section)
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn note(text: &str) -> Self {
         Self::new(text, Kind::Note)
     }
@@ -153,20 +150,18 @@ impl Field {
     /// A choice of `options`, starting on the one at `chosen`, or on the
     /// last when `chosen` is past it. With no options it shows and gives
     /// an empty value.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn select(label: &str, options: &[&str], chosen: usize) -> Self {
         let chosen = chosen.min(options.len().saturating_sub(1));
         let options = options.iter().map(|option| option.to_string()).collect();
         Self::new(label, Kind::Select { options, chosen })
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
+    #[allow(dead_code)] // `TASK-1154` drops this once a pop-up uses it
     pub(crate) fn toggle(label: &str, on: bool) -> Self {
         Self::new(label, Kind::Toggle(on))
     }
 
     /// Repeatable items, followed by a row that adds one.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn list(label: &str, items: &[&str]) -> Self {
         Self::new(
             label,
@@ -186,20 +181,17 @@ impl Field {
     }
 
     /// Shown faded while the field is empty.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn placeholder(mut self, text: &str) -> Self {
         self.placeholder = Some(text.to_string());
         self
     }
 
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn help(mut self, text: &str) -> Self {
         self.help = Some(text.to_string());
         self
     }
 
     /// Marks a list's item at `item`.
-    #[allow(dead_code)] // `TASK-1145` uses it first, from the MCP add form
     pub(crate) fn tag(mut self, item: usize, tag: Tag) -> Self {
         if let Kind::List(items) = &mut self.kind
             && let Some(item) = items.get_mut(item)
@@ -299,6 +291,34 @@ impl FormState {
         {
             field.error = error;
         }
+    }
+
+    /// Marks each item of the list labelled `label` with what `tag` makes
+    /// of its text, so the marks follow an edit without a rebuild.
+    pub(crate) fn set_tags(&mut self, label: &str, tag: impl Fn(&str) -> Option<Tag>) {
+        let Some(Kind::List(items)) = self
+            .fields
+            .iter_mut()
+            .find(|field| field.label == label)
+            .map(|field| &mut field.kind)
+        else {
+            return;
+        };
+        for item in items {
+            item.tag = tag(&item.input.lines().join("\n"));
+        }
+    }
+
+    /// Replaces the notes that end the form with `notes`.
+    pub(crate) fn set_notes(&mut self, notes: &[String]) {
+        let kept = self
+            .fields
+            .iter()
+            .rposition(|field| !matches!(field.kind, Kind::Note))
+            .map_or(0, |at| at + 1);
+        self.fields.truncate(kept);
+        self.fields
+            .extend(notes.iter().map(|note| Field::note(note)));
     }
 
     /// Applies a key; `false` when the form has no use for it, as with
@@ -1295,6 +1315,34 @@ mod tests {
         );
         assert_eq!(focused(&state), ("Arguments", 1));
         assert!(!state.handle(key(KeyCode::Delete)));
+    }
+
+    #[test]
+    fn set_tags_marks_items_from_their_text() {
+        let mut state = FormState::new(vec![Field::list("Arguments", &["--db", "{{A}}"])]);
+        state.set_tags("Arguments", |text| {
+            text.contains("{{")
+                .then(|| Tag::Warn("missing".to_string()))
+        });
+        let Kind::List(items) = &state.fields[0].kind else {
+            panic!("not a list");
+        };
+        assert!(items[0].tag.is_none());
+        assert!(matches!(&items[1].tag, Some(Tag::Warn(text)) if text == "missing"));
+    }
+
+    #[test]
+    fn set_notes_replaces_the_notes_that_end_the_form() {
+        let mut state = FormState::new(vec![
+            Field::note("Above"),
+            Field::text("Name", ""),
+            Field::note("Old one"),
+            Field::note("Old two"),
+        ]);
+        state.set_notes(&["New".to_string()]);
+        let labels: Vec<&str> = state.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["Above", "Name", "New"]);
+        assert_eq!(focused(&state), ("Name", 0));
     }
 
     /// With the last input focused the window reaches the end, so the

@@ -1,7 +1,10 @@
 use crate::cli::{Cli, McpAddLine, McpScopeArg, McpTransportArg};
 use crate::config::{ensure_parent_exists, paths};
+use crate::events::Origin;
 use crate::mcp::{JsonField, McpOAuthConfig, McpServer, McpServersConfig, McpTransportType};
-use crate::prompt::{InquirePrompter, Prompter, require_human};
+use crate::prompt::{
+    InquirePrompter, PromptAction, PromptAnswer, PromptRequest, Prompter, ask, require_human,
+};
 use crate::vault::{SECRET_RE, Vault};
 use anyhow::{Context, Result, anyhow, bail};
 use indexmap::{IndexMap, IndexSet};
@@ -27,39 +30,43 @@ impl From<McpTransportArg> for McpTransportType {
 pub(crate) enum McpAddSource {
     Cli,
     Repl,
+    /// The MCP add form, whose job prints nothing: its result text is its
+    /// only report.
+    Popup,
 }
 
 impl McpAddSource {
     fn force_flag(self) -> &'static str {
         match self {
             McpAddSource::Cli => "--mcp-force",
-            McpAddSource::Repl => "--force",
+            McpAddSource::Repl | McpAddSource::Popup => "--force",
         }
     }
 
     fn stdio_example(self) -> &'static str {
         match self {
             McpAddSource::Cli => "--mcp-add NAME -- npx some-server --flag",
-            McpAddSource::Repl => ".mcp add NAME -- npx some-server --flag",
+            McpAddSource::Repl | McpAddSource::Popup => ".mcp add NAME -- npx some-server --flag",
         }
     }
 
     fn add_secret_hint(self, name: &str) -> String {
         match self {
             McpAddSource::Cli => format!("coyote --add-secret {name}"),
-            McpAddSource::Repl => format!(".vault add {name}"),
+            McpAddSource::Repl | McpAddSource::Popup => format!(".vault add {name}"),
         }
     }
 
-    /// The REPL may be asking through the full-screen UI, where a stderr line
-    /// printed before the question is lost, so its question carries the fact
-    /// the CLI prints separately.
-    fn missing_secret_question(self, name: &str) -> String {
-        match self {
-            McpAddSource::Cli => format!("Add '{name}' to the vault now?"),
-            McpAddSource::Repl => format!("Vault secret '{name}' is not stored yet. Add it now?"),
-        }
+    fn reports_added_secrets(self) -> bool {
+        matches!(self, McpAddSource::Cli | McpAddSource::Repl)
     }
+}
+
+/// The question carries the fact itself: a line printed before it would be
+/// lost under the full-screen UI, and from a pop-up it would land in a
+/// running turn's output.
+fn missing_secret_question(name: &str) -> String {
+    format!("Vault secret '{name}' is not stored yet. Add it to the vault now?")
 }
 
 /// One MCP server to add, as given on the command line or in the REPL.
@@ -610,10 +617,7 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
     }
     refuse_missing_secrets_without_a_terminal(prompter, spec.source, &spec.name, &missing)?;
     for name in missing {
-        if spec.source == McpAddSource::Cli {
-            eprintln!("Value references vault secret {{{{ {name} }}}} which is not stored yet.");
-        }
-        let ok = crate::prompt::confirm(prompter, spec.source.missing_secret_question(name), true)?;
+        let ok = crate::prompt::confirm(prompter, missing_secret_question(name), true)?;
         if !ok {
             bail!(
                 "Vault secret '{name}' is required by the config; aborting. \
@@ -621,10 +625,32 @@ fn provision_secrets(spec: &McpAddSpec, vault: &Vault, prompter: &dyn Prompter) 
                 spec.source.add_secret_hint(name)
             );
         }
-        vault.add_secret(name, prompter)?;
+        require_human(prompter, format_args!("add secret '{name}'"), ".")?;
+        let value = ask_secret_value(prompter)?;
+        vault.set_secret_value(name, &value)?;
+        if spec.source.reports_added_secrets() {
+            println!("✓ Secret '{name}' added to the vault."); // debris-exempt: keeps the CLI output identical
+        }
     }
 
     Ok(())
+}
+
+/// The secret's value, masked, re-asked until it is non-empty.
+fn ask_secret_value(prompter: &dyn Prompter) -> Result<String> {
+    let label = "Enter the secret value:";
+    let mut question = label.to_string();
+    loop {
+        let req = PromptRequest::new(PromptAction::Password, &question, Origin::detached());
+        let value = ask(prompter, req)
+            .and_then(PromptAnswer::into_text)
+            .with_context(|| "unable to read secret from input")?;
+        if value.is_empty() {
+            question = crate::prompt::reask("A response is required.", label);
+            continue;
+        }
+        return Ok(value);
+    }
 }
 
 /// Each missing secret is asked for and then entered on the terminal, so
@@ -742,7 +768,7 @@ mod tests {
     use super::*;
     use crate::config::conflict::prompt_script;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
-    use crate::testing::TestConfigDirGuard;
+    use crate::testing::{TempLocalVault, TestConfigDirGuard};
     use clap::Parser;
     use serial_test::serial;
 
@@ -790,14 +816,63 @@ mod tests {
     }
 
     #[test]
-    fn missing_secret_question_states_the_fact_only_for_a_repl_add() {
+    fn missing_secret_question_states_the_fact() {
         assert_eq!(
-            McpAddSource::Cli.missing_secret_question("GH_TOKEN"),
-            "Add 'GH_TOKEN' to the vault now?"
+            missing_secret_question("GH_TOKEN"),
+            "Vault secret 'GH_TOKEN' is not stored yet. Add it to the vault now?"
+        );
+    }
+
+    #[test]
+    fn only_a_cli_or_repl_add_reports_the_secrets_it_adds() {
+        assert!(McpAddSource::Cli.reports_added_secrets());
+        assert!(McpAddSource::Repl.reports_added_secrets());
+        assert!(!McpAddSource::Popup.reports_added_secrets());
+    }
+
+    /// A pop-up add asks for a missing secret through its prompter, and
+    /// stores the answer before writing the server.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_popup_add_stores_the_missing_secret_it_asks_for() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let dir = TestConfigDirGuard::new("mcp-add-popup-secret");
+        let store = TempLocalVault::new("mcp-add-popup-secret");
+        let mut spec = repl_spec(
+            &[
+                "docs",
+                "--url",
+                "https://mcp.example.test/docs",
+                "--header",
+                "Authorization: Bearer {{DOCS_TOKEN}}",
+            ],
+            &[],
+        );
+        spec.source = McpAddSource::Popup;
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Confirmed(true),
+            PromptAnswer::Text("tok-123".to_string()),
+        ]);
+
+        let outcome = add_server(&spec, &store.vault, &prompter).unwrap();
+
+        assert_eq!(outcome, AddOutcome::Added(dir.path.join("mcp.json")));
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(
+            questions,
+            [
+                "Vault secret 'DOCS_TOKEN' is not stored yet. Add it to the vault now?",
+                "Enter the secret value:",
+            ]
         );
         assert_eq!(
-            McpAddSource::Repl.missing_secret_question("GH_TOKEN"),
-            "Vault secret 'GH_TOKEN' is not stored yet. Add it now?"
+            store.vault.get_secret("DOCS_TOKEN", false).unwrap(),
+            "tok-123"
         );
     }
 
