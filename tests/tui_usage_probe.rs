@@ -4405,6 +4405,328 @@ mod mcp_add_form {
     }
 }
 
+mod mcp_add_form_probe_delta {
+    //! The MCP add form beyond its first save: a secret already in the
+    //! vault is marked as in the vault, a name that exists asks before it
+    //! overwrites, an empty form is refused field by field, Esc keeps the
+    //! file as it was, the form fits an 80x24 terminal, and a save works
+    //! while a reply is still streaming.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const ADD_FORM: &str = "AddanMCPserver";
+    const TAB: &[u8] = b"\t";
+    const CTRL_S: &[u8] = b"\x13";
+    const ALT_O: &[u8] = b"\x1bo";
+    const ALPHA: &str = "{\"mcpServers\": {\"alpha-srv\": {\"type\": \"stdio\", \"command\": \"echo\", \"args\": [\"hi\"]}}}\n";
+
+    fn start(dir: &std::path::Path, rows: u16, cols: u16) -> Pty {
+        secure_vault_password_file(dir);
+        fs::write(dir.join("mcp.json"), ALPHA).unwrap();
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(rows, cols).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn boot(scenario: &str, rows: u16, cols: u16) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let pty = start(&dir, rows, cols);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_form(pty: &mut Pty, rows: u16, cols: u16) -> String {
+        key(pty, ALT_O);
+        key(pty, b"m");
+        let _ = frame(pty, rows, cols, |f| f.contains("alpha-srv"));
+        key(pty, b"n");
+        let form = frame(pty, rows, cols, |f| f.contains(ADD_FORM));
+        assert!(
+            form.contains(ADD_FORM),
+            "`n` did not open the add form:\n{form}"
+        );
+        form
+    }
+
+    fn typed(pty: &mut Pty, text: &str) {
+        pty.send(text.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+    }
+
+    fn tabs(pty: &mut Pty, n: usize) {
+        for _ in 0..n {
+            key(pty, TAB);
+        }
+    }
+
+    /// Name, then Command (three Tabs on), then optional env entries
+    /// (three Tabs on from Command).
+    fn fill_stdio(pty: &mut Pty, name: &str, command: &str, env: &[&str]) {
+        typed(pty, name);
+        tabs(pty, 3);
+        typed(pty, command);
+        if !env.is_empty() {
+            tabs(pty, 3);
+            for entry in env {
+                typed(pty, entry);
+                key(pty, TAB);
+            }
+        }
+    }
+
+    fn mcp_json(guard: &TempDirGuard) -> String {
+        fs::read_to_string(guard.0.join("mcp.json")).unwrap()
+    }
+
+    /// After a save stores `{{PROBE_HAVE}}`, the next add marks the same
+    /// reference as in the vault, not missing.
+    #[test]
+    fn a_stored_secret_reference_is_marked_in_the_vault() {
+        let (mut pty, _guard) = boot("probe-mcp-add-invault", 36, 120);
+        let _ = open_form(&mut pty, 36, 120);
+        fill_stdio(&mut pty, "probe-one", "echo", &["TOKEN={{PROBE_HAVE}}"]);
+        key(&mut pty, CTRL_S);
+        let _ = frame(&mut pty, 36, 120, |f| {
+            f.contains("'PROBE_HAVE'") && f.contains("Yes")
+        });
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("secretvalue"));
+        typed(&mut pty, "probe-have-value");
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("Enterok"));
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && !f.contains("Enterok")
+        });
+
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(ADD_FORM));
+        fill_stdio(&mut pty, "probe-two", "echo", &["TOKEN={{PROBE_HAVE}}"]);
+        let form = frame(&mut pty, 36, 120, |f| f.contains("invault"));
+        assert!(
+            form.contains("✓invault") && !form.contains("notinvault"),
+            "a reference to the stored 'PROBE_HAVE' is not marked as in the vault:\n{form}"
+        );
+        assert!(
+            !pty.transcript().contains("✓ Secret 'PROBE_HAVE'"),
+            "the add printed the command-line secret line outside the pop-up"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Declining the missing-secret question writes nothing, keeps the
+    /// pop-up open, and a later save of the same form asks again.
+    #[test]
+    fn declining_a_missing_secret_writes_nothing() {
+        let (mut pty, guard) = boot("probe-mcp-add-decline", 36, 120);
+        let _ = open_form(&mut pty, 36, 120);
+        fill_stdio(&mut pty, "probe-dec", "echo", &["TOKEN={{PROBE_DECLINE}}"]);
+        key(&mut pty, CTRL_S);
+        let asked = frame(&mut pty, 36, 120, |f| {
+            f.contains("'PROBE_DECLINE'") && f.contains("Yes")
+        });
+        assert!(asked.contains(ADD_FORM), "not asked in the form:\n{asked}");
+        // Move to No and answer.
+        key(&mut pty, b"\x1b[B");
+        key(&mut pty, b"\r");
+        let after = frame(&mut pty, 36, 120, |f| {
+            f.contains("'PROBE_DECLINE'") && !f.contains("Yes")
+        });
+        assert!(
+            !after.contains("Serveradded") && !after.contains("Enterok"),
+            "declining the secret still reported the server as added:\n{after}"
+        );
+        assert!(
+            after.contains(ADD_FORM) || after.contains(MCP_POPUP),
+            "declining the secret left the pop-up:\n{after}"
+        );
+        assert_eq!(
+            mcp_json(&guard),
+            ALPHA,
+            "declining the secret wrote mcp.json"
+        );
+        // The form is still there with its values: a second save asks again.
+        key(&mut pty, CTRL_S);
+        let again = frame(&mut pty, 36, 120, |f| {
+            f.contains("'PROBE_DECLINE'") && f.contains("Yes")
+        });
+        assert!(
+            again.contains("'PROBE_DECLINE'") && again.contains("Yes"),
+            "a second save did not ask for the secret again:\n{again}"
+        );
+        assert!(
+            !pty.transcript().contains("Value references vault secret"),
+            "the add printed the vault notice outside the pop-up"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_declining_save(&mut pty);
+    }
+
+    /// Saving under a name mcp.json already holds asks inside the pop-up;
+    /// the default answer keeps the existing server unchanged.
+    #[test]
+    fn a_clashing_name_asks_before_it_overwrites() {
+        let (mut pty, guard) = boot("probe-mcp-add-clash", 36, 120);
+        let _ = open_form(&mut pty, 36, 120);
+        fill_stdio(&mut pty, "alpha-srv", "cat", &[]);
+        key(&mut pty, CTRL_S);
+        let asked = frame(&mut pty, 36, 120, |f| f.contains("alreadyexists"));
+        assert!(
+            asked.contains("'alpha-srv'alreadyexists") && asked.contains("Overwrite?"),
+            "saving an existing name did not ask inside the pop-up:\n{asked}"
+        );
+        assert_eq!(
+            mcp_json(&guard),
+            ALPHA,
+            "mcp.json changed before the answer"
+        );
+        // The default answer is no.
+        key(&mut pty, b"\r");
+        let after = frame(&mut pty, 36, 120, |f| !f.contains("Overwrite?"));
+        assert!(
+            !after.contains("Serveradded"),
+            "declining the overwrite still reported the server as added:\n{after}"
+        );
+        assert_eq!(
+            mcp_json(&guard),
+            ALPHA,
+            "declining the overwrite wrote mcp.json"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_declining_save(&mut pty);
+    }
+
+    /// Ctrl+S on an empty form refuses it under Name; a name without a
+    /// command is refused under Command. Nothing is written.
+    #[test]
+    fn empty_required_fields_are_refused_under_their_own_field() {
+        let (mut pty, guard) = boot("probe-mcp-add-empty", 36, 120);
+        let _ = open_form(&mut pty, 36, 120);
+        key(&mut pty, CTRL_S);
+        let refused = frame(&mut pty, 36, 120, |f| f.contains('✗'));
+        let name = refused.find("Name*").expect("no Name row");
+        let transport = refused.find("Transport").expect("no Transport row");
+        assert!(
+            refused[name..transport].contains('✗'),
+            "an empty name is not refused under Name:\n{refused}"
+        );
+        typed(&mut pty, "probe-nocmd");
+        key(&mut pty, CTRL_S);
+        let refused = frame(&mut pty, 36, 120, |f| {
+            f.find("Command*").is_some_and(|at| f[at..].contains('✗'))
+        });
+        let command = refused.find("Command*").expect("no Command row");
+        assert!(
+            refused[command..].contains('✗') && !refused[..command].contains('✗'),
+            "a missing command is not refused under Command alone:\n{refused}"
+        );
+        assert_eq!(mcp_json(&guard), ALPHA, "a refused save wrote mcp.json");
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Esc on a filled form goes back to the MCP list and writes nothing.
+    #[test]
+    fn esc_on_a_filled_form_writes_nothing_and_returns_to_the_list() {
+        let (mut pty, guard) = boot("probe-mcp-add-esc", 36, 120);
+        let _ = open_form(&mut pty, 36, 120);
+        fill_stdio(&mut pty, "probe-esc", "echo", &["A=b"]);
+        key(&mut pty, ESC);
+        let list = frame(&mut pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && !f.contains(ADD_FORM)
+        });
+        assert!(
+            list.contains(MCP_POPUP) && !list.contains(ADD_FORM) && !list.contains("probe-esc"),
+            "Esc did not return to the MCP list without the server:\n{list}"
+        );
+        assert_eq!(mcp_json(&guard), ALPHA, "Esc wrote mcp.json");
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// At 80x24 the form opens with its whole hint row and still saves.
+    #[test]
+    fn the_form_fits_and_saves_at_80x24() {
+        let (mut pty, guard) = boot("probe-mcp-add-80", 24, 80);
+        let form = open_form(&mut pty, 24, 80);
+        assert!(
+            form.contains("Ctrl+Ssave") && form.contains("Esccancel"),
+            "the 80x24 form hint row is cut:\n{form}"
+        );
+        fill_stdio(&mut pty, "probe-narrow", "echo", &[]);
+        key(&mut pty, CTRL_S);
+        let done = frame(&mut pty, 24, 80, |f| f.contains("Enterok"));
+        assert!(
+            done.contains("'probe-narrow'") && done.contains("Restartcoyote"),
+            "the 80x24 save shows no result:\n{done}"
+        );
+        assert!(mcp_json(&guard).contains("probe-narrow"));
+        key(&mut pty, b"\r");
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// The add only edits mcp.json, so it saves while a reply streams.
+    #[test]
+    fn a_save_mid_turn_writes_the_server() {
+        use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+        let dir = fresh_config_dir("probe-mcp-add-midturn");
+        let guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![
+            Reply::Streamed(vec![
+                Chunk::Text("part one ma9 ".to_string()),
+                Chunk::WaitFor(release.clone()),
+                Chunk::Text("reply done ma9".to_string()),
+            ]),
+            Reply::Text("spare ma9".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        let mut pty = start(&dir, 36, 120);
+        let turn_at = pty.raw().len();
+        pty.send(b"hello ma9\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "partonema9", turn_at, "the held stream");
+        let _ = open_form(&mut pty, 36, 120);
+        fill_stdio(&mut pty, "probe-mid", "echo", &[]);
+        key(&mut pty, CTRL_S);
+        let done = frame(&mut pty, 36, 120, |f| {
+            f.contains("Enterok") || f.contains("Waitfor")
+        });
+        assert!(
+            done.contains("'probe-mid'") && done.contains("Restartcoyote"),
+            "a save mid-turn did not add the server:\n{done}"
+        );
+        assert!(
+            mcp_json(&guard).contains("probe-mid"),
+            "mcp.json lacks probe-mid"
+        );
+        key(&mut pty, b"\r");
+        key(&mut pty, ESC);
+        fs::write(&release, b"").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("replydonema9"));
+        quit_declining_save(&mut pty);
+    }
+}
+
 mod mcp_popup_probe_delta {
     //! The MCP servers pop-up with quoted names, the filter and a narrow
     //! terminal: a `c` line for a name with a space and a quote reaches
