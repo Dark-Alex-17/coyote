@@ -301,6 +301,14 @@ impl Model {
         }
     }
 
+    /// Whether a request may forbid tool calls for one response (tool_choice
+    /// none) while tools stay declared. Bedrock Converse has no such choice, and
+    /// `no_tool_choice_none` opts a model out; either way a message typed
+    /// mid-turn is answered through reminders instead.
+    pub fn accepts_tool_choice_none(&self) -> bool {
+        !self.data.no_tool_choice_none && self.provider() != "bedrock"
+    }
+
     pub fn system_prompt_prefix(&self) -> Option<&str> {
         self.data.system_prompt_prefix.as_deref()
     }
@@ -448,6 +456,8 @@ pub struct ModelData {
     pub(crate) no_system_message: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) no_user_after_tool: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) no_tool_choice_none: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) system_prompt_prefix: Option<String>,
 
@@ -518,6 +528,8 @@ pub fn tool_result_tokens(result: &ToolResult) -> usize {
         user_messages: vec![],
         user_images: vec![],
         user_message_images: vec![],
+        forced_reply: result.forced_reply.clone(),
+        unanswered_user_messages: vec![],
     };
     let text_tokens = serde_json::to_string(&without_attachments)
         .map(|v| estimate_token_length(&v))
@@ -532,7 +544,9 @@ pub fn tool_result_tokens(result: &ToolResult) -> usize {
 /// refuses user content after tool results.
 pub fn log_dropped_user_turn(model: &Model, tool_results: &[ToolResult]) {
     let images: usize = tool_results.iter().map(|r| r.attachments.len()).sum();
-    let user_text = tool_results.iter().any(|r| !r.user_messages.is_empty());
+    let user_text = tool_results
+        .iter()
+        .any(|r| !r.user_messages.is_empty() || !r.unanswered_user_messages.is_empty());
     if images > 0 || user_text {
         debug!(
             "dropping trailing user message for '{}': {images} image(s), user text: {user_text}",
@@ -812,6 +826,26 @@ reasoning_levels: [none, low, medium, high]
     fn model_data_reads_no_user_after_tool() {
         let data: ModelData = serde_yaml::from_str("name: x\nno_user_after_tool: true\n").unwrap();
         assert!(data.no_user_after_tool);
+    }
+
+    #[test]
+    fn model_data_reads_no_tool_choice_none() {
+        let data: ModelData = serde_yaml::from_str("name: x\nno_tool_choice_none: true\n").unwrap();
+        assert!(data.no_tool_choice_none);
+    }
+
+    #[test]
+    fn tool_choice_none_is_refused_on_bedrock_and_by_opted_out_models() {
+        assert!(Model::new("openai", "gpt-4o").accepts_tool_choice_none());
+        assert!(Model::new("claude", "claude-sonnet-4-5").accepts_tool_choice_none());
+        assert!(
+            !Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0")
+                .accepts_tool_choice_none()
+        );
+
+        let mut opted_out = Model::new("openai", "gpt-4o");
+        opted_out.data.no_tool_choice_none = true;
+        assert!(!opted_out.accepts_tool_choice_none());
     }
 
     #[test]

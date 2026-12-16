@@ -1129,6 +1129,123 @@ mod queue_vi_and_headless {
         );
     }
 
+    /// The start of the prompt coyote sends after a forced reply; it lives
+    /// only in requests.
+    const RESUME_MARK: &str = "Automatic message from coyote, not from the user";
+
+    /// A line sent during a tool round makes the next request forbid tool
+    /// calls; its text reply is shown as assistant text, and the request
+    /// after it allows tools again and ends with the resume prompt. The
+    /// saved session keeps the reply and never the resume prompt, and a
+    /// resumed session shows the reply.
+    fn a_line_sent_mid_turn_gets_a_visible_reply(
+        scenario: &str,
+        write_config: WriteConfig,
+        tool_choice_none: serde_json::Value,
+    ) {
+        let dir = fresh_config_dir(scenario);
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("noted, still on it f7r".to_string()),
+            Reply::Text("all done f7r".to_string()),
+        ]);
+        write_config(&dir, &fake);
+        replace_in_config(&dir, "save_session: false", "save_session: true");
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("forced-f7r", PTY_DEADLINE).unwrap();
+
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work f7r\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
+        );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going f7r\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done f7r", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+        repainted_frame_showing(&mut pty, "noted, still on it f7r", "the forced reply");
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 3, "{}", bodies.join("\n---\n"));
+        let forced: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            bodies[1].contains("how is it going f7r"),
+            "the line did not ride the tool round:\n{}",
+            bodies[1]
+        );
+        assert_eq!(forced["tool_choice"], tool_choice_none, "{}", bodies[1]);
+        assert!(
+            forced["tools"].is_array(),
+            "the tools were not declared:\n{}",
+            bodies[1]
+        );
+        assert!(
+            !forced["messages"].to_string().contains("cache_control"),
+            "the forced request marked a message for caching:\n{}",
+            bodies[1]
+        );
+        let resumed: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        assert!(resumed.get("tool_choice").is_none(), "{}", bodies[2]);
+        let sent = messages(&bodies[2]);
+        let (role, text, _, _) = sent.last().unwrap();
+        assert!(
+            role == "user" && text.contains(RESUME_MARK),
+            "the request after the reply does not end with the resume prompt:\n{}",
+            bodies[2]
+        );
+        assert!(
+            bodies[2].contains("noted, still on it f7r"),
+            "the reply was not sent back:\n{}",
+            bodies[2]
+        );
+        quit_and_check(&mut pty);
+        let stored: Vec<PathBuf> = files_containing(&dir, RESUME_MARK)
+            .into_iter()
+            .filter(|path| path.extension().is_none_or(|ext| ext != "log"))
+            .collect();
+        assert_eq!(
+            stored,
+            Vec::<PathBuf>::new(),
+            "the resume prompt was stored"
+        );
+
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("previous conversation", PTY_DEADLINE)
+            .expect("the resumed history never showed its divider");
+        let frame = repainted_frame_showing(&mut pty, "all done f7r", "the resumed history");
+        assert!(
+            squeezed(&frame).contains(&squeezed("noted, still on it f7r")),
+            "the resumed history does not show the forced reply:\n{frame}"
+        );
+        assert!(!frame.contains("Automatic message"), "{frame}");
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    fn a_line_sent_mid_turn_gets_a_visible_reply_claude() {
+        a_line_sent_mid_turn_gets_a_visible_reply(
+            "forced-reply-claude",
+            write_fake_claude_config,
+            serde_json::json!({"type": "none"}),
+        );
+    }
+
+    #[test]
+    fn a_line_sent_mid_turn_gets_a_visible_reply_openai() {
+        a_line_sent_mid_turn_gets_a_visible_reply(
+            "forced-reply-openai",
+            write_fake_llm_config,
+            serde_json::json!("none"),
+        );
+    }
+
     /// A root agent that may spawn agents on the `fake` client, and the
     /// `kid` it spawns on the `kidfake` client. Only `fake` follows
     /// `write_config`: under `write_fake_claude_config` the boss speaks the
@@ -2609,6 +2726,7 @@ mod editor_status_history_reset_and_bare_agent {
             Reply::Text("reply-two-w4q".to_string()),
             Reply::Text("reply-three-w4q".to_string()),
             sleep_call(&tool),
+            Reply::Text("noted-held-w4q".to_string()),
             Reply::Text("done-w4q".to_string()),
         ]);
         write_fake_llm_config(&dir, &fake);
@@ -2682,9 +2800,11 @@ mod editor_status_history_reset_and_bare_agent {
         wait_for_squeezed_after(&mut pty, "done-w4q", turn_at, "the turn's final reply");
         pty.read_for(Duration::from_millis(1200));
         let bodies = fake.bodies();
-        if bodies.len() != 5 {
+        // The fifth request is the text-only one that answers the held
+        // draft; the sixth resumes the turn.
+        if bodies.len() != 6 {
             misses.push(format!(
-                "expected five requests, got {}:\n{}",
+                "expected six requests, got {}:\n{}",
                 bodies.len(),
                 bodies.join("\n---\n")
             ));

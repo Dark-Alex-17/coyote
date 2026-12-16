@@ -3,6 +3,7 @@ use super::Model;
 use crate::{
     function::ToolResult,
     multiline_text,
+    supervisor::notification::FORCED_REPLY_RESUME_TEXT,
     utils::{dimmed_text, image_marker},
 };
 
@@ -405,6 +406,82 @@ pub fn patch_messages(messages: &mut Vec<Message>, model: &Model) {
     }
 }
 
+/// Puts each forced reply (`ToolResult::forced_reply`) after its round as
+/// an assistant text, followed by a transient user turn telling the model
+/// to resume: the split ToolCalls keep their role; `round_starts` are
+/// rebased; only the first piece keeps `text`. Request-only: never stored.
+pub fn expand_forced_replies(messages: &mut Vec<Message>) {
+    let has_reply = |tool_calls: &MessageContentToolCalls| {
+        tool_calls
+            .tool_results
+            .iter()
+            .any(|r| r.forced_reply.is_some())
+    };
+    if !messages.iter().any(|message| {
+        matches!(&message.content, MessageContent::ToolCalls(tool_calls) if has_reply(tool_calls))
+    }) {
+        return;
+    }
+    let mut expanded = Vec::with_capacity(messages.len() + 3);
+    for message in messages.drain(..) {
+        let (role, tool_calls) = match message {
+            Message {
+                role,
+                content: MessageContent::ToolCalls(tool_calls),
+            } if has_reply(&tool_calls) => (role, tool_calls),
+            other => {
+                expanded.push(other);
+                continue;
+            }
+        };
+        let MessageContentToolCalls {
+            tool_results,
+            text,
+            sequence,
+            round_starts,
+        } = tool_calls;
+        let mut text = Some(text);
+        let mut start = 0;
+        let mut results = vec![];
+        let mut piece = |results: Vec<ToolResult>, start: usize| {
+            let end = start + results.len();
+            let first = text.is_some();
+            MessageContentToolCalls {
+                tool_results: results,
+                text: text.take().unwrap_or_default(),
+                sequence: if first { sequence } else { true },
+                round_starts: round_starts
+                    .iter()
+                    .filter(|&&round| start < round && round < end)
+                    .map(|round| round - start)
+                    .collect(),
+            }
+        };
+        for (i, mut result) in tool_results.into_iter().enumerate() {
+            let reply = result.forced_reply.take();
+            results.push(result);
+            if let Some(reply) = reply {
+                let tool_calls = piece(std::mem::take(&mut results), start);
+                expanded.push(Message::new(role, MessageContent::ToolCalls(tool_calls)));
+                expanded.push(Message::new(
+                    MessageRole::Assistant,
+                    MessageContent::Text(reply),
+                ));
+                expanded.push(Message::new(
+                    MessageRole::User,
+                    MessageContent::Text(FORCED_REPLY_RESUME_TEXT.into()),
+                ));
+                start = i + 1;
+            }
+        }
+        if !results.is_empty() {
+            let tool_calls = piece(results, start);
+            expanded.push(Message::new(role, MessageContent::ToolCalls(tool_calls)));
+        }
+    }
+    *messages = expanded;
+}
+
 pub fn extract_system_message(messages: &mut Vec<Message>) -> Option<String> {
     if messages.is_empty() {
         return None;
@@ -456,6 +533,27 @@ pub(crate) fn plain_data(stream: bool) -> super::ChatCompletionsData {
         structured_output: None,
         cache_leading_user_block: false,
         history_uses_default_ttl: false,
+        forbid_tool_calls: false,
+    }
+}
+
+/// A plain user turn with one tool declared, asking for a text-only response
+/// when `forbid_tool_calls` is set.
+#[cfg(test)]
+pub(crate) fn tools_data(forbid_tool_calls: bool) -> super::ChatCompletionsData {
+    super::ChatCompletionsData {
+        functions: Some(vec![crate::function::FunctionDeclaration {
+            name: "fs_ls".into(),
+            description: "List a directory".into(),
+            parameters: serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+            }))
+            .unwrap(),
+            agent: false,
+        }]),
+        forbid_tool_calls,
+        ..plain_data(false)
     }
 }
 
@@ -650,5 +748,273 @@ mod tests {
 
         assert!(tool_calls.sequence);
         assert_eq!(tool_calls.round_starts, vec![1, 3]);
+    }
+
+    fn result(id: &str, reply: Option<&str>) -> ToolResult {
+        let mut result = ToolResult::new(
+            crate::function::ToolCall::new("t".into(), json!({}), Some(id.to_string())),
+            json!("ok"),
+        );
+        if reply.is_some() {
+            result.user_messages = vec![format!("asked at {id}")];
+        }
+        result.forced_reply = reply.map(str::to_string);
+        result
+    }
+
+    fn tool_message(
+        role: MessageRole,
+        results: Vec<ToolResult>,
+        text: &str,
+        round_starts: Vec<usize>,
+    ) -> Message {
+        let mut tool_calls = MessageContentToolCalls::new(results, text.to_string());
+        tool_calls.sequence = !round_starts.is_empty();
+        tool_calls.round_starts = round_starts;
+        Message::new(role, MessageContent::ToolCalls(tool_calls))
+    }
+
+    /// Each message as (role, ids of its results or its text, round starts, text).
+    fn shape(messages: &[Message]) -> Vec<(MessageRole, String, Vec<usize>, String)> {
+        messages
+            .iter()
+            .map(|message| match &message.content {
+                MessageContent::ToolCalls(tool_calls) => {
+                    assert!(
+                        tool_calls
+                            .tool_results
+                            .iter()
+                            .all(|r| r.forced_reply.is_none()),
+                        "a piece kept its forced reply"
+                    );
+                    let ids = tool_calls
+                        .tool_results
+                        .iter()
+                        .map(|r| r.call.id.clone().unwrap())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    (
+                        message.role,
+                        ids,
+                        tool_calls.round_starts.clone(),
+                        tool_calls.text.clone(),
+                    )
+                }
+                MessageContent::Text(text) => (message.role, text.clone(), vec![], String::new()),
+                MessageContent::Array(_) => unreachable!("no array content in these fixtures"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn expand_forced_replies_leaves_messages_without_a_reply_untouched() {
+        let mut messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("go".into())),
+            tool_message(
+                MessageRole::Assistant,
+                vec![result("a", None), result("b", None)],
+                "narration",
+                vec![1],
+            ),
+        ];
+        let before = serde_json::to_value(&messages).unwrap();
+
+        expand_forced_replies(&mut messages);
+
+        assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+    }
+
+    #[test]
+    fn expand_forced_replies_keeps_other_messages_beside_a_reply() {
+        let mut messages = vec![
+            tool_message(MessageRole::Assistant, vec![], "empty round", vec![]),
+            tool_message(MessageRole::Assistant, vec![result("a", None)], "", vec![]),
+            tool_message(
+                MessageRole::Assistant,
+                vec![result("b", Some("the reply"))],
+                "",
+                vec![],
+            ),
+        ];
+
+        expand_forced_replies(&mut messages);
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                (
+                    MessageRole::Assistant,
+                    String::new(),
+                    vec![],
+                    "empty round".into()
+                ),
+                (MessageRole::Assistant, "a".into(), vec![], String::new()),
+                (MessageRole::Assistant, "b".into(), vec![], String::new()),
+                (
+                    MessageRole::Assistant,
+                    "the reply".into(),
+                    vec![],
+                    String::new()
+                ),
+                (
+                    MessageRole::User,
+                    FORCED_REPLY_RESUME_TEXT.into(),
+                    vec![],
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_forced_replies_puts_a_last_result_reply_and_the_resume_prompt_after_the_round() {
+        let mut messages = vec![tool_message(
+            MessageRole::Assistant,
+            vec![result("a", Some("the reply"))],
+            "narration",
+            vec![],
+        )];
+
+        expand_forced_replies(&mut messages);
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                (
+                    MessageRole::Assistant,
+                    "a".into(),
+                    vec![],
+                    "narration".into()
+                ),
+                (
+                    MessageRole::Assistant,
+                    "the reply".into(),
+                    vec![],
+                    String::new()
+                ),
+                (
+                    MessageRole::User,
+                    FORCED_REPLY_RESUME_TEXT.into(),
+                    vec![],
+                    String::new()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_forced_replies_splits_mid_message_and_rebases_round_starts() {
+        let mut messages = vec![tool_message(
+            MessageRole::Tool,
+            vec![
+                result("a", None),
+                result("b", None),
+                result("c", Some("the reply")),
+                result("d", None),
+                result("e", None),
+                result("f", None),
+            ],
+            "narration",
+            vec![1, 3, 5],
+        )];
+
+        expand_forced_replies(&mut messages);
+
+        assert_eq!(
+            shape(&messages),
+            vec![
+                (
+                    MessageRole::Tool,
+                    "a,b,c".into(),
+                    vec![1],
+                    "narration".into()
+                ),
+                (
+                    MessageRole::Assistant,
+                    "the reply".into(),
+                    vec![],
+                    String::new()
+                ),
+                (
+                    MessageRole::User,
+                    FORCED_REPLY_RESUME_TEXT.into(),
+                    vec![],
+                    String::new()
+                ),
+                (MessageRole::Tool, "d,e,f".into(), vec![2], String::new()),
+            ]
+        );
+        let MessageContent::ToolCalls(rest) = &messages[3].content else {
+            unreachable!("the last piece holds tool calls");
+        };
+        assert!(rest.sequence);
+    }
+
+    #[test]
+    fn expand_forced_replies_cuts_three_pieces_for_two_replies() {
+        let mut messages = vec![tool_message(
+            MessageRole::Assistant,
+            vec![
+                result("a", Some("first")),
+                result("b", Some("second")),
+                result("c", None),
+            ],
+            "",
+            vec![1, 2],
+        )];
+
+        expand_forced_replies(&mut messages);
+
+        let resume = || {
+            (
+                MessageRole::User,
+                FORCED_REPLY_RESUME_TEXT.into(),
+                vec![],
+                String::new(),
+            )
+        };
+        assert_eq!(
+            shape(&messages),
+            vec![
+                (MessageRole::Assistant, "a".into(), vec![], String::new()),
+                (
+                    MessageRole::Assistant,
+                    "first".into(),
+                    vec![],
+                    String::new()
+                ),
+                resume(),
+                (MessageRole::Assistant, "b".into(), vec![], String::new()),
+                (
+                    MessageRole::Assistant,
+                    "second".into(),
+                    vec![],
+                    String::new()
+                ),
+                resume(),
+                (MessageRole::Assistant, "c".into(), vec![], String::new()),
+            ]
+        );
+    }
+
+    #[test]
+    fn expand_forced_replies_is_deterministic() {
+        let messages = vec![tool_message(
+            MessageRole::Assistant,
+            vec![
+                result("a", None),
+                result("b", Some("reply")),
+                result("c", None),
+            ],
+            "narration",
+            vec![1, 2],
+        )];
+        let expanded = || {
+            let mut copy = messages.clone();
+            expand_forced_replies(&mut copy);
+            serde_json::to_string(&copy).unwrap()
+        };
+
+        assert_eq!(expanded(), expanded());
     }
 }

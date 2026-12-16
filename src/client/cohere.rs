@@ -56,6 +56,9 @@ pub(super) fn prepare_chat_completions(
     {
         obj.insert("p".to_string(), top_p);
     }
+    if body["tool_choice"] == "none" {
+        body["tool_choice"] = "NONE".into();
+    }
 
     let mut request_data = RequestData::new(url, body);
 
@@ -472,5 +475,25 @@ mod tests {
                 request_data.body
             );
         }
+    }
+
+    #[test]
+    fn a_text_only_request_sends_cohere_tool_choice_none() {
+        let client = CohereClient {
+            app_config: Arc::new(AppConfig::default()),
+            config: CohereConfig {
+                name: Some("cohere-test".into()),
+                api_key: Some("co-key".into()),
+                ..Default::default()
+            },
+            model: Model::new("cohere-test", "command-test"),
+        };
+
+        let body = prepare_chat_completions(&client, tools_data(true)).unwrap().body;
+        assert_eq!(body["tool_choice"], "NONE", "body: {body}");
+        assert!(body["tools"].is_array(), "body: {body}");
+
+        let body = prepare_chat_completions(&client, tools_data(false)).unwrap().body;
+        assert!(body.get("tool_choice").is_none(), "body: {body}");
     }
 }

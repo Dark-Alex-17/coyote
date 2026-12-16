@@ -456,6 +456,7 @@ pub fn gemini_build_chat_completions_body(
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
+        forbid_tool_calls,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -529,8 +530,10 @@ pub fn gemini_build_chat_completions_body(
                         // earlier rounds' messages ride with the last one's and
                         // only the newest carry the reply instruction.
                         let user_texts: Vec<String> = if user_after_tool {
-                            let newest =
-                                tool_results.iter().rposition(|r| !r.user_messages.is_empty());
+                            let newest = tool_results.iter().rposition(|r| {
+                                !r.user_messages.is_empty()
+                                    || !r.unanswered_user_messages.is_empty()
+                            });
                             tool_results
                                 .iter()
                                 .enumerate()
@@ -641,6 +644,9 @@ pub fn gemini_build_chat_completions_body(
             })
             .collect();
         body["tools"] = json!([{ "functionDeclarations": function_declarations }]);
+    }
+    if forbid_tool_calls {
+        body["toolConfig"] = json!({ "functionCallingConfig": { "mode": "NONE" } });
     }
 
     Ok(body)
@@ -814,6 +820,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
 
         let body = gemini_build_chat_completions_body(data, &Model::new("vertexai", "gemini-test"))
@@ -1072,6 +1079,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         gemini_build_chat_completions_body(data, model).unwrap()
     }
@@ -1090,6 +1098,52 @@ mod tests {
                 "response": { "name": "fs_read", "content": "ok" },
             }
         })
+    }
+
+    #[test]
+    fn an_expanded_forced_reply_splits_gemini_function_blocks() {
+        let mut asked = fs_read_result("call_A");
+        asked.user_messages = vec!["status?".into()];
+        asked.forced_reply = Some("Working on it.".into());
+        let mut messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("hello".into())),
+            Message::new(
+                MessageRole::Assistant,
+                MessageContent::ToolCalls(MessageContentToolCalls {
+                    tool_results: vec![asked, fs_read_result("call_B")],
+                    text: String::new(),
+                    sequence: true,
+                    round_starts: vec![1],
+                }),
+            ),
+        ];
+        crate::client::expand_forced_replies(&mut messages);
+        let data = ChatCompletionsData {
+            messages,
+            ..tools_data(false)
+        };
+
+        let body =
+            gemini_build_chat_completions_body(data, &Model::new("vertexai", "gemini-test"))
+                .unwrap();
+
+        let contents = body["contents"].as_array().unwrap();
+        let calls: Vec<_> = contents
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.to_string().contains("functionCall"))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(calls.len(), 2, "two function-call blocks: {body}");
+        let between = &contents[calls[0] + 1..calls[1]];
+        let text = serde_json::to_string(between).unwrap();
+        assert!(text.contains("Working on it."), "body: {body}");
+        assert!(text.contains("Continue the task"), "body: {body}");
+        let reply = between
+            .iter()
+            .find(|c| c.to_string().contains("Working on it."))
+            .unwrap();
+        assert_eq!(reply["role"], "model", "body: {body}");
     }
 
     #[test]
@@ -1356,6 +1410,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
 
         let body = claude_build_chat_completions_body(
@@ -1666,6 +1721,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: true,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
 
         let body = prepare_chat_completions(&client, data, &ModelCategory::Claude)
@@ -1678,6 +1734,44 @@ mod tests {
             "body: {body}"
         );
         assert!(body["tools"][0].get("cache_control").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn a_text_only_request_forbids_tools_on_every_vertex_family() {
+        let client = |name: &str, model: &str| VertexAIClient {
+            model: Model::new(name, model),
+            ..mistral_client(name)
+        };
+        let claude = client("vertex-claude-none-test", "claude-sonnet-4");
+        let gemini = client("vertex-gemini-none-test", "gemini-2.5-pro");
+        let mistral = mistral_client("vertex-mistral-none-test");
+        let body = |client: &VertexAIClient, category, forbid| {
+            prepare_chat_completions(client, tools_data(forbid), category)
+                .unwrap()
+                .body
+        };
+
+        let claude_body = body(&claude, &ModelCategory::Claude, true);
+        assert_eq!(claude_body["tool_choice"], json!({ "type": "none" }), "{claude_body}");
+        assert!(claude_body["tools"].is_array(), "{claude_body}");
+        assert!(
+            !claude_body["messages"].to_string().contains("cache_control"),
+            "{claude_body}"
+        );
+        let gemini_body = body(&gemini, &ModelCategory::Gemini, true);
+        assert_eq!(
+            gemini_body["toolConfig"],
+            json!({ "functionCallingConfig": { "mode": "NONE" } }),
+            "{gemini_body}"
+        );
+        assert!(gemini_body["tools"].is_array(), "{gemini_body}");
+        let mistral_body = body(&mistral, &ModelCategory::Mistral, true);
+        assert_eq!(mistral_body["tool_choice"], "none", "{mistral_body}");
+        assert!(mistral_body["tools"].is_array(), "{mistral_body}");
+
+        assert!(body(&claude, &ModelCategory::Claude, false).get("tool_choice").is_none());
+        assert!(body(&gemini, &ModelCategory::Gemini, false).get("toolConfig").is_none());
+        assert!(body(&mistral, &ModelCategory::Mistral, false).get("tool_choice").is_none());
     }
 
     #[test]
