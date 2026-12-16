@@ -9192,6 +9192,10 @@ mod tests {
                     .is_some_and(|row| row.left_at.is_none())
             })
             .await;
+            // The relay may forward B's older announce to A while B is down, and the card
+            // fetch A starts on it holds a pending link to the old B that the next request
+            // would be handed.
+            wait_for_peer(&self.a.runtime, &self.to_b).await;
             assert!(
                 self.b
                     .runtime
