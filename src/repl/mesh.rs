@@ -14583,6 +14583,11 @@ fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     })
 }
 
+#[cfg(test)]
+fn render_rnsd_line(status: &InterfaceStatus) -> String {
+    format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state)
+}
+
 /// `None` with nothing retired; a file that cannot be read is reported, not hidden.
 fn predecessors_text(
     predecessors: Result<&[Predecessor], &anyhow::Error>,
@@ -15830,6 +15835,49 @@ mod tests {
             Some("LAN: 12 hosts reachable")
         );
         assert_eq!(render_lan_line(None), None);
+    }
+
+    /// The `rnsd:` line of `.mesh status` names the endpoint the node dials, not the
+    /// interface label, followed by the state in the words `.mesh config show` uses.
+    #[test]
+    fn the_status_rnsd_line_names_the_endpoint_and_each_state() {
+        let status = |state: InterfaceState| InterfaceStatus {
+            label: "local rnsd at 127.0.0.1:37428".into(),
+            endpoint: Some("127.0.0.1:37428".into()),
+            state,
+        };
+        let dial_failed = |advice| InterfaceState::Connecting {
+            dial_failure: Some(DialFailure {
+                reason: "nothing is listening at 127.0.0.1:37428".into(),
+                advice,
+            }),
+        };
+        assert_eq!(
+            render_rnsd_line(&status(InterfaceState::Connected)),
+            "rnsd: 127.0.0.1:37428 connected"
+        );
+        assert_eq!(
+            render_rnsd_line(&status(InterfaceState::Connecting { dial_failure: None })),
+            "rnsd: 127.0.0.1:37428 connecting"
+        );
+        assert_eq!(
+            render_rnsd_line(&status(dial_failed(DialAdvice::StartRnsd))),
+            "rnsd: 127.0.0.1:37428 not running, retrying: nothing is listening at 127.0.0.1:37428"
+        );
+        assert_eq!(
+            render_rnsd_line(&status(dial_failed(DialAdvice::Redialing))),
+            "rnsd: 127.0.0.1:37428 connecting, retrying: nothing is listening at 127.0.0.1:37428"
+        );
+        assert_eq!(
+            render_rnsd_line(&InterfaceStatus {
+                label: "local rnsd at @rns/default".into(),
+                endpoint: Some("@rns/default".into()),
+                state: InterfaceState::Disconnected {
+                    reason: "rnsd closed the socket".into(),
+                },
+            }),
+            "rnsd: @rns/default lost, retrying: rnsd closed the socket"
+        );
     }
 
     mod turn_off_line_tests {
@@ -17323,7 +17371,7 @@ mod tests {
         );
         assert_eq!(
             NOTHING_REACHABLE_YET_LINE,
-            "nothing reachable yet (every interface is unreachable or still retrying; the interface rows below say which)"
+            "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)"
         );
     }
 
@@ -17394,7 +17442,7 @@ mod tests {
     }
 
     #[test]
-    fn interface_rows_show_the_rnsd_label_and_its_state() {
+    fn the_rnsd_row_shows_the_endpoint_and_its_state() {
         let lost = InterfaceStatus {
             label: "local rnsd at 127.0.0.1:4242".into(),
             endpoint: Some("127.0.0.1:4242".into()),
@@ -17406,19 +17454,33 @@ mod tests {
             state: InterfaceState::Connected,
             ..lost.clone()
         };
+        let not_running = InterfaceStatus {
+            state: InterfaceState::Connecting {
+                dial_failure: Some(DialFailure {
+                    reason: "nothing is listening at 127.0.0.1:4242".into(),
+                    advice: DialAdvice::StartRnsd,
+                }),
+            },
+            ..lost.clone()
+        };
 
         assert_eq!(
             interface_row(0, &lost),
             (
-                "interfaces[0]".to_string(),
-                "local rnsd at 127.0.0.1:4242  lost, retrying: rnsd closed the socket".to_string()
+                "rnsd".to_string(),
+                "127.0.0.1:4242  lost, retrying: rnsd closed the socket".to_string()
             )
         );
         assert_eq!(
             interface_row(0, &connected),
+            ("rnsd".into(), "127.0.0.1:4242  connected".into())
+        );
+        assert_eq!(
+            interface_row(0, &not_running),
             (
-                "interfaces[0]".into(),
-                "local rnsd at 127.0.0.1:4242  connected".into()
+                "rnsd".into(),
+                "127.0.0.1:4242  not running, retrying: nothing is listening at 127.0.0.1:4242"
+                    .into()
             )
         );
     }
@@ -18088,7 +18150,7 @@ mod tests {
             ("user hash", "<user hash>"),
             ("session hash", "<session hash>"),
             ("session id", "<session id>"),
-            ("interfaces[0]", "local rnsd at 127.0.0.1:37428  connected"),
+            ("rnsd", "127.0.0.1:37428  connected"),
             ("joined", "<age>"),
             ("last announce", "<age> (next in <span>)"),
             ("envoy memory", "0 conversations, 0 users"),
@@ -18138,25 +18200,25 @@ mod tests {
         );
     }
 
-    const INFO_SNAPSHOT: &str = r#"┌───────────────────┬──────────────────────────────────────────┐
-│ key               ┆ value                                    │
-╞═══════════════════╪══════════════════════════════════════════╡
-│ user hash         ┆ <user hash>                              │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ session hash      ┆ <session hash>                           │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ session id        ┆ <session id>                             │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ interfaces[0]     ┆ local rnsd at 127.0.0.1:37428  connected │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ joined            ┆ <age>                                    │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ last announce     ┆ <age> (next in <span>)                   │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ envoy memory      ┆ 0 conversations, 0 users                 │
-├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ propagation_nodes ┆ none heard yet                           │
-└───────────────────┴──────────────────────────────────────────┘"#;
+    const INFO_SNAPSHOT: &str = r#"┌───────────────────┬────────────────────────────┐
+│ key               ┆ value                      │
+╞═══════════════════╪════════════════════════════╡
+│ user hash         ┆ <user hash>                │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ session hash      ┆ <session hash>             │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ session id        ┆ <session id>               │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ rnsd              ┆ 127.0.0.1:37428  connected │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ joined            ┆ <age>                      │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ last announce     ┆ <age> (next in <span>)     │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ envoy memory      ┆ 0 conversations, 0 users   │
+├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
+│ propagation_nodes ┆ none heard yet             │
+└───────────────────┴────────────────────────────┘"#;
 
     /// `mesh_table` is `asset_table` with the terminal lookup turned off: the same preset
     /// (its top-left corner is the UTF8_FULL one) and, without a terminal, the same bytes.
@@ -22502,13 +22564,7 @@ mod tests {
                 assert!(has_info_row(&out, present), "no {present} row: {out}");
             }
             assert_eq!(info_row(&out, "rnsd.instance"), "default", "{out}");
-            for absent in [
-                "node",
-                "joined",
-                "last announce",
-                "selection",
-                "interfaces[0]",
-            ] {
+            for absent in ["node", "joined", "last announce", "selection", "rnsd"] {
                 assert!(
                     !has_info_row(&out, absent),
                     "a {absent} row while off: {out}"
@@ -27786,24 +27842,14 @@ mod tests {
                         "{out}"
                     );
                     let states = runtime.interface_states();
-                    assert!(!states.is_empty());
-                    for (i, status) in states.iter().enumerate() {
-                        let name = format!("interfaces[{i}]");
-                        // The node's row is the only one of that name: the settings'
-                        // `interfaces[i]` rows are left out while the node is on.
-                        assert_eq!(
-                            rows.iter().filter(|(key, _)| *key == name).count(),
-                            1,
-                            "{out}"
-                        );
-                        assert_eq!(
-                            row(&format!("interfaces[{i}]")),
-                            format!("{}  {}", status.label, status.state),
-                            "{out}"
-                        );
-                    }
-                    assert!(has_info_row(&out, "joined"), "{out}");
                     let (_, port) = states[0].label.rsplit_once(':').unwrap();
+                    assert_eq!(
+                        rows.iter().filter(|(key, _)| key == "rnsd").count(),
+                        1,
+                        "{out}"
+                    );
+                    assert_eq!(row("rnsd"), format!("127.0.0.1:{port}  connected"), "{out}");
+                    assert!(has_info_row(&out, "joined"), "{out}");
                     assert_eq!(
                         row("reach"),
                         format!("via rnsd at 127.0.0.1:{port} - rnstatus shows what it reaches"),
@@ -27814,7 +27860,7 @@ mod tests {
                     // The node's rows, with the values only this run knows replaced by
                     // the placeholders the snapshot carries, are the snapshot's rows. The
                     // live node joins a loopback relay on its own port; the snapshot shows
-                    // the shipped default's port in the same `<label>  <state>` shape.
+                    // the shipped default's port in the same `<endpoint>  <state>` shape.
                     let snapshot: Vec<(String, String)> = table_rows(INFO_SNAPSHOT)
                         .into_iter()
                         .map(|row| (row[0].clone(), row[1].clone()))
@@ -27824,7 +27870,7 @@ mod tests {
                         .iter()
                         .rposition(|(key, _)| key.starts_with("propagation_nodes"))
                         .unwrap();
-                    let live_label = format!("local rnsd at 127.0.0.1:{port}");
+                    let live_endpoint = format!("127.0.0.1:{port}");
                     let facts: Vec<(String, String)> = rows[first..=last]
                         .iter()
                         .map(|(key, value)| {
@@ -27832,9 +27878,7 @@ mod tests {
                                 "user hash" => "<user hash>".to_string(),
                                 "session hash" => "<session hash>".to_string(),
                                 "session id" => "<session id>".to_string(),
-                                "interfaces[0]" => {
-                                    value.replacen(&live_label, "local rnsd at 127.0.0.1:37428", 1)
-                                }
+                                "rnsd" => value.replacen(&live_endpoint, "127.0.0.1:37428", 1),
                                 "joined" => "<age>".to_string(),
                                 "last announce" => "<age> (next in <span>)".to_string(),
                                 _ => value.clone(),
@@ -28121,7 +28165,7 @@ mod tests {
                             "earlier user hashes",
                             "session hash",
                             "session id",
-                            "interfaces[0]",
+                            "rnsd",
                             "joined",
                             "last announce",
                             "key changes",
@@ -28235,7 +28279,7 @@ mod tests {
                             "user hash",
                             "session hash",
                             "session id",
-                            "interfaces[0]",
+                            "rnsd",
                             "joined",
                             "last announce",
                             "envoy memory",
@@ -28260,14 +28304,18 @@ mod tests {
                     .to_string()
             }
 
+            /// `.mesh status` follows the `envoy memory` line with the local rnsd's
+            /// endpoint and state.
             #[test]
             #[serial]
             fn status_and_info_say_the_envoy_memory_is_off() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-envoy-memory-off-line");
                 let _capture = capture::install();
                 run_async(async {
+                    let mut endpoint = String::new();
                     let started = started_runtime_with("repl-mesh-envoy-memory-off-line", |c| {
                         c.envoy_memory.enabled = false;
+                        endpoint = c.rnsd.endpoint().to_string();
                     })
                     .await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
@@ -28276,6 +28324,16 @@ mod tests {
 
                     let out = out_of(&mut ctx, ".mesh status").await.unwrap();
                     assert_eq!(status_envoy_memory(&out), "off", "{out}");
+                    let lines: Vec<&str> = out.lines().collect();
+                    let memory = lines
+                        .iter()
+                        .rposition(|line| line.starts_with("envoy memory: "))
+                        .unwrap_or_else(|| panic!("no envoy memory line in {out}"));
+                    assert_eq!(
+                        lines.get(memory + 1).copied(),
+                        Some(format!("rnsd: {endpoint} connected").as_str()),
+                        "{out}"
+                    );
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
                     assert_eq!(info_row(&out, "envoy memory"), "off", "{out}");
 
@@ -29645,11 +29703,9 @@ mod tests {
                 });
             }
 
-            /// The per-interface rows are the node's; they follow the node's interface
-            /// order and count even when the settings the REPL holds disagree with what
-            /// the node was started on (an installed node from
-            /// another config, or a config edited after `.mesh on`): `.mesh config show` lists
-            /// the node's interfaces, never a mixture of the two lists.
+            /// The `rnsd` row is the node's: it names the rnsd the node joined even when
+            /// the settings the REPL holds disagree with what the node was started on (an
+            /// installed node from another config, or a config edited after `.mesh on`).
             #[test]
             #[serial]
             fn info_rows_follow_the_running_node_not_the_held_settings() {
@@ -29660,20 +29716,23 @@ mod tests {
                     // Settings the REPL holds name an rnsd the node never joined.
                     let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(1));
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                    let states = started.runtime.interface_states();
+                    let label = started.runtime.interface_states()[0].label.clone();
+                    let (_, port) = label.rsplit_once(':').unwrap();
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
 
                     let rows: Vec<(String, String)> = info_rows(&out)
                         .into_iter()
-                        .filter(|(key, _)| key.starts_with("interfaces["))
+                        .filter(|(key, _)| key == "rnsd")
                         .collect();
-                    let expected: Vec<(String, String)> = states
-                        .iter()
-                        .enumerate()
-                        .map(|(i, status)| interface_row(i, status))
-                        .collect();
-                    assert_eq!(rows, expected, "{out}");
+                    assert_eq!(
+                        rows,
+                        [(
+                            "rnsd".to_string(),
+                            format!("127.0.0.1:{port}  connected")
+                        )],
+                        "{out}"
+                    );
                     assert!(!out.contains("127.0.0.1:1 "), "{out}");
                     assert!(has_info_row(&out, "joined"), "{out}");
 

@@ -2535,7 +2535,7 @@ fn info_mesh_rows(info: &str) -> Vec<(String, String)> {
 /// the lines it keeps plain, through the real binary and a pty. The bare `.mesh config show` is
 /// ONE `key` / `value` table that holds every `mesh:` row `.info` prints (same names, same
 /// order), then `reach`, then the node facts from `identity` to the `propagation_nodes`
-/// rows, with the one `interfaces[0]` row carrying the rnsd label and `connected`; `.info` itself
+/// rows, with the one `rnsd` row carrying the rnsd endpoint and `connected`; `.info` itself
 /// keeps its padded `mesh:` rows. `.mesh people list` and `.mesh access requests` with
 /// nothing heard are plain sentences, not empty tables. `.mesh files list` prints its
 /// heading, then a `kind` / `pattern` / `layer` / `note` table; `--effective` prints its
@@ -2613,8 +2613,8 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "no schema rows while the node is on: {keys:?}"
     );
     assert_eq!(
-        table.value("interfaces[0]"),
-        format!("local rnsd at 127.0.0.1:{}  connected", relay.port),
+        table.value("rnsd"),
+        format!("127.0.0.1:{}  connected", relay.port),
         "the running node's interface row: {info}"
     );
     assert!(table.value("joined").ends_with(" ago"), "{info}");
@@ -2661,7 +2661,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "{dot_info}"
     );
     assert!(
-        padded.iter().all(|(name, _)| name != "interfaces[0]"),
+        padded.iter().all(|(name, _)| name != "rnsd"),
         ".info lists settings only, never the node's interface row: {dot_info}"
     );
     let padded_names: Vec<&str> = padded.iter().map(|(name, _)| name.as_str()).collect();
@@ -3625,7 +3625,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
             "user hash",
             "session hash",
             "session id",
-            "interfaces[0]",
+            "rnsd",
             "joined",
             "last announce",
             "envoy memory",
@@ -3634,8 +3634,8 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
         "the node facts in the fixed order, the two history rows hidden while empty: {info}"
     );
     assert_eq!(
-        table.value("interfaces[0]"),
-        format!("local rnsd at 127.0.0.1:{}  connected", relay.port),
+        table.value("rnsd"),
+        format!("127.0.0.1:{}  connected", relay.port),
         "{info}"
     );
     let joined =
@@ -3698,7 +3698,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
         relay.port.to_string(),
         "the configured rnsd row, no state: {info_off}"
     );
-    assert!(!keys_off.contains(&"interfaces[0]"), "{info_off}");
+    assert!(!keys_off.contains(&"rnsd"), "{info_off}");
     for fact in [
         "node",
         "user hash",
@@ -4407,13 +4407,12 @@ impl LocalRnsd {
 /// endpoint, `.mesh on` is refused with the endpoint and the client's dial failure, and
 /// nothing is started (no `mesh.started`, `.mesh people list` still says the mesh is off).
 /// Once a listener answers there the same `.mesh on` joins: the node's row reads
-/// `local rnsd at <endpoint>  connected`, `reach` keeps the endpoint, no WARNING is
+/// `<endpoint>  connected`, `reach` keeps the endpoint, no WARNING is
 /// printed, and `.exit` stops the node once.
 #[test]
 fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let mut rnsd = LocalRnsd::absent();
     let endpoint = rnsd.endpoint();
-    let label = format!("local rnsd at {endpoint}");
     let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
     let probe = Probe::new("local-only", false, rnsd.port());
     let mut command = probe.command();
@@ -4435,7 +4434,7 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let table = boxed_table(".mesh config show (node off)", &info);
     assert_eq!(table.value("rnsd.port"), rnsd.port().to_string(), "{info}");
     assert_eq!(table.value("reach"), reach, "{info}");
-    assert!(!info.contains("interfaces[0]"), "{info}");
+    assert!(!table.keys().contains(&"rnsd"), "{info}");
 
     // Nothing answers at the endpoint: `.mesh on` is refused with the reason and the one
     // next step the refusal names.
@@ -4497,8 +4496,8 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let info = command_text(&mut session, ".mesh config show", "└", SESSION_PROMPT);
     let table = boxed_table(".mesh config show (node on)", &info);
     assert_eq!(
-        table.value("interfaces[0]"),
-        format!("{label}  connected"),
+        table.value("rnsd"),
+        format!("{endpoint}  connected"),
         "the running node's row replaces the settings row: {info}"
     );
     assert_eq!(table.value("reach"), reach, "{info}");
@@ -4671,20 +4670,20 @@ impl LocalDaemon {
     }
 }
 
-/// Asks `.mesh config show` once a second until `interfaces[0]` reads `want`, or fails after
+/// Asks `.mesh config show` once a second until `rnsd` reads `want`, or fails after
 /// `budget` with the last table seen.
 fn wait_for_local_row(session: &mut Target, want: &str, budget: Duration, what: &str) -> String {
     let deadline = Instant::now() + budget;
     loop {
         let info = command_text(session, ".mesh config show", "└", SESSION_PROMPT);
         let table = boxed_table(".mesh config show", &info);
-        let row = table.value("interfaces[0]");
+        let row = table.value("rnsd");
         if row == want {
             return info;
         }
         assert!(
             Instant::now() < deadline,
-            "timed out waiting for {what}: interfaces[0] reads {row:?}, wanted {want:?}\n{info}"
+            "timed out waiting for {what}: rnsd reads {row:?}, wanted {want:?}\n{info}"
         );
         thread::sleep(Duration::from_secs(1));
     }
@@ -4702,9 +4701,9 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     let mut rnsd = LocalDaemon::new();
     rnsd.start();
     let endpoint = rnsd.endpoint();
-    let label = format!("local rnsd at {endpoint}");
     let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
-    const NOTHING_REACHABLE: &str = "nothing reachable yet (every interface is unreachable or still retrying; the interface rows below say which)";
+    const NOTHING_REACHABLE: &str =
+        "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)";
     let probe = Probe::new("local-lifecycle", false, rnsd.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -4722,7 +4721,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     probe.wait_for_marker("MESH_STARTED");
     let info = wait_for_local_row(
         &mut session,
-        &format!("{label}  connected"),
+        &format!("{endpoint}  connected"),
         Duration::from_secs(10),
         "the local row to read connected after the join",
     );
@@ -4736,7 +4735,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     // rnsd exits, taking its sockets with it: the attached client reports the drop with
     // the one reason a drop has, and the row holds it while the redials are refused.
     rnsd.stop();
-    let lost = format!("{label}  lost, retrying: rnsd closed the socket");
+    let lost = format!("{endpoint}  lost, retrying: rnsd closed the socket");
     let info = wait_for_local_row(
         &mut session,
         &lost,
@@ -4748,7 +4747,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     let info = command_text(&mut session, ".mesh config show", "└", SESSION_PROMPT);
     let table = boxed_table(".mesh config show (rnsd down)", &info);
     assert_eq!(
-        table.value("interfaces[0]"),
+        table.value("rnsd"),
         lost,
         "the drop holds through the refused redials: {info}"
     );
@@ -4761,7 +4760,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     rnsd.start();
     let info = wait_for_local_row(
         &mut session,
-        &format!("{label}  connected"),
+        &format!("{endpoint}  connected"),
         Duration::from_secs(15),
         "the local row to read connected again",
     );

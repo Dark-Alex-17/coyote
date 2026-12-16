@@ -17603,7 +17603,10 @@ mod tests {
             InterfaceState::Connecting { dial_failure: None }.to_string(),
             "connecting"
         );
-        for advice in [DialAdvice::StartRnsd, DialAdvice::Redialing] {
+        for (advice, words) in [
+            (DialAdvice::StartRnsd, "not running, retrying: x"),
+            (DialAdvice::Redialing, "connecting, retrying: x"),
+        ] {
             assert_eq!(
                 InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17612,7 +17615,7 @@ mod tests {
                     }),
                 }
                 .to_string(),
-                "connecting, retrying: x"
+                words
             );
         }
         assert_eq!(
