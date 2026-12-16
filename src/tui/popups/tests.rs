@@ -4,8 +4,7 @@ use crate::events::Origin;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::tui::cells::Cell;
 use crate::tui::control::{ControlRequest, TurnOutcome, catch_popup_load, spawn_control_request};
-use crate::tui::events::{Clock, ManualClock, TermInput};
-use crate::tui::keys::OverlayKind;
+use crate::tui::events::{Clock, ManualClock};
 use crate::tui::rewind::rewind_barrier;
 use crate::tui::sink::UiMsg;
 use crate::tui::{App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay};
@@ -386,29 +385,6 @@ fn a_sub_popup_stacks_and_an_area_replaces() {
     app.open_popup(PopupId::Tools, None);
     assert_eq!(open_popups(&app), [PopupId::Tools]);
     assert!(app.overlay_stack.is_empty());
-}
-
-/// A list pane has no field, so a paste reaches neither it nor the
-/// composer under it.
-#[test]
-fn a_paste_into_a_list_pane_reaches_nothing() {
-    let mut app = app();
-    app.open_popup(PopupId::Mcp, None);
-    assert!(matches!(
-        app.overlay.as_ref().map(Overlay::kind),
-        Some(OverlayKind::Popup(PopupPane::List))
-    ));
-    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-    terminal.draw(|frame| app.render(frame)).unwrap();
-    let before = rows(&terminal);
-
-    let command = app.handle_input(TermInput::Paste("qx/ y\nz".to_string()));
-
-    assert_eq!(command, None);
-    assert_eq!(open_popups(&app), [PopupId::Mcp]);
-    assert_eq!(app.composer_text(), "");
-    terminal.draw(|frame| app.render(frame)).unwrap();
-    assert_eq!(rows(&terminal), before);
 }
 
 /// The pop-up covers the transcript's rows only: the hint row, the

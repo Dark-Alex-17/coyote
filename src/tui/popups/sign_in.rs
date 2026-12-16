@@ -484,6 +484,7 @@ mod tests {
     use crate::config::{AppConfig, AppState, WorkingMode};
     use crate::prompt::PromptMemory;
     use crate::tui::events::{Clock, ManualClock, TermInput};
+    use crate::tui::keys::OverlayKind;
     use crate::tui::popups::{Popup, PopupId};
     use crate::tui::run_loop::close_sign_in;
     use crate::tui::sink::TuiPrompter;
@@ -713,6 +714,30 @@ mod tests {
             flow.pastes.try_recv().is_err(),
             "the flow got a second paste"
         );
+    }
+
+    /// A list pane has no field, so a paste reaches neither it nor the
+    /// composer under it.
+    #[test]
+    fn a_paste_into_a_list_pane_reaches_nothing() {
+        let mut app = app();
+        app.open_popup(PopupId::Mcp, None);
+        assert!(matches!(
+            app.overlay.as_ref().map(Overlay::kind),
+            Some(OverlayKind::Popup(PopupPane::List))
+        ));
+        let before = screen(&mut app, 80, 24);
+
+        let command = app.handle_input(TermInput::Paste("qx/ y\nz".to_string()));
+
+        assert_eq!(command, None);
+        assert!(matches!(
+            &app.overlay,
+            Some(Overlay::Popup(popup)) if popup.id() == PopupId::Mcp
+        ));
+        assert!(app.overlay_stack.is_empty());
+        assert_eq!(app.composer_text(), "");
+        assert_eq!(screen(&mut app, 80, 24), before);
     }
 
     #[test]
