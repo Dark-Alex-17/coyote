@@ -2,10 +2,12 @@
 
 use super::{RequestContext, configured_mcp_server_ids};
 use crate::client::oauth::OAuthTokens;
-use crate::config::RoleLike;
+use crate::config::{RoleLike, paths};
 use crate::mcp::{McpServer, McpServerFeatures, McpTransportType, oauth};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use serde_json::{Map, Value};
+use std::fs;
 
 /// A configured MCP server as the context sees it now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -15,11 +17,12 @@ pub(crate) struct McpServerRow {
     /// `None` for a server left out for missing secrets, whose entry is
     /// not loaded.
     pub(crate) transport: Option<&'static str>,
-    /// The command line of a stdio server, or the URL of a remote one.
+    /// The command line of a stdio server, or the URL of a remote one, as
+    /// written in mcp.json, so a vault placeholder is never resolved.
     pub(crate) target: Option<String>,
     pub(crate) running: bool,
-    /// Tools the running server lists; `None` when it is not running or
-    /// the listing failed.
+    /// Tools the running server lists; `None` until its detail is listed,
+    /// and when it is not running or the listing failed.
     pub(crate) tool_count: Option<usize>,
     pub(crate) missing_secrets: Vec<String>,
     pub(crate) needs_sign_in: bool,
@@ -88,6 +91,44 @@ fn transport_label(transport: &McpTransportType) -> &'static str {
     }
 }
 
+/// The `mcpServers` entries of the user's and the workspace's mcp.json as
+/// written, before vault secrets are put in; a workspace entry wins, as it
+/// does when the servers load. A file that cannot be read adds nothing.
+fn written_servers(no_workspace_mcp: bool) -> Map<String, Value> {
+    let workspace = (!no_workspace_mcp)
+        .then(paths::workspace_mcp_config_file)
+        .flatten();
+    let mut servers = Map::new();
+    for path in std::iter::once(paths::mcp_config_file()).chain(workspace) {
+        let entries = fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(
+                |mut root| match root.get_mut("mcpServers").map(Value::take) {
+                    Some(Value::Object(entries)) => Some(entries),
+                    _ => None,
+                },
+            );
+        servers.extend(entries.into_iter().flatten());
+    }
+    servers
+}
+
+fn written_target(entry: &Value, remote: bool) -> Option<String> {
+    if remote {
+        return entry.get("url")?.as_str().map(str::to_string);
+    }
+    let command = entry.get("command").and_then(Value::as_str);
+    let args = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let words: Vec<&str> = command.into_iter().chain(args).collect();
+    Some(words.join(" "))
+}
+
 /// A stopped remote server with no `Authorization` header needs sign-in
 /// when its saved token has expired with no refresh token, or when it has
 /// no token and either has an `oauth` entry or is enabled here (it failed
@@ -119,9 +160,8 @@ fn needs_sign_in(
 
 impl RequestContext {
     /// Every configured server, loaded or left out for missing secrets,
-    /// by name. A running server is asked for its tools; a saved sign-in
-    /// is read as it is on disk, never refreshed.
-    pub(crate) async fn mcp_overview(&self) -> Vec<McpServerRow> {
+    /// by name. A saved sign-in is read as it is on disk, never refreshed.
+    pub(crate) fn mcp_overview(&self) -> Vec<McpServerRow> {
         let Some(mcp_config) = &self.app.mcp_config else {
             return Vec::new();
         };
@@ -138,6 +178,7 @@ impl RequestContext {
             self.app.config.enabled_mcp_servers.clone()
         };
         let skill_mcps = self.skill_mcp_servers();
+        let written = written_servers(self.app.config.no_workspace_mcp);
         let now = Utc::now().timestamp();
         let mut rows = Vec::with_capacity(names.len());
         for name in names {
@@ -146,26 +187,15 @@ impl RequestContext {
                     list.iter().any(|s| s.trim() == "all") || self.mcp_list_covers(list, &name)
                 });
             let spec = mcp_config.mcp_servers.get(&name);
-            let target = spec.and_then(|spec| {
-                if spec.is_remote() {
-                    spec.url.clone()
-                } else {
-                    let args = spec.args.iter().flatten().map(String::as_str);
-                    let words: Vec<&str> =
-                        spec.command.as_deref().into_iter().chain(args).collect();
-                    Some(words.join(" "))
-                }
-            });
-            let handle = self.tool_scope.mcp_runtime.servers.get(&name);
-            let tool_count = match handle {
-                Some(handle) => handle.list_all_tools().await.ok().map(|tools| tools.len()),
-                None => None,
-            };
+            let target = spec
+                .zip(written.get(&name))
+                .and_then(|(spec, entry)| written_target(entry, spec.is_remote()));
+            let running = self.mcp_server_running(&name);
             let needs_sign_in = spec.is_some_and(|spec| {
                 needs_sign_in(
                     spec,
                     enabled_here,
-                    handle.is_some(),
+                    running,
                     oauth::saved_mcp_token(&name).as_ref(),
                     now,
                 )
@@ -174,8 +204,8 @@ impl RequestContext {
                 enabled_here,
                 transport: spec.map(|spec| transport_label(&spec.transport_type)),
                 target,
-                running: handle.is_some(),
-                tool_count,
+                running,
+                tool_count: None,
                 missing_secrets: mcp_config.blocked.get(&name).cloned().unwrap_or_default(),
                 needs_sign_in,
                 name,
@@ -311,8 +341,12 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mcp::McpOAuthConfig;
+    use crate::config::{AppState, WorkingMode};
+    use crate::mcp::{McpOAuthConfig, McpServersConfig};
+    use crate::testing::TestConfigDirGuard;
     use indexmap::IndexMap;
+    use serial_test::serial;
+    use std::sync::Arc;
 
     const NOW: i64 = 1_000_000;
 
@@ -389,5 +423,36 @@ mod tests {
         assert!(!needs_sign_in(&remote, true, true, None, NOW));
         let stdio = with_oauth(server(McpTransportType::Stdio));
         assert!(!needs_sign_in(&stdio, true, false, None, NOW));
+    }
+
+    #[test]
+    #[serial]
+    fn a_target_shows_the_vault_placeholder_never_the_secret() {
+        const SECRET: &str = "s3cr3t-value";
+        let guard = TestConfigDirGuard::new("mcp-overview-target");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"db":{"command":"db-mcp","args":["--token","{{DB_TOKEN}}"]}}}"#,
+        )
+        .unwrap();
+        let mut spec = server(McpTransportType::Stdio);
+        spec.url = None;
+        spec.command = Some("db-mcp".to_string());
+        spec.args = Some(vec!["--token".to_string(), SECRET.to_string()]);
+        let app = AppState {
+            mcp_config: Some(McpServersConfig {
+                mcp_servers: IndexMap::from([("db".to_string(), spec)]),
+                ..McpServersConfig::default()
+            }),
+            ..AppState::test_default()
+        };
+        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(
+            rows[0].target.as_deref(),
+            Some("db-mcp --token {{DB_TOKEN}}")
+        );
     }
 }

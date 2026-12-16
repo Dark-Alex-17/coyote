@@ -57,11 +57,12 @@ pub(crate) struct Detail {
 }
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
-    let servers = ctx.mcp_overview().await;
+    let mut servers = ctx.mcp_overview();
     let mut details = Vec::new();
     // A server whose listing fails still shows its row, without detail.
-    for server in servers.iter().filter(|server| server.running) {
+    for server in servers.iter_mut().filter(|server| server.running) {
         if let Ok(detail) = ctx.mcp_server_detail(&server.name).await {
+            server.tool_count = Some(detail.tools.len());
             details.push(detail);
         }
     }
@@ -253,9 +254,12 @@ pub(crate) struct State {
     scope: Option<String>,
     details: HashMap<String, McpServerDetail>,
     /// The banner of the last action's result, by the server it ran on.
-    banner: Option<(String, Banner)>,
+    /// Boxed, like the views below, to keep the variant small.
+    banner: Option<Box<(String, Banner)>>,
+    /// The server the action in flight runs on.
+    pending: Option<String>,
     /// Why an action that runs on the context cannot start, as of the
-    /// last key.
+    /// last key, cleared when a result or fresh data arrives.
     blocked: Option<&'static str>,
     // The kit's views draw through `&mut`, keeping the page size and the
     // scroll for the next key, while a pop-up draws through `&self`. Boxed
@@ -286,6 +290,7 @@ impl State {
             scope: None,
             details: HashMap::new(),
             banner: None,
+            pending: None,
             blocked: None,
             list: Box::new(RefCell::new(list)),
             detail: Box::new(RefCell::new(DetailPane::new(TITLE))),
@@ -324,6 +329,9 @@ impl State {
             .collect();
         self.servers = Some(servers);
         self.scope = scope;
+        if self.pending.is_none() {
+            self.blocked = None;
+        }
         self.rebuild_detail();
     }
 
@@ -353,6 +361,9 @@ impl State {
             PopupKey::Right if !self.detail_focused => PopupKey::Enter,
             key => key,
         };
+        if matches!(key, PopupKey::Enter) && !self.detail_focused && self.selected().is_none() {
+            return PopupOutcome::None;
+        }
         if self.fold.on_key(key, cx.width) {
             self.focus_detail(self.fold.detail_open);
             return PopupOutcome::None;
@@ -380,12 +391,19 @@ impl State {
 
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.blocked = None;
-        let banner = result_banner(&result);
-        self.banner = self.selected_key().zip(banner);
-        self.detail
-            .get_mut()
-            .set_banner(self.banner.as_ref().map(|(_, banner)| banner.clone()));
-        if self.banner.is_some() && self.fold.on_key(PopupKey::Enter, self.screen_columns) {
+        self.banner = self
+            .pending
+            .take()
+            .zip(result_banner(&result))
+            .map(Box::new);
+        let Some((server, banner)) = self.banner.as_deref() else {
+            return;
+        };
+        if self.selected_key().as_ref() != Some(server) {
+            return;
+        }
+        self.detail.get_mut().set_banner(Some(banner.clone()));
+        if self.fold.on_key(PopupKey::Enter, self.screen_columns) {
             self.focus_detail(true);
         }
     }
@@ -470,7 +488,6 @@ impl State {
         if after == before {
             return PopupOutcome::None;
         }
-        self.banner = None;
         self.rebuild_detail();
         match self.selected() {
             Some(server) if server.running => PopupOutcome::LoadDetail(server.name.clone()),
@@ -490,7 +507,7 @@ impl State {
         let key = self.selected_key();
         pane.set_banner(
             self.banner
-                .as_ref()
+                .as_deref()
                 .filter(|(server, _)| key.as_ref() == Some(server))
                 .map(|(_, banner)| banner.clone()),
         );
@@ -564,6 +581,9 @@ impl State {
         match (action.key, action.command.clone()) {
             ("e" | "d" | "a", Some(line)) => {
                 self.blocked = Some(ANOTHER_RUN);
+                self.pending = self.selected_key();
+                self.banner = None;
+                self.detail.get_mut().set_banner(None);
                 PopupOutcome::Run(PopupJob::Line(line))
             }
             ("n", _) => PopupOutcome::Open {
@@ -891,24 +911,29 @@ mod tests {
     fn built_lines_quote_a_name_with_a_space_and_a_quote() {
         let names = [("my db", "'my db'"), ("it's db", "\"it's db\"")];
         for (name, quoted) in names {
-            let mut state = State::new(OpenOpts { filter: None });
-            state.set_data(Data {
-                servers: vec![row(name, Some("http"))],
-                ..Data::default()
-            });
-            assert_eq!(
-                line(press(&mut state, PopupKey::Act('e'), 120)),
-                format!(".mcp enable {quoted}")
-            );
-            state.on_result(RunResult {
-                output: String::new(),
-                error: None,
-                cancelled: false,
-            });
-            assert_eq!(
-                line(press(&mut state, PopupKey::Act('a'), 120)),
-                format!(".mcp auth {quoted}")
-            );
+            for (enabled_here, key, verb) in [(false, 'e', "enable"), (true, 'd', "disable")] {
+                let mut state = State::new(OpenOpts { filter: None });
+                state.set_data(Data {
+                    servers: vec![McpServerRow {
+                        enabled_here,
+                        ..row(name, Some("http"))
+                    }],
+                    ..Data::default()
+                });
+                assert_eq!(
+                    line(press(&mut state, PopupKey::Act(key), 120)),
+                    format!(".mcp {verb} {quoted}")
+                );
+                state.on_result(RunResult {
+                    output: String::new(),
+                    error: None,
+                    cancelled: false,
+                });
+                assert_eq!(
+                    line(press(&mut state, PopupKey::Act('a'), 120)),
+                    format!(".mcp auth {quoted}")
+                );
+            }
         }
     }
 
@@ -945,6 +970,71 @@ mod tests {
             ));
             let screen = text(&draw(&state, 120, 36));
             assert!(screen.contains(&format!("disable: {reason}")), "{screen}");
+        }
+    }
+
+    #[test]
+    fn a_result_clears_the_block_its_run_set() {
+        let mut state = hub();
+        line(press(&mut state, PopupKey::Act('d'), 120));
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains(ANOTHER_RUN), "{screen}");
+        state.set_data(hub_data());
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains(ANOTHER_RUN), "{screen}");
+        state.on_result(RunResult {
+            output: String::new(),
+            error: None,
+            cancelled: false,
+        });
+        let screen = text(&draw(&state, 120, 36));
+        assert!(!screen.contains(ANOTHER_RUN), "{screen}");
+    }
+
+    #[test]
+    fn fresh_data_clears_a_block_no_run_holds() {
+        let mut state = hub();
+        let busy = PopupCx {
+            turn_running: true,
+            ..cx(120)
+        };
+        state.on_key(PopupKey::Down, &busy);
+        state.set_data(hub_data());
+        let screen = text(&draw(&state, 120, 36));
+        assert!(
+            !screen.contains(super::super::run::WAIT_FOR_REPLY),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn a_result_banner_stays_with_the_server_it_ran_on() {
+        let mut state = hub();
+        assert_eq!(
+            line(press(&mut state, PopupKey::Act('d'), 120)),
+            ".mcp disable 'filesystem'"
+        );
+        press(&mut state, PopupKey::Down, 120);
+        assert_eq!(state.selected_key().as_deref(), Some("docs-search"));
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("Disabling failed.".to_string()),
+            cancelled: false,
+        });
+        let screen = text(&draw(&state, 120, 36));
+        assert!(!screen.contains("Disabling failed."), "{screen}");
+        press(&mut state, PopupKey::Up, 120);
+        let screen = text(&draw(&state, 120, 36));
+        assert!(screen.contains("Disabling failed."), "{screen}");
+    }
+
+    #[test]
+    fn enter_on_an_empty_list_keeps_the_list_focused() {
+        let mut state = State::new(OpenOpts { filter: None });
+        state.set_data(Data::default());
+        for key in [PopupKey::Enter, PopupKey::Right] {
+            press(&mut state, key, 120);
+            assert!(matches!(state.pane(), PopupPane::List));
         }
     }
 
