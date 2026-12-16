@@ -365,7 +365,6 @@ impl Engine {
         self.send_for_success(request, "clean").await
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn group_add(&mut self, name: &str, parallel: usize) -> Result<()> {
         let request = GroupRequest::Add {
             name: name.to_string(),
@@ -375,7 +374,6 @@ impl Engine {
     }
 
     /// Removes a group that holds no runs.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn group_remove(&mut self, name: &str) -> Result<()> {
         if name == PUEUE_DEFAULT_GROUP {
             return Err(EngineError::DefaultGroup.into());
@@ -385,7 +383,6 @@ impl Engine {
             .await
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn set_parallel(&mut self, group: &str, parallel: usize) -> Result<()> {
         self.ensure_group(group).await?;
         let request = ParallelRequest {

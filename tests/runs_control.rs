@@ -13,10 +13,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::runs::{AutostartSandbox, RunsSandbox};
-use pueue_lib::message::GroupRequest;
-use pueue_lib::network::socket::ConnectionSettings;
-use pueue_lib::secret::read_shared_secret;
-use pueue_lib::{Client, Response, Settings};
 use serde_json::Value;
 
 const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
@@ -94,26 +90,9 @@ fn start_daemon(sandbox: &RunsSandbox) {
     assert!(output.status.success(), "{}", describe(&output));
 }
 
-/// Adds run group `name` through the engine's own client, since
-/// `--run-group-add` does not add groups yet.
 fn add_group(sandbox: &RunsSandbox, name: &str) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let response = runtime.block_on(async {
-        let (settings, _) = Settings::read(&Some(sandbox.runs_dir().join("pueue.yml"))).unwrap();
-        let secret = read_shared_secret(&settings.shared.shared_secret_path()).unwrap();
-        let connection = ConnectionSettings::try_from(settings.shared).unwrap();
-        let mut client = Client::new(connection, &secret, false).await.unwrap();
-        let request = GroupRequest::Add {
-            name: name.to_string(),
-            parallel_tasks: Some(1),
-        };
-        client.send_request(request).await.unwrap();
-        client.receive_response().await.unwrap()
-    });
-    assert!(matches!(response, Response::Success(_)), "{response:?}");
+    let output = coyote(sandbox, &["--run-group-add", name]);
+    assert!(output.status.success(), "{}", describe(&output));
 }
 
 /// Queues a run of `child` with `extra` flags before the prompt and returns
