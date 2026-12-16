@@ -3,8 +3,8 @@ pub mod json_output;
 
 use crate::cli::completer::{
     ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
-    model_completer, oauth_client_completer, rag_completer, role_completer, secrets_completer,
-    session_completer,
+    model_completer, oauth_client_completer, rag_completer, role_completer, run_group_completer,
+    run_id_completer, secrets_completer, session_completer, unfinished_run_id_completer,
 };
 use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
@@ -271,7 +271,8 @@ pub struct Cli {
         long,
         value_name = "NAME",
         requires = "run-group-action",
-        help_heading = RUNS_HELP_HEADING
+        help_heading = RUNS_HELP_HEADING,
+        add = ArgValueCompleter::new(run_group_completer)
     )]
     pub run_group: Option<String>,
     /// Free-text label for the run
@@ -289,7 +290,8 @@ pub struct Cli {
         value_name = "ID[,ID...]",
         value_delimiter = ',',
         requires = "run",
-        help_heading = RUNS_HELP_HEADING
+        help_heading = RUNS_HELP_HEADING,
+        add = ArgValueCompleter::new(run_id_completer)
     )]
     pub run_after: Vec<u64>,
     /// Hold the run until then: 10m, 2h, 22:00 or 2026-12-15T09:00
@@ -341,10 +343,10 @@ pub struct Cli {
     #[arg(long, requires = "list_runs", help_heading = RUNS_HELP_HEADING)]
     pub run_all: bool,
     /// Show everything about one run
-    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
     pub run_show: Option<u64>,
     /// Print a run's log
-    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
     pub run_log: Option<u64>,
     /// With --run-log, print only the last N lines
     #[arg(
@@ -355,31 +357,31 @@ pub struct Cli {
     )]
     pub run_lines: Option<usize>,
     /// Stream a run's log until it ends; Ctrl+C detaches and never kills
-    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
     pub run_follow: Option<u64>,
     /// Wait until these runs, or the whole --run-group, finish; exit 1 if any did not succeed
-    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_wait: Option<Vec<u64>>,
     /// Resume paused runs and start queued ones; with --run-group, resume the group
-    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_start: Option<Vec<u64>>,
     /// Freeze runs; with --run-group, stop the group starting new runs
-    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_pause: Option<Vec<u64>>,
     /// Stop runs, or every run of --run-group, with SIGTERM and then SIGKILL after a grace period
-    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_kill: Option<Vec<u64>>,
     /// Queue a fresh copy of each run
-    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
     pub run_rerun: Vec<u64>,
     /// Delete runs that are not running, with their logs
-    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
     pub run_remove: Vec<u64>,
     /// Hold queued runs
-    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_stash: Vec<u64>,
     /// Release held or delayed runs
-    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
     pub run_enqueue: Vec<u64>,
     /// Remove finished runs, of --run-group only when given
     #[arg(long, help_heading = RUNS_HELP_HEADING)]
@@ -388,7 +390,7 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING)]
     pub run_group_add: Option<String>,
     /// Delete an empty run group
-    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING)]
+    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_group_completer))]
     pub run_group_remove: Option<String>,
     /// How many runs of --run-group start at once
     #[arg(

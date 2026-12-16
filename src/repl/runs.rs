@@ -9,8 +9,11 @@ use crate::runs::paths::RunsPaths;
 use crate::runs::submit::SubmitRequest;
 use crate::utils::NO_COLOR;
 use anyhow::{Context, Result, anyhow};
-use clap::Parser;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Arg, Command, CommandFactory, Parser};
+use clap_complete::ArgValueCompleter;
 use is_terminal::IsTerminal;
+use std::ffi::OsStr;
 use tokio::runtime::Handle;
 
 /// The last line of every `.runs` command's output in the TUI.
@@ -323,6 +326,206 @@ fn flags_action(args: Vec<String>) -> Result<Option<RunsAction>> {
     RunsAction::from_cli(&cli)
 }
 
+/// Completions after `.runs`, `args` ending with the word being typed: the
+/// verbs' words, then the flags the verb takes, and the values of the flag
+/// before the word. Other words are values of the verb's own flag, as
+/// `cli_args` passes them, so they complete as its shell completer does.
+pub(crate) fn completions(args: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((typed, before)) = args.split_last() else {
+        return Vec::new();
+    };
+    let before: Vec<String> = before.iter().map(ToString::to_string).collect();
+    let Some((row, rest)) = find_row(&before) else {
+        return verb_words(&before);
+    };
+    if row.verb == Verb::Help {
+        return Vec::new();
+    }
+    let mut command = Cli::command();
+    command.build();
+    let valued = match rest.last() {
+        Some(previous) if find_arg(&command, previous).is_some_and(takes_values) => {
+            previous.as_str()
+        }
+        _ if typed.starts_with('-') => return flags(&mut command, row),
+        _ => row.flag,
+    };
+    flag_values(&command, valued, typed)
+}
+
+/// The next word of each verb whose words start with `typed`, once each: a
+/// verb's last word with its summary, and a word that only starts longer
+/// verbs with the words that may follow it.
+fn verb_words(typed: &[String]) -> Vec<(String, Option<String>)> {
+    let mut rows: Vec<(String, Option<String>)> = Vec::new();
+    for row in VERBS {
+        let words: Vec<&str> = row.words.split(' ').collect();
+        let continues =
+            words.len() > typed.len() && words.iter().zip(typed).all(|(word, token)| word == token);
+        if !continues {
+            continue;
+        }
+        let next = words[typed.len()];
+        let value = format!("{next} ");
+        if rows.iter().any(|(seen, _)| *seen == value) {
+            continue;
+        }
+        let description = if words.len() == typed.len() + 1 {
+            row.summary.to_string()
+        } else {
+            let prefix = &words[..=typed.len()];
+            let followers: Vec<&str> = VERBS
+                .iter()
+                .filter_map(|other| {
+                    let words: Vec<&str> = other.words.split(' ').collect();
+                    (words.len() > prefix.len() && words[..prefix.len()] == *prefix)
+                        .then(|| words[prefix.len()])
+                })
+                .collect();
+            format!("{next} <{}>", followers.join("|"))
+        };
+        rows.push((value, Some(description)));
+    }
+    rows
+}
+
+fn find_arg<'a>(command: &'a Command, token: &str) -> Option<&'a Arg> {
+    if let Some(long) = token.strip_prefix("--") {
+        return command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(long));
+    }
+    let mut shorts = token.strip_prefix('-')?.chars();
+    match (shorts.next(), shorts.next()) {
+        (Some(short), None) => command
+            .get_arguments()
+            .find(|arg| arg.get_short() == Some(short)),
+        _ => None,
+    }
+}
+
+fn takes_values(arg: &Arg) -> bool {
+    arg.get_action().takes_values()
+}
+
+/// What the shell completer of `flag` offers for `typed`.
+fn flag_values(command: &Command, flag: &str, typed: &str) -> Vec<(String, Option<String>)> {
+    let Some(completer) = find_arg(command, flag).and_then(|arg| arg.get::<ArgValueCompleter>())
+    else {
+        return Vec::new();
+    };
+    completer
+        .complete(OsStr::new(typed))
+        .into_iter()
+        .filter(|candidate| !candidate.is_hide_set())
+        .map(|candidate| {
+            (
+                candidate.get_value().to_string_lossy().into_owned(),
+                candidate.get_help().map(ToString::to_string),
+            )
+        })
+        .collect()
+}
+
+/// The flags `row` takes, then `--help`: the flags clap accepts beside the
+/// verb's flag whose requirements, which clap names when the flag is given
+/// on its own, include the verb's flag, such as `--run-lines` for `log`.
+/// `submit` also takes every flag that requires nothing. Acceptance alone
+/// is not enough, as clap waives a requirement that conflicts with a flag
+/// given: `--run-kill 3 --run-label x` parses.
+fn flags(command: &mut Command, row: &VerbRow) -> Vec<(String, Option<String>)> {
+    let base = cli_args(row, &["1".to_string(), "1".to_string()]);
+    let alone = &base[..1];
+    let candidates: Vec<Arg> = command
+        .get_arguments()
+        .filter(|arg| {
+            !arg.is_hide_set()
+                && arg.get_long().is_some()
+                && !matches!(arg.get_id().as_str(), "help" | "version")
+        })
+        .cloned()
+        .collect();
+    let mut rows: Vec<(String, Option<String>)> = candidates
+        .iter()
+        .filter(|arg| {
+            let taken = match required_alone(command, alone, arg) {
+                Some(required) => required.iter().any(|flag| flag == row.flag),
+                None => row.verb == Verb::Submit,
+            };
+            taken && accepted(command, with_arg(&base, arg))
+        })
+        .filter_map(flag_row)
+        .collect();
+    rows.extend(
+        command
+            .get_arguments()
+            .find(|arg| arg.get_id() == "help")
+            .and_then(flag_row),
+    );
+    rows
+}
+
+/// The flags clap names as missing when `arg` is given alone, or `None`
+/// when it parses.
+fn required_alone(command: &mut Command, alone: &[String], arg: &Arg) -> Option<Vec<String>> {
+    let err = command
+        .try_get_matches_from_mut(with_arg(alone, arg))
+        .err()
+        .filter(|err| err.kind() == ErrorKind::MissingRequiredArgument)?;
+    let usages = match err.get(ContextKind::InvalidArg) {
+        Some(ContextValue::Strings(usages)) => usages.join(" "),
+        Some(ContextValue::String(usage)) => usage.clone(),
+        _ => String::new(),
+    };
+    Some(
+        usages
+            .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+            .filter(|word| word.starts_with("--"))
+            .map(ToString::to_string)
+            .collect(),
+    )
+}
+
+/// `args` with `arg` and a value for it right after the program name, since
+/// the prompt swallows every word from its first on. The value is one `arg`
+/// accepts where clap knows its values, as clap checks values before
+/// conflicts.
+fn with_arg(args: &[String], arg: &Arg) -> Vec<String> {
+    let (program, rest) = args
+        .split_first()
+        .expect("a command line names its program");
+    let mut argv = vec![program.clone()];
+    argv.extend(arg.get_long().map(|long| format!("--{long}")));
+    if takes_values(arg) {
+        let value = arg
+            .get_possible_values()
+            .first()
+            .map_or_else(|| "1".to_string(), |value| value.get_name().to_string());
+        let count = arg
+            .get_num_args()
+            .map_or(1, |range| range.min_values().max(1));
+        argv.extend(std::iter::repeat_n(value, count));
+    }
+    argv.extend_from_slice(rest);
+    argv
+}
+
+/// False when clap rejects `argv` for a conflict or a missing requirement.
+fn accepted(command: &mut Command, argv: Vec<String>) -> bool {
+    match command.try_get_matches_from_mut(argv) {
+        Ok(_) => true,
+        Err(err) => !matches!(
+            err.kind(),
+            ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+        ),
+    }
+}
+
+fn flag_row(arg: &Arg) -> Option<(String, Option<String>)> {
+    let long = arg.get_long()?;
+    Some((format!("--{long}"), arg.get_help().map(ToString::to_string)))
+}
+
 /// Runs `.runs <args>`, acting at once: a typed command asks no question.
 pub(crate) async fn run(args: Option<&str>) {
     run_with(
@@ -429,7 +632,6 @@ pub(super) async fn list_text(paths: &RunsPaths, group: Option<&str>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use crate::mesh::test_support::TempDir;
     use crate::repl::mesh::capture::{self, Stream};
     use crate::runs::engine::test_daemon::TestDaemon;
@@ -872,6 +1074,237 @@ mod tests {
         assert_eq!(
             list_text(paths, Some("reviews")).await.unwrap(),
             "error: no run group reviews (create it with --run-group-add reviews)\n"
+        );
+    }
+
+    fn row(value: &str, description: &str) -> (String, Option<String>) {
+        (value.to_string(), Some(description.to_string()))
+    }
+
+    fn values(rows: Vec<(String, Option<String>)>) -> Vec<String> {
+        rows.into_iter().map(|(value, _)| value).collect()
+    }
+
+    /// Puts the TUI up with run 1 (queued, labelled), run 2 (finished) and
+    /// the groups `default` and `reviews`, which completion then reads.
+    fn tui_with_runs() -> crate::tui::OwnerGuard {
+        use crate::runs::model::test_support::record;
+        use crate::runs::model::{GroupStatus, RunGroup, RunRecord, RunStatus, RunsSnapshot};
+        let guard = crate::tui::OwnerGuard::tui_for_test();
+        let group = |name: &str| RunGroup {
+            name: name.to_string(),
+            status: GroupStatus::Running,
+            parallel: 1,
+        };
+        crate::runs::completion::cache_snapshot(RunsSnapshot {
+            groups: vec![group("default"), group("reviews")],
+            runs: vec![
+                RunRecord {
+                    label: Some("nightly review".to_string()),
+                    ..record(1, "reviews", RunStatus::Queued)
+                },
+                RunRecord {
+                    prompt: Some("summarise the logs".to_string()),
+                    ..record(2, "default", RunStatus::Success)
+                },
+            ],
+        });
+        guard
+    }
+
+    #[test]
+    fn the_first_word_offers_every_verb_once_and_group_once() {
+        let offered = completions(&[""]);
+
+        let mut expected: Vec<(String, Option<String>)> = VERBS
+            .iter()
+            .filter(|row| !row.words.contains(' '))
+            .map(|verb| row(&format!("{} ", verb.words), verb.summary))
+            .collect();
+        let group_at = VERBS
+            .iter()
+            .position(|row| row.words.starts_with("group "))
+            .unwrap();
+        expected.insert(group_at, row("group ", "group <add|remove|parallel>"));
+        assert_eq!(offered, expected);
+        assert!(offered.contains(&row("help ", "List the runs commands")));
+        assert!(offered.contains(&row("kill ", Verb::Kill.row().summary)));
+    }
+
+    #[test]
+    fn after_group_the_group_verbs_are_offered_with_their_summaries() {
+        assert_eq!(
+            completions(&["group", ""]),
+            [
+                row("add ", Verb::GroupAdd.row().summary),
+                row("remove ", Verb::GroupRemove.row().summary),
+                row("parallel ", Verb::GroupParallel.row().summary),
+            ]
+        );
+        assert!(completions(&["frobnicate", ""]).is_empty());
+        assert!(completions(&["help", ""]).is_empty());
+    }
+
+    #[test]
+    fn a_verbs_flags_are_the_ones_clap_takes_only_beside_its_flag() {
+        let flags = |words: &[&str]| {
+            let mut args = words.to_vec();
+            args.push("--");
+            values(completions(&args))
+        };
+        for verb in ["kill", "wait", "start", "pause", "clean"] {
+            assert_eq!(flags(&[verb]), ["--run-group", "--help"], "{verb}");
+            assert_eq!(flags(&[verb, "3"]), ["--run-group", "--help"], "{verb}");
+        }
+        assert_eq!(flags(&["log", "3"]), ["--run-lines", "--help"]);
+        assert_eq!(flags(&["group", "add"]), ["--run-parallel", "--help"]);
+        for verb in [
+            &["show"][..],
+            &["follow"],
+            &["rerun"],
+            &["remove"],
+            &["stash"],
+            &["enqueue"],
+            &["groups"],
+            &["group", "remove"],
+            &["group", "parallel"],
+        ] {
+            assert_eq!(flags(verb), ["--help"], "{verb:?}");
+        }
+        let kill = completions(&["kill", "--"]);
+        assert_eq!(
+            kill[0].1.as_deref(),
+            Some("Group to submit to, or to list or act on (default: default)")
+        );
+    }
+
+    #[test]
+    fn submit_offers_every_flag_a_run_takes_and_no_action_flag() {
+        let offered = values(completions(&["submit", "--"]));
+        let mut command = Cli::command();
+        command.build();
+        let runs_actions: Vec<String> = command
+            .get_groups()
+            .find(|group| group.get_id() == "runs-action")
+            .unwrap()
+            .get_args()
+            .map(|id| id.to_string())
+            .collect();
+
+        for flag in [
+            "--model",
+            "--role",
+            "--agent",
+            "--session",
+            "--rag",
+            "--macro",
+            "--run-group",
+            "--run-label",
+            "--run-after",
+            "--run-stashed",
+            "--help",
+        ] {
+            assert!(offered.contains(&flag.to_string()), "{flag}: {offered:?}");
+        }
+        for flag in [
+            "--run",
+            "--run-kill",
+            "--list-runs",
+            "--run-parallel",
+            "--run-lines",
+            "--run-all",
+            "--headless",
+            "--tui",
+            "--repl",
+            "--version",
+        ] {
+            assert!(!offered.contains(&flag.to_string()), "{flag}: {offered:?}");
+        }
+        for arg in command.get_arguments() {
+            let Some(long) = arg.get_long() else {
+                continue;
+            };
+            let shown = offered.contains(&format!("--{long}"));
+            let action = runs_actions.contains(&arg.get_id().to_string());
+            assert!(
+                !(shown && (arg.is_hide_set() || arg.is_exclusive_set() || action)),
+                "--{long}"
+            );
+        }
+        assert_eq!(offered.iter().filter(|flag| *flag == "--help").count(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn ids_complete_by_verb_with_what_each_run_is_about() {
+        let _tui = tui_with_runs();
+        let unfinished = [row("1", "nightly review")];
+        let every = [row("1", "nightly review"), row("2", "summarise the logs")];
+
+        for verb in ["kill", "pause", "start", "wait", "stash", "enqueue"] {
+            assert_eq!(completions(&[verb, ""]), unfinished, "{verb}");
+            assert_eq!(completions(&[verb, "1", ""]), unfinished, "{verb}");
+        }
+        for verb in ["show", "log", "follow", "rerun", "remove"] {
+            assert_eq!(completions(&[verb, ""]), every, "{verb}");
+        }
+        assert!(completions(&["log", "1", "--run-lines", ""]).is_empty());
+        assert!(completions(&["clean", ""]).is_empty());
+        assert!(completions(&["group", "add", ""]).is_empty());
+        assert!(completions(&["submit", ""]).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn group_names_complete_after_the_group_flag_and_for_group_verbs() {
+        let _tui = tui_with_runs();
+        let groups = ["default", "reviews"];
+
+        for args in [
+            &["kill", "--run-group", ""][..],
+            &["kill", "1", "--run-group", ""],
+            &["clean", "--run-group", ""],
+            &["submit", "--run-group", ""],
+            &["submit", "-m", "x", "--run-group", ""],
+            &["group", "remove", ""],
+            &["group", "parallel", ""],
+        ] {
+            assert_eq!(values(completions(args)), groups, "{args:?}");
+        }
+        assert_eq!(
+            values(completions(&["kill", "--run-group", "rev"])),
+            ["reviews"]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn with_no_daemon_nothing_is_offered_and_no_daemon_starts() {
+        let dir = TempDir::new("repl-runs-completion");
+        let _cache =
+            crate::testing::EnvVarGuard::set(crate::utils::get_env_name("cache_dir"), &dir.path);
+
+        assert!(completions(&["kill", ""]).is_empty());
+        assert!(completions(&["show", ""]).is_empty());
+        assert!(completions(&["kill", "--run-group", ""]).is_empty());
+        assert!(!completions(&[""]).is_empty());
+
+        assert!(!RunsPaths::under(&dir.path).dir().exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_serving_daemon_answers_completion() {
+        let daemon = TestDaemon::start().await;
+        daemon.add_stashed(&[("COYOTE_RUN_ID", "4")]).await;
+        let cache_dir = daemon.paths().dir().parent().unwrap().to_path_buf();
+        let _cache =
+            crate::testing::EnvVarGuard::set(crate::utils::get_env_name("cache_dir"), &cache_dir);
+
+        assert_eq!(values(completions(&["kill", ""])), ["4"]);
+        assert_eq!(
+            values(completions(&["kill", "--run-group", ""])),
+            ["default"]
         );
     }
 }
