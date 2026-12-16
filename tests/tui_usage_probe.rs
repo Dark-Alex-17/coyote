@@ -4014,6 +4014,167 @@ mod models_popup {
         );
         quit_and_check(&mut pty);
     }
+
+    /// With `command_prefix: both`, a bare `/model` (the slash spelling)
+    /// opens the same pop-up.
+    #[test]
+    fn a_bare_slash_model_opens_the_popup() {
+        let dir = fresh_config_dir("probe-models-slash");
+        let _guard = TempDirGuard(dir.clone());
+        write_config(
+            &dir,
+            &format!("{MODELS}save_session: false\ncommand_prefix: both\n"),
+        );
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"/model\r").unwrap();
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("max-alpha-p7m")
+        });
+        assert!(
+            open.contains(TITLE) && open.contains("gamma-xl-p7m"),
+            "a bare `/model` opened no Models pop-up:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// The "Can" column carries the `/model` glyphs: the vision model
+    /// shows the eye, a model with reasoning levels lists them.
+    #[test]
+    fn the_can_column_shows_the_model_glyphs() {
+        let (mut pty, _guard) = boot("probe-models-glyphs", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("max-alpha-p7m")
+        });
+        let row = open
+            .split("max-alpha-p7m")
+            .nth(1)
+            .map(|rest| rest.chars().take(40).collect::<String>())
+            .unwrap_or_default();
+        assert!(
+            row.contains('\u{1f441}'),
+            "the vision model's row has no eye glyph:\n{open}"
+        );
+        let gamma = open
+            .split("gamma-xl-p7m")
+            .nth(1)
+            .map(|rest| rest.chars().take(60).collect::<String>())
+            .unwrap_or_default();
+        assert!(
+            gamma.contains("low") && gamma.contains("high"),
+            "the reasoning model's row lacks its levels:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// `c` on a row closes the pop-up and leaves `.model <id>` in the
+    /// composer without running it.
+    #[test]
+    fn c_puts_the_model_line_in_the_composer() {
+        let (mut pty, _guard) = boot("probe-models-c", 36, 120);
+        pty.send(b".model\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        key(&mut pty, b"/");
+        pty.send(b"alpha-max").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("1of4"));
+        key(&mut pty, b"\r");
+        key(&mut pty, b"c");
+        let after = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains(".modeldryrun:alpha-max-p7m")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains(".modeldryrun:alpha-max-p7m"),
+            "`c` did not put `.model dryrun:alpha-max-p7m` in the composer:\n{after}"
+        );
+        assert!(
+            after.contains("dryrun:dry-model.nosession"),
+            "`c` ran the switch instead of only filling the composer:\n{after}"
+        );
+        // Esc closes the completion palette the draft opened; the draft is
+        // then cleared on the way out.
+        key(&mut pty, ESC);
+        quit_declining_save(&mut pty);
+    }
+
+    /// Enter while a reply streams does not switch the model under the
+    /// running turn: the action says "Wait for the reply to finish".
+    #[test]
+    fn enter_mid_turn_leaves_the_running_turn_on_its_model() {
+        use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+        let dir = fresh_config_dir("probe-models-midturn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![
+            Reply::Streamed(vec![
+                Chunk::Text("part one mm7 ".to_string()),
+                Chunk::WaitFor(release.clone()),
+                Chunk::Text("reply done mm7".to_string()),
+            ]),
+            Reply::Text("spare mm7".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        let path = dir.join("config.yaml");
+        let config = std::fs::read_to_string(&path).unwrap().replace(
+            "      - name: fake-model\n",
+            "      - name: fake-other\n        max_input_tokens: 100000\n      - name: fake-model\n",
+        );
+        std::fs::write(&path, config).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+
+        let turn_at = pty.raw().len();
+        pty.send(b"hello mm7\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "partonemm7", turn_at, "the held stream");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("fake-other")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O o mid-turn opened no pop-up:\n{open}"
+        );
+        key(&mut pty, b"/");
+        pty.send(b"other").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("/other"));
+        key(&mut pty, b"\r");
+        key(&mut pty, b"\r");
+        let during = frame(&mut pty, 36, 120, |f| f.contains("Waitforthereplytofinish"));
+        assert!(
+            !during.contains("fake:fake-other.nosession"),
+            "the model switched under the running turn:\n{during}"
+        );
+        assert!(
+            during.contains("Waitforthereplytofinish") && during.contains(TITLE),
+            "Enter mid-turn did not stay in the pop-up with the wait reason:\n{during}"
+        );
+        std::fs::write(&release, b"").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("yourturn"));
+        for _ in 0..2 {
+            let at = repaint_in_place(&mut pty);
+            if !squeezed(&since(&pty, at)).contains(TITLE) {
+                break;
+            }
+            key(&mut pty, ESC);
+        }
+        wait_for_squeezed_after(&mut pty, "replydonemm7", turn_at, "the reply");
+        let end = frame(&mut pty, 36, 120, |f| f.contains("nosession"));
+        assert!(
+            end.contains("fake:fake-model.nosession"),
+            "the blocked switch still changed the model:\n{end}"
+        );
+        let transcript = quit_declining_save(&mut pty);
+        assert!(!transcript.contains("panicked"), "{transcript}");
+    }
 }
 
 mod chart_hint_never_stored {
