@@ -28,7 +28,7 @@ expression: harness.draw()
 " │                        │                                                                                           │ "
 " │                        │                                                                                           │ "
 " │                        │                                                                                           │ "
-" └j/k move  ^N/^P scroll  f follow  i details  Tab pane  q/Esc close──────────────────────────────────────────────────┘ "
+" └j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close───────────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 "                                                                                                                        "

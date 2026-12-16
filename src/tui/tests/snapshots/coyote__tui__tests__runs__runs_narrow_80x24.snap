@@ -16,7 +16,7 @@ expression: harness.draw()
 " │ 13:06:12 The migration adds a NOT NULL column without a default.           │ "
 " │ 13:06:20 tool warning: slack_ping: rate limited, retrying in 5s            │ "
 " │ 13:06:24 Call execute_command gh pr diff 1690 -- migrations/               │ "
-" └j/k move  ^N/^P scroll  f follow  i details  Tab pane  q/Esc close──────────┘ "
+" └j/k move  Space actions  / filter  ? keys  q/Esc close──────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "                                                                                "
