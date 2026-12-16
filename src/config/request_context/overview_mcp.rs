@@ -26,7 +26,7 @@ pub(crate) struct McpServerRow {
     pub(crate) tool_count: Option<usize>,
     pub(crate) missing_secrets: Vec<String>,
     pub(crate) needs_sign_in: bool,
-    /// Written to mcp.json after startup, so this session has not loaded it.
+    /// In mcp.json but not loaded by this session.
     pub(crate) restart_needed: bool,
 }
 

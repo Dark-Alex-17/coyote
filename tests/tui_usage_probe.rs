@@ -4219,8 +4219,8 @@ mod mcp_add_form {
         fs::read_to_string(guard.0.join("mcp.json")).unwrap()
     }
 
-    /// Spec: Save writes the server, the result shows the restart reminder, and
-    /// "the saved server appears in the MCP list after reload".
+    /// Save writes the server to mcp.json, the result shows the restart
+    /// reminder, and the reopened MCP list shows it as 'restart needed'.
     #[test]
     fn a_saved_stdio_server_is_written_and_listed_in_the_mcp_popup() {
         let (mut pty, guard) = boot("probe-mcp-add-save");
@@ -4269,8 +4269,8 @@ mod mcp_add_form {
         quit_and_check(&mut pty);
     }
 
-    /// Spec: invalid name, header and env values show under their
-    /// own field, and nothing is written.
+    /// Invalid name, header and env values show under their own field,
+    /// and nothing is written.
     #[test]
     fn bad_name_env_and_header_are_refused_under_their_own_fields() {
         let (mut pty, guard) = boot("probe-mcp-add-invalid");
@@ -4327,8 +4327,8 @@ mod mcp_add_form {
         quit_and_check(&mut pty);
     }
 
-    /// Spec: "`{{NAME}}` values are marked as in the vault or
-    /// missing." A reference typed into the form is marked missing.
+    /// A `{{NAME}}` reference typed into the form is marked as not in the
+    /// vault as soon as it is typed.
     #[test]
     fn a_typed_secret_reference_is_marked_as_not_in_the_vault() {
         let (mut pty, _guard) = boot("probe-mcp-add-marker");
@@ -4349,9 +4349,9 @@ mod mcp_add_form {
         quit_and_check(&mut pty);
     }
 
-    /// Spec: a missing env secret is asked inside the pop-up on
-    /// save, stored in the vault, and named in the result; nothing is
-    /// printed outside the pop-up.
+    /// A missing env secret is asked inside the pop-up on save, stored in
+    /// the vault, and named in the result; nothing is printed outside the
+    /// pop-up.
     #[test]
     fn a_missing_env_secret_is_asked_in_the_popup_and_stored() {
         let (mut pty, guard) = boot("probe-mcp-add-secret");
