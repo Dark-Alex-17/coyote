@@ -117,6 +117,43 @@ fn written_servers(no_workspace_mcp: bool) -> Map<String, Value> {
     servers
 }
 
+/// The names in mcp.json a restart would load, by the startup loader's
+/// rules: valid user entries, then valid workspace entries, read only when
+/// the user file exists and is not blank. Secrets are not checked.
+fn loadable_servers(no_workspace_mcp: bool) -> Vec<String> {
+    let Some(user) = fs::read_to_string(paths::mcp_config_file())
+        .ok()
+        .filter(|raw| !raw.trim().is_empty())
+    else {
+        return Vec::new();
+    };
+    let workspace = (!no_workspace_mcp)
+        .then(paths::workspace_mcp_config_file)
+        .flatten()
+        .and_then(|path| fs::read_to_string(path).ok());
+    let mut names = Vec::new();
+    for raw in std::iter::once(user).chain(workspace) {
+        let Some(Value::Object(entries)) = serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|mut root| root.get_mut("mcpServers").map(Value::take))
+        else {
+            continue;
+        };
+        for (name, entry) in entries {
+            let valid = serde_json::from_value::<McpServer>(entry).is_ok_and(|mut spec| {
+                // `validate` prints a warning for an empty `allowedTools`, which
+                // would land on the TUI's screen; it does not affect validity.
+                spec.allowed_tools = None;
+                spec.validate(&name).is_ok()
+            });
+            if valid {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
 fn written_transport(entry: &Value) -> Option<McpTransportType> {
     let transport = entry.get("type")?;
     serde_json::from_value(transport.clone()).ok()
@@ -167,16 +204,17 @@ fn needs_sign_in(
 }
 
 impl RequestContext {
-    /// Every configured server, loaded, left out for missing secrets or
-    /// written to mcp.json since startup, by name. A saved sign-in is read
-    /// as it is on disk, never refreshed.
+    /// Every configured server, loaded, left out for missing secrets, or in
+    /// mcp.json but not loaded when a restart would load it, by name. A saved
+    /// sign-in is read as it is on disk, never refreshed.
     pub(crate) fn mcp_overview(&self) -> Vec<McpServerRow> {
         let mcp_config = self.app.mcp_config.as_ref();
-        let written = written_servers(self.app.config.no_workspace_mcp);
+        let no_workspace_mcp = self.app.config.no_workspace_mcp;
+        let written = written_servers(no_workspace_mcp);
         let mut names = mcp_config
             .map(configured_mcp_server_ids)
             .unwrap_or_default();
-        names.extend(written.keys().cloned());
+        names.extend(loadable_servers(no_workspace_mcp));
         names.sort_unstable();
         names.dedup();
         let enabled = if self.agent_accepting_mcp_additions().is_some() {
@@ -363,7 +401,7 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{AppState, WORKSPACE_COYOTE_DIR_NAME, WorkingMode};
     use crate::mcp::{McpOAuthConfig, McpServersConfig};
     use crate::testing::TestConfigDirGuard;
     use indexmap::IndexMap;
@@ -502,7 +540,9 @@ mod tests {
 
         let rows = ctx.mcp_overview();
 
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "sqlite");
+        assert!(!rows[0].restart_needed);
         assert_eq!(rows[0].transport, Some("stdio"));
         assert_eq!(
             rows[0].target.as_deref(),
@@ -558,5 +598,60 @@ mod tests {
         assert_eq!(rows.len(), 1);
         assert!(rows[0].restart_needed);
         assert_eq!(rows[0].target.as_deref(), Some("echo hi"));
+    }
+
+    #[test]
+    #[serial]
+    fn an_entry_a_restart_would_reject_is_not_listed() {
+        let guard = TestConfigDirGuard::new("mcp-overview-invalid");
+        fs::write(
+            guard.path.join("mcp.json"),
+            r#"{"mcpServers":{"nocmd":{"type":"stdio"},"untyped":{"command":"echo"},"ok":{"type":"stdio","command":"echo","allowedTools":[]}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        let names: Vec<String> = ctx.mcp_overview().into_iter().map(|row| row.name).collect();
+
+        assert_eq!(names, ["ok"]);
+    }
+
+    #[test]
+    #[serial]
+    fn a_workspace_entry_without_a_user_mcp_json_is_not_listed() {
+        let guard = TestConfigDirGuard::new("mcp-overview-ws-only");
+        fs::write(
+            guard
+                .workspace_root()
+                .join(WORKSPACE_COYOTE_DIR_NAME)
+                .join("mcp.json"),
+            r#"{"mcpServers":{"ws":{"type":"stdio","command":"echo"}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        assert!(ctx.mcp_overview().is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn a_workspace_entry_beside_a_user_mcp_json_needs_a_restart() {
+        let guard = TestConfigDirGuard::new("mcp-overview-ws-and-user");
+        fs::write(guard.path.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        fs::write(
+            guard
+                .workspace_root()
+                .join(WORKSPACE_COYOTE_DIR_NAME)
+                .join("mcp.json"),
+            r#"{"mcpServers":{"ws":{"type":"stdio","command":"echo"}}}"#,
+        )
+        .unwrap();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+
+        let rows = ctx.mcp_overview();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "ws");
+        assert!(rows[0].restart_needed);
     }
 }
