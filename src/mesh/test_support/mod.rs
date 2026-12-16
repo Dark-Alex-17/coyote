@@ -1125,6 +1125,19 @@ pub(crate) async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) 
     }
 }
 
+/// Waits for the wall clock to reach the whole second after `farewell`. An announce
+/// stamp is cut to whole seconds, so an announce in the farewell's second reads as
+/// made before it and keeps the mark.
+#[cfg(unix)]
+pub(crate) async fn wait_past_the_second_of(farewell: SystemTime) {
+    let next_second = UNIX_EPOCH
+        + Duration::from_secs(farewell.duration_since(UNIX_EPOCH).unwrap().as_secs() + 1);
+    wait_until("the clock to pass the farewell's second", || {
+        SystemTime::now() >= next_second
+    })
+    .await;
+}
+
 /// Drops `runtime`'s path to `destination_hex` while its transport keeps the
 /// description, as an expired route leaves a held peer. Whether there was a path.
 #[cfg(unix)]

@@ -2139,7 +2139,7 @@ mod network {
     use crate::mesh::request::STATUS_PATH;
     use crate::mesh::test_support::{
         TransportRelay, closed_port, mesh_paths, started_runtime_on, started_runtime_on_with,
-        status_round_trip, wait_for_peer,
+        status_round_trip, wait_for_peer, wait_past_the_second_of,
     };
     use crate::mesh::trust::TrustOptions;
     use std::time::SystemTime;
@@ -2183,17 +2183,6 @@ mod network {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("{count} knock(s) were never filed");
-    }
-
-    /// Sleeps into the next whole wall-clock second. An announce stamp is cut to whole
-    /// seconds, so an announce in the farewell's second reads as made before it and
-    /// keeps the mark.
-    async fn sleep_into_the_next_second() {
-        let into = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .subsec_nanos();
-        tokio::time::sleep(Duration::from_nanos(u64::from(1_000_000_000 - into))).await;
     }
 
     /// A card from a session A trusts is kept as that session's and its person's
@@ -2596,14 +2585,13 @@ mod network {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(status_requests(a_rt), 0, "B never served A");
 
+        let farewell = SystemTime::now();
         assert_eq!(
-            a_rt.peers().mark_left(
-                &b_dest,
-                crate::mesh::peers::FarewellTime::Stamped(SystemTime::now())
-            ),
+            a_rt.peers()
+                .mark_left(&b_dest, crate::mesh::peers::FarewellTime::Stamped(farewell)),
             crate::mesh::peers::LeftMark::Marked
         );
-        sleep_into_the_next_second().await;
+        wait_past_the_second_of(farewell).await;
         b_rt.announce_on_connect().await.unwrap();
         let started = Instant::now();
         while a_rt.who_at(&b_dest).to_string() != "Beatrice / named-session" {
