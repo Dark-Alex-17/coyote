@@ -13089,22 +13089,29 @@ mod tests {
     }
 
     /// A bulletin goes to every trusted peer this node holds a path to, one that said
-    /// it left included; a trusted peer with no path and a trusted identity's row whose
-    /// destination does not parse are not in its audience.
+    /// it left included, in listing order, and the broadcast reports them in that order;
+    /// an untrusted reachable peer, a trusted peer with no path and a trusted identity's
+    /// row whose destination does not parse are not in its audience.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_bulletin_audience_is_the_reachable_trusted_peers() {
+    async fn a_bulletin_audience_is_the_reachable_trusted_peers_in_listing_order() {
         use crate::mesh::MeshSlot;
-        use crate::mesh::test_support::{PeerStub, started_runtime_on};
+        use crate::mesh::test_support::{PeerStub, TransportRelay, started_runtime_on};
         use crate::mesh::trust::TrustOptions;
         use rns_transport::iface::tcp_server::TcpServer;
 
-        let bea = PeerStub::listen(
-            "message-bulletin-audience-bea",
-            TcpServer::DEFAULT_CLIENT_MTU,
-        )
-        .await;
-        let started = started_runtime_on("message-bulletin-audience", bea.port()).await;
+        let relay = TransportRelay::start().await;
+        let mut stubs = Vec::new();
+        for tag in ["bea", "cee", "dee"] {
+            let stub = PeerStub::listen(
+                &format!("message-bulletin-audience-{tag}"),
+                TcpServer::DEFAULT_CLIENT_MTU,
+            )
+            .await;
+            relay.dial(stub.port()).await;
+            stubs.push(stub);
+        }
+        let started = started_runtime_on("message-bulletin-audience", relay.port).await;
         let runtime = started.runtime.clone();
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
@@ -13119,21 +13126,28 @@ mod tests {
             )
             .unwrap();
         let peers = runtime.peers();
-        bea.announce(None).await;
-        let destination = bea.destination_hex();
-        bea.wait_to_be_filed(&peers, &destination).await;
-        trust
-            .trust_destination(
-                slot.as_ref(),
-                &destination,
-                TrustOptions::default(),
-                SystemTime::now(),
-            )
-            .unwrap();
-        bea.wait_until_reachable(&runtime).await;
+        for (index, stub) in stubs.iter().enumerate() {
+            stub.announce(None).await;
+            let destination = stub.destination_hex();
+            stub.wait_to_be_filed(&peers, &destination).await;
+            if index < 2 {
+                trust
+                    .trust_destination(
+                        slot.as_ref(),
+                        &destination,
+                        TrustOptions::default(),
+                        SystemTime::now(),
+                    )
+                    .unwrap();
+            }
+            stub.wait_until_reachable(&runtime).await;
+        }
         file_peer(&runtime, &hex_lower(&[0xc4; 16]), &trusted_identity);
         file_peer(&runtime, "not-a-destination-hash", &trusted_identity);
-        mark_peer_left(&runtime, &destination);
+        let (bea, cee) = (stubs[0].destination_hex(), stubs[1].destination_hex());
+        mark_peer_left(&runtime, &bea);
+        let mut expected = vec![bea, cee];
+        expected.sort();
 
         let audience: Vec<String> = runtime
             .bulletin_audience()
@@ -13142,9 +13156,23 @@ mod tests {
             .into_iter()
             .map(|peer| peer.destination_hash)
             .collect();
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();
+        let reported: Vec<String> = runtime
+            .broadcast(&bulletin)
+            .await
+            .unwrap()
+            .recipients
+            .into_iter()
+            .map(|report| report.destination)
+            .collect();
 
-        assert_eq!(audience, [destination]);
+        assert_eq!(audience, expected);
+        assert_eq!(reported, expected);
         assert!(slot.stop().await.unwrap());
-        bea.stop().await;
+        for stub in stubs {
+            stub.stop().await;
+        }
+        relay.stop().await;
     }
 }
