@@ -30,6 +30,7 @@ use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short}
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
 
+use rns_transport::hash::AddressHash;
 use rns_transport::rand_core::{OsRng, RngCore};
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -1356,6 +1357,59 @@ fn peer_row(listed: &Value, destination: &str) -> Value {
         .unwrap_or_else(|| panic!("no row for {destination}: {listed}"))
 }
 
+/// Why a listing on `node` read `destination` unreachable: how long it took, the restore
+/// pass's debug lines logged from `mark` on, the route book's refresh claim, whether
+/// rnsd's path table still holds the path, and when the path came back after.
+async fn held_path_report(
+    node: &Node,
+    destination: &str,
+    listing: &str,
+    took: Duration,
+    mark: usize,
+) -> String {
+    const RESTORE_LINES: [&str; 3] = [
+        "Mesh asked rnsd for",
+        "Mesh got no answer from rnsd's path table",
+        "Mesh could not read rnsd's path table",
+    ];
+    let debug_lines: Vec<String> = crate::testing::debug_snapshot()
+        .into_iter()
+        .skip(mark)
+        .filter(|line| RESTORE_LINES.iter().any(|prefix| line.starts_with(prefix)))
+        .collect();
+    let hash = AddressHash::new_from_hex_string(destination).unwrap();
+    let key = hash.to_hex_string();
+    let book = node.runtime.route_book();
+    let claim_age = book.refresh_age(&key);
+    let in_flight = book.refresh_in_flight(&key);
+    let rnsd_holds = match node.runtime.transport_handle().await {
+        Some(transport) => node
+            .runtime
+            .routes(&transport)
+            .rnsd_holds(&[hash])
+            .await
+            .map(|held| held.contains(&hash)),
+        None => None,
+    };
+    let started = Instant::now();
+    let mut came_back = None;
+    while started.elapsed() < PATH_REFRESH_WAIT {
+        if node.runtime.path_known(destination).await {
+            came_back = Some(started.elapsed());
+            break;
+        }
+        sleep(POLL).await;
+    }
+    let came_back = came_back.map_or_else(|| "never".to_string(), |at| format!("{at:?}"));
+    format!(
+        "\n{listing} took {took:?} against PATH_REFRESH_WAIT {PATH_REFRESH_WAIT:?}\
+         \ndebug lines during the listing (process-wide): {debug_lines:#?}\
+         \nrefresh claim for B: age {claim_age:?}, in flight {in_flight}\
+         \nrnsd's path table holds B: {rnsd_holds:?}\
+         \nB's path came back after the listing: {came_back}"
+    )
+}
+
 async fn wait_for_propagation_node(node: &Node, pn_hash: &str) {
     let nodes = node.runtime.propagation_nodes();
     wait_until("the propagation node to be filed", || {
@@ -2475,20 +2529,33 @@ async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
         assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
         assert!(!a.runtime.path_known(&b_hash).await);
 
+        let mark = crate::testing::debug_snapshot().len();
+        let started = Instant::now();
         match listing {
             Listing::PeopleList => {
                 let out = crate::repl::mesh::capture::run_line(&app, "people list").await;
+                let took = started.elapsed();
                 let row = out
                     .lines()
                     .find(|line| line.contains(&format!(" / {}", short(&b_hash))))
                     .unwrap_or_else(|| panic!("no row for B: {out}"));
-                assert!(!row.contains("no route"), "{out}");
+                assert!(
+                    !row.contains("no route"),
+                    "{out}{}",
+                    held_path_report(&a, &b_hash, &format!("{listing:?}"), took, mark).await
+                );
             }
             Listing::PeersTool | Listing::PeersToolWithStatus => {
                 let with_status = listing == Listing::PeersToolWithStatus;
                 let listed = peers_tool(&app, &json!({ "with_status": with_status })).await;
+                let took = started.elapsed();
                 let row = peer_row(&listed, &b_hash);
-                assert_eq!(row["reachable"], true, "{listing:?}: {row}");
+                assert_eq!(
+                    row["reachable"],
+                    true,
+                    "{listing:?}: {row}{}",
+                    held_path_report(&a, &b_hash, &format!("{listing:?}"), took, mark).await
+                );
                 if with_status {
                     assert!(row.get("status").is_some(), "{listing:?}: {row}");
                 }
@@ -2597,13 +2664,15 @@ async fn a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again() {
     assert!(a.runtime.path_known(&b_hash).await);
 
     assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
+    let mark = crate::testing::debug_snapshot().len();
     let started = Instant::now();
     let listed = peers_tool(&app, &json!({})).await;
     let took = started.elapsed();
     assert_eq!(
         peer_row(&listed, &b_hash)["reachable"],
         json!(true),
-        "first listing: {listed}"
+        "first listing: {listed}{}",
+        held_path_report(&a, &b_hash, "PeersTool", took, mark).await
     );
     assert!(
         took < PATH_REFRESH_WAIT + REFRESH_SLACK,

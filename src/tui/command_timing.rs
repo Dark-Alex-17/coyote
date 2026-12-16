@@ -42,6 +42,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".keys", Timing::Now),
     (".threads", Timing::Now),
     (".runs", Timing::Now),
+    (".notifications", Timing::Now),
     (".info", Timing::Now),
     (".info role", Timing::Now),
     (".info session", Timing::Now),

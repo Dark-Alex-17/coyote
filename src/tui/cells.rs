@@ -577,6 +577,9 @@ pub(super) enum Cell {
         /// For a `!` line, whose output folds like a tool row's, whether
         /// it is open; None for a command that never folds.
         fold: Option<bool>,
+        /// A dim tip drawn under the output. It is never part of
+        /// `output`, so nothing that reads the output carries it.
+        hint: Option<String>,
         cache: LineCache,
     },
     /// Dim lines: tool output that belongs to no tool row, such as a
@@ -881,6 +884,7 @@ impl Cell {
             opened: false,
             rewind_barrier: None,
             fold: None,
+            hint: None,
             cache: LineCache::default(),
         }
     }
@@ -1430,6 +1434,7 @@ impl Cell {
                 name,
                 output,
                 fold,
+                hint,
                 cache,
                 ..
             } => cache.get(width, || {
@@ -1456,6 +1461,9 @@ impl Cell {
                 let mut lines = vec![Line::from(Span::styled(header, faded))];
                 if !output.is_empty() {
                     lines.extend(render::preformatted_lines(output));
+                }
+                if let Some(hint) = hint {
+                    lines.extend(render::plain_lines(hint, width, faded));
                 }
                 lines
             }),

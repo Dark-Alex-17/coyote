@@ -123,6 +123,7 @@ pub struct AppConfig {
     pub theme: Option<String>,
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
+    pub tui_command_hints: bool,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -248,6 +249,7 @@ impl Default for AppConfig {
             theme: None,
             tui_chart_height: 12,
             tui_chart_hint: false,
+            tui_command_hints: true,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -374,6 +376,7 @@ impl AppConfig {
             theme: config.theme,
             tui_chart_height: config.tui_chart_height,
             tui_chart_hint: config.tui_chart_hint,
+            tui_command_hints: config.tui_command_hints,
             tui_composer_markdown: config.tui_composer_markdown,
             auto_expand_thinking: config.auto_expand_thinking,
             left_prompt: config.left_prompt,
@@ -792,6 +795,9 @@ impl AppConfig {
         }
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_chart_hint")) {
             self.tui_chart_hint = v;
+        }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_command_hints")) {
+            self.tui_command_hints = v;
         }
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
             self.tui_composer_markdown = v;
@@ -1514,6 +1520,29 @@ mod tests {
         app.tui_chart_hint = true;
         app.load_envs();
         assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_command_hints() {
+        let env_name = get_env_name("tui_command_hints");
+        assert_eq!(env_name, "COYOTE_TUI_COMMAND_HINTS");
+        let mut app = AppConfig::default();
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_command_hints);
+        drop(off);
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert!(app.tui_command_hints);
+        drop(on);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_command_hints = false;
+        app.load_envs();
+        assert!(!app.tui_command_hints);
     }
 
     #[test]

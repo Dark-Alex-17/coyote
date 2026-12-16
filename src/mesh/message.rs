@@ -3179,7 +3179,7 @@ impl MeshRuntime {
 /// The longest one listing or warm-up pass spends, in all, looking for the paths it lacks,
 /// reading rnsd's path table, asking for paths and waiting for them. The path table read
 /// gets what is left of it, not its own `PATH_READ_BUDGET`.
-pub(crate) const PATH_REFRESH_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const PATH_REFRESH_WAIT: Duration = Duration::from_secs(3);
 /// The most destinations one listing or warm-up pass asks rnsd for.
 const PATH_REFRESH_MAX: usize = 32;
 /// How often the paths asked for are looked for while waiting on them.
