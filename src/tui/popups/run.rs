@@ -5,8 +5,8 @@ pub(crate) use super::kit::BannerKind;
 
 use super::kit::Banner;
 use super::{PopupCx, PopupKey, RunResult};
-use crate::config::RequestContext;
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, input_default_text};
+use crate::config::{AppState, RequestContext};
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter, input_default_text};
 use crate::tui::keys::PopupPane;
 use crate::tui::plain_text;
 use crate::tui::sink::unattended_answer;
@@ -32,6 +32,8 @@ const CHOICE_HINT: &str = " Up/Down choose  Enter answer  Esc cancel ";
 /// on another action.
 pub(crate) const WAIT_FOR_REPLY: &str = "Wait for the reply to finish";
 pub(crate) const ANOTHER_RUN: &str = "Another action is running";
+/// Why a detached action does not start once coyote has begun to exit.
+pub(crate) const EXITING: &str = "Coyote is exiting";
 
 /// An action built in an area's file; its `Ok` text becomes the pop-up's
 /// ok banner.
@@ -42,11 +44,29 @@ pub(crate) type TypedJob = Box<
         + Send,
 >;
 
+/// An action that runs without the context, beside a turn if one runs,
+/// so it may only read and write files and the vault. Nothing it prints
+/// is captured, and it would land in the turn's output: its `Ok` text is
+/// its only way to report.
+pub(crate) type DetachedJob =
+    Box<dyn FnOnce(&AppState, &dyn Prompter) -> anyhow::Result<String> + Send>;
+
 #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) enum PopupJob {
     /// A REPL line, run exactly as if it had been typed.
     Line(String),
     Call(TypedJob),
+    Detached(DetachedJob),
+}
+
+impl PopupJob {
+    /// Why the job cannot start now, if it cannot.
+    pub(crate) fn blocked(&self, cx: &PopupCx) -> Option<&'static str> {
+        match self {
+            Self::Line(_) | Self::Call(_) => stay_blocked(cx),
+            Self::Detached(_) => detached_blocked(cx),
+        }
+    }
 }
 
 /// Names a pop-up's action from the moment it is asked for, so its
@@ -67,6 +87,7 @@ impl fmt::Debug for PopupRun {
         let kind = match self.job {
             PopupJob::Line(_) => "Line",
             PopupJob::Call(_) => "Call",
+            PopupJob::Detached(_) => "Detached",
         };
         f.debug_struct("PopupRun")
             .field("id", &self.id)
@@ -114,6 +135,12 @@ pub(crate) fn stay_blocked(cx: &PopupCx) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Why a [`PopupJob::Detached`] action cannot start now, if it cannot:
+/// only another action running stops it, never a turn.
+pub(crate) fn detached_blocked(cx: &PopupCx) -> Option<&'static str> {
+    cx.run_in_flight.then_some(ANOTHER_RUN)
 }
 
 /// A question a pop-up's action asked, answered over the pop-up instead

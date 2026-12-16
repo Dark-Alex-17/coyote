@@ -707,6 +707,12 @@ pub(crate) struct PopupPrompter {
 }
 
 impl PopupPrompter {
+    /// A pop-up prompter for `run` that hands everything but its
+    /// questions to `seated`.
+    pub(crate) fn new(run: RunId, tx: UnboundedSender<UiMsg>, seated: Arc<dyn Prompter>) -> Self {
+        Self { run, tx, seated }
+    }
+
     /// Seats a pop-up prompter for `run` on `ctx` until the guard drops,
     /// which puts back the prompter it wrapped.
     pub(crate) fn seat(
@@ -715,11 +721,7 @@ impl PopupPrompter {
         tx: UnboundedSender<UiMsg>,
     ) -> SeatedPopupPrompter<'_> {
         let seated = Arc::clone(&ctx.prompter);
-        ctx.prompter = Arc::new(Self {
-            run,
-            tx,
-            seated: Arc::clone(&seated),
-        });
+        ctx.prompter = Arc::new(Self::new(run, tx, Arc::clone(&seated)));
         SeatedPopupPrompter { ctx, seated }
     }
 }

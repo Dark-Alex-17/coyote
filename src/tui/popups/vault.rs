@@ -1,14 +1,14 @@
 //! The vault pop-up: its secrets, what refers to each, and the actions
 //! that reveal, add, update and delete them.
 
+use super::kit::Banner;
 use super::kit::actions::{Action, ActionList};
 use super::kit::detail::{DetailPane, DetailView, Section};
 use super::kit::dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
 use super::kit::form::{Field, FormState, FormView, Secret, Value};
 use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_panes};
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
-use super::kit::{Banner, BannerKind};
-use super::run::{PopupJob, result_banner, stay_blocked};
+use super::run::{PopupJob, detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::tui::help::MARGIN;
@@ -41,9 +41,6 @@ const VALUE: &str = "Value";
 const REQUIRED: &str = "Required.";
 const HIDDEN: &str = "•••••••••••••••• (hidden: r to reveal)";
 const OVERWRITE: &str = "Already in the vault. Saving replaces its value.";
-/// The check mark the vault prints before its own success line, which
-/// the banner draws already.
-const PRINTED_MARK: &str = "✓ ";
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys
 const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
 const WIDE_HINTS: HintLadder = &[
@@ -271,23 +268,14 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.blocked = stay_blocked(cx);
+        self.blocked = detached_blocked(cx);
         self.width = cx.width;
     }
 
-    /// The vault's own success line starts with the check mark the
-    /// banner draws, so the banner leaves it out. The banner sits in the
-    /// detail pane, so a folded screen opens it in the list's place.
+    /// The banner sits in the detail pane, so a folded screen opens it in
+    /// the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
-        self.banner = result_banner(&result).map(|mut banner| {
-            if banner.kind == BannerKind::Ok
-                && let Some(first) = banner.paragraphs.first_mut()
-                && let Some(text) = first.strip_prefix(PRINTED_MARK)
-            {
-                *first = text.to_string();
-            }
-            banner
-        });
+        self.banner = result_banner(&result);
         if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
@@ -480,7 +468,7 @@ impl State {
     }
 
     /// Closes the form and runs its write, unless the form is not ready
-    /// or the context is busy, which the form then says.
+    /// or another action is running, which the form then says.
     fn save(&mut self) -> PopupOutcome {
         let Mode::Form(form) = &mut self.mode else {
             return PopupOutcome::None;
@@ -509,8 +497,8 @@ impl State {
         PopupOutcome::Run(save_job(name, value, replace))
     }
 
-    /// Closes the dialog and runs the delete, unless the context is busy,
-    /// which the banner then says.
+    /// Closes the dialog and runs the delete, unless another action is
+    /// running, which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
@@ -711,36 +699,22 @@ fn reference_line(reference: &Reference) -> String {
 /// Writes the form's value: over the old one when the vault has the
 /// name, since the vault refuses to add a name it has.
 fn save_job(name: String, value: Secret, replace: bool) -> PopupJob {
-    PopupJob::Call(Box::new(move |ctx| {
-        Box::pin(async move {
-            let vault = &ctx.app.vault;
-            if replace {
-                vault.update_secret_value(&name, value.expose())?;
-                Ok(format!("Secret '{name}' updated in the vault."))
-            } else {
-                vault.set_secret_value(&name, value.expose())?;
-                Ok(format!("Secret '{name}' added to the vault."))
-            }
-        })
+    PopupJob::Detached(Box::new(move |app, _| {
+        if replace {
+            app.vault.update_secret_value(&name, value.expose())?;
+            Ok(format!("Secret '{name}' updated in the vault."))
+        } else {
+            app.vault.set_secret_value(&name, value.expose())?;
+            Ok(format!("Secret '{name}' added to the vault."))
+        }
     }))
 }
 
 fn delete_job(name: String) -> PopupJob {
-    PopupJob::Call(Box::new(move |ctx| {
-        Box::pin(async move {
-            ctx.app.vault.delete_secret(&name)?;
-            Ok(deleted_text(&name, crate::tui::output_captured()))
-        })
+    PopupJob::Detached(Box::new(move |app, _| {
+        app.vault.delete_secret_value(&name)?;
+        Ok(format!("Secret '{name}' deleted from the vault."))
     }))
-}
-
-/// The vault prints its own line, which a captured run already shows.
-fn deleted_text(name: &str, captured: bool) -> String {
-    if captured {
-        String::new()
-    } else {
-        format!("Secret '{name}' deleted from the vault.")
-    }
 }
 
 /// The form boxed in the middle of `upper`, as tall as its rows need, on
@@ -799,7 +773,7 @@ mod tests {
     use super::*;
     use crate::config::{AppState, WorkingMode};
     use crate::testing::{TempLocalVault, TestConfigDirGuard};
-    use crate::tui::popups::run::{ANOTHER_RUN, TypedJob, WAIT_FOR_REPLY};
+    use crate::tui::popups::run::{ANOTHER_RUN, BannerKind, DetachedJob, WAIT_FOR_REPLY};
     use crate::vault::Vault;
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
@@ -900,12 +874,18 @@ mod tests {
         terminal.backend().to_string()
     }
 
-    fn call(outcome: PopupOutcome) -> TypedJob {
+    fn detached(outcome: PopupOutcome) -> DetachedJob {
         match outcome {
-            PopupOutcome::Run(PopupJob::Call(job)) => job,
+            PopupOutcome::Run(PopupJob::Detached(job)) => job,
             PopupOutcome::Run(PopupJob::Line(line)) => panic!("the action ran a line: {line}"),
+            PopupOutcome::Run(PopupJob::Call(_)) => panic!("the action needs the context"),
             _ => panic!("the action ran nothing"),
         }
+    }
+
+    /// Runs `outcome`'s job as the loop would, on `ctx`'s app state.
+    fn run(outcome: PopupOutcome, ctx: &RequestContext) -> anyhow::Result<String> {
+        detached(outcome)(&ctx.app, ctx.prompter.as_ref())
     }
 
     fn context(vault: Vault) -> RequestContext {
@@ -992,7 +972,7 @@ mod tests {
         press(&mut state, PopupKey::BackTab);
         type_text(&mut state, "_2");
         assert!(!draw(&state, 120, 36).contains("Already in the vault."));
-        drop(call(press(&mut state, save())));
+        drop(detached(press(&mut state, save())));
         assert_eq!(state.pane(), PopupPane::List);
     }
 
@@ -1032,17 +1012,17 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
         press(&mut state, PopupKey::Act('D'));
         press(&mut state, PopupKey::Down);
-        drop(call(press(&mut state, PopupKey::Enter)));
+        drop(detached(press(&mut state, PopupKey::Enter)));
         assert_eq!(state.pane(), PopupPane::List);
     }
 
-    /// While the context is busy, the actions that need it say why and
-    /// open nothing; `r` only reads, so it stays.
+    /// While another action runs, the writes say why and open nothing;
+    /// `r` only reads, so it stays.
     #[test]
-    fn a_busy_context_disables_the_actions_that_need_it() {
+    fn a_running_action_disables_the_writes() {
         let mut state = state(&SECRETS);
         let busy = PopupCx {
-            turn_running: true,
+            run_in_flight: true,
             ..cx(120)
         };
         for key in ['u', 'n', 'D'] {
@@ -1053,10 +1033,7 @@ mod tests {
             assert_eq!(state.pane(), PopupPane::List, "{key}");
         }
         let shown = draw(&state, 120, 36);
-        assert!(
-            shown.contains("update: Wait for the reply to finish"),
-            "{shown}"
-        );
+        assert!(shown.contains(&format!("update: {ANOTHER_RUN}")), "{shown}");
         assert!(matches!(
             state.on_key(PopupKey::Act('r'), &busy),
             PopupOutcome::LoadDetail(_)
@@ -1068,24 +1045,34 @@ mod tests {
         type_text(&mut state, "value");
         assert!(matches!(state.on_key(save(), &busy), PopupOutcome::None));
         assert_eq!(state.pane(), PopupPane::Form);
-        assert!(draw(&state, 120, 36).contains("Wait for the reply to finish"));
+        assert!(draw(&state, 120, 36).contains(ANOTHER_RUN));
     }
 
+    /// A turn running leaves every write enabled: they touch only the
+    /// vault, never the context the turn holds.
     #[test]
-    fn a_result_shows_once_in_the_banner() {
+    fn a_running_turn_leaves_the_writes_enabled() {
         let mut state = state(&SECRETS);
-        state.on_result(RunResult {
-            output: "✓ Secret 'DOCS_TOKEN' deleted from the vault.".to_string(),
-            error: None,
-            cancelled: false,
-        });
-        assert_eq!(
-            state.banner,
-            Some(Banner {
-                kind: BannerKind::Ok,
-                paragraphs: vec!["Secret 'DOCS_TOKEN' deleted from the vault.".to_string()],
-            })
-        );
+        let turn = PopupCx {
+            turn_running: true,
+            ..cx(120)
+        };
+        state.on_context(&turn);
+        let shown = draw(&state, 120, 36);
+        assert!(!shown.contains(WAIT_FOR_REPLY), "{shown}");
+
+        state.on_key(PopupKey::Act('u'), &turn);
+        type_text(&mut state, "value");
+        drop(detached(state.on_key(save(), &turn)));
+        state.on_key(PopupKey::Act('n'), &turn);
+        type_text(&mut state, "NEW");
+        press(&mut state, PopupKey::Tab);
+        type_text(&mut state, "value");
+        drop(detached(state.on_key(save(), &turn)));
+        state.on_key(PopupKey::Act('D'), &turn);
+        state.on_key(PopupKey::Down, &turn);
+        drop(detached(state.on_key(PopupKey::Enter, &turn)));
+        assert!(state.banner.is_none());
     }
 
     #[test]
@@ -1101,7 +1088,7 @@ mod tests {
         assert!(blocked.contains(ANOTHER_RUN), "{blocked}");
 
         state.on_result(RunResult {
-            output: "✓ Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            output: "Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
             error: None,
             cancelled: false,
         });
@@ -1111,13 +1098,13 @@ mod tests {
     }
 
     #[test]
-    fn delete_confirmed_on_a_busy_context_runs_nothing_and_says_why() {
+    fn delete_confirmed_while_another_action_runs_runs_nothing_and_says_why() {
         let mut state = state(&SECRETS);
         press(&mut state, PopupKey::Down);
         press(&mut state, PopupKey::Act('D'));
         press(&mut state, PopupKey::Down);
         let busy = PopupCx {
-            turn_running: true,
+            run_in_flight: true,
             ..cx(120)
         };
         state.on_context(&busy);
@@ -1130,7 +1117,7 @@ mod tests {
             state.banner,
             Some(Banner {
                 kind: BannerKind::Error,
-                paragraphs: vec![WAIT_FOR_REPLY.to_string()],
+                paragraphs: vec![ANOTHER_RUN.to_string()],
             })
         );
     }
@@ -1170,15 +1157,6 @@ mod tests {
     }
 
     #[test]
-    fn a_delete_names_the_secret_only_when_the_vault_line_is_not_captured() {
-        assert_eq!(
-            deleted_text("DOCS_TOKEN", false),
-            "Secret 'DOCS_TOKEN' deleted from the vault."
-        );
-        assert_eq!(deleted_text("DOCS_TOKEN", true), "");
-    }
-
-    #[test]
     fn an_error_on_an_empty_vault_is_drawn() {
         let mut state = state(&[]);
         state.on_result(RunResult {
@@ -1199,7 +1177,7 @@ mod tests {
         let mut state = state(&SECRETS);
         state.on_key(PopupKey::Down, &cx(80));
         state.on_result(RunResult {
-            output: "✓ Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            output: "Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
             error: None,
             cancelled: false,
         });
@@ -1215,7 +1193,7 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
     }
 
-    /// Every action on a name with a space and quotes runs a call on that
+    /// Every action on a name with a space and quotes runs a job on that
     /// exact name, never a REPL line, which would keep the quotes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
@@ -1223,7 +1201,7 @@ mod tests {
         let _config = TestConfigDirGuard::new("vault-popup-odd-name");
         let store = TempLocalVault::new("popup-odd-name");
         store.vault.set_secret_value(ODD, "one").unwrap();
-        let mut ctx = context(store.vault.clone());
+        let ctx = context(store.vault.clone());
         let mut state = state(&[ODD]);
 
         assert!(matches!(
@@ -1234,7 +1212,7 @@ mod tests {
 
         press(&mut state, PopupKey::Act('u'));
         type_text(&mut state, "two");
-        let text = call(press(&mut state, save()))(&mut ctx).await.unwrap();
+        let text = run(press(&mut state, save()), &ctx).unwrap();
         assert_eq!(text, "Secret 'my 'odd' key' updated in the vault.");
         assert_eq!(store.vault.get_secret(ODD, false).unwrap(), "two");
 
@@ -1242,7 +1220,7 @@ mod tests {
         type_text(&mut state, ODD);
         press(&mut state, PopupKey::Tab);
         type_text(&mut state, "three");
-        call(press(&mut state, save()))(&mut ctx).await.unwrap();
+        run(press(&mut state, save()), &ctx).unwrap();
         assert_eq!(store.vault.get_secret(ODD, false).unwrap(), "three");
 
         let new = "new 'odd' name";
@@ -1250,25 +1228,24 @@ mod tests {
         type_text(&mut state, new);
         press(&mut state, PopupKey::Tab);
         type_text(&mut state, "four");
-        let text = call(press(&mut state, save()))(&mut ctx).await.unwrap();
+        let text = run(press(&mut state, save()), &ctx).unwrap();
         assert_eq!(text, "Secret 'new 'odd' name' added to the vault.");
         assert_eq!(store.vault.get_secret(new, false).unwrap(), "four");
 
         press(&mut state, PopupKey::Act('D'));
         press(&mut state, PopupKey::Down);
-        call(press(&mut state, PopupKey::Enter))(&mut ctx)
-            .await
-            .unwrap();
+        let text = run(press(&mut state, PopupKey::Enter), &ctx).unwrap();
+        assert_eq!(text, "Secret 'my 'odd' key' deleted from the vault.");
         assert_eq!(store.vault.list_secrets(false).unwrap(), [new]);
     }
 
     /// In sandbox mode the vault refuses: loading fails with the refusal,
     /// which the pop-up's failed-load view shows, and a write's refusal
-    /// lands in the banner.
+    /// lands in the banner. A delete is refused the same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn the_sandbox_refusal_reaches_the_user() {
-        let mut ctx = context(Vault::sandboxed());
+        let ctx = context(Vault::sandboxed());
         let err = load(&ctx).await.unwrap_err();
         assert!(err.to_string().contains(SANDBOX_REFUSAL), "{err}");
 
@@ -1277,7 +1254,7 @@ mod tests {
         type_text(&mut state, "NEW");
         press(&mut state, PopupKey::Tab);
         type_text(&mut state, "value");
-        let err = call(press(&mut state, save()))(&mut ctx).await.unwrap_err();
+        let err = run(press(&mut state, save()), &ctx).unwrap_err();
         state.on_result(RunResult {
             output: String::new(),
             error: Some(err.to_string()),
@@ -1286,5 +1263,11 @@ mod tests {
         let banner = state.banner.as_ref().expect("the refusal shows");
         assert_eq!(banner.kind, BannerKind::Error);
         assert!(banner.paragraphs[0].contains(SANDBOX_REFUSAL), "{banner:?}");
+
+        let mut list = self::state(&SECRETS);
+        press(&mut list, PopupKey::Act('D'));
+        press(&mut list, PopupKey::Down);
+        let err = run(press(&mut list, PopupKey::Enter), &ctx).unwrap_err();
+        assert!(err.to_string().contains(SANDBOX_REFUSAL), "{err}");
     }
 }

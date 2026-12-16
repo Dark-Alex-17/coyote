@@ -709,6 +709,9 @@ pub(crate) struct App {
     popup_runs: u64,
     /// The pop-up action running, and the pop-up it reports to.
     popup_run: Option<(RunId, PopupId)>,
+    /// Whether that action runs without the context, so a turn may run
+    /// beside it.
+    popup_run_detached: bool,
     /// A question the running action asked, and the pop-up it shows over.
     popup_question: Option<(PopupId, PopupQuestion)>,
     /// Each result handed to a pop-up: its output and its error.
@@ -854,6 +857,7 @@ impl App {
             popup_load_failures: Vec::new(),
             popup_runs: 0,
             popup_run: None,
+            popup_run_detached: false,
             popup_question: None,
             #[cfg(test)]
             popup_results: Vec::new(),
@@ -1420,10 +1424,12 @@ impl App {
     }
 
     /// What the open pop-up's keys may depend on beyond its own state.
+    /// A context action holds `turn` for the status row; that is no turn.
     fn popup_cx(&self) -> PopupCx {
         PopupCx {
             width: self.frame_area.map_or(0, |area| area.width),
-            turn_running: self.turn.is_some() && self.popup_run.is_none(),
+            turn_running: self.turn.is_some()
+                && (self.popup_run.is_none() || self.popup_run_detached),
             run_in_flight: self.popup_run.is_some(),
         }
     }
@@ -1433,7 +1439,7 @@ impl App {
             PopupOutcome::None => None,
             PopupOutcome::Run(job) => {
                 let opener = self.top_popup()?;
-                if let Some(reason) = self.popup_run_refusal() {
+                if let Some(reason) = job.blocked(&self.popup_cx()) {
                     self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
                     return None;
                 }
@@ -1449,6 +1455,7 @@ impl App {
                 self.popup_runs += 1;
                 let id = RunId(self.popup_runs);
                 self.popup_run = Some((id, opener));
+                self.popup_run_detached = matches!(job, PopupJob::Detached(_));
                 self.popup_context_changed();
                 Some(Command::RunPopup(PopupRun { id, job }))
             }
@@ -1507,6 +1514,7 @@ impl App {
         };
         if id == run {
             self.popup_run = None;
+            self.popup_run_detached = false;
             self.popup_context_changed();
             if let Some(reason) = self.popup_run_refusal() {
                 self.hand_popup_result(opener, String::new(), Some(reason.to_string()));

@@ -1,14 +1,15 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{
-    TurnOutcome, spawn_control_request, spawn_exit, spawn_popup_run, spawn_run_now, spawn_turn,
+    TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
+    spawn_run_now, spawn_turn,
 };
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
 use super::popups::Popup;
-use super::popups::run::{PopupRun, RunId};
+use super::popups::run::{PopupJob, PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
@@ -18,8 +19,9 @@ use super::{
     App, CONTROL_TASK_WAIT, Command, FooterInfo, Overlay, events, queued, redirect, render,
 };
 use crate::client::Model;
-use crate::config::{CommandPrefix, ExitedSession, RequestContext};
+use crate::config::{AppState, CommandPrefix, ExitedSession, RequestContext};
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
+use crate::prompt::Prompter;
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
@@ -116,6 +118,40 @@ async fn join(task: &mut Option<Task>) -> Done {
         Task::Turn { handle, .. } => Done::Turn(handle.await),
         Task::Exit(handle) => Done::Exit(handle.await),
     }
+}
+
+/// What a detached pop-up action runs on, taken from the context while it
+/// is in hand, so the action can start while a turn has it. It is taken
+/// again only when the context comes back: a config reloaded inside a
+/// running turn reaches an action started during that turn as the
+/// earlier app state.
+struct DetachedDeps {
+    app: Arc<AppState>,
+    prompter: Arc<dyn Prompter>,
+}
+
+impl DetachedDeps {
+    fn of(ctx: &RequestContext) -> Self {
+        Self {
+            app: Arc::clone(&ctx.app),
+            prompter: Arc::clone(&ctx.prompter),
+        }
+    }
+}
+
+/// A pop-up action running without the context, beside any turn.
+struct DetachedRun {
+    id: RunId,
+    handle: JoinHandle<TurnOutcome>,
+}
+
+async fn join_detached(
+    detached: &mut Option<DetachedRun>,
+) -> (RunId, Result<TurnOutcome, tokio::task::JoinError>) {
+    let run = detached
+        .as_mut()
+        .expect("polled only while a detached action runs");
+    (run.id, (&mut run.handle).await)
 }
 
 /// The snapshot back from a command, with what it left to show or its error.
@@ -492,6 +528,8 @@ enum Step {
     /// A command that ran beside the turn finished; boxed for the same
     /// reason.
     Ran(Box<RanCommand>),
+    /// A pop-up action that ran without the context finished.
+    Detached(RunId, Result<TurnOutcome, tokio::task::JoinError>),
     Signal,
 }
 
@@ -1222,8 +1260,10 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
         auto_cancel,
         mesh,
     } = shell;
+    let mut detached_deps = DetachedDeps::of(&ctx);
     let mut ctx = Some(ctx);
     let mut task: Option<Task> = None;
+    let mut detached: Option<DetachedRun> = None;
     let mut immediate = ImmediateCommands::default();
     let mut quit_requested = false;
     let mut frame_failing = false;
@@ -1243,6 +1283,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             // starts with the setting, as its notice said.
             done = join(&mut task), if task.is_some() && !immediate.setting_pending() => Step::Work(Box::new(done)),
             ran = immediate.join(), if immediate.is_running() => Step::Ran(Box::new(ran)),
+            (id, joined) = join_detached(&mut detached), if detached.is_some() => Step::Detached(id, joined),
             _ = termination.recv() => Step::Signal,
         };
         match step {
@@ -1256,10 +1297,26 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 app.abandon_popup_question();
                 immediate.clear();
                 purge_turn_queue(&task);
+                if matches!(task, Some(Task::Turn { .. })) {
+                    abort.set_ctrlc();
+                }
+                // A detached action may be writing the vault or a config
+                // file; it gets a short wait of its own to finish, before
+                // the stopping turn gets its wait.
+                let mut waited = Vec::new();
+                if let Some(run) = detached.take() {
+                    let (joined, late) = join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await;
+                    waited = late;
+                    match joined {
+                        Join::Finished(_) => {}
+                        Join::Panicked(err) => warn!("A pop-up action failed at exit: {err}"),
+                        Join::TimedOut => warn!("A pop-up action was still running at exit"),
+                    }
+                }
                 return match task.take() {
                     Some(Task::Turn { handle, .. }) => {
-                        abort.set_ctrlc();
                         let (joined, late) = join_unattended(handle, rx, EXIT_CANCEL_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, _)) => {
                                 mesh.after_line(&returned, true);
@@ -1273,6 +1330,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     }
                     Some(Task::Exit(handle)) => {
                         let (joined, late) = join_unattended(handle, rx, EXIT_TEARDOWN_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, result, captured)) => {
                                 Leave::Finished(result, captured, returned.exited_session)
@@ -1434,6 +1492,24 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             mesh.after_line(ctx, false);
                         }
                     }
+                    Some(Command::RunPopup(PopupRun {
+                        id,
+                        job: PopupJob::Detached(job),
+                    })) => {
+                        if !app.detached_run_refused(id, quit_requested) {
+                            if let Some(ctx) = &ctx {
+                                detached_deps = DetachedDeps::of(ctx);
+                            }
+                            let handle = spawn_detached_run(
+                                Arc::clone(&detached_deps.app),
+                                Arc::clone(&detached_deps.prompter),
+                                id,
+                                job,
+                                tx.clone(),
+                            );
+                            detached = Some(DetachedRun { id, handle });
+                        }
+                    }
                     Some(Command::RunPopup(run)) => match ctx.take() {
                         Some(idle) => {
                             task = Some(start_popup_run(app, idle, &mut immediate, abort, tx, run));
@@ -1454,6 +1530,14 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             Step::Msg(None) => {}
             Step::Ran(ran) => {
                 app.handle_msg(immediate.finish(*ran));
+            }
+            Step::Detached(id, joined) => {
+                detached = None;
+                let outcome = joined.unwrap_or_else(|err| TurnOutcome {
+                    error: Some(format!("The action did not finish: {err}")),
+                    ..TurnOutcome::default()
+                });
+                app.finish_popup_run(id, &outcome);
             }
             Step::Frame => {
                 // One line per streak of failed frames, not one per frame:
@@ -1498,6 +1582,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             .await;
                             let (AfterTurn::Idle(line_ctx) | AfterTurn::Next(line_ctx, ..)) =
                                 &after;
+                            detached_deps = DetachedDeps::of(line_ctx);
                             mesh.after_line(line_ctx, quit_requested);
                             if !quit_requested && let Some(note) = mesh.take_session_note(line_ctx)
                             {
@@ -1593,8 +1678,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 Vec::new(),
             ));
         }
+        // A detached action may be writing the vault or a config file,
+        // which the exit must not cut short.
         if quit_requested
             && task.is_none()
+            && detached.is_none()
             && let Some(mut ctx) = ctx.take()
         {
             app.begin_exit();
