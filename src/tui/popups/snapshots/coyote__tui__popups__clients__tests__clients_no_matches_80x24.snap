@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/clients.rs
+expression: narrow
+---
+"                                                                                "
+" ┌ Clients ──────────────────────────────────────────────── /client · Alt+O c ┐ "
+" │ / zzz                                                               0 of 4 │ "
+" │   Client     Provider          Auth    State                       Models  │ "
+" │   No matches                                                               │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │ 4 clients · 'openai' = current model's client                              │ "
+" └ ↑↓ move  / filter  Enter open  ? keys  Esc close ──────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
