@@ -3755,7 +3755,6 @@ mod mcp_popup_bare_command {
 
     const MCP_POPUP: &str = "MCPservers";
     const EMPTY_COMPOSER: &str = "Typeapromptora";
-    const LOADING: &str = "Loading...";
     const VAULT_POPUP: &str = "Vault";
     const SECRET: &str = "K7_PROBE_SECRET";
 
@@ -3872,14 +3871,29 @@ mod mcp_popup_bare_command {
             "the refusal has no `v` action:\n{refused}"
         );
         key(&mut pty, b"v");
-        let shows_vault =
-            |f: &str| !f.contains(MCP_POPUP) && (f.contains(LOADING) || f.contains(VAULT_POPUP));
-        let vault = frame(&mut pty, 36, 120, shows_vault);
+        let filtered = format!("/{SECRET}");
+        let vault = frame(&mut pty, 36, 120, |f| {
+            !f.contains(MCP_POPUP) && f.contains(VAULT_POPUP) && f.contains(&filtered)
+        });
         assert!(
-            shows_vault(&vault),
-            "`v` did not replace the MCP pop-up with the vault:\n{vault}"
+            !vault.contains(MCP_POPUP) && vault.contains(&filtered),
+            "`v` did not replace the MCP pop-up with the vault filtered to the secret:\n{vault}"
+        );
+        // The first Esc clears the filter, the second closes the vault.
+        key(&mut pty, ESC);
+        let cleared = frame(&mut pty, 36, 120, |f| {
+            f.contains(VAULT_POPUP) && !f.contains(&filtered)
+        });
+        assert!(
+            cleared.contains(VAULT_POPUP) && !cleared.contains(&filtered),
+            "the first Esc did not clear the vault's filter:\n{cleared}"
         );
         key(&mut pty, ESC);
+        let closed = frame(&mut pty, 36, 120, |f| !f.contains(VAULT_POPUP));
+        assert!(
+            !closed.contains(VAULT_POPUP),
+            "the second Esc did not close the vault:\n{closed}"
+        );
         quit_and_check(&mut pty);
     }
 
@@ -4111,11 +4125,11 @@ for line in sys.stdin:
 }
 
 mod mcp_popup_probe_delta {
-    //! Spec-first probes of the MCP servers pop-up for cases the other
-    //! modules leave open: a `c` line for a name with a space and a quote
-    //! reaches that server when submitted, `a` on a remote server whose
-    //! vault secret is missing reaches that server, `/` narrows the list,
-    //! and the missing-secret refusal keeps its `v` action at 80x24.
+    //! The MCP servers pop-up with quoted names, the filter and a narrow
+    //! terminal: a `c` line for a name with a space and a quote reaches
+    //! that server when submitted, `a` on a remote server whose vault
+    //! secret is missing reaches that server, `/` narrows the list, and
+    //! the missing-secret refusal keeps its `v` action at 80x24.
     use std::fs;
 
     use super::common::pty::Pty;
@@ -4304,12 +4318,29 @@ mod mcp_popup_probe_delta {
         let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', ""); // debris-exempt: the arrows are the keys
         assert!(narrow.contains(&hint), "hint row cut at 80x24:\n{narrow}");
         key(&mut pty, b"v");
-        let vault = frame(&mut pty, 24, 80, |f| !f.contains(MCP_POPUP));
+        let filtered = format!("/{SECRET}");
+        let vault = frame(&mut pty, 24, 80, |f| {
+            !f.contains(MCP_POPUP) && f.contains("Vault") && f.contains(&filtered)
+        });
         assert!(
-            !vault.contains(MCP_POPUP) && (vault.contains("Vault") || vault.contains("Loading")),
-            "`v` from the pane did not open the vault:\n{vault}"
+            !vault.contains(MCP_POPUP) && vault.contains(&filtered),
+            "`v` from the pane did not open the vault filtered to the secret:\n{vault}"
+        );
+        // The first Esc clears the filter, the second closes the vault.
+        key(&mut pty, ESC);
+        let cleared = frame(&mut pty, 24, 80, |f| {
+            f.contains("Vault") && !f.contains(&filtered)
+        });
+        assert!(
+            cleared.contains("Vault") && !cleared.contains(&filtered),
+            "the first Esc did not clear the vault's filter:\n{cleared}"
         );
         key(&mut pty, ESC);
+        let closed = frame(&mut pty, 24, 80, |f| !f.contains("Vault"));
+        assert!(
+            !closed.contains("Vault"),
+            "the second Esc did not close the vault:\n{closed}"
+        );
         quit_and_check(&mut pty);
     }
 }
