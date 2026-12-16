@@ -18,7 +18,7 @@ use pueue_lib::message::{
 use pueue_lib::network::socket::ConnectionSettings;
 use pueue_lib::secret::read_shared_secret;
 use pueue_lib::state::PUEUE_DEFAULT_GROUP;
-use pueue_lib::{Client, Request, Response, Settings, State, TaskStatus};
+use pueue_lib::{Client, Request, Response, Settings, State};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -165,7 +165,8 @@ impl Engine {
 
     /// The connection proves the daemon is alive, so `daemon.json` is its
     /// own record. An outdated daemon with active runs keeps serving,
-    /// because a shutdown kills its runs.
+    /// because a shutdown kills running runs and interrupts queued and
+    /// delayed ones.
     async fn replace_if_outdated(mut self, paths: &RunsPaths) -> Result<Self> {
         let Some(recorded) = recorded_version(paths) else {
             return Ok(self);
@@ -212,12 +213,12 @@ impl Engine {
     }
 
     async fn has_active_runs(&mut self) -> Result<bool> {
-        Ok(self.state().await?.tasks.values().any(|task| {
-            matches!(
-                task.status,
-                TaskStatus::Running { .. } | TaskStatus::Paused { .. }
-            )
-        }))
+        Ok(self
+            .state()
+            .await?
+            .tasks
+            .values()
+            .any(|task| convert::is_active(&task.status)))
     }
 
     async fn state(&mut self) -> Result<Box<State>> {
@@ -299,7 +300,6 @@ impl Engine {
     }
 
     /// Resumes a paused group and its paused runs.
-    #[cfg_attr(any(not(test), windows), allow(dead_code))] // the daemon's group resume after a restart may call it first; removed once run control uses it
     pub(crate) async fn start_group(&mut self, name: &str) -> Result<()> {
         self.ensure_group(name).await?;
         let tasks = TaskSelection::Group(name.to_string());
