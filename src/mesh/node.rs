@@ -15107,6 +15107,189 @@ mod tests {
         assert_eq!(record.last_seen, LeftRow::at(2_011));
     }
 
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct ReturnCounter(AtomicUsize);
+
+    #[cfg(unix)]
+    impl PeerSurface for ReturnCounter {
+        fn admit_peer_message(&self, _request: &PeerAdmission) -> Result<(), PeerRefusal> {
+            Ok(())
+        }
+
+        fn deliver_peer(&self, _message: PeerMessage) {}
+
+        fn file_peer(&self, _message: PeerMessage) {}
+
+        fn note_farewell(&self, _farewell: Farewell) {}
+
+        fn note_return(&self, _destination: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn local_destination(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// A `receive_announces` over a peer table of its own, fed from a channel the test
+    /// owns. The table holds the stub filed from `heard`, then marked left `LEFT_AFTER`
+    /// seconds past that announce's emission.
+    #[cfg(unix)]
+    struct LeftReceiver {
+        peers: Arc<PeerTable>,
+        announces: broadcast::Sender<AnnounceEvent>,
+        heard: AnnounceEvent,
+        destination: String,
+        _stop: tokio_util::sync::DropGuard,
+        _dirs: (TempDir, TempDir),
+    }
+
+    #[cfg(unix)]
+    impl LeftReceiver {
+        const LEFT_AFTER: u64 = 20;
+
+        async fn start(
+            tag: &str,
+            runtime: &Arc<MeshRuntime>,
+            heard: &AnnounceEvent,
+            identity_hex: &str,
+        ) -> Self {
+            let destination = heard
+                .destination
+                .lock()
+                .await
+                .desc
+                .address_hash
+                .to_hex_string();
+            let tmp = TempDir::new(tag);
+            let peers =
+                Arc::new(PeerTable::load(tmp.path.join("peers.json"), SystemTime::now()).unwrap());
+            let (trust, trust_dir) = TrustList::default()
+                .destination(&destination, identity_hex)
+                .open(&format!("{tag}-trust"));
+            let (announces, receiver) = broadcast::channel(8);
+            let cancel = CancellationToken::new();
+            tokio::spawn(receive_announces(
+                receiver,
+                peers.clone(),
+                trust,
+                runtime.propagation_nodes(),
+                MeshHooks::default(),
+                Arc::downgrade(runtime),
+                cancel.clone(),
+            ));
+            assert!(announces.send(heard.clone()).is_ok());
+            wait_until("the receiver to file the stub", || {
+                peers.get(&destination).is_some()
+            })
+            .await;
+            let left_at =
+                SystemTime::UNIX_EPOCH + Duration::from_secs(heard.emitted + Self::LEFT_AFTER);
+            assert_eq!(
+                peers.mark_left(&destination, FarewellTime::Stamped(left_at)),
+                LeftMark::Marked
+            );
+            Self {
+                peers,
+                announces,
+                heard: heard.clone(),
+                destination,
+                _stop: cancel.drop_guard(),
+                _dirs: (tmp, trust_dir),
+            }
+        }
+
+        fn row(&self) -> PeerRecord {
+            self.peers.get(&self.destination).unwrap()
+        }
+
+        /// Sends a fresh plain announce emitted `secs` past `heard` for each pair, and
+        /// waits until the last pair's `hops` are filed. The receiver handles one announce
+        /// at a time, so every earlier one has then run to its end, `note_return` included.
+        async fn announce(&self, emissions: [(u64, u8); 2]) {
+            for (secs, hops) in emissions {
+                let mut event = self.heard.clone();
+                event.emitted = self.heard.emitted + secs;
+                event.random_blob[5..].copy_from_slice(&event.emitted.to_be_bytes()[3..]);
+                event.hops = hops;
+                event.is_path_response = false;
+                assert!(self.announces.send(event).is_ok());
+            }
+            let last_hops = emissions[1].1;
+            wait_until("the receiver to file the last announce", || {
+                self.row().hops == last_hops
+            })
+            .await;
+        }
+    }
+
+    /// `receive_announces` names a return only when the announce lifted the mark: a fresh
+    /// plain announce made before the farewell, though delivered after it, keeps the row
+    /// left and tells the surface nothing, while one made after it lifts the mark and is
+    /// named once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_announce_made_before_the_farewell_names_no_return() {
+        let stub = PeerStub::listen("node-return-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-return", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let counter = Arc::new(ReturnCounter::default());
+        let surface: Arc<dyn PeerSurface> = counter.clone();
+        runtime.attach_peer_surface(Arc::downgrade(&surface));
+        let mut announces = runtime
+            .transport_handle()
+            .await
+            .unwrap()
+            .recv_announces()
+            .await;
+        let to = stub.destination_hex();
+        stub.announce(Some("Stub")).await;
+        stub.wait_to_be_filed(&runtime.peers(), &to).await;
+        let heard = loop {
+            let event = timeout(INTEROP_TIMEOUT, announces.recv())
+                .await
+                .expect("the stub's announce reaches the transport")
+                .unwrap();
+            if event
+                .destination
+                .lock()
+                .await
+                .desc
+                .address_hash
+                .to_hex_string()
+                == to
+            {
+                break event;
+            }
+        };
+
+        let before =
+            LeftReceiver::start("node-return-before", &runtime, &heard, &stub.identity_hex()).await;
+        let last_seen = before.row().last_seen;
+        before.announce([(15, 5), (18, 6)]).await;
+        let row = before.row();
+        assert!(
+            row.left_at.is_some(),
+            "an announce made before the farewell keeps the mark"
+        );
+        assert_eq!(row.last_seen, last_seen);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "no return is named");
+
+        let after =
+            LeftReceiver::start("node-return-after", &runtime, &heard, &stub.identity_hex()).await;
+        after.announce([(30, 5), (31, 6)]).await;
+        assert_eq!(after.row().left_at, None);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "the return is named once"
+        );
+
+        runtime.shutdown().await.unwrap();
+        stub.stop().await;
+    }
+
     /// An announce the peer sent as a path response says where a known peer is, not that
     /// it is alive: the row's route facts follow it, its `last_seen` and the trust list's
     /// sighting do not, and no discovery fires. A plain announce after it is a sighting
