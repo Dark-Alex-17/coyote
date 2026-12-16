@@ -5,7 +5,7 @@ use crate::runs::engine::test_daemon::TestDaemon;
 use crate::runs::model::test_support::record;
 use crate::runs::model::{GroupStatus, RunGroup, RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
-use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome};
+use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome, runs_key};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -230,6 +230,7 @@ fn the_table_lists_active_runs_first_and_counts_the_hidden_finished_ones() {
     assert!(row_of("example-api/pr:1691") < row_of("example-api/pr:1674"));
 }
 
+/// Alt+Q is not `q`: it leaves the screen open, as Ctrl+Q does.
 #[test]
 fn alt_r_esc_and_q_close_the_runs_screen() {
     let mut harness = runs_harness(80, 24, dashboard());
@@ -241,14 +242,33 @@ fn alt_r_esc_and_q_close_the_runs_screen() {
     harness.press(KeyCode::Esc);
     assert_eq!(harness.app.layer(), Layer::Composer);
 
-    for q in [KeyEvent::from(KeyCode::Char('q')), alt(KeyCode::Char('q'))] {
-        open(&mut harness);
-        assert_eq!(harness.press_event(q), None);
-        assert_eq!(harness.app.layer(), Layer::Composer, "{q:?}");
-    }
     open(&mut harness);
-    harness.press_event(ctrl(KeyCode::Char('q')));
-    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+    assert_eq!(harness.press(KeyCode::Char('q')), None);
+    assert_eq!(harness.app.layer(), Layer::Composer);
+    open(&mut harness);
+    for held in [alt(KeyCode::Char('q')), ctrl(KeyCode::Char('q'))] {
+        harness.press_event(held);
+        assert_eq!(
+            harness.app.layer(),
+            Layer::Overlay(OverlayKind::Runs),
+            "{held:?}"
+        );
+    }
+}
+
+#[test]
+fn runs_key_closes_on_q_but_not_on_alt_q() {
+    let mut harness = runs_harness(80, 24, dashboard());
+    open(&mut harness);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(
+        runs_key(screen, alt(KeyCode::Char('q'))),
+        RunsOutcome::None
+    ));
+    assert!(matches!(
+        runs_key(screen, KeyEvent::from(KeyCode::Char('q'))),
+        RunsOutcome::Close
+    ));
 }
 
 /// Bare `.runs` opens the screen between turns and during one, and is
@@ -306,6 +326,449 @@ fn a_submitted_run_takes_the_highlight() {
         .app
         .handle_msg(UiMsg::Runs(RunsMsg::Submitted(RunId(53))));
     assert_eq!(harness.app.runs.highlighted(), Some(RunId(53)));
+}
+
+fn letter(c: char) -> KeyEvent {
+    KeyEvent::from(KeyCode::Char(c))
+}
+
+/// The dashboard open on run 51, the last of the four started runs.
+fn on_run_51(width: u16, height: u16) -> Harness {
+    let mut harness = runs_harness(width, height, dashboard());
+    open(&mut harness);
+    for _ in 0..3 {
+        harness.press(KeyCode::Down);
+    }
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(51)));
+    harness
+}
+
+/// The dashboard open with the groups pane on `reviews`.
+fn on_reviews(width: u16, height: u16) -> Harness {
+    let mut harness = runs_harness(width, height, dashboard());
+    open(&mut harness);
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.runs.focus(), Pane::Groups);
+    harness
+}
+
+#[test]
+fn the_actions_menus_and_the_kill_confirm_frame() {
+    let mut harness = on_run_51(120, 36);
+    harness.press(KeyCode::Char(' '));
+    let menu = harness.draw();
+    for text in [
+        "Run 51",
+        "running 4m12s",
+        "Open the full log",
+        "Pause (freeze the process)",
+        ".runs pause 51",
+        ".runs kill 51",
+        ".runs rerun 51",
+        ".runs show 51",
+        "Command: .runs log 51",
+    ] {
+        assert!(menu.contains(text), "{text:?} in\n{menu}");
+    }
+    insta::assert_snapshot!("runs_run_menu_120x36", menu);
+
+    harness.press(KeyCode::Esc);
+    harness.press(KeyCode::Char('x'));
+    let confirm = harness.draw();
+    for text in [
+        "Kill run 51?",
+        "SIGKILL after 5 s",
+        "pr-reviewer",
+        "Command: .runs kill 51",
+        "y kill",
+    ] {
+        assert!(confirm.contains(text), "{text:?} in\n{confirm}");
+    }
+    insta::assert_snapshot!("runs_kill_confirm_120x36", confirm);
+
+    let mut harness = on_reviews(120, 36);
+    harness.press(KeyCode::Char(' '));
+    let menu = harness.draw();
+    for text in [
+        "Group reviews",
+        "parallel 3",
+        ".runs pause --run-group reviews",
+        "Parallel 3 -> 4",
+        ".runs group parallel reviews 4",
+        "Parallel 3 -> 2",
+        ".runs clean --run-group reviews",
+        ".runs group add <name>",
+        "Remove group (only when empty)",
+    ] {
+        assert!(menu.contains(text), "{text:?} in\n{menu}");
+    }
+    assert!(!menu.contains("--group "), "{menu}");
+    insta::assert_snapshot!("runs_group_menu_120x36", menu);
+}
+
+#[test]
+fn x_then_y_kills_the_run_and_x_then_esc_does_not() {
+    let mut harness = on_run_51(120, 36);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(runs_key(screen, letter('x')), RunsOutcome::None));
+    assert!(matches!(
+        runs_key(screen, letter('y')),
+        RunsOutcome::Perform(RunsAction::Kill { ids, group: None }) if ids == [RunId(51)]
+    ));
+
+    assert!(matches!(runs_key(screen, letter('x')), RunsOutcome::None));
+    assert!(matches!(
+        runs_key(screen, KeyEvent::from(KeyCode::Esc)),
+        RunsOutcome::None
+    ));
+    // With the confirm gone, `y` means nothing.
+    assert!(matches!(runs_key(screen, letter('y')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('x')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('n')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('y')), RunsOutcome::None));
+}
+
+/// Only kill, remove and clean ask first; the other letters perform at once.
+#[test]
+fn only_kill_remove_and_clean_confirm() {
+    let mut harness = on_run_51(120, 36);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(
+        runs_key(screen, letter('p')),
+        RunsOutcome::Perform(RunsAction::Pause { ids, group: None }) if ids == [RunId(51)]
+    ));
+    assert!(matches!(
+        runs_key(screen, letter('r')),
+        RunsOutcome::Perform(RunsAction::Rerun(ids)) if ids == [RunId(51)]
+    ));
+
+    let mut harness = on_reviews(120, 36);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(runs_key(screen, letter('d')), RunsOutcome::None));
+    assert!(matches!(
+        runs_key(screen, letter('y')),
+        RunsOutcome::Perform(RunsAction::GroupRemove(name)) if name == "reviews"
+    ));
+    assert!(matches!(runs_key(screen, letter(' ')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('C')), RunsOutcome::None));
+    assert!(matches!(
+        runs_key(screen, letter('y')),
+        RunsOutcome::Perform(RunsAction::Clean { group: Some(name) }) if name == "reviews"
+    ));
+}
+
+/// The dashboard open with the filter kept on `text`, which matches one run.
+fn filtered_to(snapshot: RunsSnapshot, text: &str, id: u64) -> Harness {
+    let mut harness = runs_harness(120, 36, snapshot);
+    open(&mut harness);
+    harness.type_text(&format!("/{text}"));
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(id)));
+    harness
+}
+
+#[test]
+fn the_run_letters_remove_stash_and_enqueue() {
+    let mut harness = filtered_to(dashboard(), "1691", 53);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(runs_key(screen, letter('d')), RunsOutcome::None));
+    assert!(matches!(
+        runs_key(screen, letter('y')),
+        RunsOutcome::Perform(RunsAction::Remove(ids)) if ids == [RunId(53)]
+    ));
+    assert!(matches!(
+        runs_key(screen, letter('S')),
+        RunsOutcome::Perform(RunsAction::Stash(ids)) if ids == [RunId(53)]
+    ));
+
+    let mut snapshot = dashboard();
+    for run in snapshot.runs.iter_mut().filter(|run| run.id == RunId(54)) {
+        run.status = RunStatus::Stashed;
+    }
+    let mut harness = filtered_to(snapshot, "summarize", 54);
+    assert!(matches!(
+        runs_key(&mut harness.app.runs, letter('e')),
+        RunsOutcome::Perform(RunsAction::Enqueue(ids)) if ids == [RunId(54)]
+    ));
+}
+
+/// `all` is not a group, so its menu offers no clean and `C` there does
+/// nothing.
+#[test]
+fn clean_on_all_groups_does_nothing() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.press(KeyCode::BackTab);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(runs_key(screen, letter(' ')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('C')), RunsOutcome::None));
+    assert!(matches!(runs_key(screen, letter('y')), RunsOutcome::None));
+    let frame = harness.draw();
+    assert!(frame.contains("Command: .runs group add"), "{frame}");
+    assert!(!frame.contains(".runs clean"), "{frame}");
+}
+
+#[test]
+fn c_puts_the_highlighted_command_in_the_composer() {
+    let mut harness = on_run_51(120, 36);
+    harness.press(KeyCode::Char(' '));
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(harness.app.layer(), Layer::Composer);
+    assert_eq!(harness.app.composer_text(), ".runs log 51");
+
+    let mut harness = on_run_51(120, 36);
+    harness.press(KeyCode::Char(' '));
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(harness.app.composer_text(), ".runs pause 51");
+
+    let mut harness = on_run_51(120, 36);
+    harness.press(KeyCode::Char('x'));
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(harness.app.layer(), Layer::Composer);
+    assert_eq!(harness.app.composer_text(), ".runs kill 51");
+
+    let mut harness = on_reviews(120, 36);
+    harness.press(KeyCode::Char(' '));
+    harness.press(KeyCode::Char('a'));
+    assert_eq!(harness.app.layer(), Layer::Composer);
+    assert_eq!(harness.app.composer_text(), ".runs group add ");
+}
+
+#[test]
+fn c_quotes_a_group_name_with_a_space() {
+    let spaced = || {
+        let mut snapshot = dashboard();
+        for group in snapshot.groups.iter_mut().filter(|g| g.name == "reviews") {
+            group.name = "pr reviews".to_string();
+        }
+        for run in snapshot
+            .runs
+            .iter_mut()
+            .filter(|run| run.group == "reviews")
+        {
+            run.group = "pr reviews".to_string();
+        }
+        let mut harness = runs_harness(120, 36, snapshot);
+        open(&mut harness);
+        harness.press(KeyCode::BackTab);
+        harness.press(KeyCode::Down);
+        harness.press(KeyCode::Down);
+        harness.press(KeyCode::Char(' '));
+        harness
+    };
+    let mut harness = spaced();
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(
+        harness.app.composer_text(),
+        ".runs pause --run-group 'pr reviews'"
+    );
+
+    let mut harness = spaced();
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Char('c'));
+    assert_eq!(
+        harness.app.composer_text(),
+        ".runs group parallel 'pr reviews' 4"
+    );
+}
+
+/// Esc leaves the confirm for the menu it came from, then the menu, and
+/// closes the screen only once nothing is over it.
+#[test]
+fn esc_backs_out_one_layer_at_a_time() {
+    let mut harness = on_run_51(120, 36);
+    harness.press(KeyCode::Char(' '));
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Enter);
+    assert!(harness.draw().contains("Kill run 51?"));
+    harness.press(KeyCode::Esc);
+    let frame = harness.draw();
+    assert!(frame.contains("Command: .runs kill 51"), "{frame}");
+    assert!(!frame.contains("Kill run 51?"), "{frame}");
+    harness.press(KeyCode::Esc);
+    assert!(!harness.draw().contains("Command:"));
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.layer(), Layer::Composer);
+}
+
+#[test]
+fn plus_and_minus_change_the_parallel_limit_but_never_below_one() {
+    let mut harness = on_reviews(120, 36);
+    let screen = &mut harness.app.runs;
+    assert!(matches!(
+        runs_key(screen, letter('+')),
+        RunsOutcome::Perform(RunsAction::Parallel { group, parallel: 4 }) if group == "reviews"
+    ));
+    assert!(matches!(
+        runs_key(screen, letter('-')),
+        RunsOutcome::Perform(RunsAction::Parallel { group, parallel: 2 }) if group == "reviews"
+    ));
+
+    let mut harness = on_run_51(120, 36);
+    assert!(matches!(
+        runs_key(&mut harness.app.runs, letter('+')),
+        RunsOutcome::Perform(RunsAction::Parallel { group, parallel: 4 }) if group == "reviews"
+    ));
+
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.press(KeyCode::BackTab);
+    assert!(matches!(
+        runs_key(&mut harness.app.runs, letter('+')),
+        RunsOutcome::None
+    ));
+    let frame = harness.draw();
+    assert!(
+        frame.contains("Pick a group to change its parallel limit"),
+        "{frame}"
+    );
+
+    harness.press(KeyCode::Down);
+    assert!(matches!(
+        runs_key(&mut harness.app.runs, letter('-')),
+        RunsOutcome::None
+    ));
+    assert!(matches!(
+        runs_key(&mut harness.app.runs, letter('+')),
+        RunsOutcome::Perform(RunsAction::Parallel { group, parallel: 2 }) if group == "default"
+    ));
+}
+
+#[test]
+fn the_filter_frames_and_keeps_letters_as_text() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.type_text("/example");
+    let frame = harness.draw();
+    assert!(frame.contains("/ example"), "{frame}");
+    assert!(frame.contains("4 of 13"), "{frame}");
+    assert!(!frame.contains("triage bug"), "{frame}");
+    insta::assert_snapshot!("runs_filter_120x36", frame);
+
+    harness.type_text("q?");
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+    assert!(harness.draw().contains("0 of 13"));
+    harness.press(KeyCode::Backspace);
+    harness.press(KeyCode::Backspace);
+    harness.press(KeyCode::Enter);
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(53)));
+    assert!(harness.draw().contains("4 of 13"));
+
+    harness.press(KeyCode::Esc);
+    let frame = harness.draw();
+    assert!(!frame.contains("of 13"), "{frame}");
+    assert!(frame.contains("triage bug"), "{frame}");
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+}
+
+#[test]
+fn the_filter_matches_the_prompt_and_the_agent_in_any_case() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.type_text("/AUDITOR");
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(57)));
+    harness.press(KeyCode::Esc);
+
+    let mut snapshot = dashboard();
+    for run in snapshot.runs.iter_mut().filter(|run| run.id == RunId(54)) {
+        run.label = None;
+        run.prompt = Some("Summarize the week".to_string());
+    }
+    let mut harness = runs_harness(120, 36, snapshot);
+    open(&mut harness);
+    harness.type_text("/the week");
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(54)));
+}
+
+#[test]
+fn question_mark_opens_the_key_help_over_the_screen() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    harness.press(KeyCode::Char('?'));
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Help));
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+}
+
+#[test]
+fn the_key_help_lists_the_runs_screen_keys() {
+    let rows: Vec<&str> = keys::KEY_HELP
+        .iter()
+        .filter(|row| row.context == keys::HelpContext::RunsScreen)
+        .map(|row| row.keys)
+        .collect();
+    assert_eq!(keys::HelpContext::RunsScreen.title(), "Runs screen");
+    for keys in ["Space", "x / d", "S / e", "+ / -", "c", "?", "Esc / q"] {
+        assert!(rows.contains(&keys), "{keys:?} in {rows:?}");
+    }
+    assert!(!rows.contains(&"n"), "{rows:?}");
+    assert!(
+        !rows
+            .iter()
+            .any(|keys| keys.split(" / ").any(|key| key == "Alt+Q")),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn enter_opens_the_full_log_and_esc_comes_back_to_the_same_run() {
+    let mut harness = logged_harness(120, 18);
+    harness.press(KeyCode::Enter);
+    let frame = harness.draw();
+    assert!(frame.contains("gh pr diff 1690"), "{frame}");
+    assert!(!frame.contains("GROUPS"), "{frame}");
+    assert!(frame.contains("following"), "{frame}");
+    harness.press(KeyCode::Up);
+    assert!(!harness.app.runs.following());
+    harness.press(KeyCode::Char('f'));
+    assert!(harness.app.runs.following());
+    harness.press(KeyCode::Esc);
+    assert!(harness.draw().contains("GROUPS"));
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(56)));
+    assert_eq!(harness.app.layer(), Layer::Overlay(OverlayKind::Runs));
+
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.runs.focus(), Pane::Runs);
+}
+
+/// Details, from the menu or by `i`, leaves the full log for the details
+/// pane instead of changing what the hidden pane will show.
+#[test]
+fn details_from_the_full_log_shows_the_details_pane() {
+    let mut harness = logged_harness(120, 36);
+    harness.press(KeyCode::Enter);
+    harness.press(KeyCode::Char(' '));
+    harness.press(KeyCode::Char('i'));
+    let frame = harness.draw();
+    assert!(frame.contains("GROUPS"), "{frame}");
+    assert!(frame.contains("run 56 · details"), "{frame}");
+
+    let mut harness = logged_harness(120, 36);
+    harness.press(KeyCode::Enter);
+    harness.press(KeyCode::Char('i'));
+    let frame = harness.draw();
+    assert!(frame.contains("GROUPS"), "{frame}");
+    assert!(frame.contains("run 56 · details"), "{frame}");
+}
+
+#[test]
+fn a_shows_every_finished_run() {
+    let mut harness = runs_harness(120, 48, dashboard());
+    open(&mut harness);
+    assert!(!harness.draw().contains("older review 42"));
+    harness.press(KeyCode::Char('a'));
+    let frame = harness.draw();
+    assert!(frame.contains("older review 42"), "{frame}");
+    assert!(!frame.contains("older finished runs"), "{frame}");
+    harness.press(KeyCode::Char('a'));
+    assert!(!harness.draw().contains("older review 42"));
 }
 
 /// Twenty-one lines of a review's log, the last two coloured, as the
@@ -683,6 +1146,9 @@ struct FakeBackend {
     /// Whether each snapshot asked for a daemon to be started.
     starts: parking_lot::Mutex<Vec<bool>>,
     performed: AtomicUsize,
+    /// How long each action takes to report, as a slow daemon's would.
+    perform_delay: Duration,
+    actions: parking_lot::Mutex<Vec<RunsAction>>,
 }
 
 impl RunsBackend for FakeBackend {
@@ -704,16 +1170,21 @@ impl RunsBackend for FakeBackend {
         )])))
     }
 
-    fn perform(&self, _action: RunsAction) -> BoxFuture<anyhow::Result<ActionReport>> {
+    fn perform(&self, action: RunsAction) -> BoxFuture<anyhow::Result<ActionReport>> {
         self.performed.fetch_add(1, Ordering::SeqCst);
-        Box::pin(std::future::ready(Ok(ActionReport {
-            outcomes: vec![Outcome {
-                id: None,
-                kind: OutcomeKind::Ok,
-                message: "listed the groups".to_string(),
-            }],
-            data: None,
-        })))
+        self.actions.lock().push(action);
+        let delay = self.perform_delay;
+        Box::pin(async move {
+            tokio::time::sleep(delay).await;
+            Ok(ActionReport {
+                outcomes: vec![Outcome {
+                    id: None,
+                    kind: OutcomeKind::Ok,
+                    message: "listed the groups".to_string(),
+                }],
+                data: None,
+            })
+        })
     }
 }
 
@@ -800,6 +1271,52 @@ async fn a_slow_daemon_never_holds_up_a_frame() {
     // The footer's poll never starts a daemon; the round after the screen
     // opened may.
     assert_eq!(backend.starts.lock()[..2], [false, true]);
+}
+
+/// A kill confirmed with `y` goes to the feed's own threads: while the
+/// daemon is still on it, frames draw and keys act at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_slow_action_never_holds_up_the_screen() {
+    let delay = Duration::from_secs(2);
+    let backend = Arc::new(FakeBackend {
+        snapshot: dashboard(),
+        perform_delay: delay,
+        ..FakeBackend::default()
+    });
+    let mut harness = on_run_51(120, 36);
+    let mut rx = with_feed(&mut harness, &backend);
+
+    let acting = Instant::now();
+    harness.press(KeyCode::Char('x'));
+    harness.press(KeyCode::Char('y'));
+    let deadline = Instant::now() + FEED_WAIT;
+    while backend.performed.load(Ordering::SeqCst) == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the kill never reached the daemon"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for _ in 0..20 {
+        harness.render();
+        harness.press(KeyCode::Down);
+        harness.press(KeyCode::Up);
+    }
+    harness.press(KeyCode::Char(' '));
+    assert!(harness.draw().contains("Open the full log"));
+    assert!(acting.elapsed() < delay, "{:?}", acting.elapsed());
+    assert!(matches!(
+        backend.actions.lock().as_slice(),
+        [RunsAction::Kill { ids, group: None }] if ids == &[RunId(51)]
+    ));
+
+    let report = loop {
+        if let RunsMsg::ActionDone(report) = next_runs_msg(&mut rx).await {
+            break report;
+        }
+    };
+    assert!(acting.elapsed() >= delay, "{:?}", acting.elapsed());
+    assert_eq!(report.outcomes[0].message, "listed the groups");
 }
 
 /// While the screen is open the feed reads the highlighted run's log.

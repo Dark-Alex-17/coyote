@@ -1,9 +1,11 @@
 //! How the runs screen is drawn: a box over the transcript like the
 //! notifications list, with the groups on the left and the selected group's
 //! runs on the right, over the highlighted run's log or details. A narrow
-//! box shows only the focused pane, under a strip naming the three.
+//! box shows only the focused pane, under a strip naming the three. The
+//! actions menu and the confirms are drawn over the panes, centred.
 
-use super::{LowerExtent, LowerMode, Pane, RunsScreen};
+use super::{Command, Dialog, LowerExtent, LowerMode, Menu, Pane, RunsScreen, Target};
+use crate::function::jobs::JOB_KILL_GRACE;
 use crate::runs::format::{
     MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
     task_text,
@@ -38,16 +40,38 @@ const LOWER_MIN_ROWS: u16 = 3;
 const TASK_MIN_COLUMNS: usize = 12;
 const NO_RUNS: &str = "No runs yet. Start one with: coyote --run -a <agent> \"<prompt>\"";
 const NO_GROUP_RUNS: &str = "No runs in this group";
+const NO_MATCHES: &str = "No runs match the filter";
 const NO_LOG: &str = "No log yet";
 const DETAILS_KEY_COLUMNS: usize = 10;
 
 const HINTS: &[&str] = &[
-    "j/k move  ^N/^P scroll  f follow  i details  Tab pane  q/Esc close",
-    "j/k move  ^N/^P scroll  Tab pane  q/Esc close",
-    "j/k  Tab  Esc",
+    "j/k move  ^N/^P scroll  Tab pane  Enter log  Space actions  / filter  ? keys  q/Esc close",
+    "j/k move  Space actions  / filter  ? keys  q/Esc close",
+    "j/k  Space  ?  Esc",
 ];
 /// Only closing does anything before the first run.
 const EMPTY_HINTS: &[&str] = &["q/Esc close", "Esc close"];
+const FULL_LOG_HINTS: &[&str] = &[
+    "j/k scroll  PgUp/PgDn page  f follow  Space actions  q/Esc back",
+    "j/k scroll  f follow  Esc back",
+];
+const FILTER_HINTS: &[&str] = &[
+    "type to filter  Up/Down move  Enter keep filter  Esc clear",
+    "Enter keep  Esc clear",
+];
+const MENU_HINTS: &[&str] = &[
+    "j/k choose  Enter do it  c to composer  Esc close",
+    "Enter do it  c composer  Esc",
+];
+/// The menu's width, its borders included, when the box has room.
+const MENU_COLUMNS: u16 = 58;
+/// A group's menu is wider for its longer commands.
+const GROUP_MENU_COLUMNS: u16 = 78;
+const CONFIRM_COLUMNS: u16 = 58;
+/// Where an option's text starts in a menu row, after the mark and key.
+const OPTION_TEXT_COLUMN: usize = 5;
+/// Where every other dialog line starts.
+const DIALOG_INDENT: &str = "  ";
 
 /// The glyph and the style a run in `status` is drawn with, wherever the
 /// TUI draws one.
@@ -85,6 +109,10 @@ impl Widget for RunsView<'_> {
         let theme = self.theme;
         let hints = if screen.snapshot.runs.is_empty() {
             EMPTY_HINTS
+        } else if screen.filtering {
+            FILTER_HINTS
+        } else if screen.full_log {
+            FULL_LOG_HINTS
         } else {
             HINTS
         };
@@ -108,7 +136,22 @@ impl Widget for RunsView<'_> {
         if inner.is_empty() {
             return;
         }
-        if area.width < SIDE_BY_SIDE_MIN_COLUMNS {
+        self.render_panes(area.width, inner, buf);
+        self.render_dialog(inner, buf);
+    }
+}
+
+impl RunsView<'_> {
+    /// The full log, the focused pane alone when the box is `width`
+    /// columns wide and narrow, or the three side by side.
+    fn render_panes(&self, width: u16, inner: Rect, buf: &mut Buffer) {
+        let screen = self.screen;
+        let theme = self.theme;
+        if screen.full_log {
+            self.render_lower(inner, buf);
+            return;
+        }
+        if width < SIDE_BY_SIDE_MIN_COLUMNS {
             self.render_narrow(inner, buf);
             return;
         }
@@ -150,9 +193,7 @@ impl Widget for RunsView<'_> {
         self.render_runs(runs, buf);
         self.render_lower(lower, buf);
     }
-}
 
-impl RunsView<'_> {
     /// The tab strip, a rule, and under them the focused pane alone.
     fn render_narrow(&self, inner: Rect, buf: &mut Buffer) {
         let theme = self.theme;
@@ -281,23 +322,29 @@ impl RunsView<'_> {
         if area.height < 2 || area.width < 2 {
             return;
         }
-        let summaries = screen.snapshot.group_summaries();
-        let header = match &screen.group {
-            None => all_header(&screen.snapshot.runs),
-            Some(name) => summaries
-                .iter()
-                .find(|summary| &summary.name == name)
-                .map(group_header)
-                .unwrap_or_else(|| strip_control(name)),
-        };
+        let (rows, hidden) = screen.rows();
         let width = usize::from(area.width);
-        buf.set_stringn(
-            area.x,
-            area.y,
-            fit_width(&header, width),
-            width,
-            theme.faded,
-        );
+        if screen.filtering || !screen.filter.is_empty() {
+            self.render_filter(rows.len(), Rect { height: 1, ..area }, buf);
+        } else {
+            let header = match &screen.group {
+                None => all_header(&screen.snapshot.runs),
+                Some(name) => screen
+                    .snapshot
+                    .group_summaries()
+                    .iter()
+                    .find(|summary| &summary.name == name)
+                    .map(group_header)
+                    .unwrap_or_else(|| strip_control(name)),
+            };
+            buf.set_stringn(
+                area.x,
+                area.y,
+                fit_width(&header, width),
+                width,
+                theme.faded,
+            );
+        }
 
         let columns = columns(screen.group.is_none(), area.width);
         let mut x = area.x;
@@ -312,11 +359,11 @@ impl RunsView<'_> {
             x = x.saturating_add(u16::try_from(column.width + 1).unwrap_or(u16::MAX));
         }
 
-        let (rows, hidden) = screen.rows();
         let note = if rows.is_empty() {
             Some(match &screen.unreachable {
                 Some(reason) => reason.clone(),
                 None if screen.snapshot.runs.is_empty() => NO_RUNS.to_string(),
+                None if !screen.filter.is_empty() => NO_MATCHES.to_string(),
                 None => NO_GROUP_RUNS.to_string(),
             })
         } else {
@@ -443,7 +490,7 @@ impl RunsView<'_> {
             height: area.height - 1,
         };
         let rows = usize::from(body.height);
-        let lines = match screen.lower {
+        let lines = match screen.lower_mode() {
             LowerMode::Log => self
                 .log_of(run.id)
                 .iter()
@@ -454,14 +501,14 @@ impl RunsView<'_> {
         let total = lines.len();
         screen.extent.set(LowerExtent { total, rows });
         let bottom = total.saturating_sub(rows);
-        let following = screen.lower == LowerMode::Log && screen.scroll.following;
+        let following = screen.lower_mode() == LowerMode::Log && screen.scroll.following;
         let top = if following {
             bottom
         } else {
             screen.scroll.top.min(bottom)
         };
 
-        let (title, right, right_style) = match screen.lower {
+        let (title, right, right_style) = match screen.lower_mode() {
             LowerMode::Details => (
                 format!("run {}{SEPARATOR}details", run.id),
                 "i log".to_string(),
@@ -491,7 +538,7 @@ impl RunsView<'_> {
             .border_style(theme.faded)
             .title(Line::styled(
                 format!(" {} ", fit_width(&title, room)),
-                pane_title(screen.focus == Pane::Lower, theme),
+                pane_title(screen.focus == Pane::Lower || screen.full_log, theme),
             ))
             .title(Line::styled(right, right_style).right_aligned())
             .render(Rect { height: 1, ..area }, buf);
@@ -576,6 +623,376 @@ impl RunsView<'_> {
             })
             .collect()
     }
+
+    /// `/ text`, with the cursor while typing, and how many of the group's
+    /// rows match.
+    fn render_filter(&self, matched: usize, row: Rect, buf: &mut Buffer) {
+        let screen = self.screen;
+        let theme = self.theme;
+        let note = format!("{matched} of {}", screen.group_rows().0.len());
+        let note_width = u16::try_from(note.width()).unwrap_or(u16::MAX);
+        let mut spans = vec![
+            Span::styled("/ ", theme.notice_frame.add_modifier(Modifier::BOLD)),
+            Span::styled(
+                strip_control(&screen.filter),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+        ];
+        if screen.filtering {
+            spans.push(Span::styled(
+                " ",
+                Style::new().add_modifier(Modifier::REVERSED),
+            ));
+        }
+        buf.set_line(
+            row.x,
+            row.y,
+            &Line::from(spans),
+            row.width.saturating_sub(note_width + 2),
+        );
+        if row.width > note_width + 1 {
+            buf.set_stringn(
+                row.right() - note_width - 1,
+                row.y,
+                &note,
+                note.width(),
+                theme.faded,
+            );
+        }
+    }
+
+    fn render_dialog(&self, within: Rect, buf: &mut Buffer) {
+        match &self.screen.dialog {
+            Dialog::None => {}
+            Dialog::Menu(menu) => self.render_menu(menu, within, buf),
+            Dialog::Confirm { command, .. } => self.render_confirm(command, within, buf),
+        }
+    }
+
+    /// The rows of the menu, each with its key and `.runs` command, and
+    /// under them the highlighted row's command in full.
+    fn render_menu(&self, menu: &Menu, within: Rect, buf: &mut Buffer) {
+        let theme = self.theme;
+        let run = match &menu.target {
+            Some(Target::Run(id)) => self.run(*id),
+            _ => None,
+        };
+        let (title, right, width) = match &menu.target {
+            Some(Target::Run(id)) => (
+                format!("Run {id}"),
+                run.map(|run| self.status_with_time(run)),
+                MENU_COLUMNS,
+            ),
+            Some(Target::Group(name)) => (
+                format!("Group {}", strip_control(name)),
+                self.summary(name)
+                    .map(|summary| format!("parallel {}", summary.parallel)),
+                GROUP_MENU_COLUMNS,
+            ),
+            None => ("All groups".to_string(), None, MENU_COLUMNS),
+        };
+        let width = width.min(within.width);
+        let room = usize::from(width.saturating_sub(2));
+        let mut lines = Vec::new();
+        if let Some(run) = run {
+            lines.push(indented(task_text(run), theme.faded, room));
+            lines.push(Line::default());
+        }
+        for (index, command) in menu.commands.iter().enumerate() {
+            lines.push(self.option_line(command, index == menu.selected, room));
+        }
+        lines.push(Line::styled("─".repeat(room), theme.faded));
+        lines.push(command_row(&menu.chosen().line(), room, theme));
+        let mut block = Block::bordered()
+            .title(Span::styled(title, theme.heading))
+            .title_bottom(Line::styled(fitting_hint(width, MENU_HINTS), DIM));
+        if let Some(right) = right {
+            block = block.title(Line::styled(format!(" {right} "), DIM).right_aligned());
+        }
+        draw_dialog(within, width, block, &lines, theme, buf);
+    }
+
+    /// One menu row: the mark when highlighted, the key, what it does and,
+    /// right-aligned when there is room, its command. The row is padded to
+    /// `width` so a highlight fills it.
+    fn option_line(&self, command: &Command, selected: bool, width: usize) -> Line<'static> {
+        let theme = self.theme;
+        let danger = matches!(
+            command,
+            Command::Kill(_) | Command::Remove(_) | Command::GroupRemove(_)
+        );
+        let accent = if danger {
+            theme.thread_failed
+        } else {
+            theme.notice_frame
+        };
+        let mut text_style = if danger {
+            theme.thread_failed
+        } else {
+            Style::new()
+        };
+        if selected {
+            text_style = text_style.add_modifier(Modifier::BOLD);
+        }
+        let mark = if selected { SELECTED_MARK } else { " " };
+        let key = command.key().map(String::from).unwrap_or_default();
+        let text = fit_width(
+            &self.command_text(command),
+            width.saturating_sub(OPTION_TEXT_COLUMN + 1),
+        );
+        let right = command.line();
+        let used = OPTION_TEXT_COLUMN + text.width();
+        let mut spans = vec![
+            Span::styled(mark, theme.notice_frame.add_modifier(Modifier::BOLD)),
+            Span::raw(" "),
+            Span::styled(format!("{key:<1}"), accent.add_modifier(Modifier::BOLD)),
+            Span::raw("  "),
+            Span::styled(text, text_style),
+        ];
+        let gap = width.saturating_sub(used + right.width() + 1);
+        if gap >= 2 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(right, theme.faded));
+            spans.push(Span::raw(" "));
+        } else {
+            spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+        }
+        let line = Line::from(spans);
+        if selected {
+            line.style(theme.selection)
+        } else {
+            line
+        }
+    }
+
+    /// What a menu row says it does, for the target as it is now.
+    fn command_text(&self, command: &Command) -> String {
+        match command {
+            Command::OpenLog(_) => "Open the full log".to_string(),
+            Command::Details(_) => "Details".to_string(),
+            Command::Start(Target::Run(id)) => {
+                if self
+                    .run(*id)
+                    .is_some_and(|run| run.status == RunStatus::Paused)
+                {
+                    "Resume".to_string()
+                } else {
+                    "Start now".to_string()
+                }
+            }
+            Command::Start(Target::Group(_)) => "Start the group".to_string(),
+            Command::Pause(Target::Run(_)) => "Pause (freeze the process)".to_string(),
+            Command::Pause(Target::Group(_)) => "Pause the group (no new runs start)".to_string(),
+            Command::Kill(Target::Run(_)) => "Kill...".to_string(),
+            Command::Kill(Target::Group(_)) => "Kill its running runs...".to_string(),
+            Command::Rerun(_) => "Rerun (queue a copy)".to_string(),
+            Command::Remove(_) => "Remove...".to_string(),
+            Command::Stash(_) => "Stash (hold it back)".to_string(),
+            Command::Enqueue(_) => "Enqueue (queue it again)".to_string(),
+            Command::Clean(name) => {
+                let finished = self.summary(name).map_or(0, |summary| summary.finished);
+                format!("Clean {finished} finished runs...")
+            }
+            Command::GroupAdd => "New group...".to_string(),
+            Command::GroupRemove(_) => "Remove group (only when empty)".to_string(),
+            Command::Parallel { from, to, .. } => format!("Parallel {from} -> {to}"),
+        }
+    }
+
+    /// Asks before a kill, a remove or a clean: what it acts on, what it
+    /// does, and the command that does the same.
+    fn render_confirm(&self, command: &Command, within: Rect, buf: &mut Buffer) {
+        let theme = self.theme;
+        let width = CONFIRM_COLUMNS.min(within.width);
+        let room = usize::from(width.saturating_sub(2));
+        let grace = JOB_KILL_GRACE.as_secs();
+        let (title, hints, about) = match command {
+            Command::Kill(Target::Run(id)) => (
+                format!("Kill run {id}?"),
+                KILL_HINTS,
+                format!(
+                    "Stops it now (SIGTERM, then SIGKILL after {grace} s). The log is kept; r reruns it later."
+                ),
+            ),
+            Command::Kill(Target::Group(name)) => (
+                format!("Kill the runs of group {}?", strip_control(name)),
+                KILL_HINTS,
+                format!(
+                    "Stops each of its running runs now (SIGTERM, then SIGKILL after {grace} s). The logs are kept."
+                ),
+            ),
+            Command::Remove(id) => (
+                format!("Remove run {id}?"),
+                REMOVE_HINTS,
+                "Deletes the run and its log.".to_string(),
+            ),
+            Command::Clean(name) => {
+                let finished = self.summary(name).map_or(0, |summary| summary.finished);
+                (
+                    format!("Clean group {}?", strip_control(name)),
+                    CLEAN_HINTS,
+                    format!("Deletes its {finished} finished runs and their logs."),
+                )
+            }
+            Command::GroupRemove(name) => (
+                format!("Remove group {}?", strip_control(name)),
+                REMOVE_HINTS,
+                "Deletes the group; only a group with no runs can go.".to_string(),
+            ),
+            _ => return,
+        };
+        let mut lines = match command {
+            Command::Kill(Target::Run(id)) | Command::Remove(id) => self.run_lines(*id, room),
+            Command::Kill(Target::Group(name))
+            | Command::Clean(name)
+            | Command::GroupRemove(name) => self
+                .summary(name)
+                .map(|summary| vec![indented(group_header(&summary), theme.faded, room)])
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        lines.push(Line::default());
+        let wrap_width = room.saturating_sub(DIALOG_INDENT.len() * 2).max(1);
+        for piece in textwrap::wrap(&about, wrap_width) {
+            lines.push(indented(piece.into_owned(), Style::new(), room));
+        }
+        lines.push(Line::default());
+        lines.push(command_row(&command.line(), room, theme));
+        let block = Block::bordered()
+            .border_style(theme.thread_failed)
+            .title(Span::styled(
+                title,
+                theme.thread_failed.add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Line::styled(fitting_hint(width, hints), DIM));
+        draw_dialog(within, width, block, &lines, theme, buf);
+    }
+
+    /// The run a confirm acts on: its task, its status and how long it has
+    /// gone, and its group and agent.
+    fn run_lines(&self, id: RunId, room: usize) -> Vec<Line<'static>> {
+        let theme = self.theme;
+        let Some(run) = self.run(id) else {
+            return Vec::new();
+        };
+        let mut group = strip_control(&run.group);
+        if let Some(agent) = &run.agent {
+            group.push_str(SEPARATOR);
+            group.push_str(&strip_control(agent));
+        }
+        vec![
+            indented(
+                task_text(run),
+                Style::new().add_modifier(Modifier::BOLD),
+                room,
+            ),
+            key_value(
+                "status",
+                self.status_with_time(run),
+                status_look(run.status, theme).1,
+                room,
+                theme,
+            ),
+            key_value("group", group, Style::new(), room, theme),
+        ]
+    }
+
+    /// `running 4m12s`, or the status alone before the run starts.
+    fn status_with_time(&self, run: &RunRecord) -> String {
+        match run.started_at {
+            Some(_) => format!(
+                "{} {}",
+                status_text(run),
+                elapsed_text(run, self.now.with_timezone(&Utc))
+            ),
+            None => status_text(run),
+        }
+    }
+
+    fn run(&self, id: RunId) -> Option<&RunRecord> {
+        self.screen.snapshot.runs.iter().find(|run| run.id == id)
+    }
+
+    fn summary(&self, name: &str) -> Option<GroupSummary> {
+        self.screen
+            .snapshot
+            .group_summaries()
+            .into_iter()
+            .find(|summary| summary.name == name)
+    }
+}
+
+const KILL_HINTS: &[&str] = &[
+    "y kill  n/Esc cancel  c to composer",
+    "y kill  n/Esc cancel",
+];
+const REMOVE_HINTS: &[&str] = &[
+    "y remove  n/Esc cancel  c to composer",
+    "y remove  n/Esc cancel",
+];
+const CLEAN_HINTS: &[&str] = &[
+    "y clean  n/Esc cancel  c to composer",
+    "y clean  n/Esc cancel",
+];
+
+/// Draws `lines` in `block`, `width` columns wide and as tall as the lines,
+/// centred in `within` over whatever is there.
+fn draw_dialog(
+    within: Rect,
+    width: u16,
+    block: Block,
+    lines: &[Line],
+    theme: &Theme,
+    buf: &mut Buffer,
+) {
+    let height = u16::try_from(lines.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(within.height);
+    let width = width.min(within.width);
+    if width < 3 || height < 3 {
+        return;
+    }
+    let area = Rect {
+        x: within.x + (within.width - width) / 2,
+        y: within.y + (within.height - height) / 2,
+        width,
+        height,
+    };
+    let inner = block.inner(area);
+    Clear.render(area, buf);
+    buf.set_style(area, theme.surface_raised);
+    block.render(area, buf);
+    for (y, line) in (inner.y..inner.bottom()).zip(lines) {
+        buf.set_line(inner.x, y, line, inner.width);
+    }
+}
+
+fn indented(text: String, style: Style, room: usize) -> Line<'static> {
+    let width = room.saturating_sub(DIALOG_INDENT.len());
+    Line::from(vec![
+        Span::raw(DIALOG_INDENT),
+        Span::styled(fit_width(&text, width), style),
+    ])
+}
+
+fn key_value(key: &str, value: String, style: Style, room: usize, theme: &Theme) -> Line<'static> {
+    let width = room.saturating_sub(DIALOG_INDENT.len() + DETAILS_KEY_COLUMNS + 1);
+    Line::from(vec![
+        Span::raw(DIALOG_INDENT),
+        Span::styled(format!("{key:<DETAILS_KEY_COLUMNS$} "), theme.faded),
+        Span::styled(fit_width(&value, width), style),
+    ])
+}
+
+/// `Command: .runs kill 51`, the last line of a menu or a confirm.
+fn command_row(line: &str, room: usize, theme: &Theme) -> Line<'static> {
+    const LABEL: &str = "Command: ";
+    let width = room.saturating_sub(DIALOG_INDENT.len() + LABEL.len());
+    Line::from(vec![
+        Span::raw(DIALOG_INDENT),
+        Span::styled(LABEL, theme.faded),
+        Span::raw(fit_width(line, width)),
+    ])
 }
 
 /// One log line, already through `sanitize`, with its SGR colours as

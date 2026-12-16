@@ -2748,6 +2748,7 @@ impl App {
                 self.set_composer_text(&text);
             }
             RunsOutcome::Perform(action) => self.runs.perform(action),
+            RunsOutcome::Help => self.push_overlay(Overlay::Help(Help::default())),
         }
         self.schedule_frame();
     }
