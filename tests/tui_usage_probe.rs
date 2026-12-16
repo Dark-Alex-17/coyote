@@ -4110,6 +4110,210 @@ for line in sys.stdin:
     }
 }
 
+mod mcp_popup_probe_delta {
+    //! Spec-first probes of the MCP servers pop-up for cases the other
+    //! modules leave open: a `c` line for a name with a space and a quote
+    //! reaches that server when submitted, `a` on a remote server whose
+    //! vault secret is missing reaches that server, `/` narrows the list,
+    //! and the missing-secret refusal keeps its `v` action at 80x24.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const SECRET: &str = "K9_DELTA_SECRET";
+
+    /// Boots the TUI on a config dir whose `mcp.json` holds `servers`,
+    /// each a `(name, json body)` pair; `SECRET` is never set.
+    fn boot(scenario: &str, servers: &[(&str, serde_json::Value)]) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let map: serde_json::Map<String, serde_json::Value> = servers
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.clone()))
+            .collect();
+        let doc = serde_json::json!({ "mcpServers": map });
+        fs::write(dir.join("mcp.json"), doc.to_string()).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn plain() -> serde_json::Value {
+        serde_json::json!({"type": "stdio", "command": "echo", "args": ["hi"]})
+    }
+
+    fn blocked_stdio() -> serde_json::Value {
+        serde_json::json!({"type": "stdio", "command": "echo", "args": ["x"],
+            "env": {"PROBE_VAR": format!("{{{{{SECRET}}}}}")}})
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open(pty: &mut Pty, first: &str) -> String {
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let first = squeezed(first);
+        frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains(&first)
+        })
+    }
+
+    fn highlight(pty: &mut Pty, name: &str) -> String {
+        let want = format!("│{}", squeezed(name));
+        let mut seen = frame(pty, 36, 120, |f| f.contains(MCP_POPUP));
+        for _ in 0..6 {
+            if seen.contains(&want) {
+                break;
+            }
+            key(pty, DOWN);
+            seen = frame(pty, 36, 120, |f| f.contains(MCP_POPUP));
+        }
+        assert!(seen.contains(&want), "never highlighted {name:?}:\n{seen}");
+        seen
+    }
+
+    /// `c` on a row whose name has a space and a quote puts a line in the
+    /// composer that, once submitted as typed, reaches that same server.
+    #[test]
+    fn c_on_a_quoted_name_puts_a_line_that_reaches_that_server() {
+        let name = "it's a srv";
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-c",
+            &[("alpha-srv", plain()), (name, blocked_stdio())],
+        );
+        let _ = open(&mut pty, "alpha-srv");
+        let _ = highlight(&mut pty, name);
+        key(&mut pty, b"c");
+        let composed = frame(&mut pty, 36, 120, |f| !f.contains(MCP_POPUP));
+        assert!(
+            !composed.contains(MCP_POPUP) && composed.contains("it'sasrv"),
+            "`c` did not put a line naming {name:?} in the composer:\n{composed}"
+        );
+        // Close any palette band the `/` line raised, then submit.
+        key(&mut pty, ESC);
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let ran = frame(&mut pty, 36, 120, |f| {
+            f.contains(SECRET) || f.contains("not")
+        });
+        assert!(
+            ran.contains("'it'sasrv'") && ran.contains(SECRET),
+            "submitting the `c` line did not reach {name:?}:\n{composed}\n---\n{ran}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// `a` on a remote server runs the sign-in against that server even
+    /// when its name has a space and a quote: the failure names it rather
+    /// than an unknown server. The URL is a closed local port, so nothing
+    /// leaves the machine.
+    #[test]
+    fn a_on_a_remote_server_with_a_quoted_name_reaches_that_server() {
+        let name = "it's a db";
+        let remote = serde_json::json!({"type": "http", "url": "http://127.0.0.1:1/mcp"});
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-a",
+            &[("alpha-srv", plain()), (name, remote)],
+        );
+        let _ = open(&mut pty, "alpha-srv");
+        let row = highlight(&mut pty, name);
+        assert!(
+            row.contains("│asignin"),
+            "no `a` sign-in action on a remote server:\n{row}"
+        );
+        key(&mut pty, b"a");
+        let refused = frame(&mut pty, 36, 120, |f| {
+            f.contains("✗") || !f.contains(MCP_POPUP)
+        });
+        assert!(
+            refused.contains(MCP_POPUP)
+                && refused.contains("✗")
+                && refused.contains("127.0.0.1:1")
+                && !refused.contains("notfound")
+                && !refused.contains("notconfigured"),
+            "the name reached `.mcp auth` mangled:\n{refused}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `/` (offered on the hint row) narrows the list to matching names.
+    #[test]
+    fn slash_filters_the_server_list() {
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-filter",
+            &[("alpha-srv", plain()), ("zulu-tool", plain())],
+        );
+        let first = open(&mut pty, "alpha-srv");
+        assert!(
+            first.contains("zulu-tool"),
+            "both rows not listed:\n{first}"
+        );
+        key(&mut pty, b"/");
+        pty.send(b"zulu").unwrap();
+        let narrowed = frame(&mut pty, 36, 120, |f| !f.contains("alpha-srv"));
+        assert!(
+            narrowed.contains(MCP_POPUP)
+                && narrowed.contains("zulu-tool")
+                && !narrowed.contains("alpha-srv"),
+            "`/zulu` did not narrow the list to zulu-tool:\n{narrowed}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// At 80x24 (one pane at a time) the missing-secret refusal brings up
+    /// the server's pane with its `v` action, the hint row stays whole,
+    /// and `v` from there opens the vault.
+    #[test]
+    fn the_refusal_keeps_its_v_action_at_80x24() {
+        let (mut pty, _guard) = boot(
+            "probe-mcp-delta-80",
+            &[("alpha-srv", plain()), ("vault-srv", blocked_stdio())],
+        );
+        pty.resize(24, 80).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, 24, 80, |f| {
+            f.contains(MCP_POPUP) && f.contains("alpha-srv")
+        });
+        key(&mut pty, DOWN);
+        let on_row = frame(&mut pty, 24, 80, |f| f.contains("▸○vault-srv"));
+        assert!(
+            on_row.contains("▸○vault-srv"),
+            "never highlighted vault-srv:\n{on_row}"
+        );
+        key(&mut pty, b"e");
+        let narrow = frame(&mut pty, 24, 80, |f| f.contains("✗") && f.contains("│vadd"));
+        assert!(
+            narrow.contains("✗") && narrow.contains(SECRET) && narrow.contains("│vadd"),
+            "the refusal or its `v` action is gone at 80x24:\n{narrow}"
+        );
+        let hint = "↑↓move/filterEnteropencto composer?keysEscclose".replace(' ', ""); // debris-exempt: the arrows are the keys
+        assert!(narrow.contains(&hint), "hint row cut at 80x24:\n{narrow}");
+        key(&mut pty, b"v");
+        let vault = frame(&mut pty, 24, 80, |f| !f.contains(MCP_POPUP));
+        assert!(
+            !vault.contains(MCP_POPUP) && (vault.contains("Vault") || vault.contains("Loading")),
+            "`v` from the pane did not open the vault:\n{vault}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod chart_hint_never_stored {
     //! The chart hint rides on each request only: a session saved after a
     //! hinted turn holds no hint, and resuming it in a fresh process sends
