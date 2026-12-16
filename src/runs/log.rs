@@ -1,7 +1,7 @@
 //! Reading and following a run's log, with the header and footer lines
 //! built from its record.
 
-use super::format::{duration_text, started_text, status_text};
+use super::format::{duration_text, is_invisible_format, started_text, status_text};
 use super::model::RunRecord;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, TimeZone};
@@ -18,6 +18,12 @@ use std::time::Duration;
 
 /// How often following and waiting look at a run again.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How much of a log `tail_lines` reads per step back from its end.
+const TAIL_CHUNK: u64 = 64 * 1024;
+/// How far back from its end `tail_lines` reads a log at most, so a log
+/// with few line breaks is not read whole.
+const TAIL_LIMIT: u64 = 1024 * 1024;
 
 /// The rule above a log: the run's id, group, label, agent, model and start
 /// time, leaving out what the record does not have.
@@ -98,6 +104,62 @@ fn last_lines(text: &str, n: usize) -> &str {
         Some((at, _)) => &text[at + 1..],
         None => text,
     }
+}
+
+/// The last `n` lines of the run's log, made safe by `sanitize`. Only the
+/// end of the file is read, a chunk at a time, and never more than
+/// `TAIL_LIMIT` bytes of it. A run that has not started has no log file
+/// yet, which reads as no lines.
+#[cfg_attr(not(test), expect(dead_code))] // removed once the runs feed reads its log tail here
+pub(crate) fn tail_lines(record: &RunRecord, n: usize, keep_sgr: bool) -> Result<Vec<String>> {
+    let context = || {
+        format!(
+            "Failed to read the log of run {} at '{}'",
+            record.id,
+            record.log_path.display()
+        )
+    };
+    let mut file = match File::open(&record.log_path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(context),
+    };
+    let bytes = tail_bytes(&mut file, n, TAIL_CHUNK, TAIL_LIMIT).with_context(context)?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(last_lines(&text, n)
+        .lines()
+        .map(|line| sanitize(line, keep_sgr))
+        .collect())
+}
+
+/// The end of `file`, read back `chunk` bytes at a time until it holds more
+/// than `n` line breaks (so its first whole line is the n-th from the end
+/// whether or not the file ends in one) or `limit` bytes. A read cut short
+/// by `limit` starts on a character boundary.
+fn tail_bytes(file: &mut File, n: usize, chunk: u64, limit: u64) -> io::Result<Vec<u8>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let end = file.seek(SeekFrom::End(0))?;
+    let floor = end.saturating_sub(limit);
+    let mut start = end;
+    let mut tail = Vec::new();
+    let mut breaks = 0;
+    while start > floor && breaks <= n {
+        let size = chunk.min(start - floor);
+        start -= size;
+        file.seek(SeekFrom::Start(start))?;
+        let mut read = vec![0; usize::try_from(size).unwrap_or(usize::MAX)];
+        file.read_exact(&mut read)?;
+        breaks += read.iter().filter(|&&byte| byte == b'\n').count();
+        read.extend_from_slice(&tail);
+        tail = read;
+    }
+    if start > 0 {
+        let continuation = tail.iter().take_while(|&&byte| byte & 0xC0 == 0x80).count();
+        tail.drain(..continuation);
+    }
+    Ok(tail)
 }
 
 /// Writes the header, the log or its last `last_n` lines and, once the run
@@ -209,8 +271,9 @@ fn clean(field: &str) -> String {
 /// Text from a run made safe for a terminal. Only SGR colour sequences
 /// survive, and only with `keep_sgr`; every other escape sequence and every
 /// control character but tab and newline is dropped, so a log cannot move
-/// the cursor, set the title or write the clipboard.
-fn sanitize(text: &str, keep_sgr: bool) -> String {
+/// the cursor, set the title or write the clipboard. Format characters and
+/// line separators go too, so it cannot reorder or hide its text either.
+pub(crate) fn sanitize(text: &str, keep_sgr: bool) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -221,7 +284,7 @@ fn sanitize(text: &str, keep_sgr: bool) -> String {
             }
             '\u{90}' | '\u{98}' | '\u{9d}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
             '\t' | '\n' => out.push(c),
-            c if c.is_control() => {}
+            c if c.is_control() || is_invisible_format(c) => {}
             c => out.push(c),
         }
     }
@@ -470,6 +533,89 @@ mod tests {
             assert_eq!(sanitize("a\x1b]52;c;aGVsbG8=\nsecret\n", colour), "a");
             assert_eq!(sanitize("a\x1bPq secret", colour), "a");
         }
+    }
+
+    #[test]
+    fn bidi_and_invisible_format_characters_are_removed() {
+        let named = [
+            '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}', '\u{061C}', '\u{2028}',
+            '\u{2029}', '\u{2060}', '\u{2061}', '\u{2062}', '\u{2063}', '\u{2064}', '\u{00AD}',
+            '\u{200B}', '\u{FEFF}',
+        ];
+        for colour in [true, false] {
+            for c in named {
+                assert_eq!(
+                    sanitize(&format!("a{c}b\tc\n"), colour),
+                    "ab\tc\n",
+                    "U+{:04X}",
+                    u32::from(c)
+                );
+            }
+        }
+    }
+
+    fn logged(dir: &TempDir, text: &[u8]) -> RunRecord {
+        let run = RunRecord {
+            log_path: dir.path.join("52.log"),
+            ..record(52, "reviews", RunStatus::Running)
+        };
+        fs::write(&run.log_path, text).unwrap();
+        run
+    }
+
+    #[test]
+    fn tail_lines_reads_the_last_lines_of_a_long_log() {
+        let dir = TempDir::new("runs-log-tail-long");
+        let text: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+        let run = logged(&dir, text.as_bytes());
+        assert!(text.len() as u64 > TAIL_CHUNK);
+
+        assert_eq!(
+            tail_lines(&run, 3, false).unwrap(),
+            ["line 19997", "line 19998", "line 19999"]
+        );
+        assert_eq!(tail_lines(&run, 0, false).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn tail_lines_returns_a_short_log_whole_and_its_unended_last_line() {
+        let dir = TempDir::new("runs-log-tail-short");
+        let run = logged(&dir, b"one\n\x1b[31mtwo\x1b[0m\nthree");
+
+        assert_eq!(
+            tail_lines(&run, 10, true).unwrap(),
+            ["one", "\x1b[31mtwo\x1b[0m", "three"]
+        );
+        assert_eq!(tail_lines(&run, 2, false).unwrap(), ["two", "three"]);
+    }
+
+    #[test]
+    fn tail_lines_of_a_run_without_a_log_is_empty() {
+        let dir = TempDir::new("runs-log-tail-none");
+        let run = RunRecord {
+            log_path: dir.path.join("52.log"),
+            ..record(52, "reviews", RunStatus::Queued)
+        };
+
+        assert_eq!(tail_lines(&run, 5, true).unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_character_split_between_chunks_reads_whole() {
+        let dir = TempDir::new("runs-log-tail-utf8");
+        let run = logged(&dir, "caf\u{e9}\nna\u{ef}ve \u{65e5}\u{672c}\n".as_bytes());
+        let mut file = File::open(&run.log_path).unwrap();
+
+        for chunk in 1..=6 {
+            let bytes = tail_bytes(&mut file, 2, chunk, u64::MAX).unwrap();
+            assert_eq!(
+                last_lines(&String::from_utf8(bytes).unwrap(), 2),
+                "caf\u{e9}\nna\u{ef}ve \u{65e5}\u{672c}\n",
+                "chunk {chunk}"
+            );
+        }
+        let cut = tail_bytes(&mut file, 2, 2, 5).unwrap();
+        assert_eq!(String::from_utf8(cut).unwrap(), "\u{672c}\n");
     }
 
     #[test]

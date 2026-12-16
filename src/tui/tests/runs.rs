@@ -5,7 +5,7 @@ use crate::runs::engine::test_daemon::TestDaemon;
 use crate::runs::model::test_support::record;
 use crate::runs::model::{GroupStatus, RunGroup, RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
-use crate::tui::runs::{BoxFuture, RunsBackend, RunsFeed, RunsMsg, RunsOutcome};
+use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -199,7 +199,7 @@ fn the_runs_screen_frames() {
         open(&mut harness);
         insta::assert_snapshot!(format!("runs_dashboard_{width}x{height}"), harness.draw());
 
-        harness.press(KeyCode::Tab);
+        harness.press(KeyCode::BackTab);
         harness.press(KeyCode::Down);
         harness.press(KeyCode::Down);
         insta::assert_snapshot!(format!("runs_group_{width}x{height}"), harness.draw());
@@ -214,7 +214,7 @@ fn the_runs_screen_frames() {
 /// listed, and the table's rows follow the running, queued, finished order.
 #[test]
 fn the_table_lists_active_runs_first_and_counts_the_hidden_finished_ones() {
-    let mut harness = runs_harness(120, 36, dashboard());
+    let mut harness = runs_harness(120, 48, dashboard());
     open(&mut harness);
     let frame = harness.draw();
     assert!(frame.contains("+ 2 older finished runs"), "{frame}");
@@ -306,6 +306,258 @@ fn a_submitted_run_takes_the_highlight() {
         .app
         .handle_msg(UiMsg::Runs(RunsMsg::Submitted(RunId(53))));
     assert_eq!(harness.app.runs.highlighted(), Some(RunId(53)));
+}
+
+/// Twenty-one lines of a review's log, the last two coloured, as the
+/// feed hands them over.
+fn review_log() -> Vec<String> {
+    let mut lines: Vec<String> = (0..18)
+        .map(|step| {
+            format!(
+                "13:05:{:02} Call fs_grep \"ledger_id\" in migrations/ (pass {step})",
+                40 + step
+            )
+        })
+        .collect();
+    lines.extend([
+        "13:06:12 The migration adds a NOT NULL column without a default.".to_string(),
+        "\x1b[33m13:06:20 tool warning: slack_ping: rate limited, retrying in 5s\x1b[0m"
+            .to_string(),
+        "13:06:24 Call execute_command gh pr diff 1690 -- migrations/".to_string(),
+    ]);
+    lines
+}
+
+fn log_tail(harness: &mut Harness, id: u64, lines: Vec<String>) {
+    harness.app.handle_msg(UiMsg::Runs(RunsMsg::LogTail {
+        id: RunId(id),
+        lines,
+    }));
+}
+
+/// The dashboard open on run 56 with its log in, drawn once so the scroll
+/// keys know the pane's height.
+fn logged_harness(width: u16, height: u16) -> Harness {
+    let mut harness = runs_harness(width, height, dashboard());
+    open(&mut harness);
+    log_tail(&mut harness, 56, review_log());
+    harness.draw();
+    harness
+}
+
+#[test]
+fn the_lower_pane_frames() {
+    let mut harness = logged_harness(120, 36);
+    insta::assert_snapshot!("runs_log_following_120x36", harness.draw());
+
+    harness.press(KeyCode::PageUp);
+    insta::assert_snapshot!("runs_log_scrolled_120x36", harness.draw());
+
+    for _ in 0..8 {
+        harness.press(KeyCode::Down);
+    }
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(49)));
+    // The record's own creation time is fixed in UTC, so the details would
+    // show it differently in each timezone.
+    let mut snapshot = dashboard();
+    for run in snapshot.runs.iter_mut().filter(|run| run.id == RunId(49)) {
+        run.created_at = run.started_at.unwrap() - chrono::Duration::minutes(10);
+    }
+    harness
+        .app
+        .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(snapshot)));
+    log_tail(
+        &mut harness,
+        49,
+        vec![
+            "18:32:04 Call execute_command gh pr view 809 --json files".to_string(),
+            "\x1b[31merror: gh: HTTP 502 while fetching pull request files\x1b[0m".to_string(),
+        ],
+    );
+    harness.press(KeyCode::Char('i'));
+    insta::assert_snapshot!("runs_details_120x36", harness.draw());
+
+    let mut harness = logged_harness(80, 24);
+    harness.press(KeyCode::Tab);
+    insta::assert_snapshot!("runs_narrow_80x24", harness.draw());
+}
+
+#[test]
+fn the_log_follows_by_default_and_scrolling_up_stops_it() {
+    for (up, shown) in [
+        (KeyEvent::from(KeyCode::PageUp), "lines 5-13 of 21"),
+        (ctrl(KeyCode::Char('p')), "lines 12-20 of 21"),
+    ] {
+        let mut harness = logged_harness(120, 36);
+        assert!(harness.app.runs.following());
+        let frame = harness.draw();
+        assert!(frame.contains("following"), "{frame}");
+        assert!(frame.contains("gh pr diff 1690"), "{frame}");
+
+        harness.press_event(up);
+        assert!(!harness.app.runs.following(), "{up:?}");
+        let frame = harness.draw();
+        assert!(frame.contains(shown), "{frame}");
+        assert!(frame.contains("f follows"), "{frame}");
+    }
+}
+
+#[test]
+fn f_and_end_follow_the_log_again() {
+    for resume in [KeyCode::Char('f'), KeyCode::End] {
+        let mut harness = logged_harness(120, 36);
+        harness.press(KeyCode::PageUp);
+        harness.press(KeyCode::PageUp);
+        assert!(!harness.draw().contains("gh pr diff 1690"));
+
+        harness.press(resume);
+        assert!(harness.app.runs.following(), "{resume:?}");
+        let frame = harness.draw();
+        assert!(frame.contains("gh pr diff 1690"), "{frame}");
+    }
+}
+
+/// Paging back down to the last line follows again, as `f` would.
+#[test]
+fn scrolling_down_to_the_end_follows_again() {
+    let mut harness = logged_harness(120, 36);
+    harness.press(KeyCode::PageUp);
+    harness.press_event(ctrl(KeyCode::Char('n')));
+    assert!(!harness.app.runs.following());
+    harness.press(KeyCode::PageDown);
+    assert!(harness.app.runs.following());
+}
+
+/// A narrow screen showing the runs tab has no log on screen to scroll, so
+/// the scroll keys leave the log following until its tab is shown.
+#[test]
+fn a_hidden_log_ignores_the_scroll_keys() {
+    for up in [KeyEvent::from(KeyCode::PageUp), ctrl(KeyCode::Char('p'))] {
+        let mut harness = logged_harness(80, 24);
+        assert_eq!(harness.app.runs.focus(), Pane::Runs);
+        harness.press_event(up);
+        assert!(harness.app.runs.following(), "{up:?}");
+
+        harness.press(KeyCode::Tab);
+        let frame = harness.draw();
+        assert!(frame.contains("gh pr diff 1690"), "{frame}");
+        harness.press_event(up);
+        assert!(!harness.app.runs.following(), "{up:?}");
+    }
+}
+
+#[test]
+fn scrolling_the_log_leaves_the_highlight_and_focus_alone() {
+    let mut harness = logged_harness(120, 36);
+    for key in [
+        KeyEvent::from(KeyCode::PageUp),
+        ctrl(KeyCode::Char('p')),
+        ctrl(KeyCode::Char('n')),
+        KeyEvent::from(KeyCode::PageDown),
+        KeyEvent::from(KeyCode::End),
+    ] {
+        harness.press_event(key);
+        assert_eq!(harness.app.runs.highlighted(), Some(RunId(56)), "{key:?}");
+        assert_eq!(harness.app.runs.focus(), Pane::Runs, "{key:?}");
+    }
+
+    harness.press(KeyCode::Tab);
+    harness.press(KeyCode::Char('k'));
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(56)));
+    assert!(!harness.app.runs.following());
+}
+
+#[test]
+fn a_new_highlight_follows_its_log() {
+    let mut harness = logged_harness(120, 36);
+    harness.press(KeyCode::PageUp);
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(55)));
+    assert!(harness.app.runs.following());
+}
+
+/// New lines keep a following log at its end; a scrolled one keeps
+/// showing the lines it showed as older ones leave the tail.
+#[test]
+fn new_lines_move_only_a_following_log() {
+    let mut harness = logged_harness(120, 36);
+    let mut longer = review_log();
+    longer.push("13:06:30 Call fs_read migrations/0042_add_ledger.sql".to_string());
+    log_tail(&mut harness, 56, longer.clone());
+    assert!(harness.draw().contains("0042_add_ledger"));
+
+    harness.press(KeyCode::PageUp);
+    let scrolled = harness.draw();
+    assert!(scrolled.contains("(pass 5)"), "{scrolled}");
+    longer.drain(..3);
+    longer.push("13:06:31 the newest line".to_string());
+    log_tail(&mut harness, 56, longer);
+    let frame = harness.draw();
+    assert!(frame.contains("(pass 5)"), "{frame}");
+    assert!(!frame.contains("the newest line"), "{frame}");
+}
+
+#[test]
+fn tab_cycles_the_three_panes() {
+    let mut harness = logged_harness(120, 36);
+    assert_eq!(harness.app.runs.focus(), Pane::Runs);
+    for expected in [Pane::Lower, Pane::Groups, Pane::Runs] {
+        harness.press(KeyCode::Tab);
+        assert_eq!(harness.app.runs.focus(), expected);
+    }
+    for expected in [Pane::Groups, Pane::Lower, Pane::Runs] {
+        harness.press(KeyCode::BackTab);
+        assert_eq!(harness.app.runs.focus(), expected);
+    }
+}
+
+/// A log line left coloured at its end colours only its own text, never
+/// the pane's frame, the box's hints or the status line below.
+#[test]
+fn a_colour_left_on_stays_inside_its_log_line() {
+    let mut harness = runs_harness(
+        120,
+        36,
+        RunsSnapshot {
+            groups: vec![group("default", GroupStatus::Running, 1)],
+            runs: vec![started(
+                run(7, "default", RunStatus::Running, "tint", None),
+                30,
+            )],
+        },
+    );
+    open(&mut harness);
+    log_tail(
+        &mut harness,
+        7,
+        vec!["plain".to_string(), "\x1b[31mred".to_string()],
+    );
+    harness.render();
+    let buffer = harness.terminal.backend().buffer();
+    let red: Vec<&str> = buffer
+        .content
+        .iter()
+        .filter(|cell| cell.fg == Color::Red)
+        .map(|cell| cell.symbol())
+        .collect();
+    assert_eq!(red, ["r", "e", "d"]);
+}
+
+/// Whatever the feed sends, the pane keeps only SGR colours and drops
+/// other escapes, bidi controls and invisible characters.
+#[test]
+fn log_lines_are_sanitized_on_arrival() {
+    let mut harness = runs_harness(120, 36, dashboard());
+    open(&mut harness);
+    log_tail(
+        &mut harness,
+        56,
+        vec!["a\u{202E}b\x1b]0;title\x07c\u{2066}\x1b[31md\x1b[2J\u{2028}e".to_string()],
+    );
+    assert_eq!(
+        harness.app.runs.log_tail(),
+        Some(&(RunId(56), vec!["abc\x1b[31mde".to_string()]))
+    );
 }
 
 /// The footer names the runs only while one is running, paused or queued.

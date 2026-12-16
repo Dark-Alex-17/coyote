@@ -1,7 +1,8 @@
 //! The runs screen Alt+R opens over the transcript: the run groups on the
-//! left, the selected group's runs on the right. What it shows is what the
-//! feed last reported; the feed alone talks to the runs daemon, so drawing
-//! and keys never wait on it.
+//! left, the selected group's runs on the right and, below them, the
+//! highlighted run's log or details. What it shows is what the feed last
+//! reported; the feed alone talks to the runs daemon, so drawing and keys
+//! never wait on it.
 
 mod feed;
 mod view;
@@ -13,9 +14,11 @@ pub(super) use view::RunsView;
 
 use crate::runs::actions::{ActionReport, RunsAction};
 use crate::runs::format::strip_control;
+use crate::runs::log::sanitize;
 use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot, finished_view};
 use crate::tui::theme::Theme;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::cell::Cell;
 
 /// How many finished runs each group lists; the rest are counted under the
 /// table.
@@ -49,10 +52,51 @@ pub(super) enum RunsOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Pane {
+pub(super) enum Pane {
     Groups,
     #[default]
     Runs,
+    Lower,
+}
+
+/// What the pane under the runs table shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum LowerMode {
+    #[default]
+    Log,
+    Details,
+}
+
+/// Where the lower pane is scrolled to. A following log shows its last
+/// lines whatever `top` says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LowerScroll {
+    top: usize,
+    following: bool,
+}
+
+impl Default for LowerScroll {
+    fn default() -> Self {
+        Self {
+            top: 0,
+            following: true,
+        }
+    }
+}
+
+/// How many lines the lower pane had and how many it showed in the last
+/// frame; the scroll keys page and stop by them. Zero rows means the pane
+/// was not drawn, so there is nothing to scroll against.
+#[derive(Debug, Clone, Copy, Default)]
+struct LowerExtent {
+    total: usize,
+    rows: usize,
+}
+
+impl LowerExtent {
+    fn bottom(self) -> usize {
+        self.total.saturating_sub(self.rows)
+    }
 }
 
 /// The screen's state, kept while it is closed: the latest snapshot also
@@ -66,6 +110,10 @@ pub(super) struct RunsScreen {
     highlight: Option<RunId>,
     focus: Pane,
     log_tail: Option<(RunId, Vec<String>)>,
+    lower: LowerMode,
+    scroll: LowerScroll,
+    /// Written by each frame, which alone knows the pane's height.
+    extent: Cell<LowerExtent>,
     /// What the last action said, shown in the title until a key moves on.
     message: Option<String>,
     /// Why the last poll found no daemon; shown in place of the empty state.
@@ -82,6 +130,7 @@ impl RunsScreen {
     pub(super) fn opened(&mut self) {
         self.open = true;
         self.focus = Pane::Runs;
+        self.scroll = LowerScroll::default();
         self.message = None;
         self.sync_feed();
     }
@@ -101,6 +150,16 @@ impl RunsScreen {
         self.log_tail.as_ref()
     }
 
+    #[cfg(test)]
+    pub(super) fn focus(&self) -> Pane {
+        self.focus
+    }
+
+    #[cfg(test)]
+    pub(super) fn following(&self) -> bool {
+        self.scroll.following
+    }
+
     pub(super) fn handle(&mut self, msg: RunsMsg) {
         match msg {
             RunsMsg::Snapshot(snapshot) => {
@@ -108,7 +167,19 @@ impl RunsScreen {
                 self.unreachable = None;
                 self.settle();
             }
-            RunsMsg::LogTail { id, lines } => self.log_tail = Some((id, lines)),
+            RunsMsg::LogTail { id, lines } => {
+                let lines: Vec<String> = lines
+                    .iter()
+                    .map(|line| sanitize(line, true).replace(['\n', '\t'], " "))
+                    .collect();
+                if let Some((shown, old)) = &self.log_tail
+                    && *shown == id
+                    && !self.scroll.following
+                {
+                    self.scroll.top = self.scroll.top.saturating_sub(dropped(old, &lines));
+                }
+                self.log_tail = Some((id, lines));
+            }
             RunsMsg::ActionDone(report) => {
                 let said: Vec<String> = report
                     .outcomes
@@ -119,7 +190,7 @@ impl RunsScreen {
                 self.refresh();
             }
             RunsMsg::Submitted(id) => {
-                self.highlight = Some(id);
+                self.set_highlight(Some(id));
                 self.refresh();
             }
             RunsMsg::Unreachable(reason) => {
@@ -164,7 +235,7 @@ impl RunsScreen {
                 self.group = index
                     .checked_sub(1)
                     .map(|group| self.snapshot.groups[group].name.clone());
-                self.highlight = None;
+                self.set_highlight(None);
                 self.settle();
             }
             Pane::Runs => {
@@ -174,18 +245,74 @@ impl RunsScreen {
                         .highlight
                         .and_then(|id| ids.iter().position(|row| *row == id))
                         .unwrap_or(0);
-                    self.highlight = Some(ids[step(index, delta, last)]);
+                    self.set_highlight(Some(ids[step(index, delta, last)]));
                 }
             }
+            Pane::Lower => self.scroll_lower(delta),
         }
         self.sync_feed();
     }
 
-    fn toggle_focus(&mut self) {
-        self.focus = match self.focus {
-            Pane::Groups => Pane::Runs,
-            Pane::Runs => Pane::Groups,
+    /// Moves the focus to the next pane, or the one before when `back`.
+    fn cycle_focus(&mut self, back: bool) {
+        self.focus = match (self.focus, back) {
+            (Pane::Groups, false) | (Pane::Lower, true) => Pane::Runs,
+            (Pane::Runs, false) | (Pane::Groups, true) => Pane::Lower,
+            (Pane::Lower, false) | (Pane::Runs, true) => Pane::Groups,
         };
+    }
+
+    /// A new highlight shows its run's log from the bottom, following.
+    fn set_highlight(&mut self, id: Option<RunId>) {
+        if id != self.highlight {
+            self.scroll = LowerScroll::default();
+            self.extent.take();
+        }
+        self.highlight = id;
+    }
+
+    /// Scrolls the lower pane `delta` lines. Scrolling up stops a log
+    /// following and scrolling down to its last line follows it again.
+    fn scroll_lower(&mut self, delta: i32) {
+        let extent = self.extent.get();
+        if extent.rows == 0 {
+            return;
+        }
+        let bottom = extent.bottom();
+        let from = if self.lower == LowerMode::Log && self.scroll.following {
+            bottom
+        } else {
+            self.scroll.top.min(bottom)
+        };
+        let top = from
+            .saturating_add_signed(isize::try_from(delta).unwrap_or(0))
+            .min(bottom);
+        self.scroll = LowerScroll {
+            top,
+            following: delta > 0 && top == bottom,
+        };
+    }
+
+    /// Scrolls the lower pane a page, keeping one line of the last in view.
+    fn page_lower(&mut self, direction: i32) {
+        let rows =
+            i32::try_from(self.extent.get().rows.saturating_sub(1).max(1)).unwrap_or(i32::MAX);
+        self.scroll_lower(direction.saturating_mul(rows));
+    }
+
+    fn follow(&mut self) {
+        self.scroll = LowerScroll {
+            top: self.extent.get().bottom(),
+            following: true,
+        };
+    }
+
+    fn toggle_lower(&mut self) {
+        self.lower = match self.lower {
+            LowerMode::Log => LowerMode::Details,
+            LowerMode::Details => LowerMode::Log,
+        };
+        self.scroll = LowerScroll::default();
     }
 
     /// The selected group's row in the groups pane, where `all` is the first.
@@ -242,7 +369,7 @@ impl RunsScreen {
             .highlight
             .is_some_and(|id| rows.iter().any(|run| run.id == id))
         {
-            self.highlight = rows.first().map(|run| run.id);
+            self.set_highlight(rows.first().map(|run| run.id));
         }
         self.sync_feed();
     }
@@ -267,6 +394,14 @@ fn step(index: usize, delta: i32, last: usize) -> usize {
         .min(last)
 }
 
+/// How many lines at the start of `old` are gone from `new`, a later tail
+/// of the same log.
+fn dropped(old: &[String], new: &[String]) -> usize {
+    (0..old.len())
+        .find(|&start| new.starts_with(&old[start..]))
+        .unwrap_or(old.len())
+}
+
 /// What `key` does on the runs screen.
 pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -276,11 +411,19 @@ pub(super) fn runs_key(screen: &mut RunsScreen, key: KeyEvent) -> RunsOutcome {
         KeyCode::Char('c') if ctrl => return RunsOutcome::Close,
         KeyCode::Char('r') if alt && !ctrl => return RunsOutcome::Close,
         KeyCode::Char('q') if !ctrl => return RunsOutcome::Close,
-        KeyCode::Tab | KeyCode::BackTab => screen.toggle_focus(),
+        KeyCode::Tab => screen.cycle_focus(false),
+        KeyCode::BackTab => screen.cycle_focus(true),
         KeyCode::Down => screen.move_by(1),
         KeyCode::Up => screen.move_by(-1),
         KeyCode::Char('j') if !ctrl && !alt => screen.move_by(1),
         KeyCode::Char('k') if !ctrl && !alt => screen.move_by(-1),
+        KeyCode::Char('n') if ctrl && !alt => screen.scroll_lower(1),
+        KeyCode::Char('p') if ctrl && !alt => screen.scroll_lower(-1),
+        KeyCode::PageDown => screen.page_lower(1),
+        KeyCode::PageUp => screen.page_lower(-1),
+        KeyCode::End => screen.follow(),
+        KeyCode::Char('f') if !ctrl && !alt => screen.follow(),
+        KeyCode::Char('i') if !ctrl && !alt => screen.toggle_lower(),
         _ => {}
     }
     RunsOutcome::None
