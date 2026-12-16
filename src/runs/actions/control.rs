@@ -22,7 +22,9 @@ const KILL_POLL: Duration = Duration::from_millis(150);
 const KILL_SLACK: Duration = Duration::from_secs(2);
 /// How long a pause waits for the wrapper of a run that has just started
 /// to record its child's process group.
+#[cfg(unix)]
 const CHILD_WAIT: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const CHILD_POLL: Duration = Duration::from_millis(50);
 
 /// Starts queued and stashed runs and resumes paused ones. With no `ids`,
@@ -238,7 +240,9 @@ pub(super) async fn kill(
 /// grace. A paused run is resumed first so it can act on the SIGTERM.
 /// Windows has no SIGTERM, so the kill is outright at once. Returns one
 /// outcome per run, in order; a run that ended since `runs` was read is
-/// refused rather than marked killed.
+/// refused rather than marked killed, and so is one that could not be
+/// resumed or marked. A failure once the kill is sent is reported after
+/// the runs' outcomes, which stand.
 async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Result<Vec<Outcome>> {
     if runs.is_empty() {
         return Ok(Vec::new());
@@ -250,35 +254,56 @@ async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Re
         match find(&snapshot, run.id) {
             Some(now) if now.status.is_finished() => outcomes.push(ended(now)),
             Some(now) => {
-                live.push(now);
+                live.push((outcomes.len(), now));
                 outcomes.push(ok(run.id, killed_message(run)));
             }
             None => outcomes.push(not_found(run.id, &snapshot)),
         }
     }
-    if live.is_empty() {
-        return Ok(outcomes);
-    }
-    let ids: Vec<RunId> = live.iter().map(|run| run.id).collect();
-    for &id in &ids {
-        records::mark_killed(paths, id)?;
-    }
-    if !cfg!(unix) {
-        engine.kill(&ids, None).await?;
-        return Ok(outcomes);
-    }
-    let paused: Vec<RunId> = live
-        .iter()
-        .filter(|run| run.status == RunStatus::Paused)
-        .map(|run| run.id)
-        .collect();
-    if !paused.is_empty() {
-        for &id in &paused {
-            signal_child(paths, id, ChildSignal::Continue)?;
+    let mut resumed = Vec::new();
+    for (slot, run) in live {
+        if cfg!(unix)
+            && run.status == RunStatus::Paused
+            && let Err(err) = resume(engine, paths, run.id).await
+        {
+            outcomes[slot] = failed(run.id, &err);
+            continue;
         }
-        engine.start(&paused).await?;
+        resumed.push((slot, run.id));
     }
-    engine.kill(&ids, Some(RunSignal::Term)).await?;
+    let mut marked = Vec::new();
+    for (slot, id) in resumed {
+        match records::mark_killed(paths, id) {
+            Ok(()) => marked.push((slot, id)),
+            Err(err) => outcomes[slot] = failed(id, &err),
+        }
+    }
+    if marked.is_empty() {
+        return Ok(outcomes);
+    }
+    let ids: Vec<RunId> = marked.iter().map(|&(_, id)| id).collect();
+    let signal = cfg!(unix).then_some(RunSignal::Term);
+    if let Err(err) = engine.kill(&ids, signal).await {
+        for (slot, id) in marked {
+            outcomes[slot] = failed(id, &err);
+        }
+        return Ok(outcomes);
+    }
+    if cfg!(unix)
+        && let Err(err) = kill_stragglers(engine, &ids).await
+    {
+        outcomes.push(Outcome {
+            id: None,
+            kind: OutcomeKind::Refused,
+            message: format!("the kill was sent, but its end could not be confirmed: {err:#}"),
+        });
+    }
+    Ok(outcomes)
+}
+
+/// Waits out the kill grace for `ids` to end, then kills outright
+/// whichever is still going.
+async fn kill_stragglers(engine: &mut Engine, ids: &[RunId]) -> Result<()> {
     let deadline = Instant::now() + crate::tui::job_kill_grace() + KILL_SLACK;
     loop {
         let snapshot = engine.snapshot().await?;
@@ -288,11 +313,10 @@ async fn stop(engine: &mut Engine, paths: &RunsPaths, runs: &[&RunRecord]) -> Re
             .filter(|&id| find(&snapshot, id).is_some_and(|run| !run.status.is_finished()))
             .collect();
         if going.is_empty() {
-            return Ok(outcomes);
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            engine.kill(&going, None).await?;
-            return Ok(outcomes);
+            return engine.kill(&going, None).await;
         }
         tokio::time::sleep(KILL_POLL).await;
     }
@@ -481,21 +505,16 @@ pub(super) async fn clean(
             .map(|group| group.name.clone())
             .collect(),
     };
-    let finished: Vec<RunId> = snapshot
-        .runs
-        .iter()
-        .filter(|run| run.status.is_finished() && groups.contains(&run.group))
-        .map(|run| run.id)
-        .collect();
     for name in &groups {
         engine.clean(name).await?;
     }
     let cleaned = engine.snapshot().await?;
+    let mut failures = Vec::new();
     let mut removed = 0;
-    for id in finished {
-        if find(&cleaned, id).is_none() {
-            records::remove(paths, id)?;
-            removed += 1;
+    for id in cleaned_runs(&snapshot, &cleaned, &groups) {
+        match records::remove(paths, id) {
+            Ok(()) => removed += 1,
+            Err(err) => failures.push(failed(id, &err)),
         }
     }
     let runs = if removed == 1 { "run" } else { "runs" };
@@ -503,7 +522,24 @@ pub(super) async fn clean(
         Some(name) => format!("Removed {removed} finished {runs} in group {name}"),
         None => format!("Removed {removed} finished {runs}"),
     };
-    Ok(whole(OutcomeKind::Ok, message))
+    let mut outcomes = vec![Outcome {
+        id: None,
+        kind: OutcomeKind::Ok,
+        message,
+    }];
+    outcomes.extend(failures);
+    Ok(report(outcomes))
+}
+
+/// The runs of `groups` in `before` that are gone from `after`, including
+/// one that finished between the two and was cleaned with the rest.
+fn cleaned_runs(before: &RunsSnapshot, after: &RunsSnapshot, groups: &[String]) -> Vec<RunId> {
+    before
+        .runs
+        .iter()
+        .filter(|run| groups.contains(&run.group) && find(after, run.id).is_none())
+        .map(|run| run.id)
+        .collect()
 }
 
 async fn resume(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Result<()> {
@@ -512,30 +548,56 @@ async fn resume(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Result<()>
 }
 
 /// Pauses a running run. The engine's pause stops only the run's wrapper,
-/// so on Unix a run whose wrapper has not yet recorded its child's group
-/// is refused rather than left with its child still going.
+/// so on Unix a run whose child cannot be signalled is refused before the
+/// engine pause rather than left with its child still going, and a failed
+/// SIGSTOP resumes the wrapper again.
 async fn freeze(engine: &mut Engine, paths: &RunsPaths, id: RunId) -> Outcome {
-    let frozen: Result<bool> = async {
-        if cfg!(unix) && recorded_child_group(paths, id, CHILD_WAIT).await?.is_none() {
-            return Ok(false);
+    if let Err(refusal) = signalable_child(paths, id).await {
+        return refusal;
+    }
+    if let Err(err) = engine.pause(&[id]).await {
+        return failed(id, &err);
+    }
+    let Err(err) = signal_child(paths, id, ChildSignal::Stop) else {
+        return ok(id, format!("Paused run {id}"));
+    };
+    let rollback = match engine.start(&[id]).await {
+        Ok(()) => "the run was resumed and keeps going".to_string(),
+        Err(undo) => format!("resuming the run again also failed: {undo:#}"),
+    };
+    refused(id, format!("run {id}: {err:#}; {rollback}"))
+}
+
+/// Waits for the run's child group to be recorded and checks that it can
+/// be signalled, or the refusal for the run.
+#[cfg(unix)]
+async fn signalable_child(paths: &RunsPaths, id: RunId) -> Result<(), Outcome> {
+    let pgid = match recorded_child_group(paths, id, CHILD_WAIT).await {
+        Ok(Some(pgid)) => pgid,
+        Ok(None) => {
+            return Err(refused(
+                id,
+                format!("run {id} has not started its child yet; try again"),
+            ));
         }
-        engine.pause(&[id]).await?;
-        signal_child(paths, id, ChildSignal::Stop)?;
-        Ok(true)
+        Err(err) => return Err(failed(id, &err)),
+    };
+    // SAFETY: getpgrp takes no arguments and always succeeds.
+    let own = unsafe { libc::getpgrp() };
+    match signalable_group(id, pgid, own) {
+        Ok(_) => Ok(()),
+        Err(message) => Err(refused(id, message)),
     }
-    .await;
-    match frozen {
-        Ok(true) => ok(id, format!("Paused run {id}")),
-        Ok(false) => refused(
-            id,
-            format!("run {id} has not started its child yet; try again"),
-        ),
-        Err(err) => failed(id, &err),
-    }
+}
+
+#[cfg(not(unix))]
+async fn signalable_child(_paths: &RunsPaths, _id: RunId) -> Result<(), Outcome> {
+    Ok(())
 }
 
 /// The run child's process group, waiting up to `limit` for the wrapper
 /// to record it.
+#[cfg(unix)]
 async fn recorded_child_group(
     paths: &RunsPaths,
     id: RunId,
@@ -569,9 +631,7 @@ fn signal_child(paths: &RunsPaths, id: RunId, signal: ChildSignal) -> Result<()>
     };
     // SAFETY: getpgrp takes no arguments and always succeeds.
     let own = unsafe { libc::getpgrp() };
-    let group = child_group(pgid, own).with_context(|| {
-        format!("Run {id} records the process group {pgid}, which is not a run child's")
-    })?;
+    let group = signalable_group(id, pgid, own).map_err(anyhow::Error::msg)?;
     let signal = match signal {
         ChildSignal::Stop => libc::SIGSTOP,
         ChildSignal::Continue => libc::SIGCONT,
@@ -602,6 +662,15 @@ fn signal_child(_paths: &RunsPaths, _id: RunId, _signal: ChildSignal) -> Result<
 fn child_group(pgid: u32, own: libc::pid_t) -> Option<libc::pid_t> {
     let group = libc::pid_t::try_from(pgid).ok()?;
     (group > 1 && group != own).then_some(group)
+}
+
+/// The group to signal for the `pgid` run `id` records, or why it is
+/// refused.
+#[cfg(unix)]
+fn signalable_group(id: RunId, pgid: u32, own: libc::pid_t) -> Result<libc::pid_t, String> {
+    child_group(pgid, own).ok_or_else(|| {
+        format!("run {id} records the process group {pgid}, which is not a run child's")
+    })
 }
 
 /// `ids` in order, each once.
@@ -703,6 +772,7 @@ fn ended(run: &RunRecord) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::mesh::test_support::TempDir;
     use crate::runs::model::test_support::record;
     use crate::runs::model::{GroupStatus, RunGroup};
@@ -720,6 +790,43 @@ mod tests {
         assert_eq!(child_group(31337, own), Some(31337));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_recorded_group_that_is_not_a_run_childs_is_refused_before_any_signal() {
+        let own = 4242;
+        let refusal = |pgid: u32| {
+            format!("run 7 records the process group {pgid}, which is not a run child's")
+        };
+
+        for pgid in [0, 1, 4242, u32::MAX] {
+            assert_eq!(signalable_group(RunId(7), pgid, own), Err(refusal(pgid)));
+        }
+        assert_eq!(signalable_group(RunId(7), 31337, own), Ok(31337));
+    }
+
+    #[test]
+    fn a_clean_removes_the_records_of_the_cleaned_groups_runs_that_are_gone() {
+        let before = RunsSnapshot {
+            groups: Vec::new(),
+            runs: vec![
+                record(1, "reviews", RunStatus::Success),
+                record(2, "reviews", RunStatus::Running),
+                record(3, "reviews", RunStatus::Queued),
+                record(4, "nightly", RunStatus::Success),
+            ],
+        };
+        let after = RunsSnapshot {
+            groups: Vec::new(),
+            runs: vec![record(3, "reviews", RunStatus::Running)],
+        };
+
+        assert_eq!(
+            cleaned_runs(&before, &after, &["reviews".to_string()]),
+            vec![RunId(1), RunId(2)]
+        );
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_child_group_never_recorded_is_none_once_the_wait_is_over() {
         let dir = TempDir::new("runs-control-no-pgid");
@@ -733,6 +840,7 @@ mod tests {
         assert!(started.elapsed() >= limit);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_child_group_recorded_during_the_wait_is_returned() {
         let dir = TempDir::new("runs-control-late-pgid");
