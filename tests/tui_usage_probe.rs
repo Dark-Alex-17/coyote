@@ -5167,4 +5167,102 @@ mod tools_popup {
         close(&mut pty);
         quit_declining_save(&mut pty);
     }
+
+    /// `/tool` with arguments is the REPL command, not the pop-up: it
+    /// turns the tool on and says so, and the pop-up opened after it shows
+    /// the row on.
+    #[test]
+    fn slash_tool_with_arguments_runs_the_command_and_the_popup_shows_it() {
+        let (mut pty, _guard) = boot("probe-tools-args", 36, 120);
+        let at = pty.raw().len();
+        pty.send(b"/tool enable probe_d\r").unwrap();
+        let said = wait_for_squeezed_after(
+            &mut pty,
+            "tool'probe_d'",
+            at,
+            "the report of `/tool enable probe_d`",
+        );
+        let said = squeezed(&said);
+        assert!(
+            said.contains("Enabledtool'probe_d'") && !said.contains(TITLE),
+            "`/tool enable probe_d` did not run as the command:\n{said}"
+        );
+        let open = open_with_bare_tool(&mut pty, 36, 120);
+        assert_eq!(
+            row_state(&open, "probe_d"),
+            Some(true),
+            "the pop-up does not show the tool the command turned on:\n{open}"
+        );
+        close(&mut pty);
+        quit_and_check(&mut pty);
+    }
+
+    /// While the model is still replying, Space on a tool shows why it
+    /// cannot run and changes nothing; once the reply ends, Space in the
+    /// same open pop-up flips the row.
+    #[test]
+    fn space_during_a_reply_is_refused_with_the_reason_and_works_after_it() {
+        use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+        let dir = fresh_config_dir("probe-tools-mid-turn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+            Chunk::Text("part one tq7 ".to_string()),
+            Chunk::WaitFor(release.clone()),
+            Chunk::Text("reply done tq7".to_string()),
+        ])]);
+        write_fake_llm_config_with(
+            &dir,
+            &fake,
+            "command_prefix: both\n\
+             mapping_tools:\n\
+             \x20 probeset: 'probe_a,probe_b'\n\
+             enabled_tools: probeset,probe_c\n",
+        );
+        for name in ["probe_a", "probe_b", "probe_c", "probe_d"] {
+            write_tool(&dir, &format!("{name}.sh"), TOOL);
+        }
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+
+        let turn_at = pty.raw().len();
+        pty.send(b"hold prompt tq7\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "part one tq7", turn_at, "the held stream");
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"t");
+        let _ = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("Built-in")
+        });
+        let _ = narrow_to_probe(&mut pty, 36, 120);
+        let _ = highlight(&mut pty, 36, 120, "probe_d");
+        key(&mut pty, b" ");
+        let blocked = frame(&mut pty, 36, 120, |f| f.contains("Waitforthereplytofinish"));
+        assert!(
+            blocked.contains(TITLE) && blocked.contains("Waitforthereplytofinish"),
+            "Space during the reply shows no reason:\n{blocked}"
+        );
+        assert_eq!(
+            row_state(&blocked, "probe_d"),
+            Some(false),
+            "Space during the reply changed the row:\n{blocked}"
+        );
+
+        std::fs::write(&release, b"").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| {
+            !f.contains("Waitforthereplytofinish")
+        });
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b" ");
+        let on = frame(&mut pty, 36, 120, |f| row_state(f, "probe_d") == Some(true));
+        assert_eq!(
+            row_state(&on, "probe_d"),
+            Some(true),
+            "Space after the reply ended did not turn 'probe_d' on:\n{on}"
+        );
+        close(&mut pty);
+        quit_and_check(&mut pty);
+    }
 }
