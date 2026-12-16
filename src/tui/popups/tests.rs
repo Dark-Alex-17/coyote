@@ -348,8 +348,14 @@ fn only_a_bare_line_opens_the_popup() {
     let mut app = app();
     assert_eq!(send(&mut app, ".mcp enable x"), submitted(".mcp enable x"));
     assert!(app.overlay.is_none());
-    assert_eq!(send(&mut app, ".tool"), submitted(".tool"));
-    assert!(app.overlay.is_none(), "the switch of another area is off");
+    if let Some((name, _)) = BARE_COMMANDS
+        .into_iter()
+        .find(|(_, id)| *id != PopupId::Mcp && !id.opens_on_bare_command())
+    {
+        let line = format!(".{name}");
+        assert_eq!(send(&mut app, &line), submitted(&line));
+        assert!(app.overlay.is_none(), "the switch of another area is off");
+    }
 }
 
 #[test]

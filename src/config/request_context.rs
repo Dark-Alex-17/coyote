@@ -4188,7 +4188,7 @@ impl RequestContext {
         }
 
         let verb = if enable { "Enabled" } else { "Disabled" };
-        let done = format!("✓ {verb} tool '{name}' ({layer}).");
+        let done = format!("✓ {verb} tool '{name}' ({layer})."); // debris-exempt: the command's own output glyph
         Ok(match note {
             Some(note) => format!("{note}\n{done}"),
             None => done,
