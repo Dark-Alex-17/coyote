@@ -467,7 +467,17 @@ impl TransportRelay {
                 .await
                 .spawn(tcp, TcpServer::spawn);
             match first_bind.await.expect("the relay reports its first bind") {
-                Ok(()) => break (iface, status),
+                Ok(()) => {
+                    // Nodes join the relay as rnsd's local clients, so its server is
+                    // the shared instance: an announce from one client then reaches the
+                    // others at once, as rnsd sends it, not on the retransmit delay.
+                    transport
+                        .iface_manager()
+                        .lock()
+                        .await
+                        .set_shared_instance(iface, true);
+                    break (iface, status);
+                }
                 // The server reports the bind error as its Display text, not as an
                 // `io::Error`, so the kind is read off the OS message.
                 Err(err) if err.contains("Address already in use") => {
