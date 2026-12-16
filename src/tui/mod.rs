@@ -1378,6 +1378,35 @@ impl App {
         self.apply_popup_outcome(outcome)
     }
 
+    /// Types a bracketed paste into the top pop-up's filter or field, one
+    /// key per character. The fields hold one line, so only the first
+    /// non-blank line goes in: joined lines would make a value, maybe a
+    /// credential, the user never wrote. A load failure or a question over
+    /// the pop-up takes no paste.
+    fn popup_paste(&mut self, text: &str) -> Option<Command> {
+        let id = self.top_popup()?;
+        if self.popup_load_failure(id).is_some() || self.popup_question_over(id).is_some() {
+            return None;
+        }
+        let line = text.lines().find(|line| !line.trim().is_empty())?;
+        for c in line.chars().filter(|c| !c.is_control()) {
+            if !matches!(
+                self.layer(),
+                Layer::Overlay(
+                    OverlayKind::Popup(PopupPane::Form | PopupPane::Filter)
+                        | OverlayKind::SignIn(PopupPane::Form | PopupPane::Filter)
+                )
+            ) {
+                return None;
+            }
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            if let Some(command) = self.popup_input(PopupKey::Text(key)) {
+                return Some(command);
+            }
+        }
+        None
+    }
+
     /// What the open pop-up's keys may depend on beyond its own state.
     fn popup_cx(&self) -> PopupCx {
         PopupCx {
@@ -2127,8 +2156,18 @@ impl App {
                             pager.paste(&text);
                         }
                     }
-                    // The help and the pop-ups have the keyboard, so a paste
-                    // reaches nothing under them, as a typed key would not.
+                    // A pop-up's filter or field takes it as typed text.
+                    Layer::Overlay(
+                        OverlayKind::Popup(PopupPane::Form | PopupPane::Filter)
+                        | OverlayKind::SignIn(PopupPane::Form | PopupPane::Filter),
+                    ) => {
+                        let command = self.popup_paste(&text);
+                        self.schedule_frame();
+                        return command;
+                    }
+                    // The help and the other pop-up panes have the keyboard,
+                    // so a paste reaches nothing under them, as a typed key
+                    // would not.
                     Layer::Overlay(
                         OverlayKind::Help
                         | OverlayKind::Tasks

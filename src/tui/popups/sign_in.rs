@@ -483,7 +483,7 @@ mod tests {
     use crate::client::oauth::SignInCancelled;
     use crate::config::{AppConfig, AppState, WorkingMode};
     use crate::prompt::PromptMemory;
-    use crate::tui::events::{Clock, ManualClock};
+    use crate::tui::events::{Clock, ManualClock, TermInput};
     use crate::tui::popups::{Popup, PopupId};
     use crate::tui::run_loop::close_sign_in;
     use crate::tui::sink::TuiPrompter;
@@ -693,6 +693,26 @@ mod tests {
             None,
         );
         assert_screens(&mut app, "sign_in_rejected", PASTE_FIELD_HINTS[0]);
+    }
+
+    /// A terminal paste fills the field as typing would, its first line
+    /// only, and Enter hands the flow exactly that text.
+    #[test]
+    fn a_terminal_paste_fills_the_field_and_enter_sends_it() {
+        let mut flow = flow();
+        let event = opened("claude", "claude", CLAUDE_URL, CaptureMode::Paste);
+        let mut app = sign_in_over(PopupId::Clients, event, &mut flow);
+        let pasted = "https://claude.example.com/callback?code=Qx7-p2&state=4b1e8c2d9a7f3e10";
+        let command = app.handle_input(TermInput::Paste(format!("\r\n{pasted}\r\nsecond line")));
+        assert!(command.is_none());
+        assert_eq!(app.composer_text(), "", "the paste reached the composer");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        let sent = flow.pastes.try_recv().expect("Enter sent no paste");
+        assert!(sent == pasted, "the flow got other text than the paste");
+        assert!(
+            flow.pastes.try_recv().is_err(),
+            "the flow got a second paste"
+        );
     }
 
     #[test]
