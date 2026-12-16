@@ -405,7 +405,6 @@ impl Engine {
     }
 
     /// The engine's log file for a run, which grows while the run goes.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once log following uses it
     pub(crate) async fn follow_log_path(&mut self, id: RunId) -> Result<PathBuf> {
         let state = self.state().await?;
         let task = task_id(&state, id).ok_or(EngineError::NoRun(id))?;
