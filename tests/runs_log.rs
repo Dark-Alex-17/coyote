@@ -548,3 +548,162 @@ fn wait_with_neither_ids_nor_a_group_is_a_usage_error_not_a_hang() {
 
     assert_ne!(status.code(), Some(0), "an empty --run-wait succeeded");
 }
+
+/// A child whose one log line carries SGR colour plus every hostile
+/// sequence class: OSC 52 clipboard, OSC 0 title, OSC 8 hyperlink, cursor
+/// movement and erase CSIs, a DCS string, and bare BEL, BS and CR controls.
+const HOSTILE_LINE: &str = "printf '\\033[31mred\\033[0m|\\033]52;c;cHduZWQ=\\007|\\033]0;title\\033\\\\|\\033]8;;http://x\\033\\\\link\\033]8;;\\033\\\\|\\033[2J\\033[H\\033[5A|\\033P1$r0m\\033\\\\|bel\\007bs\\010cr\\rtab\\tend\\n'";
+
+/// A run label carrying an OSC 0 title, a BEL and an erase CSI.
+const HOSTILE_LABEL: &str = "lab\x1b]0;pwn\x07el\x1b[2Jx";
+
+/// Queues a run of `child` labelled `label` and returns its id.
+fn submit_labelled(sandbox: &RunsSandbox, child: &Path, label: &str) -> u64 {
+    let output = sandbox
+        .command()
+        .args(["--run", "--json", "--run-label", label, "go"])
+        .env(CHILD_EXE_ENV, child)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let record: Value = serde_json::from_slice(&output.stdout).unwrap();
+    record["id"].as_u64().unwrap()
+}
+
+/// A finished run of the hostile child with the hostile label.
+fn finished_hostile_run(sandbox: &RunsSandbox) -> u64 {
+    let child = child_script(sandbox, "hostile.sh", HOSTILE_LINE);
+    let id = submit_labelled(sandbox, &child, HOSTILE_LABEL);
+    let waited = coyote(sandbox, &["--run-wait", &id.to_string()]);
+    assert_eq!(waited.status.code(), Some(0), "{}", describe(&waited));
+    id
+}
+
+/// Every byte `coyote <args>` writes to a pty, with colour allowed, and
+/// the pty's `\r\n` line endings folded back to `\n`.
+fn on_a_terminal(sandbox: &RunsSandbox, args: &[&str]) -> String {
+    use expectrl::process::unix::WaitStatus;
+    use expectrl::{Eof, Expect, Session};
+
+    let mut command = sandbox.command();
+    command
+        .args(args)
+        .env_remove("NO_COLOR")
+        .env("TERM", "xterm-256color");
+    let mut session = Session::spawn(command).expect("spawn coyote in a pty");
+    session.set_expect_timeout(Some(RUN_DEADLINE));
+    let captured = session.expect(Eof).expect("coyote exits");
+    // On `Eof` expectrl hands the whole remaining buffer over as the match.
+    let bytes = captured.as_bytes().to_vec();
+    let status = session.get_process().wait().unwrap();
+    assert!(matches!(status, WaitStatus::Exited(_, 0)), "{status:?}");
+    text(&bytes).replace("\r\n", "\n")
+}
+
+/// Asserts every ESC in `output` opens an SGR sequence `ESC [ digits/; m`.
+fn assert_only_sgr(output: &str) {
+    let mut rest = output;
+    while let Some(at) = rest.find('\x1b') {
+        let tail = &rest[at + 1..];
+        let body = tail
+            .strip_prefix('[')
+            .unwrap_or_else(|| panic!("non-CSI escape in {output:?}"));
+        let end = body
+            .find(|c: char| !(c.is_ascii_digit() || c == ';'))
+            .unwrap_or_else(|| panic!("unterminated CSI in {output:?}"));
+        assert_eq!(&body[end..end + 1], "m", "non-SGR CSI in {output:?}");
+        rest = &body[end + 1..];
+    }
+}
+
+fn assert_clean_log_line(line: &str, colour: bool) {
+    let expected = if colour {
+        "\x1b[31mred\x1b[0m|||link|||belbscrtab\tend"
+    } else {
+        "red|||link|||belbscrtab\tend"
+    };
+    assert_eq!(unstamped(line), expected, "{line:?}");
+}
+
+fn assert_clean_header(line: &str, id: u64) {
+    let plain: String = {
+        let mut out = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' {
+                for next in chars.by_ref() {
+                    if next == 'm' {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    };
+    assert_header(&plain, id);
+    assert!(!plain.chars().any(char::is_control), "{line:?}");
+    assert!(!plain.contains("pwn\x07"), "{line:?}");
+}
+
+#[test]
+fn a_terminal_log_keeps_colour_and_drops_every_other_escape_and_control() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let id = finished_hostile_run(sandbox);
+
+    let output = on_a_terminal(sandbox, &["--run-log", &id.to_string()]);
+
+    assert_only_sgr(&output);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 3, "{output:?}");
+    assert_clean_header(lines[0], id);
+    assert_clean_log_line(lines[1], true);
+    assert!(!output.contains(['\x07', '\x08', '\r']), "{output:?}");
+}
+
+#[test]
+fn a_terminal_follow_keeps_colour_and_drops_every_other_escape_and_control() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let id = finished_hostile_run(sandbox);
+
+    let output = on_a_terminal(sandbox, &["--run-follow", &id.to_string()]);
+
+    assert_only_sgr(&output);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(lines.len(), 3, "{output:?}");
+    assert_clean_header(lines[0], id);
+    assert_clean_log_line(lines[1], true);
+    assert!(!output.contains(['\x07', '\x08', '\r']), "{output:?}");
+}
+
+#[test]
+fn a_piped_log_drops_every_escape_and_control_in_the_lines_and_the_header() {
+    let sandbox = AutostartSandbox::new("cache");
+    let sandbox = sandbox.sandbox();
+    let id = finished_hostile_run(sandbox);
+
+    let output = sandbox
+        .command()
+        .args(["--run-log", &id.to_string()])
+        .env_remove("NO_COLOR")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    assert!(
+        !stdout.contains(['\x1b', '\x07', '\x08', '\r']),
+        "{stdout:?}"
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{stdout:?}");
+    assert_clean_header(lines[0], id);
+    assert!(lines[0].contains(" · labelx · "), "{stdout:?}"); // debris-exempt
+    assert_clean_log_line(lines[1], false);
+    assert_success_footer(lines[2], id);
+}
