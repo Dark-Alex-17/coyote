@@ -1,9 +1,10 @@
 //! The MCP servers pop-up.
 
-use super::kit::{
-    Action, ActionList, Banner, Column, DetailPane, DetailView, FilterList, FilterListView, Fold,
-    HintLadder, HubFrame, ListItem, ListRow, Section, hub_frame, hub_panes,
-};
+use super::kit::Banner;
+use super::kit::actions::{Action, ActionList};
+use super::kit::detail::{DetailPane, DetailView, Section};
+use super::kit::frame::{Fold, HintLadder, HubFrame, hub_frame, hub_panes};
+use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::run::{ANOTHER_RUN, PopupJob, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
