@@ -128,6 +128,9 @@ pub(crate) struct DetailPane {
     focused: bool,
     /// The collapsible section Enter opens or closes.
     focus: Option<usize>,
+    /// Set when Enter or Space opens the focused section, so the next
+    /// frame scrolls its heading to the top.
+    reveal: bool,
     top: usize,
     /// Rows of the last frame drawn, what a page step moves by.
     page: usize,
@@ -149,6 +152,7 @@ impl DetailPane {
             sections: Vec::new(),
             focused: false,
             focus: None,
+            reveal: false,
             top: 0,
             page: 0,
             last_total: 0,
@@ -182,6 +186,13 @@ impl DetailPane {
         self.focused = focused;
     }
 
+    /// The heading of the collapsible section Enter acts on, and whether
+    /// it is open.
+    pub(crate) fn focused_section(&self) -> Option<(&str, bool)> {
+        let section = self.sections.get(self.focus?)?;
+        Some((&section.heading, section.open))
+    }
+
     /// Up and Down step between the collapsible sections, scrolling
     /// instead while the next one is out of view; the page keys scroll;
     /// Enter and Space open or close the focused section.
@@ -202,6 +213,7 @@ impl DetailPane {
             return false;
         };
         section.open = !section.open;
+        self.reveal = section.open;
         true
     }
 
@@ -404,6 +416,11 @@ impl Widget for DetailView<'_> {
         pane.page = rows;
         pane.last_total = lines.len();
         pane.heading_rows = headings;
+        if std::mem::take(&mut pane.reveal)
+            && let Some(row) = pane.focus.and_then(|focus| pane.heading_row(focus))
+        {
+            pane.top = row;
+        }
         pane.top = pane.top.min(pane.bottom());
         if body.height == 0 {
             return;
@@ -529,26 +546,30 @@ mod tests {
     }
 
     /// Down scrolls while the next heading is out of view, then moves to
-    /// it; Enter opens and closes the focused section.
+    /// it; Enter opens and closes the focused section, and an opened
+    /// section scrolls to the top as far as the end allows.
     #[test]
     fn the_keys_open_sections_and_scroll_to_the_next_one() {
         let mut pane = pane();
         pane.set_focused(true);
         lines(&mut pane, 8);
+        assert_eq!(pane.focused_section(), Some(("Tools (10)", false)));
         assert!(pane.on_key(PopupKey::Enter));
+        assert_eq!(pane.focused_section(), Some(("Tools (10)", true)));
         let opened = lines(&mut pane, 8);
-        assert_eq!(opened[7], "▾ Tools (10)                   │");
-        assert_eq!(opened[1], "stdio · user config            ┃");
+        assert_eq!(opened[1], "▾ Tools (10)                   │");
+        assert_eq!(opened[3], "tool_2                         ┃");
 
-        for _ in 0..13 {
+        for _ in 0..7 {
             assert!(pane.on_key(PopupKey::Down));
         }
         let scrolled = lines(&mut pane, 8);
         assert_eq!(scrolled[7], "▸ Prompts (2)                  ┃");
         assert_eq!(scrolled[1], "tool_6                         │");
         assert!(pane.on_key(PopupKey::Enter));
-        assert_eq!(lines(&mut pane, 8)[7], "▾ Prompts (2)                  │");
+        assert_eq!(lines(&mut pane, 8)[6], "▾ Prompts (2)                  ┃");
 
+        assert!(pane.on_key(PopupKey::PageUp));
         assert!(pane.on_key(PopupKey::PageUp));
         assert!(pane.on_key(PopupKey::Up));
         assert!(pane.on_key(PopupKey::Enter));

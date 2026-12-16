@@ -3951,6 +3951,165 @@ mod mcp_popup_bare_command {
     }
 }
 
+mod mcp_popup_live_server {
+    //! The MCP servers pop-up against a server that really starts: a tiny
+    //! stdio MCP server (a Python script written into the scenario dir)
+    //! that answers `initialize` and `tools/list` with two tools. `e`
+    //! enables it from the list, the row then shows it running with its
+    //! tool count, the detail pane lists its tools, `d` disables it again,
+    //! and `?` shows the pop-up's keys. Both tests need `python3` on PATH.
+    use std::fs;
+    use std::process::Command;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const MCP_POPUP: &str = "MCPservers";
+    const RIGHT: &[u8] = b"\x1b[C";
+
+    const STUB: &str = r#"import json, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "id" not in msg:
+        continue
+    method = msg.get("method")
+    if method == "initialize":
+        version = msg.get("params", {}).get("protocolVersion", "2024-11-05")
+        result = {"protocolVersion": version, "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "probe-stub", "version": "1.0.0"}}
+    elif method == "tools/list":
+        schema = {"type": "object", "properties": {}}
+        result = {"tools": [
+            {"name": "probe_tool_one", "description": "First probe tool", "inputSchema": schema},
+            {"name": "probe_tool_two", "description": "Second probe tool", "inputSchema": schema}]}
+    elif method == "ping":
+        result = {}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                          "error": {"code": -32601, "message": "no such method"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+
+    fn boot(scenario: &str) -> (Pty, TempDirGuard) {
+        let python = Command::new("python3").arg("-c").arg("pass").status();
+        assert!(
+            python.is_ok_and(|s| s.success()),
+            "python3 must be on PATH: the live MCP server stub is a Python script"
+        );
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let stub = dir.join("stub_mcp.py");
+        fs::write(&stub, STUB).unwrap();
+        let server = serde_json::json!({
+            "mcpServers": {
+                "live-srv": {"type": "stdio", "command": "python3", "args": [stub.to_string_lossy()]}
+            }
+        });
+        fs::write(dir.join("mcp.json"), server.to_string()).unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open(pty: &mut Pty) -> String {
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && f.contains("live-srv")
+        })
+    }
+
+    /// `e` starts the server: the row moves under `Enabled here`, shows it
+    /// running with its two tools, and the footer counts one running.
+    /// The detail pane lists the tools once expanded; `d` turns it off.
+    #[test]
+    fn enabling_a_live_server_shows_it_running_with_its_tools_and_d_turns_it_off() {
+        let (mut pty, _guard) = boot("probe-mcp-live");
+        let first = open(&mut pty);
+        assert!(
+            first.contains("Notenabled") && first.contains("1configured"),
+            "a configured, not enabled server is not listed as such:\n{first}"
+        );
+        key(&mut pty, b"e");
+        let running = frame(&mut pty, 36, 120, |f| {
+            f.contains("live-srv") && f.contains("1running") && f.contains("Enabledhere")
+        });
+        assert!(
+            running.contains("1running") && running.contains("Enabledhere"),
+            "`e` did not leave the server running under `Enabled here`:\n{running}"
+        );
+        let tools = frame(&mut pty, 36, 120, |f| f.contains("Tools(2)"));
+        assert!(
+            tools.contains("Tools(2)"),
+            "the detail pane does not count the server's two tools:\n{tools}"
+        );
+        key(&mut pty, RIGHT);
+        key(&mut pty, b"\r");
+        let expanded = frame(&mut pty, 36, 120, |f| f.contains("probe_tool_one"));
+        assert!(
+            expanded.contains("probe_tool_one") && expanded.contains("probe_tool_two"),
+            "expanding Tools does not list the server's tools:\n{expanded}"
+        );
+        // Back to the list, then turn the server off.
+        key(&mut pty, b"\x1b[D");
+        key(&mut pty, b"\x1b[D");
+        key(&mut pty, b"d");
+        let off = frame(&mut pty, 36, 120, |f| f.contains("0running"));
+        assert!(
+            off.contains("0running") && off.contains("Notenabled"),
+            "`d` did not turn the server off:\n{off}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `?` inside the pop-up opens the key help, which has a section for
+    /// the MCP servers pop-up naming its actions; Esc returns to the list
+    /// rather than closing it.
+    #[test]
+    fn question_mark_inside_the_popup_lists_its_keys() {
+        let (mut pty, _guard) = boot("probe-mcp-help");
+        let _ = open(&mut pty);
+        key(&mut pty, b"?");
+        let section = "MCPserverspop-up";
+        let mut help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        for _ in 0..30 {
+            if help.contains(section) && help.contains("Addthevaultsecret") {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            help = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        }
+        assert!(
+            help.contains(section)
+                && help.contains("Enableordisabletheserver")
+                && help.contains("Addthevaultsecret"),
+            "the key help has no MCP servers pop-up section with its actions:\n{help}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
+        assert!(
+            back.contains(MCP_POPUP) && back.contains("live-srv"),
+            "Esc from key help did not return to the pop-up:\n{back}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod chart_hint_never_stored {
     //! The chart hint rides on each request only: a session saved after a
     //! hinted turn holds no hint, and resuming it in a fresh process sends

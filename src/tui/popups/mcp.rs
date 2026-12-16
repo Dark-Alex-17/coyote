@@ -104,12 +104,22 @@ fn mcp_line(verb: &str, name: &str) -> Option<String> {
     quoted(name).map(|name| command(&format!("mcp {verb} {name}")))
 }
 
+/// Whether the server runs, leaving out the secrets it lacks.
+fn run_state(server: &McpServerRow) -> &'static str {
+    if server.running {
+        "running"
+    } else if server.needs_sign_in {
+        "needs sign-in"
+    } else if server.enabled_here {
+        "not running"
+    } else {
+        "off"
+    }
+}
+
 fn state_text(server: &McpServerRow) -> String {
     match server.missing_secrets.as_slice() {
-        [] if server.running => "running".to_string(),
-        [] if server.needs_sign_in => "needs sign-in".to_string(),
-        [] if server.enabled_here => "not running".to_string(),
-        [] => "off".to_string(),
+        [] => run_state(server).to_string(),
         [secret] => format!("missing secret '{secret}'"),
         secrets => format!("missing secrets '{}'", secrets.join("', '")),
     }
@@ -185,17 +195,18 @@ fn server_section(
 ) -> Option<Section> {
     let mut section = Section::new("Server");
     let mut empty = true;
-    if is_stdio(server)
-        && let Some(target) = &server.target
-    {
-        section = section.field("command", target.clone());
-        empty = false;
-    }
-    if server.enabled_here
-        && let Some(scope) = scope
-    {
-        section = section.field("enabled in", scope.to_string());
-        empty = false;
+    // A remote server's URL is already in the subtitle.
+    if is_stdio(server) {
+        if let Some(target) = &server.target {
+            section = section.field("command", target.clone());
+            empty = false;
+        }
+        if server.enabled_here
+            && let Some(scope) = scope
+        {
+            section = section.field("enabled in", scope.to_string());
+            empty = false;
+        }
     }
     if let Some(detail) = detail {
         let layers: Vec<String> = detail
@@ -216,9 +227,7 @@ fn server_section(
 
 /// Why the server is not running, for one that is not.
 fn not_running_text(server: &McpServerRow) -> &'static str {
-    if !server.missing_secrets.is_empty() {
-        "Not running: its secrets are not in the vault."
-    } else if server.needs_sign_in {
+    if server.needs_sign_in {
         "Not running: sign in first."
     } else if server.enabled_here {
         "Not running."
@@ -232,10 +241,11 @@ fn detail_pane(
     detail: Option<&McpServerDetail>,
     scope: Option<&str>,
 ) -> DetailPane {
+    // The missing secrets show in the list row and in the refusal banner.
     let mut pane = DetailPane::new(server.name.clone()).status(Span::raw(format!(
         "{} {}",
         enabled_mark(server),
-        state_text(server)
+        run_state(server)
     )));
     if let Some(transport) = server.transport {
         pane = match &server.target {
@@ -247,6 +257,9 @@ fn detail_pane(
         pane = pane.section(section);
     }
     let Some(detail) = detail else {
+        if !server.missing_secrets.is_empty() {
+            return pane;
+        }
         return pane.section(Section::new("Capabilities").text(not_running_text(server)));
     };
     pane = pane.section(tools_section(detail));
@@ -532,13 +545,35 @@ impl State {
         *self.detail.get_mut() = pane;
     }
 
-    /// The selected server's actions, each one that runs on the context
-    /// disabled while the context is away. The arrow and Enter rows name
-    /// keys `on_key` handles; neither fires an action.
+    /// The rows under the detail: the pane's own keys while it has focus,
+    /// else the list's actions.
     fn actions(&self) -> Vec<Action> {
+        if !self.detail_focused {
+            return self.list_actions();
+        }
+        let detail = self.detail.borrow();
+        let toggle = detail.focused_section().map(|(heading, open)| {
+            let verb = if open { "collapse" } else { "expand" };
+            let name = heading.split_once(" (").map_or(heading, |(name, _)| name);
+            Action::new("Enter", format!("{verb} {name}"))
+        });
+        toggle
+            .into_iter()
+            .chain([
+                Action::new("↑↓ PgUp", "scroll"), // debris-exempt: the arrows are the keys
+                Action::new("←", "back to the list"), // debris-exempt: the arrow is the key
+            ])
+            .collect()
+    }
+
+    /// The selected server's actions, each one that runs on the context
+    /// disabled while the context is away. These keys fire while the
+    /// detail has focus too. The arrow and Enter rows name keys `on_key`
+    /// handles; neither fires an action.
+    fn list_actions(&self) -> Vec<Action> {
         let mut actions = Vec::new();
         if let Some(server) = self.selected() {
-            if server.running && !self.detail_focused {
+            if server.running {
                 let into = "into this pane: expand tools, resources, prompts";
                 actions.push(Action::new("→", into)); // debris-exempt: the arrow is the key
             }
@@ -578,7 +613,7 @@ impl State {
                     format!("add '{secret}' to the vault (opens Vault)"),
                 ));
             }
-            if !server.running {
+            if !server.running && !server.needs_sign_in {
                 actions.push(Action {
                     disabled: Some("not running".to_string()),
                     ..Action::new("Enter", "resources, prompts and tools")
@@ -597,7 +632,7 @@ impl State {
     }
 
     fn act(&mut self, c: char) -> PopupOutcome {
-        let actions = self.actions();
+        let actions = self.list_actions();
         if c == 'c' {
             return actions
                 .into_iter()
@@ -830,11 +865,6 @@ mod tests {
             let mut state = hub();
             press(&mut state, PopupKey::Enter, width);
             press(&mut state, PopupKey::Enter, width);
-            if width == 80 {
-                // The opened Tools section starts below the narrow pane's
-                // first page.
-                press(&mut state, PopupKey::PageDown, width);
-            }
             insta::assert_snapshot!(
                 format!("mcp_detail_expanded_{width}x{height}"),
                 text(&draw(&state, width, height))
@@ -1139,6 +1169,38 @@ mod tests {
             }),
             ..AppState::test_default()
         }
+    }
+
+    #[test]
+    fn the_focused_detail_lists_its_own_keys_and_the_list_keys_still_fire() {
+        let mut state = hub();
+        press(&mut state, PopupKey::Enter, 120);
+        let keys = |state: &State| -> Vec<(&'static str, String)> {
+            state
+                .actions()
+                .into_iter()
+                .map(|action| (action.key, action.label))
+                .collect()
+        };
+        assert_eq!(keys(&state)[0], ("Enter", "expand Tools".to_string()));
+        press(&mut state, PopupKey::Enter, 120);
+        assert_eq!(
+            keys(&state)
+                .iter()
+                .map(|(_, label)| label.as_str())
+                .collect::<Vec<_>>(),
+            ["collapse Tools", "scroll", "back to the list"]
+        );
+        assert!(
+            state
+                .actions()
+                .iter()
+                .all(|action| action.command.is_none())
+        );
+        assert_eq!(
+            line(press(&mut state, PopupKey::Act('d'), 120)),
+            ".mcp disable 'filesystem'"
+        );
     }
 
     #[test]
