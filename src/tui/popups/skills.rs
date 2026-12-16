@@ -408,14 +408,23 @@ impl Data {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode, paths};
-    use crate::testing::TestConfigDirGuard;
+    use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use crate::tui::popups::Popup;
     use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
+    use crate::utils::get_env_name;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serial_test::serial;
     use std::fs;
     use std::sync::Arc;
+
+    /// Pins the skills dir inside the guard too: a skills dir override left
+    /// in the environment would otherwise win over the guard's config dir.
+    fn isolated(label: &str) -> (TestConfigDirGuard, EnvVarGuard) {
+        let guard = TestConfigDirGuard::new(label);
+        let skills = EnvVarGuard::set(get_env_name("skills_dir"), guard.path.join("skills"));
+        (guard, skills)
+    }
 
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
@@ -738,7 +747,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn load_then_unload_round_trips() {
-        let _guard = TestConfigDirGuard::new("skills-popup-round-trip");
+        let _guard = isolated("skills-popup-round-trip");
         write_skill("alpha", "Alpha things");
         let mut ctx = context(AppConfig::default());
         let mut state = state_with(load(&ctx).await.unwrap());
@@ -763,7 +772,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn load_reads_the_reason_a_context_refuses_a_skill() {
-        let _guard = TestConfigDirGuard::new("skills-popup-refused");
+        let _guard = isolated("skills-popup-refused");
         write_skill("alpha", "Alpha things");
         write_skill("beta", "Beta things");
         let reasons = |data: &Data| {

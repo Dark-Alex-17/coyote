@@ -117,11 +117,20 @@ fn shown_path(path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode};
-    use crate::testing::TestConfigDirGuard;
+    use crate::testing::{EnvVarGuard, TestConfigDirGuard};
+    use crate::utils::get_env_name;
     use serial_test::serial;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::Arc;
+
+    /// Pins the skills dir inside the guard too: a skills dir override left
+    /// in the environment would otherwise win over the guard's config dir.
+    fn isolated(label: &str) -> (TestConfigDirGuard, EnvVarGuard) {
+        let guard = TestConfigDirGuard::new(label);
+        let skills = EnvVarGuard::set(get_env_name("skills_dir"), guard.path.join("skills"));
+        (guard, skills)
+    }
 
     fn write(file: PathBuf, contents: &[u8]) {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -161,7 +170,7 @@ mod tests {
     #[test]
     #[serial]
     fn workspace_skills_come_first_and_shadow_global_ones() {
-        let _guard = TestConfigDirGuard::new("skill-rows-order");
+        let _guard = isolated("skill-rows-order");
         global_skill("alpha", "description: Global alpha");
         global_skill("shared", "description: Global shared");
         workspace_skill("shared", "description: Workspace shared");
@@ -190,7 +199,7 @@ mod tests {
     #[test]
     #[serial]
     fn function_calling_off_refuses_every_load() {
-        let _guard = TestConfigDirGuard::new("skill-rows-no-functions");
+        let _guard = isolated("skill-rows-no-functions");
         global_skill("alpha", "description: Alpha");
         let ctx = context(AppConfig {
             function_calling_support: false,
@@ -205,7 +214,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_skill_needing_mcp_is_refused_while_mcp_is_off() {
-        let _guard = TestConfigDirGuard::new("skill-rows-no-mcp");
+        let _guard = isolated("skill-rows-no-mcp");
         global_skill("alpha", "description: Alpha");
         global_skill("beta", "description: Beta\nenabled_mcp_servers: github");
         let ctx = context(AppConfig {
@@ -227,7 +236,7 @@ mod tests {
     #[test]
     #[serial]
     fn an_unreadable_skill_file_refuses_the_load() {
-        let _guard = TestConfigDirGuard::new("skill-rows-unreadable");
+        let _guard = isolated("skill-rows-unreadable");
         global_skill("alpha", "description: Alpha");
         write(paths::skill_file("broken"), &[0xff, 0xfe, 0x00, 0x80]);
         let ctx = context(AppConfig::default());
@@ -243,7 +252,7 @@ mod tests {
     #[test]
     #[serial]
     fn a_loaded_skill_gets_no_load_reason() {
-        let _guard = TestConfigDirGuard::new("skill-rows-loaded");
+        let _guard = isolated("skill-rows-loaded");
         global_skill("alpha", "description: Alpha");
         global_skill("beta", "description: Beta");
         let mut ctx = context(AppConfig {
