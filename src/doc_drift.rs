@@ -104,15 +104,15 @@ use crate::repl::mesh::{
     INBOX_CLEARED_LEAD, INBOX_CLEARED_TAIL, INBOX_DATA_LABEL, INBOX_DISPOSITION_LABEL,
     INBOX_FILE_LABEL, INBOX_FROM, INBOX_NEW_MARK, INBOX_NOTHING_TO_CLEAR, INBOX_OWN_LEAD,
     INBOX_REPLY_TO, INBOX_RETRY_AFTER_LABEL, INBOX_TEXT_LABEL, INBOX_THREAD, INBOX_UNSEEN_LEAD,
-    INBOX_UNSEEN_TAIL, INFO_TABLE_HEADER, INTERFACE_ROW_GAP, INTERFACES_KEY, JOINED_KEY,
-    JOINED_LEAD, JOINED_TAIL, KEPT_FOR_MODEL_ONE, KEY_CHANGED_LEAD, KEY_CHANGES_KEY,
-    KNOCK_PREVIEW_FIRST_CONTACT, KNOCK_PROGRESS_TAIL, KNOCK_REPORT_LEAD, KNOCK_REPORT_TRUST,
-    KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL, KNOCKS_TABLE_HEADER, LAST_ANNOUNCE_KEY,
-    LEAVING_FOR_SESSION_EXIT, LEFT_STATE_LEAD, LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE,
-    LIST_UNREACHABLE_TAIL, LOCAL_RNSD_AUDIENCE, LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL,
-    LOST_CONNECTION_WARNING_LEAD, NO_TERMINAL_ANSWER_LEAD, NO_TERMINAL_ANSWER_MIDDLE,
-    NO_TERMINAL_ANSWER_TAIL, NOT_REACHABLE_WARNING_LEAD, NOTE_CLEARED_LINE, NOTE_HELD_LINE,
-    NOTE_SET_LINE, NOTHING_HELD_LEAD, NOTHING_SENT_LEAD, NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD,
+    INBOX_UNSEEN_TAIL, INFO_TABLE_HEADER, JOINED_KEY, JOINED_LEAD, JOINED_TAIL, KEPT_FOR_MODEL_ONE,
+    KEY_CHANGED_LEAD, KEY_CHANGES_KEY, KNOCK_PREVIEW_FIRST_CONTACT, KNOCK_PROGRESS_TAIL,
+    KNOCK_REPORT_LEAD, KNOCK_REPORT_TRUST, KNOCK_STORED_AFTER_SILENCE, KNOCK_UNREACHABLE_TAIL,
+    KNOCKS_TABLE_HEADER, LAST_ANNOUNCE_KEY, LEAVING_FOR_SESSION_EXIT, LEFT_STATE_LEAD,
+    LEFT_STATE_TAIL, LIST_PROGRESS_TEMPLATE, LIST_UNREACHABLE_TAIL, LOCAL_RNSD_AUDIENCE,
+    LOOPBACK_REACH_LEAD, LOOPBACK_REACH_TAIL, LOST_CONNECTION_WARNING_LEAD,
+    NO_TERMINAL_ANSWER_LEAD, NO_TERMINAL_ANSWER_MIDDLE, NO_TERMINAL_ANSWER_TAIL,
+    NOT_REACHABLE_WARNING_LEAD, NOTE_CLEARED_LINE, NOTE_HELD_LINE, NOTE_SET_LINE,
+    NOTHING_HELD_LEAD, NOTHING_SENT_LEAD, NOTHING_SENT_TAIL, OBJECTIVE_SET_LEAD,
     OBJECTIVE_SET_TAIL, OFF_LINE_ALREADY_OFF, OFF_LINE_LEAD, OFF_LINE_OFF, OFF_LINE_SCOPE,
     OFF_LINE_STAYS_OFF, OFF_LINE_TAIL, ONLY_THIS_SESSION_TAIL, OUTBOUND_ESCALATED,
     OUTBOUND_NO_REPLY_YET, OUTBOUND_OPEN, PEERS_TABLE_HEADER, PENDING_ACCESS_COMMANDS,
@@ -124,9 +124,9 @@ use crate::repl::mesh::{
     RATE_LIMITED_IN_THE_LAST, RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL,
     RATE_LIMITED_NEXT_LEAD, RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
     REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL,
-    REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, ROUTE_LINE_LEAD,
-    ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY,
-    SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
+    REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, RNSD_KEY, RNSD_ROW_GAP,
+    ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL,
+    SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
     SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
     SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
     STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL, START_RNSD_WARNING_TAIL,
@@ -2363,12 +2363,19 @@ fn own_session_row_hits(label: &str, section: &str) -> Vec<String> {
     }
 }
 
-/// Each `InterfaceState` as `.mesh config show` prints it, every reason `<reason>`.
+/// Each `InterfaceState` as `.mesh config show` and `.mesh status` print it, every
+/// reason `<reason>`.
 fn interface_states() -> Vec<String> {
     let reason = || "<reason>".to_string();
     [
         InterfaceState::Connected,
         InterfaceState::Connecting { dial_failure: None },
+        InterfaceState::Connecting {
+            dial_failure: Some(DialFailure {
+                reason: reason(),
+                advice: DialAdvice::StartRnsd,
+            }),
+        },
         InterfaceState::Connecting {
             dial_failure: Some(DialFailure {
                 reason: reason(),
@@ -2379,12 +2386,16 @@ fn interface_states() -> Vec<String> {
     ]
     .iter()
     .map(|state| match state {
-        // Every row spelt out with no `_` arm, so a new variant stops this compiling until
-        // the list above builds it too.
+        // Every row and advice spelt out with no `_` arm, so a new variant stops this
+        // compiling until the list above builds it too.
         InterfaceState::Connected
         | InterfaceState::Connecting { dial_failure: None }
         | InterfaceState::Connecting {
-            dial_failure: Some(_),
+            dial_failure:
+                Some(DialFailure {
+                    advice: DialAdvice::StartRnsd | DialAdvice::Redialing,
+                    ..
+                }),
         }
         | InterfaceState::Disconnected { .. } => state.to_string(),
     })
@@ -2547,7 +2558,7 @@ fn interface_warning_statuses() -> Vec<InterfaceStatus> {
     let reason = || "<reason>".to_string();
     let status = |state: InterfaceState| InterfaceStatus {
         label: "<label>".to_string(),
-        endpoint: Some("127.0.0.1:37428".to_string()),
+        endpoint: "127.0.0.1:37428".to_string(),
         state,
     };
     let dial_failed = |advice| InterfaceState::Connecting {
@@ -4122,10 +4133,10 @@ fn the_interface_warning_lines_are_every_warning_the_code_prints() {
     }
     let lines = interface_warning_lines();
     for state in &states {
-        for endpoint in [Some("127.0.0.1:4242"), Some("@rns/default"), None] {
+        for endpoint in ["127.0.0.1:4242", "@rns/default"] {
             let status = InterfaceStatus {
                 label: "<label>".to_string(),
-                endpoint: endpoint.map(str::to_string),
+                endpoint: endpoint.to_string(),
                 state: state.clone(),
             };
             let printed = interface_warnings(std::slice::from_ref(&status));
@@ -4245,16 +4256,32 @@ fn the_commands_page_quotes_the_first_contact_lines() {
     );
 }
 
-/// The `.mesh config show` sample is the key/value table with the default interface row and
+/// The `.mesh status` section quotes the local rnsd's line in each state, as
+/// `render_rnsd_line` builds it from the `rnsd` row's key and state words.
+#[test]
+fn the_status_section_quotes_the_rnsd_line_in_each_state() {
+    let needles: Vec<String> = interface_states()
+        .iter()
+        .map(|state| format!("`{RNSD_KEY}: <endpoint> {state}`"))
+        .collect();
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let status = section(&wiki_page(&wiki, label), "### `.mesh status`")
+        .expect("Mesh-Commands.md has a `.mesh status` section");
+    report(
+        "rnsd lines the `.mesh status` section does not quote",
+        &phrase_hits(label, &status, &needles),
+    );
+}
+
+/// The `.mesh config show` sample is the key/value table with the default `rnsd` row and
 /// a fresh node's facts in the order the code draws them, and the section and the
 /// Deployment page's host step quote the loopback `reach` row.
 #[test]
 fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach() {
-    let interface = format!(
-        "local rnsd at 127.0.0.1:37428{INTERFACE_ROW_GAP}{}",
-        InterfaceState::Connected
-    );
-    let interface_key = format!("{INTERFACES_KEY}[0]");
+    let rnsd = format!("127.0.0.1:37428{RNSD_ROW_GAP}{}", InterfaceState::Connected);
     let reach = [format!(
         "`{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}`"
     )];
@@ -4273,7 +4300,7 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
             USER_HASH_KEY,
             SESSION_HASH_KEY,
             SESSION_ID_KEY,
-            interface_key.as_str(),
+            RNSD_KEY,
             JOINED_KEY,
             LAST_ANNOUNCE_KEY,
             ENVOY_MEMORY_KEY,
@@ -4283,12 +4310,12 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
     );
     let shown = rows
         .iter()
-        .find(|row| row[0] == interface_key)
+        .find(|row| row[0] == RNSD_KEY)
         .map(|row| row[1].as_str());
     assert_eq!(
         shown,
-        Some(interface.as_str()),
-        "the {interface_key} row is not the default interface's label and state: {rows:?}"
+        Some(rnsd.as_str()),
+        "the {RNSD_KEY} row is not the default rnsd's endpoint and state: {rows:?}"
     );
     let deployment = "Mesh-Deployment.md";
     let host = section(
@@ -6828,6 +6855,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             "connected",
             "connecting",
+            "not running, retrying: <reason>",
             "connecting, retrying: <reason>",
             "lost, retrying: <reason>",
         ]
@@ -6940,14 +6968,14 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             USER_HASH_KEY,
             SESSION_HASH_KEY,
             SESSION_ID_KEY,
-            INTERFACES_KEY,
+            RNSD_KEY,
             JOINED_KEY,
             LAST_ANNOUNCE_KEY,
             ENVOY_MEMORY_KEY,
             PROPAGATION_NODES_KEY,
             EARLIER_USER_HASHES_KEY,
             KEY_CHANGES_KEY,
-            INTERFACE_ROW_GAP,
+            RNSD_ROW_GAP,
             HOURLY_CADENCE,
             SESSIONS_WORD,
             AUDIENCE_ROW_INDENT,
@@ -6959,7 +6987,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "user hash",
             "session hash",
             "session id",
-            "interfaces",
+            "rnsd",
             "joined",
             "last announce",
             "envoy memory",
@@ -9047,7 +9075,7 @@ mod mesh_docs {
     /// The first line of `text` that `is_key` accepts, followed by the comment-only lines
     /// right under it whose `#` sits in the key line's `#` column, joined with `\n`: one
     /// commented yaml entry as the template wraps a long comment onto continuation lines.
-    /// A commented-out entry such as `# - type: lan` opens its own `#` column and is not
+    /// A commented-out entry such as `# instance: lab` opens its own `#` column and is not
     /// gathered. `what` names the entry in the panic when `text` has none.
     fn commented_entry(
         label: &str,
@@ -9610,9 +9638,14 @@ mod mesh_docs {
                 ".frame(DID_YOU_MEAN_LEAD).peer(closest).frame(DID_YOU_MEAN_TAIL)",
             ),
             (
-                "interface_row",
+                "rnsd_row_value",
                 "the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach",
-                "\"{}{INTERFACE_ROW_GAP}{}\", status.label, status.state",
+                "\"{}{RNSD_ROW_GAP}{}\", status.endpoint, status.state",
+            ),
+            (
+                "render_rnsd_line",
+                "the_status_section_quotes_the_rnsd_line_in_each_state",
+                "\"{RNSD_KEY}: {} {}\", status.endpoint, status.state",
             ),
             (
                 "render_on_preview",
@@ -13390,9 +13423,9 @@ mod mesh_docs {
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
             "the rows kept from an earlier run included",
-            "a `private` or `public` interface of its own is connected, or the local rnsd reports a `TCPClientInterface` online",
+            "when it sits on a relay, that is the local rnsd reports a `TCPClientInterface` online",
             "A relay that is configured but not connected does not count.",
-            "with neither a `lan` interface nor a `local` rnsd running an AutoInterface, on relays alone",
+            "one whose local rnsd runs no AutoInterface, on relays alone",
             "A session with an empty peer table on a LAN-only rnsd, with no relay up, still gets the sentence when it asks.",
             "files the node from a path request at join, instead of waiting up to an hour for the node's next hourly announce",
         ] {

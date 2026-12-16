@@ -59,8 +59,8 @@ use crate::mesh::{
     PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord, ReadEffort,
     Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, known_host_total, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc,
-    session_tail, short, span_text,
+    human_size, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short,
+    span_text,
 };
 use crate::prompt::Prompter;
 use crate::render::{QuotingError, error_notice};
@@ -1584,8 +1584,11 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let card = StatusHandler::new(Arc::downgrade(&source)).card(SystemTime::now());
             out_text(&render_for_human(&card, SystemTime::now()));
             out_text(&format!("envoy memory: {}", envoy_memory_text(&runtime)));
-            let lan = runtime.lan_readings(ReadEffort::Quick).await;
-            if let Some(line) = render_lan_line(known_host_total(&lan.readings)) {
+            if let Some(status) = runtime.interface_states().first() {
+                out_text(&render_rnsd_line(status));
+            }
+            let lan = runtime.lan_reading(ReadEffort::Quick).await;
+            if let Some(line) = render_lan_line(lan.hosts()) {
                 out_text(&line);
             }
         }
@@ -13158,9 +13161,10 @@ fn render_verb_help(group: &str, verb: &str) -> String {
 
 pub(crate) const REPLY_LANDS_NOTE: &str = "The receiving session's envoy may answer for its user; the reply lands in your inbox (.mesh messaging inbox).";
 
-/// The `reach` row of a running node none of whose interfaces is connected: nothing is
-/// reachable through them yet.
-const NOTHING_REACHABLE_YET_LINE: &str = "nothing reachable yet (every interface is unreachable or still retrying; the interface rows below say which)";
+/// The `reach` row of a running node whose local rnsd is not connected: nothing is
+/// reachable through it yet.
+const NOTHING_REACHABLE_YET_LINE: &str =
+    "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)";
 
 /// The rnsd endpoints a running node is connected through; an unreachable one, retrying
 /// or not, reaches nothing, so it is not counted.
@@ -13168,7 +13172,7 @@ fn reach_facts_of_states(states: &[InterfaceStatus]) -> Vec<String> {
     states
         .iter()
         .filter(|status| status.state == InterfaceState::Connected)
-        .filter_map(|status| status.endpoint.clone())
+        .map(|status| status.endpoint.clone())
         .collect()
 }
 
@@ -14462,7 +14466,7 @@ pub(crate) const INFO_TABLE_HEADER: [&str; 2] = ["key", "value"];
 pub(crate) const USER_HASH_KEY: &str = "user hash";
 pub(crate) const SESSION_HASH_KEY: &str = "session hash";
 pub(crate) const SESSION_ID_KEY: &str = "session id";
-pub(crate) const INTERFACES_KEY: &str = "interfaces";
+pub(crate) const RNSD_KEY: &str = "rnsd";
 pub(crate) const JOINED_KEY: &str = "joined";
 pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
 pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
@@ -14483,9 +14487,8 @@ fn node_fact_rows(
     }
     row(SESSION_HASH_KEY, runtime.current_destination_hash());
     row(SESSION_ID_KEY, runtime.current_instance_id());
-    for (i, status) in runtime.interface_states().iter().enumerate() {
-        let (name, value) = interface_row(i, status);
-        row(&name, value);
+    if let Some(status) = runtime.interface_states().first() {
+        row(RNSD_KEY, rnsd_row_value(status));
     }
     for (name, value) in liveness_rows(
         runtime.joined_at(),
@@ -14548,15 +14551,12 @@ fn liveness_rows(
 
 pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (announce is off)";
 
-fn interface_row(i: usize, status: &InterfaceStatus) -> (String, String) {
-    (
-        format!("{INTERFACES_KEY}[{i}]"),
-        format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state),
-    )
+fn rnsd_row_value(status: &InterfaceStatus) -> String {
+    format!("{}{RNSD_ROW_GAP}{}", status.endpoint, status.state)
 }
 
-/// The two spaces between an interface's label and its state on an `interfaces[i]` row.
-pub(crate) const INTERFACE_ROW_GAP: &str = "  ";
+/// The two spaces between the rnsd endpoint and its state on the `rnsd` row.
+pub(crate) const RNSD_ROW_GAP: &str = "  ";
 
 /// `off` while `mesh.envoy_memory` is off, else how many conversations of how many
 /// identities the store the node serves holds.
@@ -14574,8 +14574,8 @@ pub(crate) fn envoy_memory_text(runtime: &MeshRuntime) -> String {
     }
 }
 
-/// The `.mesh status` line for the hosts the LAN interfaces reach together; `None`, and
-/// no line, when no LAN interface is configured or none could be read.
+/// The `.mesh status` line for the hosts the local rnsd's AutoInterfaces reach; `None`,
+/// and no line, when the rnsd runs none or the count could not be read.
 fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     hosts.map(|hosts| match hosts {
         1 => "LAN: 1 host reachable".to_string(),
@@ -14583,9 +14583,9 @@ fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     })
 }
 
-#[cfg(test)]
+/// The `.mesh status` line for the local rnsd, in the state words of the `rnsd` row.
 fn render_rnsd_line(status: &InterfaceStatus) -> String {
-    format!("{}{INTERFACE_ROW_GAP}{}", status.label, status.state)
+    format!("{RNSD_KEY}: {} {}", status.endpoint, status.state)
 }
 
 /// `None` with nothing retired; a file that cannot be read is reported, not hidden.
@@ -15843,7 +15843,7 @@ mod tests {
     fn the_status_rnsd_line_names_the_endpoint_and_each_state() {
         let status = |state: InterfaceState| InterfaceStatus {
             label: "local rnsd at 127.0.0.1:37428".into(),
-            endpoint: Some("127.0.0.1:37428".into()),
+            endpoint: "127.0.0.1:37428".into(),
             state,
         };
         let dial_failed = |advice| InterfaceState::Connecting {
@@ -15871,7 +15871,7 @@ mod tests {
         assert_eq!(
             render_rnsd_line(&InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                endpoint: Some("@rns/default".into()),
+                endpoint: "@rns/default".into(),
                 state: InterfaceState::Disconnected {
                     reason: "rnsd closed the socket".into(),
                 },
@@ -17331,7 +17331,7 @@ mod tests {
         for endpoint in ["@rns/default", "127.0.0.1:37428"] {
             let local = InterfaceStatus {
                 label: format!("local rnsd at {endpoint}"),
-                endpoint: Some(endpoint.to_string()),
+                endpoint: endpoint.to_string(),
                 state: InterfaceState::Connected,
             };
             assert_eq!(
@@ -17358,7 +17358,7 @@ mod tests {
     fn reach_row_of_states_reads_connected_interfaces_only_and_says_nothing_reachable_otherwise() {
         let local = |state: InterfaceState| InterfaceStatus {
             label: "local rnsd at 127.0.0.1:4242".into(),
-            endpoint: Some("127.0.0.1:4242".into()),
+            endpoint: "127.0.0.1:4242".into(),
             state,
         };
         assert_eq!(
@@ -17385,12 +17385,12 @@ mod tests {
         let states = [
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:4242".into(),
-                endpoint: Some("127.0.0.1:4242".into()),
+                endpoint: "127.0.0.1:4242".into(),
                 state: InterfaceState::Connected,
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                endpoint: Some("127.0.0.1:37428".into()),
+                endpoint: "127.0.0.1:37428".into(),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
                         reason: "nothing is listening at 127.0.0.1:37428".into(),
@@ -17400,7 +17400,7 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at 127.0.0.1:37428".into(),
-                endpoint: Some("127.0.0.1:37428".into()),
+                endpoint: "127.0.0.1:37428".into(),
                 state: InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
                         reason: "rnsd did not answer".into(),
@@ -17410,19 +17410,19 @@ mod tests {
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                endpoint: Some("@rns/default".into()),
+                endpoint: "@rns/default".into(),
                 state: InterfaceState::Connecting { dial_failure: None },
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                endpoint: Some("@rns/default".into()),
+                endpoint: "@rns/default".into(),
                 state: InterfaceState::Disconnected {
                     reason: "rnsd closed the socket".into(),
                 },
             },
             InterfaceStatus {
                 label: "local rnsd at @rns/default".into(),
-                endpoint: Some("@rns/default".into()),
+                endpoint: "@rns/default".into(),
                 state: InterfaceState::Disconnected {
                     reason: "the connection ended".into(),
                 },
@@ -17445,7 +17445,7 @@ mod tests {
     fn the_rnsd_row_shows_the_endpoint_and_its_state() {
         let lost = InterfaceStatus {
             label: "local rnsd at 127.0.0.1:4242".into(),
-            endpoint: Some("127.0.0.1:4242".into()),
+            endpoint: "127.0.0.1:4242".into(),
             state: InterfaceState::Disconnected {
                 reason: "rnsd closed the socket".into(),
             },
@@ -17464,24 +17464,15 @@ mod tests {
             ..lost.clone()
         };
 
+        assert_eq!(RNSD_KEY, "rnsd");
         assert_eq!(
-            interface_row(0, &lost),
-            (
-                "rnsd".to_string(),
-                "127.0.0.1:4242  lost, retrying: rnsd closed the socket".to_string()
-            )
+            rnsd_row_value(&lost),
+            "127.0.0.1:4242  lost, retrying: rnsd closed the socket"
         );
+        assert_eq!(rnsd_row_value(&connected), "127.0.0.1:4242  connected");
         assert_eq!(
-            interface_row(0, &connected),
-            ("rnsd".into(), "127.0.0.1:4242  connected".into())
-        );
-        assert_eq!(
-            interface_row(0, &not_running),
-            (
-                "rnsd".into(),
-                "127.0.0.1:4242  not running, retrying: nothing is listening at 127.0.0.1:4242"
-                    .into()
-            )
+            rnsd_row_value(&not_running),
+            "127.0.0.1:4242  not running, retrying: nothing is listening at 127.0.0.1:4242"
         );
     }
 
@@ -29727,10 +29718,7 @@ mod tests {
                         .collect();
                     assert_eq!(
                         rows,
-                        [(
-                            "rnsd".to_string(),
-                            format!("127.0.0.1:{port}  connected")
-                        )],
+                        [("rnsd".to_string(), format!("127.0.0.1:{port}  connected"))],
                         "{out}"
                     );
                     assert!(!out.contains("127.0.0.1:1 "), "{out}");

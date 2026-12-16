@@ -179,9 +179,9 @@ pub(crate) struct SettleStep {
     pub settled: Option<(tokio::time::Instant, UpstreamChange)>,
 }
 
-/// Whether each LAN interface reaches anyone, by the interface: an rnsd AutoInterface or
-/// an in-process `lan` channel. A LAN that goes from nobody to somebody has come back,
-/// and the routes the long way round may have a shorter one over it.
+/// Whether the local rnsd's AutoInterfaces reach anyone. A LAN that goes from nobody to
+/// somebody has come back, and the routes the long way round may have a shorter one
+/// over it.
 #[derive(Debug, Default)]
 pub(crate) struct LanPresence {
     seen: BTreeMap<LanId, u64>,
@@ -1057,8 +1057,9 @@ mod tests {
         assert!(watch.take_went_down().is_empty());
     }
 
-    /// A LAN interface that goes from nobody to somebody has come back; its first reading,
-    /// an unread count, and a LAN that keeps its hosts or loses them are no such change.
+    /// An rnsd AutoInterface that goes from nobody to somebody has come back; its first
+    /// reading, an unread count, and a LAN that keeps its hosts or loses them are no such
+    /// change.
     #[test]
     fn a_lan_that_reaches_hosts_again_is_seen_once() {
         let mut presence = LanPresence::default();

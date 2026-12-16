@@ -1,9 +1,8 @@
-//! How many other hosts the node's LAN interfaces reach, for `.mesh status`, and whether
-//! the local rnsd sits on a TCP relay, for the silent-LAN note under an empty result.
-//! The in-process `lan` interface reads its discovery table through the
-//! transport; a `local` rnsd is asked over the RPC listener its shared instance opens,
-//! as rnstatus asks it, and its AutoInterfaces are summed. The same rnsd answer says
-//! whether rnsd sits on a TCP relay.
+//! How many other hosts the local rnsd's AutoInterfaces reach, for `.mesh status`, and
+//! whether the local rnsd sits on a TCP relay, for the silent-LAN note under an empty
+//! result. The rnsd is asked over the RPC listener its shared instance opens, as
+//! rnstatus asks it, and its AutoInterfaces are summed; the same answer says whether it
+//! sits on a TCP relay.
 
 use crate::mesh::redact_hashes;
 use async_trait::async_trait;
@@ -47,21 +46,13 @@ fn is_upstream(entry: &InterfaceHosts) -> bool {
 /// The system-wide config dir rnsd and scripts/mesh-relay.sh look in first.
 const ETC_CONFIG_DIR: &str = "/etc/reticulum";
 
-/// What one LAN interface reads.
+/// What the local rnsd's AutoInterfaces read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LanReading {
-    /// Other hosts its discovery currently holds.
+    /// Other hosts their discovery currently holds.
     Count(u64),
     /// The count could not be read this time.
     Unknown,
-}
-
-/// One read of every LAN interface: each one's reading, and whether the local rnsd
-/// reported a TCP client interface online.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct LanReadings {
-    pub readings: Vec<LanReading>,
-    pub relay_online: bool,
 }
 
 /// What a quick read did: skipped its call while another read was asking rnsd, or made
@@ -86,6 +77,15 @@ impl RnsdReading {
         lan: Some(LanReading::Unknown),
         relay_online: false,
     };
+
+    /// The hosts the AutoInterfaces reach; `None` when the rnsd runs none or the count
+    /// could not be read.
+    pub(crate) fn hosts(&self) -> Option<u64> {
+        match self.lan {
+            Some(LanReading::Count(hosts)) => Some(hosts),
+            Some(LanReading::Unknown) | None => None,
+        }
+    }
 }
 
 /// How hard one read of the local rnsd tries.
@@ -98,34 +98,12 @@ pub(crate) enum ReadEffort {
     Quick,
 }
 
-/// The hosts every readable LAN interface reaches together; `None` when no reading is a
-/// count.
-pub(crate) fn known_host_total(readings: &[LanReading]) -> Option<u64> {
-    readings
-        .iter()
-        .filter_map(|reading| match reading {
-            LanReading::Count(hosts) => Some(*hosts),
-            LanReading::Unknown => None,
-        })
-        .reduce(u64::saturating_add)
-}
-
-/// Each LAN interface's reading: the local rnsd's AutoInterfaces when `rnsd` is set and
-/// runs any. `relay_online` is the rnsd's, false without one.
-pub(crate) async fn lan_readings(rnsd: Option<&RnsdLanReader>, effort: ReadEffort) -> LanReadings {
-    let mut readings = Vec::new();
-    let mut relay_online = false;
-    if let Some(reader) = rnsd {
-        let rnsd = match effort {
-            ReadEffort::Patient => reader.read().await,
-            ReadEffort::Quick => reader.read_quick().await,
-        };
-        readings.extend(rnsd.lan);
-        relay_online = rnsd.relay_online;
-    }
-    LanReadings {
-        readings,
-        relay_online,
+/// The local rnsd's reading when `rnsd` is set; with none, no AutoInterface and no relay.
+pub(crate) async fn lan_reading(rnsd: Option<&RnsdLanReader>, effort: ReadEffort) -> RnsdReading {
+    match (rnsd, effort) {
+        (None, _) => RnsdReading::default(),
+        (Some(reader), ReadEffort::Patient) => reader.read().await,
+        (Some(reader), ReadEffort::Quick) => reader.read_quick().await,
     }
 }
 
@@ -827,18 +805,17 @@ mod tests {
                 relay_online: false,
             }
         );
-        let readings = lan_readings(Some(&*reader), ReadEffort::Patient).await;
         assert_eq!(
-            readings,
-            LanReadings {
-                readings: Vec::new(),
+            lan_reading(Some(&*reader), ReadEffort::Patient).await,
+            RnsdReading {
+                lan: None,
                 relay_online: true,
             },
             "an rnsd with no AutoInterface still reports its relay"
         );
     }
 
-    /// The rnsd's counts reach the `.mesh status` LAN row through `lan_readings`, and the
+    /// The rnsd's counts reach the `.mesh status` LAN row through `lan_reading`, and the
     /// relay flag each read saw is kept for the silent-LAN note, read with no call.
     #[tokio::test]
     async fn the_rnsd_counts_are_read_and_the_relay_flag_is_kept() {
@@ -847,18 +824,18 @@ mod tests {
         let reader = reader_at(&dir.path, source);
         assert_eq!(reader.reading_seen(), None, "nothing read yet");
 
-        let readings = lan_readings(Some(&reader), ReadEffort::Patient).await;
-        assert!(!readings.relay_online);
-        assert_eq!(readings.readings, [LanReading::Count(0)]);
+        let reading = lan_reading(Some(&reader), ReadEffort::Patient).await;
+        assert!(!reading.relay_online);
+        assert_eq!(reading.lan, Some(LanReading::Count(0)));
         assert!(!reader.reading_seen().is_some_and(|seen| seen.relay_online));
         assert!(
             reader.reading_seen().is_some_and(|seen| seen.lan.is_some()),
             "an AutoInterface was read"
         );
 
-        let readings = lan_readings(Some(&reader), ReadEffort::Patient).await;
-        assert_eq!(readings.readings, [LanReading::Count(1)]);
-        assert!(readings.relay_online);
+        let reading = lan_reading(Some(&reader), ReadEffort::Patient).await;
+        assert_eq!(reading.lan, Some(LanReading::Count(1)));
+        assert!(reading.relay_online);
         assert!(reader.reading_seen().is_some_and(|seen| seen.relay_online));
     }
 
@@ -870,7 +847,7 @@ mod tests {
             let dir = keyed_dir("lan-count-tick-quiet");
             let source = Scripted::new([Ok(vec![auto(0), tcp_client(relay_online)])]);
             let reader = reader_at(&dir.path, source);
-            lan_readings(Some(&reader), ReadEffort::Quick).await;
+            lan_reading(Some(&reader), ReadEffort::Quick).await;
             assert_eq!(
                 reader.reading_seen().is_some_and(|seen| seen.relay_online),
                 relay_online
@@ -1561,11 +1538,22 @@ mod tests {
     }
 
     #[test]
-    fn the_known_total_sums_the_counts_and_is_none_without_any() {
-        use LanReading::{Count, Unknown};
-        assert_eq!(known_host_total(&[]), None);
-        assert_eq!(known_host_total(&[Unknown, Unknown]), None);
-        assert_eq!(known_host_total(&[Count(0)]), Some(0));
-        assert_eq!(known_host_total(&[Count(2), Unknown, Count(1)]), Some(3));
+    fn the_hosts_are_the_count_and_none_without_one() {
+        let reading = |lan| RnsdReading {
+            lan,
+            relay_online: false,
+        };
+        assert_eq!(reading(None).hosts(), None);
+        assert_eq!(reading(Some(LanReading::Unknown)).hosts(), None);
+        assert_eq!(reading(Some(LanReading::Count(0))).hosts(), Some(0));
+        assert_eq!(reading(Some(LanReading::Count(3))).hosts(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn without_an_rnsd_reader_there_is_no_lan_and_no_relay() {
+        assert_eq!(
+            lan_reading(None, ReadEffort::Patient).await,
+            RnsdReading::default()
+        );
     }
 }

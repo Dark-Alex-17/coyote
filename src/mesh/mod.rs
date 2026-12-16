@@ -66,7 +66,7 @@ pub(crate) mod wire_path;
 
 pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
 pub(crate) use instances::InstanceSession;
-pub(crate) use lan_count::{ReadEffort, known_host_total};
+pub(crate) use lan_count::ReadEffort;
 #[cfg(test)]
 pub(crate) use node::MESH_PROGRESS_MIN_INTERVAL;
 #[cfg(test)]

@@ -43,8 +43,7 @@ use crate::mesh::knock::{
 };
 use crate::mesh::knocks::{KnockCache, KnockRecord};
 use crate::mesh::lan_count::{
-    LanReading, LanReadings, QuickRead, ReadEffort, RnsdLanReader, RnsdLocator, RnsdReading,
-    lan_readings,
+    LanReading, QuickRead, ReadEffort, RnsdLanReader, RnsdLocator, RnsdReading, lan_reading,
 };
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
@@ -427,13 +426,25 @@ impl DialFailure {
     }
 }
 
+/// The state words `.mesh status` and the `.mesh config show` `rnsd` row both print.
 impl fmt::Display for InterfaceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connected => f.write_str("connected"),
             Self::Connecting { dial_failure: None } => f.write_str("connecting"),
             Self::Connecting {
-                dial_failure: Some(DialFailure { reason, .. }),
+                dial_failure:
+                    Some(DialFailure {
+                        reason,
+                        advice: DialAdvice::StartRnsd,
+                    }),
+            } => write!(f, "not running, retrying: {reason}"),
+            Self::Connecting {
+                dial_failure:
+                    Some(DialFailure {
+                        reason,
+                        advice: DialAdvice::Redialing,
+                    }),
             } => write!(f, "connecting, retrying: {reason}"),
             Self::Disconnected { reason } => write!(f, "lost, retrying: {reason}"),
         }
@@ -444,7 +455,7 @@ impl fmt::Display for InterfaceState {
 pub(crate) struct InterfaceStatus {
     pub label: String,
     /// The rnsd endpoint the node dials.
-    pub endpoint: Option<String>,
+    pub endpoint: String,
     pub state: InterfaceState,
 }
 
@@ -1069,7 +1080,7 @@ impl MeshRuntime {
         info!("Mesh interface {label} connected");
         let states = vec![InterfaceStatus {
             label: label.clone(),
-            endpoint: Some(endpoint.to_string()),
+            endpoint: endpoint.to_string(),
             state: InterfaceState::Connected,
         }];
         let watched = vec![WatchedInterface::Local {
@@ -1922,8 +1933,8 @@ impl MeshRuntime {
         });
     }
 
-    /// `after_upstream_down` for LAN interfaces that went from reaching someone to reaching
-    /// nobody (`lost`, as `lan_presence` names them).
+    /// `after_upstream_down` for the local rnsd's AutoInterfaces once they went from
+    /// reaching someone to reaching nobody (`lost`, as `lan_presence` names them).
     fn after_lan_lost(self: &Arc<Self>, lost: Vec<LanId>) {
         self.spawn_with_routes(move |_, routes| {
             Box::pin(async move {
@@ -1938,10 +1949,10 @@ impl MeshRuntime {
         });
     }
 
-    /// After a LAN interface went from reaching nobody to reaching someone (`gained`, as
-    /// `lan_presence` names them): the trusted sessions and filed nodes routed the long
-    /// way round are asked for over it, each once per transition; `first_sighting` starts
-    /// a new one.
+    /// After the local rnsd's AutoInterfaces went from reaching nobody to reaching someone
+    /// (`gained`, as `lan_presence` names them): the trusted sessions and filed nodes
+    /// routed the long way round are asked for over them, each once per transition;
+    /// `first_sighting` starts a new one.
     fn after_lan_gained(self: &Arc<Self>, gained: Vec<LanId>, first_sighting: bool) {
         if first_sighting {
             self.begin_return_home_transition();
@@ -1950,7 +1961,7 @@ impl MeshRuntime {
             Box::pin(async move {
                 let wanted = runtime.return_home_wanted();
                 for lan in gained {
-                    debug!("Mesh LAN interface {lan} reaches hosts again");
+                    debug!("Mesh LAN {lan} reaches hosts again");
                     match lan {
                         LanId::RnsdAuto => {
                             routes
@@ -1963,9 +1974,9 @@ impl MeshRuntime {
         });
     }
 
-    /// What each LAN interface reaches now, for `LanPresence`: the local rnsd's
-    /// AutoInterfaces (`RNSD_LAN`) as its latest reading had them, with no call. `None`
-    /// for a count that could not be read.
+    /// What the LAN reaches now, for `LanPresence`: the local rnsd's AutoInterfaces
+    /// (`RNSD_LAN`) as its latest reading had them, with no call. `None` for a count that
+    /// could not be read.
     pub(crate) async fn lan_presence(&self) -> Vec<(LanId, Option<u64>)> {
         let mut counts = Vec::new();
         if let Some(lan) = self
@@ -2081,12 +2092,11 @@ impl MeshRuntime {
         self.joined_at
     }
 
-    /// What each LAN interface of this node reads now: the local rnsd's AutoInterfaces,
-    /// read one caller at a time; an rnsd that runs no AutoInterface adds nothing. With
-    /// them, whether the local rnsd has a TCP client interface online. `effort` says how
+    /// What the local rnsd's AutoInterfaces read now, one caller at a time (no count when
+    /// it runs none), and whether it has a TCP client interface online. `effort` says how
     /// long the rnsd read may take.
-    pub(crate) async fn lan_readings(&self, effort: ReadEffort) -> LanReadings {
-        lan_readings(self.rnsd_known(), effort).await
+    pub(crate) async fn lan_reading(&self, effort: ReadEffort) -> RnsdReading {
+        lan_reading(self.rnsd_known(), effort).await
     }
 
     /// `LAN_SILENT_NOTE` for an empty result the user asked for: when the peer table holds
@@ -2113,11 +2123,11 @@ impl MeshRuntime {
         quick: Option<QuickRead>,
     ) -> Option<&'static str> {
         let reading = self.rnsd_known().map(RnsdLanReader::reading_seen);
-        let (relayed, has_lan) = reading.map_or((false, false), rnsd_note_inputs);
+        let (relay_online, has_lan) = reading.map_or((false, false), rnsd_note_inputs);
         let known = knows_peers(self.listed_peers().iter().map(|peer| peer.last_seen), now);
-        let note = lan_silent_note(known, relayed, has_lan);
+        let note = lan_silent_note(known, relay_online, has_lan);
         debug!(
-            "Mesh silent-LAN note for {asked}: knows_peers {known}, on_relay {relayed}, has_lan {has_lan}; rnsd {}{}; {}",
+            "Mesh silent-LAN note for {asked}: knows_peers {known}, relay_online {relay_online}, has_lan {has_lan}; rnsd {}{}; {}",
             match reading {
                 None => "not attached".to_string(),
                 Some(None) => "never reached (read as no relay and a LAN)".to_string(),
@@ -4638,9 +4648,9 @@ fn rnsd_note_inputs(reading: Option<RnsdReading>) -> (bool, bool) {
 }
 
 /// `LAN_SILENT_NOTE`, for an empty result the user asked for, when the node knows no peer
-/// and sits on no relay, and has a LAN interface that could have found one.
-fn lan_silent_note(knows_peers: bool, on_relay: bool, has_lan: bool) -> Option<&'static str> {
-    (!knows_peers && !on_relay && has_lan).then_some(LAN_SILENT_NOTE)
+/// and sits on no relay, and the local rnsd runs an AutoInterface that could have found one.
+fn lan_silent_note(knows_peers: bool, relay_online: bool, has_lan: bool) -> Option<&'static str> {
+    (!knows_peers && !relay_online && has_lan).then_some(LAN_SILENT_NOTE)
 }
 
 /// Whether the peer table holds a row heard within `PEER_TTL` of `now`, from `last_seen`
@@ -20454,11 +20464,11 @@ mod tests {
         fn the_note_needs_no_known_peer_no_relay_and_a_lan() {
             assert_eq!(lan_silent_note(false, false, true), Some(LAN_SILENT_NOTE));
             assert_eq!(lan_silent_note(false, false, false), None, "no LAN");
-            for (knows_peers, on_relay) in [(false, true), (true, false), (true, true)] {
+            for (knows_peers, relay_online) in [(false, true), (true, false), (true, true)] {
                 assert_eq!(
-                    lan_silent_note(knows_peers, on_relay, true),
+                    lan_silent_note(knows_peers, relay_online, true),
                     None,
-                    "peers {knows_peers}, relay {on_relay}"
+                    "peers {knows_peers}, relay {relay_online}"
                 );
             }
         }
@@ -20505,8 +20515,8 @@ mod tests {
         }
 
         /// What the LAN reads never brings the note: an unknown count or no LAN reading at
-        /// all, with a session heard, keeps it away, and with no LAN interface known there
-        /// is no LAN to be silent.
+        /// all, with a session heard, keeps it away, and with no rnsd AutoInterface known
+        /// there is no LAN to be silent.
         #[test]
         fn an_unknown_or_empty_lan_reading_never_tells_the_note_over_a_heard_session() {
             for has_lan in [true, false] {

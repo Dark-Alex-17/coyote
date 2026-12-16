@@ -3105,13 +3105,13 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
     // rnsd binds its RPC listener a few seconds after the shared instance answers.
     let deadline = Instant::now() + LINK_TIMEOUT;
     loop {
-        let readings = runtime.lan_readings(ReadEffort::Patient).await.readings;
-        if readings == [LanReading::Count(0)] {
+        let lan = runtime.lan_reading(ReadEffort::Patient).await.lan;
+        if lan == Some(LanReading::Count(0)) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "rnsd's AutoInterface did not read 0 hosts within {LINK_TIMEOUT:?}: {readings:?}"
+            "rnsd's AutoInterface did not read 0 hosts within {LINK_TIMEOUT:?}: {lan:?}"
         );
         sleep(Duration::from_millis(500)).await;
     }
