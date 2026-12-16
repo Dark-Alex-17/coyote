@@ -111,7 +111,6 @@ pub(crate) fn read_usage(paths: &RunsPaths, id: RunId) -> Result<Option<RunUsage
 
 /// Marks a run as killed by a user, so the exit code its wrapper reports
 /// on the way out shows as `killed` rather than `failed`.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
 pub(crate) fn mark_killed(paths: &RunsPaths, id: RunId) -> Result<()> {
     write_record_file(paths, id, KILLED_FILE, "")
 }
@@ -126,7 +125,6 @@ pub(crate) fn write_child_pgid(paths: &RunsPaths, id: RunId, pgid: u32) -> Resul
     write_record_file(paths, id, CHILD_PGID_FILE, pgid.to_string())
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
 pub(crate) fn read_child_pgid(paths: &RunsPaths, id: RunId) -> Result<Option<u32>> {
     let file = record_dir(paths, id).join(CHILD_PGID_FILE);
     let Some(bytes) = read_optional(&file)? else {

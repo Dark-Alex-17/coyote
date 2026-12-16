@@ -73,7 +73,6 @@ pub(crate) struct AddSpec {
 }
 
 /// A signal `Engine::kill` sends in place of the engine's outright kill.
-#[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunSignal {
     Term,
@@ -293,7 +292,6 @@ impl Engine {
     }
 
     /// Starts queued or stashed runs and resumes paused ones.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn start(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         self.send_for_success(StartRequest { tasks }, "start").await
@@ -306,7 +304,6 @@ impl Engine {
         self.send_for_success(StartRequest { tasks }, "start").await
     }
 
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn pause(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         self.send_for_success(PauseRequest { tasks, wait: false }, "pause")
@@ -314,7 +311,6 @@ impl Engine {
     }
 
     /// Stops the group starting runs and lets its running runs finish.
-    #[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn pause_group(&mut self, name: &str) -> Result<()> {
         self.ensure_group(name).await?;
         let tasks = TaskSelection::Group(name.to_string());
@@ -323,7 +319,6 @@ impl Engine {
     }
 
     /// Kills running runs, or sends them `signal` instead.
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn kill(&mut self, ids: &[RunId], signal: Option<RunSignal>) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let signal = signal.map(|signal| match signal {
@@ -334,7 +329,6 @@ impl Engine {
     }
 
     /// Removes runs that are not running or paused.
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn remove(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = self.task_ids(ids).await?;
         self.send_for_success(Request::Remove(tasks), "remove")
@@ -342,7 +336,6 @@ impl Engine {
     }
 
     /// Moves queued runs to stashed.
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn stash(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let request = StashRequest {
@@ -353,7 +346,6 @@ impl Engine {
     }
 
     /// Moves stashed or delayed runs to queued.
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn enqueue(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let request = EnqueueRequest {
@@ -364,7 +356,6 @@ impl Engine {
     }
 
     /// Removes the group's finished runs.
-    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn clean(&mut self, group: &str) -> Result<()> {
         self.ensure_group(group).await?;
         let request = CleanRequest {

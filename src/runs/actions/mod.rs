@@ -9,7 +9,7 @@ mod log;
 use super::engine::{AddSpec, Engine};
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
 use super::paths::RunsPaths;
-use super::records;
+use super::records::{self, RunMeta};
 use super::submit::{SubmitRequest, capture_env};
 use crate::cli::Cli;
 use crate::config::Config;
@@ -152,7 +152,8 @@ fn run_ids(ids: &[u64]) -> Vec<RunId> {
     ids.iter().copied().map(RunId).collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum OutcomeKind {
     Ok,
     Refused,
@@ -162,9 +163,10 @@ pub(crate) enum OutcomeKind {
 /// What an action did with one run, or with the action as a whole when
 /// `id` is `None`. `message` is one line, without the `error: ` a refusal
 /// prints with.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Outcome {
     pub(crate) id: Option<RunId>,
+    #[serde(rename = "outcome")]
     pub(crate) kind: OutcomeKind,
     pub(crate) message: String,
 }
@@ -176,6 +178,8 @@ pub(crate) enum ReportData {
     Run(Box<RunRecord>),
     List(list::RunList),
     Show(Box<list::RunDetail>),
+    /// The outcomes are the whole result.
+    Outcomes,
 }
 
 /// The result of an action. A batch acts on every id it can and reports
@@ -213,6 +217,7 @@ impl ActionReport {
             ReportData::Show(detail) => {
                 serde_json::to_string(&detail.record).expect("a run record serialises")
             }
+            ReportData::Outcomes => outcomes_json(&self.outcomes),
         };
         Some(json)
     }
@@ -225,6 +230,7 @@ impl ActionReport {
             ReportData::Run(_) => None,
             ReportData::List(runs) => list::list_text(runs, &Local::now(), colour, width),
             ReportData::Show(detail) => Some(list::show_text(detail, &Local::now())),
+            ReportData::Outcomes => None,
         }
     }
 }
@@ -248,14 +254,14 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
         RunsAction::Log { id, lines } => log::log(engine, id, lines).await,
         RunsAction::Follow(id) => log::follow(engine, id).await,
         RunsAction::Wait { ids, group } => log::wait(engine, ids, group).await,
-        RunsAction::Start { ids, group } => control::start(engine, ids, group).await,
-        RunsAction::Pause { ids, group } => control::pause(engine, ids, group).await,
-        RunsAction::Kill { ids, group } => control::kill(engine, ids, group).await,
-        RunsAction::Rerun(ids) => control::rerun(engine, ids).await,
-        RunsAction::Remove(ids) => control::remove(engine, ids).await,
+        RunsAction::Start { ids, group } => control::start(engine, paths, ids, group).await,
+        RunsAction::Pause { ids, group } => control::pause(engine, paths, ids, group).await,
+        RunsAction::Kill { ids, group } => control::kill(engine, paths, ids, group).await,
+        RunsAction::Rerun(ids) => control::rerun(engine, paths, ids).await,
+        RunsAction::Remove(ids) => control::remove(engine, paths, ids).await,
         RunsAction::Stash(ids) => control::stash(engine, ids).await,
         RunsAction::Enqueue(ids) => control::enqueue(engine, ids).await,
-        RunsAction::Clean { group } => control::clean(engine, group).await,
+        RunsAction::Clean { group } => control::clean(engine, paths, group).await,
         RunsAction::GroupAdd { name, parallel } => groups::add(engine, name, parallel).await,
         RunsAction::GroupRemove(name) => groups::remove(engine, name).await,
         RunsAction::Parallel { group, parallel } => {
@@ -264,11 +270,35 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
     }
 }
 
-/// Queues the run. The autostart lock is held from the connection until
-/// the run is added, so a client replacing an idle daemon from another
-/// version cannot find it idle in between and kill the new run with it.
-/// The group and the `after` runs are checked before anything is written.
 async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionReport> {
+    let report = match queue_run(paths, request, None).await? {
+        Ok((record, snapshot)) => ActionReport {
+            outcomes: vec![Outcome {
+                id: Some(record.id),
+                kind: OutcomeKind::Ok,
+                message: queued_message(&snapshot, &record),
+            }],
+            data: Some(ReportData::Run(Box::new(record))),
+        },
+        Err(outcomes) => ActionReport {
+            outcomes,
+            data: None,
+        },
+    };
+    Ok(report)
+}
+
+/// Queues the run, as a rerun of `rerun_of` when that is set, and returns
+/// its record with the snapshot that lists it, or the outcomes refusing it.
+/// The autostart lock is held from the connection until the run is added,
+/// so a client replacing an idle daemon from another version cannot find it
+/// idle in between and kill the new run with it. The group and the `after`
+/// runs are checked before anything is written.
+async fn queue_run(
+    paths: &RunsPaths,
+    request: SubmitRequest,
+    rerun_of: Option<RunId>,
+) -> Result<Result<(RunRecord, RunsSnapshot), Vec<Outcome>>> {
     let config = Config::load_with_interpolation(true, true).await?;
     let captured = capture_env(&config);
     let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
@@ -279,11 +309,11 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
         .any(|group| group.name == request.group)
     {
         let name = &request.group;
-        return Ok(ActionReport::failed(
-            None,
-            OutcomeKind::Refused,
-            format!("no run group {name} (create it with --run-group-add {name})"),
-        ));
+        return Ok(Err(vec![Outcome {
+            id: None,
+            kind: OutcomeKind::Refused,
+            message: no_group_message(name),
+        }]));
     }
     let missing: Vec<Outcome> = request
         .after
@@ -296,15 +326,15 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
         })
         .collect();
     if !missing.is_empty() {
-        return Ok(ActionReport {
-            outcomes: missing,
-            data: None,
-        });
+        return Ok(Err(missing));
     }
     let dependencies = engine.task_ids(&request.after).await?;
 
     let id = records::allocate_id(paths)?;
-    let meta = request.meta(&captured);
+    let meta = RunMeta {
+        rerun_of,
+        ..request.meta(&captured)
+    };
     let stdin = request.stdin;
     let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
     envs.extend(request.literal_env);
@@ -337,14 +367,7 @@ async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionRepor
         .find(|run| run.id == id)
         .cloned()
         .with_context(|| format!("Run {id} was queued but the runs daemon does not list it"))?;
-    Ok(ActionReport {
-        outcomes: vec![Outcome {
-            id: Some(id),
-            kind: OutcomeKind::Ok,
-            message: queued_message(&snapshot, &record),
-        }],
-        data: Some(ReportData::Run(Box::new(record))),
-    })
+    Ok(Ok((record, snapshot)))
 }
 
 /// Removes the record of a run the daemon did not queue. The removal is best
@@ -365,6 +388,10 @@ fn no_run_message(id: RunId, snapshot: &RunsSnapshot) -> String {
         _ => "no runs exist".to_string(),
     };
     format!("no run {id} ({existing}; removed runs are gone for good)")
+}
+
+fn no_group_message(name: &str) -> String {
+    format!("no run group {name} (create it with --run-group-add {name})")
 }
 
 /// `Queued run 57 in group reviews (3/3 running, 1 ahead)`. The runs ahead
@@ -495,6 +522,18 @@ fn groups_json(groups: &[GroupSummary]) -> String {
             .collect(),
     };
     serde_json::to_string(&report).expect("the groups report serialises")
+}
+
+#[derive(Serialize)]
+struct OutcomesJson<'a> {
+    results: &'a [Outcome],
+}
+
+/// `{"results": [{"id", "outcome", "message"}]}` on one line; `id` is null
+/// for an outcome of the whole action.
+fn outcomes_json(outcomes: &[Outcome]) -> String {
+    serde_json::to_string(&OutcomesJson { results: outcomes })
+        .expect("the outcomes report serialises")
 }
 
 #[cfg(test)]
@@ -872,6 +911,43 @@ nightly-builds  running  2         0        0       0"
     #[test]
     fn no_groups_is_an_empty_list() {
         assert_eq!(groups_json(&[]), r#"{"groups":[]}"#);
+    }
+
+    #[test]
+    fn the_outcomes_report_lists_each_outcome_as_json_and_no_text() {
+        let report = ActionReport {
+            outcomes: vec![
+                Outcome {
+                    id: Some(RunId(51)),
+                    kind: OutcomeKind::Ok,
+                    message: "Killed run 51 (reviews)".to_string(),
+                },
+                Outcome {
+                    id: Some(RunId(52)),
+                    kind: OutcomeKind::Refused,
+                    message: "run 52 already ended (success)".to_string(),
+                },
+                Outcome {
+                    id: Some(RunId(99)),
+                    kind: OutcomeKind::NotFound,
+                    message: "no run 99 (runs 51-52 exist; removed runs are gone for good)"
+                        .to_string(),
+                },
+                Outcome {
+                    id: None,
+                    kind: OutcomeKind::Ok,
+                    message: "Removed 2 finished runs".to_string(),
+                },
+            ],
+            data: Some(ReportData::Outcomes),
+        };
+
+        assert_eq!(
+            report.json().unwrap(),
+            r#"{"results":[{"id":51,"outcome":"ok","message":"Killed run 51 (reviews)"},{"id":52,"outcome":"refused","message":"run 52 already ended (success)"},{"id":99,"outcome":"not_found","message":"no run 99 (runs 51-52 exist; removed runs are gone for good)"},{"id":null,"outcome":"ok","message":"Removed 2 finished runs"}]}"#
+        );
+        assert_eq!(report.text(false, None), None);
+        assert_eq!(report.exit_code(), 1);
     }
 
     #[test]
