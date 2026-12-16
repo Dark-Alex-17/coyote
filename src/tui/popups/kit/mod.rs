@@ -3,11 +3,11 @@
 //! around them.
 
 mod actions;
-mod detail;
+pub(crate) mod detail;
 mod dialog;
 mod form;
-mod frame;
-mod list;
+pub(crate) mod frame;
+pub(crate) mod list;
 
 #[cfg(test)]
 pub(crate) use actions::{Action, ActionList, ActionListView};

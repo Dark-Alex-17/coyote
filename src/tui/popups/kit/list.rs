@@ -89,6 +89,8 @@ pub(crate) struct FilterList {
     footer: Option<Line<'static>>,
     query: String,
     filtering: bool,
+    /// Whether a filter lists its matches best first, without the groups.
+    ranked: bool,
     selected: Option<String>,
     /// Rows of the last frame drawn, what a page step moves by.
     page: usize,
@@ -102,9 +104,17 @@ impl FilterList {
             footer: None,
             query: String::new(),
             filtering: false,
+            ranked: false,
             selected: None,
             page: 0,
         }
+    }
+
+    /// Lists a filter's matches in `fuzzy_filter`'s order, best first, with
+    /// no group headings; with no filter the rows keep their order.
+    pub(crate) fn ranked(mut self) -> Self {
+        self.ranked = true;
+        self
     }
 
     /// Replaces the rows, keeping the selection on its row if it is still
@@ -220,8 +230,17 @@ impl FilterList {
     }
 
     /// The items shown, in their order: the rows the filter lets through
-    /// and the groups that still have one of them.
+    /// and the groups that still have one of them, or in a ranked list the
+    /// matching rows alone, best first.
     fn shown(&self) -> Vec<&ListItem> {
+        if self.ranked && !self.query.is_empty() {
+            let rows = self
+                .items
+                .iter()
+                .filter(|item| matches!(item, ListItem::Row(_)))
+                .collect();
+            return fuzzy_filter(rows, |item| item_key(item), &self.query);
+        }
         let matches = self.matches();
         let mut shown = Vec::new();
         let mut group = None;
@@ -353,6 +372,13 @@ fn take_row(area: &mut Rect) -> Rect {
         area.height -= 1;
     }
     row
+}
+
+fn item_key(item: &ListItem) -> &str {
+    match item {
+        ListItem::Row(row) => &row.key,
+        ListItem::Group(label) => label,
+    }
 }
 
 /// `/ query` with the count of matching rows at the right, or a prompt
@@ -671,5 +697,51 @@ mod tests {
 
         list.set_items(vec![row("github"), row("sqlite"), row("filesystem")]);
         assert_eq!(list.selected_key(), Some("sqlite"));
+    }
+
+    /// A ranked list shows a filter's matches best first and drops the
+    /// group headings; moving follows that order, and clearing the filter
+    /// brings the groups back.
+    #[test]
+    fn a_ranked_filter_lists_the_best_match_first_without_groups() {
+        let row = |name: &str| {
+            ListItem::Row(ListRow {
+                key: name.to_string(),
+                cells: vec![Span::raw(name.to_string())],
+                faded: false,
+            })
+        };
+        let mut list = FilterList::new(vec![Column::flex("Model")]).ranked();
+        list.set_items(vec![
+            ListItem::Group("gemini".to_string()),
+            row("gemini:fast-light-ash"),
+            row("gemini:gemini-2.5-pro"),
+            ListItem::Group("local".to_string()),
+            row("local:flash"),
+        ]);
+        list.on_key(PopupKey::Filter);
+        type_text(&mut list, "flash");
+
+        assert_eq!(list.selected_key(), Some("local:flash"));
+        assert_eq!(
+            lines(&mut list)[..4],
+            [
+                "/ flash▏                          2 of 3",
+                "  Model",
+                "▸ local:flash",
+                "  gemini:fast-light-ash",
+            ]
+        );
+        assert!(list.on_key(PopupKey::Down));
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
+        assert!(list.on_key(PopupKey::Down));
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
+
+        assert!(list.on_key(PopupKey::Esc));
+        assert_eq!(
+            lines(&mut list)[1],
+            "── gemini ──────────────────────────────"
+        );
+        assert_eq!(list.selected_key(), Some("gemini:fast-light-ash"));
     }
 }

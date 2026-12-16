@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/models.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Models ────────────────────────────────────────────────── /model · Alt+O o ┐ 
+ │     Model         Context  Output  $/M in $/M out Can    Reasoning         │ 
+ │ ── openai ──────────────────────────────────────────────────────────────── │ 
+ │ ▸ ● openai:gpt-…       1M     32k    2.00    8.00 👁 ⚒    -                 │ 
+ │     openai:gpt-…        -       -       -       -        -                 │ 
+ │ ── gemini (needs sign-in) ──────────────────────────────────────────────── │ 
+ │     gemini:gemi…       1M     65k    0.30    2.50 👁 ⚒ 🧠  low medium high   │ 
+ │     gemini:gemi…       1M      8k    0.10    0.40 👁 ⚒    -                 │ 
+ │     gemini:gemi…       1M      8k    0.07    0.30 👁 ⚒    -                 │ 
+ │     gemini:gemi…       1M     65k    1.25   10.00 👁 ⚒ 🧠  low medium high   │ 
+ │ ── openrouter ──────────────────────────────────────────────────────────── │ 
+ │                                                                            │ 
+ │ current openai:gpt-4.1 · applies to session 'parser-fix'                   │ 
+ └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close                  
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0
