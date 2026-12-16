@@ -32,6 +32,8 @@ const CHOICE_HINT: &str = " Up/Down choose  Enter answer  Esc cancel ";
 /// on another action.
 pub(crate) const WAIT_FOR_REPLY: &str = "Wait for the reply to finish";
 pub(crate) const ANOTHER_RUN: &str = "Another action is running";
+/// Why a detached action does not start once coyote has begun to exit.
+pub(crate) const EXITING: &str = "Coyote is exiting";
 
 /// An action built in an area's file; its `Ok` text becomes the pop-up's
 /// ok banner.

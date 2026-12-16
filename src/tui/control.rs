@@ -1,7 +1,7 @@
 use super::cells::{Cell, LineCache, ToolStatus};
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
-use super::popups::run::{DetachedJob, PopupJob, PopupRun, RunId};
+use super::popups::run::{DetachedJob, EXITING, PopupJob, PopupRun, RunId};
 use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
@@ -616,6 +616,7 @@ impl App {
         let opener = match self.popup_run {
             Some((id, opener)) if id == run => {
                 self.popup_run = None;
+                self.popup_run_detached = false;
                 Some(opener).filter(|opener| self.popup_open(*opener))
             }
             _ => None,
@@ -640,6 +641,24 @@ impl App {
         }
         self.popup_context_changed();
         self.schedule_frame();
+    }
+
+    /// Whether detached action `run` must not start: the user asked to
+    /// quit, or the exit has begun and would not wait for it. A refused
+    /// action tells the pop-up that ran it why.
+    pub(crate) fn detached_run_refused(&mut self, run: RunId, quit_requested: bool) -> bool {
+        if !quit_requested && !self.exiting {
+            return false;
+        }
+        if let Some((id, opener)) = self.popup_run
+            && id == run
+        {
+            self.popup_run = None;
+            self.popup_run_detached = false;
+            self.popup_context_changed();
+            self.hand_popup_result(opener, String::new(), Some(EXITING.to_string()));
+        }
+        true
     }
 
     /// Commits what the work task brought back.

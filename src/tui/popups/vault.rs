@@ -1241,7 +1241,7 @@ mod tests {
 
     /// In sandbox mode the vault refuses: loading fails with the refusal,
     /// which the pop-up's failed-load view shows, and a write's refusal
-    /// lands in the banner.
+    /// lands in the banner. A delete is refused the same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn the_sandbox_refusal_reaches_the_user() {
@@ -1263,5 +1263,11 @@ mod tests {
         let banner = state.banner.as_ref().expect("the refusal shows");
         assert_eq!(banner.kind, BannerKind::Error);
         assert!(banner.paragraphs[0].contains(SANDBOX_REFUSAL), "{banner:?}");
+
+        let mut list = self::state(&SECRETS);
+        press(&mut list, PopupKey::Act('D'));
+        press(&mut list, PopupKey::Down);
+        let err = run(press(&mut list, PopupKey::Enter), &ctx).unwrap_err();
+        assert!(err.to_string().contains(SANDBOX_REFUSAL), "{err}");
     }
 }

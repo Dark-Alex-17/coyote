@@ -304,8 +304,10 @@ pub(crate) struct State {
     scope: Option<String>,
     details: HashMap<String, McpServerDetail>,
     /// The banner of the last action's result, by the server it ran on.
-    /// Boxed, like the views below, to keep the variant small.
-    banner: Option<Box<(String, Banner)>>,
+    /// A result no server's action brought back, such as an add's, has no
+    /// server and shows whichever server is selected. Boxed, like the
+    /// views below, to keep the variant small.
+    banner: Option<Box<(Option<String>, Banner)>>,
     /// The server the action in flight runs on.
     pending: Option<String>,
     /// Why an action that runs on the context cannot start, as of the
@@ -441,15 +443,12 @@ impl State {
     }
 
     pub(crate) fn on_result(&mut self, result: RunResult) {
-        self.banner = self
-            .pending
-            .take()
-            .zip(result_banner(&result))
-            .map(Box::new);
+        let server = self.pending.take();
+        self.banner = result_banner(&result).map(|banner| Box::new((server, banner)));
         let Some((server, banner)) = self.banner.as_deref() else {
             return;
         };
-        if self.selected_key().as_ref() != Some(server) {
+        if server.is_some() && self.selected_key() != *server {
             return;
         }
         self.detail.get_mut().set_banner(Some(banner.clone()));
@@ -562,7 +561,7 @@ impl State {
         pane.set_banner(
             self.banner
                 .as_deref()
-                .filter(|(server, _)| key.as_ref() == Some(server))
+                .filter(|(server, _)| server.is_none() || *server == key)
                 .map(|(_, banner)| banner.clone()),
         );
         *self.detail.get_mut() = pane;
@@ -580,7 +579,7 @@ impl State {
         let has_banner = self
             .banner
             .as_deref()
-            .is_some_and(|(server, _)| key.as_ref() == Some(server));
+            .is_some_and(|(server, _)| server.is_some() && *server == key);
         let has_missing = self
             .selected()
             .is_some_and(|server| !server.missing_secrets.is_empty());

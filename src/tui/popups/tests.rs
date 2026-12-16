@@ -19,7 +19,7 @@ use kit::{Action, ActionList, ActionListView, BannerKind, DetailPane, DetailView
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use run::{
-    ANOTHER_RUN, DetachedJob, PopupJob, PopupRun, RunId, WAIT_FOR_REPLY, detached_blocked,
+    ANOTHER_RUN, DetachedJob, EXITING, PopupJob, PopupRun, RunId, WAIT_FOR_REPLY, detached_blocked,
     result_banner, stay_blocked,
 };
 use serial_test::serial;
@@ -1468,6 +1468,49 @@ fn a_detached_action_runs_beside_a_reply_and_holds_off_the_others() {
     assert_eq!(id, RunId(2));
 }
 
+/// A detached action asked for once the user quit, or once the exit has
+/// begun, never starts, and the pop-up that asked says why.
+#[test]
+fn a_detached_action_asked_for_at_exit_does_not_start() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    assert!(app.detached_run_refused(id, true));
+    assert_eq!(app.popup_results, [result("", Some(EXITING))]);
+    assert!(!app.popup_cx().run_in_flight);
+
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    assert!(!app.detached_run_refused(id, false));
+    app.finish_popup_run(id, &TurnOutcome::default());
+
+    app.begin_exit();
+    let (id, _) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(idle_job())));
+    assert!(app.detached_run_refused(id, false));
+    assert_eq!(app.popup_results.last(), Some(&result("", Some(EXITING))));
+    assert!(!app.popup_cx().run_in_flight);
+}
+
+/// A detached action that fails shows its error in the banner of the
+/// pop-up that ran it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_detached_action_error_shows_in_the_popup_banner() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    let failing = PopupJob::Detached(Box::new(|_, _| Err(anyhow::anyhow!("mcp.json is locked"))));
+    let (id, job) = detached_run(app.apply_popup_outcome(PopupOutcome::Run(failing)));
+    finish_detached(&mut app, &Arc::new(AppState::test_default()), id, job).await;
+    let [(PopupId::Mcp, output, Some(error))] = app.popup_results.as_slice() else {
+        panic!("the pop-up got {:?}", app.popup_results);
+    };
+    assert!(output.is_empty());
+    assert!(error.contains("mcp.json is locked"), "{error}");
+    app.handle_msg(mcp_loaded(2, Ok(())));
+    let rows = screen(&mut app, 120, 36);
+    row_with(&rows, "mcp.json is locked");
+}
+
 /// An action running on the context holds off a detached one.
 #[test]
 fn a_context_action_running_holds_off_a_detached_one() {
@@ -1538,6 +1581,8 @@ async fn mcp_add_runs_while_a_reply_runs() {
     let state = Arc::new(AppState::test_default());
     let mut app = app();
     app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Ok(())));
     app.begin_turn("explain", false);
     let cells = app.transcript.len();
 
@@ -1549,13 +1594,10 @@ async fn mcp_add_runs_while_a_reply_runs() {
     finish_detached(&mut app, &state, id, job).await;
     let added = mcp_added("notes", &guard);
     assert_eq!(app.popup_results, [result(&added, None)]);
-    let shown = RunResult {
-        output: added,
-        error: None,
-        cancelled: false,
-    };
-    let rows = banner_screen(&shown, 120, 12);
-    assert!(rows[row_with(&rows, "MCP server 'notes' added to")].starts_with('✓'));
+    assert_eq!(app.take_control_requests(), [load(PopupId::Mcp, 2)]);
+    app.handle_msg(mcp_loaded(2, Ok(())));
+    let rows = screen(&mut app, 120, 36);
+    assert!(rows[row_with(&rows, "MCP server 'notes' added to")].contains('✓'));
     row_with(&rows, "Restart coyote to load it.");
     let written = std::fs::read_to_string(guard.path.join("mcp.json")).unwrap();
     assert!(written.contains("https://mcp.notes.test/mcp"), "{written}");

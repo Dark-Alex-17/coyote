@@ -121,8 +121,10 @@ async fn join(task: &mut Option<Task>) -> Done {
 }
 
 /// What a detached pop-up action runs on, taken from the context while it
-/// is in hand, so the action can start while a turn has it. A reloaded
-/// config brings a new app state, so it is taken again each time.
+/// is in hand, so the action can start while a turn has it. It is taken
+/// again only when the context comes back: a config reloaded inside a
+/// running turn reaches an action started during that turn as the
+/// earlier app state.
 struct DetachedDeps {
     app: Arc<AppState>,
     prompter: Arc<dyn Prompter>,
@@ -1295,6 +1297,16 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 app.abandon_popup_question();
                 immediate.clear();
                 purge_turn_queue(&task);
+                // A detached action may be writing the vault or a config
+                // file; it gets a short wait to finish before the loop
+                // leaves.
+                if let Some(run) = detached.take() {
+                    match join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await.0 {
+                        Join::Finished(_) => {}
+                        Join::Panicked(err) => warn!("A pop-up action failed at exit: {err}"),
+                        Join::TimedOut => warn!("A pop-up action was still running at exit"),
+                    }
+                }
                 return match task.take() {
                     Some(Task::Turn { handle, .. }) => {
                         abort.set_ctrlc();
@@ -1477,17 +1489,19 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         id,
                         job: PopupJob::Detached(job),
                     })) => {
-                        if let Some(ctx) = &ctx {
-                            detached_deps = DetachedDeps::of(ctx);
+                        if !app.detached_run_refused(id, quit_requested) {
+                            if let Some(ctx) = &ctx {
+                                detached_deps = DetachedDeps::of(ctx);
+                            }
+                            let handle = spawn_detached_run(
+                                Arc::clone(&detached_deps.app),
+                                Arc::clone(&detached_deps.prompter),
+                                id,
+                                job,
+                                tx.clone(),
+                            );
+                            detached = Some(DetachedRun { id, handle });
                         }
-                        let handle = spawn_detached_run(
-                            Arc::clone(&detached_deps.app),
-                            Arc::clone(&detached_deps.prompter),
-                            id,
-                            job,
-                            tx.clone(),
-                        );
-                        detached = Some(DetachedRun { id, handle });
                     }
                     Some(Command::RunPopup(run)) => match ctx.take() {
                         Some(idle) => {

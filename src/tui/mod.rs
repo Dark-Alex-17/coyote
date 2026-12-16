@@ -1514,6 +1514,7 @@ impl App {
         };
         if id == run {
             self.popup_run = None;
+            self.popup_run_detached = false;
             self.popup_context_changed();
             if let Some(reason) = self.popup_run_refusal() {
                 self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
