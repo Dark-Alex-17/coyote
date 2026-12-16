@@ -3881,11 +3881,19 @@ mod mcp_popup_bare_command {
         );
         // The first Esc clears the filter, the second closes the vault.
         key(&mut pty, ESC);
-        let _ = frame(&mut pty, 36, 120, |f| {
+        let cleared = frame(&mut pty, 36, 120, |f| {
             f.contains(VAULT_POPUP) && !f.contains(&filtered)
         });
+        assert!(
+            cleared.contains(VAULT_POPUP) && !cleared.contains(&filtered),
+            "the first Esc did not clear the vault's filter:\n{cleared}"
+        );
         key(&mut pty, ESC);
-        let _ = frame(&mut pty, 36, 120, |f| !f.contains(VAULT_POPUP));
+        let closed = frame(&mut pty, 36, 120, |f| !f.contains(VAULT_POPUP));
+        assert!(
+            !closed.contains(VAULT_POPUP),
+            "the second Esc did not close the vault:\n{closed}"
+        );
         quit_and_check(&mut pty);
     }
 
@@ -4320,11 +4328,19 @@ mod mcp_popup_probe_delta {
         );
         // The first Esc clears the filter, the second closes the vault.
         key(&mut pty, ESC);
-        let _ = frame(&mut pty, 24, 80, |f| {
+        let cleared = frame(&mut pty, 24, 80, |f| {
             f.contains("Vault") && !f.contains(&filtered)
         });
+        assert!(
+            cleared.contains("Vault") && !cleared.contains(&filtered),
+            "the first Esc did not clear the vault's filter:\n{cleared}"
+        );
         key(&mut pty, ESC);
-        let _ = frame(&mut pty, 24, 80, |f| !f.contains("Vault"));
+        let closed = frame(&mut pty, 24, 80, |f| !f.contains("Vault"));
+        assert!(
+            !closed.contains("Vault"),
+            "the second Esc did not close the vault:\n{closed}"
+        );
         quit_and_check(&mut pty);
     }
 }
