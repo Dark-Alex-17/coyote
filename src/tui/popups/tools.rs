@@ -44,6 +44,24 @@ pub(crate) struct Data {
     scope: String,
 }
 
+#[cfg(test)]
+impl Data {
+    /// One enabled built-in tool, toggled in the local state file.
+    pub(crate) fn with_built_in_tool(name: &str) -> Self {
+        Self {
+            tools: vec![ToolRow {
+                name: name.to_string(),
+                source: ToolSource::BuiltIn,
+                enabled: true,
+                description: String::new(),
+                via_alias: None,
+                alias_refusal: None,
+            }],
+            scope: "local state".to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Detail {}
 

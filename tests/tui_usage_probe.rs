@@ -4895,3 +4895,276 @@ mod chart_hint_never_stored {
         }
     }
 }
+
+mod tools_popup {
+    //! The Tools pop-up as a first-time user meets it: a bare `/tool` (or
+    //! Alt+O t) opens every tool with its on/off box, grouped by source,
+    //! with a note on tools that are on through an alias. Space toggles the
+    //! highlighted tool and the row stays flipped when the pop-up is opened
+    //! again; Space on a tool that is on only through an alias shows the
+    //! refusal in the pane and changes nothing. The footer names the layer
+    //! a toggle writes to.
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const TITLE: &str = "\u{250c}Tools";
+    const EMPTY_COMPOSER: &str = "Typeapromptora";
+    const TOOL: &str = "#!/usr/bin/env bash\n\
+         \n\
+         # @describe A probe tool that does nothing.\n\
+         \n\
+         # @env LLM_OUTPUT=/dev/stdout The output path\n\
+         \n\
+         main() {\n\
+         \x20   echo ok >> \"$LLM_OUTPUT\"\n\
+         }\n";
+
+    /// Four bash tools: `probe_a` and `probe_b` are on through the alias
+    /// `probeset`, `probe_c` is on by name and `probe_d` is off.
+    fn boot(scenario: &str, rows: u16, cols: u16) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_config(
+            &dir,
+            "save_session: false\n\
+             function_calling_support: true\n\
+             command_prefix: both\n\
+             mapping_tools:\n\
+             \x20 probeset: 'probe_a,probe_b'\n\
+             enabled_tools: probeset,probe_c\n",
+        );
+        for name in ["probe_a", "probe_b", "probe_c", "probe_d"] {
+            write_tool(&dir, &format!("{name}.sh"), TOOL);
+        }
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(rows, cols).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_with_bare_tool(pty: &mut Pty, rows: u16, cols: u16) -> String {
+        pty.send(b"/tool").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let _ = frame(pty, rows, cols, |f| {
+            f.contains(TITLE) && f.contains("Built-in")
+        });
+        narrow_to_probe(pty, rows, cols)
+    }
+
+    /// The shipped tools outnumber the screen; `/probe` narrows the list
+    /// to the fixture tools and the alias, and Enter hands the keys back
+    /// to the list.
+    fn narrow_to_probe(pty: &mut Pty, rows: u16, cols: u16) -> String {
+        key(pty, b"/");
+        pty.send(b"probe").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, rows, cols, |f| {
+            f.contains(TITLE) && f.contains("probe_d")
+        })
+    }
+
+    /// Esc clears the filter, a second Esc closes the pop-up.
+    fn close(pty: &mut Pty) {
+        key(pty, ESC);
+        key(pty, ESC);
+        let _ = frame(pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(TITLE)
+        });
+    }
+
+    /// The list row of `name` with its box, squeezed: `[x]name` or `[ ]name`.
+    fn row_state(frame: &str, name: &str) -> Option<bool> {
+        let on = frame.contains(&format!("[x]{name}"));
+        let off = frame.contains(&format!("[]{name}"));
+        match (on, off) {
+            (true, false) => Some(true),
+            (false, true) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Moves the highlight down until the detail pane heads with `name`.
+    fn highlight(pty: &mut Pty, rows: u16, cols: u16, name: &str) -> String {
+        let mut seen = frame(pty, rows, cols, |f| f.contains(TITLE));
+        for _ in 0..12 {
+            if seen.contains(&format!("\u{2502}{name}")) {
+                return seen;
+            }
+            key(pty, DOWN);
+            seen = frame(pty, rows, cols, |f| f.contains(TITLE));
+        }
+        panic!("the highlight never reached {name}:\n{seen}");
+    }
+
+    /// A bare `/tool` opens the pop-up over a cleared composer with every
+    /// tool, its box, the source groups and the via-alias note; nothing
+    /// reaches the REPL. Esc goes back to the empty composer.
+    #[test]
+    fn a_bare_slash_tool_opens_every_tool_grouped_with_the_alias_note() {
+        let (mut pty, _guard) = boot("probe-tools-bare", 36, 120);
+        let open = open_with_bare_tool(&mut pty, 36, 120);
+        assert!(
+            open.contains(TITLE),
+            "a bare `/tool` opened no pop-up:\n{open}"
+        );
+        assert_eq!(row_state(&open, "probe_a"), Some(true), "{open}");
+        assert_eq!(row_state(&open, "probe_b"), Some(true), "{open}");
+        assert_eq!(row_state(&open, "probe_c"), Some(true), "{open}");
+        assert_eq!(row_state(&open, "probe_d"), Some(false), "{open}");
+        assert!(
+            open.contains("probeset"),
+            "the alias has no row of its own:\n{open}"
+        );
+        assert!(
+            open.contains("Aliases") && open.contains("Built-in"),
+            "the rows are not grouped by source:\n{open}"
+        );
+        assert!(
+            open.contains("viaaliasprobeset") || open.contains("viaalias'probeset'"),
+            "the tools on through the alias carry no via-alias note:\n{open}"
+        );
+        assert!(
+            open.contains("global"),
+            "the pop-up does not name the layer a toggle writes to:\n{open}"
+        );
+        assert!(
+            !open.contains("Unknowncommand") && !open.contains("Usage:"),
+            "the bare line also reached the REPL:\n{open}"
+        );
+
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(TITLE)
+        });
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(TITLE),
+            "Esc did not close the pop-up back to the empty composer:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Alt+O t opens the same pop-up; at 80x24 its hint row is whole.
+    #[test]
+    fn alt_o_t_opens_it_and_80_columns_keep_the_hint_row_whole() {
+        let (mut pty, _guard) = boot("probe-tools-alt-o", 24, 80);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"t");
+        let open = frame(&mut pty, 24, 80, |f| {
+            f.contains(TITLE) && f.contains("Built-in")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O t opened no Tools pop-up:\n{open}"
+        );
+        assert!(
+            open.contains("Escclose"),
+            "the hint row at 80 columns is cut:\n{open}"
+        );
+        key(&mut pty, b"?");
+        let help = frame(&mut pty, 24, 80, |f| f.contains("\u{250c}Keys"));
+        assert!(
+            help.contains("\u{250c}Keys"),
+            "`?` in the pop-up opened no key help:\n{help}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 24, 80, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// Space on an off tool turns it on and the row shows it; closing and
+    /// opening the pop-up again keeps it on; Space again turns it off.
+    #[test]
+    fn space_flips_a_plain_tool_and_the_row_stays_flipped_after_reopening() {
+        let (mut pty, _guard) = boot("probe-tools-toggle", 36, 120);
+        let _ = open_with_bare_tool(&mut pty, 36, 120);
+        let _ = highlight(&mut pty, 36, 120, "probe_d");
+        key(&mut pty, b" ");
+        let on = frame(&mut pty, 36, 120, |f| row_state(f, "probe_d") == Some(true));
+        assert_eq!(
+            row_state(&on, "probe_d"),
+            Some(true),
+            "Space did not turn 'probe_d' on:\n{on}"
+        );
+        assert_eq!(row_state(&on, "probe_c"), Some(true), "{on}");
+
+        close(&mut pty);
+        // The toggle reaches the next request: `.info tools` now names it.
+        pty.send(b".info tools\r").unwrap();
+        let info = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains("probe_d")
+        });
+        assert!(
+            info.contains("probe_d") && info.contains("probe_c"),
+            "`.info tools` does not list the tool turned on in the pop-up:\n{info}"
+        );
+        let reopened = open_with_bare_tool(&mut pty, 36, 120);
+        assert_eq!(
+            row_state(&reopened, "probe_d"),
+            Some(true),
+            "'probe_d' is off again after reopening:\n{reopened}"
+        );
+
+        let _ = highlight(&mut pty, 36, 120, "probe_d");
+        key(&mut pty, b" ");
+        let off = frame(&mut pty, 36, 120, |f| {
+            row_state(f, "probe_d") == Some(false)
+        });
+        assert_eq!(
+            row_state(&off, "probe_d"),
+            Some(false),
+            "a second Space did not turn 'probe_d' off:\n{off}"
+        );
+        close(&mut pty);
+        quit_and_check(&mut pty);
+    }
+
+    /// Space on a tool that is on only through the alias shows the
+    /// refusal in the pane, names the alias, and leaves the row on.
+    #[test]
+    fn space_on_a_tool_on_through_the_alias_shows_the_refusal_in_the_pane() {
+        let (mut pty, _guard) = boot("probe-tools-alias", 36, 120);
+        let _ = open_with_bare_tool(&mut pty, 36, 120);
+        let _ = highlight(&mut pty, 36, 120, "probe_a");
+        key(&mut pty, b" ");
+        let refused = frame(&mut pty, 36, 120, |f| f.contains("Disablethealias"));
+        assert!(
+            refused.contains(TITLE)
+                && refused.contains("Tool'probe_a'isenabledviaan")
+                && refused.contains("Disablethealias"),
+            "the alias refusal is not shown in the pane:\n{refused}"
+        );
+        assert_eq!(
+            row_state(&refused, "probe_a"),
+            Some(true),
+            "the refused toggle changed the row:\n{refused}"
+        );
+        close(&mut pty);
+        quit_and_check(&mut pty);
+    }
+
+    /// With a session open the footer names the session as the layer.
+    #[test]
+    fn with_a_session_open_the_popup_names_the_session_layer() {
+        let (mut pty, _guard) = boot("probe-tools-layer", 36, 120);
+        pty.send(b".session probe-s1\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("probe-s1"));
+        let open = open_with_bare_tool(&mut pty, 36, 120);
+        assert!(
+            open.contains("session'probe-s1'"),
+            "the pop-up does not name the session layer:\n{open}"
+        );
+        close(&mut pty);
+        quit_declining_save(&mut pty);
+    }
+}
