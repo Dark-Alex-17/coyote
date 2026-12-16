@@ -1288,6 +1288,7 @@ impl App {
         }
         self.load_popup(id);
         self.settle_popup_question();
+        self.popup_context_changed();
     }
 
     /// The open pop-up `id`, on top or under the pop-ups it opened.
@@ -1301,6 +1302,17 @@ impl App {
                 }
                 _ => None,
             })
+    }
+
+    /// Hands the current `popup_cx` to every open pop-up, so one uncovered
+    /// later is current too.
+    fn popup_context_changed(&mut self) {
+        let cx = self.popup_cx();
+        for overlay in self.overlay.iter_mut().chain(self.overlay_stack.iter_mut()) {
+            if let Overlay::Popup(popup) | Overlay::SignIn(popup) = overlay {
+                popup.on_context(&cx);
+            }
+        }
     }
 
     /// Closes every pop-up open, back to what the first was opened over.
@@ -1437,6 +1449,7 @@ impl App {
                 self.popup_runs += 1;
                 let id = RunId(self.popup_runs);
                 self.popup_run = Some((id, opener));
+                self.popup_context_changed();
                 Some(Command::RunPopup(PopupRun { id, job }))
             }
             PopupOutcome::Leave(line) => {
@@ -1494,6 +1507,7 @@ impl App {
         };
         if id == run {
             self.popup_run = None;
+            self.popup_context_changed();
             if let Some(reason) = self.popup_run_refusal() {
                 self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
             }

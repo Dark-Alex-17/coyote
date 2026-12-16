@@ -447,6 +447,16 @@ impl Popup {
         }
     }
 
+    /// Tells the pop-up the context its keys depend on changed: it opened,
+    /// or a turn or an action started or ended.
+    pub(crate) fn on_context(&mut self, cx: &PopupCx) {
+        match self {
+            Popup::Mcp(state) => state.on_context(cx),
+            Popup::Vault(state) => state.on_context(cx),
+            _ => {}
+        }
+    }
+
     #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn on_result(&mut self, result: RunResult) {
         match self {

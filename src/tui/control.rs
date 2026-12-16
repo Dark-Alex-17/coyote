@@ -541,6 +541,7 @@ impl App {
             first_cell,
             requested: false,
         });
+        self.popup_context_changed();
         self.schedule_frame();
     }
 
@@ -560,6 +561,7 @@ impl App {
             first_cell: self.transcript.len(),
             requested: false,
         });
+        self.popup_context_changed();
         self.schedule_frame();
     }
 
@@ -599,6 +601,7 @@ impl App {
                 }
             }
         }
+        self.popup_context_changed();
         self.schedule_frame();
     }
 
@@ -666,6 +669,7 @@ impl App {
                 cache: LineCache::default(),
             });
         }
+        self.popup_context_changed();
         self.schedule_frame();
     }
 

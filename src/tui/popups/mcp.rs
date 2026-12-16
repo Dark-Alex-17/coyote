@@ -5,7 +5,7 @@ use super::kit::actions::{Action, ActionList};
 use super::kit::detail::{DetailPane, DetailView, Section};
 use super::kit::frame::{Fold, HintLadder, HubFrame, hub_frame, hub_panes};
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
-use super::run::{ANOTHER_RUN, PopupJob, result_banner, stay_blocked};
+use super::run::{PopupJob, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
     McpListing, McpServerDetail, McpServerRow, McpToolAccess, RequestContext, live_prefix,
@@ -292,7 +292,7 @@ pub(crate) struct State {
     /// The server the action in flight runs on.
     pending: Option<String>,
     /// Why an action that runs on the context cannot start, as of the
-    /// last key, cleared when a result or fresh data arrives.
+    /// last context the pop-up was told of.
     blocked: Option<&'static str>,
     // The kit's views draw through `&mut`, keeping the page size and the
     // scroll for the next key, while a pop-up draws through `&self`. Boxed
@@ -301,8 +301,8 @@ pub(crate) struct State {
     detail: Box<RefCell<DetailPane>>,
     fold: Fold,
     detail_focused: bool,
-    /// The screen's width as of the last key, which decides whether a
-    /// result has to open the folded detail to be seen.
+    /// The screen's width as of the last context, which decides whether
+    /// a result has to open the folded detail to be seen.
     screen_columns: u16,
 }
 
@@ -362,9 +362,6 @@ impl State {
             .collect();
         self.servers = Some(servers);
         self.scope = scope;
-        if self.pending.is_none() {
-            self.blocked = None;
-        }
         self.rebuild_detail();
     }
 
@@ -379,8 +376,7 @@ impl State {
     }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
-        self.blocked = stay_blocked(cx);
-        self.screen_columns = cx.width;
+        self.on_context(cx);
         if self.servers.is_none() {
             return match key {
                 PopupKey::Esc => PopupOutcome::Close,
@@ -422,8 +418,12 @@ impl State {
         }
     }
 
+    pub(crate) fn on_context(&mut self, cx: &PopupCx) {
+        self.blocked = stay_blocked(cx);
+        self.screen_columns = cx.width;
+    }
+
     pub(crate) fn on_result(&mut self, result: RunResult) {
-        self.blocked = None;
         self.banner = self
             .pending
             .take()
@@ -671,7 +671,6 @@ impl State {
         };
         match (action.key, action.command.clone()) {
             ("e" | "d" | "a", Some(line)) => {
-                self.blocked = Some(ANOTHER_RUN);
                 self.pending = self.selected_key();
                 self.banner = None;
                 self.detail.get_mut().set_banner(None);
@@ -699,6 +698,7 @@ mod tests {
     use crate::config::test_fixtures::{FixtureServer, add_fixture_server};
     use crate::config::{AppConfig, AppState, McpRuntime, McpToolDetail, WorkingMode};
     use crate::mcp::{McpServer, McpServersConfig, McpTransportType};
+    use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
     use crate::tui::popups::{self, PopupData};
     use crate::utils::create_abort_signal;
     use ratatui::Terminal;
@@ -1148,10 +1148,9 @@ mod tests {
 
     #[test]
     fn stay_actions_show_why_they_are_blocked() {
-        for (turn_running, run_in_flight, reason) in [
-            (true, false, super::super::run::WAIT_FOR_REPLY),
-            (false, true, ANOTHER_RUN),
-        ] {
+        for (turn_running, run_in_flight, reason) in
+            [(true, false, WAIT_FOR_REPLY), (false, true, ANOTHER_RUN)]
+        {
             let mut state = hub();
             let busy = PopupCx {
                 width: 120,
@@ -1168,9 +1167,13 @@ mod tests {
     }
 
     #[test]
-    fn a_result_clears_the_block_its_run_set() {
+    fn the_end_of_a_run_clears_the_block_it_set() {
         let mut state = hub();
         line(press(&mut state, PopupKey::Act('d'), 120));
+        state.on_context(&PopupCx {
+            run_in_flight: true,
+            ..cx(120)
+        });
         let screen = text(&draw(&state, 120, 36));
         assert!(screen.contains(ANOTHER_RUN), "{screen}");
         state.set_data(hub_data());
@@ -1181,24 +1184,24 @@ mod tests {
             error: None,
             cancelled: false,
         });
+        state.on_context(&cx(120));
         let screen = text(&draw(&state, 120, 36));
         assert!(!screen.contains(ANOTHER_RUN), "{screen}");
     }
 
     #[test]
-    fn fresh_data_clears_a_block_no_run_holds() {
+    fn a_turn_ending_clears_its_block() {
         let mut state = hub();
         let busy = PopupCx {
             turn_running: true,
             ..cx(120)
         };
-        state.on_key(PopupKey::Down, &busy);
-        state.set_data(hub_data());
+        state.on_context(&busy);
         let screen = text(&draw(&state, 120, 36));
-        assert!(
-            !screen.contains(super::super::run::WAIT_FOR_REPLY),
-            "{screen}"
-        );
+        assert!(screen.contains(WAIT_FOR_REPLY), "{screen}");
+        state.on_context(&cx(120));
+        let screen = text(&draw(&state, 120, 36));
+        assert!(!screen.contains(WAIT_FOR_REPLY), "{screen}");
     }
 
     #[test]
