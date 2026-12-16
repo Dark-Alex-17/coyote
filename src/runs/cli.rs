@@ -4,6 +4,7 @@ use super::actions::{self, OutcomeKind, RunsAction};
 use super::paths::RunsPaths;
 use crate::cli::Cli;
 use crate::utils::NO_COLOR;
+use is_terminal::IsTerminal;
 
 /// Performs the runs action `cli` asks for and returns the exit code: 0 when
 /// every run it named was found and acted on, 1 otherwise, including when the
@@ -31,7 +32,12 @@ pub(crate) async fn handle(cli: &Cli) -> Option<i32> {
     let data = if cli.json {
         report.json()
     } else {
-        report.text(!*NO_COLOR)
+        let width = std::io::stdout()
+            .is_terminal()
+            .then(crossterm::terminal::size)
+            .and_then(Result::ok)
+            .map(|(columns, _)| usize::from(columns));
+        report.text(!*NO_COLOR, width)
     };
     if let Some(data) = data {
         println!("{data}");

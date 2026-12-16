@@ -1,13 +1,59 @@
-//! How the runs flags print: aligned text tables and their `--json` forms,
-//! and the cell text every runs surface shares.
+//! The cell text every runs surface shares: a run's status, times and task,
+//! the glyphs between and after them, and the control-character stripping
+//! every label, prompt and log line goes through before it prints.
 
 use super::model::{RunRecord, RunStatus};
 use chrono::{DateTime, TimeZone, Utc};
 use std::fmt::Display;
 use std::time::Duration;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Between the parts of a one-line summary: `running · parallel 3`. debris-exempt
+pub(crate) const SEPARATOR: &str = " · "; // debris-exempt
+/// Ends a cell cut to fit its column.
+pub(crate) const ELLIPSIS: char = '…'; // debris-exempt
+/// A field or cell with no value.
+pub(crate) const MISSING: &str = "-";
+
+/// `text` without control characters, bidi embeddings, overrides and
+/// isolates, or zero-width characters, so a label, prompt or log line cannot
+/// move the cursor, restyle the terminal, or reorder or hide the text around it.
+pub(crate) fn strip_control(text: &str) -> String {
+    text.chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200B}'..='\u{200F}'
+                        | '\u{202A}'..='\u{202E}'
+                        | '\u{2066}'..='\u{2069}'
+                        | '\u{FEFF}'
+                )
+        })
+        .collect()
+}
+
+/// `text` cut to `width` columns, ending in an ellipsis when cut. A `width`
+/// too narrow for the ellipsis still gets it.
+pub(crate) fn fit_width(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let budget = width.saturating_sub(ELLIPSIS.width().unwrap_or(1));
+    let mut fitted = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        used += c.width().unwrap_or(0);
+        if used > budget {
+            break;
+        }
+        fitted.push(c);
+    }
+    fitted.push(ELLIPSIS);
+    fitted
+}
 
 /// The status word, with the exit code of a failed run: `failed (1)`.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn status_text(record: &RunRecord) -> String {
     match (record.status, record.exit_code) {
         (RunStatus::Failed, Some(code)) => format!("failed ({code})"),
@@ -16,7 +62,6 @@ pub(crate) fn status_text(record: &RunRecord) -> String {
 }
 
 /// `0m43s`, `12m02s`, or `1h05m09s` from an hour on.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn duration_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
     let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -29,7 +74,6 @@ pub(crate) fn duration_text(duration: Duration) -> String {
 
 /// When a run started, in `now`'s time zone: `13:05:40` on `now`'s day,
 /// `Dec 13 18:20` on any other.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
 pub(crate) fn started_text<Tz: TimeZone>(started: DateTime<Utc>, now: &DateTime<Tz>) -> String
 where
     Tz::Offset: Display,
@@ -42,16 +86,33 @@ where
     }
 }
 
+/// How long a run has been going while it is unfinished, and how long it
+/// took once finished. `-` before it starts, and for a finished run with no
+/// end time.
+pub(crate) fn elapsed_text(record: &RunRecord, now: DateTime<Utc>) -> String {
+    let Some(started) = record.started_at else {
+        return MISSING.to_string();
+    };
+    let end = if record.status.is_finished() {
+        record.ended_at
+    } else {
+        Some(now)
+    };
+    match end {
+        Some(end) => duration_text((end - started).to_std().unwrap_or_default()),
+        None => MISSING.to_string(),
+    }
+}
+
 /// What a run is about: its label, else the first line of its prompt,
-/// else its arguments.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run listing uses it
+/// else its arguments, with control characters stripped.
 pub(crate) fn task_text(record: &RunRecord) -> String {
     if let Some(label) = &record.label {
-        return label.clone();
+        return strip_control(label);
     }
     match &record.prompt {
-        Some(prompt) => prompt.lines().next().unwrap_or_default().to_string(),
-        None => record.argv.join(" "),
+        Some(prompt) => strip_control(prompt.lines().next().unwrap_or_default()),
+        None => strip_control(&record.argv.join(" ")),
     }
 }
 
@@ -131,5 +192,84 @@ mod tests {
             "summarize what changed in ~/code/foo since monday"
         );
         assert_eq!(task_text(&macro_only), "--macro triage");
+    }
+
+    #[test]
+    fn the_task_drops_control_characters() {
+        let labelled = RunRecord {
+            label: Some("pr\u{1b}[2J:812\u{7}".to_string()),
+            ..record(52, "reviews", RunStatus::Running)
+        };
+        let prompted = RunRecord {
+            prompt: Some("fix\u{1b}[31m it\tnow\nsecond line".to_string()),
+            ..record(53, "reviews", RunStatus::Queued)
+        };
+        let macro_only = RunRecord {
+            argv: vec!["--macro".to_string(), "tri\u{8}age\r".to_string()],
+            ..record(54, "triage", RunStatus::Queued)
+        };
+
+        assert_eq!(task_text(&labelled), "pr[2J:812");
+        assert_eq!(task_text(&prompted), "fix[31m itnow");
+        assert_eq!(task_text(&macro_only), "--macro triage");
+    }
+
+    #[test]
+    fn stripping_drops_bidi_and_zero_width_characters() {
+        assert_eq!(
+            strip_control("a\u{202E}b\u{202A}c\u{2066}d\u{2069}e\u{200B}f\u{200F}g\u{FEFF}h"),
+            "abcdefgh"
+        );
+        assert_eq!(strip_control("\u{2067}\u{202D}\u{200D}"), "");
+        assert_eq!(
+            strip_control("caf\u{e9} \u{2014} \u{2070}"),
+            "caf\u{e9} \u{2014} \u{2070}"
+        );
+    }
+
+    #[test]
+    fn a_cell_wider_than_its_column_ends_in_an_ellipsis() {
+        assert_eq!(fit_width("triage bug 4821", 15), "triage bug 4821");
+        assert_eq!(
+            fit_width("triage bug 4821", 10),
+            format!("triage bu{ELLIPSIS}")
+        );
+        assert_eq!(fit_width("日本語のラベル", 6), format!("日本{ELLIPSIS}"));
+        assert_eq!(fit_width("abc", 0), ELLIPSIS.to_string());
+    }
+
+    #[test]
+    fn the_time_is_elapsed_while_running_and_total_once_finished() {
+        let at = |hour, minute, second| {
+            Utc.with_ymd_and_hms(2026, 12, 15, hour, minute, second)
+                .unwrap()
+        };
+        let now = at(13, 6, 23);
+        let running = RunRecord {
+            started_at: Some(at(13, 5, 40)),
+            ..record(52, "reviews", RunStatus::Running)
+        };
+        let paused = RunRecord {
+            started_at: Some(at(12, 58, 2)),
+            ..record(55, "triage", RunStatus::Paused)
+        };
+        let failed = RunRecord {
+            started_at: Some(at(9, 20, 3)),
+            ended_at: Some(at(9, 32, 5)),
+            ..record(49, "reviews", RunStatus::Failed)
+        };
+        let unended = RunRecord {
+            started_at: Some(at(9, 20, 3)),
+            ..record(48, "reviews", RunStatus::Killed)
+        };
+
+        assert_eq!(elapsed_text(&running, now), "0m43s");
+        assert_eq!(elapsed_text(&paused, now), "8m21s");
+        assert_eq!(elapsed_text(&failed, now), "12m02s");
+        assert_eq!(elapsed_text(&unended, now), "-");
+        assert_eq!(
+            elapsed_text(&record(53, "reviews", RunStatus::Queued), now),
+            "-"
+        );
     }
 }
