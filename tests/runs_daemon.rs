@@ -667,7 +667,7 @@ fn an_unwritable_cache_dir_fails_with_exit_1_and_a_diagnostic_on_stderr() {
         assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
         assert!(output.stdout.is_empty(), "{}", describe(&output));
         assert!(
-            text(&output.stderr).starts_with("Error: "),
+            text(&output.stderr).starts_with("error: "),
             "{}",
             describe(&output)
         );
@@ -886,7 +886,7 @@ fn a_socket_fallback_dir_other_users_can_enter_is_refused() {
     assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
     assert!(output.stdout.is_empty(), "{}", describe(&output));
     assert!(
-        text(&output.stderr).starts_with("Error: "),
+        text(&output.stderr).starts_with("error: "),
         "{}",
         describe(&output)
     );

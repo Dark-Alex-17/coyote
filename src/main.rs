@@ -179,7 +179,12 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    if runs::cli::handle(&cli).await? {
+    if let Some(code) = runs::cli::handle(&cli).await {
+        if code != 0 {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            process::exit(code);
+        }
         return Ok(());
     }
 
@@ -215,7 +220,7 @@ async fn async_main() -> Result<()> {
     }
 
     if cli.json {
-        if text.is_none() && cli.file.is_empty() && !runs::cli::is_runs_invocation(&cli) {
+        if text.is_none() && cli.file.is_empty() {
             bail!("--json requires a prompt (argument, -f, or stdin)");
         }
 

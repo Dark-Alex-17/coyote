@@ -59,7 +59,6 @@ fn next_id_lock(paths: &RunsPaths) -> PathBuf {
 
 /// Takes the next run id. The counter only grows, so an id is never handed
 /// out twice, even after its record is removed.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run submission uses it
 pub(crate) fn allocate_id(paths: &RunsPaths) -> Result<RunId> {
     let dir = paths.dir();
     create_private_dir_all(dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
@@ -83,7 +82,6 @@ pub(crate) fn allocate_id(paths: &RunsPaths) -> Result<RunId> {
     Ok(RunId(next))
 }
 
-#[cfg_attr(not(test), expect(dead_code))] // removed once run submission uses it
 pub(crate) fn write_meta(paths: &RunsPaths, id: RunId, meta: &RunMeta) -> Result<()> {
     write_record_file(paths, id, META_FILE, serde_json::to_vec_pretty(meta)?)
 }
@@ -94,7 +92,6 @@ pub(crate) fn read_meta(paths: &RunsPaths, id: RunId) -> Result<Option<RunMeta>>
 }
 
 /// The input piped to `coyote --run`, replayed into the run child.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run submission uses it
 pub(crate) fn write_stdin(paths: &RunsPaths, id: RunId, input: &[u8]) -> Result<()> {
     write_record_file(paths, id, STDIN_FILE, input)
 }
@@ -148,7 +145,6 @@ pub(crate) fn remove_child_pgid(paths: &RunsPaths, id: RunId) -> Result<()> {
 }
 
 /// Removes every file of the run. A run with no record is left as is.
-#[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
 pub(crate) fn remove(paths: &RunsPaths, id: RunId) -> Result<()> {
     let dir = record_dir(paths, id);
     ignore_missing(std::fs::remove_dir_all(&dir), &dir)

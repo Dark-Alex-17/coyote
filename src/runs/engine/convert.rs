@@ -128,6 +128,13 @@ fn run_status(
     }
 }
 
+/// Whether a run holds work a daemon shutdown would drop: anything unfinished
+/// except a plain stash, which waits for an explicit start.
+pub(super) fn is_active(status: &TaskStatus) -> bool {
+    let (status, _) = run_status(status, false, false);
+    !status.is_finished() && status != RunStatus::Stashed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,6 +331,50 @@ mod tests {
                 marked,
                 "{status:?} with the kill marker"
             );
+        }
+    }
+
+    #[test]
+    fn every_unfinished_run_but_a_plain_stash_is_active() {
+        let queued = TaskStatus::Queued {
+            enqueued_at: at(18, 0, 0),
+        };
+        let stashed = TaskStatus::Stashed { enqueue_at: None };
+        let delayed = TaskStatus::Stashed {
+            enqueue_at: Some(at(19, 0, 0)),
+        };
+        let running = TaskStatus::Running {
+            enqueued_at: at(18, 0, 0),
+            start: at(18, 1, 0),
+        };
+        let paused = TaskStatus::Paused {
+            enqueued_at: at(18, 0, 0),
+            start: at(18, 1, 0),
+        };
+        let locked = |previous: &TaskStatus| TaskStatus::Locked {
+            previous_status: Box::new(previous.clone()),
+        };
+        let cases = [
+            (queued.clone(), true),
+            (delayed.clone(), true),
+            (running, true),
+            (paused, true),
+            (locked(&queued), true),
+            (locked(&delayed), true),
+            (stashed.clone(), false),
+            (locked(&stashed), false),
+            (done(TaskResult::Success), false),
+            (done(TaskResult::Failed(1)), false),
+            (done(TaskResult::Killed), false),
+            (
+                done(TaskResult::FailedToSpawn("no such file".to_string())),
+                false,
+            ),
+            (done(TaskResult::Errored), false),
+            (done(TaskResult::DependencyFailed), false),
+        ];
+        for (status, active) in cases {
+            assert_eq!(is_active(&status), active, "{status:?}");
         }
     }
 

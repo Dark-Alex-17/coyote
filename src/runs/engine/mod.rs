@@ -18,7 +18,7 @@ use pueue_lib::message::{
 use pueue_lib::network::socket::ConnectionSettings;
 use pueue_lib::secret::read_shared_secret;
 use pueue_lib::state::PUEUE_DEFAULT_GROUP;
-use pueue_lib::{Client, Request, Response, Settings, State, TaskStatus};
+use pueue_lib::{Client, Request, Response, Settings, State};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt;
@@ -130,26 +130,43 @@ impl Engine {
     /// Clients take turns under the autostart lock, so concurrent callers
     /// start one daemon between them.
     pub(crate) async fn connect_or_start(paths: &RunsPaths) -> Result<Self> {
+        let (engine, _autostart) = Self::connect_or_start_locked(paths).await?;
+        Ok(engine)
+    }
+
+    /// `connect_or_start`, handing back the autostart lock as well. No other
+    /// client replaces the daemon while the caller holds it, so a run added
+    /// before the lock drops is never killed by a replacement that found the
+    /// daemon idle a moment earlier.
+    pub(crate) async fn connect_or_start_locked(
+        paths: &RunsPaths,
+    ) -> Result<(Self, ExclusiveLock)> {
         daemon::create_runs_dir(paths)?;
         let lock_path = paths.autostart_lock();
-        let _autostart = tokio::task::spawn_blocking(move || {
+        let autostart = tokio::task::spawn_blocking(move || {
             ExclusiveLock::acquire(&lock_path, "runs daemon autostart", AUTOSTART_LOCK_WAIT)
         })
         .await
         .context("The runs daemon autostart lock wait failed")??;
-        match Self::connect(paths).await {
-            Ok(engine) => engine.replace_if_outdated(paths).await,
+        let engine = match Self::connect(paths).await {
+            Ok(engine) => engine.replace_if_outdated(paths).await?,
             Err(_) => {
+                // A refused socket path would refuse the started daemon too,
+                // and would leave the reason in the daemon log instead of here.
+                #[cfg(unix)]
+                paths.check_socket_path_before_start()?;
                 let (engine, pid) = start_daemon(paths).await?;
                 eprintln!("Started the runs daemon (pid {pid})");
-                Ok(engine)
+                engine
             }
-        }
+        };
+        Ok((engine, autostart))
     }
 
     /// The connection proves the daemon is alive, so `daemon.json` is its
     /// own record. An outdated daemon with active runs keeps serving,
-    /// because a shutdown kills its runs.
+    /// because a shutdown kills running runs and interrupts queued and
+    /// delayed ones.
     async fn replace_if_outdated(mut self, paths: &RunsPaths) -> Result<Self> {
         let Some(recorded) = recorded_version(paths) else {
             return Ok(self);
@@ -163,6 +180,8 @@ impl Engine {
             );
             return Ok(self);
         }
+        #[cfg(unix)]
+        paths.check_socket_path_before_start()?;
         self.shutdown().await?;
         drop(self);
         wait_until_stopped(paths).await?;
@@ -194,12 +213,12 @@ impl Engine {
     }
 
     async fn has_active_runs(&mut self) -> Result<bool> {
-        Ok(self.state().await?.tasks.values().any(|task| {
-            matches!(
-                task.status,
-                TaskStatus::Running { .. } | TaskStatus::Paused { .. }
-            )
-        }))
+        Ok(self
+            .state()
+            .await?
+            .tasks
+            .values()
+            .any(|task| convert::is_active(&task.status)))
     }
 
     async fn state(&mut self) -> Result<Box<State>> {
@@ -233,7 +252,6 @@ impl Engine {
     }
 }
 
-#[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run submission and run control use it
 impl Engine {
     /// Queues a run and returns its engine task id.
     pub(crate) async fn add(&mut self, spec: AddSpec) -> Result<usize> {
@@ -275,6 +293,7 @@ impl Engine {
     }
 
     /// Starts queued or stashed runs and resumes paused ones.
+    #[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn start(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         self.send_for_success(StartRequest { tasks }, "start").await
@@ -287,6 +306,7 @@ impl Engine {
         self.send_for_success(StartRequest { tasks }, "start").await
     }
 
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn pause(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         self.send_for_success(PauseRequest { tasks, wait: false }, "pause")
@@ -294,6 +314,7 @@ impl Engine {
     }
 
     /// Stops the group starting runs and lets its running runs finish.
+    #[cfg_attr(not(test), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn pause_group(&mut self, name: &str) -> Result<()> {
         self.ensure_group(name).await?;
         let tasks = TaskSelection::Group(name.to_string());
@@ -302,6 +323,7 @@ impl Engine {
     }
 
     /// Kills running runs, or sends them `signal` instead.
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn kill(&mut self, ids: &[RunId], signal: Option<RunSignal>) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let signal = signal.map(|signal| match signal {
@@ -312,6 +334,7 @@ impl Engine {
     }
 
     /// Removes runs that are not running or paused.
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn remove(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = self.task_ids(ids).await?;
         self.send_for_success(Request::Remove(tasks), "remove")
@@ -319,6 +342,7 @@ impl Engine {
     }
 
     /// Moves queued runs to stashed.
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn stash(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let request = StashRequest {
@@ -329,6 +353,7 @@ impl Engine {
     }
 
     /// Moves stashed or delayed runs to queued.
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn enqueue(&mut self, ids: &[RunId]) -> Result<()> {
         let tasks = TaskSelection::TaskIds(self.task_ids(ids).await?);
         let request = EnqueueRequest {
@@ -339,6 +364,7 @@ impl Engine {
     }
 
     /// Removes the group's finished runs.
+    #[cfg_attr(any(not(test), windows), expect(dead_code))] // removed once run control uses it
     pub(crate) async fn clean(&mut self, group: &str) -> Result<()> {
         self.ensure_group(group).await?;
         let request = CleanRequest {
@@ -348,6 +374,7 @@ impl Engine {
         self.send_for_success(request, "clean").await
     }
 
+    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn group_add(&mut self, name: &str, parallel: usize) -> Result<()> {
         let request = GroupRequest::Add {
             name: name.to_string(),
@@ -357,6 +384,7 @@ impl Engine {
     }
 
     /// Removes a group that holds no runs.
+    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn group_remove(&mut self, name: &str) -> Result<()> {
         if name == PUEUE_DEFAULT_GROUP {
             return Err(EngineError::DefaultGroup.into());
@@ -366,6 +394,7 @@ impl Engine {
             .await
     }
 
+    #[cfg_attr(not(test), expect(dead_code))] // removed once group control uses it
     pub(crate) async fn set_parallel(&mut self, group: &str, parallel: usize) -> Result<()> {
         self.ensure_group(group).await?;
         let request = ParallelRequest {
@@ -376,6 +405,7 @@ impl Engine {
     }
 
     /// The engine's log file for a run, which grows while the run goes.
+    #[cfg_attr(not(test), expect(dead_code))] // removed once log following uses it
     pub(crate) async fn follow_log_path(&mut self, id: RunId) -> Result<PathBuf> {
         let state = self.state().await?;
         let task = task_id(&state, id).ok_or(EngineError::NoRun(id))?;
@@ -390,7 +420,8 @@ impl Engine {
         }
     }
 
-    async fn task_ids(&mut self, ids: &[RunId]) -> Result<Vec<usize>> {
+    /// The engine task ids of `ids`, as `AddSpec::dependencies` takes them.
+    pub(crate) async fn task_ids(&mut self, ids: &[RunId]) -> Result<Vec<usize>> {
         let state = self.state().await?;
         ids.iter()
             .map(|&id| task_id(&state, id).ok_or_else(|| EngineError::NoRun(id).into()))
