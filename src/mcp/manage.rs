@@ -66,7 +66,7 @@ impl McpAddSource {
 /// lost under the full-screen UI, and from a pop-up it would land in a
 /// running turn's output.
 fn missing_secret_question(name: &str) -> String {
-    format!("Vault secret '{name}' is not stored yet. Add it now?")
+    format!("Vault secret '{name}' is not stored yet. Add it to the vault now?")
 }
 
 /// One MCP server to add, as given on the command line or in the REPL.
@@ -819,7 +819,7 @@ mod tests {
     fn missing_secret_question_states_the_fact() {
         assert_eq!(
             missing_secret_question("GH_TOKEN"),
-            "Vault secret 'GH_TOKEN' is not stored yet. Add it now?"
+            "Vault secret 'GH_TOKEN' is not stored yet. Add it to the vault now?"
         );
     }
 
@@ -866,7 +866,7 @@ mod tests {
         assert_eq!(
             questions,
             [
-                "Vault secret 'DOCS_TOKEN' is not stored yet. Add it now?",
+                "Vault secret 'DOCS_TOKEN' is not stored yet. Add it to the vault now?",
                 "Enter the secret value:",
             ]
         );
