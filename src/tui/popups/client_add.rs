@@ -102,6 +102,7 @@ struct Asking {
     answered: Vec<Answered>,
     question: Option<Question>,
     banner: Option<String>,
+    failed: bool,
     form: FormState,
 }
 
@@ -129,6 +130,7 @@ impl Asking {
             answered: Vec::new(),
             question: None,
             banner: None,
+            failed: false,
             form: FormState::new(Vec::new()),
         };
         asking.rebuild();
@@ -158,9 +160,9 @@ impl Asking {
         if let Some(question) = &self.question {
             form.append(question_field(question));
         }
-        // Only a failed or cancelled add sets the banner, and then nothing
-        // was saved.
-        if self.banner.is_none() {
+        // A failed or cancelled add saved nothing, even when its error has
+        // no text to show as a banner.
+        if !self.failed {
             form.set_notes(&[format!(
                 "Saved to {} (with a backup). Restart coyote for the change to take effect.",
                 self.config_path
@@ -411,6 +413,7 @@ impl State {
         };
         if result.error.is_some() || result.cancelled {
             asking.question = None;
+            asking.failed = true;
             asking.banner = result_banner(&result).map(|banner| banner.paragraphs.join("\n"));
             asking.rebuild();
             return;
@@ -1220,6 +1223,20 @@ mod tests {
             press(&mut state, PopupKey::Esc),
             PopupOutcome::Close
         ));
+    }
+
+    #[test]
+    fn a_failed_add_without_error_text_drops_the_restart_note() {
+        let mut state = asking();
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("  ".to_string()),
+            cancelled: false,
+        });
+        let screen = draw(&state, 120, 36);
+        for saved in ["Saved to", "Restart coyote"] {
+            assert!(!screen.contains(saved), "{saved}: {screen}");
+        }
     }
 
     #[test]
