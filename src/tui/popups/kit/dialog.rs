@@ -13,6 +13,7 @@ use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear, Widget};
 
 const SELECTED_MARK: &str = "▸";
+const CUT_MARK: &str = "…"; // debris-exempt: the glyph marks a body cut short
 const WIDTH: u16 = 64;
 /// The borders and a blank inside each of them.
 const CHROME: u16 = 4;
@@ -78,8 +79,9 @@ impl Dialog {
 
     /// The body wrapped `width` columns wide, a blank, then a row per
     /// option, by the option's index, at most `height` rows of them. The
-    /// body is cut before any option is, and options that do not fit are
-    /// windowed to keep the selected one shown.
+    /// body is cut before any option is, its last row shown ending in a
+    /// mark, and options that do not fit are windowed to keep the selected
+    /// one shown.
     fn rows(&self, width: u16, height: usize) -> Vec<Row<'_>> {
         let options = self.options.len().min(height);
         let body_room = height - options;
@@ -90,7 +92,17 @@ impl Dialog {
             .map(|piece| Row::Text(piece.into_owned()))
             .collect();
         let separated = !rows.is_empty() && options > 0 && body_room >= 2;
-        rows.truncate(body_room - usize::from(separated));
+        let kept = body_room - usize::from(separated);
+        if rows.len() > kept {
+            rows.truncate(kept);
+            if let Some(Row::Text(last)) = rows.last_mut() {
+                let mut marked = cut(last, usize::from(width).saturating_sub(1));
+                if !marked.ends_with(CUT_MARK) {
+                    marked.push_str(CUT_MARK);
+                }
+                *last = marked;
+            }
+        }
         if separated {
             rows.push(Row::Text(String::new()));
         }
@@ -322,6 +334,31 @@ mod tests {
             .collect();
         assert!(screen.contains("Keep it"));
         assert!(screen.contains("▸ Delete 'DOCS_TOKEN'"));
+        assert!(screen.contains(CUT_MARK), "{screen}");
+    }
+
+    #[test]
+    fn a_cut_body_ends_in_the_mark_and_a_whole_one_does_not() {
+        let mut dialog = delete_docs_token();
+        dialog.body = (1..=6).map(|n| format!("Line {n}.")).collect();
+        let texts = |height| -> Vec<String> {
+            dialog
+                .rows(40, height)
+                .into_iter()
+                .filter_map(|row| match row {
+                    Row::Text(text) => Some(text),
+                    Row::Option(..) => None,
+                })
+                .collect()
+        };
+        let cut_third = format!("Line 3.{CUT_MARK}");
+        assert_eq!(texts(6), ["Line 1.", "Line 2.", cut_third.as_str(), ""]);
+        assert_eq!(
+            texts(9),
+            [
+                "Line 1.", "Line 2.", "Line 3.", "Line 4.", "Line 5.", "Line 6.", ""
+            ]
+        );
     }
 
     #[test]

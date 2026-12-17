@@ -18,8 +18,6 @@ use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Models";
 const COMMAND: &str = "/model · Alt+O o";
 /// Hint rows, widest first, their entries two spaces apart.

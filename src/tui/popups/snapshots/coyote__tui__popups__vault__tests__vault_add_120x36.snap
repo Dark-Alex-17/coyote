@@ -28,7 +28,7 @@ expression: wide
 " │                                                                                                                    │ "
 " │                                                                                                                    │ "
 " │ 4 secrets · local vault                                                                                            │ "
-" └ ↑↓ move  / filter  ? keys  Esc close ──────────────────────────────────────────────────────────────────────────────┘ "
+" └ ↑↓ move  / filter  c to composer  ? keys  Esc close ───────────────────────────────────────────────────────────────┘ "
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "

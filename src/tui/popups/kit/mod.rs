@@ -9,8 +9,4 @@ pub(crate) mod form;
 pub(crate) mod frame;
 pub(crate) mod list;
 
-#[cfg(test)]
-pub(crate) use actions::{Action, ActionList, ActionListView};
 pub(crate) use detail::{Banner, BannerKind};
-#[cfg(test)]
-pub(crate) use detail::{DetailPane, DetailView};

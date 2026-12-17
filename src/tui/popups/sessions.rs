@@ -30,8 +30,6 @@ use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Sessions";
 const COMMAND: &str = "/session · Alt+O s";
 const LIST_COLUMNS: u16 = 64;

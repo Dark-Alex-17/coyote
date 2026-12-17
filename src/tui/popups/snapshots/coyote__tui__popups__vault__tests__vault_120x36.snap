@@ -28,7 +28,7 @@ expression: wide
 " │                                                          │ u        update (.vault update DOCS_TOKEN)              │ "
 " │                                                          │ n        add a secret (.vault add)                      │ "
 " │ 4 secrets · local vault                                  │ D        delete (.vault delete DOCS_TOKEN)              │ "
-" └ ↑↓ move  / filter  ? keys  Esc close ──────────────────────────────────────────────────────────────────────────────┘ "
+" └ ↑↓ move  / filter  c to composer  ? keys  Esc close ───────────────────────────────────────────────────────────────┘ "
 "                                                                                                                        "
 "                                                                                                                        "
 "                                                                                                                        "

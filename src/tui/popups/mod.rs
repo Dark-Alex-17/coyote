@@ -54,15 +54,16 @@ pub(crate) enum PopupId {
     AgentVars,
 }
 
-/// The commands whose bare line may open an area's pop-up, spelled
-/// without their sigil.
-const BARE_COMMANDS: [(&str, PopupId); 10] = [
+/// The commands whose bare line opens an area's pop-up, spelled without
+/// their sigil.
+const BARE_COMMANDS: [(&str, PopupId); 11] = [
     ("mcp", PopupId::Mcp),
     ("tool", PopupId::Tools),
     ("skill", PopupId::Skills),
     ("vault", PopupId::Vault),
     ("client", PopupId::Clients),
     ("model", PopupId::Models),
+    ("models", PopupId::Models),
     ("role", PopupId::Roles),
     ("rag", PopupId::Rags),
     ("session", PopupId::Sessions),
@@ -71,7 +72,6 @@ const BARE_COMMANDS: [(&str, PopupId); 10] = [
 
 #[cfg(test)]
 thread_local! {
-    static FORCED_OPEN: Cell<Option<PopupId>> = const { Cell::new(None) };
     static ESC_IGNORED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -85,25 +85,9 @@ impl PopupId {
     }
 
     /// Whether a bare line of this area's command opens its pop-up
-    /// instead of reaching the REPL. Each area's file holds its switch.
+    /// instead of reaching the REPL; the sub-pop-ups have no command.
     pub(crate) fn opens_on_bare_command(self) -> bool {
-        #[cfg(test)]
-        if FORCED_OPEN.with(Cell::get) == Some(self) {
-            return true;
-        }
-        match self {
-            PopupId::Mcp => mcp::OPENS_ON_BARE_COMMAND,
-            PopupId::Tools => tools::OPENS_ON_BARE_COMMAND,
-            PopupId::Skills => skills::OPENS_ON_BARE_COMMAND,
-            PopupId::Vault => vault::OPENS_ON_BARE_COMMAND,
-            PopupId::Clients => clients::OPENS_ON_BARE_COMMAND,
-            PopupId::Models => models::OPENS_ON_BARE_COMMAND,
-            PopupId::Roles => roles::OPENS_ON_BARE_COMMAND,
-            PopupId::Rags => rags::OPENS_ON_BARE_COMMAND,
-            PopupId::Sessions => sessions::OPENS_ON_BARE_COMMAND,
-            PopupId::Agents => agents::OPENS_ON_BARE_COMMAND,
-            PopupId::SignIn | PopupId::McpAdd | PopupId::ClientAdd | PopupId::AgentVars => false,
-        }
+        !self.opens_over_opener()
     }
 
     /// Whether this pop-up opens over the one it was opened from, which
@@ -113,24 +97,6 @@ impl PopupId {
             self,
             PopupId::SignIn | PopupId::McpAdd | PopupId::ClientAdd | PopupId::AgentVars
         )
-    }
-}
-
-/// Makes a bare line of `id`'s command open its pop-up on this thread,
-/// whatever the area's switch says, until the guard drops.
-#[cfg(test)]
-fn force_open_on_bare_command(id: PopupId) -> ForcedOpen {
-    FORCED_OPEN.with(|forced| forced.set(Some(id)));
-    ForcedOpen
-}
-
-#[cfg(test)]
-struct ForcedOpen;
-
-#[cfg(test)]
-impl Drop for ForcedOpen {
-    fn drop(&mut self) {
-        FORCED_OPEN.with(|forced| forced.set(None));
     }
 }
 
@@ -152,20 +118,17 @@ impl Drop for IgnoredEsc {
     }
 }
 
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct OpenOpts {
     pub(crate) filter: Option<String>,
 }
 
 /// What a pop-up's keys may depend on beyond its own state.
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct PopupCx {
     pub(crate) width: u16,
     pub(crate) turn_running: bool,
     pub(crate) run_in_flight: bool,
 }
 
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) struct RunResult {
     pub(crate) output: String,
     pub(crate) error: Option<String>,
@@ -193,7 +156,6 @@ pub(crate) enum PopupKey {
     Text(KeyEvent),
 }
 
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) enum PopupOutcome {
     None,
     Close,
@@ -249,7 +211,6 @@ pub(crate) enum PopupDetail {
 }
 
 /// Reads what pop-up `id` lists off the UI thread.
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<PopupData> {
     Ok(match id {
         PopupId::Mcp => PopupData::Mcp(mcp::load(ctx).await?),
@@ -270,7 +231,6 @@ pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<Po
 }
 
 /// Reads the detail of the row with `key` in pop-up `id`.
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) async fn load_detail(
     id: PopupId,
     ctx: &RequestContext,
@@ -374,7 +334,6 @@ impl Popup {
 
     /// Hands over loaded data. Data loaded for a pop-up that has since
     /// been replaced by another is dropped.
-    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn set_data(&mut self, data: PopupData) {
         match (self, data) {
             (Popup::Mcp(state), PopupData::Mcp(data)) => state.set_data(data),
@@ -397,7 +356,6 @@ impl Popup {
 
     /// Hands over a row's loaded detail; one for another pop-up is
     /// dropped, as `set_data` drops its data.
-    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn set_detail(&mut self, key: &str, detail: PopupDetail) {
         match (self, detail) {
             (Popup::Mcp(state), PopupDetail::Mcp(detail)) => state.set_detail(key, detail),
@@ -480,7 +438,6 @@ impl Popup {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn on_result(&mut self, result: RunResult) {
         match self {
             Popup::Mcp(state) => state.on_result(result),
@@ -519,7 +476,6 @@ impl Popup {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
     pub(crate) fn hint(&self, width: u16) -> &'static str {
         match self {
             Popup::Mcp(state) => state.hint(width),

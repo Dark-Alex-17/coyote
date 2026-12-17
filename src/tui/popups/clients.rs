@@ -24,8 +24,6 @@ use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::{env, fs};
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Clients";
 const COMMAND: &str = "/client · Alt+O c";
 const LIST_COLUMNS: u16 = 60;
@@ -34,11 +32,18 @@ const MODELS_SHOWN: usize = 3;
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys
 const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
 const WIDE_HINTS: HintLadder = &[
-    &[MOVE, "/ filter", "? keys", "Esc close"],
+    &[MOVE, "/ filter", "c to composer", "? keys", "Esc close"],
     &[MOVE, "Esc close"],
 ];
 const NARROW_HINTS: HintLadder = &[
-    &[MOVE, "/ filter", "Enter open", "? keys", "Esc close"],
+    &[
+        MOVE,
+        "/ filter",
+        "Enter open",
+        "c to composer",
+        "? keys",
+        "Esc close",
+    ],
     &[MOVE, "Enter open", "Esc close"],
 ];
 const OPENED_HINTS: HintLadder = &[&["Esc back", "? keys"], &["Esc back"]];
@@ -409,6 +414,16 @@ impl State {
         };
         let selected = self.selected();
         let client = data.client(selected.as_deref());
+        if key == PopupKey::Act('c') {
+            return client
+                .filter(|client| {
+                    matches!(client.auth, Login::OAuth { .. })
+                        && !client.name.contains(char::is_whitespace)
+                })
+                .map_or(PopupOutcome::None, |client| {
+                    PopupOutcome::ToComposer(sign_in_line(&client.name))
+                });
+        }
         let actions = ActionList::new(self.actions(client));
         let Some(fired) = actions.fire(key) else {
             return PopupOutcome::None;
@@ -507,7 +522,7 @@ impl State {
                     self.sign_in_blocked.map(str::to_string)
                 };
                 actions.push(Action {
-                    command: Some(format!(".authenticate {name}")),
+                    command: Some(sign_in_line(name)),
                     disabled,
                     ..Action::new("a", "sign in")
                 });
@@ -547,6 +562,10 @@ fn model_names(models: &[String]) -> String {
             count - MODELS_SHOWN
         ),
     }
+}
+
+fn sign_in_line(name: &str) -> String {
+    format!(".authenticate {name}")
 }
 
 /// The remove dialog's option that removes; the one before it keeps.
@@ -1001,6 +1020,28 @@ clients:
             PopupOutcome::None
         ));
         assert!(!draw(&state, 120, 36).contains("sign in"));
+    }
+
+    /// `c` puts the sign-in line in the composer, for a client that has one.
+    #[test]
+    fn c_puts_the_sign_in_line_in_the_composer() {
+        let mut data = data();
+        data.clients[1].name = "my gemini".to_string();
+        let mut state = state_with(data);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::None
+        ));
+        press(&mut state, PopupKey::Down);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::None
+        ));
+        press(&mut state, PopupKey::Down);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::ToComposer(line) if line == ".authenticate gemini"
+        ));
     }
 
     #[test]

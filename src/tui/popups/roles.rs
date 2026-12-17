@@ -11,7 +11,7 @@ use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::kit::{Banner, BannerKind};
 use super::run::{PopupJob, detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
-use crate::config::{RequestContext, Role, RoleLike, StateFlags, paths};
+use crate::config::{RequestContext, Role, RoleLike, StateFlags, live_prefix, paths};
 use crate::repl::command_allowed;
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -27,8 +27,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use std::cell::RefCell;
 use unicode_width::UnicodeWidthStr;
-
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
 
 const TITLE: &str = "Roles";
 const COMMAND: &str = "/role · Alt+O r";
@@ -154,6 +152,11 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
 
 pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
     Ok(Detail::default())
+}
+
+/// `text` as the REPL takes it under the prefix in use.
+fn line(text: &str) -> String {
+    format!("{}{text}", live_prefix().display())
 }
 
 /// Why `.role` is refused under `flags`, if it is, and whether `.exit
@@ -614,7 +617,7 @@ fn actions(
     }
     actions.push(Action {
         disabled: use_refusal,
-        ..Action::new("n", "new role, then $EDITOR")
+        ..Action::new("n", "new role (name, then $EDITOR)")
     });
     if let Some(role) = role {
         let disabled = match role.path {
@@ -622,7 +625,7 @@ fn actions(
             None => Some("built-in".to_string()),
         };
         actions.push(Action {
-            command: Some(".delete role".to_string()),
+            command: Some(line("delete role")),
             disabled,
             danger: true,
             ..Action::new("D", "delete")

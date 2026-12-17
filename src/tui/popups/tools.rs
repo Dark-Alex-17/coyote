@@ -17,8 +17,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::cell::RefCell;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Tools";
 const COMMAND: &str = "/tool · Alt+O t";
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys

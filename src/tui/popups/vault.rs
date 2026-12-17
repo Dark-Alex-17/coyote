@@ -26,8 +26,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Vault";
 const COMMAND: &str = "/vault · Alt+O v";
 const LIST_COLUMNS: u16 = 56;
@@ -44,11 +42,18 @@ const OVERWRITE: &str = "Already in the vault. Saving replaces its value.";
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys
 const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
 const WIDE_HINTS: HintLadder = &[
-    &[MOVE, "/ filter", "? keys", "Esc close"],
+    &[MOVE, "/ filter", "c to composer", "? keys", "Esc close"],
     &[MOVE, "Esc close"],
 ];
 const NARROW_HINTS: HintLadder = &[
-    &[MOVE, "/ filter", "Enter open", "? keys", "Esc close"],
+    &[
+        MOVE,
+        "/ filter",
+        "Enter open",
+        "c to composer",
+        "? keys",
+        "Esc close",
+    ],
     &[MOVE, "Enter open", "Esc close"],
 ];
 const OPENED_HINTS: HintLadder = &[&["Esc back", "? keys"], &["Esc back"]];
@@ -404,6 +409,11 @@ impl State {
 
     fn act(&mut self, key: PopupKey) -> PopupOutcome {
         let selected = self.selected();
+        if key == PopupKey::Act('c') {
+            return selected.map_or(PopupOutcome::None, |name| {
+                PopupOutcome::ToComposer(format!(".vault update {name}"))
+            });
+        }
         let Some(fired) = self
             .actions(selected.as_deref())
             .fire(key)
@@ -950,6 +960,20 @@ mod tests {
         );
         press(&mut state, PopupKey::Up);
         assert!(!draw(&state, 120, 36).contains("sk-ant-123"));
+    }
+
+    #[test]
+    fn c_puts_the_update_line_in_the_composer() {
+        let mut empty = state(&[]);
+        assert!(matches!(
+            press(&mut empty, PopupKey::Act('c')),
+            PopupOutcome::None
+        ));
+        let mut state = state(&SECRETS);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::ToComposer(line) if line == ".vault update ANTHROPIC_API_KEY"
+        ));
     }
 
     #[test]
