@@ -15,14 +15,12 @@ use crate::mesh::notify::{
 };
 use crate::runs::model::test_support::record;
 use crate::runs::model::{RunRecord, RunStatus};
-use crate::runs::watcher::RunEvent;
 use crate::tui::mesh_log::MeshNoticeLog;
 use crate::tui::notices::{
     TOAST_FADE, TOAST_MIN_COLUMNS, TOAST_QUEUE_MAX, TOAST_SHOW, TOAST_TEXT_LINES, TOAST_WIDTH,
     source_style,
 };
 use crate::tui::redirect::FdRedirect;
-use crate::tui::runs::RunNotice;
 
 /// Column of the toast's left border on an 80 column frame, and the
 /// sender's row.
@@ -2733,20 +2731,12 @@ fn run_notices(notifications: RunNotifications) -> Harness {
     Harness::new(80, 24, config, footer)
 }
 
-/// What the runs feed sends for one step of run `id`, seen for the first time.
+/// What the runs feed sends for one step of run `id`.
 fn file_run(harness: &mut Harness, hook: HookEvent, id: u64, status: RunStatus) {
-    let event = RunEvent {
+    harness.app.handle_msg(UiMsg::RunNotice {
         hook,
-        status,
-        previous: None,
-        run: record(id, "default", status),
-    };
-    if let Some(kind) = RunNotice::from_event(&event) {
-        harness.app.handle_msg(UiMsg::RunNotice {
-            kind,
-            run: Box::new(event.run),
-        });
-    }
+        run: Box::new(record(id, "default", status)),
+    });
 }
 
 /// Every run step that may notify, in the order the feed would send them.
@@ -2853,7 +2843,7 @@ fn a_muted_run_notice_draws_no_toast_but_still_counts() {
 fn a_finished_run_toasts_in_the_completed_colour() {
     let mut harness = run_notices(RunNotifications::All);
     harness.app.handle_msg(UiMsg::RunNotice {
-        kind: RunNotice::Finished,
+        hook: HookEvent::RunCompleted,
         run: Box::new(RunRecord {
             label: Some("nightly-tests".to_string()),
             ..record(12, "default", RunStatus::Success)

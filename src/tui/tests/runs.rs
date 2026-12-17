@@ -1,13 +1,12 @@
 use super::*;
+use crate::hooks::HookEvent;
 use crate::mesh::test_support::TempDir;
 use crate::runs::actions::{ActionReport, Outcome, OutcomeKind, RunsAction};
 use crate::runs::engine::test_daemon::TestDaemon;
 use crate::runs::model::test_support::record;
 use crate::runs::model::{GroupStatus, RunGroup, RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
-use crate::tui::runs::{
-    BoxFuture, Pane, RunNotice, RunsBackend, RunsFeed, RunsMsg, RunsOutcome, runs_key,
-};
+use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome, runs_key};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::Notify;
@@ -1638,7 +1637,7 @@ async fn a_submit_closes_the_box_and_highlights_the_new_run() {
         .app
         .handle_msg(UiMsg::Runs(RunsMsg::Snapshot(snapshot)));
     harness.app.handle_msg(UiMsg::RunNotice {
-        kind: RunNotice::Queued,
+        hook: HookEvent::RunQueued,
         run: Box::new(queued),
     });
     assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));

@@ -5,13 +5,11 @@
 //! never wait on it.
 
 mod feed;
-mod notice;
 mod view;
 
 pub(super) use feed::RunsFeed;
 #[cfg(test)]
 pub(super) use feed::{BoxFuture, RunsBackend};
-pub(super) use notice::RunNotice;
 pub(super) use view::RunsView;
 
 use crate::repl::runs::{Verb, command_line, completions};
