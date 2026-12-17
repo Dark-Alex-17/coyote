@@ -2228,8 +2228,51 @@ impl FakeRnsd {
         Self { port, asked, task }
     }
 
+    /// A stand-in rnsd whose path table holds a live one-hop row to each of `held` at
+    /// every read, over an interface its stats do not list.
+    pub(crate) async fn holding(held: Vec<AddressHash>) -> Self {
+        Self::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
+            ("get", "path_table") => {
+                let learned = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs_f64();
+                Value::Array(
+                    held.iter()
+                        .map(|hash| {
+                            map(vec![
+                                ("hash", Value::Binary(hash.as_slice().to_vec())),
+                                ("timestamp", Value::F64(learned)),
+                                ("via", Value::Binary(vec![0x11; 16])),
+                                ("hops", Value::from(1)),
+                                ("expires", Value::F64(learned + 604_800.0)),
+                                (
+                                    "interface",
+                                    Value::from("TCPInterface[Relay/127.0.0.1:4242]"),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                )
+            }
+            ("get", "interface_stats") => map(vec![("interfaces", Value::Array(Vec::new()))]),
+            ("drop", "path") => Value::from(true),
+            ("get", "first_hop_timeout") => Value::F64(6.05),
+            _ => Value::Nil,
+        })
+        .await
+    }
+
     pub(crate) fn asked(&self) -> Vec<(String, String)> {
         self.asked.lock().clone()
+    }
+
+    /// How many times rnsd's path table was read.
+    pub(crate) fn path_table_reads(&self) -> usize {
+        self.asked()
+            .iter()
+            .filter(|verb| *verb == &("get".to_string(), "path_table".to_string()))
+            .count()
     }
 
     /// How many times rnsd was told to drop a path.
@@ -2271,6 +2314,163 @@ impl FakeRnsd {
 impl Drop for FakeRnsd {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// A node whose shared instance is a `PeerStub` that announced, so the node holds its
+/// own path to the stub, and whose local rnsd holds paths to `held` and `failed` only.
+/// `held`, `unheld` and `failed` are filed from sightings that never go on the wire,
+/// and the last link to `failed` failed.
+#[cfg(unix)]
+pub(crate) struct RnsdHeldListing {
+    pub(crate) node: TestNodeHandle,
+    pub(crate) rnsd: FakeRnsd,
+    pub(crate) stub: PeerStub,
+    pub(crate) held: String,
+    pub(crate) unheld: String,
+    pub(crate) failed: String,
+    _rnsd_dir: TempDir,
+}
+
+#[cfg(unix)]
+impl RnsdHeldListing {
+    pub(crate) async fn start(tag: &str) -> Self {
+        let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+        let sighting = |row: &str| derived_sighting(&format!("{tag}-{row}"), None);
+        let rows = [sighting("held"), sighting("unheld"), sighting("failed")];
+        let hash = |sighting: &PeerSighting| {
+            AddressHash::new_from_hex_string(&sighting.destination_hash).unwrap()
+        };
+        let rnsd = FakeRnsd::holding(vec![hash(&rows[0]), hash(&rows[2])]).await;
+        let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
+        let node = TestNode::new(tag)
+            .config(rnsd_config(stub.port()))
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+        let peers = node.runtime.peers();
+        stub.announce(Some("Stub")).await;
+        stub.wait_to_be_filed(&peers, &stub.destination_hex()).await;
+        let transport = node.runtime.transport_handle().await.unwrap();
+        let to_stub = AddressHash::new_from_hex_string(&stub.destination_hex()).unwrap();
+        assert!(
+            transport.has_path(&to_stub).await,
+            "the node holds its own path to the stub"
+        );
+        let now = SystemTime::now();
+        let [held, unheld, failed] = rows.map(|sighting| {
+            let destination = sighting.destination_hash.clone();
+            peers.observe(sighting, now);
+            destination
+        });
+        peers.mark_link_failed(&failed);
+        Self {
+            node,
+            rnsd,
+            stub,
+            held,
+            unheld,
+            failed,
+            _rnsd_dir: rnsd_dir,
+        }
+    }
+}
+
+/// Two nodes joined through a relay that never replays an announce, each trusting the
+/// other, A having filed B with its key. A is then started again on its own dirs beside
+/// a stand-in rnsd that holds a path to B, so the restarted A knows B only from its peer
+/// table and rnsd: its transport holds neither a path to B nor B's identity, and
+/// nothing asks for them until A sends B something.
+#[cfg(unix)]
+pub(crate) struct RestartedBesideRnsd {
+    pub(crate) a: StartedRuntime,
+    pub(crate) to_b: String,
+    slot_b: Arc<MeshSlot>,
+    relay: TransportRelay,
+    _b: StartedRuntime,
+    _rnsd: FakeRnsd,
+    _rnsd_dir: TempDir,
+}
+
+#[cfg(unix)]
+impl RestartedBesideRnsd {
+    pub(crate) async fn start(tag: &str) -> Self {
+        let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
+        let mut a = started_runtime_on(&format!("{tag}-a"), relay.port).await;
+        let b = started_runtime_on(&format!("{tag}-b"), relay.port).await;
+        let to_a = a.runtime.current_destination_hash();
+        let to_b = b.runtime.current_destination_hash();
+        wait_for_peer(&a.runtime, &to_b).await;
+        wait_for_peer(&b.runtime, &to_a).await;
+        let slot_a = Arc::new(MeshSlot::default());
+        slot_a.install(a.runtime.clone()).unwrap();
+        let slot_b = Arc::new(MeshSlot::default());
+        slot_b.install(b.runtime.clone()).unwrap();
+        for (runtime, slot, to) in [(&a.runtime, &slot_a, &to_b), (&b.runtime, &slot_b, &to_a)] {
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+        }
+        wait_for_peer(&a.runtime, &to_b).await;
+        assert!(
+            a.runtime
+                .peers()
+                .get(&to_b)
+                .and_then(|peer| peer.verified_destination())
+                .is_some(),
+            "A filed B's key"
+        );
+
+        // The slot's stop writes the peer table the restarted A reads back.
+        assert!(slot_a.stop().await.unwrap());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to_b).unwrap()]).await;
+        let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
+        a.runtime = TestNode::untagged()
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start_in(&a.tmp, &mut a.session)
+            .await
+            .unwrap();
+        let restarted = Self {
+            a,
+            to_b,
+            slot_b,
+            relay,
+            _b: b,
+            _rnsd: rnsd,
+            _rnsd_dir: rnsd_dir,
+        };
+        let hash = AddressHash::new_from_hex_string(&restarted.to_b).unwrap();
+        let transport = restarted.a.runtime.transport_handle().await.unwrap();
+        assert!(
+            !transport.has_path(&hash).await,
+            "the restarted A already holds its own path to B"
+        );
+        assert!(
+            !restarted.a.knows_identity_of(&restarted.to_b).await,
+            "the restarted A already holds B's identity"
+        );
+        restarted
+    }
+
+    pub(crate) async fn stop(self) {
+        let slot_a = Arc::new(MeshSlot::default());
+        slot_a.install(self.a.runtime.clone()).unwrap();
+        assert!(slot_a.stop().await.unwrap());
+        assert!(self.slot_b.stop().await.unwrap());
+        self.relay.stop().await;
     }
 }
 

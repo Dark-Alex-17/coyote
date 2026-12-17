@@ -9587,6 +9587,52 @@ mod tests {
             started.relay_handle.abort();
         }
 
+        /// `mesh__peers` reads `reachable` off one read of rnsd's path table: a row rnsd
+        /// holds a path to is reachable though this node holds none, and one rnsd holds
+        /// none to is not, though this node holds its own; a row whose last link failed is
+        /// not reachable though rnsd holds its path.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_reads_reachable_from_one_read_of_rnsds_path_table() {
+            use crate::mesh::test_support::RnsdHeldListing;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-rnsd-table");
+            let listing = RnsdHeldListing::start("mesh-tool-peers-rnsd-table").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(listing.node.runtime.clone()).unwrap();
+
+            let reads = listing.rnsd.path_table_reads();
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+            let listing_reads = listing.rnsd.path_table_reads() - reads;
+
+            let reachable = |destination: &str| {
+                result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == destination)
+                    .unwrap_or_else(|| panic!("{destination} missing from {result}"))["reachable"]
+                    .clone()
+            };
+            assert_eq!(reachable(&listing.held), true, "{result}");
+            assert_eq!(reachable(&listing.unheld), false, "{result}");
+            assert_eq!(reachable(&listing.failed), false, "{result}");
+            assert_eq!(
+                reachable(&listing.stub.destination_hex()),
+                false,
+                "{result}"
+            );
+            assert_eq!(listing_reads, 1, "{:?}", listing.rnsd.asked());
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+        }
+
         mod peers_session_tests {
             use super::*;
             use crate::config::Session;

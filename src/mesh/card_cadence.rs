@@ -2947,4 +2947,32 @@ mod network {
         assert!(slot_b.stop().await.unwrap());
         relay.stop().await;
     }
+
+    /// A restarted node reads the card of a trusted peer whose path only this host's rnsd
+    /// holds, from the key its peer table kept: the link asks for the path, which the
+    /// relay answers.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_card_fetch_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::test_support::RestartedBesideRnsd;
+
+        crate::testing::install_log_collector();
+        let restarted = RestartedBesideRnsd::start("cadence-rnsd-only").await;
+        let (a, to_b) = (&restarted.a.runtime, &restarted.to_b);
+        a.consider_card_fetch(to_b, CardTrigger::OwnerGranted)
+            .expect("the owner's grant asks B")
+            .await
+            .unwrap();
+        let asked: Vec<String> = background_card_lines(to_b)
+            .into_iter()
+            .filter(|line| line.contains("(OwnerGranted)"))
+            .collect();
+        assert_eq!(
+            asked,
+            [format!(
+                "Mesh background status card for {} (OwnerGranted): read",
+                short(to_b)
+            )]
+        );
+        restarted.stop().await;
+    }
 }

@@ -26051,6 +26051,44 @@ mod tests {
                     });
                 }
 
+                /// `.mesh people list` reads `no route` off one read of rnsd's path table:
+                /// a row rnsd holds a path to has a route though this node holds none,
+                /// and one rnsd holds none to reads `no route`, though this node holds
+                /// its own; a row whose last link failed reads `no route` though rnsd
+                /// holds its path.
+                #[test]
+                #[serial]
+                fn the_people_list_reads_no_route_from_one_read_of_rnsds_path_table() {
+                    use crate::mesh::test_support::RnsdHeldListing;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-rnsd-table");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let listing = RnsdHeldListing::start("repl-mesh-peers-rnsd-table").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(listing.node.runtime.clone()).unwrap();
+
+                        let reads = listing.rnsd.path_table_reads();
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+                        let listing_reads = listing.rnsd.path_table_reads() - reads;
+
+                        let rows = table_rows(&out);
+                        let no_route = |destination: &str| {
+                            rows.iter()
+                                .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
+                                .unwrap_or_else(|| panic!("no row for {destination} in {out}"))[5]
+                                .starts_with("(no route:")
+                        };
+                        assert!(!no_route(&listing.held), "{out}");
+                        assert!(no_route(&listing.unheld), "{out}");
+                        assert!(no_route(&listing.failed), "{out}");
+                        assert!(no_route(&listing.stub.destination_hex()), "{out}");
+                        assert_eq!(listing_reads, 1, "{:?}", listing.rnsd.asked());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                    });
+                }
+
                 /// A peer that said it was leaving reads `left <age>`, not `no route`,
                 /// whether a path to it is still held or it has none and its last link
                 /// failed.

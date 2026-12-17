@@ -16112,6 +16112,47 @@ mod tests {
         relay.stop().await;
     }
 
+    /// A restarted node whose path to a trusted peer only this host's rnsd holds sends
+    /// that peer its bulletins: the link asks for the path, which the relay answers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulletin_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::message::RecipientOutcome;
+        use crate::mesh::test_support::RestartedBesideRnsd;
+
+        let restarted = RestartedBesideRnsd::start("node-bulletin-rnsd-only").await;
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "back again", None, None, None).unwrap();
+        let outcome = restarted.a.runtime.broadcast(&bulletin).await.unwrap();
+        let recipients: Vec<_> = outcome
+            .recipients
+            .iter()
+            .map(|report| (report.destination.clone(), report.outcome.clone()))
+            .collect();
+        assert_eq!(
+            recipients,
+            [(restarted.to_b.clone(), RecipientOutcome::Delivered)]
+        );
+        restarted.stop().await;
+    }
+
+    /// A restarted node leaving the mesh tells a trusted peer whose path only this host's
+    /// rnsd holds over a link, not through a propagation node.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::test_support::RestartedBesideRnsd;
+
+        let restarted = RestartedBesideRnsd::start("node-farewell-rnsd-only").await;
+        let outcome = restarted.a.runtime.send_farewell().await;
+        assert_eq!(
+            (outcome.audience, outcome.delivered, outcome.held),
+            (1, 1, 0),
+            "{outcome:?}"
+        );
+        restarted.stop().await;
+    }
+
     /// First contact with a destination this node has not heard: B, restarted with no
     /// peer table, learns A only by asking for it.
     #[cfg(unix)]
