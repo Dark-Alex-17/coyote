@@ -252,22 +252,56 @@ fn start_refusal(
 }
 
 /// Starts `agent`, resuming `session` when one is given. An agent with
-/// variables opens the variables pop-up to fill them in first.
-fn start(agent: &str, variables: bool, session: Option<&str>) -> PopupOutcome {
+/// variables opens the variables pop-up to fill them in first. The error
+/// is the warning to show when the `.agent` line can't carry the names.
+fn start(agent: &str, variables: bool, session: Option<&str>) -> Result<PopupOutcome, String> {
     if variables {
         let target = StartTarget {
             agent: agent.to_string(),
             session: session.map(str::to_string),
         };
-        return PopupOutcome::Open {
+        return Ok(PopupOutcome::Open {
             id: PopupId::AgentVars,
             filter: Some(target.to_filter()),
-        };
+        });
     }
-    PopupOutcome::Leave(match session {
-        Some(session) => format!(".agent {agent} {session}"),
-        None => format!(".agent {agent}"),
-    })
+    start_line(agent, session)
+        .map(PopupOutcome::Leave)
+        .ok_or_else(|| match session {
+            Some(session) if start_line(agent, None).is_some() => {
+                format!(
+                    "Session '{session}' can't be resumed from here: .agent can't take its name."
+                )
+            }
+            _ => format!("Agent '{agent}' can't be started from here: .agent can't take its name."),
+        })
+}
+
+/// The `.agent` line that starts `agent` and resumes `session`, which the
+/// `.agent` arm reads back to the same names, or `None` when it can't.
+/// The arm splits the agent name off at the first space and reads the
+/// session with `split_args_text`, taking a first word holding `=` for a
+/// variable, so a session with `=` has no line, nor one holding both quote
+/// kinds, as the arm only strips one pair of matching quotes.
+fn start_line(agent: &str, session: Option<&str>) -> Option<String> {
+    if agent.contains(char::is_whitespace) {
+        return None;
+    }
+    let Some(session) = session else {
+        return Some(format!(".agent {agent}"));
+    };
+    if session.contains('=') {
+        return None;
+    }
+    let plain = session != "--"
+        && !session.contains(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '\\'));
+    if plain {
+        return Some(format!(".agent {agent} {session}"));
+    }
+    let quote = ['\'', '"']
+        .into_iter()
+        .find(|quote| !session.contains(*quote))?;
+    Some(format!(".agent {agent} {quote}{session}{quote}"))
 }
 
 /// Picks between a new session and one of the agent's saved ones.
@@ -299,7 +333,7 @@ pub(crate) struct State {
     /// The screen width as of the last key, which decides whether a run
     /// result needs the folded detail opened to show.
     width: u16,
-    /// What the last refused start said, until the next key.
+    /// The last run result or refused start, until the next key.
     banner: Option<Banner>,
 }
 
@@ -373,7 +407,8 @@ impl State {
                     });
                     PopupOutcome::None
                 }
-                Some(agent) => start(&agent.name, agent.has_variables(), None),
+                Some(agent) => start(&agent.name, agent.has_variables(), None)
+                    .unwrap_or_else(|warning| self.warn(warning)),
                 None => PopupOutcome::None,
             },
             PopupKey::Act('c') => agent.map_or(PopupOutcome::None, |agent| {
@@ -392,10 +427,25 @@ impl State {
     }
 
     /// Only a refused start comes back here, as this pop-up runs nothing
-    /// itself. The banner sits in the detail pane, so a folded screen
-    /// opens it in the list's place.
+    /// itself.
     pub(crate) fn on_result(&mut self, result: RunResult) {
-        self.banner = result_banner(&result);
+        self.show_banner(result_banner(&result));
+    }
+
+    /// Closes the chooser and warns in the detail pane, starting nothing.
+    fn warn(&mut self, warning: String) -> PopupOutcome {
+        self.chooser = None;
+        self.show_banner(Some(Banner {
+            kind: BannerKind::Warn,
+            paragraphs: vec![warning],
+        }));
+        PopupOutcome::None
+    }
+
+    /// The banner sits in the detail pane, so a folded screen opens it in
+    /// the list's place.
+    fn show_banner(&mut self, banner: Option<Banner>) {
+        self.banner = banner;
         if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
@@ -506,7 +556,8 @@ impl State {
                     .selected
                     .checked_sub(1)
                     .map(|index| chooser.sessions[index].name.as_str());
-                return start(&chooser.agent, chooser.variables, session);
+                return start(&chooser.agent, chooser.variables, session)
+                    .unwrap_or_else(|warning| self.warn(warning));
             }
             PopupKey::Esc => self.chooser = None,
             _ => {}
@@ -580,25 +631,24 @@ fn actions(agent: Option<&AgentEntry>, data: &Data) -> Vec<Action> {
     let Some(agent) = agent else {
         return Vec::new();
     };
-    let start = if !agent.sessions.is_empty() {
+    let start = if let Some(refusal) = &data.start_refusal {
+        Action {
+            disabled: Some(refusal.short.to_string()),
+            ..Action::new("Enter", "start")
+        }
+    } else if !agent.sessions.is_empty() {
         Action::new("Enter", "start: new session or resume one")
     } else if agent.has_variables() {
         Action::new("Enter", "start: fill in variables")
     } else {
         Action {
-            command: Some(format!(".agent {}", agent.name)),
+            command: start_line(&agent.name, None),
             ..Action::new("Enter", "start")
         }
     };
     let not_running = (data.running.as_deref() != Some(agent.name.as_str()))
         .then(|| format!("only while '{}' is running", agent.name));
-    let mut actions = vec![Action {
-        disabled: data
-            .start_refusal
-            .as_ref()
-            .map(|refusal| refusal.short.to_string()),
-        ..start
-    }];
+    let mut actions = vec![start];
     actions.extend(
         [
             ("i", "info", ".info agent"),
@@ -762,8 +812,9 @@ fn draw_choice(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState, WorkingMode, paths};
+    use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
     use crate::prompt::PromptMemory;
+    use crate::repl::{parse_command, split_args_text};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::events::{Clock, ManualClock};
     use crate::tui::popups::Popup;
@@ -783,7 +834,10 @@ mod tests {
         run_in_flight: false,
     };
     const NARROW: PopupCx = PopupCx { width: 80, ..WIDE };
-    const ODD_AGENT: &str = "it's \"my\" agent";
+    /// The oddest name `validate_agent_name` lets an agent have that the
+    /// `.agent` arm can read back: it forbids only `/`, `\`, `.` and `..`,
+    /// and the arm ends the name at the first space.
+    const ODD_AGENT: &str = "it's-\"my\"-agent";
     const ODD_SESSION: &str = "q4 \"draft\"";
 
     fn app() -> App {
@@ -965,6 +1019,37 @@ mod tests {
         }
     }
 
+    fn left(outcome: PopupOutcome) -> String {
+        match outcome {
+            PopupOutcome::Leave(line) => line,
+            _ => panic!("the pop-up did not leave"),
+        }
+    }
+
+    /// The agent name, session and variable words the `.agent` arm reads
+    /// from `line`, split as `split_first_arg` and the arm do.
+    fn read_back(line: &str, is_win: bool) -> (String, Option<String>, Vec<String>) {
+        let (command, args) = parse_command(line, CommandPrefix::Dot).expect("a command");
+        assert_eq!(command, ".agent");
+        let args = args.expect("an agent name");
+        let (agent, rest) = args.split_once(' ').unwrap_or((args, ""));
+        let (words, _) = split_args_text(rest.trim(), is_win);
+        match words.split_first() {
+            Some((first, variables)) if !first.contains('=') => {
+                (agent.to_string(), Some(first.clone()), variables.to_vec())
+            }
+            _ => (agent.to_string(), None, words),
+        }
+    }
+
+    fn draw(state: &State, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| state.render(frame, frame.area(), &Theme::fallback(true)))
+            .unwrap();
+        terminal.backend().to_string()
+    }
+
     #[test]
     fn a_bare_agent_command_opens_the_popup() {
         let mut app = app();
@@ -1098,47 +1183,105 @@ mod tests {
         );
     }
 
-    /// An agent without variables starts as `.agent <name> [session]`, the
-    /// names unquoted since the `.agent` arm takes them as typed; with no
-    /// saved sessions Enter starts it with no chooser.
+    /// An agent without variables starts with a `.agent` line the arm reads
+    /// back to the same agent and session and no variables; with no saved
+    /// sessions Enter starts it with no chooser.
     #[test]
     fn an_agent_without_variables_leaves_with_its_line() {
+        let sessions = [ODD_SESSION, "it's notes", "notes ROLE", "a\\b`c", "--"];
         let mut state = loaded(Data {
             agents: vec![
                 agent(ODD_AGENT, "", Vec::new()),
-                agent("coder", "", vec![session(ODD_SESSION, "2d", 1)]),
+                agent(
+                    "coder",
+                    "",
+                    sessions.iter().map(|name| session(name, "2d", 1)).collect(),
+                ),
             ],
             ..Data::default()
         });
         highlight(&mut state, ODD_AGENT);
-        assert!(matches!(
-            state.on_key(PopupKey::Enter, &WIDE),
-            PopupOutcome::Leave(line) if line == ".agent it's \"my\" agent"
-        ));
+        let line = left(state.on_key(PopupKey::Enter, &WIDE));
+        for is_win in [false, true] {
+            assert_eq!(
+                read_back(&line, is_win),
+                (ODD_AGENT.to_string(), None, Vec::new())
+            );
+        }
         highlight(&mut state, "coder");
         assert!(matches!(
             state.on_key(PopupKey::Enter, &WIDE),
             PopupOutcome::None
         ));
         assert_eq!(state.pane(), PopupPane::Dialog);
-        assert!(matches!(
-            state.on_key(PopupKey::Enter, &WIDE),
-            PopupOutcome::Leave(line) if line == ".agent coder"
-        ));
-        state.on_key(PopupKey::Down, &WIDE);
-        assert!(matches!(
-            state.on_key(PopupKey::Enter, &WIDE),
-            PopupOutcome::Leave(line) if line == ".agent coder q4 \"draft\""
-        ));
+        assert_eq!(left(state.on_key(PopupKey::Enter, &WIDE)), ".agent coder");
+        for name in sessions {
+            state.on_key(PopupKey::Down, &WIDE);
+            let line = left(state.on_key(PopupKey::Enter, &WIDE));
+            for is_win in [false, true] {
+                assert_eq!(
+                    read_back(&line, is_win),
+                    ("coder".to_string(), Some(name.to_string()), Vec::new()),
+                    "{line}"
+                );
+            }
+        }
+    }
+
+    /// A name the `.agent` line can't carry starts nothing: the chooser
+    /// closes and the detail warns, opened on a folded screen.
+    #[test]
+    fn a_name_the_agent_line_cannot_carry_warns_instead() {
+        for (agent_name, session_name, warning) in [
+            ("coder", "notes ROLE=evil", "Session 'notes ROLE=evil'"),
+            ("coder", "it's \"both\"", "Session 'it's \"both\"'"),
+            ("my agent", "notes", "Agent 'my agent' can't be started"),
+        ] {
+            let mut state = loaded(Data {
+                agents: vec![agent(agent_name, "", vec![session(session_name, "2d", 1)])],
+                ..Data::default()
+            });
+            state.on_key(PopupKey::Enter, &NARROW);
+            state.on_key(PopupKey::Enter, &NARROW);
+            state.on_key(PopupKey::Down, &NARROW);
+            assert!(matches!(
+                state.on_key(PopupKey::Enter, &NARROW),
+                PopupOutcome::None
+            ));
+            assert_eq!(state.pane(), PopupPane::Detail);
+            let shown = draw(&state, 80, 24);
+            assert!(shown.contains(warning), "{shown}");
+        }
+        assert_eq!(start_line("my agent", None), None);
+    }
+
+    /// A run's error shows in the detail's banner; under 100 columns the
+    /// detail opens to show it.
+    #[test]
+    fn a_result_shows_in_the_banner() {
+        let mut state = loaded(data());
+        state.on_key(PopupKey::Down, &NARROW);
+        assert_eq!(state.pane(), PopupPane::List);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some("Agent 'coder' failed to start.".to_string()),
+            cancelled: false,
+        });
+        assert!(state.fold.detail_open);
+        let shown = draw(&state, 80, 24);
+        assert!(shown.contains("Agent 'coder' failed to start."), "{shown}");
     }
 
     #[test]
     fn c_puts_the_agent_line_in_the_composer() {
-        let mut state = loaded(data_in(StateFlags::SESSION, None, Some("parser-fix")));
-        highlight(&mut state, "writer");
+        let mut state = loaded(Data {
+            start_refusal: start_refusal(StateFlags::SESSION, None, Some("parser-fix")),
+            agents: vec![agent(ODD_AGENT, "", Vec::new())],
+            ..Data::default()
+        });
         assert!(matches!(
             state.on_key(PopupKey::Act('c'), &WIDE),
-            PopupOutcome::ToComposer(line) if line == ".agent writer"
+            PopupOutcome::ToComposer(line) if line == ".agent it's-\"my\"-agent"
         ));
     }
 
@@ -1200,6 +1343,7 @@ mod tests {
             assert_eq!(state.pane(), PopupPane::List);
             let data = state.data.as_ref().unwrap();
             let start = actions(data.agent(Some("triage")), data).remove(0);
+            assert_eq!(start.label, "start");
             assert_eq!(start.disabled.as_deref(), Some(short));
         }
     }

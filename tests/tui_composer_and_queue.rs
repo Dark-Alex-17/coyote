@@ -2166,7 +2166,8 @@ mod editor_status_history_reset_and_bare_agent {
     //! clearing the composer, accepting a Ctrl+R
     //! match, prefilling from the rewind picker or taking a queued line back
     //! each end the history walk so the next Up starts from the newest
-    //! entry; a bare `.agent` (usage only) is not a rewind barrier; the
+    //! entry; a bare `.agent` opens the Agents pop-up and is not a rewind
+    //! barrier, and the pop-up lists agents from disk and starts them; the
     //! headless creation gate for `.role <new>` / `.macro <new>` speaks one
     //! sentence skeleton shared with the headless prompter's refusal. The
     //! built binary on a pseudo-terminal, a scripted fake model where a tool
@@ -2735,6 +2736,181 @@ mod editor_status_history_reset_and_bare_agent {
     // ---------------------------------------------------------------------
     // A bare `.agent` opens the Agents pop-up and is not a rewind barrier.
     // ---------------------------------------------------------------------
+
+    /// Writes `agents/<name>/config.yaml` under `dir` with `extra` YAML
+    /// appended, and one saved session per `(name, messages, age_secs)`.
+    fn seed_agent(dir: &Path, name: &str, extra: &str, sessions: &[(&str, usize, u64)]) {
+        let agent_dir = dir.join("agents").join(name);
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {name}\ninstructions: be brief\n{extra}"),
+        )
+        .unwrap();
+        for (session, messages, age_secs) in sessions {
+            let body: String = (0..*messages)
+                .map(|i| format!("  - role: user\n    content: m{i}\n"))
+                .collect();
+            let path = agent_dir.join("sessions").join(format!("{session}.yaml"));
+            fs::write(&path, format!("model: dryrun:dry-model\nmessages:\n{body}")).unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(*age_secs);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+    }
+
+    /// Agents read from disk: rows carry the description and saved-session
+    /// count (`-` for none); the pane lists variables (no default =
+    /// required) and starters; Enter on an agent with variables opens the
+    /// start chooser with saved sessions newest first; Esc backs out of the
+    /// chooser, then closes the pop-up; Enter on an agent with no variables
+    /// and no sessions starts it directly.
+    #[test]
+    fn the_agents_popup_lists_agents_from_disk_and_starts_them() {
+        const ROWS: u16 = 40;
+        const COLS: u16 = 130;
+        let dir = fresh_config_dir("agents-popup-disk");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        seed_agent(&dir, "alpha", "description: Plain helper q7a\n", &[]);
+        seed_agent(
+            &dir,
+            "writer",
+            "description: Drafts posts q7w\n\
+             variables:\n\
+             \x20 - name: audience\n\
+             \x20   description: who reads it\n\
+             \x20 - name: tone\n\
+             \x20   description: voice\n\
+             \x20   default: friendly\n\
+             conversation_starters:\n\
+             \x20 - Draft a post q7s\n",
+            &[("old-draft", 1, 20 * 86_400), ("new-draft", 3, 3 * 86_400)],
+        );
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(ROWS, COLS).unwrap();
+        pty.read_for(Duration::from_millis(400));
+
+        let mut misses: Vec<String> = Vec::new();
+        pty.send(b".agent\r").unwrap();
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            let f = squeezed(f);
+            f.contains("\u{250c}Agents") && f.contains("q7w")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        // Built-in agents are listed too, so rows are found by their seeded
+        // description markers rather than by position.
+        let row = |grid: &[String], marker: &str| grid.iter().position(|r| r.contains(marker));
+        let text = |at: Option<usize>| at.map(|i| grid[i].clone()).unwrap_or_default();
+        let alpha = squeezed(&text(row(&grid, "q7a")));
+        if !(alpha.contains("alphaPlainhelperq7a-")) {
+            misses.push(format!(
+                "the alpha row lacks its description and `-`:\n{frame}"
+            ));
+        }
+        let writer = squeezed(&text(row(&grid, "q7w")));
+        if !(writer.contains("writerDraftspostsq7w2")) {
+            misses.push(format!(
+                "the writer row lacks its description and 2 sessions:\n{frame}"
+            ));
+        }
+
+        // Move the highlight onto the row carrying `marker`.
+        let walk_to = |pty: &mut Pty, grid: &[String], marker: &str| {
+            let target = row(grid, marker).expect("seeded row is listed");
+            let cursor = row(grid, "\u{25b8} ").expect("a row is highlighted");
+            let step = if target > cursor { DOWN } else { UP };
+            for _ in 0..target.abs_diff(cursor) {
+                key(pty, step);
+            }
+        };
+        walk_to(&mut pty, &grid, "q7w");
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| squeezed(f).contains("q7s"));
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        for want in [
+            "Variables",
+            "audience*required",
+            "tonedefaultfriendly",
+            "Starters",
+            "1.Draftapostq7s",
+            "onlywhile'writer'isrunning",
+        ] {
+            if !flat.contains(want) {
+                misses.push(format!("the writer pane lacks `{want}`:\n{frame}"));
+            }
+        }
+
+        key(&mut pty, b"\r");
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            squeezed(f).contains("Resumeasavedsession")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if !flat.contains("Startwriter") || !flat.contains("Newsession") {
+            misses.push(format!("Enter on writer opened no start chooser:\n{frame}"));
+        }
+        match (flat.find("new-draft"), flat.find("old-draft")) {
+            (Some(new), Some(old)) if new < old => {}
+            _ => misses.push(format!(
+                "saved sessions are not listed newest first:\n{frame}"
+            )),
+        }
+        let notes = ["3d·3messages", "20d·1message"]; // debris-exempt: the dot is the note's separator
+        if !notes.iter().all(|note| flat.contains(note)) {
+            misses.push(format!("session ages/message counts are off:\n{frame}"));
+        }
+
+        key(&mut pty, ESC);
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            !squeezed(f).contains("Resumeasavedsession")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if flat.contains("Resumeasavedsession") || !flat.contains("\u{250c}Agents") {
+            misses.push(format!(
+                "Esc in the chooser did not return to the list:\n{frame}"
+            ));
+        }
+
+        // alpha (no variables, no sessions): Enter starts it directly.
+        walk_to(&mut pty, &grid, "q7a");
+        key(&mut pty, b"\r");
+        pty.read_for(Duration::from_millis(1500));
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            !squeezed(f).contains("\u{250c}Agents")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if flat.contains("\u{250c}Agents") || flat.contains("Startalpha") {
+            misses.push(format!("Enter on alpha did not close the pop-up:\n{frame}"));
+        }
+        if !grid
+            .iter()
+            .any(|r| r.starts_with("alpha . dryrun:dry-model"))
+        {
+            misses.push(format!(
+                "the status line does not show 'alpha' started:\n{frame}"
+            ));
+        }
+        quit_clearing_any_draft(&mut pty);
+        assert!(
+            misses.is_empty(),
+            "{} agents pop-up expectation(s) missed:\n\n{}",
+            misses.len(),
+            misses.join("\n\n")
+        );
+    }
 
     /// `before`, a bare `.agent` (opens the Agents pop-up, which Esc
     /// closes, and engages nothing), `after`. The picker offers BOTH
