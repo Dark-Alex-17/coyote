@@ -303,10 +303,16 @@ fn a_daemon_stopped_cleanly_lets_the_next_daemon_serve_from_the_same_cache_dir()
     assert!(runs_dir.join("pueue.yml").is_file());
     thread::sleep(Duration::from_millis(300));
     assert!(second.is_running(), "its log:\n{}", second.log());
-    assert!(second.terminate().success());
-    assert!(!runs_dir.join("daemon.pid").exists());
     #[cfg(unix)]
-    assert!(!common::runs::saved_socket_path(&runs_dir).unwrap().exists());
+    {
+        let status = second.terminate();
+
+        assert!(status.success(), "SIGTERM exit: {status}");
+        assert!(!runs_dir.join("daemon.pid").exists());
+        assert!(!common::runs::saved_socket_path(&runs_dir).unwrap().exists());
+    }
+    #[cfg(not(unix))]
+    second.terminate();
 }
 
 #[test]
@@ -725,21 +731,7 @@ fn a_daemon_that_exits_before_serving_is_started_again() {
             .is_ok_and(|log| log.contains("already serving"))
     });
     drop(lock);
-    let mut status = None;
-    wait_until("the listing to finish", || {
-        status = listing.0.try_wait().unwrap();
-        status.is_some()
-    });
-
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    std::io::Read::read_to_end(&mut listing.0.stdout.take().unwrap(), &mut stdout).unwrap();
-    std::io::Read::read_to_end(&mut listing.0.stderr.take().unwrap(), &mut stderr).unwrap();
-    let output = Output {
-        status: status.unwrap(),
-        stdout,
-        stderr,
-    };
+    let output = common::runs::output_within(&mut listing.0, common::runs::START_TIMEOUT);
     assert!(output.status.success(), "{}", describe(&output));
     assert_eq!(text(&output.stdout), DEFAULT_GROUP_TABLE);
     let pid = daemon_info_pid(&runs_dir).unwrap();

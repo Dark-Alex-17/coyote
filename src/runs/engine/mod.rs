@@ -501,8 +501,9 @@ async fn start_daemon(paths: &RunsPaths) -> Result<(Engine, u32)> {
 }
 
 /// Runs this binary as `coyote --runs-daemon` in its own session (Unix) or
-/// detached from the console (Windows), so it outlives the client, with its
-/// output appended to the daemon log.
+/// detached from the console (Windows), so it outlives the client. Its only
+/// stdio is the daemon log, so a caller reading the client's output is never
+/// held open by the daemon.
 fn spawn_daemon(paths: &RunsPaths) -> Result<Child> {
     let exe = std::env::current_exe().context("Failed to find the coyote binary")?;
     let log = daemon::open_daemon_log(paths)?;
@@ -534,7 +535,62 @@ fn spawn_daemon(paths: &RunsPaths) -> Result<Child> {
         use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
         command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
+    #[cfg(windows)]
+    let _std_handles = StdHandlesNotInherited::new();
     command.spawn().context("Failed to start the runs daemon")
+}
+
+/// Clears the inherit flag on this process's std handles until dropped.
+/// `Command` creates every child with handle inheritance on, so without this
+/// the daemon would hold the client's stdout and stderr open for its whole
+/// life. Best effort: a console handle may refuse the change, and the daemon
+/// starts regardless.
+#[cfg(windows)]
+struct StdHandlesNotInherited(Vec<windows_sys::Win32::Foundation::HANDLE>);
+
+#[cfg(windows)]
+impl StdHandlesNotInherited {
+    fn new() -> Self {
+        use windows_sys::Win32::Foundation::{
+            GetHandleInformation, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+        };
+        use windows_sys::Win32::System::Console::{
+            GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut cleared = Vec::new();
+        for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+            // SAFETY: GetStdHandle takes no pointers and only reads process state.
+            let handle = unsafe { GetStdHandle(id) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                continue;
+            }
+            let mut flags = 0;
+            // SAFETY: `handle` is one of this process's open std handles and
+            // `flags` outlives the call.
+            if unsafe { GetHandleInformation(handle, &mut flags) } == 0
+                || flags & HANDLE_FLAG_INHERIT == 0
+            {
+                continue;
+            }
+            // SAFETY: `handle` is one of this process's open std handles.
+            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } != 0 {
+                cleared.push(handle);
+            }
+        }
+        Self(cleared)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for StdHandlesNotInherited {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        for &handle in &self.0 {
+            // SAFETY: `handle` is a std handle of this process that `new`
+            // found open, and nothing in this process closes its std handles.
+            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) };
+        }
+    }
 }
 
 /// Waits until the daemon has exited, which is when the OS has released

@@ -4,6 +4,7 @@
 
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Arc;
@@ -15,6 +16,10 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal,
 
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longer than the client's own minute-long wait for the autostart lock, so
+/// a client that gives up reports why before the harness kills it.
+pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(90);
+const PIPE_CLOSE_GRACE: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(20);
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -165,6 +170,49 @@ pub fn stop_pid(pid: u32) {
     }
 }
 
+/// Waits up to `timeout` for `child`, spawned with piped stdout and stderr,
+/// and collects its output. The pipes are drained on their own threads, so a
+/// process that inherited them and outlives the child fails the test instead
+/// of hanging it.
+pub fn output_within(child: &mut Child, timeout: Duration) -> Output {
+    let stdout = drain(child.stdout.take().expect("stdout is piped"));
+    let stderr = drain(child.stderr.take().expect("stderr is piped"));
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("the coyote client did not exit within {timeout:?}");
+        }
+        thread::sleep(POLL);
+    };
+    let deadline = Instant::now() + PIPE_CLOSE_GRACE;
+    while !(stdout.is_finished() && stderr.is_finished()) {
+        assert!(
+            Instant::now() < deadline,
+            "the coyote client exited with {status}, but its stdout or stderr was still open \
+             {PIPE_CLOSE_GRACE:?} later: a process it started, such as a runs daemon, holds it"
+        );
+        thread::sleep(POLL);
+    }
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
+}
+
+fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes).unwrap();
+        bytes
+    })
+}
+
 /// A sandbox whose `coyote` invocations may start a runs daemon on their
 /// own. Dropping it stops every daemon `daemon.json` or `daemon.pid` names,
 /// plus any pid passed to `watch`, removes a socket a killed daemon left
@@ -192,16 +240,20 @@ impl AutostartSandbox {
     }
 
     pub fn run(&self, args: &[&str]) -> Output {
-        self.sandbox
+        let mut child = self
+            .sandbox
             .command()
             .args(args)
             .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        output_within(&mut child, CLIENT_TIMEOUT)
     }
 
     pub fn run_concurrently(&self, count: usize, args: &[&str]) -> Vec<Output> {
-        let children: Vec<Child> = (0..count)
+        let mut children: Vec<Child> = (0..count)
             .map(|_| {
                 self.sandbox
                     .command()
@@ -214,8 +266,8 @@ impl AutostartSandbox {
             })
             .collect();
         children
-            .into_iter()
-            .map(|child| child.wait_with_output().unwrap())
+            .iter_mut()
+            .map(|child| output_within(child, CLIENT_TIMEOUT))
             .collect()
     }
 }
@@ -345,7 +397,8 @@ impl TestRunsDaemon {
 
     /// Sends SIGTERM (Unix) or terminates the process (elsewhere) and waits
     /// for it to exit. Panics, after killing it, if it outlives
-    /// `STOP_TIMEOUT`.
+    /// `STOP_TIMEOUT`. Off Unix the stop is a hard kill, so the exit status
+    /// says nothing about how the daemon shuts down.
     pub fn terminate(&mut self) -> ExitStatus {
         self.request_stop();
         match self.wait_for_exit(STOP_TIMEOUT) {
