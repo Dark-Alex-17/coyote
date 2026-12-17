@@ -1227,8 +1227,7 @@ mod rewind_macros_and_queue_drain {
             pty.wait_for("no session", PTY_DEADLINE).unwrap();
             pty.resize(60, 100).unwrap();
             pty.read_for(Duration::from_millis(400));
-            pty.send(b".session\r").unwrap();
-            pty.wait_for("temp", PTY_DEADLINE).unwrap();
+            start_temporary_session(&mut pty, ".session");
             pty.read_for(Duration::from_millis(500));
 
             let at = pty.raw().len();
@@ -2583,9 +2582,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (rows, cols) = pty.size().unwrap();
 
         // A session left behind: the view starts afresh below its divider.
-        let at = pty.raw().len();
-        pty.send(b"/session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the first session");
+        start_temporary_session(&mut pty, "/session");
         let at = pty.raw().len();
         pty.send(b"before-s4u\r").unwrap();
         wait_for_squeezed_after(&mut pty, "before-reply-s4u", at, "the first reply");
@@ -2593,9 +2590,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let at = pty.raw().len();
         pty.send(b"/exit session\r").unwrap();
         wait_for_squeezed_after(&mut pty, "left session temp", at, "the leave divider");
-        let at = pty.raw().len();
-        pty.send(b"/session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the second session");
+        start_temporary_session(&mut pty, "/session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-s4u\r").unwrap();
@@ -2698,9 +2693,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(40, 100).unwrap();
         pty.read_for(Duration::from_millis(400));
-        let at = pty.raw().len();
-        pty.send(b".session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the session");
+        start_temporary_session(&mut pty, ".session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-u6n\r").unwrap();

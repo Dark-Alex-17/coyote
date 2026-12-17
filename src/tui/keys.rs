@@ -1070,6 +1070,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(SessionsPopup, "n", "Start a new named session"),
         row(SessionsPopup, "x", "Exit the session"),
         row(SessionsPopup, "D", "Delete the session"),
+        row(SessionsPopup, "s", "Sort by name or by last change"),
         row(
             AgentsPopup,
             "Enter",
@@ -4928,6 +4929,7 @@ mod tests {
             (H::SessionsPopup, "n", vec![acts('n')]),
             (H::SessionsPopup, "x", vec![acts('x')]),
             (H::SessionsPopup, "D", vec![acts('D')]),
+            (H::SessionsPopup, "s", vec![acts('s')]),
             (
                 H::AgentsPopup,
                 "Enter",
