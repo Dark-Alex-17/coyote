@@ -365,3 +365,168 @@ fn stress_probe_b() {
 fn stress_probe_c() {
     repeat_git_bash_confirms();
 }
+
+#[repr(C)]
+#[derive(Default, Debug)]
+struct PipeLocalInfo {
+    kind: u32,
+    configuration: u32,
+    max_instances: u32,
+    current_instances: u32,
+    inbound_quota: u32,
+    read_data_available: u32,
+    outbound_quota: u32,
+    write_quota_available: u32,
+    state: u32,
+    end: u32,
+}
+
+#[repr(C)]
+struct IoStatus {
+    status: usize,
+    information: usize,
+}
+
+#[link(name = "ntdll")]
+unsafe extern "system" {
+    fn NtQueryInformationFile(
+        handle: *mut std::ffi::c_void,
+        io: *mut IoStatus,
+        info: *mut std::ffi::c_void,
+        len: u32,
+        class: u32,
+    ) -> i32;
+}
+
+fn pipe_info(pipe: &std::os::windows::io::OwnedHandle) -> String {
+    use std::os::windows::io::AsRawHandle;
+    let mut info = PipeLocalInfo::default();
+    let mut io = IoStatus {
+        status: 0,
+        information: 0,
+    };
+    // SAFETY: valid handle and out buffers of the declared size.
+    let status = unsafe {
+        NtQueryInformationFile(
+            pipe.as_raw_handle(),
+            &mut io,
+            (&mut info as *mut PipeLocalInfo).cast(),
+            size_of::<PipeLocalInfo>() as u32,
+            24,
+        )
+    };
+    format!(
+        "status {status:#x} unread {} state {} {info:?}",
+        info.outbound_quota.wrapping_sub(info.write_quota_available),
+        info.state
+    )
+}
+
+fn flush(pipe: &std::os::windows::io::OwnedHandle) -> String {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: live server handle.
+    let ok =
+        unsafe { windows_sys::Win32::Storage::FileSystem::FlushFileBuffers(pipe.as_raw_handle()) };
+    if ok == 0 {
+        format!("flush err {}", io::Error::last_os_error())
+    } else {
+        "flush ok".into()
+    }
+}
+
+fn write_only(pipe: &std::os::windows::io::OwnedHandle, line: &[u8]) -> String {
+    use std::os::windows::io::AsRawHandle;
+    let mut written = 0u32;
+    // SAFETY: valid buffer and handle.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::WriteFile(
+            pipe.as_raw_handle(),
+            line.as_ptr(),
+            line.len() as u32,
+            &mut written,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        format!("write err {}", io::Error::last_os_error())
+    } else {
+        format!("write ok {written}")
+    }
+}
+
+#[test]
+fn flush_semantics_probe() {
+    let descriptor = win::OwnerOnlyDescriptor::new().unwrap();
+    let mut report = Vec::new();
+    for scenario in [
+        "close_then_write",
+        "write_close_flush",
+        "write_flush_close_during",
+        "read_all_then_close",
+        "read_half_then_close",
+    ] {
+        let path = format!(
+            r"\\.\pipe\coyote-flush-probe-{}",
+            uuid::Uuid::new_v4().simple()
+        );
+        let name = win::wide(&path);
+        let pipe = win::create_instance(&name, true, &descriptor).unwrap();
+        let mut client = File::open(&path).unwrap();
+        let arrival = match win::connect(&pipe) {
+            Ok(win::Arrival::Present) => "present",
+            Ok(win::Arrival::Gone) => "gone",
+            Err(_) => "err",
+        };
+        let line = b"{\"id\":\"x\",\"answer\":true}\n";
+        let mut steps = vec![format!("{scenario}: {arrival}")];
+        match scenario {
+            "close_then_write" => {
+                drop(client);
+                steps.push(write_only(&pipe, line));
+                steps.push(pipe_info(&pipe));
+                steps.push(flush(&pipe));
+            }
+            "write_close_flush" => {
+                steps.push(write_only(&pipe, line));
+                steps.push(format!("after write: {}", pipe_info(&pipe)));
+                drop(client);
+                steps.push(format!("after close: {}", pipe_info(&pipe)));
+                steps.push(flush(&pipe));
+                steps.push(format!("after flush: {}", pipe_info(&pipe)));
+            }
+            "write_flush_close_during" => {
+                steps.push(write_only(&pipe, line));
+                let closer = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(200));
+                    drop(client);
+                });
+                steps.push(flush(&pipe));
+                steps.push(format!("after flush: {}", pipe_info(&pipe)));
+                closer.join().unwrap();
+            }
+            "read_all_then_close" => {
+                steps.push(write_only(&pipe, line));
+                let reader = thread::spawn(move || {
+                    let got = read_line_bytewise(&mut client);
+                    drop(client);
+                    got
+                });
+                steps.push(flush(&pipe));
+                steps.push(format!("read {:?}", reader.join().unwrap()));
+                thread::sleep(Duration::from_millis(100));
+                steps.push(format!("after close: {}", pipe_info(&pipe)));
+            }
+            _ => {
+                steps.push(write_only(&pipe, line));
+                let mut half = [0u8; 5];
+                client.read_exact(&mut half).unwrap();
+                steps.push(format!("after partial read: {}", pipe_info(&pipe)));
+                drop(client);
+                steps.push(format!("after close: {}", pipe_info(&pipe)));
+                steps.push(flush(&pipe));
+            }
+        }
+        report.push(steps.join("\n  "));
+    }
+    panic!("FLUSH PROBE REPORT\n{}", report.join("\n"));
+}
