@@ -16105,12 +16105,12 @@ mod tests {
         beside.stop().await;
     }
 
-    /// A leave beside an rnsd that never answers still hands a farewell its link carried
-    /// and the peer never answered to the propagation node, within the farewell's budget:
-    /// no path table is read between the link and the post.
+    /// A farewell whose link carried it and drew no answer is handed to the propagation
+    /// node within the farewell's budget, even when rnsd stops answering once the leave
+    /// has read its path table: nothing reads the table between the link and the post.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_farewell_beside_an_rnsd_that_never_answers_is_held_when_its_link_goes_unanswered() {
+    async fn a_farewell_is_held_when_its_link_goes_unanswered_and_rnsd_stops_answering() {
         use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
         use crate::mesh::propagation::pn_announce_app_data;
         use crate::mesh::propagation::test_support::FakeNode as PostingNode;
@@ -16123,7 +16123,12 @@ mod tests {
         relay.dial(posting.port).await;
         let to = stub.destination_hex();
         let trusted = TrustList::default().destination(&to, &stub.identity_hex());
-        let rnsd = FakeRnsd::hanging().await;
+        let hang = Arc::new(AtomicBool::new(false));
+        let rnsd = FakeRnsd::holding_until(
+            vec![AddressHash::new_from_hex_string(&to).unwrap()],
+            hang.clone(),
+        )
+        .await;
         let rnsd_dir = TempDir::new("node-farewell-held-hung-rnsd");
         let node = TestNode::new("node-farewell-held-hung")
             .rnsd_port(relay.port)
@@ -16151,7 +16156,10 @@ mod tests {
         stub.stop_answering();
 
         let started = Instant::now();
-        let outcome = node.runtime.send_farewell().await;
+        let (outcome, ()) = tokio::join!(node.runtime.send_farewell(), async {
+            wait_until("the link to carry the farewell", || !stub.seen().is_empty()).await;
+            hang.store(true, Ordering::Relaxed);
+        });
         let took = started.elapsed();
         assert_eq!(
             outcome,

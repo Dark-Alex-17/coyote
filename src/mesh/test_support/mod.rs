@@ -2180,6 +2180,41 @@ fn rpc_verb(request: &Value) -> (String, String) {
     panic!("no verb in {request:?}");
 }
 
+/// What `FakeRnsd::holding` answers `verb` with: a live one-hop row to each of `held`
+/// over an interface its stats do not list.
+#[cfg(unix)]
+fn holding_reply(held: &[AddressHash], (verb, what): &(String, String)) -> Value {
+    match (verb.as_str(), what.as_str()) {
+        ("get", "path_table") => {
+            let learned = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64();
+            Value::Array(
+                held.iter()
+                    .map(|hash| {
+                        map(vec![
+                            ("hash", Value::Binary(hash.as_slice().to_vec())),
+                            ("timestamp", Value::F64(learned)),
+                            ("via", Value::Binary(vec![0x11; 16])),
+                            ("hops", Value::from(1)),
+                            ("expires", Value::F64(learned + 604_800.0)),
+                            (
+                                "interface",
+                                Value::from("TCPInterface[Relay/127.0.0.1:4242]"),
+                            ),
+                        ])
+                    })
+                    .collect(),
+            )
+        }
+        ("get", "interface_stats") => map(vec![("interfaces", Value::Array(Vec::new()))]),
+        ("drop", "path") => Value::from(true),
+        ("get", "first_hop_timeout") => Value::F64(6.05),
+        _ => Value::Nil,
+    }
+}
+
 /// A stand-in for rnsd's RPC listener: the CPython stdlib handshake, then one request
 /// per connection answered with `reply`, the verbs kept in order.
 #[cfg(unix)]
@@ -2248,34 +2283,15 @@ impl FakeRnsd {
     /// A stand-in rnsd whose path table holds a live one-hop row to each of `held` at
     /// every read, over an interface its stats do not list.
     pub(crate) async fn holding(held: Vec<AddressHash>) -> Self {
-        Self::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
-            ("get", "path_table") => {
-                let learned = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs_f64();
-                Value::Array(
-                    held.iter()
-                        .map(|hash| {
-                            map(vec![
-                                ("hash", Value::Binary(hash.as_slice().to_vec())),
-                                ("timestamp", Value::F64(learned)),
-                                ("via", Value::Binary(vec![0x11; 16])),
-                                ("hops", Value::from(1)),
-                                ("expires", Value::F64(learned + 604_800.0)),
-                                (
-                                    "interface",
-                                    Value::from("TCPInterface[Relay/127.0.0.1:4242]"),
-                                ),
-                            ])
-                        })
-                        .collect(),
-                )
-            }
-            ("get", "interface_stats") => map(vec![("interfaces", Value::Array(Vec::new()))]),
-            ("drop", "path") => Value::from(true),
-            ("get", "first_hop_timeout") => Value::F64(6.05),
-            _ => Value::Nil,
+        Self::start(move |verb| holding_reply(&held, verb)).await
+    }
+
+    /// `holding` until `hang` is set; from then on every read of its path table is
+    /// taken and never answered.
+    pub(crate) async fn holding_until(held: Vec<AddressHash>, hang: Arc<AtomicBool>) -> Self {
+        Self::serve(move |verb| {
+            let read = verb.0 == "get" && verb.1 == "path_table";
+            (!read || !hang.load(Ordering::Relaxed)).then(|| holding_reply(&held, verb))
         })
         .await
     }
