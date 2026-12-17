@@ -989,6 +989,11 @@ fn open_with_stay_action(app: &mut App, id: PopupId) {
                 "execute_command",
             ))),
         },
+        PopupId::Skills => UiMsg::PopupLoaded {
+            id,
+            generation: 1,
+            result: Ok(PopupData::Skills(skills::Data::with_skill("alpha"))),
+        },
         _ => run_request(app, requests.remove(0)),
     };
     app.handle_msg(msg);
@@ -1009,19 +1014,21 @@ fn assert_stay_shown(app: &mut App, label: &str, reason: Option<&str>) {
     }
 }
 
-const STAY_LABELS: [(PopupId, &str); 3] = [
+const STAY_LABELS: [(PopupId, &str); 4] = [
     (PopupId::Mcp, "enable"),
     (PopupId::Tools, "toggle"),
     (PopupId::Vault, "add a secret"),
+    (PopupId::Skills, "load"),
 ];
 
 /// What a reply running does to each Stay action: one that needs the
 /// context waits for it, and the vault's writes, which run without it,
 /// stay enabled.
-const DURING_A_TURN: [(PopupId, &str, Option<&str>); 3] = [
+const DURING_A_TURN: [(PopupId, &str, Option<&str>); 4] = [
     (PopupId::Mcp, "enable", Some(WAIT_FOR_REPLY)),
     (PopupId::Tools, "toggle", Some(WAIT_FOR_REPLY)),
     (PopupId::Vault, "add a secret", None),
+    (PopupId::Skills, "load", Some(WAIT_FOR_REPLY)),
 ];
 
 /// A pop-up open when a reply starts shows its Stay actions that need the

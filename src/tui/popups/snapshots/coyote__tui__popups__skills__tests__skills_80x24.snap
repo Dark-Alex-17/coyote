@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/skills.rs
+expression: narrow
+---
+"                                                                                "
+" ┌ Skills ────────────────────────────────────────────────── /skill · Alt+O k ┐ "
+" │     Skill            From      Description                                 │ "
+" │ ── Loaded ──────────────────────────────────────────────────────────────── │ "
+" │ ▸ ● rust-testing     workspace Write and run Rust tests the project's wa…  │ "
+" │   ● code-review      global    Review a diff against a checklist of comm…  │ "
+" │ ── Installed ───────────────────────────────────────────────────────────── │ "
+" │   ○ git-workflow     global    Branches, commits and PRs                   │ "
+" │   ⊘ release-notes    global    not enabled in this context                 │ "
+" │   ○ writing-docs     global    Write and edit user docs                    │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │ 5 installed · 2 loaded                                                     │ "
+" └ ↑↓ move  / filter  Enter open  Space load/unload  ? keys  Esc close ───────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

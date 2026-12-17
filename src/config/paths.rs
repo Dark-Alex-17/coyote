@@ -1179,6 +1179,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn list_skills_skips_invalid_directory_names() {
         let unique = time::SystemTime::now()
             .duration_since(time::UNIX_EPOCH)
