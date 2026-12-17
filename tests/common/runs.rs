@@ -175,6 +175,12 @@ pub fn stop_pid(pid: u32) {
 /// process that inherited them and outlives the child fails the test instead
 /// of hanging it.
 pub fn output_within(child: &mut Child, timeout: Duration) -> Output {
+    output_within_grace(child, timeout, PIPE_CLOSE_GRACE)
+}
+
+/// `output_within`, with `grace` as how long the pipes may stay open after
+/// the child exits.
+pub fn output_within_grace(child: &mut Child, timeout: Duration, grace: Duration) -> Output {
     let stdout = drain(child.stdout.take().expect("stdout is piped"));
     let stderr = drain(child.stderr.take().expect("stderr is piped"));
     let deadline = Instant::now() + timeout;
@@ -185,24 +191,44 @@ pub fn output_within(child: &mut Child, timeout: Duration) -> Output {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("the coyote client did not exit within {timeout:?}");
+            let pipes_closed = Instant::now() + grace;
+            panic!(
+                "the coyote client did not exit within {timeout:?}\nstdout: {}\nstderr: {}",
+                captured(join_by(stdout, pipes_closed)),
+                captured(join_by(stderr, pipes_closed))
+            );
         }
         thread::sleep(POLL);
     };
-    let deadline = Instant::now() + PIPE_CLOSE_GRACE;
-    while !(stdout.is_finished() && stderr.is_finished()) {
-        assert!(
-            Instant::now() < deadline,
+    let pipes_closed = Instant::now() + grace;
+    match (join_by(stdout, pipes_closed), join_by(stderr, pipes_closed)) {
+        (Some(stdout), Some(stderr)) => Output {
+            status,
+            stdout,
+            stderr,
+        },
+        _ => panic!(
             "the coyote client exited with {status}, but its stdout or stderr was still open \
-             {PIPE_CLOSE_GRACE:?} later: a process it started, such as a runs daemon, holds it"
-        );
+             {grace:?} later: a process it started, such as a runs daemon, holds it"
+        ),
+    }
+}
+
+fn join_by(reader: thread::JoinHandle<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
+    while !reader.is_finished() {
+        if Instant::now() >= deadline {
+            return None;
+        }
         thread::sleep(POLL);
     }
-    Output {
-        status,
-        stdout: stdout.join().unwrap(),
-        stderr: stderr.join().unwrap(),
-    }
+    Some(reader.join().unwrap())
+}
+
+fn captured(bytes: Option<Vec<u8>>) -> String {
+    bytes.map_or_else(
+        || "<still open>".to_owned(),
+        |bytes| String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 fn drain(mut pipe: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {

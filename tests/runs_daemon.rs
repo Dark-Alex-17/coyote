@@ -745,6 +745,74 @@ fn a_daemon_that_exits_before_serving_is_started_again() {
     assert!(pid_alive(pid));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_client_that_never_exits_is_killed_and_its_output_reported() {
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "echo partial; exec sleep 30"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let message = panic_text(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+        || {
+            common::runs::output_within_grace(
+                &mut child,
+                Duration::from_secs(1),
+                Duration::from_secs(5),
+            );
+        },
+    )));
+    assert!(message.contains("did not exit within 1s"), "{message}");
+    assert!(message.contains("stdout: partial\n"), "{message}");
+    assert!(
+        child.try_wait().unwrap().is_some(),
+        "the client was not reaped"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_client_whose_descendant_holds_its_pipes_fails_instead_of_hanging() {
+    let sandbox = RunsSandbox::new("cache");
+    let pid_file = sandbox.config_dir().join("sleeper.pid");
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", "sleep 30 & echo $! > \"$1\"", "sh"])
+        .arg(&pid_file)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        common::runs::output_within_grace(
+            &mut child,
+            common::runs::START_TIMEOUT,
+            Duration::from_millis(200),
+        );
+    }));
+    let sleeper = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    common::runs::stop_pid(sleeper);
+    let message = panic_text(outcome);
+    assert!(
+        message.contains("stdout or stderr was still open 200ms later"),
+        "{message}"
+    );
+}
+
+#[cfg(unix)]
+fn panic_text(outcome: std::thread::Result<()>) -> String {
+    let payload = outcome.expect_err("the bounded read did not fail");
+    *payload.downcast::<String>().unwrap()
+}
+
 #[cfg(windows)]
 #[test]
 fn a_saved_port_taken_while_the_daemon_was_down_is_replaced() {
