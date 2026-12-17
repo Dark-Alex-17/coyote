@@ -447,6 +447,48 @@ impl McpServerHooks {
     }
 }
 
+/// The `session.deleted` hooks of a context, for a delete that runs after
+/// the context is out of reach.
+#[derive(Debug, Clone)]
+pub struct SessionDeletedHooks {
+    resolved: Vec<ResolvedHook>,
+    role_extras: Vec<(&'static str, String)>,
+    session_name: Option<String>,
+    agent_name: Option<String>,
+    origin: Origin,
+}
+
+impl SessionDeletedHooks {
+    pub fn resolve(ctx: &RequestContext) -> Self {
+        Self {
+            resolved: ctx.resolved_hooks(HookEvent::SessionDeleted),
+            role_extras: role_extras(ctx),
+            session_name: ctx
+                .session
+                .as_ref()
+                .map(|session| session.name().to_string()),
+            agent_name: ctx.agent.as_ref().map(|agent| agent.name().to_string()),
+            origin: Origin::from(ctx),
+        }
+    }
+
+    pub fn fire(&self, session_path: &Path) {
+        let event = HookEvent::SessionDeleted;
+        let base_envs = base_envs_parts(
+            event,
+            self.session_name.as_deref(),
+            self.agent_name.as_deref(),
+        );
+        let mut extras = self.role_extras.clone();
+        extras.push(("COYOTE_SESSION_PATH", session_path.display().to_string()));
+        publish_hook_event(event, &base_envs, &extras, None, self.origin.clone());
+        if self.resolved.is_empty() {
+            return;
+        }
+        fire_resolved(event, self.resolved.clone(), base_envs, &extras, None);
+    }
+}
+
 impl RequestContext {
     /// Hooks that apply to this context for `event`, in firing order: global
     /// (whitelisted through `global_hooks` when an agent is active), then

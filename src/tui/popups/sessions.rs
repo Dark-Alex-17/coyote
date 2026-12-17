@@ -11,8 +11,8 @@ use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_pa
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::run::{PopupJob, detached_blocked, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
-use crate::config::child_sessions::unlink_parent_yaml;
 use crate::config::{RequestContext, SessionScope, live_prefix};
+use crate::hooks::SessionDeletedHooks;
 use crate::mesh::{age_text, span_text};
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -77,6 +77,9 @@ pub(crate) struct Data {
     current: Option<Current>,
     /// What the ages are measured from.
     now: SystemTime,
+    /// Resolved with the list, since `PopupCx` carries no role or agent
+    /// and a reload follows every run.
+    deleted_hooks: Box<SessionDeletedHooks>,
 }
 
 #[derive(Debug, Clone)]
@@ -143,6 +146,7 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
         entries,
         current,
         now: SystemTime::now(),
+        deleted_hooks: Box::new(SessionDeletedHooks::resolve(ctx)),
     })
 }
 
@@ -253,20 +257,15 @@ fn entry_row(entry: &Entry, now: SystemTime) -> ListItem {
     })
 }
 
-/// Removes the file and the child sessions only it kept, as `.delete
-/// session` does. The `session.deleted` hook needs the context, which a
-/// detached job does not have, so it does not fire.
-fn delete_job(entry: Entry) -> PopupJob {
+fn delete_job(entry: Entry, hooks: SessionDeletedHooks) -> PopupJob {
     PopupJob::Detached(Box::new(move |_, _| {
-        unlink_parent_yaml(&entry.path)?;
+        let deleted =
+            RequestContext::delete_session_file(&entry.path, &entry.name, entry.scope, &hooks)?;
         let of_agent = entry
             .agent
             .map(|agent| format!(" of agent '{agent}'"))
             .unwrap_or_default();
-        Ok(format!(
-            "Deleted {} session '{}'{of_agent}.",
-            entry.scope, entry.name
-        ))
+        Ok(format!("{deleted}{of_agent}."))
     }))
 }
 
@@ -609,7 +608,13 @@ impl State {
                     });
                     return PopupOutcome::None;
                 }
-                None => PopupOutcome::Run(delete_job((**entry).clone())),
+                None => match &self.data {
+                    Some(data) => PopupOutcome::Run(delete_job(
+                        (**entry).clone(),
+                        (*data.deleted_hooks).clone(),
+                    )),
+                    None => PopupOutcome::None,
+                },
             },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
@@ -758,8 +763,11 @@ fn draw_form(form: &FormState, upper: Rect, buf: &mut Buffer, theme: &Theme) {
     let block = Block::bordered()
         .title(Span::styled(" New session ", theme.heading))
         .title(
-            Line::styled(format!(" {} ", command(&format!("{TEMP_COMMAND} <name>"))), theme.faded)
-                .right_aligned(),
+            Line::styled(
+                format!(" {} ", command(&format!("{TEMP_COMMAND} <name>"))),
+                theme.faded,
+            )
+            .right_aligned(),
         )
         .title_bottom(hint_line(FORM_HINTS, width, theme));
     let band = Rect {
@@ -778,7 +786,8 @@ fn draw_form(form: &FormState, upper: Rect, buf: &mut Buffer, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppState;
+    use crate::config::{AppConfig, AppState, Role, WorkingMode};
+    use crate::hooks::{HookDef, HookEvent, HooksMap, test_sink};
     use crate::prompt::ScriptedPrompter;
     use crate::testing::TestConfigDirGuard;
     use crate::tui::popups::Popup;
@@ -788,6 +797,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use serial_test::serial;
     use std::fs;
+    use std::sync::Arc;
     use std::time::UNIX_EPOCH;
 
     /// Rows under the pop-up's area: the hint row, the composer and the
@@ -798,6 +808,17 @@ mod tests {
 
     fn now() -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    }
+
+    fn context(hooks: HooksMap) -> RequestContext {
+        let app = AppState {
+            config: Arc::new(AppConfig {
+                hooks,
+                ..AppConfig::default()
+            }),
+            ..AppState::test_default()
+        };
+        RequestContext::new(Arc::new(app), WorkingMode::Repl)
     }
 
     fn entry(name: &str, scope: SessionScope, agent: Option<&str>, age: Duration) -> Entry {
@@ -831,6 +852,7 @@ mod tests {
             ],
             current: None,
             now: now(),
+            deleted_hooks: Box::new(SessionDeletedHooks::resolve(&context(HooksMap::default()))),
         }
     }
 
@@ -1060,7 +1082,10 @@ mod tests {
         drop(detached(press(&mut state, PopupKey::Enter)));
 
         let mut inside = state_with(inside_data());
-        assert_eq!(leave(press(&mut inside, PopupKey::Act('x'))), ".exit session");
+        assert_eq!(
+            leave(press(&mut inside, PopupKey::Act('x'))),
+            ".exit session"
+        );
     }
 
     #[test]
@@ -1220,5 +1245,54 @@ mod tests {
         assert!(refusing.requests().is_empty());
         assert!(!gone.exists());
         assert!(kept.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    #[serial]
+    fn delete_fires_session_deleted_with_the_yaml_path() {
+        let guard = TestConfigDirGuard::new("sessions-popup-delete-hook");
+        let _sink = test_sink::install();
+        let marker = "sessions-popup-deleted-v4n";
+        let path = guard.path.join("sessions").join("doomed.yaml");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "messages: []\n").unwrap();
+        let mut hooks = HooksMap::default();
+        hooks.insert(
+            "session.deleted".to_string(),
+            vec![HookDef {
+                name: marker.to_string(),
+                command: "true".to_string(),
+            }],
+        );
+        let mut ctx = context(hooks);
+        ctx.role = Some(Role::new("deleting-role", "Prompt"));
+        let mut data = data();
+        data.entries = vec![Entry {
+            path: path.clone(),
+            ..entry("doomed", SessionScope::Global, None, HOUR)
+        }];
+        data.deleted_hooks = Box::new(SessionDeletedHooks::resolve(&ctx));
+        let mut state = state_with(data);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('D'));
+        press(&mut state, PopupKey::Down);
+        let job = detached(press(&mut state, PopupKey::Enter));
+
+        job(&AppState::test_default(), &ScriptedPrompter::refusing()).unwrap();
+
+        let captures: Vec<_> = test_sink::snapshot()
+            .into_iter()
+            .filter(|capture| capture.hook_name == marker)
+            .collect();
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        assert_eq!(captures[0].event, HookEvent::SessionDeleted);
+        assert_eq!(
+            captures[0].envs["COYOTE_SESSION_PATH"],
+            path.display().to_string()
+        );
+        assert_eq!(
+            captures[0].envs.get("COYOTE_ROLE").map(String::as_str),
+            Some("deleting-role")
+        );
     }
 }

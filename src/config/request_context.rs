@@ -104,7 +104,7 @@ use crate::hooks::{self, HookEvent};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use colored::Colorize;
 use gman::providers::SupportedProvider;
-use hooks::{McpServerHooks, RagSyncHooks};
+use hooks::{McpServerHooks, RagSyncHooks, SessionDeletedHooks};
 use indexmap::IndexMap;
 use indoc::formatdoc;
 use log::warn;
@@ -6969,22 +6969,34 @@ impl RequestContext {
     }
 
     fn delete_session_at(&self, name: &str, scope: SessionScope) -> Result<()> {
-        let path = self.session_file_for(name, scope);
-        let shown = sanitize_display_text(name);
         if self.is_attached_session(name, scope) {
             bail!("{}", self.session_in_use_message(name, scope));
         }
-        child_sessions::unlink_parent_yaml(&path).with_context(|| {
+        let path = self.session_file_for(name, scope);
+        let deleted =
+            Self::delete_session_file(&path, name, scope, &SessionDeletedHooks::resolve(self))?;
+        println!("{deleted}");
+        Ok(())
+    }
+
+    /// Removes a session file and the child sessions only it kept, fires
+    /// `session.deleted`, and returns the line that reports it. Takes no
+    /// context so a pop-up job can run it while a turn holds the context.
+    pub(crate) fn delete_session_file(
+        path: &Path,
+        name: &str,
+        scope: SessionScope,
+        hooks: &SessionDeletedHooks,
+    ) -> Result<String> {
+        let shown = sanitize_display_text(name);
+        child_sessions::unlink_parent_yaml(path).with_context(|| {
             format!(
                 "Failed to delete {scope} session '{shown}' at '{}'",
                 path.display()
             )
         })?;
-        let mut extras = hooks::role_extras(self);
-        extras.push(("COYOTE_SESSION_PATH", path.display().to_string()));
-        hooks::fire(HookEvent::SessionDeleted, self, &extras, None);
-        println!("Deleted {scope} session '{shown}'");
-        Ok(())
+        hooks.fire(path);
+        Ok(format!("Deleted {scope} session '{shown}'"))
     }
 
     pub fn rag_sources(&self) -> Result<String> {
@@ -27682,14 +27694,15 @@ mod tests {
         let heads = [
             "\n    pub fn empty_session(",
             "\n    fn delete_agent_data_selection(",
-            "\n    fn delete_session_at(",
         ];
-        for head in heads {
+        let body_of = |head: &str| {
             let start = production.find(head).unwrap();
             let body = &production[start..];
-            let body = &body[..body.find("\n    }\n").unwrap()];
+            &body[..body.find("\n    }\n").unwrap()]
+        };
+        for head in heads {
             assert_eq!(
-                body.matches("HookEvent::SessionDeleted").count(),
+                body_of(head).matches("HookEvent::SessionDeleted").count(),
                 1,
                 "{head}"
             );
@@ -27698,6 +27711,13 @@ mod tests {
             production.matches("HookEvent::SessionDeleted").count(),
             heads.len()
         );
+        assert_eq!(
+            body_of("\n    pub(crate) fn delete_session_file(")
+                .matches("hooks.fire(")
+                .count(),
+            1
+        );
+        assert!(body_of("\n    fn delete_session_at(").contains("Self::delete_session_file("));
     }
 
     #[test]
