@@ -2188,6 +2188,13 @@ impl FakeRnsd {
     pub(crate) async fn start(
         reply: impl Fn(&(String, String)) -> Value + Send + Sync + 'static,
     ) -> Self {
+        Self::serve(move |verb| Some(reply(verb))).await
+    }
+
+    /// `start` where a `None` reply holds the connection open and never answers.
+    async fn serve(
+        reply: impl Fn(&(String, String)) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let asked = Arc::new(Mutex::new(Vec::new()));
@@ -2218,8 +2225,12 @@ impl FakeRnsd {
                     let request = rmpv::decode::read_value(&mut request.as_slice()).unwrap();
                     let verb = rpc_verb(&request);
                     log.lock().push(verb.clone());
+                    let Some(reply) = reply(&verb) else {
+                        std::future::pending::<()>().await;
+                        return;
+                    };
                     let mut packed = Vec::new();
-                    rmpv::encode::write_value(&mut packed, &reply(&verb)).unwrap();
+                    rmpv::encode::write_value(&mut packed, &reply).unwrap();
                     stream.write_all(&rpc_frame(&packed)).await.unwrap();
                     let _ = stream.shutdown().await;
                 });
@@ -2259,6 +2270,18 @@ impl FakeRnsd {
             ("drop", "path") => Value::from(true),
             ("get", "first_hop_timeout") => Value::F64(6.05),
             _ => Value::Nil,
+        })
+        .await
+    }
+
+    /// A stand-in rnsd that takes every read of its path table and never answers one.
+    pub(crate) async fn hanging() -> Self {
+        Self::serve(|(verb, what)| match (verb.as_str(), what.as_str()) {
+            ("get", "path_table") => None,
+            ("get", "interface_stats") => Some(map(vec![("interfaces", Value::Array(Vec::new()))])),
+            ("drop", "path") => Some(Value::from(true)),
+            ("get", "first_hop_timeout") => Some(Value::F64(6.05)),
+            _ => Some(Value::Nil),
         })
         .await
     }
@@ -2471,6 +2494,89 @@ impl RestartedBesideRnsd {
         assert!(slot_a.stop().await.unwrap());
         assert!(self.slot_b.stop().await.unwrap());
         self.relay.stop().await;
+    }
+}
+
+/// A node beside a stand-in rnsd that never answers a read of its path table, trusting
+/// one peer it holds its own path to: the shared instance announced the peer's
+/// destination and serves nothing behind it.
+#[cfg(unix)]
+pub(crate) struct BesideHungRnsd {
+    pub(crate) node: TestNodeHandle,
+    shared: FakeNode,
+    _rnsd: FakeRnsd,
+    _rnsd_dir: TempDir,
+}
+
+#[cfg(unix)]
+impl BesideHungRnsd {
+    pub(crate) async fn start(tag: &str) -> Self {
+        let shared = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let aspect = format!("{tag}-peer");
+        let Announced {
+            destination_hash: to,
+            identity_hash,
+            ..
+        } = announced_as(identity.clone(), &aspect);
+        let trusted = TrustList::default().destination(&to, &identity_hash);
+        let rnsd = FakeRnsd::hanging().await;
+        let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
+        let node = TestNode::new(tag)
+            .rnsd_port(shared.listener.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+
+        let app_data = AnnounceAppData {
+            version: 1,
+            display_name: None,
+        }
+        .encode()
+        .unwrap();
+        let peer = shared
+            .listener
+            .transport
+            .add_destination(identity, session_destination_name(&aspect))
+            .await;
+        let peers = node.runtime.peers();
+        let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
+        while peers.get(&to).is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for the node to file the peer"
+            );
+            let packet = peer.lock().await.announce(OsRng, Some(&app_data)).unwrap();
+            shared.listener.transport.send_packet(packet).await;
+            let next_announce = tokio::time::Instant::now() + PeerStub::REANNOUNCE;
+            while peers.get(&to).is_none() && tokio::time::Instant::now() < next_announce {
+                sleep(POLL).await;
+            }
+        }
+        let transport = node.runtime.transport_handle().await.unwrap();
+        assert!(
+            transport
+                .has_path(&AddressHash::new_from_hex_string(&to).unwrap())
+                .await,
+            "the node holds its own path to the peer"
+        );
+        Self {
+            node,
+            shared,
+            _rnsd: rnsd,
+            _rnsd_dir: rnsd_dir,
+        }
+    }
+
+    pub(crate) async fn stop(self) {
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(self.node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        self.shared.stop().await;
     }
 }
 

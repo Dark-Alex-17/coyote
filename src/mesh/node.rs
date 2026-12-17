@@ -16101,6 +16101,61 @@ mod tests {
         restarted.stop().await;
     }
 
+    /// A leave beside an rnsd that never answers a read of its path table waits no
+    /// longer than the farewell's budget: the read and the fan-out share it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_beside_an_rnsd_that_never_answers_keeps_to_its_budget() {
+        use crate::mesh::message::FAREWELL_BUDGET;
+        use crate::mesh::test_support::BesideHungRnsd;
+
+        let beside = BesideHungRnsd::start("node-farewell-hung-rnsd").await;
+        let started = Instant::now();
+        let outcome = beside.node.runtime.send_farewell().await;
+        let took = started.elapsed();
+        assert_eq!(outcome.audience, 1, "{outcome:?}");
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        beside.stop().await;
+    }
+
+    /// With no trusted peer, neither a leave nor a bulletin reads rnsd's path table.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_or_a_bulletin_with_no_trusted_peer_reads_no_path_table() {
+        use crate::mesh::message::FarewellOutcome;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let (addr, relay_handle, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("node-no-trusted-rnsd");
+        let node = TestNode::new("node-no-trusted")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+        let reads = rnsd.path_table_reads();
+
+        assert_eq!(
+            node.runtime.send_farewell().await,
+            FarewellOutcome::default()
+        );
+        let bulletin = OutboundPeer::new(PeerKind::Bulletin, "anyone?", None, None, None).unwrap();
+        let outcome = node.runtime.broadcast(&bulletin).await.unwrap();
+        assert!(outcome.recipients.is_empty(), "{outcome:?}");
+        assert_eq!(rnsd.path_table_reads() - reads, 0, "{:?}", rnsd.asked());
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
     /// First contact with a destination this node has not heard: B, restarted with no
     /// peer table, learns A only by asking for it.
     #[cfg(unix)]
