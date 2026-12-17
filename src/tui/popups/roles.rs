@@ -139,8 +139,7 @@ pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Re
 }
 
 /// Why `.role` is refused under `flags`, if it is, and whether `.exit
-/// session` is offered. The yes or no comes from the command table; a
-/// session is named before an agent, as it is what the user left last.
+/// session` is offered. The yes or no comes from the command table.
 fn session_rules(
     flags: StateFlags,
     session: Option<String>,
