@@ -632,7 +632,7 @@ impl<'a> ReachableWait<'a> {
         let peer = self.peer;
         assert!(
             self.ever_linkable || waited < PEER_FILING_TIMEOUT,
-            "timed out waiting for {peer} to be filed with a path and its last link not failed"
+            "timed out waiting for {peer} to be filed with a path"
         );
         assert!(
             waited < REACHABLE_TIMEOUT,
@@ -640,7 +640,7 @@ impl<'a> ReachableWait<'a> {
             if linkable {
                 "a background card fetch to it did not drain"
             } else {
-                "its link failed again and did not recover"
+                "its path was lost again and did not come back"
             }
         );
         false
@@ -690,9 +690,9 @@ pub(crate) async fn status_round_trip(
         .unwrap_or_else(|err| panic!("the status request failed: {err:?}"))
 }
 
-/// Waits for `runtime` to file `destination` with a path to it and its last link not
-/// failed, while `fetch_running` sees no spawned card fetch to it and no queued grant
-/// on the node. An announce the relay heard before this node joined is not replayed
+/// Waits for `runtime` to file `destination` with a path to it, while `fetch_running`
+/// sees no spawned card fetch to it and no queued grant on the node. An announce the
+/// relay heard before this node joined is not replayed
 /// on its own; the relay answers a path request with the announce it cached, so one
 /// goes out every `PATH_REQUEST_INTERVAL`. A request made while a fetch runs is
 /// handed the fetch's pending link, so it would share that link's fate.
@@ -707,9 +707,7 @@ pub(crate) async fn wait_for_peer(runtime: &MeshRuntime, destination: &str) {
     let mut wait = ReachableWait::new(destination);
     let mut next_request = tokio::time::Instant::now();
     loop {
-        let linkable = peers.get(destination).is_some()
-            && transport.has_path(&hash).await
-            && !runtime.link_failed(destination);
+        let linkable = peers.get(destination).is_some() && transport.has_path(&hash).await;
         if wait.settled(linkable, runtime.card_cadence().fetch_running(destination)) {
             return;
         }
@@ -1563,21 +1561,18 @@ impl PeerStub {
         }
     }
 
-    /// Waits until `runtime` holds this stub filed, with a path and its last link not
-    /// failed, while `fetch_running` sees no spawned card fetch to it and no queued
-    /// grant on the node. Call it after the node trusts the stub, since a trust grant
-    /// can start that fetch, and a request made while it runs is handed the fetch's
-    /// pending link and shares its fate. A stub not yet filed, without a path or whose
-    /// link failed is announced again every `REANNOUNCE`, which files it, lifts the
-    /// mark and lets the node ask for its card once more.
+    /// Waits until `runtime` holds this stub filed, with a path, while `fetch_running`
+    /// sees no spawned card fetch to it and no queued grant on the node. Call it after
+    /// the node trusts the stub, since a trust grant can start that fetch, and a request
+    /// made while it runs is handed the fetch's pending link and shares its fate. A stub
+    /// not yet filed or without a path is announced again every `REANNOUNCE`, which
+    /// files it, gives the node a path and lets the node ask for its card once more.
     pub(crate) async fn wait_until_reachable(&self, runtime: &MeshRuntime) {
         let to = self.destination_hex();
         let mut wait = ReachableWait::new(&to);
         let mut next_announce = tokio::time::Instant::now() + Self::REANNOUNCE;
         loop {
-            let linkable = runtime.peers().get(&to).is_some()
-                && runtime.path_known(&to).await
-                && !runtime.link_failed(&to);
+            let linkable = runtime.peers().get(&to).is_some() && runtime.path_known(&to).await;
             if wait.settled(linkable, runtime.card_cadence().fetch_running(&to)) {
                 return;
             }
@@ -2341,9 +2336,8 @@ impl Drop for FakeRnsd {
 }
 
 /// A node whose shared instance is a `PeerStub` that announced, so the node holds its
-/// own path to the stub, and whose local rnsd holds paths to `held` and `failed` only.
-/// `held`, `unheld` and `failed` are filed from sightings that never go on the wire,
-/// and the last link to `failed` failed.
+/// own path to the stub, and whose local rnsd holds a path to `held` only. `held` and
+/// `unheld` are filed from sightings that never go on the wire.
 #[cfg(unix)]
 pub(crate) struct RnsdHeldListing {
     pub(crate) node: TestNodeHandle,
@@ -2351,7 +2345,6 @@ pub(crate) struct RnsdHeldListing {
     pub(crate) stub: PeerStub,
     pub(crate) held: String,
     pub(crate) unheld: String,
-    pub(crate) failed: String,
     _rnsd_dir: TempDir,
 }
 
@@ -2360,11 +2353,11 @@ impl RnsdHeldListing {
     pub(crate) async fn start(tag: &str) -> Self {
         let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
         let sighting = |row: &str| derived_sighting(&format!("{tag}-{row}"), None);
-        let rows = [sighting("held"), sighting("unheld"), sighting("failed")];
+        let rows = [sighting("held"), sighting("unheld")];
         let hash = |sighting: &PeerSighting| {
             AddressHash::new_from_hex_string(&sighting.destination_hash).unwrap()
         };
-        let rnsd = FakeRnsd::holding(vec![hash(&rows[0]), hash(&rows[2])]).await;
+        let rnsd = FakeRnsd::holding(vec![hash(&rows[0])]).await;
         let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
         let node = TestNode::new(tag)
             .config(rnsd_config(stub.port()))
@@ -2384,19 +2377,17 @@ impl RnsdHeldListing {
             "the node holds its own path to the stub"
         );
         let now = SystemTime::now();
-        let [held, unheld, failed] = rows.map(|sighting| {
+        let [held, unheld] = rows.map(|sighting| {
             let destination = sighting.destination_hash.clone();
             peers.observe(sighting, now);
             destination
         });
-        peers.mark_link_failed(&failed);
         Self {
             node,
             rnsd,
             stub,
             held,
             unheld,
-            failed,
             _rnsd_dir: rnsd_dir,
         }
     }

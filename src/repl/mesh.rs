@@ -3975,9 +3975,9 @@ async fn route_to(
     asked: bool,
     abort_signal: &AbortSignal,
 ) -> Result<Route, Unrouted> {
-    // A peer whose last link failed, or that said it left, is not waited on while anything
-    // to link with is held, so the route line would mislead.
-    let gone = runtime.departure(destination).is_some();
+    // A peer that said it left is not waited on while anything to link with is held, so
+    // the route line would mislead.
+    let gone = runtime.departure(destination, true).is_some();
     if let Some(desc) = runtime.resolve_destination_cached(destination).await {
         if !gone && !runtime.path_known(destination).await {
             out_text(&route_request_line(destination));
@@ -12219,7 +12219,7 @@ mod help_output_tests {
                 "stale | Silent for 2+ hourly heartbeats; dropped after about 3 h.",
                 "superseded | This user moved to the session named.",
                 "left | The session said it was leaving the mesh, until it announces again or is heard over a link.",
-                "no route | You have no path to it (a relay that restarted has none until the session announces again), its last link failed, or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.",
+                "no route | You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.",
                 "hashes | <user hash> / <session hash>, shortened; `.mesh people info <who>` shows them whole.",
                 "addressing | Type a user, a session or <user>/<session> in place of a hash, as in `.mesh people status <user>/<session>` or `.mesh messaging send <session> <text>`; `.mesh people name <user> \"name\"` names a user and `.mesh session name <user>/<session> \"label\"` labels one of their sessions.",
                 "Under the hood: a user is a Reticulum identity (one key pair; its hash is the user hash) and a session is a destination, the address one running instance announces (its hash is the session hash). A name is shown in place of a hash and never sent to identify anyone.",
@@ -13807,7 +13807,7 @@ mod peers_route_tests {
         assert_eq!(cells[1][5], "", "{text}");
         assert!(
             people_meaning("no route").contains(
-                "You have no path to it (a relay that restarted has none until the session announces again), its last link failed, or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."
+                "You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."
             ),
             "{text}"
         );
@@ -14074,7 +14074,7 @@ mod peers_you_tests {
         );
         let no_route = people_meaning("no route");
         assert!(
-            no_route.contains("You have no path to it (a relay that restarted has none until the session announces again), its last link failed, or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."),
+            no_route.contains("You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."),
             "{no_route}"
         );
     }
@@ -14113,7 +14113,7 @@ pub(crate) const STALE_STATE_TAIL: &str = ")";
 /// which only says how long the row has been silent, and yields to `superseded`, which
 /// says where the identity went. A relay that restarted holds no path to a peer until that
 /// peer announces again, so the marker does not claim the peer has left.
-const NO_ROUTE_STATE: &str = "(no route: no path, its link failed or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce)";
+const NO_ROUTE_STATE: &str = "(no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce)";
 
 /// The `state` of a heard row whose instance said it was leaving the mesh, `left_at` by
 /// this node's clock. It outranks `no route` and `stale`, being the peer's own word, and
@@ -14222,7 +14222,7 @@ fn people_concepts() -> Vec<(String, String)> {
             ),
             (
                 "no route",
-                "You have no path to it (a relay that restarted has none until the session announces again), its last link failed, or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.".to_string(),
+                "You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.".to_string(),
             ),
             (
                 "hashes",
@@ -17712,7 +17712,7 @@ mod tests {
             super::render_peers(&rows, &snapshot_namer(), now, CommandPrefix::Dot).plain(),
             PEERS_SNAPSHOT.replace(
                 "{row separator}",
-                &row_separator(&[12, 16, 11, 6, 11, 180, 21])
+                &row_separator(&[12, 16, 11, 6, 11, 163, 21])
             )
         );
     }
@@ -17760,21 +17760,21 @@ mod tests {
         Namer::new(People::new(&entries, &[]), Some(&"8b9c0d1e".repeat(4)), own)
     }
 
-    const PEERS_SNAPSHOT: &str = r#"┌────────────┬────────────────┬───────────┬──────┬───────────┬────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────┐
-│ user       ┆ session        ┆ trust     ┆ hops ┆ last seen ┆ state                                                                                                                                                                              ┆ hashes              │
-╞════════════╪════════════════╪═══════════╪══════╪═══════════╪════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╪═════════════════════╡
-│ you        ┆ test-session-2 ┆ trusted   ┆    1 ┆ 3s ago    ┆                                                                                                                                                                                    ┆ 8b9c0d1e / 2c3d4e5f │
+    const PEERS_SNAPSHOT: &str = r#"┌────────────┬────────────────┬───────────┬──────┬───────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────┐
+│ user       ┆ session        ┆ trust     ┆ hops ┆ last seen ┆ state                                                                                                                                                             ┆ hashes              │
+╞════════════╪════════════════╪═══════════╪══════╪═══════════╪═══════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╪═════════════════════╡
+│ you        ┆ test-session-2 ┆ trusted   ┆    1 ┆ 3s ago    ┆                                                                                                                                                                   ┆ 8b9c0d1e / 2c3d4e5f │
 {row separator}
-│ you        ┆ temp (ended)   ┆ trusted   ┆    1 ┆ 5m ago    ┆ (no route: no path, its link failed or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 8b9c0d1e / 6a7b8c9d │
+│ you        ┆ temp (ended)   ┆ trusted   ┆    1 ┆ 5m ago    ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 8b9c0d1e / 6a7b8c9d │
 {row separator}
-│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    1 ┆ 40s ago   ┆ (no route: no path, its link failed or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 4a5b6c7d / 7c8d9e0f │
+│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    1 ┆ 40s ago   ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 4a5b6c7d / 7c8d9e0f │
 {row separator}
-│ Bob        ┆ 3b4c5d6e       ┆ trusted   ┆    1 ┆ 2h ago    ┆ (superseded by 7c8d9e0f: same user announced a new session)                                                                                                                        ┆ 4a5b6c7d / 3b4c5d6e │
+│ Bob        ┆ 3b4c5d6e       ┆ trusted   ┆    1 ┆ 2h ago    ┆ (superseded by 7c8d9e0f: same user announced a new session)                                                                                                       ┆ 4a5b6c7d / 3b4c5d6e │
 {row separator}
-│ Coworker A ┆ review         ┆ trusted   ┆    1 ┆ 12s ago   ┆                                                                                                                                                                                    ┆ 9f8e7d6c / 1a2b3c4d │
+│ Coworker A ┆ review         ┆ trusted   ┆    1 ┆ 12s ago   ┆                                                                                                                                                                   ┆ 9f8e7d6c / 1a2b3c4d │
 {row separator}
-│ 0c1d2e3f   ┆ 5e6f7a8b       ┆ untrusted ┆    2 ┆ 2h ago    ┆ (stale: no announce for 2 heartbeats; forgotten after about 3 h)                                                                                                                   ┆ 0c1d2e3f / 5e6f7a8b │
-└────────────┴────────────────┴───────────┴──────┴───────────┴────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────┘
+│ 0c1d2e3f   ┆ 5e6f7a8b       ┆ untrusted ┆    2 ┆ 2h ago    ┆ (stale: no announce for 2 heartbeats; forgotten after about 3 h)                                                                                                  ┆ 0c1d2e3f / 5e6f7a8b │
+└────────────┴────────────────┴───────────┴──────┴───────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────┘
 1a2b3c4d key changed: announced under the key of user 2b3c4d5e 5m ago; the grant stays with user 9f8e7d6c. If they changed their key, verify out of band, then .mesh access trust session 6d7e8f9a6d7e8f9a6d7e8f9a6d7e8f9a; otherwise .mesh access block user 2b3c4d5e2b3c4d5e2b3c4d5e2b3c4d5e; .mesh access revoke session 1a2b3c4d1a2b3c4d1a2b3c4d1a2b3c4d stops serving the old key
 4 users and 6 sessions.
 `.mesh people help` says what the columns, states and names mean."#;
@@ -23874,19 +23874,19 @@ mod tests {
             ),
             (
                 "people",
-                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
             ),
             (
                 "people help",
-                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
             ),
             (
                 "people --help",
-                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
             ),
             (
                 "help people",
-                "a4e7ebafd12c2f14e8e384ddba593b26bdd3efa3796d9a00ce6e850798679565",
+                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
             ),
             (
                 "access",
@@ -26015,8 +26015,7 @@ mod tests {
                 /// `.mesh people list` reads `no route` off one read of rnsd's path table:
                 /// a row rnsd holds a path to has a route though this node holds none,
                 /// and one rnsd holds none to reads `no route`, though this node holds
-                /// its own; a row whose last link failed reads `no route` though rnsd
-                /// holds its path.
+                /// its own.
                 #[test]
                 #[serial]
                 fn the_people_list_reads_no_route_from_one_read_of_rnsds_path_table() {
@@ -26042,7 +26041,6 @@ mod tests {
                         };
                         assert!(!no_route(&listing.held), "{out}");
                         assert!(no_route(&listing.unheld), "{out}");
-                        assert!(no_route(&listing.failed), "{out}");
                         assert!(no_route(&listing.stub.destination_hex()), "{out}");
                         assert_eq!(listing_reads, 1, "{:?}", listing.rnsd.asked());
 
@@ -26051,8 +26049,7 @@ mod tests {
                 }
 
                 /// A peer that said it was leaving reads `left <age>`, not `no route`,
-                /// whether rnsd still holds a path to it or holds none and its last link
-                /// failed.
+                /// whether rnsd still holds a path to it or holds none.
                 #[test]
                 #[serial]
                 fn a_peer_that_said_it_left_reads_left_with_or_without_a_route() {
@@ -26066,20 +26063,19 @@ mod tests {
                         let runtime = listing.node.runtime.clone();
                         ctx.app.mesh.install(runtime.clone()).unwrap();
                         let now = SystemTime::now();
-                        let (routed, failed) = (&listing.held, &listing.unheld);
-                        for destination in [routed, failed] {
+                        let (routed, unrouted) = (&listing.held, &listing.unheld);
+                        for destination in [routed, unrouted] {
                             runtime.peers().mark_left(
                                 destination,
                                 FarewellTime::Stamped(now + Duration::from_millis(1)),
                             );
                         }
-                        runtime.peers().mark_link_failed(failed);
                         assert!(runtime.path_known(routed).await);
-                        assert!(!runtime.path_known(failed).await);
+                        assert!(!runtime.path_known(unrouted).await);
 
                         let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
                         let rows = table_rows(&out);
-                        for destination in [routed, failed] {
+                        for destination in [routed, unrouted] {
                             let state = &rows
                                 .iter()
                                 .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
@@ -39718,93 +39714,6 @@ mod tests {
                 });
             }
 
-            /// A peer whose last link failed reads `no route` in `.mesh people list` and
-            /// `reachable: false` in `mesh__peers` even while a path to it is held; a
-            /// request to it still goes straight over that path without a route line, and
-            /// the link that comes up lifts the mark from both listings.
-            #[test]
-            #[serial]
-            fn a_peer_whose_last_link_failed_reads_no_route_but_is_tried_over_a_held_path() {
-                use crate::function::mesh::handle_mesh_tool;
-
-                let _guard = TestConfigDirGuard::new("repl-mesh-link-failed-held-path");
-                let _script = prompt_script::install(&[]);
-                let _capture = capture::install();
-                run_async(async {
-                    let stub = PeerStub::listen(
-                        "repl-mesh-link-failed-held-path-stub",
-                        TcpServer::DEFAULT_CLIENT_MTU,
-                    )
-                    .await;
-                    let started =
-                        started_runtime_on("repl-mesh-link-failed-held-path", stub.port()).await;
-                    let runtime = started.runtime.clone();
-                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                    ctx.app.mesh.install(runtime.clone()).unwrap();
-                    stub.know_identity(runtime.fingerprint());
-                    stub.announce(Some("Tia")).await;
-                    runtime
-                        .trust()
-                        .set_person_alias(&stub.identity_hex(), Some("Tia"), &[])
-                        .unwrap();
-                    let peer = stub.destination_hex();
-                    stub.wait_until_reachable(&runtime).await;
-                    runtime.peers().mark_link_failed(&peer);
-                    let listed = |out: &str| -> Vec<String> {
-                        table_rows(out)
-                            .into_iter()
-                            .find(|row| row[6].ends_with(&format!(" / {}", short(&peer))))
-                            .unwrap_or_else(|| panic!("no row for {peer} in {out}"))
-                    };
-                    let reachable = |result: &serde_json::Value| {
-                        result["peers"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .find(|row| row["destination"] == peer.as_str())
-                            .unwrap_or_else(|| panic!("{peer} missing from {result}"))["reachable"]
-                            .clone()
-                    };
-
-                    let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
-                    assert_eq!(listed(&out)[5], NO_ROUTE_STATE, "{out}");
-                    let result = handle_mesh_tool(&mut ctx, "mesh__peers", &serde_json::json!({}))
-                        .await
-                        .unwrap();
-                    assert_eq!(reachable(&result), false, "{result}");
-
-                    let out = out_of(
-                        &mut ctx,
-                        &format!(".mesh access ask {peer} --yes --intro \"hi\""),
-                    )
-                    .await
-                    .unwrap();
-                    assert!(!out.contains(&route_request_line(&peer)), "{out}");
-                    assert!(
-                        out.contains(&format!(
-                            "Asked Tia / {} to trust you directly; its user decides whether to trust you.",
-                            short(&peer)
-                        )),
-                        "{out}"
-                    );
-                    assert!(
-                        !runtime.link_failed(&peer),
-                        "the link that came up lifts the mark"
-                    );
-
-                    let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
-                    assert_eq!(listed(&out)[5], "", "{out}");
-                    let result = handle_mesh_tool(&mut ctx, "mesh__peers", &serde_json::json!({}))
-                        .await
-                        .unwrap();
-                    assert_eq!(reachable(&result), true, "{result}");
-
-                    assert!(ctx.app.mesh.stop().await.unwrap());
-                    started.relay_handle.abort();
-                    stub.stop().await;
-                });
-            }
-
             /// A trusted peer that said it left is tried over no link and waited on for no
             /// path, though it would answer: with no propagation node known,
             /// `.mesh messaging send`, `.mesh files request` and mesh__send, mesh__ask and
@@ -40240,16 +40149,14 @@ mod tests {
                 });
             }
 
-            /// A trusted peer whose last link failed and whose path expired, with a
-            /// propagation node known: `.mesh messaging send` and mesh__send go to the node
-            /// and say the peer has no route and that the node holds it. Neither waits a
-            /// full path request: the typed send waits only its short grace on the path,
-            /// and mesh__send does not wait at all.
+            /// A trusted peer that is gone and whose path expired, with a propagation node
+            /// known: no path comes back when asked for, so `.mesh messaging send` and
+            /// mesh__send go to the node and say the peer has no route and that the node
+            /// holds it.
             #[test]
             #[serial]
-            fn a_send_to_a_peer_with_no_route_and_no_path_is_held_without_a_full_path_wait() {
+            fn a_send_to_a_peer_with_no_path_left_after_asking_is_held_saying_it_has_no_route() {
                 use crate::function::mesh::handle_mesh_tool;
-                use crate::mesh::PATH_REQUEST_TIMEOUT;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-no-route-held");
                 let _script = prompt_script::install(&[]);
@@ -40258,13 +40165,9 @@ mod tests {
                     let (stub, mut pn, started, mut ctx, peer, relay) =
                         runtime_with_peer_and_storing_node("repl-mesh-no-route-held").await;
                     let runtime = started.runtime.clone();
-                    // The peer is gone: nothing can answer a path request for it, so a
-                    // send that waited on one would show in the elapsed time below.
                     stub.stop().await;
                     assert!(relay.expire_path(&peer).await);
-                    runtime.peers().mark_link_failed(&peer);
                     assert!(crate::mesh::test_support::expire_path(&runtime, &peer).await);
-                    let started_at = std::time::Instant::now();
 
                     let out = out_of(
                         &mut ctx,
@@ -40283,14 +40186,7 @@ mod tests {
                         out.contains("; held at the propagation node, delivered to any of Tia's sessions when one syncs."),
                         "{out}"
                     );
-                    assert!(!out.contains(&route_request_line(&peer)), "{out}");
                     pn.next_received().await;
-                    assert!(
-                        started_at.elapsed() < PATH_REQUEST_TIMEOUT,
-                        "the typed send waited a full path request: {:?}",
-                        started_at.elapsed()
-                    );
-                    let started_at = std::time::Instant::now();
 
                     let result = handle_mesh_tool(
                         &mut ctx,
@@ -40314,11 +40210,6 @@ mod tests {
                         "{message}"
                     );
                     pn.next_received().await;
-                    assert!(
-                        started_at.elapsed() < PATH_REQUEST_TIMEOUT,
-                        "nothing waited on a path: {:?}",
-                        started_at.elapsed()
-                    );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     relay.stop().await;

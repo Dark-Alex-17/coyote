@@ -13633,13 +13633,13 @@ mod mesh_docs {
         );
         for needle in [
             stale,
+            "When a link fails, whether it never came up or came up and could not carry the request, Coyote drops the route",
             "drops the route (in rnsd's table as well as its own), asks the network for a new one once, and tries the link once more before it reports anything",
             "every route over that interface counts as stale before its next request",
             "when an upstream or a LAN comes back, Coyote asks for no route of its own and leaves the routes rnsd holds alone",
             "has come back since the route was last heard (rnsd's row or this session's own copy, whichever is later, when rnsd is the session's only way in)",
             "`rnpath -d` is no longer needed after a move.",
-            "A link that does not come up over a route on an interface that is up, and not just asked for, gets the same drop, one ask and one more try; background requests do that at most once a minute per session (a retry inside the minute only tries the link once more), while a command you type always does.",
-            "A link that came up but could not carry the request is reported as it is.",
+            "background requests do that at most once a minute per session (a retry inside the minute only tries the link once more), while a command you type always does",
         ] {
             assert!(
                 moving.contains(needle),
@@ -13664,7 +13664,9 @@ mod mesh_docs {
         for needle in [
             stale,
             "It says the session may have left only when its row says it left",
-            "Over a route that is up and was not just asked for, a link that does not come up gets the same drop, one ask and one more try before it is reported; in the background (the model's tools, the envoy, status cards) that happens at most once a minute per session, and a retry inside that minute tries the link once more without dropping or asking. A command you type always drops and asks.",
+            "A link that fails over a held route, whether it never came up or came up and failed, is not simply reported",
+            "in the background (the model's tools, the envoy, status cards) that happens at most once a minute per session, and a retry inside that minute tries the link once more without dropping or asking. A command you type always drops and asks.",
+            "Its route has been dropped and asked for again by then, so it reads `no route` until a new path arrives.",
         ] {
             assert!(
                 commands.contains(needle),
@@ -13674,10 +13676,12 @@ mod mesh_docs {
         for gone in [
             "gets no extra try: its failure is reported as it is",
             "a link that does not come up is reported as it is",
+            "A link that came up but could not carry the request is reported as it is.",
+            "A failed link is remembered",
         ] {
             assert!(
                 !moving.contains(gone) && !commands.contains(gone),
-                "a mesh page still says {gone:?}, which predates the drop-and-ask on a sound path"
+                "a mesh page still says {gone:?}, which predates the drop-and-ask on any link failure"
             );
         }
     }

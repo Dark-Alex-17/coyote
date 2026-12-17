@@ -2184,30 +2184,30 @@ impl SendError {
 pub(crate) struct SendOutcome {
     pub id: String,
     pub via: PeerVia,
-    /// For a message a propagation node holds: how the peer had gone before the send, if
-    /// it had, which the sender is told instead of a bare `store-and-forward`.
+    /// For a message a propagation node holds: how the peer had gone, if it had, which the
+    /// sender is told instead of a bare `store-and-forward`.
     pub departed: Option<Departure>,
 }
 
-/// How a peer had gone when a send to it started: it said it was leaving the mesh, or
-/// the last link to it failed. Either lasts until it announces again or is heard over a link.
+/// How a peer had gone: it said it was leaving the mesh, which lasts until it announces
+/// again or is heard over a link, or its link failed and no path to it was left after
+/// asking the network for a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Departure {
     /// Its farewell arrived at this time, by this node's clock. Nothing is tried over a
     /// link until it announces again or reaches this node over one.
     Left(SystemTime),
-    /// The last link attempt failed; `last_seen` is its latest announce. A link is still
-    /// tried while the transport holds a path.
+    /// No path to it is held; `last_seen` is its latest announce.
     NoRoute { last_seen: SystemTime },
 }
 
 impl Departure {
-    /// What the peer's row says about it: its own farewell first, then a failed link.
-    /// `None` for a peer that is neither.
-    pub(crate) fn of(peer: &PeerRecord, link_failed: bool) -> Option<Self> {
+    /// What the peer's row says about it: its own farewell first, then no route when
+    /// `routed` is false. `None` for a peer that is neither.
+    pub(crate) fn of(peer: &PeerRecord, routed: bool) -> Option<Self> {
         match peer.left_at {
             Some(at) => Some(Self::Left(at)),
-            None if link_failed => Some(Self::NoRoute {
+            None if !routed => Some(Self::NoRoute {
                 last_seen: peer.last_seen,
             }),
             None => None,
@@ -3128,7 +3128,6 @@ impl MeshRuntime {
         {
             return Err(not_trusted());
         }
-        let departed = Departure::of(&peer, self.link_failed(&destination));
         let route = self.resolve_route(&destination).await.ok_or_else(|| {
             SendError::UnknownDestination {
                 destination: destination.clone(),
@@ -3144,7 +3143,7 @@ impl MeshRuntime {
         // fan-out reports each recipient on its own row.
         let skips_link = options.store_and_forward
             && message.kind != PeerKind::Bulletin
-            && matches!(departed, Some(Departure::Left(_)));
+            && peer.left_at.is_some();
         let attempt = if skips_link {
             None
         } else {
@@ -3239,6 +3238,12 @@ impl MeshRuntime {
             Some(err) => redact_hashes(&err.to_string()),
             None => NO_LINK_TRIED_TO_A_LEFT_PEER.to_string(),
         };
+        // A failed link has dropped the path and asked for a new one by now, so whether
+        // rnsd holds a path again says whether the peer still has a route.
+        let departed = Departure::of(
+            &peer,
+            peer.left_at.is_some() || unreachable.is_none() || self.path_known(&destination).await,
+        );
         // Selected before queueing behind another post: a sender with no node to fall
         // back on is told so at once rather than after someone else's transfer.
         let selected = self.propagation_node_for(NodePurpose::Posting).await;
@@ -3595,20 +3600,18 @@ impl MeshRuntime {
     /// answered at once with no request, even when its path has expired (the link then
     /// asks for the path itself), and one it does not hold is asked for once over the
     /// network and waited for up to `PATH_REQUEST_TIMEOUT`, coming back only with the path
-    /// that answered. `None` otherwise. For a peer whose last link failed nothing is
-    /// waited on while a stored key or a description is held: that is used now, and the
-    /// path request the request itself sends serves the next attempt. With neither held
-    /// it is asked for and waited on as any other. A peer that said it left is treated the
-    /// same way: its farewell already says no answer is coming.
+    /// that answered. `None` otherwise. For a peer that said it left nothing is waited on
+    /// while a stored key or a description is held: that is used now, and the path request
+    /// the request itself sends serves the next attempt, as its farewell already says no
+    /// answer is coming. With neither held it is asked for and waited on as any other.
     pub(crate) async fn resolve_route(&self, destination_hex: &str) -> Option<Route> {
         let destination = canonical_hash(destination_hex)?;
         let address_hash = AddressHash::new_from_hex_string(&destination).ok()?;
         let transport = self.transport_handle().await?;
         let record = self.peers().get(&destination);
-        let skips_wait = self.link_failed(&destination)
-            || record
-                .as_ref()
-                .is_some_and(|record| record.left_at.is_some());
+        let skips_wait = record
+            .as_ref()
+            .is_some_and(|record| record.left_at.is_some());
         let persisted = record.and_then(|record| record.verified_destination());
         let route = match persisted {
             Some(desc) => {
@@ -3773,19 +3776,12 @@ impl MeshRuntime {
         self.routed(&[hash]).await.contains(&hash)
     }
 
-    /// Whether the last link attempt to `destination_hex` failed and the peer has neither
-    /// linked nor announced since: `.mesh peers` reads it `no route`, and no request waits
-    /// on a path request for it.
-    pub(crate) fn link_failed(&self, destination_hex: &str) -> bool {
-        canonical_hash(destination_hex).is_some_and(|hex| self.peers().link_failed(&hex))
-    }
-
-    /// How the peer at `destination_hex` had gone, as its row reads now: `None` for one
-    /// that has neither said it left nor failed its last link, or that has no row.
-    pub(crate) fn departure(&self, destination_hex: &str) -> Option<Departure> {
+    /// How the peer at `destination_hex` had gone, as its row reads now and given whether
+    /// it is `routed`: `None` for one that has not said it left and is routed, or that has
+    /// no row.
+    pub(crate) fn departure(&self, destination_hex: &str, routed: bool) -> Option<Departure> {
         let hex = canonical_hash(destination_hex)?;
-        let peers = self.peers();
-        Departure::of(&peers.get(&hex)?, peers.link_failed(&hex))
+        Departure::of(&self.peers().get(&hex)?, routed)
     }
 }
 

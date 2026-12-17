@@ -54,8 +54,8 @@ pub(crate) enum CardTrigger {
     /// share its link, so a send on its way waits on the fetch's link instead of its own.
     Answered,
     /// The session was heard again, by an announce or a path response, after this node
-    /// had it as left or with no route, or for the first time in this run while the peer
-    /// table held it from before: asked whether or not it served this node, since it may
+    /// had it as left, or for the first time in this run while the peer table held it
+    /// from before: asked whether or not it served this node, since it may
     /// have restarted under new names, once per interval.
     Reheard,
     /// The session sent this node a status request or a message, so it trusts this

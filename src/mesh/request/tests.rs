@@ -11576,7 +11576,8 @@ pub(crate) mod network {
 
     /// The same expired path with node B gone while node A and the propagation node stay
     /// up: the send's one path request goes unanswered, so the message is stored with the
-    /// propagation node after one `PATH_REQUEST_TIMEOUT`, not at once.
+    /// propagation node after one `PATH_REQUEST_TIMEOUT`, not at once, and the outcome
+    /// says B has no route.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_whose_path_expired_and_who_is_gone_is_stored_after_one_path_request() {
         let (pair, mut node) =
@@ -11584,6 +11585,7 @@ pub(crate) mod network {
         pair.introduce_b_to_a().await;
         let b_hash = pair.responder.desc.address_hash;
         let b_instance = b_hash.to_hex_string();
+        let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
         pair.stop_b().await;
         let transport = pair.node_a.transport_handle().await.unwrap();
         assert!(transport.expire_path(&b_hash).await, "A held a path to B");
@@ -11603,7 +11605,7 @@ pub(crate) mod network {
             SendOutcome {
                 id: message.id.clone(),
                 via: PeerVia::StoreAndForward,
-                departed: None,
+                departed: Some(Departure::NoRoute { last_seen }),
             }
         );
         assert!(
@@ -11613,6 +11615,7 @@ pub(crate) mod network {
         );
         node.next_received().await;
         assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
+        node.nothing_else_received();
         pair.stop_node_a().await;
         node.stop().await;
     }
@@ -11716,81 +11719,6 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node B is gone and its last link failed: node A waits for no path, though the path
-    /// to B has expired, and the message goes to the propagation node at once, the outcome
-    /// saying B has no route.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_is_held_without_waiting_for_a_path() {
-        let (pair, mut node) =
-            pair_with_propagation_node_trusting("request-peer-no-route-held", trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_hash = pair.responder.desc.address_hash;
-        let b_instance = b_hash.to_hex_string();
-        let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
-        pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        let transport = pair.node_a.transport_handle().await.unwrap();
-        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-
-        let asked = Instant::now();
-        let sent = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap();
-        let waited = asked.elapsed();
-
-        assert_eq!(
-            sent,
-            SendOutcome {
-                id: message.id.clone(),
-                via: PeerVia::StoreAndForward,
-                departed: Some(Departure::NoRoute { last_seen }),
-            }
-        );
-        assert!(
-            waited < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {waited:?}"
-        );
-        node.next_received().await;
-        node.nothing_else_received();
-        pair.stop_node_a().await;
-        node.stop().await;
-    }
-
-    /// The same gone peer with no propagation node known: no path is waited for and
-    /// nothing is queued; the sender gets the unreachable wording.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_with_no_propagation_node_reads_unreachable_at_once() {
-        let pair = NodePair::start_with("request-peer-no-route-no-node", |_| {}, trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_hash = pair.responder.desc.address_hash;
-        let b_instance = b_hash.to_hex_string();
-        pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        let transport = pair.node_a.transport_handle().await.unwrap();
-        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-
-        let asked = Instant::now();
-        let err = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap_err();
-
-        assert_eq!(err, SendError::NoPropagationNode);
-        assert!(
-            asked.elapsed() < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {:?}",
-            asked.elapsed()
-        );
-        pair.stop_node_a().await;
-    }
-
     /// A bulletin is still tried over a link to a peer that said it left: its fan-out
     /// reports each recipient on its own row, so B, up and answering, gets it directly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11817,45 +11745,6 @@ pub(crate) mod network {
 
         assert_eq!(sent.via, PeerVia::Direct);
         assert_eq!(pair.recorder_b.seen_count(), 1);
-        node.nothing_else_received();
-        pair.stop_node_a().await;
-        node.stop().await;
-    }
-
-    /// A peer whose last link failed but whose path node A still holds is tried over it:
-    /// B answers, the message goes direct and the outcome names no departure.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_is_still_tried_over_a_held_path() {
-        let (pair, mut node) =
-            pair_with_propagation_node_trusting("request-peer-no-route-direct", trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_instance = pair.responder.desc.address_hash.to_hex_string();
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        assert!(pair.node_a.path_known(&b_instance).await);
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(received_reply(&message.id))));
-
-        let sent = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            sent,
-            SendOutcome {
-                id: message.id.clone(),
-                via: PeerVia::Direct,
-                departed: None,
-            }
-        );
-        assert_eq!(pair.recorder_b.seen_count(), 1);
-        assert!(
-            !pair.node_a.link_failed(&b_instance),
-            "the link lifts the mark"
-        );
         node.nothing_else_received();
         pair.stop_node_a().await;
         node.stop().await;
@@ -11925,22 +11814,20 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// An access request to a gone peer whose last link failed and whose path expired is
-    /// stored with the propagation node without a path wait, and says B has no route.
+    /// An access request to a gone peer whose path expired is stored with the propagation
+    /// node once no path comes back when asked for, and says B has no route.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_access_request_to_a_peer_whose_last_link_failed_is_held_without_waiting() {
+    async fn an_access_request_to_a_gone_peer_with_no_path_is_held_saying_it_has_no_route() {
         let (pair, mut node) = pair_with_propagation_node("request-access-no-route-held").await;
         pair.introduce_b_to_a().await;
         let b_hash = pair.responder.desc.address_hash;
         let b_instance = b_hash.to_hex_string();
         let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
         pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
         let transport = pair.node_a.transport_handle().await.unwrap();
         assert!(transport.expire_path(&b_hash).await, "A held a path to B");
         let request = access_request("acc-no-route", &["src/x.rs"], "need it");
 
-        let asked = Instant::now();
         let outcome = pair
             .node_a
             .request_access_wire(&pair.responder.desc, &request, fallback_access_options())
@@ -11955,11 +11842,6 @@ pub(crate) mod network {
                 via: PeerVia::StoreAndForward,
                 departed: Some(Departure::NoRoute { last_seen }),
             }
-        );
-        assert!(
-            asked.elapsed() < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {:?}",
-            asked.elapsed()
         );
         node.next_received().await;
         node.nothing_else_received();

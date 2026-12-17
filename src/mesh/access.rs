@@ -788,9 +788,8 @@ impl MeshRuntime {
         let dest_hex = destination.address_hash.to_hex_string();
         let dest8 = short(&dest_hex);
         let id = request.id.as_str();
-        let departed = self.departure(&dest_hex);
         // A peer that said it left is not tried over a link until it is back.
-        let attempt = if matches!(departed, Some(Departure::Left(_))) {
+        let attempt = if matches!(self.departure(&dest_hex, true), Some(Departure::Left(_))) {
             None
         } else {
             Some(
@@ -858,6 +857,12 @@ impl MeshRuntime {
                 }
             }),
         };
+        // The row is read again after the attempt: a failed link has dropped the path and
+        // asked for a new one by now.
+        let departed = self.departure(
+            &dest_hex,
+            unreachable.is_none() || self.path_known(&dest_hex).await,
+        );
         // Selected before queueing behind another post: a requester with no node to fall
         // back on is told so at once rather than after someone else's transfer.
         let selected = self

@@ -1,9 +1,10 @@
 //! Routes that may be stale. A path is *suspect* when the interface it was learned over is
-//! down, has come back since the path was learned, or cannot be told. Over a path not just
-//! asked for, a link that fails while the path is suspect, or never comes up while it is
-//! sound, drops that path in the local rnsd's table as well as this node's own, asks for
-//! it once and tries the link once more before the failure is reported; a sound path can
-//! still lead to an instance that has since moved. Reticulum keeps one path per
+//! down, has come back since the path was learned, or cannot be told; a network change
+//! replaces a suspect path before the next request over it. Over a path not just asked
+//! for, any link that fails, whether it never came up or came up and could not carry the
+//! request, drops that path in the local rnsd's table as well as this node's own, asks
+//! for it once and tries the link once more before the failure is reported; a sound path
+//! can still lead to an instance that has since moved. Reticulum keeps one path per
 //! destination and replaces it only for an announce with no more hops, so a dead one-hop
 //! route over an interface that went offline is never displaced by a live longer one on
 //! its own: a host that moved between networks would otherwise wait out every link to a
@@ -103,40 +104,27 @@ pub(crate) fn last_heard(rnsd: SystemTime, own: Option<SystemTime>) -> SystemTim
     own.map_or(rnsd, |own| own.max(rnsd))
 }
 
-/// Why a path is suspect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SuspectWhy {
-    InterfaceDown,
-    ChangedSince,
-    CannotTell,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Suspicion {
-    Suspect(SuspectWhy),
-    Sound,
-    NoPath,
-}
-
 impl RouteFacts {
-    pub(crate) fn suspicion(&self) -> Suspicion {
+    /// Whether the held path is suspect: its interface is down, came back since the path
+    /// was learned, or cannot be told. No path is not suspect.
+    pub(crate) fn suspect(&self) -> bool {
         match self {
-            Self::NoPath => Suspicion::NoPath,
+            Self::NoPath => false,
             Self::Unknown
             | Self::Known {
                 online: None,
                 changed_since: false,
                 ..
-            } => Suspicion::Suspect(SuspectWhy::CannotTell),
-            Self::Known {
+            }
+            | Self::Known {
                 online: Some(false),
                 ..
-            } => Suspicion::Suspect(SuspectWhy::InterfaceDown),
-            Self::Known {
+            }
+            | Self::Known {
                 changed_since: true,
                 ..
-            } => Suspicion::Suspect(SuspectWhy::ChangedSince),
-            Self::Known { .. } => Suspicion::Sound,
+            } => true,
+            Self::Known { .. } => false,
         }
     }
 }
@@ -152,34 +140,16 @@ pub(crate) enum Recovery {
     Report,
 }
 
-/// What a link that failed with `err` does next, given the path's `suspicion` and whether
-/// this was a first contact, a try over a path asked for during this call. An answer of
-/// any kind says the route works and is reported. A link that came up and could not carry
-/// the request is retried only over a suspect path; over a sound one it is reported. A
-/// link that never came up drops the path and asks, over a sound path too, as it may lead
-/// to an instance that moved; but a first contact over a sound path is tried once more as
-/// it is after an activation timeout, and reported otherwise.
-pub(crate) fn decide(err: &RequestError, suspicion: Suspicion, first_contact: bool) -> Recovery {
-    if !link_level(err) {
-        return Recovery::Report;
-    }
-    match suspicion {
-        Suspicion::Suspect(_) => Recovery::DropAndAsk,
-        Suspicion::Sound
-            if first_contact && matches!(err, RequestError::LinkActivationTimeout { .. }) =>
-        {
-            Recovery::RetryOnce
-        }
-        Suspicion::Sound
-            if !first_contact
-                && matches!(
-                    err,
-                    RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
-                ) =>
-        {
-            Recovery::DropAndAsk
-        }
-        Suspicion::Sound | Suspicion::NoPath => Recovery::Report,
+/// What a link that failed with `err` does next, given whether a path was held for it. An
+/// answer of any kind says the route works and is reported. Any link-level failure over a
+/// held path drops the path and asks, over a sound path too, as it may lead to an
+/// instance that moved; with no path held, one was already asked for and the failure is
+/// reported.
+pub(crate) fn decide(err: &RequestError, path_held: bool) -> Recovery {
+    if link_level(err) && path_held {
+        Recovery::DropAndAsk
+    } else {
+        Recovery::Report
     }
 }
 
@@ -658,10 +628,10 @@ pub(crate) fn fetch_link_error(err: &mut SyncError) -> Option<&mut RequestError>
 impl Routes<'_> {
     /// Runs `attempt`, and once more when it fails in a way a stale or far route explains:
     /// the path is dropped and asked for first, and the progress line says so once; a
-    /// first contact over a sound path is tried again as it is. A path a network change
-    /// marked suspect is replaced before the first try, and a call asks for a path at
-    /// most once: a failure after any ask, the caller's own, the mark's or the link's own
-    /// wait for a path it lacked, is tried again as it is. The link's ask is read off a
+    /// first contact is tried again as it is. A path a network change marked suspect is
+    /// replaced before the first try, and a call asks for a path at most once: a failure
+    /// after any ask, the caller's own, the mark's or the link's own wait for a path it
+    /// lacked, is tried again as it is. The link's ask is read off a
     /// path learned after the first try started. The retry's link timeout is sized from
     /// the route; a retry that still sees no link come up says a far peer can take longer,
     /// naming `who`, and never that the peer left. Outside the foreground, a failed link
@@ -686,12 +656,7 @@ impl Routes<'_> {
         // Taken whether or not this node holds a path itself: rnsd may still hold the
         // stale row, and would answer a path request from it. A path learned again since
         // the mark, as from the session's own greeting, is sound and is left alone.
-        if self.book.take_mark(&destination_hex)
-            && matches!(
-                self.facts(destination).await.suspicion(),
-                Suspicion::Suspect(_)
-            )
-        {
+        if self.book.take_mark(&destination_hex) && self.facts(destination).await.suspect() {
             debug!(
                 "Mesh path to {dest8} rests on an interface that changed; asking the network for a new one first"
             );
@@ -730,8 +695,7 @@ impl Routes<'_> {
             failed,
             RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
         );
-        let suspicion = facts.suspicion();
-        let mut recovery = decide(failed, suspicion, first_contact);
+        let mut recovery = decide(failed, !matches!(facts, RouteFacts::NoPath));
         // One path request per call: a path already asked for in it is not asked for again.
         if recovery == Recovery::DropAndAsk && first_contact {
             recovery = Recovery::RetryOnce;
@@ -748,14 +712,14 @@ impl Routes<'_> {
             {
                 cooled_down = true;
                 debug!(
-                    "Mesh link to {dest8} failed over its path ({suspicion:?}): {}; its path was dropped and asked for within {} s, so it is tried once more as it is",
+                    "Mesh link to {dest8} failed over its path: {}; its path was dropped and asked for within {} s, so it is tried once more as it is",
                     redact_hashes(&failed.to_string()),
                     DROP_ASK_COOLDOWN.as_secs()
                 );
             }
             Recovery::DropAndAsk => {
                 debug!(
-                    "Mesh link to {dest8} failed over its path ({suspicion:?}): {}; dropping it and asking the network once",
+                    "Mesh link to {dest8} failed over its path: {}; dropping it and asking the network once",
                     redact_hashes(&failed.to_string())
                 );
                 if !said {
@@ -1024,10 +988,7 @@ mod rnsd_tests {
             matches!(&facts, RouteFacts::Known { interface, online: Some(false), hops: 1, .. } if interface == TEAM_RELAY),
             "{facts:?}"
         );
-        assert_eq!(
-            facts.suspicion(),
-            Suspicion::Suspect(SuspectWhy::InterfaceDown)
-        );
+        assert!(facts.suspect());
 
         let before = rnsd.asked().len();
         assert!(
@@ -1069,22 +1030,15 @@ mod rnsd_tests {
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
         let routes = routes_over(&transport, Some(&reader), &transitions, &book);
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Sound
-        );
+        assert!(!routes.facts(&destination()).await.suspect());
 
         transitions.record(PUBLIC_HUB, TransitionKind::Up, SystemTime::now());
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Sound,
+        assert!(
+            !routes.facts(&destination()).await.suspect(),
             "another interface came back"
         );
         transitions.record(TEAM_RELAY, TransitionKind::Up, SystemTime::now());
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
+        assert!(routes.facts(&destination()).await.suspect());
 
         let moved = InterfaceTransitions::default();
         moved.record("en0", TransitionKind::AddressesChanged, SystemTime::now());
@@ -1092,10 +1046,7 @@ mod rnsd_tests {
             transitions: &moved,
             ..routes
         };
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
+        assert!(routes.facts(&destination()).await.suspect());
         assert_eq!(
             routes
                 .destinations_over(&Affected::Interface(TEAM_RELAY.to_string()))
@@ -1438,10 +1389,11 @@ mod rnsd_tests {
         assert_eq!(run.said, [STALE]);
     }
 
-    /// A link that came up over a sound path and failed is reported as it is, with no drop
-    /// and no second ask.
+    /// A link that came up over a sound path asked for in this call and failed is tried
+    /// once more as it is, with no drop and no second ask.
     #[tokio::test]
-    async fn a_link_that_came_up_and_failed_over_a_sound_path_is_reported_as_it_is() {
+    async fn a_link_that_came_up_and_failed_over_a_sound_path_on_a_first_contact_is_tried_once_more_as_it_is()
+     {
         let run = recover(
             "routes-recover-sound-first-contact",
             Duration::from_secs(3600),
@@ -1452,11 +1404,8 @@ mod rnsd_tests {
             None,
         )
         .await;
-        assert_eq!(
-            run.outcome,
-            Err(RequestError::LinkFailed("request not sent".to_string()))
-        );
-        assert_eq!(run.tries.len(), 1);
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
         assert_eq!(run.drops, 0);
         assert!(run.said.is_empty());
     }
@@ -1482,8 +1431,8 @@ mod rnsd_tests {
     }
 
     /// A path learned after the first try started was asked for by opening the link: a
-    /// link that then never came up is tried once more as it is after an activation
-    /// timeout, and reported when no link was opened, never dropped or asked for again.
+    /// link that then never came up is tried once more as it is, never dropped or asked
+    /// for again.
     #[tokio::test]
     async fn a_path_learned_during_the_call_is_not_asked_for_again() {
         let learned = || SystemTime::now() + Duration::from_millis(500);
@@ -1502,19 +1451,18 @@ mod rnsd_tests {
         assert_eq!(run.drops, 0, "no drop and no second path request");
         assert!(run.said.is_empty(), "{:?}", run.said);
 
-        let not_opened = RequestError::LinkNotOpened("no link".to_string());
         let run = recover_learned(
             "routes-recover-learned-in-call-not-opened",
             learned(),
             true,
             Mark::No,
             false,
-            Some(not_opened.clone()),
+            Some(RequestError::LinkNotOpened("no link".to_string())),
             None,
         )
         .await;
-        assert_eq!(run.outcome, Err(not_opened));
-        assert_eq!(run.tries.len(), 1);
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
         assert_eq!(run.drops, 0);
         assert!(run.said.is_empty(), "{:?}", run.said);
     }
@@ -1889,97 +1837,33 @@ mod tests {
     /// suspect; one over an interface up all along is sound.
     #[test]
     fn a_path_is_suspect_over_a_down_returned_or_unknown_interface() {
-        assert_eq!(
-            known(Some(false), false).suspicion(),
-            Suspicion::Suspect(SuspectWhy::InterfaceDown)
-        );
-        assert_eq!(
-            known(Some(true), true).suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
-        assert_eq!(
-            known(None, false).suspicion(),
-            Suspicion::Suspect(SuspectWhy::CannotTell)
-        );
-        assert_eq!(
-            RouteFacts::Unknown.suspicion(),
-            Suspicion::Suspect(SuspectWhy::CannotTell)
-        );
-        assert_eq!(known(Some(true), false).suspicion(), Suspicion::Sound);
-        assert_eq!(RouteFacts::NoPath.suspicion(), Suspicion::NoPath);
+        assert!(known(Some(false), false).suspect());
+        assert!(known(Some(true), true).suspect());
+        assert!(known(None, false).suspect());
+        assert!(RouteFacts::Unknown.suspect());
+        assert!(!known(Some(true), false).suspect());
+        assert!(!RouteFacts::NoPath.suspect());
     }
 
-    /// A link failure over a suspect path drops, asks and retries, as does a link that
-    /// never came up over a sound one; a link that came up over a sound path is reported.
-    /// A first contact over a sound path is reported, but for an activation timeout, which
-    /// is tried once more; an answer of any kind, or no path at all, is reported.
+    /// Any link failure over a held path drops, asks and retries; with no path held, or
+    /// for an answer of any kind, the failure is reported.
     #[test]
     fn the_failed_link_decision() {
-        let suspect = Suspicion::Suspect(SuspectWhy::InterfaceDown);
         let link_failures = [
             activation_timeout(),
             RequestError::LinkFailed("request not sent".to_string()),
             RequestError::LinkNotOpened("no link".to_string()),
         ];
         for err in &link_failures {
-            assert_eq!(decide(err, suspect, false), Recovery::DropAndAsk, "{err:?}");
-            assert_eq!(
-                decide(err, Suspicion::Suspect(SuspectWhy::CannotTell), true),
-                Recovery::DropAndAsk
-            );
-            assert_eq!(
-                decide(err, Suspicion::NoPath, true),
-                Recovery::Report,
-                "{err:?}"
-            );
+            assert_eq!(decide(err, true), Recovery::DropAndAsk, "{err:?}");
+            assert_eq!(decide(err, false), Recovery::Report, "{err:?}");
         }
-        for never_up in [
-            activation_timeout(),
-            RequestError::LinkNotOpened("no link".to_string()),
-        ] {
-            assert_eq!(
-                decide(&never_up, Suspicion::Sound, false),
-                Recovery::DropAndAsk,
-                "{never_up:?}"
-            );
-        }
-        assert_eq!(
-            decide(
-                &RequestError::LinkFailed("request not sent".to_string()),
-                Suspicion::Sound,
-                false
-            ),
-            Recovery::Report
-        );
-        assert_eq!(
-            decide(&activation_timeout(), Suspicion::Sound, true),
-            Recovery::RetryOnce
-        );
-        assert_eq!(
-            decide(
-                &RequestError::LinkNotOpened("no link".to_string()),
-                Suspicion::Sound,
-                true
-            ),
-            Recovery::Report
-        );
-        assert_eq!(
-            decide(
-                &RequestError::LinkFailed("x".to_string()),
-                Suspicion::Sound,
-                true
-            ),
-            Recovery::Report
-        );
         let answered = RequestError::Timeout {
             path: "/status".to_string(),
             after: Duration::from_secs(30),
         };
-        assert_eq!(decide(&answered, suspect, true), Recovery::Report);
-        assert_eq!(
-            decide(&RequestError::LinkClosed, suspect, true),
-            Recovery::Report
-        );
+        assert_eq!(decide(&answered, true), Recovery::Report);
+        assert_eq!(decide(&RequestError::LinkClosed, true), Recovery::Report);
     }
 
     /// The retry waits for rnsd's first hop plus 6 s a hop and a second of slack, between

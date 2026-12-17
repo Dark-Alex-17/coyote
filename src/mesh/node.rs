@@ -2315,9 +2315,8 @@ impl MeshRuntime {
     /// `request` with the envelope already built. Every request to a peer passes here: a peer
     /// the table knows speaks another protocol is refused before any link is opened, and a
     /// peer that refuses this node's version over the wire is marked so the next request is
-    /// refused here. A link that could not be opened marks the peer's row `no route` until
-    /// a link comes up or it announces again; while marked, the request still runs when the
-    /// transport holds a path. When none is held a path request is sent. A background
+    /// refused here. A request to a peer that said it left still runs when the transport
+    /// holds a path to it. When none is held a path request is sent. A background
     /// request does not wait on it and fails at once, so a peer that is back is reached on
     /// the next attempt. A foreground request, one the user typed, waits on it for up to
     /// `GONE_PATH_GRACE` (never past its link timeout), fails only if no path arrives in
@@ -2355,15 +2354,14 @@ impl MeshRuntime {
             .clone()
             .ok_or(RequestError::NotRunning)?;
         let sent = envelope.version;
-        // A peer whose last link failed, or that said it left, is sent a path request. A
-        // foreground request, one the user typed, waits up to `GONE_PATH_GRACE` for the
-        // path; a background request does not wait and fails at once without one. This
-        // grace is the foreground's alone: the recovery below runs for both.
-        let gone = self.peers.link_failed(&dest_hex)
-            || self
-                .peers
-                .get(&dest_hex)
-                .is_some_and(|row| row.left_at.is_some());
+        // A peer that said it left is sent a path request. A foreground request, one the
+        // user typed, waits up to `GONE_PATH_GRACE` for the path; a background request
+        // does not wait and fails at once without one. This grace is the foreground's
+        // alone: the recovery below runs for both.
+        let gone = self
+            .peers
+            .get(&dest_hex)
+            .is_some_and(|row| row.left_at.is_some());
         // Whether a path request went out just before this request's link: the resolve
         // sent one, the caller asked for the unheard peer (`first_contact`), or the
         // request below does. Only then is a link that does not come up a first contact,
@@ -2381,14 +2379,14 @@ impl MeshRuntime {
                     found = transport.await_path(&destination.address_hash, wait, None) => found,
                 };
                 debug!(
-                    "Mesh asked the network for a path to {}, whose last link failed or which said it left, and {} within {:.1} s",
+                    "Mesh asked the network for a path to {}, which said it left, and {} within {:.1} s",
                     short(&dest_hex),
                     if found { "heard one" } else { "heard none" },
                     wait.as_secs_f64()
                 );
             } else {
                 debug!(
-                    "Mesh asked the network for a path to {} without waiting: its last link failed or it said it left, and it has not linked or announced since",
+                    "Mesh asked the network for a path to {} without waiting: it said it left, and it has not linked or announced since",
                     short(&dest_hex)
                 );
             }
@@ -2430,7 +2428,7 @@ impl MeshRuntime {
             outcome = request => outcome,
         };
         note_version_refusal(&self.peers, &dest_hex, path, sent, &outcome);
-        note_link_outcome(&self.peers, &dest_hex, outcome, SystemTime::now())
+        note_recently_seen(&self.peers, &dest_hex, outcome, SystemTime::now())
     }
 
     /// `body` in the envelope naming the instance this node speaks for right now, read per
@@ -3833,55 +3831,29 @@ fn note_version_refusal(
     );
 }
 
-/// Files what one request learned about the link to `dest_hex`: a link that never came up
-/// marks the row `no route`, and one that came up, whatever the request's own fate, lifts
-/// the mark. A link that did not come up says the peer may have left the mesh when its
-/// row was heard within `PEER_STALE_AFTER` of `now`.
-fn note_link_outcome(
+/// A link to `dest_hex` that did not come up says the peer may have left the mesh when its
+/// row was heard within `PEER_STALE_AFTER` of `now`; every other outcome is returned as it
+/// is.
+fn note_recently_seen(
     peers: &PeerTable,
     dest_hex: &str,
     mut outcome: Result<rmpv::Value, RequestError>,
     now: SystemTime,
 ) -> Result<rmpv::Value, RequestError> {
-    match &mut outcome {
-        // A link tried again over a route just asked for, or right after a path request,
-        // is the far-session case and never reads as the session having left, unless its row
-        // said it left: that keeps today's wording.
-        Err(RequestError::LinkActivationTimeout {
-            recently_seen,
-            retried_to,
-            ..
-        }) => {
-            let row = peers.get(dest_hex);
-            if row.as_ref().is_some_and(|row| row.left_at.is_some()) {
-                *retried_to = None;
-            }
-            *recently_seen = retried_to.is_none() && row.is_some_and(|peer| !peer.is_stale(now));
-            peers.mark_link_failed(dest_hex);
+    // A link tried again over a route just asked for, or right after a path request, is
+    // the far-session case and never reads as the session having left, unless its row
+    // said it left: that keeps today's wording.
+    if let Err(RequestError::LinkActivationTimeout {
+        recently_seen,
+        retried_to,
+        ..
+    }) = &mut outcome
+    {
+        let row = peers.get(dest_hex);
+        if row.as_ref().is_some_and(|row| row.left_at.is_some()) {
+            *retried_to = None;
         }
-        Err(RequestError::LinkNotOpened(_)) => peers.mark_link_failed(dest_hex),
-        Ok(_)
-        | Err(
-            RequestError::Timeout { .. }
-            | RequestError::LateLinkUnanswered { .. }
-            | RequestError::IdentifyTimeout { .. }
-            | RequestError::ResponseIncomplete { .. }
-            | RequestError::RequestIncomplete { .. }
-            | RequestError::LinkFailed(_)
-            | RequestError::LinkDropped
-            | RequestError::LinkClosed
-            | RequestError::ResponseOversize { .. }
-            | RequestError::Decode(_)
-            | RequestError::Refused(_)
-            | RequestError::UnsupportedVersion { .. },
-        ) => peers.clear_link_failed(dest_hex),
-        Err(
-            RequestError::LocalTimeout { .. }
-            | RequestError::Oversize { .. }
-            | RequestError::Send(_)
-            | RequestError::NotRunning
-            | RequestError::Shutdown,
-        ) => {}
+        *recently_seen = retried_to.is_none() && row.is_some_and(|peer| !peer.is_stale(now));
     }
     outcome
 }
@@ -3934,7 +3906,6 @@ async fn receive_announces(
         let destination = announced.destination_hash.clone();
         let known = peers.get(&destination);
         let had_left = known.as_ref().is_some_and(|row| row.left_at.is_some());
-        let unrouted = had_left || peers.link_failed(&destination);
         let stamp = AnnounceStamp {
             emitted: event.emitted,
             blob: event.random_blob,
@@ -3961,7 +3932,7 @@ async fn receive_announces(
             let reheard = known.as_ref().is_some_and(|row| {
                 !row.identity_hash
                     .eq_ignore_ascii_case(runtime.fingerprint())
-            }) && (unrouted || !runtime.card_cadence().heard_in_run(&destination));
+            }) && (had_left || !runtime.card_cadence().heard_in_run(&destination));
             let trigger = if reheard {
                 CardTrigger::Reheard
             } else if event.is_path_response {
@@ -17002,135 +16973,19 @@ mod tests {
         assert!(slot.stop().await.unwrap());
     }
 
-    /// A request whose pending link is closed before it activates fails at the close as
-    /// `LinkNotOpened`, well inside its link timeout, and leaves the peer marked
-    /// link-failed, which `.mesh peers` reads as `no route`.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_link_closed_before_activation_marks_the_peer_no_route() {
-        let tag = "node-closed-before-activation";
-        let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
-        // The stub sits behind a relay so stopping it leaves the node's attach up: a
-        // lost shared instance takes every path learned through it, and `link` would
-        // then refuse with `NoPath` instead of leaving a link pending.
-        let relay = TransportRelay::start().await;
-        relay.dial(stub.port()).await;
-        let started = started_runtime_on(tag, relay.port).await;
-        let runtime = started.runtime.clone();
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime.clone()).unwrap();
-        stub.announce(Some("Stub")).await;
-        let to = stub.destination_hex();
-        stub.wait_to_be_filed(&runtime.peers(), &to).await;
-        let desc = runtime.resolve_destination(&to).await.unwrap();
-        stub.stop().await;
-        let transport = runtime.transport_handle().await.unwrap();
-        let pending = transport.link(desc).await.unwrap();
-        let held = Arc::strong_count(&pending);
-        let options = RequestOptions {
-            link_timeout: Duration::from_secs(30),
-            ..RequestOptions::default()
-        };
-        assert!(!runtime.link_failed(&to));
-
-        let attempt = runtime.request(&desc, "/echo", rmpv::Value::Nil, options);
-        // The relay answers a path request from its own table, so while it is up the
-        // failed link is retried over the path it hands back and waits out the link
-        // timeout. With the relay gone too nothing is left to answer for the peer.
-        let close = async {
-            wait_until("the request to hold the pending link", || {
-                Arc::strong_count(&pending) > held
-            })
-            .await;
-            relay.stop().await;
-            pending.lock().await.close();
-        };
-        // A failed link may wait one path request before it is reported.
-        let (result, ()) = tokio::join!(
-            timeout(PATH_REQUEST_TIMEOUT + Duration::from_secs(5), attempt),
-            close
-        );
-
-        let result = result.expect("the request ends at the close, not at its 30 s link timeout");
-        assert!(
-            matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("closed before activation")),
-            "{result:?}"
-        );
-        assert!(runtime.link_failed(&to));
-        assert!(slot.stop().await.unwrap());
-    }
-
-    /// The same held peer, marked gone by a failed link while it answers path requests:
-    /// a foreground request waits on the path request it sends, so the session that is
-    /// back is reached on the request the user typed. A background request in the same
-    /// setup sends the path request without waiting and fails at once, as before.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_gone_session_that_answers_the_path_request_is_reached_on_the_same_foreground_request()
-     {
-        let message = OutboundPeer::new(PeerKind::Message, "back again", None, None, None).unwrap();
-
-        let (stub, started, slot, desc) =
-            held_peer_whose_path_expired("node-gone-foreground").await;
-        let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
-        let foreground = RequestOptions {
-            foreground: true,
-            ..RequestOptions::default()
-        };
-        let reply = runtime
-            .request(
-                &desc,
-                MESSAGE_PATH,
-                to_request_body(&message, unix_now()),
-                foreground,
-            )
-            .await;
-        assert!(
-            matches!(&reply, Ok(reply) if is_received_reply(reply, &message.id)),
-            "{reply:?}"
-        );
-        assert_eq!(stub.seen().len(), 1);
-        assert!(slot.stop().await.unwrap());
-        stub.stop().await;
-
-        let (stub, started, slot, desc) =
-            held_peer_whose_path_expired("node-gone-background").await;
-        let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
-        let asked = Instant::now();
-        let result = runtime
-            .request(
-                &desc,
-                MESSAGE_PATH,
-                to_request_body(&message, unix_now()),
-                RequestOptions::default(),
-            )
-            .await;
-        let waited = asked.elapsed();
-        assert!(
-            matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
-            "{result:?}"
-        );
-        assert!(
-            waited < GONE_PATH_GRACE,
-            "a background request does not wait on the path request: {waited:?}"
-        );
-        assert!(stub.seen().is_empty());
-        assert!(slot.stop().await.unwrap());
-        stub.stop().await;
-    }
-
-    /// A gone session that nothing answers for: a foreground request waits out
-    /// `GONE_PATH_GRACE` on the path request it sends, then fails naming no known path
-    /// without a second wait.
+    /// A session that said it left and that nothing answers for: a foreground request
+    /// waits out `GONE_PATH_GRACE` on the path request it sends, then fails naming no
+    /// known path without a second wait.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_foreground_request_to_a_gone_session_fails_after_about_the_gone_path_grace() {
         let (stub, started, slot, desc) =
             held_peer_whose_path_expired("node-gone-foreground-silent").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         stub.stop().await;
         let foreground = RequestOptions {
             foreground: true,
@@ -17163,7 +17018,10 @@ mod tests {
         let (stub, started, slot, desc) =
             held_peer_whose_path_expired("node-gone-foreground-capped").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         stub.stop().await;
         let link_timeout = Duration::from_millis(500);
         let foreground = RequestOptions {
@@ -20993,8 +20851,7 @@ mod tests {
         /// stored key is still enough to hold the message on the persisted propagation node,
         /// and the send pays the resolve's one path-request wait: the link that follows
         /// fails without asking again, so the fallback comes after one
-        /// `PATH_REQUEST_TIMEOUT` plus the post, not two. That failed link marks the peer
-        /// `no route`, so the next send waits on no path request at all.
+        /// `PATH_REQUEST_TIMEOUT` plus the post, not two.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_message_to_an_offline_peer_known_by_its_stored_key_is_held_on_a_propagation_node()
          {
@@ -21069,19 +20926,6 @@ mod tests {
                 waited >= PATH_REQUEST_TIMEOUT
                     && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),
                 "the send waited {waited:?} before falling back"
-            );
-            node.next_received().await;
-            assert!(runtime.link_failed(&destination));
-
-            let message =
-                OutboundPeer::new(PeerKind::Message, "held again", None, None, None).unwrap();
-            let asked = Instant::now();
-            let outcome = runtime.send_peer(&destination, &message).await.unwrap();
-            let waited = asked.elapsed();
-            assert_eq!(outcome.via, PeerVia::StoreAndForward);
-            assert!(
-                waited < PATH_REQUEST_TIMEOUT,
-                "a peer whose last link failed is not asked for again: waited {waited:?}"
             );
             node.next_received().await;
 
@@ -21171,7 +21015,10 @@ mod tests {
                 .await
                 .expect("the propagation node receives the held farewell");
             assert!(
-                !runtime.link_failed(&destination),
+                !runtime
+                    .requests_made()
+                    .iter()
+                    .any(|(path, _)| path == MESSAGE_PATH),
                 "no link was tried to the peer"
             );
 
@@ -21907,7 +21754,7 @@ mod tests {
                     .unwrap();
                 destination
             };
-            let away = offline_row("away");
+            offline_row("away");
             let gone = offline_row("gone");
             assert_eq!(
                 a.runtime.peers().mark_left(
@@ -21938,7 +21785,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), node.next_received())
                 .await
                 .expect("the propagation node receives the held farewell");
-            assert!(!a.runtime.link_failed(&away), "no link was tried to it");
 
             assert!(slot_a.stop().await.unwrap());
             assert!(slot_b.stop().await.unwrap());
@@ -27456,7 +27302,7 @@ mod tests {
                 retried_to: Some("Ann / laptop".to_string()),
             })
         };
-        let outcome = note_link_outcome(&peers, &hash, retried(), now);
+        let outcome = note_recently_seen(&peers, &hash, retried(), now);
         assert!(
             matches!(
                 &outcome,
@@ -27470,7 +27316,7 @@ mod tests {
         );
 
         peers.mark_left(&hash, FarewellTime::Arrived(now + Duration::from_secs(1)));
-        let outcome = note_link_outcome(&peers, &hash, retried(), now);
+        let outcome = note_recently_seen(&peers, &hash, retried(), now);
         assert!(
             matches!(
                 &outcome,
@@ -27663,11 +27509,10 @@ mod tests {
         }
     }
 
-    /// A link that never came up marks the row `no route`, and says the peer may have left
-    /// when it was heard within the stale window; a request whose link came up lifts the
-    /// mark whatever its own fate, and a failure on this node's side leaves it as it was.
+    /// A link that never came up says the peer may have left when it was heard within the
+    /// stale window, and says nothing more once the row is stale.
     #[test]
-    fn a_failed_link_marks_the_peer_and_a_link_that_came_up_clears_it() {
+    fn a_failed_link_says_the_peer_may_have_left_only_while_its_row_is_fresh() {
         let (_tmp, peers, hash) = compatible_peer_table("node-link-outcome");
         let now = SystemTime::now();
         let never_linked = || {
@@ -27679,8 +27524,7 @@ mod tests {
             })
         };
 
-        let outcome = note_link_outcome(&peers, &hash, never_linked(), now);
-        assert!(peers.link_failed(&hash));
+        let outcome = note_recently_seen(&peers, &hash, never_linked(), now);
         assert!(
             matches!(
                 outcome,
@@ -27692,7 +27536,7 @@ mod tests {
             "{outcome:?}"
         );
         let later = now + PEER_STALE_AFTER;
-        let outcome = note_link_outcome(&peers, &hash, never_linked(), later);
+        let outcome = note_recently_seen(&peers, &hash, never_linked(), later);
         assert!(
             matches!(
                 outcome,
@@ -27703,46 +27547,6 @@ mod tests {
             ),
             "a stale row says nothing more: {outcome:?}"
         );
-
-        let _ = note_link_outcome(&peers, &hash, Err(RequestError::NotRunning), now);
-        assert!(
-            peers.link_failed(&hash),
-            "this node's own failure keeps the mark"
-        );
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::Timeout {
-                path: STATUS_PATH.to_string(),
-                after: Duration::from_secs(1),
-            }),
-            now,
-        );
-        assert!(
-            !peers.link_failed(&hash),
-            "a link that came up clears the mark"
-        );
-
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::LinkNotOpened("no known path".to_string())),
-            now,
-        );
-        assert!(peers.link_failed(&hash));
-        let _ = note_link_outcome(&peers, &hash, Err(RequestError::LinkDropped), now);
-        assert!(
-            !peers.link_failed(&hash),
-            "a transfer that failed on a link that came up clears the mark"
-        );
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::LinkNotOpened("no known path".to_string())),
-            now,
-        );
-        let _ = note_link_outcome(&peers, &hash, Ok(rmpv::Value::Nil), now);
-        assert!(!peers.link_failed(&hash));
     }
 
     /// A stub filed as compatible, then marked incompatible in the table as a wire refusal

@@ -46,7 +46,7 @@ impl PeerFacts {
             own_gone,
             claimed_only: !row_derives(peer),
             trust_label: trust_label(grant, standing),
-            reachable: path_known && !runtime.link_failed(destination) && !own_gone && !left,
+            reachable: path_known && !own_gone && !left,
             path_known,
             grant,
         }
