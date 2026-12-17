@@ -473,4 +473,27 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_chat_body_unchanged() {
+        let client = CohereClient {
+            app_config: Arc::new(AppConfig::default()),
+            config: CohereConfig {
+                name: Some("cohere-test".into()),
+                api_key: Some("co-key".into()),
+                ..Default::default()
+            },
+            model: Model::new("cohere-test", "command-test"),
+        };
+        let body = |forbid| {
+            prepare_chat_completions(&client, tools_data(forbid))
+                .unwrap()
+                .body
+        };
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
+    }
 }

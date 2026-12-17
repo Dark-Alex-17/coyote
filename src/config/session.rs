@@ -2122,6 +2122,8 @@ impl Session {
         }
         let result = &mut calls.tool_results[result];
         let sent = std::mem::take(&mut result.user_messages);
+        result.forced_reply = None;
+        result.unanswered_user_messages.clear();
         let images = std::mem::take(&mut result.user_message_images);
         let user_images = std::mem::take(&mut result.user_images).len();
         let kept = result.attachments.len().saturating_sub(user_images);
@@ -2483,7 +2485,7 @@ mod tests {
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
     use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
-    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
+    use crate::supervisor::notification::{FORCED_REPLY_RESUME_TEXT, MID_TURN_REPLY_RULE};
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -3806,6 +3808,55 @@ last_run:
             calls.tool_results
         );
         assert_no_reply_rule(&calls.tool_results);
+    }
+
+    #[test]
+    fn undo_after_a_forced_reply_drops_the_reply_and_the_later_rounds() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        let mut asked = round_with(
+            "read",
+            json!({
+                "output": "ok",
+                "system_notifications": [mid_turn("status?")],
+                "notification_instruction": "read it",
+            }),
+            &["status?"],
+        );
+        asked.forced_reply = Some("Working on it.".into());
+        asked.unanswered_user_messages = vec!["earlier".into()];
+        let mut calls =
+            MessageContentToolCalls::new(vec![round("list", json!("files"))], String::new());
+        calls.merge(vec![asked], String::new());
+        calls.merge(vec![round("test", json!("passed"))], String::new());
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(calls),
+        ));
+        session.messages.push(text(MessageRole::Assistant, "done"));
+        let saved = serde_yaml::to_string(&session.messages).unwrap();
+        assert!(saved.contains("Working on it."));
+        assert!(!saved.contains(FORCED_REPLY_RESUME_TEXT));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("status?"));
+
+        let [_, tool, closing] = &session.messages[..] else {
+            panic!("{:?}", session.messages);
+        };
+        let MessageContent::ToolCalls(calls) = &tool.content else {
+            panic!("{tool:?}");
+        };
+        let names: Vec<&str> = calls
+            .tool_results
+            .iter()
+            .map(|r| r.call.name.as_str())
+            .collect();
+        assert_eq!(names, ["list", "read"]);
+        let read = &calls.tool_results[1];
+        assert!(read.forced_reply.is_none());
+        assert!(read.unanswered_user_messages.is_empty());
+        assert!(read.user_turn_text().is_none());
+        assert_eq!(closing.content.to_text(), TURN_INTERRUPTED_TEXT);
     }
 
     fn assert_no_reply_rule(results: &[ToolResult]) {

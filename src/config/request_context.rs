@@ -11438,6 +11438,8 @@ struct SummaryToolResult<'a> {
     thinking: Vec<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a str>,
 }
 
 impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
@@ -11451,6 +11453,8 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             user_messages: _,
             user_images: _,
             user_message_images: _,
+            forced_reply,
+            unanswered_user_messages: _,
         } = result;
         let thinking = thinking
             .iter()
@@ -11468,6 +11472,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             text: text.as_deref(),
             thinking,
             images: attachments.iter().map(|a| a.source.as_str()).collect(),
+            reply: forced_reply.as_deref(),
         }
     }
 }
@@ -13893,6 +13898,28 @@ mod tests {
         assert!(rendered.contains("TOOL: "));
         assert!(rendered.contains("fs_cat"));
         assert!(rendered.contains("the file contents"));
+    }
+
+    #[test]
+    fn render_summarization_chunk_keeps_a_forced_reply() {
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_cat".to_string(), json!({}), Some("call-1".to_string())),
+            json!("the file contents"),
+        );
+        result.user_messages = vec!["status?".into()];
+        result.forced_reply = Some("Halfway through the file.".into());
+        let messages = [Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        )];
+        let units: Vec<SummaryUnit<'_>> = messages.iter().map(SummaryUnit::Message).collect();
+
+        let rendered = render_summarization_chunk(&units);
+
+        assert!(
+            rendered.contains("\"reply\":\"Halfway through the file.\""),
+            "{rendered}"
+        );
     }
 
     /// A tool message carrying reasoning payloads, as a long Claude session

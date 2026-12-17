@@ -4339,28 +4339,21 @@ fn a_scrolled_view_offers_the_way_back_before_anything_new_arrives() {
     assert!(!harness.draw().contains("End = follow"));
 }
 
-/// Shift+G is the keyboard's other way back to the bottom, but only
-/// while the composer is empty: with a draft the letter is typing,
-/// and the view stays where it is.
+/// Shift+G is a letter in the composer, so a sentence can start with
+/// it: typed even from an empty composer, with the view left scrolled.
+/// Only the transcript view reads g and G as jumps.
 #[test]
-fn shift_g_follows_the_bottom_only_from_an_empty_composer() {
+fn shift_g_is_typed_and_leaves_a_scrolled_view_alone() {
     let mut harness = Harness::standalone(80, 24);
     fill_the_view(&mut harness);
     let shift_g = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
 
     harness.press(KeyCode::PageUp);
-    harness.type_text("draft");
+    assert!(harness.app.composer.is_empty());
     assert!(harness.app.handle_key(shift_g).is_none());
     assert!(harness.app.transcript.scrolled());
-    assert_eq!(harness.app.composer.lines(), ["draftG"]);
+    assert_eq!(harness.app.composer.lines(), ["G"]);
     assert!(harness.draw().contains("End = follow"));
-
-    harness.app.handle_key(ctrl(KeyCode::Char('c')));
-    assert!(harness.app.composer.is_empty());
-    assert!(harness.app.handle_key(shift_g).is_none());
-    assert!(!harness.app.transcript.scrolled());
-    assert!(harness.app.composer.is_empty());
-    assert!(!harness.draw().contains("End = follow"));
 }
 
 /// Every custom widget draws only inside the buffer it is given, so
@@ -5982,6 +5975,42 @@ fn up_and_down_walk_through_a_multi_line_entry_before_leaving_it() {
     );
     assert!(harness.app.composer.cursor_on_last_line());
     harness.press(KeyCode::Down);
+    assert_eq!(harness.app.composer_text(), "draft");
+}
+
+/// Ctrl+P and Ctrl+N walk a recalled multi-line entry the way Up and
+/// Down do: a line at a time inside it, and on to the neighbouring entry
+/// from its first or last line.
+#[test]
+fn ctrl_p_and_ctrl_n_walk_through_a_multi_line_entry_before_leaving_it() {
+    let mut harness = Harness::standalone(80, 24);
+    for line in ["first", "two\nlines"] {
+        harness.app.history.push(line);
+    }
+    harness.type_text("draft");
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Ctrl+P moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(harness.app.composer_text(), "first");
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Ctrl+N moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
     assert_eq!(harness.app.composer_text(), "draft");
 }
 

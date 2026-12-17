@@ -3053,7 +3053,7 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
             "status": "user_message",
             "id": id,
             "session_id": session_id,
-            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Agent '{id}' is still running in the background: after your reply, call agent__collect on it again in the same response."),
+            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Agent '{id}' is still running in the background: after your reply, call agent__collect on it again."),
         })
     };
 
@@ -3345,7 +3345,7 @@ async fn handle_wait(ctx: &mut RequestContext, args: &Value) -> Result<Value> {
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": format!("agent__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched agents are still running in the background: after your reply, wait again in the same response."),
+                "message": format!("agent__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched agents are still running in the background: after your reply, wait again."),
             });
         }
 

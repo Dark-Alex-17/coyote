@@ -1096,7 +1096,6 @@ impl App {
             turn_running: self.turn.is_some() || self.exiting,
             command_running: self.command_running,
             composer_empty: self.composer.is_empty(),
-            single_line: self.composer.lines().len() <= 1,
             cursor_on_first_line: self.composer.cursor_on_first_line(),
             cursor_on_last_line: self.composer.cursor_on_last_line(),
             modal: self.prompts.front().map(PendingPrompt::kind),

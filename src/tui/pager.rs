@@ -89,6 +89,13 @@ fn entries(messages: &[Message]) -> Vec<ChildEntry> {
                                 .unwrap_or_else(|_| other.to_string()),
                         },
                     });
+                    if let Some(reply) = result
+                        .forced_reply
+                        .as_deref()
+                        .filter(|t| !t.trim().is_empty())
+                    {
+                        entries.push(ChildEntry::Assistant(reply.to_string()));
+                    }
                 }
                 continue;
             }
@@ -3666,6 +3673,39 @@ mod tests {
                 ChildEntry::Assistant("Round one.".to_string()),
                 tool("first"),
                 ChildEntry::Assistant("Round two.".to_string()),
+                tool("second"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_forced_reply_follows_its_tool_unless_blank() {
+        use crate::client::MessageContentToolCalls;
+        use crate::function::{ToolCall, ToolResult};
+        let result = |name: &str, reply: &str| {
+            let call = ToolCall::new(name.to_string(), serde_json::json!({}), None);
+            let mut result = ToolResult::new(call, Value::String(format!("{name} out")));
+            result.forced_reply = Some(reply.to_string());
+            result
+        };
+        let messages = vec![Message::new(
+            MessageRole::Assistant,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![result("first", "On it."), result("second", " \n")],
+                String::new(),
+            )),
+        )];
+        let tool = |name: &str| ChildEntry::Tool {
+            call_id: String::new(),
+            name: name.to_string(),
+            args: "{}".to_string(),
+            output: format!("{name} out"),
+        };
+        assert_eq!(
+            entries(&messages),
+            vec![
+                tool("first"),
+                ChildEntry::Assistant("On it.".to_string()),
                 tool("second"),
             ]
         );

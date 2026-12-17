@@ -72,8 +72,7 @@ mod transcript {
     //!   chip and `End` brings them into view;
     //! - `todo__*` calls never take a transcript row; the Todo panel shows them;
     //! - Shift+Up and a mouse wheel notch detach the view like PgUp does; PgDn
-    //!   walks back to the bottom, and Shift+G jumps there only while the
-    //!   composer is empty;
+    //!   walks back to the bottom, and Shift+G is typed, not a jump there;
     //! - a streamed `<think>` span never shows in the assistant cell, during
     //!   the stream or after it, past the folded `Thinking` row it leaves;
     //! - a folded header cuts a long argument to its budget;
@@ -89,7 +88,7 @@ mod transcript {
     //! - a narrower terminal re-wraps the cells in place without duplicating
     //!   a row;
     //! - Shift+G with the view at the bottom is plain typing, before a scroll
-    //!   and right after a jump;
+    //!   and right after End;
     //! - a think span whose `</think>` arrives late (after a hold, or only at
     //!   the end of a reasoning-only reply) never shows;
     //! - Esc over a focused row mid-turn interrupts the turn;
@@ -520,13 +519,12 @@ mod transcript {
     }
 
     // ---------------------------------------------------------------------
-    // Shift+G is the keyboard's other way back to the bottom, but only from
-    // an empty composer: with a draft the letter is typed and the view stays
-    // where it is; once the draft is gone the same key clears the chip.
+    // Shift+G is a letter in the composer even while the view is scrolled,
+    // with a draft or without one, and the view stays where it is.
     // ---------------------------------------------------------------------
 
     #[test]
-    fn shift_g_follows_the_bottom_only_from_an_empty_composer() {
+    fn shift_g_types_the_letter_while_the_view_is_scrolled() {
         let (_guard, mut pty) = boot("shift-g", &[]);
         overflow_a_short_terminal(&mut pty);
 
@@ -548,22 +546,24 @@ mod transcript {
 
         pty.send(CTRL_C).unwrap();
         pty.read_for(Duration::from_millis(300));
-        pty.send(b"G").unwrap();
+        pty.send(b"Gx7").unwrap();
         pty.read_for(Duration::from_millis(500));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
-            !frame.contains(CHIP),
-            "Shift+G on the empty composer did not follow the bottom (the chip is still up):\n{frame}"
+            frame.contains(CHIP),
+            "Shift+G on the empty composer moved the view:\n{frame}"
         );
         assert!(
-            frame.contains("fillerline05"),
-            "Shift+G did not bring the newest output back into view:\n{frame}"
+            frame.contains("Gx7"),
+            "Shift+G on the empty composer was swallowed instead of typed:\n{frame}"
         );
         assert!(
             !frame.contains("draftG"),
             "the cleared draft is still on screen:\n{frame}"
         );
 
+        pty.send(CTRL_C).unwrap();
+        pty.read_for(Duration::from_millis(300));
         quit(pty);
     }
 
@@ -2449,9 +2449,8 @@ mod transcript {
     // =====================================================================
 
     // ---------------------------------------------------------------------
-    // Shift+G jumps to the bottom only while the view is scrolled AND
-    // the composer is empty. With the view at the bottom the letter is
-    // plain typing, before any scroll and again right after a jump.
+    // With the view at the bottom Shift+G is plain typing, before any
+    // scroll and again right after End brings the view back.
     // ---------------------------------------------------------------------
 
     #[test]
@@ -2474,33 +2473,23 @@ mod transcript {
         pty.send(CTRL_C).unwrap();
         pty.read_for(Duration::from_millis(300));
 
-        // Scrolled, empty composer: G jumps back and types nothing.
         let before = pty.raw().len();
         pty.send(PAGE_UP).unwrap();
         wait_for_squeezed_after(&mut pty, "End = follow", before, "the chip after PgUp");
-        pty.send(b"G").unwrap();
+        pty.send(END).unwrap();
         pty.read_for(Duration::from_millis(500));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
             !frame.contains(CHIP),
-            "Shift+G while scrolled on an empty composer did not follow the bottom:\n{frame}"
-        );
-        assert!(
-            shows_placeholder(&frame),
-            "Shift+G both jumped and typed its letter:\n{frame}"
+            "End did not follow the bottom:\n{frame}"
         );
 
-        // Right after the jump the view follows again: G is a letter once more.
         pty.send(b"Gx7").unwrap();
         pty.read_for(Duration::from_millis(500));
         let frame = ctrl_l_repaint(&mut pty);
         assert!(
             frame.contains("Gx7"),
-            "Shift+G right after a jump was swallowed instead of typed:\n{frame}"
-        );
-        assert!(
-            !frame.contains("GGx7"),
-            "the composer kept the G pressed to jump:\n{frame}"
+            "Shift+G right after End was swallowed instead of typed:\n{frame}"
         );
 
         pty.send(CTRL_C).unwrap();
