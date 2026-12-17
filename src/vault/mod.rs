@@ -204,6 +204,15 @@ impl Vault {
         }
     }
 
+    fn ensure_managed(&self) -> Result<()> {
+        if self.sandbox_mode {
+            bail!(
+                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
+            );
+        }
+        Ok(())
+    }
+
     /// The secret's value, masked, re-asked until it is non-empty.
     fn ask_secret_value(prompter: &dyn Prompter) -> Result<String> {
         let label = "Enter the secret value:";
@@ -222,11 +231,7 @@ impl Vault {
     }
 
     pub fn add_secret(&self, secret_name: &str, prompter: &dyn Prompter) -> Result<()> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         require_human(prompter, format_args!("add secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.set_secret_value(secret_name, &secret_value)?;
@@ -238,11 +243,7 @@ impl Vault {
     /// [`Self::add_secret`] with a value the caller already holds, for a
     /// wizard that asked for it itself.
     pub(crate) fn set_secret_value(&self, secret_name: &str, secret_value: &str) -> Result<()> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         let h = Handle::current();
         tokio::task::block_in_place(|| {
             h.block_on(self.provider_ref().set_secret(secret_name, secret_value))
@@ -252,11 +253,7 @@ impl Vault {
     }
 
     pub fn get_secret(&self, secret_name: &str, display_output: bool) -> Result<String> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         let h = Handle::current();
         let secret = tokio::task::block_in_place(|| {
             h.block_on(self.provider_ref().get_secret(secret_name))
@@ -270,11 +267,7 @@ impl Vault {
     }
 
     pub fn update_secret(&self, secret_name: &str, prompter: &dyn Prompter) -> Result<()> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         require_human(prompter, format_args!("update secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.update_secret_value(secret_name, &secret_value)?;
@@ -287,11 +280,7 @@ impl Vault {
     /// Unlike [`Self::set_secret_value`] it replaces a value the vault
     /// already has.
     pub(crate) fn update_secret_value(&self, secret_name: &str, secret_value: &str) -> Result<()> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         let h = Handle::current();
         tokio::task::block_in_place(|| {
             h.block_on(self.provider_ref().update_secret(secret_name, secret_value))
@@ -309,11 +298,7 @@ impl Vault {
 
     /// [`Self::delete_secret`] without its printed line.
     pub(crate) fn delete_secret_value(&self, secret_name: &str) -> Result<()> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         let h = Handle::current();
         tokio::task::block_in_place(|| h.block_on(self.provider_ref().delete_secret(secret_name)))?;
 
@@ -321,11 +306,7 @@ impl Vault {
     }
 
     pub fn list_secrets(&self, display_output: bool) -> Result<Vec<String>> {
-        if self.sandbox_mode {
-            bail!(
-                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
-            );
-        }
+        self.ensure_managed()?;
         let h = Handle::current();
         let secrets =
             tokio::task::block_in_place(|| h.block_on(self.provider_ref().list_secrets()))?;
