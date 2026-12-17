@@ -9440,6 +9440,39 @@ mod tests {
             assert!(ctx.app.mesh.stop().await.unwrap());
         }
 
+        /// `mesh__peers` with `with_status: true` reads the card of a trusted peer whose
+        /// path only rnsd holds and whose key only the peer table kept.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn peers_with_status_reads_the_card_of_a_peer_only_rnsd_and_the_peer_table_know() {
+            use crate::mesh::test_support::RestartedBesideRnsd;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-status-rnsd-only");
+            let restarted = RestartedBesideRnsd::start("mesh-tool-peers-status-rnsd-only").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(restarted.a.runtime.clone()).unwrap();
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({"with_status": true}),
+            )
+            .await
+            .unwrap();
+
+            let row = result["peers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["destination"] == restarted.to_b)
+                .cloned()
+                .unwrap_or_else(|| panic!("B missing from {result}"));
+            assert!(row["status"].is_object(), "{row}");
+            assert!(row.get("status_error").is_none(), "{row}");
+
+            restarted.stop().await;
+        }
+
         mod peers_session_tests {
             use super::*;
             use crate::config::Session;
