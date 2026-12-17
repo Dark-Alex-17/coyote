@@ -877,7 +877,7 @@ mod sessions_popup {
         screen(pty, |f| f.contains(TITLE) && f.contains(&expect))
     }
 
-    /// Spec: rows grouped Today / This week / Older by file mtime, newest
+    /// Rows grouped Today / This week / Older by file mtime, newest
     /// first; `s` sorts by name; the pop-up also opens on Alt+O s.
     #[test]
     fn alt_o_s_groups_rows_by_age_and_s_sorts_them_by_name() {
@@ -925,7 +925,7 @@ mod sessions_popup {
         quit_and_check(&mut pty);
     }
 
-    /// Spec: `n` asks for a name in a one-field form, then Leave
+    /// `n` asks for a name in a one-field form, then Leave
     /// `.session <name>`. A cold config lists only the temporary row.
     #[test]
     fn n_on_a_cold_config_starts_a_named_session() {
@@ -952,7 +952,7 @@ mod sessions_popup {
         quit_declining_save(&mut pty);
     }
 
-    /// Spec: Enter is Leave `.session <name>`; inside a session `D` is
+    /// Enter is Leave `.session <name>`; inside a session `D` is
     /// disabled on the current session, so its file stays. `D` waits for
     /// the divider the loader prints, since before it the pop-up is not
     /// inside the session and `D` would open the dialog.
@@ -995,7 +995,7 @@ mod sessions_popup {
         quit_declining_save(&mut pty);
     }
 
-    /// Spec: agent sessions come from every agent's session dirs; Enter on
+    /// Agent sessions come from every agent's session dirs; Enter on
     /// one is Leave `.agent <agent> <name>`.
     #[test]
     fn an_agent_session_is_listed_with_its_agent_and_enter_opens_it_there() {
