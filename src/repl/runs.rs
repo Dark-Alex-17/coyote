@@ -672,6 +672,7 @@ mod tests {
     }
 
     /// Where run `id` logs, as `.runs show` reports it.
+    #[cfg(unix)]
     async fn run_log_path(paths: &RunsPaths, id: RunId) -> std::path::PathBuf {
         let report = actions::perform(paths, RunsAction::Show(id)).await.unwrap();
         let record: serde_json::Value =

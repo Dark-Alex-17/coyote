@@ -16,6 +16,7 @@ const META_FILE: &str = "meta.json";
 const STDIN_FILE: &str = "stdin";
 const USAGE_FILE: &str = "usage.json";
 const KILLED_FILE: &str = "killed";
+#[cfg(unix)]
 const CHILD_PGID_FILE: &str = "child.pgid";
 const FIRST_ID: u64 = 1;
 
@@ -121,10 +122,12 @@ pub(crate) fn is_killed(paths: &RunsPaths, id: RunId) -> bool {
 
 /// The process group of the run child, which the run's wrapper records
 /// while the child is alive so a pause can stop the child itself.
+#[cfg(unix)]
 pub(crate) fn write_child_pgid(paths: &RunsPaths, id: RunId, pgid: u32) -> Result<()> {
     write_record_file(paths, id, CHILD_PGID_FILE, pgid.to_string())
 }
 
+#[cfg(unix)]
 pub(crate) fn read_child_pgid(paths: &RunsPaths, id: RunId) -> Result<Option<u32>> {
     let file = record_dir(paths, id).join(CHILD_PGID_FILE);
     let Some(bytes) = read_optional(&file)? else {
@@ -137,6 +140,7 @@ pub(crate) fn read_child_pgid(paths: &RunsPaths, id: RunId) -> Result<Option<u32
     Ok(Some(pgid))
 }
 
+#[cfg(unix)]
 pub(crate) fn remove_child_pgid(paths: &RunsPaths, id: RunId) -> Result<()> {
     let file = record_dir(paths, id).join(CHILD_PGID_FILE);
     ignore_missing(std::fs::remove_file(&file), &file)
@@ -320,7 +324,7 @@ mod tests {
     }
 
     #[test]
-    fn stdin_usage_and_pgid_round_trip() {
+    fn stdin_and_usage_round_trip() {
         let dir = TempDir::new("runs-files");
         let paths = RunsPaths::under(&dir.path);
         let id = RunId(5);
@@ -336,13 +340,23 @@ mod tests {
 
         assert_eq!(read_stdin(&paths, id).unwrap(), None);
         assert_eq!(read_usage(&paths, id).unwrap(), None);
-        assert_eq!(read_child_pgid(&paths, id).unwrap(), None);
         write_stdin(&paths, id, b"piped\n").unwrap();
         write_usage(&paths, id, &usage).unwrap();
-        write_child_pgid(&paths, id, 31337).unwrap();
 
         assert_eq!(read_stdin(&paths, id).unwrap(), Some(b"piped\n".to_vec()));
         assert_eq!(read_usage(&paths, id).unwrap(), Some(usage));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn child_pgid_round_trips() {
+        let dir = TempDir::new("runs-pgid");
+        let paths = RunsPaths::under(&dir.path);
+        let id = RunId(5);
+
+        assert_eq!(read_child_pgid(&paths, id).unwrap(), None);
+        write_child_pgid(&paths, id, 31337).unwrap();
+
         assert_eq!(read_child_pgid(&paths, id).unwrap(), Some(31337));
         remove_child_pgid(&paths, id).unwrap();
         remove_child_pgid(&paths, id).unwrap();
