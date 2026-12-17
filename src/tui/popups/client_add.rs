@@ -19,6 +19,8 @@ use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
 use crate::tui::plain_text;
 use crate::tui::theme::Theme;
+use crate::utils::home_relative;
+use crate::vault::collecting_notices;
 use anyhow::{anyhow, bail};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
@@ -54,6 +56,7 @@ const RESULT_HINTS: HintLadder = &[&["Enter ok"]];
 #[derive(Debug, Default)]
 pub(crate) struct Data {
     providers: Vec<String>,
+    config_path: String,
 }
 
 #[derive(Debug, Default)]
@@ -65,6 +68,7 @@ pub(crate) async fn load(_ctx: &RequestContext) -> anyhow::Result<Data> {
             .into_iter()
             .map(str::to_string)
             .collect(),
+        config_path: home_relative(&paths::config_file()),
     })
 }
 
@@ -91,6 +95,7 @@ enum Mode {
 /// locked, and the one the add waits on.
 struct Asking {
     provider: String,
+    config_path: String,
     /// Every label asked so far, so a question asked again can be told
     /// apart from its reason.
     asked: Vec<String>,
@@ -116,9 +121,10 @@ struct Question {
 }
 
 impl Asking {
-    fn new(provider: String) -> Self {
+    fn new(provider: String, config_path: String) -> Self {
         let mut asking = Self {
             provider,
+            config_path,
             asked: Vec::new(),
             answered: Vec::new(),
             question: None,
@@ -143,6 +149,10 @@ impl Asking {
         if let Some(question) = &self.question {
             form.append(question_field(question));
         }
+        form.set_notes(&[format!(
+            "Saved to {} (with a backup). Restart coyote for the change to take effect.",
+            self.config_path
+        )]);
         form.set_banner(self.banner.clone());
         self.form = form;
     }
@@ -426,7 +436,12 @@ impl State {
         let Some(provider) = self.list.get_mut().selected_key().map(str::to_string) else {
             return PopupOutcome::None;
         };
-        self.mode = Mode::Ask(Box::new(Asking::new(provider.clone())));
+        let config_path = self
+            .data
+            .as_ref()
+            .map(|data| data.config_path.clone())
+            .unwrap_or_default();
+        self.mode = Mode::Ask(Box::new(Asking::new(provider.clone(), config_path)));
         PopupOutcome::Run(add_job(provider))
     }
 }
@@ -448,25 +463,28 @@ fn add_job(provider: String) -> PopupJob {
             AddClientDispatch::AddClient => {}
         }
         let mut notices: Vec<String> = Vec::new();
-        let added = thread::scope(|scope| {
+        let (added, vault_notices) = thread::scope(|scope| {
             scope
                 .spawn(|| {
                     let runtime = tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(1)
                         .enable_all()
                         .build()?;
-                    runtime.block_on(add_client_with_provider(
-                        &config_path,
-                        &app.vault,
-                        prompter,
-                        &app.config.clients,
-                        &mut |text| notices.push(text.to_string()),
-                        Some(provider),
-                    ))
+                    anyhow::Ok(
+                        runtime.block_on(collecting_notices(add_client_with_provider(
+                            &config_path,
+                            &app.vault,
+                            prompter,
+                            &app.config.clients,
+                            &mut |text| notices.push(text.to_string()),
+                            Some(provider),
+                        ))),
+                    )
                 })
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-        });
+        })?;
+        notices.extend(vault_notices);
         match added {
             Ok(added) => {
                 notices.push(added_client_message(&added, &config_path));
@@ -586,6 +604,7 @@ fn draw_form(asking: &Asking, upper: Rect, buf: &mut Buffer, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::ALL_PROVIDER_MODELS;
     use crate::config::AppState;
     use crate::config::add_client::add_client_interactive;
     use crate::events::Origin;
@@ -617,6 +636,7 @@ mod tests {
     ];
     const ADDED: &str = "Added client 'lab-box' to ~/.config/coyote/config.yaml.\n\
                          Restart coyote for the change to take effect.";
+    const CONFIG_PATH: &str = "~/.config/coyote/config.yaml";
     const CONFIG: &str = "model: openai:gpt-4o\nclients:\n- type: openai\n  \
                           api_key: '{{OPENAI_API_KEY}}'\n";
 
@@ -624,6 +644,7 @@ mod tests {
         let mut state = State::new(OpenOpts { filter: None });
         state.set_data(Data {
             providers: PROVIDERS.iter().map(ToString::to_string).collect(),
+            config_path: CONFIG_PATH.to_string(),
         });
         state
     }
@@ -883,6 +904,48 @@ mod tests {
     }
 
     #[test]
+    fn a_live_question_shows_its_default_and_help_with_the_answer_hints() {
+        let mut state = asking();
+        answered(
+            &mut state,
+            PromptAction::Input,
+            "Provider Name (required):",
+            "lab-box",
+        );
+        answered(
+            &mut state,
+            PromptAction::Input,
+            "API Base (required):",
+            OFFLINE_API_BASE,
+        );
+        let _answers = ask(
+            &mut state,
+            Box::new(PromptRequest {
+                default: Some(serde_json::json!("llama3.3")),
+                help: Some(MODELS_HELP.to_string()),
+                ..*request(PromptAction::Input, "LLMs to add (required):")
+            }),
+        );
+        for (width, height) in [(120, 36), (80, 24)] {
+            let screen = draw(&state, width, height);
+            for shown in ["llama3.3", "Fetch models failed", "▸"] {
+                assert!(screen.contains(shown), "{shown}: {screen}");
+            }
+            assert!(
+                screen.contains(&format!("Saved to {CONFIG_PATH} (with a backup).")),
+                "{screen}"
+            );
+            let border = hint_row(&screen).split(['└', '┘']).nth(1).unwrap_or("");
+            assert_eq!(
+                border.trim_matches(['─', ' ']),
+                "Enter answer  Esc cancel",
+                "{screen}"
+            );
+            insta::assert_snapshot!(format!("client_add_live_question_{width}x{height}"), screen);
+        }
+    }
+
+    #[test]
     fn a_question_asked_again_shows_why_in_place_of_the_refused_answer() {
         let mut state = asking();
         answered(
@@ -947,7 +1010,7 @@ mod tests {
 
     #[test]
     fn an_answer_with_no_field_to_read_cancels() {
-        let mut asking = Asking::new("openai".to_string());
+        let mut asking = Asking::new("openai".to_string(), CONFIG_PATH.to_string());
         let (reply, answers) = mpsc::channel();
         asking.question = Some(Question {
             label: "Missing".to_string(),
@@ -1027,8 +1090,16 @@ mod tests {
             PopupOutcome::None
         ));
         assert_eq!(state.pane(), PopupPane::Filter);
-        let screen = draw(&state, 120, 36);
-        assert!(screen.contains(ANOTHER_RUN), "{screen}");
+        for (width, height) in [(120, 36), (80, 24)] {
+            let screen = draw(&state, width, height);
+            assert!(screen.contains(ANOTHER_RUN), "{screen}");
+            assert!(
+                hint_row(&screen)
+                    .contains(&format!("type to filter  {MOVE}  Enter next  Esc cancel")),
+                "{screen}"
+            );
+            insta::assert_snapshot!(format!("client_add_busy_{width}x{height}"), screen);
+        }
 
         state.on_context(&cx(true, false));
         drop(detached(press(&mut state, PopupKey::Enter)));
@@ -1179,6 +1250,49 @@ mod tests {
         assert_eq!(
             store.vault.get_secret("LAB_BOX_API_KEY", false).unwrap(),
             "sk-lab"
+        );
+    }
+
+    /// The vault's confirmation of a stored key reaches the job's output,
+    /// which the vault only collects in place of printing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_vault_confirmation_lands_in_the_output() {
+        let _tui_on = OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let _guard = TestConfigDirGuard::new("client-add-vault-notice");
+        fs::write(paths::config_file(), CONFIG).unwrap();
+        let store = TempLocalVault::new("client-add-vault-notice");
+        let app = Arc::new(AppState {
+            vault: Arc::new(store.vault.clone()),
+            ..AppState::test_default()
+        });
+        let model = ALL_PROVIDER_MODELS
+            .iter()
+            .find(|provider| provider.provider == "cohere")
+            .and_then(|provider| provider.models.iter().find(|m| m.model_type == "chat"))
+            .map(|m| m.name.clone())
+            .unwrap();
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("lab-box".to_string()),
+            PromptAnswer::Text("sk-lab".to_string()),
+            PromptAnswer::Selected(model),
+            PromptAnswer::Confirmed(false),
+        ]);
+        let job = job("cohere");
+
+        let output = spawn_work(async move { job(&app, &prompter) })
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(
+            output.contains("Secret 'LAB-BOX-API-KEY' added to the vault."),
+            "{output}"
+        );
+        assert!(
+            output.ends_with("Restart coyote for the change to take effect."),
+            "{output}"
         );
     }
 }
