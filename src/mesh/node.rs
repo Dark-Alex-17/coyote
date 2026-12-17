@@ -16105,6 +16105,84 @@ mod tests {
         beside.stop().await;
     }
 
+    /// A leave beside an rnsd that never answers still hands a farewell its link carried
+    /// and the peer never answered to the propagation node, within the farewell's budget:
+    /// no path table is read between the link and the post.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_beside_an_rnsd_that_never_answers_is_held_when_its_link_goes_unanswered() {
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-farewell-held-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::hanging().await;
+        let rnsd_dir = TempDir::new("node-farewell-held-hung-rnsd");
+        let node = TestNode::new("node-farewell-held-hung")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop_answering();
+
+        let started = Instant::now();
+        let outcome = node.runtime.send_farewell().await;
+        let took = started.elapsed();
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                held: 1,
+                ..FarewellOutcome::default()
+            },
+            "after {took:?}"
+        );
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        assert_eq!(
+            stub.take_farewells().len(),
+            1,
+            "the link carried the farewell"
+        );
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the held farewell");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+        posting.stop().await;
+        relay.stop().await;
+    }
+
     /// With no trusted peer, neither a leave nor a bulletin reads rnsd's path table.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

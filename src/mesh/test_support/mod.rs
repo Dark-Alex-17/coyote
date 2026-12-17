@@ -1401,11 +1401,12 @@ impl FakeNode {
 }
 
 /// Serves `/message` the way a peer's slot does, minus the slot: each body is decoded,
-/// kept, and acknowledged by id.
+/// kept, and acknowledged by id, or left unanswered once `silent` is set.
 #[cfg(unix)]
 #[derive(Default)]
 struct MessageRecorder {
     seen: Mutex<Vec<PeerBody>>,
+    silent: AtomicBool,
 }
 
 #[cfg(unix)]
@@ -1416,7 +1417,11 @@ impl Handler for MessageRecorder {
             Ok(body) => {
                 let reply = received_reply(&body.id);
                 self.seen.lock().push(body);
-                Reply::Value(reply)
+                if self.silent.load(Ordering::Relaxed) {
+                    Reply::Silent
+                } else {
+                    Reply::Value(reply)
+                }
             }
             Err(_) => Reply::Code(RefusalCode::InvalidData),
         }
@@ -1621,6 +1626,12 @@ impl PeerStub {
         });
         *seen = rest;
         farewells
+    }
+
+    /// Keeps every `/message` body that arrives from now on and answers none, so the
+    /// sender's request runs out with its link up.
+    pub(crate) fn stop_answering(&self) {
+        self.recorder.silent.store(true, Ordering::Relaxed);
     }
 
     pub(crate) async fn stop(self) {
