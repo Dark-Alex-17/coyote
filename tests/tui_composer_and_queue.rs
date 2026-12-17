@@ -2733,15 +2733,15 @@ mod editor_status_history_reset_and_bare_agent {
     }
 
     // ---------------------------------------------------------------------
-    // A bare `.agent` is not a rewind barrier.
+    // A bare `.agent` opens the Agents pop-up and is not a rewind barrier.
     // ---------------------------------------------------------------------
 
-    /// `before`, a bare `.agent` (prints its usage, engages nothing),
-    /// `after`. The picker offers BOTH prompts with no stop notice; choosing
-    /// `before` pops both exchanges and prefills `before`; the composer then
-    /// runs another exchange.
+    /// `before`, a bare `.agent` (opens the Agents pop-up, which Esc
+    /// closes, and engages nothing), `after`. The picker offers BOTH
+    /// prompts with no stop notice; choosing `before` pops both exchanges
+    /// and prefills `before`; the composer then runs another exchange.
     #[test]
-    fn a_bare_dot_agent_usage_print_is_not_a_rewind_barrier() {
+    fn a_bare_dot_agent_opens_its_popup_and_is_not_a_rewind_barrier() {
         let dir = fresh_config_dir("bare-agent");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config_with(&dir, "");
@@ -2751,18 +2751,28 @@ mod editor_status_history_reset_and_bare_agent {
         pty.read_for(Duration::from_millis(400));
 
         dry_run_exchange(&mut pty, "before-w4a");
-        let agent_at = pty.raw().len();
         pty.send(b".agent\r").unwrap();
-        pty.read_for(Duration::from_millis(2000));
-        let printed = since(&pty, agent_at);
-        let flat = squeezed(&printed);
+        let open_at = repaint_until(&mut pty, 60, 100, |f| {
+            squeezed(f).contains("\u{250c}Agents")
+        });
+        let open = since(&pty, open_at);
+        let flat = squeezed(&open);
         assert!(
-            flat.contains(".agent"),
-            "the bare `.agent` command left no cell:\n{printed}"
+            flat.contains("\u{250c}Agents"),
+            "the bare `.agent` command opened no Agents pop-up:\n{open}"
         );
         assert!(
-            !flat.contains("Rewindto"),
-            "a bare `.agent` opened the rewind picker?\n{printed}"
+            !flat.contains("Usage:") && !flat.contains("Rewindto"),
+            "a bare `.agent` reached the REPL or opened the rewind picker:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let closed_at = repaint_until(&mut pty, 60, 100, |f| {
+            !squeezed(f).contains("\u{250c}Agents")
+        });
+        let closed = since(&pty, closed_at);
+        assert!(
+            !squeezed(&closed).contains("\u{250c}Agents"),
+            "Esc did not close the Agents pop-up:\n{closed}"
         );
         dry_run_exchange(&mut pty, "after-w4a");
 
@@ -2775,14 +2785,14 @@ mod editor_status_history_reset_and_bare_agent {
         }
         if !band_flat.contains("before-w4a") {
             misses.push(format!(
-                "a bare `.agent` (usage only) cut the rewind rows: `before-w4a` is not offered:\n\
+                "a bare `.agent` (pop-up only) cut the rewind rows: `before-w4a` is not offered:\n\
              {picker}"
             ));
         }
         if squeezed(&since(&pty, picker_at)).contains(&squeezed(STOP_NOTICE)) {
             misses.push(format!(
-                "the picker says it stops at a session command though `.agent` only printed its \
-             usage:\n{}",
+                "the picker says it stops at a session command though `.agent` only opened its \
+             pop-up:\n{}",
                 since(&pty, picker_at)
             ));
         }

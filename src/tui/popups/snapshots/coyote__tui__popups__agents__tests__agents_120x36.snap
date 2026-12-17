@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/agents.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ Agents ────────────────────────────────────────────────────────────────────────────────────────── /agent · Alt+O a ┐ 
+ │   Agent       Description                              Sessions  │ writer                                          │ 
+ │   coder       Implements a change end to end                  4  │ ~/.config/coyote/agents/writer/config.yaml      │ 
+ │   researcher  Looks things up and cites sources               1  │                                                 │ 
+ │ ▸ writer      Drafts posts and docs in your voice             2  │ Variables                                       │ 
+ │   triage      graph · sorts incoming issues                   -  │ audience *  required                            │ 
+ │                                                                  │ tone  default friendly                          │ 
+ │                                                                  │ max_words  default 800                          │ 
+ │                                                                  │ output_dir  default ~/drafts                    │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │ Starters                                        │ 
+ │                                                                  │ 1. Draft a post from my notes                   │ 
+ │                                                                  │ 2. Tighten this paragraph                       │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │ ─────────────────────────────────────────────── │ 
+ │                                                                  │ Enter    start: new session or resume one       │ 
+ │                                                                  │ i        info: only while 'writer' is running   │ 
+ │                                                                  │ E        edit config: only while 'writer' is    │ 
+ │                                                                  │          running                                │ 
+ │ 4 agents                                                         │ x        exit: only while 'writer' is running   │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close                                                         
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0
