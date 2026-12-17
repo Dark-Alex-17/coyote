@@ -186,7 +186,6 @@ fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// True when `line` starts with an `HH:MM:SS ` stamp.
 fn stamped(line: &str) -> bool {
     let bytes = line.as_bytes();
     bytes.len() >= 9

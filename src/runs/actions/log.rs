@@ -143,7 +143,6 @@ async fn interrupted() {
     }
 }
 
-/// What was printed is the whole result.
 fn written() -> ActionReport {
     ActionReport {
         outcomes: Vec::new(),

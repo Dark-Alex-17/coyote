@@ -116,8 +116,8 @@ fn dropping_the_handle_stops_the_daemon_and_lets_it_clean_up() {
 
     drop(daemon);
 
-    // The handle leaves the socket to a daemon that stopped on SIGTERM, so
-    // its absence shows the daemon shut down on its own terms.
+    // A daemon that stops on SIGTERM removes its own socket, so the socket's
+    // absence shows it shut down on its own terms.
     assert!(!socket.exists(), "the socket outlived the daemon");
     assert!(
         !runs_dir.join("daemon.pid").exists(),

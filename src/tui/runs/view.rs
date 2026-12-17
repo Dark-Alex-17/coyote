@@ -572,8 +572,8 @@ impl RunsView<'_> {
         }
     }
 
-    /// What `--run-show` tells of `run`, a field a line, and the last line
-    /// of its log.
+    /// The fields `--run-show` prints for `run` except its prompt, one per
+    /// line, and the last line of its log.
     fn details_lines(&self, run: &RunRecord) -> Vec<Line<'static>> {
         let theme = self.theme;
         let (glyph, status_style) = status_look(run.status, theme);
@@ -1227,8 +1227,8 @@ impl StageCounts {
     }
 }
 
-/// `3 running . 1 paused . 3 waiting` for the title, leaving out what is
-/// zero; None when nothing is active.
+/// The non-zero running, paused and waiting counts joined by `SEPARATOR`,
+/// for the title; None when nothing is active.
 fn counts_text(runs: &[RunRecord]) -> Option<String> {
     let parts = StageCounts::of(runs).active_parts();
     (!parts.is_empty()).then(|| parts.join(SEPARATOR))
@@ -1244,8 +1244,9 @@ fn all_header(runs: &[RunRecord]) -> String {
     parts.join(SEPARATOR)
 }
 
-/// `reviews . parallel 3 . running . 2 running, 1 queued, 136 finished`, or
-/// `idle` in place of the state and counts when the group has no runs.
+/// The name, `parallel N`, the state and the running, queued and finished
+/// counts joined by `SEPARATOR`, or `idle` in place of the state and counts
+/// when the group has no runs.
 fn group_header(summary: &GroupSummary) -> String {
     let mut parts = vec![
         strip_control(&summary.name),

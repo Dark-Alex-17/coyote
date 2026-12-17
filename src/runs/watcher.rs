@@ -20,7 +20,7 @@ const MAX_BACKOFF: Duration = Duration::from_secs(5);
 /// moment after the watcher starts, so the first few are expected.
 const QUIET_FAILURES: u32 = 3;
 
-/// The daemon the watcher runs in.
+/// Where the watcher reads the runs and resumes groups: the daemon.
 pub(crate) trait RunsSource {
     fn snapshot(&mut self) -> impl Future<Output = Result<RunsSnapshot>> + Send;
     fn resume_group(&mut self, name: &str) -> impl Future<Output = Result<()>> + Send;

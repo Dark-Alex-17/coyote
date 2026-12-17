@@ -39,8 +39,8 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// stop and a start when the daemon is replaced.
 const AUTOSTART_LOCK_WAIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(50);
-/// A daemon that exits before it answers is started again, up to this
-/// many times in all, within `START_TIMEOUT`.
+/// A daemon that exits before it answers is restarted, up to this many
+/// starts in all, within `START_TIMEOUT`.
 const START_ATTEMPTS: usize = 3;
 /// A pause before each restart, so whatever made the last daemon exit has
 /// time to clear instead of the attempts running out in a few milliseconds.

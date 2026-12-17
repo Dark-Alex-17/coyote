@@ -28,7 +28,6 @@ pub struct RunsSandbox {
 }
 
 impl RunsSandbox {
-    /// A sandbox whose cache dir is `<root>/<subdir>`.
     pub fn new(cache_subdir: &str) -> Self {
         let root = env::temp_dir().join(format!(
             "crt-{}-{}",
@@ -84,7 +83,6 @@ impl Drop for RunsSandbox {
     }
 }
 
-/// The pid `daemon.json` in `runs_dir` names, if it can be read.
 pub fn daemon_info_pid(runs_dir: &Path) -> Option<u32> {
     let text = fs::read_to_string(runs_dir.join("daemon.json")).ok()?;
     let info: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -193,7 +191,6 @@ impl AutostartSandbox {
         self.watched.push(pid);
     }
 
-    /// Runs `coyote` with `args` to completion.
     pub fn run(&self, args: &[&str]) -> Output {
         self.sandbox
             .command()
@@ -203,8 +200,6 @@ impl AutostartSandbox {
             .unwrap()
     }
 
-    /// Runs `count` copies of `coyote` with `args` at once and returns
-    /// their outputs.
     pub fn run_concurrently(&self, count: usize, args: &[&str]) -> Vec<Output> {
         let children: Vec<Child> = (0..count)
             .map(|_| {

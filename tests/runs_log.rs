@@ -20,7 +20,6 @@ const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 const RUN_DEADLINE: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(50);
 
-/// `coyote <args>` in `sandbox` to completion.
 fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {
     sandbox
         .command()
@@ -64,7 +63,6 @@ fn gated_child(sandbox: &RunsSandbox, name: &str, gate: &Path) -> PathBuf {
     )
 }
 
-/// Queues a run of `child` and returns its id.
 fn submit(sandbox: &RunsSandbox, child: &Path) -> u64 {
     let output = sandbox
         .command()
@@ -170,7 +168,6 @@ impl Drop for Spawned {
     }
 }
 
-/// The log line without its `HH:MM:SS ` stamp.
 fn unstamped(line: &str) -> &str {
     &line[9..]
 }
@@ -361,8 +358,6 @@ fn wait_on_a_group_waits_for_each_of_its_unfinished_runs() {
     assert!(lines[0].starts_with(&format!("run {first} ended: success after ")));
     assert!(lines[1].starts_with(&format!("run {second} ended: success after ")));
 }
-
-// Usage-probe delta: edge cases from the spec not covered above.
 
 #[test]
 fn the_log_of_an_unfinished_run_has_a_header_and_no_footer() {
@@ -557,7 +552,6 @@ const HOSTILE_LINE: &str = "printf '\\033[31mred\\033[0m|\\033]52;c;cHduZWQ=\\00
 /// A run label carrying an OSC 0 title, a BEL and an erase CSI.
 const HOSTILE_LABEL: &str = "lab\x1b]0;pwn\x07el\x1b[2Jx";
 
-/// Queues a run of `child` labelled `label` and returns its id.
 fn submit_labelled(sandbox: &RunsSandbox, child: &Path, label: &str) -> u64 {
     let output = sandbox
         .command()
@@ -571,7 +565,6 @@ fn submit_labelled(sandbox: &RunsSandbox, child: &Path, label: &str) -> u64 {
     record["id"].as_u64().unwrap()
 }
 
-/// A finished run of the hostile child with the hostile label.
 fn finished_hostile_run(sandbox: &RunsSandbox) -> u64 {
     let child = child_script(sandbox, "hostile.sh", HOSTILE_LINE);
     let id = submit_labelled(sandbox, &child, HOSTILE_LABEL);

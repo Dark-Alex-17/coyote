@@ -664,8 +664,6 @@ fn child_group(pgid: u32, own: libc::pid_t) -> Option<libc::pid_t> {
     (group > 1 && group != own).then_some(group)
 }
 
-/// The group to signal for the `pgid` run `id` records, or why it is
-/// refused.
 #[cfg(unix)]
 fn signalable_group(id: RunId, pgid: u32, own: libc::pid_t) -> Result<libc::pid_t, String> {
     child_group(pgid, own).ok_or_else(|| {
@@ -746,7 +744,6 @@ fn failed(id: RunId, err: &anyhow::Error) -> Outcome {
     refused(id, format!("run {id}: {err:#}"))
 }
 
-/// `message` when the action on `id` succeeded, its error otherwise.
 fn settled(id: RunId, result: Result<()>, message: String) -> Outcome {
     match result {
         Ok(()) => ok(id, message),

@@ -16,7 +16,6 @@ use std::path::Path;
 use std::str::Chars;
 use std::time::Duration;
 
-/// How often following and waiting look at a run again.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
 /// How much of a log `tail_lines` reads per step back from its end.

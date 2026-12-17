@@ -58,8 +58,6 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// Asserts `output` exited with `code` and printed exactly `stdout` and
-/// `stderr`.
 fn assert_printed(output: &Output, code: i32, stdout: &str, stderr: &str) {
     assert_eq!(output.status.code(), Some(code), "{}", describe(output));
     assert_eq!(text(&output.stdout), stdout, "{}", describe(output));

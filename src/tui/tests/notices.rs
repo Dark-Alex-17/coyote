@@ -2731,7 +2731,8 @@ fn run_notices(notifications: RunNotifications) -> Harness {
     Harness::new(80, 24, config, footer)
 }
 
-/// What the runs feed sends for one step of run `id`.
+/// Files a notice for one step of run `id`, sent as `UiMsg::RunNotice` as
+/// the feed would.
 fn file_run(harness: &mut Harness, hook: HookEvent, id: u64, status: RunStatus) {
     harness.app.handle_msg(UiMsg::RunNotice {
         hook,

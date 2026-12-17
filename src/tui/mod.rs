@@ -1897,7 +1897,6 @@ impl App {
                         };
                         self.move_notice_selection(|list, store| list.move_by(step, store));
                     }
-                    // A wheel notch steps one row, as a key does.
                     Layer::Overlay(OverlayKind::Runs) => {
                         let step = match mouse.kind {
                             MouseEventKind::ScrollUp => -1,

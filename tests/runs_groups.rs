@@ -60,15 +60,12 @@ fn describe(output: &Output) -> String {
     )
 }
 
-/// Asserts `output` exited with `code` and printed exactly `stdout` and
-/// `stderr`.
 fn assert_printed(output: &Output, code: i32, stdout: &str, stderr: &str) {
     assert_eq!(output.status.code(), Some(code), "{}", describe(output));
     assert_eq!(text(&output.stdout), stdout, "{}", describe(output));
     assert_eq!(text(&output.stderr), stderr, "{}", describe(output));
 }
 
-/// Asserts `output` is a refusal printing `message`.
 fn assert_refused(output: &Output, message: &str) {
     assert_printed(output, 1, "", &format!("error: {message}\n"));
 }
@@ -118,7 +115,6 @@ fn status(sandbox: &RunsSandbox, id: u64) -> Value {
     record["status"].clone()
 }
 
-/// The `--list-run-groups --json` entry of `name`, if the group exists.
 fn group(sandbox: &RunsSandbox, name: &str) -> Option<Value> {
     let output = coyote(sandbox, &["--list-run-groups", "--json"]);
     assert!(output.status.success(), "{}", describe(&output));
@@ -158,7 +154,6 @@ fn wait_for_status(sandbox: &RunsSandbox, id: u64, wanted: &str) {
     });
 }
 
-/// Asserts run `id` stays `wanted` for the whole `STILL_WINDOW`.
 fn assert_stays(sandbox: &RunsSandbox, id: u64, wanted: &str) {
     let until = Instant::now() + STILL_WINDOW;
     while Instant::now() < until {
@@ -382,8 +377,8 @@ fn a_group_pause_stops_new_starts_and_leaves_the_running_run_going() {
     wait_until("the child's group to end", || !group_alive(pgid));
 }
 
-/// A group start lets the group's queued run start but leaves a run paused
-/// on its own paused, its child making no progress after the start.
+/// A group start releases the group's queued run but leaves a run paused on
+/// its own still paused, its child making no progress.
 #[test]
 fn a_group_start_keeps_a_run_paused_on_its_own_frozen() {
     let sandbox = AutostartSandbox::new("cache");

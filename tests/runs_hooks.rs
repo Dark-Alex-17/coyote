@@ -100,7 +100,6 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// The contents of `file` once `done` accepts them.
 fn wait_for_file(file: &Path, done: impl Fn(&str) -> bool) -> String {
     wait_until(&file.display().to_string(), || {
         fs::read_to_string(file).is_ok_and(|contents| done(&contents))
@@ -204,8 +203,6 @@ fn age_daemon_record(runs_dir: &Path) {
     assert_eq!(recorded_version(runs_dir).as_deref(), Some(OLD_VERSION));
 }
 
-/// Asserts the next listing replaced the idle daemon `old_pid` with one
-/// that recorded this Coyote's version.
 fn assert_replaced_by_listing(sandbox: &RunsSandbox, old_pid: u32) {
     let output = succeed(sandbox, &[LIST_RUN_GROUPS]);
 

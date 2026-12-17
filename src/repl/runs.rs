@@ -408,7 +408,6 @@ fn takes_values(arg: &Arg) -> bool {
     arg.get_action().takes_values()
 }
 
-/// What the shell completer of `flag` offers for `typed`.
 fn flag_values(command: &Command, flag: &str, typed: &str) -> Vec<(String, Option<String>)> {
     let Some(completer) = find_arg(command, flag).and_then(|arg| arg.get::<ArgValueCompleter>())
     else {
@@ -666,7 +665,6 @@ mod tests {
         ids.iter().copied().map(RunId).collect()
     }
 
-    /// What `.runs <args>` printed.
     async fn printed(paths: &RunsPaths, tui: bool, args: &str) -> Vec<(Stream, String)> {
         let _capture = capture::install();
         run_with(paths, tui, args).await;

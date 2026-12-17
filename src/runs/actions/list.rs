@@ -271,8 +271,8 @@ where
     Some(sections.join("\n\n"))
 }
 
-/// The group name, its status, its parallel limit and the count of runs in
-/// each stage, joined by `SEPARATOR`, leaving out the stages with no runs.
+/// The group name and status, then the parallel limit and the non-empty
+/// stage counts (comma-separated), joined by `SEPARATOR`.
 fn section_header(section: &Section) -> String {
     let StageCounts {
         running,
@@ -444,7 +444,6 @@ where
     lines.join("\n")
 }
 
-/// `failed (exit 1)`, or the status word.
 fn show_status(record: &RunRecord) -> String {
     match (record.status, record.exit_code) {
         (RunStatus::Failed, Some(code)) => format!("failed (exit {code})"),
@@ -452,7 +451,6 @@ fn show_status(record: &RunRecord) -> String {
     }
 }
 
-/// `  key        value` and, after the value, `key  value` for each pair.
 fn field_line(key: &str, value: &str, pairs: &[(&str, String)]) -> String {
     let mut line = format!("{INDENT}{key:<FIELD_WIDTH$}{COLUMN_GAP}{value}");
     if !pairs.is_empty() {
@@ -464,8 +462,6 @@ fn field_line(key: &str, value: &str, pairs: &[(&str, String)]) -> String {
     line
 }
 
-/// Turns, tool calls, tokens in and out, and the cost, joined by
-/// `SEPARATOR`; the tokens and the cost only when known.
 fn usage_text(usage: &RunUsage) -> String {
     let mut parts = vec![
         format!("{} turns", usage.turns),

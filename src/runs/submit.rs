@@ -21,7 +21,6 @@ use std::io::{self, Read};
 use std::iter::Peekable;
 use std::path::{Path, PathBuf};
 
-/// The group a run goes to when `--run-group` is not given.
 pub(crate) const DEFAULT_GROUP: &str = "default";
 const JSON_ARG: &str = "json";
 const FILE_ARG: &str = "file";
@@ -187,7 +186,6 @@ impl SubmitRequest {
         })
     }
 
-    /// The record of the run, with `captured` as the environment it keeps.
     pub(crate) fn meta(&self, captured: &CapturedEnv) -> RunMeta {
         RunMeta {
             agent: self.agent.clone(),
@@ -507,7 +505,6 @@ mod tests {
         Local.with_ymd_and_hms(2026, 6, 10, 12, 0, 0).unwrap()
     }
 
-    /// The request `coyote <args>` makes, with `stdin` piped in.
     fn request(args: &[&str], stdin: Option<&[u8]>) -> Result<SubmitRequest> {
         let args = strings(args);
         let mut full = vec!["coyote".to_string()];

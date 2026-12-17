@@ -68,7 +68,6 @@ fn valid_parallel(parallel: usize) -> Result<(), String> {
     }
 }
 
-/// Why group `name` cannot be removed, if it cannot.
 fn removable(snapshot: &RunsSnapshot, name: &str) -> Result<(), String> {
     if name == DEFAULT_GROUP {
         return Err(format!("group {DEFAULT_GROUP} cannot be removed"));

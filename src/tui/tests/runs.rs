@@ -425,7 +425,6 @@ fn x_then_y_kills_the_run_and_x_then_esc_does_not() {
         runs_key(screen, KeyEvent::from(KeyCode::Esc)),
         RunsOutcome::None
     ));
-    // With the confirm gone, `y` means nothing.
     assert!(matches!(runs_key(screen, letter('y')), RunsOutcome::None));
     assert!(matches!(runs_key(screen, letter('x')), RunsOutcome::None));
     assert!(matches!(runs_key(screen, letter('n')), RunsOutcome::None));
@@ -774,8 +773,8 @@ fn a_shows_every_finished_run() {
     assert!(!harness.draw().contains("older review 42"));
 }
 
-/// Twenty-one lines of a review's log, the last two coloured, as the
-/// feed hands them over.
+/// Twenty-one lines of a review's log, one coloured, as the feed hands them
+/// over.
 fn review_log() -> Vec<String> {
     let mut lines: Vec<String> = (0..18)
         .map(|step| {

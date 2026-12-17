@@ -246,7 +246,7 @@ pub(crate) mod test_support {
     use super::*;
     use chrono::TimeZone;
 
-    /// A queued run in `group` with nothing optional set.
+    /// A run in `group` with the given status and nothing optional set.
     pub(crate) fn record(id: u64, group: &str, status: RunStatus) -> RunRecord {
         RunRecord {
             id: RunId(id),
