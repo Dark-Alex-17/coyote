@@ -27,8 +27,6 @@ use std::cell::RefCell;
 use std::time::SystemTime;
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Agents";
 const COMMAND: &str = "/agent · Alt+O a"; // debris-exempt: the dot is the separator the frame draws
 /// Hint rows, widest first, their entries two spaces apart: with the list
@@ -149,7 +147,6 @@ impl StartTarget {
         }
     }
 
-    #[allow(dead_code)] // `TASK-1154` uses this
     pub(crate) fn from_filter(filter: &str) -> Option<Self> {
         let (agent, session) = match filter.split_once(TARGET_SEPARATOR) {
             Some((agent, session)) => (agent, Some(session.to_string())),
@@ -255,6 +252,7 @@ fn start_refusal(
 /// variables opens the variables pop-up to fill them in first. The error
 /// is the warning to show when the `.agent` line can't carry the names.
 fn start(agent: &str, variables: bool, session: Option<&str>) -> Result<PopupOutcome, String> {
+    let line = start_line(agent, session, &[]).ok_or_else(|| unstartable(agent, session))?;
     if variables {
         let target = StartTarget {
             agent: agent.to_string(),
@@ -265,43 +263,69 @@ fn start(agent: &str, variables: bool, session: Option<&str>) -> Result<PopupOut
             filter: Some(target.to_filter()),
         });
     }
-    start_line(agent, session)
-        .map(PopupOutcome::Leave)
-        .ok_or_else(|| match session {
-            Some(session) if start_line(agent, None).is_some() => {
-                format!(
-                    "Session '{session}' can't be resumed from here: .agent can't take its name."
-                )
-            }
-            _ => format!("Agent '{agent}' can't be started from here: .agent can't take its name."),
-        })
+    Ok(PopupOutcome::Leave(line))
 }
 
-/// The `.agent` line that starts `agent` and resumes `session`, which the
-/// `.agent` arm reads back to the same names, or `None` when it can't.
-/// The arm splits the agent name off at the first space and reads the
-/// session with `split_args_text`, taking a first word holding `=` for a
-/// variable, so a session with `=` has no line, nor one holding both quote
-/// kinds, as the arm only strips one pair of matching quotes.
-fn start_line(agent: &str, session: Option<&str>) -> Option<String> {
+/// Why `start_line` has no line for `agent` and `session`.
+pub(crate) fn unstartable(agent: &str, session: Option<&str>) -> String {
+    match session {
+        Some(session) if start_line(agent, None, &[]).is_some() => {
+            format!("Session '{session}' can't be resumed from here: .agent can't take its name.")
+        }
+        _ => format!("Agent '{agent}' can't be started from here: .agent can't take its name."),
+    }
+}
+
+/// The `.agent` line that starts `agent`, resumes `session` and sets
+/// `variables`, which the `.agent` arm reads back to the same names and
+/// values, or `None` when it can't. The arm splits the agent name off at
+/// the first space and reads the rest with `split_args_text`, taking a
+/// first word holding `=` for a variable and splitting each variable at
+/// its first `=`. So a session with `=` has no line, nor a variable name
+/// with one.
+pub(crate) fn start_line(
+    agent: &str,
+    session: Option<&str>,
+    variables: &[(&str, &str)],
+) -> Option<String> {
     if agent.contains(char::is_whitespace) {
         return None;
     }
-    let Some(session) = session else {
-        return Some(format!(".agent {agent}"));
-    };
-    if session.contains('=') {
+    let mut line = format!(".agent {agent}");
+    if let Some(session) = session {
+        if session.contains('=') {
+            return None;
+        }
+        line.push(' ');
+        line.push_str(&line_word(session)?);
+    }
+    for (name, value) in variables {
+        if name.contains('=') {
+            return None;
+        }
+        line.push(' ');
+        line.push_str(&line_word(&format!("{name}={value}"))?);
+    }
+    Some(line)
+}
+
+/// `text` as one word `split_args_text` reads back to `text`, or `None`
+/// when no word does. It strips only one pair of matching quotes, so text
+/// holding both quote kinds has none, and a line break would end the line.
+fn line_word(text: &str) -> Option<String> {
+    if text.contains(['\n', '\r']) {
         return None;
     }
-    let plain = session != "--"
-        && !session.contains(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '\\'));
+    let plain = !text.is_empty()
+        && text != "--"
+        && !text.contains(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '\\'));
     if plain {
-        return Some(format!(".agent {agent} {session}"));
+        return Some(text.to_string());
     }
     let quote = ['\'', '"']
         .into_iter()
-        .find(|quote| !session.contains(*quote))?;
-    Some(format!(".agent {agent} {quote}{session}{quote}"))
+        .find(|quote| !text.contains(*quote))?;
+    Some(format!("{quote}{text}{quote}"))
 }
 
 /// Picks between a new session and one of the agent's saved ones.
@@ -412,7 +436,8 @@ impl State {
                 None => PopupOutcome::None,
             },
             PopupKey::Act('c') => agent.map_or(PopupOutcome::None, |agent| {
-                PopupOutcome::ToComposer(format!(".agent {}", agent.name))
+                start_line(&agent.name, None, &[])
+                    .map_or(PopupOutcome::None, PopupOutcome::ToComposer)
             }),
             PopupKey::Act(_) => ActionList::new(actions(agent, data))
                 .fire(key)
@@ -642,7 +667,7 @@ fn actions(agent: Option<&AgentEntry>, data: &Data) -> Vec<Action> {
         Action::new("Enter", "start: fill in variables")
     } else {
         Action {
-            command: start_line(&agent.name, None),
+            command: start_line(&agent.name, None, &[]),
             ..Action::new("Enter", "start")
         }
     };
@@ -810,7 +835,7 @@ fn draw_choice(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
     use crate::prompt::PromptMemory;
@@ -1028,7 +1053,10 @@ mod tests {
 
     /// The agent name, session and variable words the `.agent` arm reads
     /// from `line`, split as `split_first_arg` and the arm do.
-    fn read_back(line: &str, is_win: bool) -> (String, Option<String>, Vec<String>) {
+    pub(in crate::tui::popups) fn read_back(
+        line: &str,
+        is_win: bool,
+    ) -> (String, Option<String>, Vec<String>) {
         let (command, args) = parse_command(line, CommandPrefix::Dot).expect("a command");
         assert_eq!(command, ".agent");
         let args = args.expect("an agent name");
@@ -1252,7 +1280,40 @@ mod tests {
             let shown = draw(&state, 80, 24);
             assert!(shown.contains(warning), "{shown}");
         }
-        assert_eq!(start_line("my agent", None), None);
+        assert_eq!(start_line("my agent", None, &[]), None);
+    }
+
+    /// Variables go on the line as `name=value` words the arm reads back
+    /// whole, whatever spaces, quotes or `=` a value holds.
+    #[test]
+    fn variables_go_on_the_line_as_words_the_arm_reads_back() {
+        let variables = [
+            ("audience", "developers new to the product"),
+            ("tone", "it's friendly"),
+            ("greeting", "say \"hi\""),
+            ("query", "a=b c"),
+            ("path", "C:\\drafts\\launch"),
+            ("empty", ""),
+            ("dashes", "--"),
+        ];
+        for session in [None, Some("launch blog")] {
+            let line = start_line("writer", session, &variables).expect("a line");
+            let words: Vec<String> = variables
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect();
+            assert_eq!(
+                read_back(&line, false),
+                ("writer".to_string(), session.map(str::to_string), words),
+                "{line}"
+            );
+        }
+        assert_eq!(
+            start_line("writer", None, &[("tone", "it's \"both\"")]),
+            None
+        );
+        assert_eq!(start_line("writer", None, &[("tone", "two\nlines")]), None);
+        assert_eq!(start_line("writer", None, &[("a=b", "c")]), None);
     }
 
     /// A run's error shows in the detail's banner; under 100 columns the
@@ -1282,6 +1343,19 @@ mod tests {
         assert!(matches!(
             state.on_key(PopupKey::Act('c'), &WIDE),
             PopupOutcome::ToComposer(line) if line == ".agent it's-\"my\"-agent"
+        ));
+    }
+
+    #[test]
+    fn c_sends_nothing_for_an_agent_name_with_whitespace() {
+        let mut state = loaded(Data {
+            agents: vec![agent("my agent", "", Vec::new())],
+            ..Data::default()
+        });
+        highlight(&mut state, "my agent");
+        assert!(matches!(
+            state.on_key(PopupKey::Act('c'), &WIDE),
+            PopupOutcome::None
         ));
     }
 

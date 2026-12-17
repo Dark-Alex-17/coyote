@@ -26,7 +26,7 @@ expression: "rows.join(\"\\n\")"
  │                                                                  │                                                 │ 
  │                                                                  │ ─────────────────────────────────────────────── │ 
  │                                                                  │ Enter    use (.role writer)                     │ 
- │                                                                  │ n        new role, then $EDITOR                 │ 
+ │                                                                  │ n        new role (name, then $EDITOR)          │ 
  │ 5 roles · none active                                            │ D        delete (.delete role)                  │ 
  └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
                                                                                                                         

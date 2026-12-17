@@ -14,7 +14,7 @@ expression: "rows.join(\"\\n\")"
  │ ────────────────────────────────────────────────────────────────────────── │ 
  │ Enter    use (.role reviewer): in a session                                │ 
  │ x        exit the session (.exit session)                                  │ 
- │ n        new role, then $EDITOR: in a session                              │ 
+ │ n        new role (name, then $EDITOR): in a session                       │ 
  │ D        delete (.delete role)                                             │ 
  └ Enter use  c to composer  Esc back  ? keys ────────────────────────────────┘ 
                                                                                 

@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::CommandPrefix;
+use crate::tui::keys::{HelpContext, KEY_HELP};
 
 /// A row only the key help shows.
 const HELP_MARK: &str = "Suspend to the shell";
@@ -404,6 +405,123 @@ fn status(harness: &Harness) -> String {
         .status_text(120)
         .map(|line| line.to_string())
         .unwrap_or_default()
+}
+
+/// The key help opened over the pop-up in `harness` has a `section` row
+/// for `keys` that does `does`, and the help shows it.
+fn assert_help_lists(harness: &mut Harness, section: HelpContext, keys: &str, does: &str) {
+    assert!(
+        KEY_HELP
+            .iter()
+            .any(|row| row.context == section && row.keys == keys && row.does == does),
+        "no {} row for {keys}: {does:?}",
+        section.title()
+    );
+    assert!(harness.app.help_mut().is_some(), "the key help is not open");
+    let help = squeezed(&help_pages(harness).join("\n"));
+    assert!(
+        help.contains(&squeezed(&format!("{keys} {does}"))),
+        "the key help does not show {keys}: {does:?}:\n{help}"
+    );
+}
+
+/// `?` over the Clients and Vault pop-ups opens a help that lists their
+/// `c`.
+#[test]
+fn the_key_help_over_clients_and_vault_lists_c() {
+    for (id, section, does) in [
+        (
+            PopupId::Clients,
+            HelpContext::ClientsPopup,
+            "Put the sign-in line in the composer",
+        ),
+        (
+            PopupId::Vault,
+            HelpContext::VaultPopup,
+            "Put the update line in the composer",
+        ),
+    ] {
+        let mut harness = Harness::with_control(120, 40);
+        harness.app.open_popup(id, None);
+        assert_eq!(
+            harness.app.key_context().overlay,
+            Some(OverlayKind::Popup(PopupPane::List)),
+            "{id:?}"
+        );
+        harness.press(KeyCode::Char('?'));
+        assert_help_lists(&mut harness, section, "c", does);
+    }
+}
+
+/// The agent-variables form names Ctrl+S as its start key and the resume
+/// view names Enter as its resume key; the key help for the pane each
+/// one is says so.
+#[test]
+#[serial]
+fn the_key_help_names_the_agent_variables_start_and_resume_keys() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("key-help-agent-vars");
+        let agent = crate::config::paths::agent_config_file("writer");
+        std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agent,
+            "name: writer\ninstructions: hi\nvariables:\n  - name: audience\n    description: who reads it\n",
+        )
+        .unwrap();
+        let sessions = crate::config::paths::agent_sessions_dir("writer");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("launch.yaml"),
+            "model: dryrun:dry-model\nmessages: []\nagent_variables:\n  audience: developers\n",
+        )
+        .unwrap();
+
+        // The agents pop-up opens this one filtered on the agent, or on
+        // the agent and a saved session split by a line break.
+        let cases = [
+            (
+                "writer",
+                PopupPane::Form,
+                "Ctrl+S start",
+                HelpContext::PopupForm,
+                "Ctrl+S",
+                "Save, or start the agent from its variables",
+            ),
+            (
+                "writer\nlaunch",
+                PopupPane::Dialog,
+                "Enter resume",
+                HelpContext::PopupDialog,
+                "Enter",
+                "Confirm the choice, or resume the saved session",
+            ),
+        ];
+        for (filter, pane, hint, section, keys, does) in cases {
+            let mut harness = Harness::with_control(120, 40);
+            harness
+                .app
+                .open_popup(PopupId::AgentVars, Some(filter.to_string()));
+            run_control_requests(&mut harness).await;
+            assert_eq!(
+                harness.app.key_context().overlay,
+                Some(OverlayKind::Popup(pane)),
+                "{filter:?}"
+            );
+            assert!(
+                status(&harness).contains(hint),
+                "{filter:?}: {}",
+                status(&harness)
+            );
+            if pane == PopupPane::Form {
+                // `?` types into a form field, so the help is opened the
+                // way `?` opens it over any other pane.
+                harness.app.push_overlay(Overlay::Help(Help::default()));
+            } else {
+                harness.press(KeyCode::Char('?'));
+            }
+            assert_help_lists(&mut harness, section, keys, does);
+        }
+    });
 }
 
 /// Alt+O then each letter the leader row names opens that area's pop-up,

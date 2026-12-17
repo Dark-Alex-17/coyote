@@ -20,8 +20,6 @@ use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "MCP servers";
 const COMMAND: &str = "/mcp · Alt+O m";
 const MOVE: &str = "↑↓ move"; // debris-exempt: the arrows are the keys

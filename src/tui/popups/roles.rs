@@ -11,7 +11,7 @@ use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::kit::{Banner, BannerKind};
 use super::run::{PopupJob, detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
-use crate::config::{RequestContext, Role, RoleLike, StateFlags, paths};
+use crate::config::{RequestContext, Role, RoleLike, StateFlags, live_prefix, paths};
 use crate::repl::command_allowed;
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -27,8 +27,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use std::cell::RefCell;
 use unicode_width::UnicodeWidthStr;
-
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
 
 const TITLE: &str = "Roles";
 const COMMAND: &str = "/role · Alt+O r";
@@ -154,6 +152,11 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
 
 pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
     Ok(Detail::default())
+}
+
+/// `text` as the REPL takes it under the prefix in use.
+fn line(text: &str) -> String {
+    format!("{}{text}", live_prefix().display())
 }
 
 /// Why `.role` is refused under `flags`, if it is, and whether `.exit
@@ -614,7 +617,7 @@ fn actions(
     }
     actions.push(Action {
         disabled: use_refusal,
-        ..Action::new("n", "new role, then $EDITOR")
+        ..Action::new("n", "new role (name, then $EDITOR)")
     });
     if let Some(role) = role {
         let disabled = match role.path {
@@ -622,7 +625,7 @@ fn actions(
             None => Some("built-in".to_string()),
         };
         actions.push(Action {
-            command: Some(".delete role".to_string()),
+            command: Some(line("delete role")),
             disabled,
             danger: true,
             ..Action::new("D", "delete")
@@ -728,7 +731,9 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState, WorkingMode};
+    use crate::config::{
+        AppConfig, AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override,
+    };
     use crate::prompt::{PromptMemory, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::control::{ControlRequest, TurnOutcome};
@@ -1325,6 +1330,27 @@ mod tests {
         assert_eq!(disabled(&state, "D").as_deref(), Some("built-in"));
         state.on_key(PopupKey::Act('D'), &WIDE);
         assert_eq!(state.pane(), PopupPane::List);
+    }
+
+    #[test]
+    #[serial]
+    fn d_spells_its_command_with_the_prefix_in_use() {
+        let state = loaded(data());
+        let delete_command = || {
+            let data = state.data.as_ref().unwrap();
+            let role = data.role(state.list.borrow().selected_key());
+            actions(role, data, state.delete_blocked)
+                .into_iter()
+                .find(|action| action.key == "D")
+                .expect("the action is listed")
+                .command
+        };
+        assert_eq!(delete_command().as_deref(), Some(".delete role"));
+
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        assert_eq!(delete_command().as_deref(), Some("/delete role"));
     }
 
     /// The dialog opens on "Keep it", so Enter at once deletes nothing.

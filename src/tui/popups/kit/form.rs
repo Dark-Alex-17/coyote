@@ -1,4 +1,4 @@
-//! A form of text, secret, select, toggle and list fields.
+//! A form of text, secret, select and list fields.
 
 use crate::tui::new_field;
 use crate::tui::notices::cut;
@@ -11,6 +11,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use ratatui_textarea::TextArea;
+use std::cell::Cell;
 use std::fmt;
 use unicode_width::UnicodeWidthStr;
 
@@ -20,8 +21,6 @@ const LABEL_WIDTH: u16 = 18;
 const REQUIRED: &str = "Required.";
 const REQUIRED_MARK: &str = " *";
 const ADD: &str = "+ add";
-const ON: &str = "[x] yes";
-const OFF: &str = "[ ] no";
 const MARK: &str = "▸";
 const CURSOR: &str = "▏";
 const ERROR: &str = "✗ ";
@@ -53,7 +52,6 @@ enum Kind {
         options: Vec<String>,
         chosen: usize,
     },
-    Toggle(bool),
     List(Vec<Item>),
 }
 
@@ -85,7 +83,6 @@ pub(crate) enum Tag {
 pub(crate) enum Value {
     Text(String),
     Secret(Secret),
-    On(bool),
     Items(Vec<String>),
 }
 
@@ -156,11 +153,6 @@ impl Field {
         Self::new(label, Kind::Select { options, chosen })
     }
 
-    #[allow(dead_code)] // `TASK-1154` drops this once a pop-up uses it
-    pub(crate) fn toggle(label: &str, on: bool) -> Self {
-        Self::new(label, Kind::Toggle(on))
-    }
-
     /// Repeatable items, followed by a row that adds one.
     pub(crate) fn list(label: &str, items: &[&str]) -> Self {
         Self::new(
@@ -212,7 +204,7 @@ impl Field {
             _ if self.locked => 0,
             Kind::Section | Kind::Note => 0,
             Kind::List(items) => items.len() + 1,
-            Kind::Text { .. } | Kind::Select { .. } | Kind::Toggle(_) => 1,
+            Kind::Text { .. } | Kind::Select { .. } => 1,
         }
     }
 
@@ -220,7 +212,7 @@ impl Field {
         match &self.kind {
             Kind::Text { input, .. } => input.is_empty(),
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
-            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Toggle(_) => false,
+            Kind::Section | Kind::Note | Kind::Select { .. } => false,
         }
     }
 }
@@ -257,6 +249,13 @@ pub(crate) struct FormState {
     focus: Option<Stop>,
     banner: Option<String>,
     label_width: u16,
+    /// The first row shown while no input has the focus, as in a form
+    /// of locked fields only; with the focus, the focus places the rows.
+    scroll: usize,
+    /// The rows and the highest first row of the last frame drawn, what
+    /// a scroll moves by and stops at.
+    page: Cell<usize>,
+    bottom: Cell<usize>,
 }
 
 impl FormState {
@@ -267,6 +266,9 @@ impl FormState {
             focus: None,
             banner: None,
             label_width: LABEL_WIDTH,
+            scroll: 0,
+            page: Cell::new(0),
+            bottom: Cell::new(0),
         };
         state.focus = state.stops().first().copied();
         state
@@ -325,7 +327,11 @@ impl FormState {
     /// Esc or an action letter. Tab and Down move to the next input,
     /// wrapping at the end; sections, notes and locked fields are
     /// passed over. Delete on a list item removes the item.
+    /// With no input to focus, the moving and page keys scroll instead.
     pub(crate) fn handle(&mut self, key: PopupKey) -> bool {
+        if self.focus.is_none() {
+            return self.scroll(key);
+        }
         match key {
             PopupKey::Tab | PopupKey::Down => self.step(true),
             PopupKey::BackTab | PopupKey::Up => self.step(false),
@@ -403,7 +409,6 @@ impl FormState {
             Kind::Select { options, chosen } => Some(Value::Text(
                 options.get(*chosen).cloned().unwrap_or_default(),
             )),
-            Kind::Toggle(on) => Some(Value::On(*on)),
             Kind::List(items) => Some(Value::Items(
                 items
                     .iter()
@@ -442,6 +447,22 @@ impl FormState {
         }
     }
 
+    fn scroll(&mut self, key: PopupKey) -> bool {
+        let page = isize::try_from(self.page.get().saturating_sub(1).max(1)).unwrap_or(isize::MAX);
+        let delta = match key {
+            PopupKey::Tab | PopupKey::Down => 1,
+            PopupKey::BackTab | PopupKey::Up => -1,
+            PopupKey::PageDown => page,
+            PopupKey::PageUp => -page,
+            _ => return false,
+        };
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.bottom.get());
+        true
+    }
+
     fn step(&mut self, forward: bool) -> bool {
         let stops = self.stops();
         let Some(at) = self
@@ -459,8 +480,8 @@ impl FormState {
         true
     }
 
-    /// Left and Right: a select's previous or next option, a toggle's
-    /// other state, or the cursor of a text field.
+    /// Left and Right: a select's previous or next option, or the cursor
+    /// of a text field.
     fn turn(&mut self, forward: bool) -> bool {
         let Some(stop) = self.focus else {
             return false;
@@ -474,10 +495,6 @@ impl FormState {
                 *chosen = (*chosen + if forward { 1 } else { count - 1 }) % count;
                 true
             }
-            Kind::Toggle(on) => {
-                *on = !*on;
-                true
-            }
             _ => {
                 let code = if forward {
                     KeyCode::Right
@@ -489,17 +506,13 @@ impl FormState {
         }
     }
 
-    /// Enter flips a toggle and adds an item on a list's add row; on any
-    /// other input it moves on as Tab does.
+    /// Enter adds an item on a list's add row; on any other input it
+    /// moves on as Tab does.
     fn enter(&mut self) -> bool {
         let Some(stop) = self.focus else {
             return false;
         };
         match &mut self.fields[stop.field].kind {
-            Kind::Toggle(on) => {
-                *on = !*on;
-                true
-            }
             Kind::List(items) if stop.slot == items.len() => {
                 items.push(Item::new(""));
                 true
@@ -509,7 +522,7 @@ impl FormState {
     }
 
     /// A key for the focused input's text. A character typed on a list's
-    /// add row starts a new item; a space flips a toggle.
+    /// add row starts a new item.
     fn type_key(&mut self, key: KeyEvent) -> bool {
         let Some(stop) = self.focus else {
             return false;
@@ -517,10 +530,6 @@ impl FormState {
         let Field { kind, error, .. } = &mut self.fields[stop.field];
         let input = match kind {
             Kind::Text { input, .. } => input,
-            Kind::Toggle(on) if key.code == KeyCode::Char(' ') => {
-                *on = !*on;
-                return true;
-            }
             Kind::List(items) => {
                 if stop.slot == items.len() {
                     if !matches!(key.code, KeyCode::Char(_)) {
@@ -530,7 +539,7 @@ impl FormState {
                 }
                 &mut items[stop.slot].input
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Toggle(_) => return false,
+            Kind::Section | Kind::Note | Kind::Select { .. } => return false,
         };
         if input.input(key) {
             *error = None;
@@ -592,11 +601,11 @@ impl FormState {
 
     /// The first row shown in `height` rows: far enough down to show the
     /// focused input with its error and help lines, and on the last input
-    /// the notes after it too.
+    /// the notes after it too. With no focus, where the form is scrolled.
     fn top(&self, rows: &[Row], height: usize) -> usize {
         let bottom = rows.len().saturating_sub(height);
         let Some(focus) = self.focus else {
-            return 0;
+            return self.scroll.min(bottom);
         };
         let Some(start) = rows
             .iter()
@@ -632,6 +641,8 @@ impl Widget for FormView<'_> {
         }
         let rows = self.state.rows(body.width);
         let height = usize::from(body.height);
+        self.state.page.set(height);
+        self.state.bottom.set(rows.len().saturating_sub(height));
         let top = self.state.top(&rows, height);
         for (row, y) in rows.iter().skip(top).take(height).zip(body.y..) {
             self.draw_row(row, Rect::new(body.x, y, body.width, 1), buf);
@@ -720,10 +731,6 @@ impl FormView<'_> {
                 let option = options.get(*chosen).map_or("", String::as_str);
                 let text = format!("‹ {option} ›"); // debris-exempt: the select's brackets
                 buf.set_stringn(x, line.y, cut(&text, room), room, style);
-            }
-            Kind::Toggle(on) => {
-                let text = if *on { ON } else { OFF };
-                buf.set_stringn(x, line.y, text, room, style);
             }
             Kind::List(items) => match items.get(stop.slot) {
                 Some(item) => {
@@ -1001,7 +1008,6 @@ mod tests {
             Field::secret("Client secret", "").placeholder("{{NAME}} or blank"),
             Field::text("Callback port", "").placeholder("(any free port)"),
             Field::text("Redirect host", "").placeholder("127.0.0.1"),
-            Field::toggle("Replace existing", false),
         ]);
         state.set_error(
             "Name",
@@ -1071,7 +1077,7 @@ mod tests {
         let state = mcp_add_http();
         let terminal = draw(&state, &MCP_ADD, 120, 36, true);
         insta::assert_snapshot!("mcp_add_http_120x36", text(&terminal));
-        assert!(text(&terminal).contains(" /mcp add ─ 1-22/25 ┐"));
+        assert!(text(&terminal).contains(" /mcp add ─ 1-22/23 ┐"));
         assert!(text(&terminal).contains('┃'));
         let terminal = draw(&state, &MCP_ADD, 80, 24, true);
         insta::assert_snapshot!("mcp_add_http_80x24", text(&terminal));
@@ -1085,10 +1091,10 @@ mod tests {
         focus(&mut state, "Redirect host", 0);
         let terminal = draw(&state, &MCP_ADD, 120, 36, true);
         insta::assert_snapshot!("mcp_add_http_scrolled_120x36", text(&terminal));
-        assert!(text(&terminal).contains(" /mcp add ─ 2-23/25 ┐"));
+        assert!(text(&terminal).contains(" /mcp add ─ 2-23/23 ┐"));
         let terminal = draw(&state, &MCP_ADD, 80, 24, true);
         insta::assert_snapshot!("mcp_add_http_scrolled_80x24", text(&terminal));
-        assert!(text(&terminal).contains(" /mcp add ─ 14-23/25 ┐"));
+        assert!(text(&terminal).contains(" /mcp add ─ 14-23/23 ┐"));
     }
 
     #[test]
@@ -1165,9 +1171,9 @@ mod tests {
         let mut state = FormState::new(vec![
             Field::text("Name", "docs").required(),
             Field::secret("Value", "").required(),
-            Field::toggle("Replace", false),
+            Field::text("Region", ""),
         ]);
-        focus(&mut state, "Replace", 0);
+        focus(&mut state, "Region", 0);
         assert!(!state.submit());
         assert_eq!(focused(&state), ("Value", 0));
         let terminal = draw(&state, &VAULT_ADD, 80, 24, true);
@@ -1248,7 +1254,6 @@ mod tests {
         let mut state = FormState::new(vec![
             Field::secret("Value", ""),
             Field::select("Transport", &["stdio", "http", "sse"], 0),
-            Field::toggle("Replace", false),
             Field::list("Arguments", &["--db"]),
         ])
         .label_width(10);
@@ -1273,12 +1278,6 @@ mod tests {
             state.value("Transport"),
             Some(Value::Text("sse".to_string()))
         );
-
-        assert!(state.handle(PopupKey::Tab));
-        assert!(state.handle(key(KeyCode::Char(' '))));
-        assert_eq!(state.value("Replace"), Some(Value::On(true)));
-        assert!(state.handle(PopupKey::Enter));
-        assert_eq!(state.value("Replace"), Some(Value::On(false)));
     }
 
     /// Enter or a typed character on the add row starts an item that

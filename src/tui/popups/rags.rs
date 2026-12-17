@@ -28,8 +28,6 @@ use std::cell::RefCell;
 use std::sync::mpsc;
 use unicode_width::UnicodeWidthStr;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "RAGs";
 const COMMAND: &str = "/rag · Alt+O g"; // debris-exempt: the dot is the separator the frame draws
 /// Hint rows, widest first, their entries two spaces apart: with both

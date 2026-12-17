@@ -80,7 +80,6 @@ pub(crate) enum NoticeFocus {
 
 /// The part of a pop-up that has the focus. A filter or form field types
 /// the letters the other panes take as actions.
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PopupPane {
     List,
@@ -1050,10 +1049,12 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(VaultPopup, "u", "Update the secret"),
         row(VaultPopup, "n", "Add a secret"),
         row(VaultPopup, "D", "Delete the secret"),
+        row(VaultPopup, "c", "Put the update line in the composer"),
         row(ClientsPopup, "a", "Sign in to the client"),
         row(ClientsPopup, "m", "Show the client's models"),
         row(ClientsPopup, "n", "Add a client"),
         row(ClientsPopup, "D", "Remove the client"),
+        row(ClientsPopup, "c", "Put the sign-in line in the composer"),
         row(ModelsPopup, "Enter", "Use the model"),
         row(RolesPopup, "Enter", "Use the role"),
         row(RolesPopup, "x", "Exit the session"),
@@ -1094,7 +1095,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Left / Right",
             "Change the choice in a select field",
         ),
-        row(PopupForm, "Ctrl+S", "Save"),
+        row(
+            PopupForm,
+            "Ctrl+S",
+            "Save, or start the agent from its variables",
+        ),
         row(
             PopupForm,
             "Delete",
@@ -1102,7 +1107,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         ),
         row(PopupForm, "Esc", "Cancel the form"),
         row(PopupDialog, "Up / Down", "Choose"),
-        row(PopupDialog, "Enter", "Confirm the choice"),
+        row(
+            PopupDialog,
+            "Enter",
+            "Confirm the choice, or resume the saved session",
+        ),
         row(PopupDialog, "Esc", "Back out without choosing"),
         row(SignIn, "Enter", "Sign in with the pasted code"),
         row(SignIn, "y", "Copy the sign-in link"),
@@ -4902,10 +4911,12 @@ mod tests {
             (H::VaultPopup, "u", vec![acts('u')]),
             (H::VaultPopup, "n", vec![acts('n')]),
             (H::VaultPopup, "D", vec![acts('D')]),
+            (H::VaultPopup, "c", vec![acts('c')]),
             (H::ClientsPopup, "a", vec![acts('a')]),
             (H::ClientsPopup, "m", vec![acts('m')]),
             (H::ClientsPopup, "n", vec![acts('n')]),
             (H::ClientsPopup, "D", vec![acts('D')]),
+            (H::ClientsPopup, "c", vec![acts('c')]),
             (
                 H::ModelsPopup,
                 "Enter",

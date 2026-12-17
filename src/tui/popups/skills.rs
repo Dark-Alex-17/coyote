@@ -28,8 +28,6 @@ use ratatui::widgets::{Block, Clear, Widget};
 use std::cell::RefCell;
 use std::path::Path;
 
-pub(crate) const OPENS_ON_BARE_COMMAND: bool = true;
-
 const TITLE: &str = "Skills";
 const COMMAND: &str = "/skill · Alt+O k";
 const LIST_COLUMNS: u16 = 64;

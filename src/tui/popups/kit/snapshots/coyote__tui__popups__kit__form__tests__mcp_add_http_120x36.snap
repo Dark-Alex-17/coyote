@@ -3,7 +3,7 @@ source: src/tui/popups/kit/form.rs
 expression: text(&terminal)
 ---
 "                                                                                                                        "
-"                      ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-22/25 ┐                      "
+"                      ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-22/23 ┐                      "
 "                      │                                                                          │                      "
 "                      │ Server                                                                   ┃                      "
 "                      │ Name *            ▸ docs search▏                                         ┃                      "
@@ -24,8 +24,8 @@ expression: text(&terminal)
 "                      │ Client ID           (dynamic registration)                               ┃                      "
 "                      │                                                                          ┃                      "
 "                      │ Client secret       {{NAME}} or blank                                    ┃                      "
-"                      │                                                                          │                      "
-"                      │ Callback port       (any free port)                                      │                      "
+"                      │                                                                          ┃                      "
+"                      │ Callback port       (any free port)                                      ┃                      "
 "                      │                                                                          │                      "
 "                      │                                                                          │                      "
 "                      └ Tab next  ⇧Tab back  Ctrl+S save  Esc cancel ────────────────────────────┘                      "

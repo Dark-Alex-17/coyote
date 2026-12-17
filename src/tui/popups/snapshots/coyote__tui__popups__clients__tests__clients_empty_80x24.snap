@@ -16,7 +16,7 @@ expression: narrow
 " │                                                                            │ "
 " │                                                                            │ "
 " │ 0 clients                                                                  │ "
-" └ ↑↓ move  / filter  Enter open  ? keys  Esc close ──────────────────────────┘ "
+" └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ "
 "                                                                                "
 "                                                                                "
 "                                                                                "

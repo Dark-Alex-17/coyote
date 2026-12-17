@@ -51,7 +51,6 @@ pub(crate) type TypedJob = Box<
 pub(crate) type DetachedJob =
     Box<dyn FnOnce(&AppState, &dyn Prompter) -> anyhow::Result<String> + Send>;
 
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) enum PopupJob {
     /// A REPL line, run exactly as if it had been typed.
     Line(String),
@@ -107,7 +106,6 @@ impl Eq for PopupRun {}
 /// The banner a pop-up shows for what its action brought back: the error
 /// if there was one, a warning if it was cancelled, else its output.
 /// An action that printed nothing shows none.
-#[allow(dead_code)] // `TASK-1154` drops this once every pop-up uses it
 pub(crate) fn result_banner(result: &RunResult) -> Option<Banner> {
     let (kind, text) = if let Some(error) = &result.error {
         (BannerKind::Error, error.as_str())

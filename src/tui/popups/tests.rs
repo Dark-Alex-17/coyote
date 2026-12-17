@@ -15,7 +15,9 @@ use crate::tui::rewind::rewind_barrier;
 use crate::tui::sink::UiMsg;
 use crate::tui::{App, Command, FooterInfo, LOAD_FAILED_HINT, Overlay};
 use crossterm::event::{KeyCode, KeyModifiers};
-use kit::{Action, ActionList, ActionListView, BannerKind, DetailPane, DetailView};
+use kit::BannerKind;
+use kit::actions::{Action, ActionList, ActionListView};
+use kit::detail::{DetailPane, DetailView};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use run::{
@@ -303,32 +305,32 @@ fn each_area_command_names_its_popup() {
     }
 }
 
-/// A bare area command whose switch is off reaches the REPL and opens no
-/// pop-up.
 #[test]
-fn a_bare_command_whose_switch_is_off_is_sent() {
-    for (name, id) in BARE_COMMANDS {
-        if id.opens_on_bare_command() {
-            continue;
-        }
-        let line = format!(".{name}");
+fn a_bare_models_opens_the_models_popup_like_model() {
+    for line in [".model", ".models"] {
         let mut app = app();
-        assert_eq!(send(&mut app, &line), submitted(&line), "{id:?}");
-        assert!(app.overlay.is_none(), "{id:?}");
+        assert_eq!(send(&mut app, line), None, "{line}");
+        assert_eq!(open_popups(&app), [PopupId::Models], "{line}");
     }
 }
 
 #[test]
-fn a_bare_mcp_opens_its_popup_unforced() {
-    assert!(PopupId::Mcp.opens_on_bare_command());
-    let mut app = app();
-    assert_eq!(send(&mut app, ".mcp"), None);
-    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+fn only_areas_open_on_a_bare_command() {
+    for id in AREAS {
+        assert!(id.opens_on_bare_command(), "{id:?}");
+    }
+    for id in [
+        PopupId::SignIn,
+        PopupId::McpAdd,
+        PopupId::ClientAdd,
+        PopupId::AgentVars,
+    ] {
+        assert!(!id.opens_on_bare_command(), "{id:?}");
+    }
 }
 
 #[test]
-fn a_bare_command_with_its_switch_on_opens_the_popup() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
+fn a_bare_command_opens_the_popup() {
     let mut app = app();
     assert_eq!(send(&mut app, " .mcp "), None);
     assert_eq!(open_popups(&app), [PopupId::Mcp]);
@@ -344,23 +346,22 @@ fn a_bare_command_with_its_switch_on_opens_the_popup() {
 
 #[test]
 fn only_a_bare_line_opens_the_popup() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
-    let mut app = app();
-    assert_eq!(send(&mut app, ".mcp enable x"), submitted(".mcp enable x"));
-    assert!(app.overlay.is_none());
-    if let Some((name, _)) = BARE_COMMANDS
-        .into_iter()
-        .find(|(_, id)| *id != PopupId::Mcp && !id.opens_on_bare_command())
-    {
-        let line = format!(".{name}");
-        assert_eq!(send(&mut app, &line), submitted(&line));
-        assert!(app.overlay.is_none(), "the switch of another area is off");
+    for (name, id) in BARE_COMMANDS {
+        let mut app = app();
+        let with_argument = format!(".{name} x");
+        assert_eq!(
+            send(&mut app, &with_argument),
+            submitted(&with_argument),
+            "{with_argument}"
+        );
+        assert!(app.overlay.is_none(), "{with_argument}");
+        assert_eq!(send(&mut app, &format!(".{name}")), None, "{name}");
+        assert_eq!(open_popups(&app), [id], "{name}");
     }
 }
 
 #[test]
 fn a_macro_named_like_the_command_runs_instead() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
     let mut app = app();
     app.macros = vec![("mcp".to_string(), String::new())];
     assert_eq!(send(&mut app, ".mcp"), submitted(".mcp"));
@@ -369,7 +370,6 @@ fn a_macro_named_like_the_command_runs_instead() {
 
 #[test]
 fn every_close_key_closes_the_popup_back_to_the_composer() {
-    let _forced = force_open_on_bare_command(PopupId::Sessions);
     let closes = [
         (KeyCode::Esc, KeyModifiers::NONE),
         (KeyCode::Char('q'), KeyModifiers::NONE),
@@ -390,7 +390,6 @@ fn every_close_key_closes_the_popup_back_to_the_composer() {
 /// Esc closes a pop-up only when the pop-up answers it with `Close`.
 #[test]
 fn a_popup_that_keeps_esc_stays_open() {
-    let _forced = force_open_on_bare_command(PopupId::Sessions);
     let _ignored = ignore_esc();
     let mut app = app();
     assert_eq!(send(&mut app, ".session"), None);
@@ -419,7 +418,6 @@ fn a_sub_popup_stacks_and_an_area_replaces() {
 /// composer and the footer are drawn under it as usual.
 #[test]
 fn the_popup_covers_only_the_transcript() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
     let mut app = app();
     assert_eq!(send(&mut app, ".mcp"), None);
     app.set_composer_text("a draft");
@@ -441,7 +439,6 @@ fn the_popup_covers_only_the_transcript() {
 /// context, and the data the load reports is handed to it.
 #[test]
 fn an_opened_popup_shows_loading_until_its_data_is_handed_over() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
     let mut app = app();
     assert_eq!(send(&mut app, ".mcp"), None);
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
@@ -557,7 +554,6 @@ fn a_load_that_panics_says_why() {
 /// opening path opens a pop-up and each says why.
 #[test]
 fn with_no_control_context_opening_is_refused() {
-    let _forced = force_open_on_bare_command(PopupId::Mcp);
     let mut app = app();
     app.control = None;
     assert_eq!(send(&mut app, ".mcp"), None);
