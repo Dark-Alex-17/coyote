@@ -26,11 +26,38 @@ use gman::providers::SupportedProvider;
 use gman::providers::local::LocalProvider;
 use log::warn;
 use serde_yaml::Value;
+use std::cell::RefCell;
 use std::sync::{Arc, LazyLock};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 pub static SECRET_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{([^{}]+)}}").unwrap());
+
+tokio::task_local! {
+    static NOTICES: RefCell<Vec<String>>;
+}
+
+/// Runs `fut` with the lines the vault would print collected instead,
+/// for a caller with no terminal of its own, such as a detached job.
+/// Tokio task locals do not cross `tokio::spawn`, so only vault calls
+/// made on `fut`'s own task are collected.
+pub(crate) async fn collecting_notices<F: Future>(fut: F) -> (F::Output, Vec<String>) {
+    NOTICES
+        .scope(RefCell::new(Vec::new()), async {
+            let output = fut.await;
+            (output, NOTICES.with(RefCell::take))
+        })
+        .await
+}
+
+fn announce(line: &str) {
+    if NOTICES
+        .try_with(|notices| notices.borrow_mut().push(line.to_string()))
+        .is_err()
+    {
+        println!("{line}");
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Vault {
@@ -203,7 +230,7 @@ impl Vault {
         require_human(prompter, format_args!("add secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.set_secret_value(secret_name, &secret_value)?;
-        println!("✓ Secret '{secret_name}' added to the vault.");
+        announce(&format!("✓ Secret '{secret_name}' added to the vault.")); // debris-exempt: the vault's existing output
 
         Ok(())
     }
@@ -251,7 +278,7 @@ impl Vault {
         require_human(prompter, format_args!("update secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.update_secret_value(secret_name, &secret_value)?;
-        println!("✓ Secret '{secret_name}' updated in the vault.");
+        announce(&format!("✓ Secret '{secret_name}' updated in the vault.")); // debris-exempt: the vault's existing output
 
         Ok(())
     }
@@ -559,6 +586,37 @@ mod tests {
             "{err:#}"
         );
         assert!(!store.has_secrets_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn collected_notices_are_not_printed_and_uncollected_ones_still_are() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("notices");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("first".to_string()),
+            PromptAnswer::Text("second".to_string()),
+        ]);
+        let (saved, mut reader) = crate::testing::capture_stdout();
+
+        let (added, notices) =
+            collecting_notices(async { store.vault.add_secret("collected", &prompter) }).await;
+        added.unwrap();
+        store.vault.add_secret("printed", &prompter).unwrap();
+
+        drop(saved);
+        let out = crate::testing::read_all(&mut reader);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].ends_with("Secret 'collected' added to the vault."),
+            "{notices:?}"
+        );
+        assert!(!out.contains("'collected'"), "{out:?}");
+        assert!(
+            out.contains("Secret 'printed' added to the vault."),
+            "{out:?}"
+        );
     }
 
     #[test]

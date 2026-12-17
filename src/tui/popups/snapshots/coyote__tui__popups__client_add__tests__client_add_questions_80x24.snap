@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/client_add.rs
+expression: screen
+---
+"                                                                                "
+"  ┌ Add a client: openai-compatible ────────────────── .client add ─ 3-11/11 ┐  "
+"  │                                                                          │  "
+"  │ Provider Name (required):   lab-box                                      │  "
+"  │                                                                          │  "
+"  │ API Base (required):        http://127.0.0.1:1/v1                        │  "
+"  │                                                                          │  "
+"  │ API Key (optional):         ********                                     │  "
+"  │                                                                          │  "
+"  │ LLMs to add (required):     llama3.3                                     │  "
+"  │ Saved to ~/.config/coyote/config.yaml (with a backup). Restart coyote    │  "
+"  │ for the change to take effect.                                           │  "
+"  │                                                                          │  "
+"  │                                                                          │  "
+"  └ Esc close ───────────────────────────────────────────────────────────────┘  "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

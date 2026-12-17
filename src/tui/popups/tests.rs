@@ -1244,6 +1244,76 @@ fn a_choice_from_a_stay_action_is_answered_inside_the_popup() {
     assert!(app.prompts.is_empty());
 }
 
+/// The client add asks an input in its own form, where the keys typed
+/// reach it; a confirm still shows over the form, and closing the form
+/// leaves the question it holds unanswered.
+#[test]
+fn the_client_add_asks_its_inputs_in_its_form() {
+    let mut app = app();
+    app.open_popup(PopupId::Clients, None);
+    app.apply_popup_outcome(PopupOutcome::Open {
+        id: PopupId::ClientAdd,
+        filter: None,
+    });
+    let request = app
+        .take_control_requests()
+        .into_iter()
+        .find(|request| {
+            matches!(
+                request,
+                ControlRequest::LoadPopup {
+                    id: PopupId::ClientAdd,
+                    ..
+                }
+            )
+        })
+        .expect("the client add loads");
+    let loaded = run_request(&mut app, request);
+    app.handle_msg(loaded);
+    type_keys(&mut app, "openai-comp");
+    let (run, _job) = detached_run(press(&mut app, KeyCode::Enter, KeyModifiers::NONE));
+
+    let answers = ask(
+        &mut app,
+        run,
+        question(PromptAction::Input, "API Base (required):"),
+    );
+    assert!(app.popup_question.is_none());
+    assert!(app.prompts.is_empty());
+    type_keys(&mut app, "http://lab/v1");
+    let rows = screen(&mut app, 120, 36);
+    row_with(&rows, "API Base (required):");
+    row_with(&rows, "http://lab/v1");
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        answers.try_recv(),
+        Ok(PromptAnswer::Text("http://lab/v1".to_string()))
+    );
+
+    let confirm = ask(
+        &mut app,
+        run,
+        question(
+            PromptAction::Confirm,
+            "Set `lab:llama3.3` as the default model?",
+        ),
+    );
+    assert!(app.popup_question.is_some());
+    press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+    press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(confirm.try_recv(), Ok(PromptAnswer::Confirmed(false)));
+
+    let pending = ask(
+        &mut app,
+        run,
+        question(PromptAction::Input, "LLMs to add (required):"),
+    );
+    app.apply_popup_outcome(PopupOutcome::Close);
+    assert_eq!(open_popups(&app), [PopupId::Clients]);
+    assert_eq!(pending.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    assert!(app.prompts.is_empty());
+}
+
 #[test]
 fn popup_question_snapshots() {
     let mut app = app();

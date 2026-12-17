@@ -1522,10 +1522,10 @@ impl App {
         }
     }
 
-    /// Shows the question action `run` asked over the pop-up that ran it.
-    /// The modal asks it instead when that pop-up has closed or is under
-    /// another, another question is up, or the pop-up does not ask its
-    /// kind.
+    /// Shows the question action `run` asked in the pop-up that ran it,
+    /// or over it when the pop-up does not take it. The modal asks it
+    /// instead when that pop-up has closed or is under another, another
+    /// question is up, or the pop-up does not ask its kind.
     fn popup_prompt(
         &mut self,
         run: RunId,
@@ -1537,6 +1537,15 @@ impl App {
             .filter(|(id, _)| *id == run && self.popup_question.is_none())
             .map(|(_, opener)| opener)
             .filter(|opener| self.top_popup() == Some(*opener));
+        let offered = match (opener, self.overlay.as_mut()) {
+            (Some(_), Some(Overlay::Popup(popup) | Overlay::SignIn(popup))) => {
+                popup.take_question(req, reply)
+            }
+            _ => Err((req, reply)),
+        };
+        let Err((req, reply)) = offered else {
+            return;
+        };
         let asked = match opener {
             Some(opener) => PopupQuestion::new(req, reply).map(|question| (opener, question)),
             None => Err((req, reply)),

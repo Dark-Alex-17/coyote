@@ -362,7 +362,6 @@ impl FormState {
 
     /// Adds `field` after the others and gives it the focus, as for a
     /// question that follows from an answer.
-    #[allow(dead_code)] // `TASK-1149` uses it first, from the client add form
     pub(crate) fn append(&mut self, field: Field) {
         self.fields.push(field);
         self.focus_field(self.fields.len() - 1);
