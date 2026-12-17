@@ -6937,9 +6937,9 @@ mod skills_popup {
     }
 
     /// `?` lists the pop-up's keys in a Skills section: Enter and Space,
-    /// and no edit, new or delete key, since the pop-up binds none.
+    /// and the edit, new and delete keys.
     #[test]
-    fn question_mark_lists_enter_and_space() {
+    fn question_mark_lists_every_skills_key() {
         let dir = fresh_config_dir("probe-skills-keys");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config(&dir);
@@ -6961,10 +6961,12 @@ mod skills_popup {
             "`?` does not list Enter and Space:\n{help}"
         );
         let section = help.split("Vaultpop-up").next().unwrap_or_default();
-        assert!(
-            !section.contains("Edittheskill") && !section.contains("Deletetheskill"),
-            "`?` lists keys the pop-up does not bind:\n{help}"
-        );
+        for row in ["Edittheskill", "Makeanewskill", "Deletetheskill"] {
+            assert!(
+                section.contains(row),
+                "`?` does not list {row} in the Skills section:\n{help}"
+            );
+        }
         key(&mut pty, ESC);
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
@@ -7091,9 +7093,9 @@ mod roles_popup {
     }
 
     /// Alt+O r opens it at 80x24 with a whole hint row; `?` shows key help
-    /// with no `n` (new role) or `D` (delete) rows.
+    /// whose Roles section lists the `n` (new role) and `D` (delete) rows.
     #[test]
-    fn alt_o_r_opens_it_at_80_columns_and_key_help_has_no_n_or_d() {
+    fn alt_o_r_opens_it_at_80_columns_and_key_help_lists_n_and_d() {
         let (mut pty, _guard) = boot("probe-roles-alt-o", 24, 80);
         key(&mut pty, ALT_O);
         key(&mut pty, b"r");
@@ -7109,15 +7111,30 @@ mod roles_popup {
             "the hint row at 80 columns is cut:\n{open}"
         );
         key(&mut pty, b"?");
-        let help = frame(&mut pty, 24, 80, |f| f.contains("\u{250c}Keys"));
+        let mut pages = frame(&mut pty, 24, 80, |f| f.contains("\u{250c}Keys"));
         assert!(
-            help.contains("\u{250c}Keys"),
-            "`?` opened no key help:\n{help}"
+            pages.contains("\u{250c}Keys"),
+            "`?` opened no key help:\n{pages}"
         );
-        assert!(
-            !help.contains("newrole") && !help.contains(".deleterole"),
-            "key help still lists the unbound n/D rows:\n{help}"
-        );
+        let next_heading = "\u{2502}RAGspop-up";
+        for _ in 0..60 {
+            if pages.contains(next_heading) {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            let at = repaint_in_place(&mut pty);
+            pages.push_str(&squeezed(&since(&pty, at)));
+        }
+        let at = pages
+            .find("Rolespop-up")
+            .unwrap_or_else(|| panic!("the key help has no Roles pop-up section:\n{pages}"));
+        let section = pages[at..].split(next_heading).next().unwrap_or_default();
+        for row in ["Makeanewrole", "Deletetherole"] {
+            assert!(
+                section.contains(row),
+                "`?` does not list {row} in the Roles section:\n{section}"
+            );
+        }
         key(&mut pty, ESC);
         key(&mut pty, ESC);
         let _ = frame(&mut pty, 24, 80, |f| f.contains(EMPTY_COMPOSER));
