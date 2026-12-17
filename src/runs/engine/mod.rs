@@ -654,6 +654,9 @@ pub(crate) mod test_daemon {
 
     impl TestDaemon {
         pub(crate) async fn start() -> Self {
+            // `main` installs the provider for the binary; on Windows pueue
+            // talks TLS, and with both rustls providers linked it cannot pick one.
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let dir = TempDir::new("runs-daemon");
             let paths = RunsPaths::under(&dir.path);
             daemon::create_runs_dir(&paths).unwrap();

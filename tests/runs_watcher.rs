@@ -33,7 +33,6 @@ fn the_daemon_log_names_the_daemon_and_the_watcher_reports_broken_hooks() {
         );
         thread::sleep(Duration::from_millis(50));
     };
-    let status = daemon.terminate();
 
     let startup = log
         .lines()
@@ -52,6 +51,9 @@ fn the_daemon_log_names_the_daemon_and_the_watcher_reports_broken_hooks() {
             startup.ends_with(&format!(" on {}", socket.display())),
             "{startup}"
         );
+        let status = daemon.terminate();
+        assert!(status.success(), "{status}; daemon log:\n{}", daemon.log());
     }
-    assert!(status.success(), "{status}; daemon log:\n{}", daemon.log());
+    #[cfg(not(unix))]
+    daemon.terminate();
 }
