@@ -67,8 +67,8 @@ fn stems(dir: &Path, ext: &str) -> BTreeSet<String> {
 }
 
 /// The wiki-relative image paths every tape writes, per the naming rule:
-/// `<area>--<name>` lands as `images/<area>/tui-<file>`, any other tape as
-/// `images/tui/<file>`.
+/// `<area>--<name>--repl` lands as `images/<area>/<file>`, `<area>--<name>`
+/// as `images/<area>/tui-<file>`, any other tape as `images/tui/<file>`.
 fn recorded_images() -> BTreeSet<String> {
     let mut images = BTreeSet::new();
     for tape in stems(&demos().join("tapes"), "tape") {
@@ -85,9 +85,10 @@ fn recorded_images() -> BTreeSet<String> {
             if !(file.ends_with(".gif") || file.ends_with(".png")) {
                 continue;
             }
-            let dest = match tape.split_once("--") {
-                Some((area, _)) => format!("images/{area}/tui-{file}"),
-                None => format!("images/tui/{file}"),
+            let dest = match (tape.strip_suffix("--repl"), tape.split_once("--")) {
+                (Some(_), Some((area, _))) => format!("images/{area}/{file}"),
+                (None, Some((area, _))) => format!("images/{area}/tui-{file}"),
+                (_, None) => format!("images/tui/{file}"),
             };
             images.insert(dest);
         }
@@ -493,8 +494,9 @@ fn record_script_says_how_to_rerun_it() {
 }
 
 /// The leak scan reads only Coyote's output, so a tape may type while shown
-/// only once Coyote is running: from the `Type` that starts the launcher
-/// until the `Ctrl+D` that quits it. Before that, and after it, keys go to
+/// only once Coyote is running: from the `Type` that starts the launcher,
+/// alone or as the last command of an `&&` chain, until the `Ctrl+D` that
+/// quits it. Before that, and after it, keys go to
 /// the bare shell, so they must sit inside `Hide`. The tapes listed here
 /// film the shell on purpose and may show the launcher being typed.
 const SHOWN_SHELL_TAPES: [&str; 1] = ["rag--coyote-rag"];
@@ -514,9 +516,10 @@ fn no_tape_types_at_the_shell_while_shown() {
                 "Ctrl+D" => in_coyote = false,
                 _ if directive.starts_with("Type") => {
                     let text = line[directive.len()..].trim().trim_matches(['"', '\'']);
-                    let launches = text == "coyote-demo"
-                        || text.starts_with("coyote-demo ")
-                        || text.starts_with("coyote ");
+                    let command = text.rsplit("&& ").next().unwrap_or(text);
+                    let launches = command == "coyote-demo"
+                        || command.starts_with("coyote-demo ")
+                        || command.starts_with("coyote ");
                     let allowed =
                         in_coyote || (launches && SHOWN_SHELL_TAPES.contains(&name.as_str()));
                     assert!(
@@ -532,6 +535,36 @@ fn no_tape_types_at_the_shell_while_shown() {
                     number + 1
                 ),
                 _ => {}
+            }
+        }
+    }
+}
+
+/// A `--repl` tape films the REPL twin of a TUI tape, so it must start the
+/// REPL, and its images must not look like TUI images to `is_tui`, or the
+/// twin check would pair a REPL image with itself.
+#[test]
+fn repl_tapes_start_the_repl_and_name_no_tui_image() {
+    for name in stems(&demos().join("tapes"), "tape") {
+        let tape = read(demos().join("tapes").join(format!("{name}.tape")));
+        let repl = name.ends_with("--repl");
+        let starts_repl = tape
+            .lines()
+            .any(|line| line.trim().starts_with("Type") && line.contains("coyote-demo --repl"));
+        assert_eq!(
+            starts_repl, repl,
+            "{name}.tape: only a tape named <area>--<name>--repl may run coyote-demo --repl, and it must"
+        );
+        if !repl {
+            continue;
+        }
+        for line in tape.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some("Output" | "Screenshot"), Some(file)) = (parts.next(), parts.next()) {
+                assert!(
+                    !file.trim_matches('"').starts_with("tui-"),
+                    "{name}.tape writes {file}, which the wiki checks would take for a TUI image"
+                );
             }
         }
     }
