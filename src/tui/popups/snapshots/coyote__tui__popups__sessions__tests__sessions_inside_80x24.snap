@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/sessions.rs
+expression: folded
+---
+"                                                                                "
+" ┌ Sessions ────────────────────────────────────────────── /session · Alt+O s ┐ "
+" │ release-checklist                                                          │ "
+" │ ~/.config/coyote/sessions/release-checklist.yaml                          ┃│ "
+" │                                                                           ┃│ "
+" │ Session                                                                   ┃│ "
+" │ scope          global                                                     ││ "
+" │ agent          none                                                       ││ "
+" │ changed        3h ago                                                     ││ "
+" │ ────────────────────────────────────────────────────────────────────────── │ "
+" │ Enter    switch: you're in 'parser-fix'                                    │ "
+" │ n        new named session: you're in 'parser-fix'                         │ "
+" │ x        exit 'parser-fix' (.exit session)                                 │ "
+" │ D        delete (.delete session)                                          │ "
+" └ Enter open  Esc back  ? keys ──────────────────────────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
