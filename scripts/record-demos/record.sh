@@ -136,6 +136,7 @@ fi
 for name in "${names[@]}"; do
   [[ -f "$here/tapes/$name.tape" ]] || die "no tape named $name"
   [[ -f "$here/scenarios/$name.json" ]] || die "no scenario for $name"
+  [[ $name != runs--* ]] || command -v lsof > /dev/null || die "lsof is not on PATH"
 done
 
 demo=/tmp/demo
@@ -151,6 +152,7 @@ mock_pid=""
 mock_killed=""
 daemon_pids=()
 daemon_killed=""
+held_by=""
 saved_clipboard=""
 
 # A mock that needs SIGKILL never logs its unused replies, so mock_killed
@@ -179,10 +181,11 @@ stop_mock() {
 # daemon.json is signalled only while its command line is exactly this
 # binary's --runs-daemon, so a daemon of yours is never touched. Returns 1
 # when something still holds the runs dir open, which catches a daemon left
-# running and the orphaned children of a killed one. daemon_killed works
-# like mock_killed.
+# running and the orphaned children of a killed one, and names those
+# processes in held_by. daemon_killed works like mock_killed.
 stop_daemon() {
-  local runs="$demo/.cache/coyote/runs" pid args file pgid _
+  local runs="$demo/.cache/coyote/runs" pid args file pgid pids _
+  held_by=""
   [[ ! -L "$demo" && -f "$runs/daemon.json" ]] || return 0
   pid="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])' < "$runs/daemon.json")" \
     || return 1
@@ -215,7 +218,11 @@ stop_daemon() {
     done
     kill -9 -- "-$pgid" 2> /dev/null || true
   done
-  [[ -z "$(lsof -t +D "$runs" 2> /dev/null)" ]]
+  pids="$(lsof -t +D "$runs" 2> /dev/null | sort -u | paste -sd , -)"
+  [[ -n "$pids" ]] || return 0
+  held_by="$(ps -o pid=,args= -p "$pids" 2> /dev/null | sed 's/^ *//' | paste -sd ';' -)"
+  held_by="${held_by:-$pids}"
+  return 1
 }
 
 # Runs on every exit, so no step may stop it before the lock is removed.
@@ -223,7 +230,7 @@ cleanup() {
   local rc=$?
   set +e
   if [[ -n "$current" ]] && ! stop_daemon; then
-    echo "record.sh: a process still holds $demo/.cache/coyote/runs open" >&2
+    echo "record.sh: a process still holds $demo/.cache/coyote/runs open: ${held_by:-unknown}" >&2
   fi
   stop_mock
   # Removed before a failed run's dir is kept, so your clipboard never
@@ -788,7 +795,8 @@ record() {
   if [[ -n "$daemon_killed" ]]; then
     die "the runs daemon of $name ignored SIGTERM and was killed"
   fi
-  [[ -z "$held" ]] || die "a process of $name still held its runs dir open after the daemon stopped"
+  [[ -z "$held" ]] \
+    || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
   check_mock_log "$name"
   compgen -G "$stage/$name/*.gif" > /dev/null || compgen -G "$stage/$name/*.png" > /dev/null \
     || die "tape $name made no gif or png"

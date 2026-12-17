@@ -496,9 +496,9 @@ fn record_script_says_how_to_rerun_it() {
 /// The leak scan reads only Coyote's output, so a tape may type while shown
 /// only once Coyote is running: from the `Type` that starts the launcher,
 /// alone or as the last command of an `&&` chain, until the `Ctrl+D` that
-/// quits it. Before that, and after it, keys go to
-/// the bare shell, so they must sit inside `Hide`. The tapes listed here
-/// film the shell on purpose and may show the launcher being typed.
+/// quits it. Before that, and after it, keys go to the bare shell, so they
+/// must sit inside `Hide`. The tapes listed here film the shell on purpose
+/// and may show the launcher being typed.
 const SHOWN_SHELL_TAPES: [&str; 1] = ["rag--coyote-rag"];
 
 #[test]
