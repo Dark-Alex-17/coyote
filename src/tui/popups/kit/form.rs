@@ -11,6 +11,7 @@ use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::widgets::Widget;
 use ratatui_textarea::TextArea;
+use std::cell::Cell;
 use std::fmt;
 use unicode_width::UnicodeWidthStr;
 
@@ -248,6 +249,13 @@ pub(crate) struct FormState {
     focus: Option<Stop>,
     banner: Option<String>,
     label_width: u16,
+    /// The first row shown while no input has the focus, as in a form
+    /// of locked fields only; with the focus, the focus places the rows.
+    scroll: usize,
+    /// The rows and the highest first row of the last frame drawn, what
+    /// a scroll moves by and stops at.
+    page: Cell<usize>,
+    bottom: Cell<usize>,
 }
 
 impl FormState {
@@ -258,6 +266,9 @@ impl FormState {
             focus: None,
             banner: None,
             label_width: LABEL_WIDTH,
+            scroll: 0,
+            page: Cell::new(0),
+            bottom: Cell::new(0),
         };
         state.focus = state.stops().first().copied();
         state
@@ -316,7 +327,11 @@ impl FormState {
     /// Esc or an action letter. Tab and Down move to the next input,
     /// wrapping at the end; sections, notes and locked fields are
     /// passed over. Delete on a list item removes the item.
+    /// With no input to focus, the moving and page keys scroll instead.
     pub(crate) fn handle(&mut self, key: PopupKey) -> bool {
+        if self.focus.is_none() {
+            return self.scroll(key);
+        }
         match key {
             PopupKey::Tab | PopupKey::Down => self.step(true),
             PopupKey::BackTab | PopupKey::Up => self.step(false),
@@ -430,6 +445,22 @@ impl FormState {
         if let Some(stop) = self.stops().into_iter().find(|stop| stop.field == field) {
             self.focus = Some(stop);
         }
+    }
+
+    fn scroll(&mut self, key: PopupKey) -> bool {
+        let page = isize::try_from(self.page.get().saturating_sub(1).max(1)).unwrap_or(isize::MAX);
+        let delta = match key {
+            PopupKey::Tab | PopupKey::Down => 1,
+            PopupKey::BackTab | PopupKey::Up => -1,
+            PopupKey::PageDown => page,
+            PopupKey::PageUp => -page,
+            _ => return false,
+        };
+        self.scroll = self
+            .scroll
+            .saturating_add_signed(delta)
+            .min(self.bottom.get());
+        true
     }
 
     fn step(&mut self, forward: bool) -> bool {
@@ -570,11 +601,11 @@ impl FormState {
 
     /// The first row shown in `height` rows: far enough down to show the
     /// focused input with its error and help lines, and on the last input
-    /// the notes after it too.
+    /// the notes after it too. With no focus, where the form is scrolled.
     fn top(&self, rows: &[Row], height: usize) -> usize {
         let bottom = rows.len().saturating_sub(height);
         let Some(focus) = self.focus else {
-            return 0;
+            return self.scroll.min(bottom);
         };
         let Some(start) = rows
             .iter()
@@ -610,6 +641,8 @@ impl Widget for FormView<'_> {
         }
         let rows = self.state.rows(body.width);
         let height = usize::from(body.height);
+        self.state.page.set(height);
+        self.state.bottom.set(rows.len().saturating_sub(height));
         let top = self.state.top(&rows, height);
         for (row, y) in rows.iter().skip(top).take(height).zip(body.y..) {
             self.draw_row(row, Rect::new(body.x, y, body.width, 1), buf);

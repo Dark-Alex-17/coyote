@@ -191,7 +191,7 @@ impl State {
 
     /// Esc goes back to the agents pop-up. The form starts the agent on
     /// Ctrl+S and the resume view resumes the session on Enter, each by
-    /// leaving with its `.agent` line.
+    /// leaving with its `.agent` line; other keys scroll the resume view.
     pub(crate) fn on_key(&mut self, key: PopupKey, _cx: &PopupCx) -> PopupOutcome {
         match &mut self.mode {
             _ if key == PopupKey::Esc => PopupOutcome::Close,
@@ -201,7 +201,10 @@ impl State {
                 .line
                 .clone()
                 .map_or(PopupOutcome::None, PopupOutcome::Leave),
-            Mode::Resume(_) => PopupOutcome::None,
+            Mode::Resume(resume) => {
+                resume.form.handle(key);
+                PopupOutcome::None
+            }
         }
     }
 
@@ -748,14 +751,32 @@ mod tests {
         insta::assert_snapshot!("agent_vars_resume_120x36", wide);
         insta::assert_snapshot!("agent_vars_resume_80x24", draw(&state, 80, 24));
         type_text(&mut state, "x");
-        assert!(matches!(
-            press(&mut state, PopupKey::Down),
-            PopupOutcome::None
-        ));
         assert_eq!(
             left(press(&mut state, PopupKey::Enter)),
             ".agent writer launch-blog"
         );
+    }
+
+    #[test]
+    fn the_resume_view_scrolls_to_its_last_row_and_back() {
+        let mut state = opened(Some("launch-blog"));
+        let top = draw(&state, 80, 24);
+        assert!(!top.contains("output_dir"), "{top}");
+        for _ in 0..20 {
+            assert!(matches!(
+                press(&mut state, PopupKey::Down),
+                PopupOutcome::None
+            ));
+        }
+        let bottom = draw(&state, 80, 24);
+        assert!(bottom.contains("output_dir"), "{bottom}");
+        assert!(
+            bottom.contains("To change them, start a new session instead."),
+            "{bottom}"
+        );
+        press(&mut state, PopupKey::PageUp);
+        press(&mut state, PopupKey::Up);
+        assert_eq!(draw(&state, 80, 24), top);
     }
 
     #[test]
