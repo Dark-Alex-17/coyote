@@ -3067,7 +3067,7 @@ impl MeshRuntime {
         options: PeerSendOptions,
     ) -> Result<SendOutcome, SendError> {
         let outcome = self
-            .send_peer_inner(destination_hex, message, options)
+            .send_peer_inner(destination_hex, message, options, true)
             .await;
         // A bulletin's fan-out reports once, through `mesh.bulletin.sent`.
         if message.kind != PeerKind::Bulletin {
@@ -3091,11 +3091,15 @@ impl MeshRuntime {
         outcome
     }
 
+    /// `reads_route` is false for a farewell leg, whose outcome never says how the peer
+    /// had gone: it skips the path-table read after a failed link, which beside an rnsd
+    /// that does not answer would take the whole farewell budget from the post.
     async fn send_peer_inner(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         options: PeerSendOptions,
+        reads_route: bool,
     ) -> Result<SendOutcome, SendError> {
         // The error text names the destination, so a value that is not a hash is
         // cleaned before it can carry anything into a hook or the model's view.
@@ -3242,7 +3246,10 @@ impl MeshRuntime {
         // rnsd holds a path again says whether the peer still has a route.
         let departed = Departure::of(
             &peer,
-            peer.left_at.is_some() || unreachable.is_none() || self.path_known(&destination).await,
+            !reads_route
+                || peer.left_at.is_some()
+                || unreachable.is_none()
+                || self.path_known(&destination).await,
         );
         // Selected before queueing behind another post: a sender with no node to fall
         // back on is told so at once rather than after someone else's transfer.
@@ -3456,7 +3463,7 @@ impl MeshRuntime {
                 (&delivered, &held, &skip_reasons, &message, &transport);
             async move {
                 let via = if leg.direct {
-                    self.send_peer_inner(&leg.peer.destination_hash, message, options)
+                    self.send_peer_inner(&leg.peer.destination_hash, message, options, false)
                         .await
                         .map(|sent| sent.via)
                         .map_err(|err| {
