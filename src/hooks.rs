@@ -1439,7 +1439,7 @@ pub(crate) mod test_sink {
 mod tests {
     use super::*;
     use crate::config::conflict::prompt_script;
-    use crate::config::{AppConfig, AppState, Role, WorkingMode};
+    use crate::config::{AppConfig, AppState, Role, Session, WorkingMode};
     use crate::{testing, utils};
     use serial_test::serial;
     use std::collections::BTreeMap;
@@ -3267,6 +3267,73 @@ mod tests {
             }),
             "no hook is resolved, so nothing may reach test_sink"
         );
+    }
+
+    /// The bundle a delete carries past the context fires what
+    /// `hooks::fire` would have fired from it, to the bus and to the hook.
+    #[test]
+    #[serial]
+    fn session_deleted_hooks_fire_what_fire_does_from_the_context() {
+        let _guard = test_sink::install();
+        let sink = crate::events::RecordingSink::install();
+        let marker = "deleted-probe-m3t";
+        let mut ctx = ctx_with_global_hooks(hooks_map("session.deleted", &[(marker, "true")]));
+        ctx.self_agent_id = Some("deleted-origin-m3t".into());
+        ctx.current_depth = 1;
+        ctx.role = Some(Role::new("deleting-role", "Prompt"));
+        let mut session = Session::default();
+        session.set_name("open-session-m3t".to_string());
+        ctx.session = Some(session);
+        let path = "/tmp/sessions/doomed-m3t.yaml";
+        let fired = || {
+            let published = sink.drain_hooks_with_env("COYOTE_SESSION_PATH", path);
+            assert_eq!(published.len(), 1, "{published:?}");
+            let Event::Hook {
+                event,
+                envs,
+                payload,
+                origin,
+            } = &published[0]
+            else {
+                panic!("expected Event::Hook, got {:?}", published[0]);
+            };
+            assert_eq!(*event, HookEvent::SessionDeleted);
+            assert_eq!(*origin, Origin::from(&ctx));
+            assert_eq!(*payload, None);
+            let mut captures: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == marker)
+                .collect();
+            assert_eq!(captures.len(), 1, "{captures:?}");
+            let mut captured = captures.remove(0).envs;
+            captured.remove("COYOTE_EVENT_TIMESTAMP");
+            let bus: BTreeMap<String, String> = envs
+                .iter()
+                .filter(|(key, _)| key != "COYOTE_EVENT_TIMESTAMP")
+                .cloned()
+                .collect();
+            (bus, captured)
+        };
+
+        SessionDeletedHooks::resolve(&ctx).fire(Path::new(path));
+        let (bus, captured) = fired();
+        for (key, value) in [
+            ("COYOTE_SESSION_PATH", path),
+            ("COYOTE_ROLE", "deleting-role"),
+            ("COYOTE_SESSION_ID", "open-session-m3t"),
+        ] {
+            assert_eq!(bus.get(key).map(String::as_str), Some(value), "{bus:?}");
+            assert_eq!(
+                captured.get(key).map(String::as_str),
+                Some(value),
+                "{captured:?}"
+            );
+        }
+
+        let mut extras = role_extras(&ctx);
+        extras.push(("COYOTE_SESSION_PATH", path.to_string()));
+        fire(HookEvent::SessionDeleted, &ctx, &extras, None);
+        assert_eq!(fired(), (bus, captured));
     }
 
     #[test]

@@ -797,6 +797,349 @@ mod welcome_and_footer {
     }
 }
 
+mod sessions_popup {
+    //! The Sessions pop-up from a bare `/session` or Alt+O s: Enter on its
+    //! first row starts a temporary session, rows sit under Today / This
+    //! week / Older by file age and `s` sorts them by name, `n` starts a
+    //! named session, Enter opens a saved one (an agent's through that
+    //! agent), `D` deletes a file after asking, and inside a session the
+    //! pop-up marks it, `x` exits it and `D` on it deletes nothing.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, SystemTime};
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const TITLE: &str = "\u{250c}Sessions";
+    const TEMP_ROW: &str = "+Startatemporarysession";
+    const EMPTY_COMPOSER: &str = "Typeapromptora/command";
+    const DAY: u64 = 24 * 60 * 60;
+
+    fn boot_in(dir: &Path) -> Pty {
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// The full 120x36 screen, row by row, once it shows `shows`.
+    fn screen(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> Vec<String> {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        screen_after(pty.raw(), at, 36, 120)
+    }
+
+    fn flat(rows: &[String]) -> String {
+        squeezed(&rows.join("\n"))
+    }
+
+    /// The pop-up closed into a session: the footer no longer says "no
+    /// session" and no error was printed. The typed command's echo also
+    /// holds the names, so the names alone prove nothing.
+    fn entered(f: &str, names: &[&str]) -> bool {
+        !f.contains(TITLE)
+            && !f.contains("nosession")
+            && !f.contains("Error")
+            && names.iter().all(|n| f.contains(n))
+    }
+
+    fn row_of(rows: &[String], needle: &str) -> usize {
+        rows.iter()
+            .position(|r| r.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} is not on screen:\n{}", rows.join("\n")))
+    }
+
+    fn session_file(dir: &Path, name: &str, age: Duration) -> PathBuf {
+        let path = dir.join("sessions").join(format!("{name}.yaml"));
+        aged_file(&path, age);
+        path
+    }
+
+    fn aged_file(path: &Path, age: Duration) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "model: dryrun:dry-model\nmessages: []\n").unwrap();
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
+    fn open_bare(pty: &mut Pty, expect: &str) -> Vec<String> {
+        pty.send(b"/session").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let expect = squeezed(expect);
+        screen(pty, |f| f.contains(TITLE) && f.contains(&expect))
+    }
+
+    /// Spec: rows grouped Today / This week / Older by file mtime, newest
+    /// first; `s` sorts by name; the pop-up also opens on Alt+O s.
+    #[test]
+    fn alt_o_s_groups_rows_by_age_and_s_sorts_them_by_name() {
+        let dir = fresh_config_dir("probe-sessions-age");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        session_file(&dir, "alpha-old-q1", Duration::from_secs(35 * DAY));
+        session_file(&dir, "mid-week-q1", Duration::from_secs(3 * DAY));
+        session_file(&dir, "zeta-today-q1", Duration::from_secs(60 * 60));
+        let mut pty = boot_in(&dir);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"s");
+        let rows = screen(&mut pty, |f| {
+            f.contains(TITLE) && f.contains("alpha-old-q1")
+        });
+        let order = [
+            row_of(&rows, TEMP_ROW.get(1..6).unwrap()),
+            row_of(&rows, "Today"),
+            row_of(&rows, "zeta-today-q1"),
+            row_of(&rows, "This week"),
+            row_of(&rows, "mid-week-q1"),
+            row_of(&rows, "Older"),
+            row_of(&rows, "alpha-old-q1"),
+        ];
+        assert!(
+            order.windows(2).all(|w| w[0] < w[1]),
+            "rows are not grouped Today / This week / Older newest first ({order:?}):\n{}",
+            rows.join("\n")
+        );
+        key(&mut pty, b"s");
+        let sorted = screen(&mut pty, |f| {
+            f.contains(TITLE) && f.contains("alpha-old-q1") && f.contains("zeta-today-q1")
+        });
+        let by_name = [
+            row_of(&sorted, "alpha-old-q1"),
+            row_of(&sorted, "mid-week-q1"),
+            row_of(&sorted, "zeta-today-q1"),
+        ];
+        assert!(
+            by_name.windows(2).all(|w| w[0] < w[1]),
+            "`s` did not sort the rows by name ({by_name:?}):\n{}",
+            sorted.join("\n")
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Spec: `n` asks for a name in a one-field form, then Leave
+    /// `.session <name>`. A cold config lists only the temporary row.
+    #[test]
+    fn n_on_a_cold_config_starts_a_named_session() {
+        let dir = fresh_config_dir("probe-sessions-new");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut pty = boot_in(&dir);
+        let open = flat(&open_bare(&mut pty, TEMP_ROW));
+        assert!(
+            !open.contains("Today") && !open.contains("Older"),
+            "a cold config shows group headers with no sessions:\n{open}"
+        );
+        key(&mut pty, b"n");
+        pty.send(b"fresh-notes-k9").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "fresh-notes-k9", at, "the named session");
+        let after = flat(&screen(&mut pty, |f| entered(f, &["fresh-notes-k9"])));
+        assert!(
+            entered(&after, &["fresh-notes-k9"]),
+            "`n` + a name did not enter session 'fresh-notes-k9':\n{after}"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// Spec: Enter is Leave `.session <name>`; inside a session `D` is
+    /// disabled on the current session, so its file stays. `D` waits for
+    /// the divider the loader prints, since before it the pop-up is not
+    /// inside the session and `D` would open the dialog.
+    #[test]
+    fn enter_opens_a_saved_session_and_d_spares_the_current_one() {
+        let dir = fresh_config_dir("probe-sessions-open");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let file = session_file(&dir, "notes-k8", Duration::from_secs(60));
+        let mut pty = boot_in(&dir);
+        open_bare(&mut pty, "notes-k8");
+        key(&mut pty, DOWN);
+        key(&mut pty, DOWN);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            "entered session notes-k8",
+            at,
+            "Enter on the saved session 'notes-k8'",
+        );
+        let inside = flat(&screen(&mut pty, |f| entered(f, &["notes-k8"])));
+        assert!(
+            entered(&inside, &["notes-k8"]),
+            "Enter on 'notes-k8' did not open it:\n{inside}"
+        );
+        open_bare(&mut pty, "exit'notes-k8'");
+        for _ in 0..3 {
+            key(&mut pty, DOWN);
+        }
+        key(&mut pty, b"D");
+        pty.read_for(HOTKEY_GAP);
+        let after = flat(&screen(&mut pty, |f| f.contains(TITLE)));
+        assert!(
+            !after.contains("Deletesession'notes-k8'?"),
+            "`D` offered to delete the session you are in:\n{after}"
+        );
+        assert!(file.exists(), "`D` deleted the current session's file");
+        key(&mut pty, ESC);
+        quit_declining_save(&mut pty);
+    }
+
+    /// Spec: agent sessions come from every agent's session dirs; Enter on
+    /// one is Leave `.agent <agent> <name>`.
+    #[test]
+    fn an_agent_session_is_listed_with_its_agent_and_enter_opens_it_there() {
+        let dir = fresh_config_dir("probe-sessions-agent");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let agent_dir = dir.join("agents").join("scribe-k9");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            "name: scribe-k9\nmodel: dryrun:dry-model\ninstructions: You write.\n",
+        )
+        .unwrap();
+        aged_file(
+            &agent_dir.join("sessions").join("draft-k9.yaml"),
+            Duration::from_secs(60),
+        );
+        let mut pty = boot_in(&dir);
+        let rows = open_bare(&mut pty, "draft-k9");
+        let row = &rows[row_of(&rows, "draft-k9")];
+        assert!(
+            row.contains("scribe-k9"),
+            "the agent session's row does not name its agent:\n{}",
+            rows.join("\n")
+        );
+        key(&mut pty, DOWN);
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        let after = flat(&screen(&mut pty, |f| {
+            entered(f, &["draft-k9", "scribe-k9"])
+        }));
+        assert!(
+            entered(&after, &["draft-k9", "scribe-k9"]),
+            "Enter on the agent session did not open it under its agent:\n{after}"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    #[test]
+    fn bare_session_then_enter_starts_a_temporary_session() {
+        let dir = fresh_config_dir("probe-sessions-temp");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut pty = boot_in(&dir);
+        let open = flat(&open_bare(&mut pty, TEMP_ROW));
+        assert!(
+            open.contains("start(/session)") && open.contains("sortedbylastchange"),
+            "bare /session did not open the pop-up on its temporary row:\n{open}"
+        );
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            "entered session temp",
+            at,
+            "the temporary session",
+        );
+        let after = frame(&mut pty, |f| {
+            !f.contains(TITLE) && f.contains("sessiontemp")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains("sessiontemp"),
+            "Enter on the first row did not close the pop-up into a temporary session:\n{after}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    fn d_deletes_only_the_highlighted_session_after_asking() {
+        let dir = fresh_config_dir("probe-sessions-delete");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let gone = session_file(&dir, "old-notes-k7", Duration::from_secs(60));
+        let kept = session_file(&dir, "keep-notes-k7", Duration::ZERO);
+        let mut pty = boot_in(&dir);
+        let open = flat(&open_bare(&mut pty, "old-notes-k7"));
+        assert!(
+            open.contains("Today") && open.contains("keep-notes-k7"),
+            "the saved sessions are not listed under Today:\n{open}"
+        );
+        key(&mut pty, DOWN);
+        key(&mut pty, DOWN);
+        key(&mut pty, b"D");
+        let dialog = frame(&mut pty, |f| f.contains("Deletesession'old-notes-k7'?"));
+        assert!(
+            dialog.contains("Keepit"),
+            "`D` did not ask before deleting:\n{dialog}"
+        );
+        key(&mut pty, b"\r");
+        let kept_both = frame(&mut pty, |f| {
+            f.contains(TITLE) && !f.contains("Deletesession'old-notes-k7'?")
+        });
+        assert!(
+            kept_both.contains("old-notes-k7") && kept_both.contains("keep-notes-k7"),
+            "Keep it did not go back to the list:\n{kept_both}"
+        );
+        assert!(gone.exists(), "Keep it deleted the highlighted session");
+
+        key(&mut pty, b"D");
+        frame(&mut pty, |f| f.contains("Deletesession'old-notes-k7'?"));
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        let done = frame(&mut pty, |f| {
+            f.contains("Deletedglobalsession'old-notes-k7'.")
+        });
+        assert!(
+            done.contains("keep-notes-k7"),
+            "the delete did not report or the other session left the list:\n{done}"
+        );
+        assert!(
+            !gone.exists(),
+            "the highlighted session's file is still there"
+        );
+        assert!(kept.exists(), "the other session's file was deleted");
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, |f| f.contains(EMPTY_COMPOSER));
+        assert!(back.contains(EMPTY_COMPOSER), "{back}");
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    fn inside_a_session_the_popup_offers_to_exit_it() {
+        let dir = fresh_config_dir("probe-sessions-inside");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut pty = boot_in(&dir);
+        start_temporary_session(&mut pty, "/session");
+        let open = flat(&open_bare(&mut pty, "exit'temp'"));
+        assert!(
+            open.contains("start:you'rein'temp'"),
+            "inside a session the temporary row is not disabled with its reason:\n{open}"
+        );
+        key(&mut pty, b"x");
+        let exited = frame(&mut pty, |f| {
+            !f.contains(TITLE) && f.contains("nosession") && f.contains(EMPTY_COMPOSER)
+        });
+        assert!(
+            !exited.contains(TITLE) && exited.contains("nosession"),
+            "`x` did not close the pop-up and exit the session:\n{exited}"
+        );
+        quit_and_check(&mut pty);
+    }
+}
+
 mod main_screen_popups_and_chrome {
     //! What a first-time user sees on the main screen: the idle hints, the
     //! threads and todo pop-ups opened with their chords and closed back to
@@ -6626,144 +6969,6 @@ mod skills_popup {
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
         assert!(back.contains(EMPTY_COMPOSER), "{back}");
-        quit_and_check(&mut pty);
-    }
-}
-
-mod sessions_popup {
-    //! The Sessions pop-up from a bare `/session`: Enter on its first row
-    //! starts a temporary session, a saved session is listed by age and
-    //! `D` deletes its file after asking, and inside a session the pop-up
-    //! marks it and `x` exits it.
-    use std::fs;
-    use std::path::{Path, PathBuf};
-
-    use super::common::pty::Pty;
-    use super::common::tui_harness::*;
-
-    const TITLE: &str = "\u{250c}Sessions";
-    const TEMP_ROW: &str = "+Startatemporarysession";
-    const EMPTY_COMPOSER: &str = "Typeapromptora/command";
-
-    fn boot_in(dir: &Path) -> Pty {
-        let mut pty = spawn_tui(dir, &[]);
-        pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.resize(36, 120).unwrap();
-        pty.read_for(HOTKEY_GAP);
-        pty
-    }
-
-    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
-        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
-        squeezed(&since(pty, at))
-    }
-
-    fn open_with_bare_session(pty: &mut Pty, expect: &str) -> String {
-        pty.send(b"/session").unwrap();
-        pty.read_for(HOTKEY_GAP);
-        key(pty, b"\r");
-        let expect = squeezed(expect);
-        frame(pty, |f| f.contains(TITLE) && f.contains(&expect))
-    }
-
-    fn saved_session(dir: &Path, name: &str) -> PathBuf {
-        let path = dir.join("sessions").join(format!("{name}.yaml"));
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "messages: []\n").unwrap();
-        path
-    }
-
-    #[test]
-    fn bare_session_then_enter_starts_a_temporary_session() {
-        let dir = fresh_config_dir("probe-sessions-temp");
-        let _guard = TempDirGuard(dir.clone());
-        write_dry_run_config_with(&dir, "command_prefix: slash\n");
-        let mut pty = boot_in(&dir);
-        let open = open_with_bare_session(&mut pty, TEMP_ROW);
-        assert!(
-            open.contains("start(/session)") && open.contains("sortedbylastchange"),
-            "bare /session did not open the pop-up on its temporary row:\n{open}"
-        );
-        let at = pty.raw().len();
-        key(&mut pty, b"\r");
-        wait_for_squeezed_after(
-            &mut pty,
-            "entered session temp",
-            at,
-            "the temporary session",
-        );
-        let after = frame(&mut pty, |f| {
-            !f.contains(TITLE) && f.contains("sessiontemp")
-        });
-        assert!(
-            !after.contains(TITLE) && after.contains("sessiontemp"),
-            "Enter on the first row did not close the pop-up into a temporary session:\n{after}"
-        );
-        quit_and_check(&mut pty);
-    }
-
-    #[test]
-    fn d_deletes_only_the_highlighted_session_after_asking() {
-        let dir = fresh_config_dir("probe-sessions-delete");
-        let _guard = TempDirGuard(dir.clone());
-        write_dry_run_config_with(&dir, "command_prefix: slash\n");
-        let gone = saved_session(&dir, "old-notes-k7");
-        let kept = saved_session(&dir, "keep-notes-k7");
-        let mut pty = boot_in(&dir);
-        let open = open_with_bare_session(&mut pty, "old-notes-k7");
-        assert!(
-            open.contains("Today") && open.contains("keep-notes-k7"),
-            "the saved sessions are not listed under Today:\n{open}"
-        );
-        // Newest first, and the older file was written first.
-        key(&mut pty, DOWN);
-        key(&mut pty, DOWN);
-        key(&mut pty, b"D");
-        let dialog = frame(&mut pty, |f| f.contains("Deletesession'old-notes-k7'?"));
-        assert!(
-            dialog.contains("Keepit"),
-            "`D` did not ask before deleting:\n{dialog}"
-        );
-        key(&mut pty, DOWN);
-        key(&mut pty, b"\r");
-        let done = frame(&mut pty, |f| {
-            f.contains("Deletedglobalsession'old-notes-k7'.")
-        });
-        assert!(
-            done.contains("keep-notes-k7"),
-            "the delete did not report or the other session left the list:\n{done}"
-        );
-        assert!(
-            !gone.exists(),
-            "the highlighted session's file is still there"
-        );
-        assert!(kept.exists(), "the other session's file was deleted");
-        key(&mut pty, ESC);
-        let back = frame(&mut pty, |f| f.contains(EMPTY_COMPOSER));
-        assert!(back.contains(EMPTY_COMPOSER), "{back}");
-        quit_and_check(&mut pty);
-    }
-
-    #[test]
-    fn inside_a_session_the_popup_offers_to_exit_it() {
-        let dir = fresh_config_dir("probe-sessions-inside");
-        let _guard = TempDirGuard(dir.clone());
-        write_dry_run_config_with(&dir, "command_prefix: slash\n");
-        let mut pty = boot_in(&dir);
-        start_temporary_session(&mut pty, "/session");
-        let open = open_with_bare_session(&mut pty, "exit'temp'");
-        assert!(
-            open.contains("start:you'rein'temp'"),
-            "inside a session the temporary row is not disabled with its reason:\n{open}"
-        );
-        key(&mut pty, b"x");
-        let exited = frame(&mut pty, |f| {
-            !f.contains(TITLE) && f.contains("nosession") && f.contains(EMPTY_COMPOSER)
-        });
-        assert!(
-            !exited.contains(TITLE) && exited.contains("nosession"),
-            "`x` did not close the pop-up and exit the session:\n{exited}"
-        );
         quit_and_check(&mut pty);
     }
 }
