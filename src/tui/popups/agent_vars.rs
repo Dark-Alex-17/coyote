@@ -60,19 +60,31 @@ struct SavedSession {
     name: String,
     /// How long ago it was saved, `None` when that can't be read.
     age: Option<String>,
+    /// `None` when the session file can't be read or parsed.
+    contents: Option<SessionContents>,
+}
+
+#[derive(Debug)]
+struct SessionContents {
     messages: usize,
     variables: AgentVariables,
 }
 
 impl SavedSession {
     fn note(&self) -> String {
-        let messages = match self.messages {
-            1 => "1 message".to_string(),
-            count => format!("{count} messages"),
-        };
-        let parts = [Some(self.name.as_str()), self.age.as_deref()];
-        let mut note: Vec<&str> = parts.into_iter().flatten().collect();
-        note.push(&messages);
+        let messages = self
+            .contents
+            .as_ref()
+            .map(|contents| match contents.messages {
+                1 => "1 message".to_string(),
+                count => format!("{count} messages"),
+            });
+        let parts = [
+            Some(self.name.as_str()),
+            self.age.as_deref(),
+            messages.as_deref(),
+        ];
+        let note: Vec<&str> = parts.into_iter().flatten().collect();
         note.join(" · ") // debris-exempt: the dot is the note's separator
     }
 }
@@ -121,9 +133,13 @@ fn saved_sessions(agent: &str, now: SystemTime) -> Vec<SavedSession> {
                 SessionScope::Global => &global,
             };
             let file = dir.join(format!("{name}.yaml"));
-            let saved = read_to_string(&file)
+            let contents = read_to_string(&file)
                 .ok()
-                .and_then(|contents| serde_yaml::from_str::<SessionFile>(&contents).ok());
+                .and_then(|contents| serde_yaml::from_str::<SessionFile>(&contents).ok())
+                .map(|saved| SessionContents {
+                    messages: saved.messages.len(),
+                    variables: saved.agent_variables,
+                });
             let saved_ago = metadata(&file)
                 .and_then(|meta| meta.modified())
                 .ok()
@@ -133,8 +149,7 @@ fn saved_sessions(agent: &str, now: SystemTime) -> Vec<SavedSession> {
                 });
             SavedSession {
                 age: saved_ago,
-                messages: saved.as_ref().map_or(0, |saved| saved.messages.len()),
-                variables: saved.map(|saved| saved.agent_variables).unwrap_or_default(),
+                contents,
                 name,
             }
         })
@@ -443,18 +458,23 @@ impl ResumeView {
         let mut fields = vec![
             Field::text(SESSION, &saved.note()).locked(),
             Field::section(VARIABLES),
-            Field::note("Set when the session started."),
         ];
-        if saved.variables.is_empty() {
-            fields.push(Field::note("The session has none."));
+        match &saved.contents {
+            Some(contents) => {
+                fields.push(Field::note("Set when the session started."));
+                if contents.variables.is_empty() {
+                    fields.push(Field::note("The session has none."));
+                }
+                fields.extend(
+                    contents
+                        .variables
+                        .iter()
+                        .map(|(name, value)| Field::text(name, value).locked()),
+                );
+                fields.push(Field::note("To change them, start a new session instead."));
+            }
+            None => fields.push(Field::note("The session file can't be read.")),
         }
-        fields.extend(
-            saved
-                .variables
-                .iter()
-                .map(|(name, value)| Field::text(name, value).locked()),
-        );
-        fields.push(Field::note("To change them, start a new session instead."));
         let mut form = FormState::new(fields);
         let line = start_line(agent, Some(&saved.name), &[]);
         if line.is_none() {
@@ -527,11 +547,15 @@ fn draw_form(form: &FormState, boxed: &Boxed, upper: Rect, buf: &mut Buffer, the
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::paths;
+    use crate::testing::TestConfigDirGuard;
     use crate::tui::popups::agents::tests::read_back;
     use crossterm::event::KeyEvent;
     use indexmap::IndexMap;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serial_test::serial;
+    use std::fs;
 
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
@@ -573,11 +597,13 @@ mod tests {
             sessions: vec![SavedSession {
                 name: "launch-blog".to_string(),
                 age: Some("3d".to_string()),
-                messages: 24,
-                variables: saved
-                    .iter()
-                    .map(|(name, value)| (name.to_string(), value.to_string()))
-                    .collect(),
+                contents: Some(SessionContents {
+                    messages: 24,
+                    variables: saved
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                }),
             }],
         }
     }
@@ -798,5 +824,35 @@ mod tests {
             wide.contains("Agent 'writer' has no saved session 'gone'."),
             "{wide}"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn a_session_file_that_does_not_parse_says_so() {
+        let _guard = TestConfigDirGuard::new("agent-vars-unparsed");
+        let sessions = paths::agent_sessions_dir("writer");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(sessions.join("broken.yaml"), "messages: [unclosed\n").unwrap();
+        let saved = saved_sessions("writer", SystemTime::now());
+        assert_eq!(saved.len(), 1);
+        assert!(saved[0].contents.is_none());
+
+        let target = StartTarget {
+            agent: "writer".to_string(),
+            session: Some("broken".to_string()),
+        };
+        let mut state = State::new(OpenOpts {
+            filter: Some(target.to_filter()),
+        });
+        state.set_data(Data {
+            agents: vec![AgentEntry {
+                sessions: saved,
+                ..writer()
+            }],
+        });
+        let wide = draw(&state, 120, 36);
+        assert!(wide.contains("The session file can't be read."), "{wide}");
+        assert!(!wide.contains("The session has none."), "{wide}");
+        assert!(!wide.contains("0 messages"), "{wide}");
     }
 }

@@ -731,7 +731,9 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState, WorkingMode};
+    use crate::config::{
+        AppConfig, AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override,
+    };
     use crate::prompt::{PromptMemory, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::control::{ControlRequest, TurnOutcome};
@@ -1328,6 +1330,27 @@ mod tests {
         assert_eq!(disabled(&state, "D").as_deref(), Some("built-in"));
         state.on_key(PopupKey::Act('D'), &WIDE);
         assert_eq!(state.pane(), PopupPane::List);
+    }
+
+    #[test]
+    #[serial]
+    fn d_spells_its_command_with_the_prefix_in_use() {
+        let state = loaded(data());
+        let delete_command = || {
+            let data = state.data.as_ref().unwrap();
+            let role = data.role(state.list.borrow().selected_key());
+            actions(role, data, state.delete_blocked)
+                .into_iter()
+                .find(|action| action.key == "D")
+                .expect("the action is listed")
+                .command
+        };
+        assert_eq!(delete_command().as_deref(), Some(".delete role"));
+
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        assert_eq!(delete_command().as_deref(), Some("/delete role"));
     }
 
     /// The dialog opens on "Keep it", so Enter at once deletes nothing.
