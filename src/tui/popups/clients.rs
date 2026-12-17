@@ -12,7 +12,7 @@ use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use crate::client::ClientConfig;
 use crate::client::oauth::{client_config_info, load_oauth_tokens};
 use crate::config::remove_client::{client_references, remove_client};
-use crate::config::{Config, RequestContext, paths};
+use crate::config::{Config, RequestContext, live_prefix, paths};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
 use crate::tui::theme::Theme;
@@ -421,7 +421,7 @@ impl State {
                         && !client.name.contains(char::is_whitespace)
                 })
                 .map_or(PopupOutcome::None, |client| {
-                    PopupOutcome::ToComposer(sign_in_line(&client.name))
+                    PopupOutcome::ToComposer(line(&format!("authenticate {}", client.name)))
                 });
         }
         let actions = ActionList::new(self.actions(client));
@@ -568,6 +568,11 @@ fn sign_in_line(name: &str) -> String {
     format!(".authenticate {name}")
 }
 
+/// `text` as the REPL takes it under the prefix in use.
+fn line(text: &str) -> String {
+    format!("{}{text}", live_prefix().display())
+}
+
 /// The remove dialog's option that removes; the one before it keeps.
 const REMOVE: usize = 1;
 
@@ -627,7 +632,9 @@ fn remove_job(name: String) -> PopupJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState, WorkingMode};
+    use crate::config::{
+        AppConfig, AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override,
+    };
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::sandbox::SANDBOX_ENV_FLAG;
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
@@ -1024,6 +1031,7 @@ clients:
 
     /// `c` puts the sign-in line in the composer, for a client that has one.
     #[test]
+    #[serial]
     fn c_puts_the_sign_in_line_in_the_composer() {
         let mut data = data();
         data.clients[1].name = "my gemini".to_string();
@@ -1041,6 +1049,14 @@ clients:
         assert!(matches!(
             press(&mut state, PopupKey::Act('c')),
             PopupOutcome::ToComposer(line) if line == ".authenticate gemini"
+        ));
+
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::ToComposer(line) if line == "/authenticate gemini"
         ));
     }
 

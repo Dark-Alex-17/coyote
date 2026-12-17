@@ -10,7 +10,7 @@ use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_pa
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::run::{PopupJob, detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
-use crate::config::RequestContext;
+use crate::config::{RequestContext, live_prefix};
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -411,7 +411,7 @@ impl State {
         let selected = self.selected();
         if key == PopupKey::Act('c') {
             return selected.map_or(PopupOutcome::None, |name| {
-                PopupOutcome::ToComposer(format!(".vault update {name}"))
+                PopupOutcome::ToComposer(line(&format!("vault update {name}")))
             });
         }
         let Some(fired) = self
@@ -609,6 +609,11 @@ impl State {
 /// The delete dialog's option that deletes; the one before it keeps.
 const DELETE: usize = 1;
 
+/// `text` as the REPL takes it under the prefix in use.
+fn line(text: &str) -> String {
+    format!("{}{text}", live_prefix().display())
+}
+
 fn delete_dialog(name: &str, references: &[Reference]) -> Dialog {
     let mut body: Vec<String> = Vec::new();
     for reference in references {
@@ -781,7 +786,7 @@ fn draw_form(form: &SecretForm, upper: Rect, buf: &mut Buffer, theme: &Theme) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode};
+    use crate::config::{AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override};
     use crate::testing::{TempLocalVault, TestConfigDirGuard};
     use crate::tui::popups::run::{ANOTHER_RUN, BannerKind, DetachedJob, WAIT_FOR_REPLY};
     use crate::vault::Vault;
@@ -963,6 +968,7 @@ mod tests {
     }
 
     #[test]
+    #[serial]
     fn c_puts_the_update_line_in_the_composer() {
         let mut empty = state(&[]);
         assert!(matches!(
@@ -973,6 +979,14 @@ mod tests {
         assert!(matches!(
             press(&mut state, PopupKey::Act('c')),
             PopupOutcome::ToComposer(line) if line == ".vault update ANTHROPIC_API_KEY"
+        ));
+
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::ToComposer(line) if line == "/vault update ANTHROPIC_API_KEY"
         ));
     }
 
