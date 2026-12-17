@@ -1748,7 +1748,8 @@ mod hidden_verbs_history_and_barriers {
         assert_formerly_hidden_verbs_are_listed("", '.', "listed-warm-dot");
     }
 
-    /// A formerly hidden verb typed in full still runs: `.rag` and
+    /// A formerly hidden verb typed in full still runs: `.rag` (opened in
+    /// the RAGs pop-up, then Enter on its temporary RAG row) and
     /// `.uninstall` under the TUI end in the command's own error or usage
     /// (`.rag` with no embedding model configured fails before it has
     /// anything to ask), and `.vault` opens the vault pop-up, which Esc
@@ -1764,12 +1765,21 @@ mod hidden_verbs_history_and_barriers {
         pty.resize(60, 140).unwrap();
         pty.read_for(Duration::from_millis(500));
 
-        for (verb, outcome) in [
-            ("rag", "No available embedding model"),
-            ("uninstall", "Usage: .uninstall"),
+        for (verb, popup_row, outcome) in [
+            (
+                "rag",
+                Some("+ Start a temp"),
+                "No available embedding model",
+            ),
+            ("uninstall", None, "Usage: .uninstall"),
         ] {
             let at = pty.raw().len();
             pty.send(format!(".{verb}\r").as_bytes()).unwrap();
+            if let Some(row) = popup_row {
+                wait_for_painted_after(&mut pty, row, at, &format!("`.{verb}` typed in full"));
+                pty.read_for(HOTKEY_GAP);
+                pty.send(b"\r").unwrap();
+            }
             let started = Instant::now();
             // The outcome is a command cell; wait for the command header to
             // be committed, then for the composer to take keys again.

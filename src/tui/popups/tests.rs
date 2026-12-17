@@ -1014,21 +1014,23 @@ fn assert_stay_shown(app: &mut App, label: &str, reason: Option<&str>) {
     }
 }
 
-const STAY_LABELS: [(PopupId, &str); 4] = [
+const STAY_LABELS: [(PopupId, &str); 5] = [
     (PopupId::Mcp, "enable"),
     (PopupId::Tools, "toggle"),
     (PopupId::Vault, "add a secret"),
     (PopupId::Skills, "load"),
+    (PopupId::Rags, "new RAG"),
 ];
 
 /// What a reply running does to each Stay action: one that needs the
 /// context waits for it, and the vault's writes, which run without it,
 /// stay enabled.
-const DURING_A_TURN: [(PopupId, &str, Option<&str>); 4] = [
+const DURING_A_TURN: [(PopupId, &str, Option<&str>); 5] = [
     (PopupId::Mcp, "enable", Some(WAIT_FOR_REPLY)),
     (PopupId::Tools, "toggle", Some(WAIT_FOR_REPLY)),
     (PopupId::Vault, "add a secret", None),
     (PopupId::Skills, "load", Some(WAIT_FOR_REPLY)),
+    (PopupId::Rags, "new RAG", Some(WAIT_FOR_REPLY)),
 ];
 
 /// A pop-up open when a reply starts shows its Stay actions that need the
