@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/agents.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Agents ────────────────────────────────────────────────── /agent · Alt+O a ┐ 
+ │   Agent       Description                                        Sessions  │ 
+ │   coder       Implements a change end to end                            4  │ 
+ │   researcher  Looks things up and cites sources                         1  │ 
+ │ ▸ writer      Drafts posts and docs in your voice                       2  │ 
+ │   triage      graph · sorts incoming issues                             -  │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │ 4 agents                                                                   │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close                 
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

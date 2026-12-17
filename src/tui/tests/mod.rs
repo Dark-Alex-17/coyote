@@ -1914,7 +1914,7 @@ fn esc_during_a_turn_keeps_the_queued_lines_to_send_next() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert!(palette(&harness).is_some());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
@@ -1936,7 +1936,7 @@ fn ctrl_c_during_a_turn_drops_the_queued_lines_with_a_notice() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
     assert_eq!(
@@ -5409,7 +5409,7 @@ fn enter_with_no_highlight_submits_the_line() {
 fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("explain", false);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(
         palette(&harness).map(|palette| palette.highlight),
         Some(None)
@@ -5418,12 +5418,25 @@ fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     assert_eq!(
         harness.app.queued,
         vec![QueuedLine {
-            text: ".agent".to_string(),
+            text: ".macro".to_string(),
             images: Vec::new(),
             command: true
         }]
     );
     assert!(palette(&harness).is_none());
+    assert!(harness.app.composer.is_empty());
+}
+
+/// A bare `.agent` mid-turn opens the Agents pop-up rather than waiting
+/// behind the turn.
+#[test]
+fn a_bare_agent_mid_turn_opens_its_popup_instead_of_queueing() {
+    let mut harness = Harness::with_control(80, 24);
+    harness.app.begin_turn("explain", false);
+    harness.type_text(".agent");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert_eq!(harness.app.top_popup(), Some(PopupId::Agents));
+    assert!(harness.app.queued.is_empty());
     assert!(harness.app.composer.is_empty());
 }
 
