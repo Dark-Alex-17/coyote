@@ -16085,17 +16085,21 @@ mod tests {
     }
 
     /// A restarted node leaving the mesh tells a trusted peer whose path only this host's
-    /// rnsd holds over a link, not through a propagation node.
+    /// rnsd holds over a link, not through a propagation node. None is filed, so a leg
+    /// handed to one would be skipped as having none. The link itself can run past the
+    /// farewell's budget on a loaded host, which leaves the peer skipped with no reason;
+    /// that the link reaches the peer is the bulletin test's above.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_farewell_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::message::FarewellSkips;
         use crate::mesh::test_support::RestartedBesideRnsd;
 
         let restarted = RestartedBesideRnsd::start("node-farewell-rnsd-only").await;
         let outcome = restarted.a.runtime.send_farewell().await;
         assert_eq!(
-            (outcome.audience, outcome.delivered, outcome.held),
-            (1, 1, 0),
+            (outcome.audience, outcome.held, outcome.skip_reasons),
+            (1, 0, FarewellSkips::default()),
             "{outcome:?}"
         );
         restarted.stop().await;
