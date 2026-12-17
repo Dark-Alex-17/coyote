@@ -33,7 +33,7 @@ pub(crate) struct RagSettings {
     #[serde(default)]
     pub(crate) document_paths: Vec<String>,
     /// The files embedded, by file id; only their count is shown, so
-    /// their documents are skipped unread.
+    /// their documents are not kept.
     #[serde(default)]
     files: HashMap<usize, IgnoredAny>,
 }

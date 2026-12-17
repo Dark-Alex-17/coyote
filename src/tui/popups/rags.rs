@@ -376,6 +376,8 @@ impl NewRag {
             Some(format!("'{name}' is the temporary RAG's name."))
         } else if name.contains(['/', '\\']) {
             Some("A name can't hold '/' or '\\'.".to_string())
+        } else if name.split(' ').next() == Some("attach") {
+            Some("A name can't start with 'attach'.".to_string())
         } else {
             None
         }
@@ -933,7 +935,9 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode};
     use crate::events::Origin;
-    use crate::prompt::PromptMemory;
+    use crate::hooks::{HookDef, HooksMap, test_sink};
+    use crate::prompt::{PromptMemory, ScriptedPrompter};
+    use crate::testing::TestConfigDirGuard;
     use crate::tui::events::{Clock, ManualClock};
     use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
     use crate::tui::popups::{Popup, PopupId};
@@ -942,6 +946,8 @@ mod tests {
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serial_test::serial;
+    use std::fs;
     use std::sync::Arc;
 
     const SIZES: [(u16, u16); 2] = [(120, 36), (80, 24)];
@@ -989,7 +995,7 @@ mod tests {
         }
     }
 
-    /// The RAGs of screen 21, `project-docs` in use.
+    /// Three RAGs, `project-docs` in use.
     fn data() -> Data {
         Data {
             rags: vec![
@@ -1344,6 +1350,8 @@ mod tests {
             ("handbook", "'handbook' already exists."),
             ("temp", "'temp' is the temporary RAG's name."),
             ("a/b", "A name can't hold '/' or '\\'."),
+            ("attach", "A name can't start with 'attach'."),
+            ("attach docs", "A name can't start with 'attach'."),
         ] {
             let mut state = form_with(name);
             assert!(matches!(state.on_key(ctrl_s(), &WIDE), PopupOutcome::None));
@@ -1370,6 +1378,77 @@ mod tests {
         );
         type_text(&mut state, "x");
         assert_eq!(new_rag(&state).name, ODD_NAME);
+    }
+
+    /// The build job and the rebuild line both fire the `rag.sync.*`
+    /// hooks: the job builds through the wizard, answered here, and the
+    /// line runs through the REPL's own dispatch.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_build_and_the_rebuild_fire_the_sync_hooks() {
+        let guard = TestConfigDirGuard::new("rags-popup-sync-hooks");
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sink = test_sink::install();
+        test_sink::drain();
+        let marker = "rags-popup-sync-q7m";
+        let mut hooks = HooksMap::default();
+        for event in ["started", "completed", "failed"] {
+            hooks.insert(
+                format!("rag.sync.{event}"),
+                vec![HookDef {
+                    name: format!("{marker}-{event}"),
+                    command: "true".to_string(),
+                }],
+            );
+        }
+        let mut client = crate::client::ClientConfig::default();
+        if let crate::client::ClientConfig::OpenAIConfig(config) = &mut client {
+            config.name = Some("test-seeded".to_string());
+            let mut embedder = crate::client::ModelData::new("test-embedder");
+            embedder.model_type = "embedding".to_string();
+            config.models = vec![embedder];
+        }
+        let mut app_state = AppState::test_default();
+        app_state.config = Arc::new(AppConfig {
+            clients: vec![client],
+            hooks,
+            rag_embedding_model: Some("test-seeded:test-embedder".to_string()),
+            rag_chunk_size: Some(1000),
+            rag_chunk_overlap: Some(100),
+            ..Default::default()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app_state), WorkingMode::Repl);
+        // Empty, so the sync embeds nothing and needs no network.
+        let doc = guard.path.join("notes.md");
+        fs::write(&doc, "").unwrap();
+        let mut answers = Vec::new();
+        if cfg!(not(target_env = "musl")) {
+            let yaml_row = "yaml:   portable, in-memory HNSW; usable from several Coyote processes at once (default)";
+            answers.push(PromptAnswer::Selected(yaml_row.to_string()));
+        }
+        answers.push(PromptAnswer::Text(doc.display().to_string()));
+        ctx.prompter = Arc::new(ScriptedPrompter::new(answers));
+        let fired = || -> Vec<String> {
+            test_sink::drain()
+                .into_iter()
+                .map(|capture| capture.hook_name)
+                .filter(|hook| hook.starts_with(marker))
+                .collect()
+        };
+        let synced = [format!("{marker}-started"), format!("{marker}-completed")];
+
+        let mut state = form_with("meeting-notes");
+        let PopupOutcome::Run(PopupJob::Call(build)) = state.on_key(ctrl_s(), &WIDE) else {
+            panic!("Ctrl+S did not start the build");
+        };
+        build(&mut ctx).await.unwrap();
+        assert_eq!(fired(), synced);
+        assert!(ctx.rag.is_some());
+
+        crate::repl::run_repl_command(&mut ctx, create_abort_signal(), REBUILD)
+            .await
+            .unwrap();
+        assert_eq!(fired(), synced);
     }
 
     #[test]
