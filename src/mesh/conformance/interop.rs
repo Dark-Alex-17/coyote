@@ -2691,7 +2691,7 @@ async fn a_listing_reads_a_lost_path_reachable_while_rnsd_still_holds_it() {
         assert_eq!(
             peers.get(&b_hash).unwrap().last_seen,
             heard,
-            "{listing:?}: an answered path request is not a sighting"
+            "{listing:?}: a listing is not a sighting"
         );
     }
 
