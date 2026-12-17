@@ -2686,7 +2686,6 @@ pub(crate) fn repl_command_names() -> impl Iterator<Item = &'static str> {
 
 /// Whether the command named exactly `name` in the help table may run under
 /// `flags`; `false` for a name the table does not list.
-#[cfg_attr(not(test), expect(dead_code))] // the pop-ups grey disallowed actions with it
 pub(crate) fn command_allowed(name: &str, flags: StateFlags) -> bool {
     REPL_COMMANDS
         .iter()

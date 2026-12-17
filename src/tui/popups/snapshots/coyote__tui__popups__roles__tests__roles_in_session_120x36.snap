@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/roles.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ Roles ──────────────────────────────────────────────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ │     Role            Model                    Prompt              │ reviewer                                        │ 
+ │ ── Yours ─────────────────────────────────────────────────────── │ ~/.config/coyote/roles/reviewer.md              │ 
+ │ ▸   reviewer        claude:claude-sonnet-4   You review diffs …  │                                                 │ 
+ │     writer          gemini:gemini-2.5-pro    You write clear u…  │ ⚠ You're in session 'parser-fix'. Roles can't   │ 
+ │     sql             (current model)          Answer with one S…  │   change inside a session.                      │ 
+ │ ── Built-in ──────────────────────────────────────────────────── │   x exits the session (.exit session).          │ 
+ │     shell           (current model)          Turn the request …  │                                                 │ 
+ │     code            (current model)          Reply with code o…  │ Settings                                        │ 
+ │                                                                  │ model          claude:claude-sonnet-4           │ 
+ │                                                                  │ temperature    0.2                              │ 
+ │                                                                  │ tools          fs_read, execute_command         │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │ Prompt                                          │ 
+ │                                                                  │ You review diffs for correctness first, then    │ 
+ │                                                                  │ readability. Quote the line you mean, and say   │ 
+ │                                                                  │ why it m…                                       │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │                                                 │ 
+ │                                                                  │ ─────────────────────────────────────────────── │ 
+ │                                                                  │ Enter    use (.role reviewer): in a session     │ 
+ │ 5 roles · none active                                            │ x        exit the session (.exit session)       │ 
+ └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close                                                          
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0
