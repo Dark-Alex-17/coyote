@@ -3842,7 +3842,7 @@ fn note_recently_seen(
 ) -> Result<rmpv::Value, RequestError> {
     // A link tried again over a route just asked for, or right after a path request, is
     // the far-session case and never reads as the session having left, unless its row
-    // said it left: that keeps today's wording.
+    // said it left.
     if let Err(RequestError::LinkActivationTimeout {
         recently_seen,
         retried_to,
