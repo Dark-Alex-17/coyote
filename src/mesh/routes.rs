@@ -301,6 +301,12 @@ impl RouteBook {
         self.drop_asked.lock().remove(destination);
     }
 
+    /// Starts `destination`'s cooldown as a drop and ask run now would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_drop_ask_cooldown(&self, destination: &str) {
+        self.claim_drop_ask(destination, std::time::Instant::now(), true);
+    }
+
     #[cfg(all(test, unix))]
     fn age_drop_ask(&self, destination: &str, by: Duration) {
         let mut asked = self.drop_asked.lock();

@@ -16191,6 +16191,85 @@ mod tests {
         relay.stop().await;
     }
 
+    /// A background send to a peer that went away, whose path was dropped and asked for
+    /// within `DROP_ASK_COOLDOWN` and that rnsd still holds a path to: the failed link is
+    /// tried once more as it is, rnsd is not told to drop the path, and the message held
+    /// at the propagation node deliberately reads no departure, since a route is held.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_failure_inside_the_drop_ask_cooldown_keeps_the_route_and_reads_no_departure() {
+        use crate::mesh::message::{PeerSendOptions, PeerVia, SendOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-cooldown-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to).unwrap()]).await;
+        let rnsd_dir = TempDir::new("node-cooldown-rnsd");
+        let node = TestNode::new("node-cooldown")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop().await;
+        node.runtime.route_book().start_drop_ask_cooldown(&to);
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        let options = PeerSendOptions {
+            request: RequestOptions {
+                request_timeout: Duration::from_secs(1),
+                link_timeout: Duration::from_secs(1),
+                ..PeerSendOptions::default().request
+            },
+            ..PeerSendOptions::default()
+        };
+
+        let sent = node.runtime.send_peer_with(&to, &message, options).await;
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: None,
+            })
+        );
+        assert_eq!(rnsd.drops(), 0, "the cooldown kept rnsd's path");
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the message");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        posting.stop().await;
+        relay.stop().await;
+    }
+
     /// With no trusted peer, neither a leave nor a bulletin reads rnsd's path table.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17057,6 +17136,73 @@ mod tests {
         );
 
         assert!(slot.stop().await.unwrap());
+    }
+
+    /// The same held peer, marked as having said it left while it answers path requests:
+    /// a foreground request waits on the path request it sends, so the session that is
+    /// back is reached on the request the user typed. A background request in the same
+    /// setup sends the path request without waiting and fails at once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_session_that_answers_the_path_request_is_reached_on_the_same_foreground_request()
+     {
+        let message = OutboundPeer::new(PeerKind::Message, "back again", None, None, None).unwrap();
+
+        let (stub, started, slot, desc) =
+            held_peer_whose_path_expired("node-left-foreground").await;
+        let runtime = started.runtime.clone();
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
+        let foreground = RequestOptions {
+            foreground: true,
+            ..RequestOptions::default()
+        };
+        let reply = runtime
+            .request(
+                &desc,
+                MESSAGE_PATH,
+                to_request_body(&message, unix_now()),
+                foreground,
+            )
+            .await;
+        assert!(
+            matches!(&reply, Ok(reply) if is_received_reply(reply, &message.id)),
+            "{reply:?}"
+        );
+        assert_eq!(stub.seen().len(), 1);
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+
+        let (stub, started, slot, desc) =
+            held_peer_whose_path_expired("node-left-background").await;
+        let runtime = started.runtime.clone();
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
+        let asked = Instant::now();
+        let result = runtime
+            .request(
+                &desc,
+                MESSAGE_PATH,
+                to_request_body(&message, unix_now()),
+                RequestOptions::default(),
+            )
+            .await;
+        let waited = asked.elapsed();
+        assert!(
+            matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+            "{result:?}"
+        );
+        assert!(
+            waited < GONE_PATH_GRACE,
+            "a background request does not wait on the path request: {waited:?}"
+        );
+        assert!(stub.seen().is_empty());
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
     }
 
     /// A session that said it left and that nothing answers for: a foreground request

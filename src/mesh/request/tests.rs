@@ -11620,6 +11620,31 @@ pub(crate) mod network {
         node.stop().await;
     }
 
+    /// The same expired path to a gone node B with no propagation node known: the send
+    /// has nowhere to hold the message and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_whose_path_expired_and_who_is_gone_with_no_propagation_node_is_not_sent() {
+        let pair = NodePair::start_with("request-peer-expired-no-node", |_| {}, trusting_b).await;
+        pair.introduce_b_to_a().await;
+        let b_hash = pair.responder.desc.address_hash;
+        let b_instance = b_hash.to_hex_string();
+        pair.stop_b().await;
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+
+        let err = pair
+            .node_a
+            .send_peer_with(&b_instance, &message, peer_send_options())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, SendError::NoPropagationNode);
+        assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
+        pair.stop_node_a().await;
+    }
+
     /// Node B said it was leaving: node A tries no link to it, though B is still up and
     /// would answer, and waits for no path, though the path to B has expired. The message
     /// goes to the propagation node at once, and the outcome says B left.
