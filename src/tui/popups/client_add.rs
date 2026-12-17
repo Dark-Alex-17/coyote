@@ -32,6 +32,8 @@ use std::thread;
 const COMMAND: &str = ".client add";
 const PICK_TITLE: &str = "Add a client: provider";
 const PROVIDER: &str = "Provider";
+/// What an answered secret shows, whatever its length.
+const MASK: &str = "********";
 const LIST_WIDTH: u16 = 52;
 const FORM_WIDTH: u16 = 76;
 /// Wide enough for the labels the providers' questions use, such as
@@ -89,13 +91,17 @@ enum Mode {
 /// locked, and the one the add waits on.
 struct Asking {
     provider: String,
+    /// Every label asked so far, so a question asked again can be told
+    /// apart from its reason.
+    asked: Vec<String>,
     answered: Vec<Answered>,
     question: Option<Question>,
     banner: Option<String>,
     form: FormState,
 }
 
-/// An answer as the form shows it; a secret keeps only its length.
+/// An answer as the form shows it; a secret keeps only whether it was
+/// empty.
 struct Answered {
     label: String,
     shown: String,
@@ -113,6 +119,7 @@ impl Asking {
     fn new(provider: String) -> Self {
         let mut asking = Self {
             provider,
+            asked: Vec::new(),
             answered: Vec::new(),
             question: None,
             banner: None,
@@ -143,7 +150,17 @@ impl Asking {
     /// A question asked again drops the answer it refused, so each label
     /// shows once and names one field.
     fn ask(&mut self, req: Box<PromptRequest>, reply: mpsc::Sender<PromptAnswer>) {
-        let (label, reason) = label_and_reason(&req.question);
+        let (asked, reason) = label_and_reason(&req.question, &self.asked);
+        // The form finds a field by its label, and the locked provider
+        // field already has this one.
+        let label = if asked == PROVIDER {
+            format!("{asked}:")
+        } else {
+            asked.clone()
+        };
+        if !self.asked.contains(&asked) {
+            self.asked.push(asked);
+        }
         self.answered.retain(|answered| answered.label != label);
         self.question = Some(Question {
             label,
@@ -162,8 +179,8 @@ impl Asking {
         let (answer, shown, masked) = match self.form.value(&question.label) {
             Some(Value::Secret(secret)) => {
                 let text = secret.expose().to_string();
-                let shown = "*".repeat(text.chars().count());
-                (text, shown, true)
+                let shown = if text.is_empty() { "" } else { MASK };
+                (text, shown.to_string(), true)
             }
             Some(Value::Text(text))
                 if text.is_empty() && question.req.action == PromptAction::Input =>
@@ -172,7 +189,11 @@ impl Asking {
                 (text.clone(), text, false)
             }
             Some(Value::Text(text)) => (text.clone(), text, false),
-            _ => (String::new(), String::new(), false),
+            _ => {
+                let _ = question.reply.send(PromptAnswer::Cancelled);
+                self.rebuild();
+                return;
+            }
         };
         self.answered.push(Answered {
             label: question.label,
@@ -200,15 +221,23 @@ impl Asking {
     }
 }
 
-/// A question asked again leads with why, as `Reason. Label`: the label
-/// names the field and the reason goes under it.
-fn label_and_reason(question: &str) -> (String, Option<String>) {
+/// A question asked again leads with why, as `prompt::reask` puts it:
+/// `{reason} {label}`, the reason ending in a full stop and the label one
+/// asked before. Anything else is all label.
+fn label_and_reason(question: &str, asked: &[String]) -> (String, Option<String>) {
     let question = plain_text(question);
     let question = question.trim();
-    match question.rsplit_once(". ") {
-        Some((reason, label)) => (label.to_string(), Some(format!("{reason}."))),
-        None => (question.to_string(), None),
-    }
+    asked
+        .iter()
+        .filter_map(|label| {
+            let reason = question.strip_suffix(label.as_str())?.strip_suffix(' ')?;
+            reason.ends_with('.').then_some((label, reason))
+        })
+        .max_by_key(|(label, _)| label.len())
+        .map_or_else(
+            || (question.to_string(), None),
+            |(label, reason)| (label.clone(), Some(reason.to_string())),
+        )
 }
 
 fn question_field(question: &Question) -> Field {
@@ -303,6 +332,11 @@ impl State {
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
         self.blocked = detached_blocked(cx);
+        if self.blocked.is_none()
+            && let Mode::Pick { banner } = &mut self.mode
+        {
+            *banner = None;
+        }
     }
 
     /// Asks an input or a password the add asks as the form's next field;
@@ -572,6 +606,8 @@ mod tests {
     /// status line of the screen it is drawn over.
     const BELOW_UPPER: u16 = 8;
     const OFFLINE_API_BASE: &str = "http://127.0.0.1:1/v1";
+    const MODELS_HELP: &str = "Fetch models failed: error sending request. \
+                               Separated by commas, e.g. llama3.3,qwen2.5";
     const PROVIDERS: [&str; 5] = [
         "openai",
         "claude",
@@ -784,20 +820,20 @@ mod tests {
         let mut state = asking();
         let answers = ask(
             &mut state,
-            request(PromptAction::Password, "Enter the secret value:"),
+            request(PromptAction::Password, "API Key (optional):"),
         );
-        type_text(&mut state, "sk-lab");
+        let key = "sk-lab-0123456789";
+        let typed = "*".repeat(key.len());
+        type_text(&mut state, key);
         let screen = draw(&state, 120, 36);
-        assert!(!screen.contains("sk-lab"), "{screen}");
-        assert!(screen.contains("******"), "{screen}");
+        assert!(!screen.contains(key), "{screen}");
+        assert!(screen.contains(&typed), "{screen}");
         press(&mut state, PopupKey::Enter);
-        assert_eq!(
-            answers.try_recv(),
-            Ok(PromptAnswer::Text("sk-lab".to_string()))
-        );
+        assert_eq!(answers.try_recv(), Ok(PromptAnswer::Text(key.to_string())));
         let screen = draw(&state, 120, 36);
-        assert!(!screen.contains("sk-lab"), "{screen}");
-        assert!(screen.contains("******"), "{screen}");
+        assert!(!screen.contains(key), "{screen}");
+        assert!(screen.contains(MASK), "{screen}");
+        assert!(!screen.contains(&typed), "{screen}");
     }
 
     #[test]
@@ -815,21 +851,33 @@ mod tests {
             "API Base (required):",
             OFFLINE_API_BASE,
         );
-        let _answers = ask(
+        answered(
             &mut state,
-            request(PromptAction::Password, "Enter the secret value:"),
+            PromptAction::Password,
+            "API Key (optional):",
+            "sk-lab",
         );
-        type_text(&mut state, "sk-lab");
+        let answers = ask(
+            &mut state,
+            Box::new(PromptRequest {
+                help: Some(MODELS_HELP.to_string()),
+                ..*request(PromptAction::Input, "LLMs to add (required):")
+            }),
+        );
+        assert!(draw(&state, 120, 36).contains("Fetch models failed"));
+        type_text(&mut state, "llama3.3");
+        press(&mut state, PopupKey::Enter);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("llama3.3".to_string()))
+        );
         for (width, height) in [(120, 36), (80, 24)] {
             let screen = draw(&state, width, height);
-            for shown in ["Provider", "lab-box", OFFLINE_API_BASE, "******"] {
+            for shown in ["Provider", "lab-box", OFFLINE_API_BASE, MASK, "llama3.3"] {
                 assert!(screen.contains(shown), "{shown}: {screen}");
             }
             assert!(!screen.contains("sk-lab"), "{screen}");
-            assert!(
-                hint_row(&screen).contains("Enter answer  Esc cancel"),
-                "{screen}"
-            );
+            assert!(hint_row(&screen).contains("Esc close"), "{screen}");
             insta::assert_snapshot!(format!("client_add_questions_{width}x{height}"), screen);
         }
     }
@@ -843,7 +891,7 @@ mod tests {
             "Provider Name (required):",
             "openai",
         );
-        let _answers = ask(
+        let answers = ask(
             &mut state,
             request(
                 PromptAction::Input,
@@ -857,6 +905,59 @@ mod tests {
             "{screen}"
         );
         assert!(screen.contains("'openai'."), "{screen}");
+        type_text(&mut state, "lab-box");
+        press(&mut state, PopupKey::Enter);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("lab-box".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_label_with_a_full_stop_stays_whole() {
+        let mut state = asking();
+        let answers = ask(
+            &mut state,
+            request(PromptAction::Input, "Org. ID (optional):"),
+        );
+        let screen = draw(&state, 120, 36);
+        assert!(screen.contains("Org. ID (optional):"), "{screen}");
+        type_text(&mut state, "acme");
+        press(&mut state, PopupKey::Enter);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("acme".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_question_labelled_provider_is_not_the_provider_field() {
+        let mut state = asking();
+        let answers = ask(&mut state, request(PromptAction::Input, PROVIDER));
+        type_text(&mut state, "acme");
+        press(&mut state, PopupKey::Enter);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("acme".to_string()))
+        );
+        let screen = draw(&state, 120, 36);
+        assert!(screen.contains("openai-compatible"), "{screen}");
+        assert!(screen.contains("acme"), "{screen}");
+    }
+
+    #[test]
+    fn an_answer_with_no_field_to_read_cancels() {
+        let mut asking = Asking::new("openai".to_string());
+        let (reply, answers) = mpsc::channel();
+        asking.question = Some(Question {
+            label: "Missing".to_string(),
+            reason: None,
+            req: request(PromptAction::Input, "Missing"),
+            reply,
+        });
+        asking.answer();
+        assert_eq!(answers.try_recv(), Ok(PromptAnswer::Cancelled));
+        assert!(asking.answered.is_empty());
     }
 
     #[test]
@@ -935,16 +1036,32 @@ mod tests {
     }
 
     #[test]
+    fn the_busy_banner_clears_once_nothing_else_runs() {
+        let mut state = state();
+        state.on_context(&cx(false, true));
+        press(&mut state, PopupKey::Enter);
+        assert!(draw(&state, 120, 36).contains(ANOTHER_RUN));
+        state.on_context(&cx(false, false));
+        let screen = draw(&state, 120, 36);
+        assert!(!screen.contains(ANOTHER_RUN), "{screen}");
+        assert_eq!(state.pane(), PopupPane::Filter);
+    }
+
+    #[test]
     fn the_result_says_to_restart_and_enter_reopens_the_clients() {
         let mut state = asking();
         state.on_result(added(ADDED));
         assert_eq!(state.pane(), PopupPane::Dialog);
-        let screen = draw(&state, 120, 36);
-        assert!(screen.contains("Client added"), "{screen}");
-        assert!(
-            screen.contains("Restart coyote for the change to take effect."),
-            "{screen}"
-        );
+        for (width, height) in [(120, 36), (80, 24)] {
+            let screen = draw(&state, width, height);
+            assert!(screen.contains("Client added"), "{screen}");
+            assert!(
+                screen.contains("Restart coyote for the change to take effect."),
+                "{screen}"
+            );
+            assert!(hint_row(&screen).contains("Enter ok"), "{screen}");
+            insta::assert_snapshot!(format!("client_add_result_{width}x{height}"), screen);
+        }
         assert!(matches!(
             press(&mut state, PopupKey::Enter),
             PopupOutcome::Open {
@@ -957,6 +1074,12 @@ mod tests {
     #[test]
     fn a_failed_add_shows_its_error_in_the_form() {
         let mut state = asking();
+        answered(
+            &mut state,
+            PromptAction::Input,
+            "Provider Name (required):",
+            "lab-box",
+        );
         let _answers = ask(
             &mut state,
             request(PromptAction::Input, "API Base (required):"),
@@ -968,8 +1091,12 @@ mod tests {
             cancelled: false,
         });
         assert_eq!(state.pane(), PopupPane::Form);
-        let screen = draw(&state, 120, 36);
-        assert!(screen.contains("No client added."), "{screen}");
+        for (width, height) in [(120, 36), (80, 24)] {
+            let screen = draw(&state, width, height);
+            assert!(screen.contains("No client added."), "{screen}");
+            assert!(hint_row(&screen).contains("Esc close"), "{screen}");
+            insta::assert_snapshot!(format!("client_add_failed_{width}x{height}"), screen);
+        }
         assert!(matches!(
             press(&mut state, PopupKey::Esc),
             PopupOutcome::Close
