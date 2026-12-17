@@ -101,6 +101,10 @@ const PATH_RESPONSE_FILING_POLL: Duration = Duration::from_millis(25);
 pub(crate) const BROADCAST_MAX_CONCURRENCY: usize = 4;
 /// The whole fan-out of a farewell: a node leaving the mesh waits on it no longer.
 pub(crate) const FAREWELL_BUDGET: Duration = Duration::from_secs(2);
+/// The part of `FAREWELL_BUDGET` a farewell waits on rnsd's path table before it goes by
+/// this node's own paths, so a slow rnsd still leaves the fan-out most of the budget.
+pub(crate) const FAREWELL_PATH_READ_SHARE: Duration =
+    Duration::from_millis(FAREWELL_BUDGET.as_millis() as u64 / 4);
 /// Farewell recipients sent to at once. Higher than a broadcast's, since every recipient
 /// shares the one short budget.
 const FAREWELL_MAX_CONCURRENCY: usize = 16;
@@ -3378,16 +3382,18 @@ impl MeshRuntime {
     }
 
     /// Tells every trusted instance that it is leaving the mesh: one farewell bulletin
-    /// each, the path read and the fan-out cut off together at `FAREWELL_BUDGET` so a
-    /// leave never waits longer on them. An instance a path is held to, as one `routed`
-    /// read tells (this node's own paths when rnsd has not answered in time), is sent it
-    /// over a link, and handed to the propagation node when the link fails as it would for
-    /// any message; one without a path is handed straight to the propagation node, with no
-    /// path request waited on, one copy per identity as `farewell_audience` builds them.
+    /// each, the path read cut off at `FAREWELL_PATH_READ_SHARE` and the fan-out at
+    /// `FAREWELL_BUDGET` so a leave never waits longer on them. An instance a path is
+    /// held to, as one `routed` read tells (this node's own paths when rnsd has not
+    /// answered in time), is sent it over a link, and handed to the propagation node when
+    /// the link fails as it would for any message; one without a path is handed straight
+    /// to the propagation node, with no path request waited on, one copy per identity as
+    /// `farewell_audience` builds them.
     /// Nothing is retried, and an instance that has said it left itself is told nothing.
     /// No hook fires: the farewell is presence, not a bulletin the owner sent.
     pub(crate) async fn send_farewell(&self) -> FarewellOutcome {
-        let deadline = tokio::time::Instant::now() + FAREWELL_BUDGET;
+        let start = tokio::time::Instant::now();
+        let deadline = start + FAREWELL_BUDGET;
         let Some(transport) = self.transport_handle().await else {
             return FarewellOutcome::default();
         };
@@ -3396,7 +3402,8 @@ impl MeshRuntime {
             return FarewellOutcome::default();
         }
         let hashes: Vec<AddressHash> = trusted.iter().map(|(_, hash)| *hash).collect();
-        let routed = self.routes(&transport).routed_by(&hashes, deadline).await;
+        let read_by = (start + FAREWELL_PATH_READ_SHARE).min(deadline);
+        let routed = self.routes(&transport).routed_by(&hashes, read_by).await;
         let candidates: Vec<_> = trusted
             .into_iter()
             .map(|(peer, hash)| {
