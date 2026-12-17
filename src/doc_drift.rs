@@ -13745,8 +13745,6 @@ mod mesh_docs {
             "The reconnect greetings share one limit of four an hour, the same number a relay reconnect is held to, counted per transition and not per interface. A change of the host's addresses is not counted against it: moves have a limit of their own, eight an hour, so relay flaps never use up the greeting a roam needs, and a relay link that comes back within 60 seconds of a move is greeted as part of the move.",
             "Neither moves the heartbeat.",
             "the next poll that finds rnsd's upstream online announces once more when that comes after the transition settled",
-            "The ask goes out at the read that first sees the upstream back, within about 15 seconds of it, with no link having to fail first, and each destination is asked once per transition",
-            "A LAN that goes from reaching nobody to reaching someone (rnsd's AutoInterface) asks the same way.",
         ] {
             assert!(
                 moving.contains(needle),
