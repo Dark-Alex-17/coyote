@@ -4785,20 +4785,30 @@ mod roles_and_skills_new_edit_delete {
         frame(pty, |f| f.contains(title) && f.contains(expect))
     }
 
-    /// Moves down until `highlighted` (squeezed) is on screen.
-    fn highlight(pty: &mut Pty, title: &str, highlighted: &str) -> String {
+    /// Whether the list row carrying the selection mark is `name`. Skills
+    /// rows put a load-state glyph between the mark and the name, and the
+    /// active role carries its own mark there. The detail pane's path is
+    /// no use here: the temp dir's length varies, so the path wraps.
+    fn row_is_highlighted(frame: &str, name: &str) -> bool {
+        ["", "\u{25cb}", "\u{25cf}", "\u{2298}"]
+            .iter()
+            .any(|glyph| frame.contains(&format!("\u{25b8}{glyph}{name}")))
+    }
+
+    /// Moves down until the highlighted list row is `name`.
+    fn highlight(pty: &mut Pty, title: &str, name: &str) -> String {
         let mut seen = frame(pty, |f| f.contains(title));
         for _ in 0..60 {
-            if seen.contains(highlighted) {
+            if row_is_highlighted(&seen, name) {
                 return seen;
             }
             key(pty, DOWN);
             seen = frame(pty, |f| f.contains(title));
         }
-        if seen.contains(highlighted) {
+        if row_is_highlighted(&seen, name) {
             return seen;
         }
-        panic!("the highlight never reached {highlighted}:\n{seen}");
+        panic!("the highlight never reached {name}:\n{seen}");
     }
 
     fn wait_gone(pty: &mut Pty, path: &Path, what: &str) {
@@ -4893,7 +4903,7 @@ mod roles_and_skills_new_edit_delete {
         let kept = roles.join("probe-plain.md");
         let mut pty = boot(&dir, None);
         let _ = open(&mut pty, b"r", ROLES, "probe-rev");
-        let _ = highlight(&mut pty, ROLES, "probe-rev.md");
+        let _ = highlight(&mut pty, ROLES, "probe-rev");
         key(&mut pty, b"D");
         let dialog = frame(&mut pty, |f| f.contains("Deleterole'probe-rev'?"));
         assert!(
@@ -4971,7 +4981,7 @@ mod roles_and_skills_new_edit_delete {
         pty.send(b"hello nd7\r").unwrap();
         wait_for_squeezed_after(&mut pty, "held part nd7", sent, "the held stream");
         let _ = open(&mut pty, b"r", ROLES, "probe-rev");
-        let _ = highlight(&mut pty, ROLES, "probe-rev.md");
+        let _ = highlight(&mut pty, ROLES, "probe-rev");
         key(&mut pty, b"D");
         let _ = frame(&mut pty, |f| f.contains("Deleterole'probe-rev'?"));
         key(&mut pty, DOWN);
@@ -4999,7 +5009,7 @@ mod roles_and_skills_new_edit_delete {
         let editor = recording_editor(&dir, &launched);
         let mut pty = boot(&dir, Some(&editor));
         let _ = open(&mut pty, b"k", SKILLS, "glob-ed-nd7");
-        let _ = highlight(&mut pty, SKILLS, "skills/glob-ed-nd7/SKILL.md");
+        let _ = highlight(&mut pty, SKILLS, "glob-ed-nd7");
         key(&mut pty, b"e");
         wait_for_file(&mut pty, &launched, "the editor `e` launches");
         let opened = fs::read_to_string(&launched).unwrap();
@@ -5057,7 +5067,7 @@ mod roles_and_skills_new_edit_delete {
         let editor = recording_editor(&dir, &launched);
         let mut pty = boot(&dir, Some(&editor));
         let _ = open(&mut pty, b"k", SKILLS, "ws-only-nd7");
-        let _ = highlight(&mut pty, SKILLS, "skills/ws-only-nd7/SKILL.md");
+        let _ = highlight(&mut pty, SKILLS, "ws-only-nd7");
         key(&mut pty, b"e");
         key(&mut pty, b"D");
         pty.read_for(HOTKEY_GAP);
@@ -5066,7 +5076,7 @@ mod roles_and_skills_new_edit_delete {
             !refused.contains("Deleteskill") && !launched.exists() && ws.exists(),
             "`e`/`D` acted on a workspace skill:\n{refused}"
         );
-        let _ = highlight(&mut pty, SKILLS, "skills/glob-del-nd7/SKILL.md");
+        let _ = highlight(&mut pty, SKILLS, "glob-del-nd7");
         key(&mut pty, b"D");
         let dialog = frame(&mut pty, |f| f.contains("Deleteskill'glob-del-nd7'?"));
         assert!(
