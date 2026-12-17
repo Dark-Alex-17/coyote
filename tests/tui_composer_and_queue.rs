@@ -2585,6 +2585,58 @@ mod editor_status_history_reset_and_bare_agent {
         );
     }
 
+    /// The same two entries walked with Ctrl+P and Ctrl+N: they climb and
+    /// descend inside the recalled two-line entry and leave it from its
+    /// edge lines, as Up and Down do.
+    #[test]
+    fn ctrl_p_and_ctrl_n_walk_through_a_recalled_multi_line_entry() {
+        const CTRL_J: &[u8] = b"\n";
+        const CTRL_P: &[u8] = b"\x10";
+        const CTRL_N: &[u8] = b"\x0e";
+        let dir = fresh_config_dir("history-multi-line-ctrl-p-n");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(40, 100).unwrap();
+        pty.read_for(Duration::from_millis(400));
+        dry_run_exchange(&mut pty, "old-c4m");
+        key(&mut pty, b"top-c4m");
+        key(&mut pty, CTRL_J);
+        key(&mut pty, b"bottom-c4m");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        let cell = squeezed("\u{258E} top-c4m");
+        assert!(
+            pty.read_until(at, PTY_DEADLINE, |raw| squeezed(&stripped(raw))
+                .contains(&cell)),
+            "the two-line prompt was not sent:\n{}",
+            squeezed(&since(&pty, at))
+        );
+        wait_until_no_turn_runs(&mut pty, "the two-line exchange");
+        let footer = "dryrun:dry-model";
+        let mut toggle = false;
+        let mut walk = Vec::new();
+        for chord in [CTRL_P, CTRL_P, CTRL_P, CTRL_N, CTRL_N, CTRL_N] {
+            key(&mut pty, chord);
+            let frame = next_frame(&mut pty, &mut toggle);
+            let draft = if shows_placeholder(&squeezed(&frame)) {
+                String::new()
+            } else {
+                composer_row_with_footer(&frame, footer)
+            };
+            walk.push(draft);
+        }
+        clear_any_draft(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let both = "top-c4m bottom-c4m";
+        assert_eq!(
+            walk,
+            [both, both, "old-c4m", both, both, ""],
+            "Ctrl+P x3, Ctrl+N x3"
+        );
+    }
+
     /// Three dry-run prompts `h1`, `h2`, `h3`. Up x3 reaches `h1` (a fourth
     /// Up stays there). Ctrl+C clears the composer; the next Up is `h3`,
     /// not `h1`. Back at `h1` again, Ctrl+R `h2` Enter recalls `h2` with no
