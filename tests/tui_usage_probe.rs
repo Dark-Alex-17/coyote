@@ -5190,6 +5190,46 @@ mod skills_popup {
         quit_and_check(&mut pty);
     }
 
+    /// With `skills_enabled: false` every skill is greyed with the reason,
+    /// and neither Enter nor Space loads anything.
+    #[test]
+    fn skills_switched_off_greys_every_skill_and_loads_nothing() {
+        let dir = fresh_config_dir("probe-skills-switched-off");
+        let _guard = TempDirGuard(dir.clone());
+        write_config(&dir, "save_session: false\nskills_enabled: false\n");
+        install(&dir.join(".coyote"), "off-skill-q4", "Off q4", "");
+        let mut pty = boot_in(&dir);
+        let open = open_with_bare_skill(&mut pty, "off-skill-q4");
+        assert!(
+            open.contains("⊘off-skill-q4workspaceskillsaredisabled"),
+            "the switched-off skill does not say why it cannot load:\n{open}"
+        );
+        key(&mut pty, b"\r");
+        key(&mut pty, b" ");
+        let after = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        assert!(
+            after.contains("0loaded") && !after.contains("1loaded"),
+            "a switched-off skill loaded:\n{after}"
+        );
+        close(&mut pty);
+        let _ = loaded(&mut pty, "No skills loaded.");
+        quit_and_check(&mut pty);
+    }
+
+    /// `.skill` with an argument still runs as a command and does not
+    /// open the pop-up.
+    #[test]
+    fn skill_with_an_argument_still_submits() {
+        let dir = fresh_config_dir("probe-skills-arg");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        install(&dir.join(".coyote"), "arg-skill-q4", "Arg q4", "");
+        let mut pty = boot_in(&dir);
+        let out = loaded(&mut pty, "No skills loaded.");
+        assert!(!squeezed(&out).contains(TITLE), "pop-up opened:\n{out}");
+        quit_and_check(&mut pty);
+    }
+
     /// `?` lists the pop-up's keys in a Skills section: Enter and Space,
     /// and no edit, new or delete key, since the pop-up binds none.
     #[test]
