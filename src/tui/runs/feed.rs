@@ -4,8 +4,7 @@
 //! through `UiMsg::RunNotice`. Each call that can wait on the daemon runs
 //! on a work thread, so the UI loop never does.
 
-use super::RunsMsg;
-use crate::hooks::HookEvent;
+use super::{RunNotice, RunsMsg};
 use crate::runs::actions::{self, ActionReport, Outcome, OutcomeKind, RunsAction};
 use crate::runs::completion;
 use crate::runs::engine::Engine;
@@ -293,34 +292,30 @@ async fn poll(
 }
 
 /// Sends each event that may file a notice, and returns false once the UI's
-/// inbox is closed. A queued run counts only when it first appears and this
-/// process submitted it.
+/// inbox is closed. A queued run counts only when this process submitted it.
 async fn send_run_notices(
     backend: &Arc<dyn RunsBackend>,
     ui: &UnboundedSender<UiMsg>,
     events: Vec<RunEvent>,
 ) -> bool {
-    for RunEvent {
-        hook,
-        run,
-        previous,
-        ..
-    } in events
-    {
-        let notifies = match hook {
-            HookEvent::RunCompleted | HookEvent::RunFailed | HookEvent::RunInterrupted => true,
-            HookEvent::RunQueued if previous.is_none() => {
+    for event in events {
+        let Some(kind) = RunNotice::from_event(&event) else {
+            continue;
+        };
+        let run = event.run;
+        let notifies = match kind {
+            RunNotice::Queued => {
                 let call = Arc::clone(backend);
                 let id = run.id;
                 let submitter = on_work_thread(move || call.submitter_pid(id)).await;
                 matches!(submitter, Ok(Some(pid)) if pid == std::process::id())
             }
-            _ => false,
+            RunNotice::Finished | RunNotice::Failed | RunNotice::Killed => true,
         };
         if notifies
             && ui
                 .send(UiMsg::RunNotice {
-                    hook,
+                    kind,
                     run: Box::new(run),
                 })
                 .is_err()
@@ -383,7 +378,7 @@ mod tests {
     async fn notices_over(
         rounds: Vec<Result<RunsSnapshot, &'static str>>,
         submitters: HashMap<RunId, u32>,
-    ) -> Vec<(u64, HookEvent)> {
+    ) -> Vec<(u64, RunNotice)> {
         let count = rounds.len();
         let backend = Scripted {
             rounds: Mutex::new(rounds.into()),
@@ -395,7 +390,7 @@ mod tests {
         let mut polled = 0;
         while polled < count {
             match tokio::time::timeout(FEED_WAIT, rx.recv()).await {
-                Ok(Some(UiMsg::RunNotice { hook, run })) => notices.push((run.id.0, hook)),
+                Ok(Some(UiMsg::RunNotice { kind, run })) => notices.push((run.id.0, kind)),
                 Ok(Some(UiMsg::Runs(_))) => {
                     polled += 1;
                     feed.refresh();
@@ -432,10 +427,10 @@ mod tests {
         assert_eq!(
             notices,
             [
-                (2, HookEvent::RunFailed),
-                (3, HookEvent::RunInterrupted),
-                (4, HookEvent::RunQueued),
-                (6, HookEvent::RunCompleted),
+                (2, RunNotice::Failed),
+                (3, RunNotice::Killed),
+                (4, RunNotice::Queued),
+                (6, RunNotice::Finished),
             ]
         );
     }
@@ -462,7 +457,7 @@ mod tests {
         )
         .await;
 
-        assert_eq!(notices, [(2, HookEvent::RunCompleted)]);
+        assert_eq!(notices, [(2, RunNotice::Finished)]);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,6 +475,6 @@ mod tests {
         )
         .await;
 
-        assert_eq!(notices, [(1, HookEvent::RunQueued)]);
+        assert_eq!(notices, [(1, RunNotice::Queued)]);
     }
 }

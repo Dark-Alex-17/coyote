@@ -4,15 +4,14 @@
 
 use crate::cli::Cli;
 use crate::repl::mesh::{err_path_text, err_text, out_path_text, out_text};
-use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction};
+use crate::runs::actions::{self, ActionReport, RunsAction};
+use crate::runs::format::{Line, report_lines};
 use crate::runs::paths::RunsPaths;
 use crate::runs::submit::SubmitRequest;
-use crate::utils::NO_COLOR;
 use anyhow::{Context, Result, anyhow};
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Arg, Command, CommandFactory, Parser};
 use clap_complete::ArgValueCompleter;
-use is_terminal::IsTerminal;
 use std::ffi::OsStr;
 use tokio::runtime::Handle;
 
@@ -562,7 +561,7 @@ async fn perform(paths: &RunsPaths, tui: bool, action: RunsAction) {
     };
     match perform_on_blocking_thread(paths, action).await {
         Ok(report) => {
-            for line in report_lines(&report) {
+            for line in report_lines(&report, false) {
                 match line {
                     Line::Out(text) => out_path_text(&text),
                     Line::Err(text) => err_path_text(&text),
@@ -582,32 +581,6 @@ async fn perform_on_blocking_thread(paths: &RunsPaths, action: RunsAction) -> Re
     tokio::task::spawn_blocking(move || handle.block_on(actions::perform(&paths, action))).await?
 }
 
-enum Line {
-    Out(String),
-    Err(String),
-}
-
-/// The report as `coyote` prints it for the same flags, line for line.
-fn report_lines(report: &ActionReport) -> Vec<Line> {
-    let mut lines: Vec<Line> = report
-        .outcomes
-        .iter()
-        .map(|outcome| match outcome.kind {
-            OutcomeKind::Ok => Line::Out(outcome.message.clone()),
-            OutcomeKind::Refused | OutcomeKind::NotFound => {
-                Line::Err(format!("error: {}", outcome.message))
-            }
-        })
-        .collect();
-    let width = std::io::stdout()
-        .is_terminal()
-        .then(crossterm::terminal::size)
-        .and_then(Result::ok)
-        .map(|(columns, _)| usize::from(columns));
-    lines.extend(report.text(!*NO_COLOR, width).map(Line::Out));
-    lines
-}
-
 /// What `.list runs [GROUP]` prints: `--list-runs [--run-group GROUP]`.
 pub(crate) async fn list_output(group: Option<&str>) -> Result<String> {
     list_text(&RunsPaths::resolve(), group).await
@@ -621,7 +594,7 @@ pub(super) async fn list_text(paths: &RunsPaths, group: Option<&str>) -> Result<
     let action = flags_action(args)?.context("--list-runs asked for no runs action")?;
     let report = perform_on_blocking_thread(paths, action).await?;
     let mut text = String::new();
-    for line in report_lines(&report) {
+    for line in report_lines(&report, false) {
         let (Line::Out(line) | Line::Err(line)) = line;
         text.push_str(&line);
         text.push('\n');
@@ -747,7 +720,7 @@ mod tests {
         args.extend(flags.iter().map(ToString::to_string));
         let action = flags_action(args).unwrap().unwrap();
         let report = actions::perform(paths, action).await.unwrap();
-        report_lines(&report)
+        report_lines(&report, false)
             .into_iter()
             .map(|line| match line {
                 Line::Out(text) => (Stream::Out, text),

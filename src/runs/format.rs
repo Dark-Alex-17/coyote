@@ -1,9 +1,13 @@
 //! The cell text every runs surface shares: a run's status, times and task,
-//! the glyphs between and after them, and the control-character stripping
-//! every label, prompt and log line goes through before it prints.
+//! the glyphs between and after them, the control-character stripping
+//! every label, prompt and log line goes through before it prints, and the
+//! lines an action report prints as.
 
+use super::actions::{ActionReport, OutcomeKind};
 use super::model::{RunRecord, RunStatus};
+use crate::utils::NO_COLOR;
 use chrono::{DateTime, TimeZone, Utc};
+use is_terminal::IsTerminal;
 use std::fmt::Display;
 use std::time::Duration;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -14,6 +18,44 @@ pub(crate) const SEPARATOR: &str = " · "; // debris-exempt
 pub(crate) const ELLIPSIS: char = '…'; // debris-exempt
 /// A field or cell with no value.
 pub(crate) const MISSING: &str = "-";
+
+/// One line of a printed report, for stdout or for stderr.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Line {
+    Out(String),
+    Err(String),
+}
+
+/// The report as `coyote` prints it, line for line: each outcome, its
+/// refusals as errors, then the report's data. With `json` the data is JSON
+/// and the outcomes that went through are left out, so stdout holds only the
+/// JSON. Text is coloured unless `NO_COLOR` is set and fitted to the terminal
+/// when stdout is one.
+pub(crate) fn report_lines(report: &ActionReport, json: bool) -> Vec<Line> {
+    let mut lines: Vec<Line> = report
+        .outcomes
+        .iter()
+        .filter_map(|outcome| match outcome.kind {
+            OutcomeKind::Ok if json => None,
+            OutcomeKind::Ok => Some(Line::Out(outcome.message.clone())),
+            OutcomeKind::Refused | OutcomeKind::NotFound => {
+                Some(Line::Err(format!("error: {}", outcome.message)))
+            }
+        })
+        .collect();
+    let data = if json {
+        report.json()
+    } else {
+        let width = std::io::stdout()
+            .is_terminal()
+            .then(crossterm::terminal::size)
+            .and_then(Result::ok)
+            .map(|(columns, _)| usize::from(columns));
+        report.text(!*NO_COLOR, width)
+    };
+    lines.extend(data.map(Line::Out));
+    lines
+}
 
 /// `text` without control characters, bidi embeddings, overrides and
 /// isolates, zero-width characters or line and paragraph separators, so a

@@ -60,7 +60,6 @@ use crate::config::{
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
-use crate::hooks::HookEvent;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory};
 use crate::repl::{
     PasteOutcome, PreparedPaste, is_command, place_prepared_paste, recorded_placeholder_indices,
@@ -108,7 +107,7 @@ pub(crate) use render::plain_text;
 use rewind::opens_exchange;
 use roster::{RosterPopup, RosterRow, RosterSources, RosterState};
 pub use run_loop::{ensure_tty, run};
-use runs::{RunsOutcome, RunsScreen, RunsView};
+use runs::{RunNotice, RunsOutcome, RunsScreen, RunsView};
 use selection::{Pos, Region, Release, SelectionState};
 use sink::{AgentOutcome, LendJob, UiMsg};
 use std::collections::{HashSet, VecDeque};
@@ -2810,13 +2809,11 @@ impl App {
     /// Files the notice for a step of a background run, as far as
     /// `runs.notifications` asks. A queued run is filed already read: it
     /// toasts but never waits in the unread count.
-    fn file_run_notice(&mut self, hook: HookEvent, run: &RunRecord) {
-        let (source, happened) = match hook {
-            HookEvent::RunCompleted => (NoticeSource::Run, "finished"),
-            HookEvent::RunFailed => (NoticeSource::RunFailed, "failed"),
-            HookEvent::RunInterrupted => (NoticeSource::RunFailed, "was killed"),
-            HookEvent::RunQueued => (NoticeSource::Run, "queued"),
-            _ => return,
+    fn file_run_notice(&mut self, kind: RunNotice, run: &RunRecord) {
+        let source = if kind.is_failure() {
+            NoticeSource::RunFailed
+        } else {
+            NoticeSource::Run
         };
         let wanted = match self.config.runs.notifications {
             RunNotifications::All => true,
@@ -2827,11 +2824,11 @@ impl App {
             return;
         }
         let who = run.label.clone().unwrap_or_else(|| run.group.clone());
-        let summary = format!("Run {} {happened}", run.id);
+        let summary = format!("Run {} {}", run.id, kind.verb());
         let received = self.wall().timestamp();
         self.notices.file(
             Notice::new(source, who, summary.clone(), summary, received)
-                .with_read(hook == HookEvent::RunQueued),
+                .with_read(kind == RunNotice::Queued),
         );
     }
 
@@ -3150,7 +3147,7 @@ impl App {
                 next_step,
             } => self.file_notice(source, who, summary, body, next_step),
             UiMsg::Runs(msg) => self.runs.handle(msg),
-            UiMsg::RunNotice { hook, run } => self.file_run_notice(hook, &run),
+            UiMsg::RunNotice { kind, run } => self.file_run_notice(kind, &run),
         }
         self.schedule_frame();
     }

@@ -5,7 +5,7 @@
 
 use super::pager::ChildEntry;
 use super::run_now::CommandOutput;
-use super::runs::RunsMsg;
+use super::runs::{RunNotice, RunsMsg};
 use crate::client::SseEvent;
 use crate::config::AppConfig;
 use crate::config::child_sessions::ChildSessionRoot;
@@ -13,7 +13,6 @@ use crate::config::notices::NoticeSource;
 use crate::config::todo::TodoItem;
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
-use crate::hooks::HookEvent;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
 use crate::runs::model::RunRecord;
 use crate::turn::UiSink;
@@ -192,7 +191,7 @@ pub(crate) enum UiMsg {
     /// A step a background run took that may file a notice: the runs feed
     /// sends a queued step only for a run this process submitted.
     RunNotice {
-        hook: HookEvent,
+        kind: RunNotice,
         run: Box<RunRecord>,
     },
 }

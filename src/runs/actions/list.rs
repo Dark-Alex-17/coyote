@@ -6,6 +6,7 @@ use crate::runs::format::{
     MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
     task_text,
 };
+use crate::runs::log;
 use crate::runs::model::{
     FinishedView, RunGroup, RunId, RunRecord, RunStatus, RunUsage, RunsSnapshot, finished_view,
 };
@@ -17,9 +18,6 @@ use serde::Serialize;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt::Display;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
 use unicode_width::UnicodeWidthStr;
 
 const RUN_HEADER: [&str; 6] = ["ID", "STATUS", "TASK", "AGENT", "STARTED", "TIME"];
@@ -36,7 +34,6 @@ const PAIRED_VALUE_WIDTH: usize = 18;
 const PAIR_GAP: &str = "   ";
 const PROMPT_LINES: usize = 3;
 const LOG_TAIL_LINES: usize = 5;
-const LOG_TAIL_BYTES: u64 = 16 * 1024;
 
 /// The runs `--list-runs` shows, one section per group with any.
 #[derive(Debug, Clone, PartialEq)]
@@ -86,7 +83,8 @@ impl StageCounts {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RunDetail {
     pub(super) record: RunRecord,
-    /// The last lines of its log, as written; empty when there is no log.
+    /// The last lines of its log, sanitised; empty when there is no log or it
+    /// cannot be read.
     log_tail: Vec<String>,
 }
 
@@ -176,39 +174,10 @@ fn show_report(snapshot: &RunsSnapshot, id: RunId) -> ActionReport {
     ActionReport {
         outcomes: Vec::new(),
         data: Some(ReportData::Show(Box::new(RunDetail {
-            log_tail: log_tail(&record.log_path),
+            log_tail: log::tail_lines(record, LOG_TAIL_LINES, false).unwrap_or_default(),
             record: record.clone(),
         }))),
     }
-}
-
-/// The last `LOG_TAIL_LINES` lines of the log at `path`, read without
-/// writing to it. Empty when it cannot be read.
-fn log_tail(path: &Path) -> Vec<String> {
-    let Ok(mut file) = File::open(path) else {
-        return Vec::new();
-    };
-    let start = file
-        .metadata()
-        .map_or(0, |meta| meta.len().saturating_sub(LOG_TAIL_BYTES));
-    let mut bytes = Vec::new();
-    if file
-        .seek(SeekFrom::Start(start))
-        .and_then(|_| file.read_to_end(&mut bytes))
-        .is_err()
-    {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&bytes);
-    let mut lines: Vec<&str> = text.lines().collect();
-    // A read from the middle of the file starts inside a line.
-    if start > 0 && !lines.is_empty() {
-        lines.remove(0);
-    }
-    lines[lines.len().saturating_sub(LOG_TAIL_LINES)..]
-        .iter()
-        .map(|line| line.to_string())
-        .collect()
 }
 
 /// One section per group, blank-line separated, its columns as wide as
@@ -438,7 +407,7 @@ where
     if !detail.log_tail.is_empty() {
         lines.push(format!("{INDENT}last lines of log"));
         for line in &detail.log_tail {
-            lines.push(format!("{INDENT}{INDENT}{}", strip_control(line)));
+            lines.push(format!("{INDENT}{INDENT}{line}"));
         }
     }
     lines.join("\n")
@@ -1003,7 +972,7 @@ Run 7  queued
     }
 
     #[test]
-    fn show_ends_with_the_last_log_lines_stripped() {
+    fn show_ends_with_the_last_log_lines_without_their_escape_sequences() {
         let dir = TempDir::new("runs-show-log");
         let log = dir.path.join("49.log");
         let lines: Vec<String> = (1..=8).map(|n| format!("line {n}")).collect();
@@ -1027,22 +996,11 @@ Run 7  queued
         };
         assert!(
             show_text(detail, &now()).ends_with(
-                "\n  last lines of log\n    line 5\n    line 6\n    line 7\n    line 8\n    error: [31mgh[0m 502"
+                "\n  last lines of log\n    line 5\n    line 6\n    line 7\n    line 8\n    error: gh 502"
             ),
             "{}",
             show_text(detail, &now())
         );
-    }
-
-    #[test]
-    fn a_long_log_is_read_from_its_end() {
-        let dir = TempDir::new("runs-show-long-log");
-        let log = dir.path.join("1.log");
-        let filler = "x".repeat(LOG_TAIL_BYTES as usize);
-        fs::write(&log, format!("{filler}\nlast\n")).unwrap();
-
-        assert_eq!(log_tail(&log), vec!["last".to_string()]);
-        assert!(log_tail(&dir.path.join("missing.log")).is_empty());
     }
 
     #[test]
