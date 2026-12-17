@@ -458,6 +458,7 @@ impl Popup {
             Popup::Skills(state) => state.on_context(cx),
             Popup::Vault(state) => state.on_context(cx),
             Popup::Clients(state) => state.on_context(cx),
+            Popup::Rags(state) => state.on_context(cx),
             Popup::ClientAdd(state) => state.on_context(cx),
             _ => {}
         }
@@ -472,6 +473,7 @@ impl Popup {
     ) -> Result<(), (Box<PromptRequest>, mpsc::Sender<PromptAnswer>)> {
         match self {
             Popup::ClientAdd(state) => state.take_question(req, reply),
+            Popup::Rags(state) => state.take_question(req, reply),
             _ => Err((req, reply)),
         }
     }
