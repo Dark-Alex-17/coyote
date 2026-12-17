@@ -16106,18 +16106,27 @@ mod tests {
     }
 
     /// A leave beside an rnsd that never answers a read of its path table waits no
-    /// longer than the farewell's budget: the read and the fan-out share it.
+    /// longer than the farewell's budget, and the read leaves the fan-out time to tell
+    /// the trusted peer by this node's own path.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_farewell_beside_an_rnsd_that_never_answers_keeps_to_its_budget() {
-        use crate::mesh::message::FAREWELL_BUDGET;
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
         use crate::mesh::test_support::BesideHungRnsd;
 
         let beside = BesideHungRnsd::start("node-farewell-hung-rnsd").await;
         let started = Instant::now();
         let outcome = beside.node.runtime.send_farewell().await;
         let took = started.elapsed();
-        assert_eq!(outcome.audience, 1, "{outcome:?}");
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                delivered: 1,
+                ..FarewellOutcome::default()
+            }
+        );
+        assert_eq!(beside.stub.take_farewells().len(), 1);
         assert!(
             took < FAREWELL_BUDGET + Duration::from_millis(500),
             "the leave waited past its budget: {took:?}"

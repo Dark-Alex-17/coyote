@@ -2497,13 +2497,13 @@ impl RestartedBesideRnsd {
     }
 }
 
-/// A node beside a stand-in rnsd that never answers a read of its path table, trusting
-/// one peer it holds its own path to: the shared instance announced the peer's
-/// destination and serves nothing behind it.
+/// A node beside a stand-in rnsd that never answers a read of its path table, joined to
+/// `stub` as its one relay and trusted peer, each trusting the other, and holding its
+/// own path to the stub.
 #[cfg(unix)]
 pub(crate) struct BesideHungRnsd {
     pub(crate) node: TestNodeHandle,
-    shared: FakeNode,
+    pub(crate) stub: PeerStub,
     _rnsd: FakeRnsd,
     _rnsd_dir: TempDir,
 }
@@ -2511,19 +2511,13 @@ pub(crate) struct BesideHungRnsd {
 #[cfg(unix)]
 impl BesideHungRnsd {
     pub(crate) async fn start(tag: &str) -> Self {
-        let shared = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
-        let identity = TransportIdentity::new_from_rand(OsRng);
-        let aspect = format!("{tag}-peer");
-        let Announced {
-            destination_hash: to,
-            identity_hash,
-            ..
-        } = announced_as(identity.clone(), &aspect);
-        let trusted = TrustList::default().destination(&to, &identity_hash);
+        let stub = PeerStub::listen(&format!("{tag}-peer"), TcpServer::DEFAULT_CLIENT_MTU).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
         let rnsd = FakeRnsd::hanging().await;
         let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
         let node = TestNode::new(tag)
-            .rnsd_port(shared.listener.port)
+            .rnsd_port(stub.port())
             .options(NodeOptions {
                 rnsd: rnsd.locator(&rnsd_dir),
                 ..NodeOptions::default()
@@ -2531,32 +2525,12 @@ impl BesideHungRnsd {
             .prepare(move |paths| trusted.write(&paths.config_dir))
             .start()
             .await;
-
-        let app_data = AnnounceAppData {
-            version: 1,
-            display_name: None,
-        }
-        .encode()
-        .unwrap();
-        let peer = shared
-            .listener
-            .transport
-            .add_destination(identity, session_destination_name(&aspect))
-            .await;
-        let peers = node.runtime.peers();
-        let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
-        while peers.get(&to).is_none() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for the node to file the peer"
-            );
-            let packet = peer.lock().await.announce(OsRng, Some(&app_data)).unwrap();
-            shared.listener.transport.send_packet(packet).await;
-            let next_announce = tokio::time::Instant::now() + PeerStub::REANNOUNCE;
-            while peers.get(&to).is_none() && tokio::time::Instant::now() < next_announce {
-                sleep(POLL).await;
-            }
-        }
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
         let transport = node.runtime.transport_handle().await.unwrap();
         assert!(
             transport
@@ -2566,7 +2540,7 @@ impl BesideHungRnsd {
         );
         Self {
             node,
-            shared,
+            stub,
             _rnsd: rnsd,
             _rnsd_dir: rnsd_dir,
         }
@@ -2576,7 +2550,7 @@ impl BesideHungRnsd {
         let slot = Arc::new(MeshSlot::default());
         slot.install(self.node.runtime.clone()).unwrap();
         assert!(slot.stop().await.unwrap());
-        self.shared.stop().await;
+        self.stub.stop().await;
     }
 }
 
