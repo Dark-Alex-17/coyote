@@ -23,7 +23,7 @@ use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::FETCH_PATH;
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
-    rnsd_config, snapshot_fixture, wait_until,
+    rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
@@ -1888,9 +1888,10 @@ async fn reference_requests_hear_the_specified_replies() {
             .get(&reference_destination)
             .and_then(|row| row.left_at)
     };
-    assert!(left_at().is_some(), "the farewell marks the reference left");
+    let marked_at = left_at().expect("the farewell marks the reference left");
     assert_eq!(node.slot.peer_inbox().len(), 0, "a farewell is not filed");
     assert_eq!(messages(), counted, "a farewell is not counted");
+    wait_past_the_second_of(marked_at).await;
     reference.announce(Some("Reference")).await;
     wait_until("the announce to lift the left mark", || left_at().is_none()).await;
 
