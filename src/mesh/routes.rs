@@ -1416,6 +1416,28 @@ mod rnsd_tests {
         assert_eq!(run.said, [STALE]);
     }
 
+    /// A link that came up over a sound old path and failed may lead to an instance that
+    /// moved to a new socket: rnsd's row is dropped, the path asked for once, and the
+    /// retry comes up.
+    #[tokio::test]
+    async fn a_link_that_came_up_and_failed_over_a_sound_path_is_dropped_and_asked_for() {
+        let run = recover(
+            "routes-recover-sound-link-failed",
+            Duration::from_secs(3600),
+            true,
+            Mark::No,
+            false,
+            Some(RequestError::LinkFailed("request not sent".to_string())),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 1, "rnsd's row is dropped once");
+        assert!(run.tries[1].path_requested && run.tries[1].asked);
+        assert_eq!(run.said, [STALE]);
+    }
+
     /// A link that came up over a sound path and failed is reported as it is, with no drop
     /// and no second ask.
     #[tokio::test]
