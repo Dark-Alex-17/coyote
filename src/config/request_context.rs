@@ -6612,37 +6612,8 @@ impl RequestContext {
         if kind == "session" {
             return self.delete_sessions();
         }
-        let (dir, file_ext) = match kind {
-            "role" => (paths::roles_dir(), Some(".md")),
-            "rag" => (paths::rags_dir(), Some(".yaml")),
-            "macro" => (paths::macros_dir(), Some(".yaml")),
-            "skill" => (paths::skills_dir(), None),
-            "agent-data" => (paths::agents_data_dir(), None),
-            _ => bail!("Unknown kind '{kind}'"),
-        };
-        let names = match read_dir(&dir) {
-            Ok(rd) => {
-                let mut names = vec![];
-                for entry in rd.flatten() {
-                    let name = entry.file_name();
-                    match file_ext {
-                        Some(file_ext) => {
-                            if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
-                                names.push(name.to_string());
-                            }
-                        }
-                        None => {
-                            if entry.path().is_dir() {
-                                names.push(name.to_string_lossy().to_string());
-                            }
-                        }
-                    }
-                }
-                names.sort_unstable();
-                names
-            }
-            Err(_) => vec![],
-        };
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        let names = Self::deletable_names(&dir, file_ext);
         let names = if kind == "agent-data" {
             let candidates = self.agent_data_delete_candidates(&dir, names);
             if candidates.offered.is_empty()
@@ -6682,31 +6653,85 @@ impl RequestContext {
             self.delete_agent_data_selection(&dir, &select_names)?;
         } else {
             for name in select_names {
-                match file_ext {
-                    Some(ext) => {
-                        let path = dir.join(format!("{name}{ext}"));
-                        // Sidecars FIRST. If this fails, the .yaml is still on disk, the
-                        // RAG is still listed, and the user can retry. Unlinking the .yaml
-                        // first would make the deletion unretryable while leaving an
-                        // orphaned kit that whitelists a host once a sandbox picks it up.
-                        if kind == "rag" {
-                            paths::remove_rag_sidecars(&dir, &name)?;
-                        }
-                        remove_file(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                    None => {
-                        let path = dir.join(name);
-                        remove_dir_all(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                }
+                Self::delete_one(kind, &name)?;
             }
         }
         println!("✓ Successfully deleted {kind}.");
         Ok(())
+    }
+
+    /// Removes the one `kind` named `name` that `.delete <kind>` would
+    /// offer, as it removes a pick. Agent data is not one: what of it is in
+    /// use depends on the context. Takes no context so a pop-up job can run
+    /// it while a turn holds the context.
+    pub(crate) fn delete_one(kind: &str, name: &str) -> Result<()> {
+        if kind == "agent-data" {
+            bail!("Unknown kind '{kind}'");
+        }
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        if !Self::deletable_names(&dir, file_ext)
+            .iter()
+            .any(|offered| offered == name)
+        {
+            bail!("Unknown {kind} '{name}'");
+        }
+        match file_ext {
+            Some(ext) => {
+                let path = dir.join(format!("{name}{ext}"));
+                // Sidecars FIRST. If this fails, the .yaml is still on disk, the
+                // RAG is still listed, and the user can retry. Unlinking the .yaml
+                // first would make the deletion unretryable while leaving an
+                // orphaned kit that whitelists a host once a sandbox picks it up.
+                if kind == "rag" {
+                    paths::remove_rag_sidecars(&dir, name)?;
+                }
+                remove_file(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+            None => {
+                let path = dir.join(name);
+                remove_dir_all(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dir `.delete <kind>` lists, and the extension of its files; a
+    /// kind kept as one dir per item has none.
+    fn deletable_dir(kind: &str) -> Result<(PathBuf, Option<&'static str>)> {
+        Ok(match kind {
+            "role" => (paths::roles_dir(), Some(".md")),
+            "rag" => (paths::rags_dir(), Some(".yaml")),
+            "macro" => (paths::macros_dir(), Some(".yaml")),
+            "skill" => (paths::skills_dir(), None),
+            "agent-data" => (paths::agents_data_dir(), None),
+            _ => bail!("Unknown kind '{kind}'"),
+        })
+    }
+
+    fn deletable_names(dir: &Path, file_ext: Option<&str>) -> Vec<String> {
+        let Ok(rd) = read_dir(dir) else {
+            return vec![];
+        };
+        let mut names = vec![];
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            match file_ext {
+                Some(file_ext) => {
+                    if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
+                        names.push(name.to_string());
+                    }
+                }
+                None => {
+                    if entry.path().is_dir() {
+                        names.push(name.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        names.sort_unstable();
+        names
     }
 
     fn attached_session_file(&self) -> Option<PathBuf> {
@@ -19607,6 +19632,86 @@ mod tests {
 
         assert_eq!(err.to_string(), "Unknown role '../escaped-role'");
         assert!(role_path.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn delete_role_prints_one_success_line_for_every_pick() {
+        let _guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        for name in ["first-role-8p", "second-role-8p"] {
+            fs::write(roles_dir.join(format!("{name}.md")), "---\n---\nPrompt").unwrap();
+        }
+        let mut ctx = create_test_ctx();
+        ctx.prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "first-role-8p".to_string(),
+            "second-role-8p".to_string(),
+        ])]));
+
+        let (saved, mut reader) = crate::testing::capture_stdout();
+        let result = ctx.delete("role");
+        drop(saved);
+        let out = crate::testing::read_all(&mut reader);
+
+        result.unwrap();
+        assert_eq!(out, "✓ Successfully deleted role.\n");
+        assert!(paths::list_roles(false).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_skill_removes_only_the_picked_skill_dir() {
+        let guard = HelperConfigDirGuard::new();
+        let _skills = EnvVarGuard::set(get_env_name("skills_dir"), guard.path.join("skills"));
+        for name in ["doomed-skill-3k", "kept-skill-3k"] {
+            let file = paths::skill_file(name);
+            create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "---\ndescription: d\n---\nBody.\n").unwrap();
+        }
+        fs::write(paths::skills_dir().join("stray.md"), "not a skill").unwrap();
+        let mut ctx = create_test_ctx();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "doomed-skill-3k".to_string(),
+        ])]));
+        ctx.prompter = prompter.clone();
+
+        ctx.delete("skill").unwrap();
+
+        let requests = prompter.requests();
+        assert_eq!(requests[0].question, "Select skill to delete:");
+        assert_eq!(
+            requests[0].options,
+            vec!["doomed-skill-3k".to_string(), "kept-skill-3k".to_string()]
+        );
+        assert!(!paths::skill_dir("doomed-skill-3k").exists());
+        assert!(paths::skill_file("kept-skill-3k").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_one_removes_the_named_role_and_refuses_one_delete_would_not_offer() {
+        let guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        let doomed = roles_dir.join("doomed-role-5t.md");
+        let kept = roles_dir.join("kept-role-5t.md");
+        for path in [&doomed, &kept] {
+            fs::write(path, "---\n---\nPrompt").unwrap();
+        }
+        let outside = guard.path.join("outside.md");
+        fs::write(&outside, "Prompt").unwrap();
+
+        RequestContext::delete_one("role", "doomed-role-5t").unwrap();
+
+        assert!(!doomed.exists());
+        assert!(kept.exists());
+        let err = RequestContext::delete_one("role", "../outside").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown role '../outside'");
+        assert!(outside.exists());
+        let err = RequestContext::delete_one("agent-data", "kept-role-5t").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown kind 'agent-data'");
     }
 
     #[test]

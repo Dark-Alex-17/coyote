@@ -23,11 +23,11 @@ expression: "rows.join(\"\\n\")"
  │                                                                  │                                                 │ 
  │                                                                  │                                                 │ 
  │                                                                  │                                                 │ 
- │                                                                  │                                                 │ 
- │                                                                  │                                                 │ 
  │                                                                  │ ─────────────────────────────────────────────── │ 
  │                                                                  │ Enter    use (.role reviewer): in a session     │ 
- │ 5 roles · none active                                            │ x        exit the session (.exit session)       │ 
+ │                                                                  │ x        exit the session (.exit session)       │ 
+ │                                                                  │ n        new role, then $EDITOR: in a session   │ 
+ │ 5 roles · none active                                            │ D        delete (.delete role)                  │ 
  └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
                                                                                                                         
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────

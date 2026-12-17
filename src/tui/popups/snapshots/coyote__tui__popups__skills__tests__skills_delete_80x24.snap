@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/skills.rs
+expression: narrow
+---
+"                                                                                "
+" ┌ Skills ────────────────────────────────────────────────── /skill · Alt+O k ┐ "
+" │     Skill            From      Description                                 │ "
+" │ ── L ┌ Delete skill 'git-workflow'? ────────────────────────────────┐ ──── │ "
+" │   ●  │                                                              │ wa…  │ "
+" │   ●  │ '~/.config/coyote/skills/git-workflow' and everything in it  │ mm…  │ "
+" │ ── I │ is removed. This can't be undone.                            │ ──── │ "
+" │ ▸ ○  │                                                              │      │ "
+" │   ⊘  │ ▸ Keep it                                                    │      │ "
+" │   ○  │   Delete 'git-workflow'                                      │      │ "
+" │      │                                                              │      │ "
+" │      └ ↑↓ choose  Enter confirm  Esc keep ──────────────────────────┘      │ "
+" │                                                                            │ "
+" │ 5 installed · 2 loaded                                                     │ "
+" └ ↑↓ move  / filter  Enter open  Space load/unload  ? keys  Esc close ───────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/roles.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Roles ──────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ │     Role            Model                    Prompt                        │ 
+ │ ── Yours ───────────────────────────────────────────────────────────────── │ 
+ │ ▸   reviewer        claude:claude-sonnet-4   You review diffs for correc…  │ 
+ │     writ ┌ New role ────────────────────────────── .role <name> ┐ facing…  │ 
+ │     sql  │                                                      │ uery a…  │ 
+ │ ── Built │ Name *  ▸ code▏                                      │ ──────── │ 
+ │     shel │           ✗ 'code' already exists.                   │  one s…  │ 
+ │     code │                                                      │  no ex…  │ 
+ │          └ Enter create  Esc cancel ────────────────────────────┘          │ 
+ │                                                                            │ 
+ │                                                                            │ 
+ │ 5 roles · none active                                                      │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Esc cancel                                                                      
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

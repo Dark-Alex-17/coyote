@@ -5,17 +5,17 @@ expression: "rows.join(\"\\n\")"
                                                                                 
  ┌ Roles ──────────────────────────────────────────────────── /role · Alt+O r ┐ 
  │ writer                                                                     │ 
- │ ~/.config/coyote/roles/writer.md                                           │ 
- │                                                                            │ 
- │ ✗ Wait for the reply to finish                                             │ 
- │                                                                            │ 
- │ Settings                                                                   │ 
- │ model          gemini:gemini-2.5-pro                                       │ 
- │                                                                            │ 
- │ Prompt                                                                     │ 
- │ You write clear user-facing docs.                                          │ 
+ │ ~/.config/coyote/roles/writer.md                                          ┃│ 
+ │                                                                           ┃│ 
+ │ ✗ Wait for the reply to finish                                            ┃│ 
+ │                                                                           ┃│ 
+ │ Settings                                                                  ┃│ 
+ │ model          gemini:gemini-2.5-pro                                      ││ 
+ │                                                                           ││ 
  │ ────────────────────────────────────────────────────────────────────────── │ 
  │ Enter    use (.role writer)                                                │ 
+ │ n        new role, then $EDITOR                                            │ 
+ │ D        delete (.delete role)                                             │ 
  └ Enter use  c to composer  Esc back  ? keys ────────────────────────────────┘ 
                                                                                 
 ────────────────────────────────────────────────────────────────────────────────

@@ -24,10 +24,10 @@ expression: "rows.join(\"\\n\")"
  │                                                                  │                                                 │ 
  │                                                                  │                                                 │ 
  │                                                                  │                                                 │ 
- │                                                                  │                                                 │ 
- │                                                                  │                                                 │ 
  │                                                                  │ ─────────────────────────────────────────────── │ 
- │ 5 roles · none active                                            │ Enter    use (.role reviewer)                   │ 
+ │                                                                  │ Enter    use (.role reviewer)                   │ 
+ │                                                                  │ n        new role, then $EDITOR                 │ 
+ │ 5 roles · none active                                            │ D        delete (.delete role)                  │ 
  └ ↑↓ move  / filter  Enter use  c to composer  ? keys  Esc close ────────────────────────────────────────────────────┘ 
                                                                                                                         
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
