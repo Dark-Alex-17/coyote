@@ -12,7 +12,7 @@ use super::file_share::versioned_reader;
 use super::hex_lower;
 use super::idle::{IdleNotify, IdleSink};
 #[cfg(unix)]
-use super::lan_count::RnsdLanReader;
+use super::lan_count::{RnsdLanReader, RnsdLocator};
 #[cfg(unix)]
 use super::message::{
     PeerBody, emitted_fields_len, from_request_body, is_farewell_as_kept, received_reply,
@@ -82,6 +82,8 @@ use crate::config::todo::TodoList;
 
 #[cfg(unix)]
 use async_trait::async_trait;
+#[cfg(unix)]
+use hmac::{Hmac, Mac};
 use parking_lot::{Mutex, MutexGuard};
 use rmpv::Value;
 use rns_transport::destination::SingleInputDestination;
@@ -106,6 +108,8 @@ use rns_transport::transport::{AnnounceEvent, Transport};
 #[cfg(unix)]
 use sha2::Digest as _;
 #[cfg(unix)]
+use sha2::Sha256;
+#[cfg(unix)]
 use std::collections::VecDeque;
 #[cfg(unix)]
 use std::net::SocketAddr;
@@ -123,7 +127,7 @@ use std::time::Duration;
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 #[cfg(unix)]
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 #[cfg(unix)]
 use tokio::net::{TcpListener, TcpSocket};
 #[cfg(unix)]
@@ -2120,6 +2124,167 @@ pub(crate) fn routes_over<'a>(
         transitions,
         book,
     }
+}
+
+/// The RPC key a `FakeRnsd` holds and writes into the config it points a reader at.
+#[cfg(unix)]
+const FAKE_RNSD_KEY: [u8; 32] = [0x5a; 32];
+#[cfg(unix)]
+const RPC_CHALLENGE: &[u8] = b"#CHALLENGE#";
+#[cfg(unix)]
+const RPC_WELCOME: &[u8] = b"#WELCOME#";
+#[cfg(unix)]
+const RPC_DIGEST: &[u8] = b"{sha256}";
+
+#[cfg(unix)]
+fn rpc_frame(payload: &[u8]) -> Vec<u8> {
+    let mut out = i32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
+    out.extend_from_slice(payload);
+    out
+}
+
+#[cfg(unix)]
+async fn recv_rpc_frame<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
+    let mut header = [0u8; 4];
+    stream.read_exact(&mut header).await?;
+    let mut payload = vec![0u8; usize::try_from(i32::from_be_bytes(header)).unwrap()];
+    stream.read_exact(&mut payload).await?;
+    Ok(payload)
+}
+
+#[cfg(unix)]
+fn rpc_answer(message: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(&FAKE_RNSD_KEY).unwrap();
+    mac.update(message);
+    let mut out = RPC_DIGEST.to_vec();
+    out.extend_from_slice(&mac.finalize().into_bytes());
+    out
+}
+
+/// The request's verb and target: `("get", "path_table")`, `("drop", "path")`.
+#[cfg(unix)]
+fn rpc_verb(request: &Value) -> (String, String) {
+    let map = request.as_map().unwrap();
+    for (key, value) in map {
+        let key = key.as_str().unwrap();
+        if key == "get" || key == "drop" {
+            return (key.to_string(), value.as_str().unwrap().to_string());
+        }
+    }
+    panic!("no verb in {request:?}");
+}
+
+/// A stand-in for rnsd's RPC listener: the CPython stdlib handshake, then one request
+/// per connection answered with `reply`, the verbs kept in order.
+#[cfg(unix)]
+pub(crate) struct FakeRnsd {
+    port: u16,
+    asked: Arc<Mutex<Vec<(String, String)>>>,
+    task: JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl FakeRnsd {
+    pub(crate) async fn start(
+        reply: impl Fn(&(String, String)) -> Value + Send + Sync + 'static,
+    ) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let reply = Arc::new(reply);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let (log, reply) = (log.clone(), reply.clone());
+                tokio::spawn(async move {
+                    let mut message = RPC_DIGEST.to_vec();
+                    message.extend_from_slice(&[0x42; 40]);
+                    let mut challenge = RPC_CHALLENGE.to_vec();
+                    challenge.extend_from_slice(&message);
+                    stream.write_all(&rpc_frame(&challenge)).await.unwrap();
+                    assert_eq!(
+                        recv_rpc_frame(&mut stream).await.unwrap(),
+                        rpc_answer(&message)
+                    );
+                    stream.write_all(&rpc_frame(RPC_WELCOME)).await.unwrap();
+                    let theirs = recv_rpc_frame(&mut stream).await.unwrap();
+                    let ours = rpc_answer(&theirs[RPC_CHALLENGE.len()..]);
+                    stream.write_all(&rpc_frame(&ours)).await.unwrap();
+                    assert_eq!(recv_rpc_frame(&mut stream).await.unwrap(), RPC_WELCOME);
+                    let request = recv_rpc_frame(&mut stream).await.unwrap();
+                    let request = rmpv::decode::read_value(&mut request.as_slice()).unwrap();
+                    let verb = rpc_verb(&request);
+                    log.lock().push(verb.clone());
+                    let mut packed = Vec::new();
+                    rmpv::encode::write_value(&mut packed, &reply(&verb)).unwrap();
+                    stream.write_all(&rpc_frame(&packed)).await.unwrap();
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self { port, asked, task }
+    }
+
+    pub(crate) fn asked(&self) -> Vec<(String, String)> {
+        self.asked.lock().clone()
+    }
+
+    /// How many times rnsd was told to drop a path.
+    pub(crate) fn drops(&self) -> usize {
+        self.asked()
+            .iter()
+            .filter(|verb| *verb == &("drop".to_string(), "path".to_string()))
+            .count()
+    }
+
+    /// An rnsd config dir under `tmp` that names this listener and its key, as a node's
+    /// `NodeOptions::rnsd` takes it.
+    pub(crate) fn locator(&self, tmp: &TempDir) -> RnsdLocator {
+        let dir = tmp.path.join("rnsd");
+        fs::create_dir_all(&dir).unwrap();
+        let key: String = FAKE_RNSD_KEY
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        fs::write(
+            dir.join("config"),
+            format!(
+                "[reticulum]\n  rpc_key = {key}\n  shared_instance_type = tcp\n  instance_control_port = {}\n",
+                self.port
+            ),
+        )
+        .unwrap();
+        RnsdLocator {
+            dir_override: Some(dir),
+        }
+    }
+
+    pub(crate) fn reader(&self, tmp: &TempDir) -> RnsdLanReader {
+        RnsdLanReader::new(self.locator(tmp), "default")
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeRnsd {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// One TCP client interface as rnsd's `interface_stats` lists it.
+#[cfg(unix)]
+pub(crate) fn rnsd_stat(name: &str, online: bool) -> Value {
+    map(vec![
+        ("name", Value::from(name)),
+        ("short_name", Value::from("relay")),
+        ("type", Value::from("TCPClientInterface")),
+        ("status", Value::from(online)),
+        ("rxb", Value::from(0)),
+        ("txb", Value::from(0)),
+    ])
 }
 
 /// What a `ScriptedAccess` answers with; until it is told, nothing at all.

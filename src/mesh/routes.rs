@@ -1228,147 +1228,16 @@ impl Routes<'_> {
 #[cfg(all(test, unix))]
 mod rnsd_tests {
     use super::*;
-    use crate::mesh::lan_count::RnsdLocator;
     use crate::mesh::node::transport_config;
-    use crate::mesh::test_support::{TempDir, map, routes_over};
+    use crate::mesh::test_support::{FakeRnsd, TempDir, map, rnsd_stat as stat, routes_over};
     use crate::mesh::upstream::TransitionKind;
-    use hmac::{Hmac, Mac};
     use rmpv::Value;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
-    use sha2::Sha256;
     use std::collections::VecDeque;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    const KEY: [u8; 32] = [0x5a; 32];
-    const CHALLENGE: &[u8] = b"#CHALLENGE#";
-    const WELCOME: &[u8] = b"#WELCOME#";
-    const DIGEST: &[u8] = b"{sha256}";
     const TEAM_RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
     const PUBLIC_HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
-
-    fn frame(payload: &[u8]) -> Vec<u8> {
-        let mut out = i32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(payload);
-        out
-    }
-
-    async fn recv_frame<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
-        let mut header = [0u8; 4];
-        stream.read_exact(&mut header).await?;
-        let mut payload = vec![0u8; usize::try_from(i32::from_be_bytes(header)).unwrap()];
-        stream.read_exact(&mut payload).await?;
-        Ok(payload)
-    }
-
-    fn answer(message: &[u8]) -> Vec<u8> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&KEY).unwrap();
-        mac.update(message);
-        let mut out = DIGEST.to_vec();
-        out.extend_from_slice(&mac.finalize().into_bytes());
-        out
-    }
-
-    /// The request's verb and target: `("get", "path_table")`, `("drop", "path")`.
-    fn verb(request: &Value) -> (String, String) {
-        let map = request.as_map().unwrap();
-        for (key, value) in map {
-            let key = key.as_str().unwrap();
-            if key == "get" || key == "drop" {
-                return (key.to_string(), value.as_str().unwrap().to_string());
-            }
-        }
-        panic!("no verb in {request:?}");
-    }
-
-    /// A stand-in rnsd answering each request with `reply`, keeping the verbs in order.
-    struct FakeRnsd {
-        port: u16,
-        asked: Arc<Mutex<Vec<(String, String)>>>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    impl FakeRnsd {
-        async fn start(reply: impl Fn(&(String, String)) -> Value + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let asked = Arc::new(Mutex::new(Vec::new()));
-            let log = asked.clone();
-            let reply = Arc::new(reply);
-            let task = tokio::spawn(async move {
-                loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let (log, reply) = (log.clone(), reply.clone());
-                    tokio::spawn(async move {
-                        let mut message = DIGEST.to_vec();
-                        message.extend_from_slice(&[0x42; 40]);
-                        let mut challenge = CHALLENGE.to_vec();
-                        challenge.extend_from_slice(&message);
-                        stream.write_all(&frame(&challenge)).await.unwrap();
-                        assert_eq!(recv_frame(&mut stream).await.unwrap(), answer(&message));
-                        stream.write_all(&frame(WELCOME)).await.unwrap();
-                        let theirs = recv_frame(&mut stream).await.unwrap();
-                        let ours = answer(&theirs[CHALLENGE.len()..]);
-                        stream.write_all(&frame(&ours)).await.unwrap();
-                        assert_eq!(recv_frame(&mut stream).await.unwrap(), WELCOME);
-                        let request = recv_frame(&mut stream).await.unwrap();
-                        let request = rmpv::decode::read_value(&mut request.as_slice()).unwrap();
-                        let verb = verb(&request);
-                        log.lock().push(verb.clone());
-                        let mut packed = Vec::new();
-                        rmpv::encode::write_value(&mut packed, &reply(&verb)).unwrap();
-                        stream.write_all(&frame(&packed)).await.unwrap();
-                        let _ = stream.shutdown().await;
-                    });
-                }
-            });
-            Self { port, asked, task }
-        }
-
-        fn asked(&self) -> Vec<(String, String)> {
-            self.asked.lock().clone()
-        }
-
-        fn reader(&self, tmp: &TempDir) -> RnsdLanReader {
-            let dir = tmp.path.join("rnsd");
-            std::fs::create_dir_all(&dir).unwrap();
-            let key: String = KEY.iter().map(|byte| format!("{byte:02x}")).collect();
-            std::fs::write(
-                dir.join("config"),
-                format!(
-                    "[reticulum]\n  rpc_key = {key}\n  shared_instance_type = tcp\n  instance_control_port = {}\n",
-                    self.port
-                ),
-            )
-            .unwrap();
-            RnsdLanReader::new(
-                RnsdLocator {
-                    dir_override: Some(dir),
-                },
-                "default",
-            )
-        }
-    }
-
-    impl Drop for FakeRnsd {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
-
-    fn stat(name: &str, online: bool) -> Value {
-        map(vec![
-            ("name", Value::from(name)),
-            ("short_name", Value::from("relay")),
-            ("type", Value::from("TCPClientInterface")),
-            ("status", Value::from(online)),
-            ("rxb", Value::from(0)),
-            ("txb", Value::from(0)),
-        ])
-    }
 
     /// rnsd answering for one row to `destination` over `TEAM_RELAY`, learned `age` ago,
     /// with Team Relay `online` and the Public Hub up; a drop answers true and the next
@@ -2597,6 +2466,12 @@ mod tests {
     #[test]
     fn a_lan_id_prints_as_its_name() {
         assert_eq!(LanId::RnsdAuto.to_string(), RNSD_LAN);
+    }
+
+    /// A loop retrying a peer that is down drops the shared path at most once a minute.
+    #[test]
+    fn a_drop_and_ask_cools_down_for_a_minute() {
+        assert_eq!(DROP_ASK_COOLDOWN, Duration::from_secs(60));
     }
 
     /// The live hub flap: the hub's interface came back, and a minute later the announce

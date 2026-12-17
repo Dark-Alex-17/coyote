@@ -19926,6 +19926,220 @@ mod tests {
         relay.stop().await;
     }
 
+    /// rnsd alone decides which route a destination takes: a node attached to it asks
+    /// for no route of its own when one of rnsd's upstreams goes offline and comes back,
+    /// or when an announce arrives while one is offline.
+    #[cfg(unix)]
+    mod rnsd_route_choice_tests {
+        use super::*;
+        use crate::mesh::test_support::{FakeRnsd, PeerStub, map, rnsd_stat, wait_until};
+        use crate::mesh::upstream::TransitionKind;
+
+        const TEAM_RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
+        const PUBLIC_HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
+
+        /// What the stand-in rnsd reports: whether Team Relay is online (the Public Hub
+        /// always is), and its one path row's interface and hops.
+        #[derive(Clone, Copy)]
+        struct RnsdView {
+            relay_online: bool,
+            row_over: &'static str,
+            hops: u8,
+        }
+
+        /// A stand-in rnsd holding one row to `destination` as `view` says at each request.
+        async fn rnsd_routing(
+            destination: AddressHash,
+            view: Arc<parking_lot::Mutex<RnsdView>>,
+        ) -> FakeRnsd {
+            let learned = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64();
+            FakeRnsd::start(move |(verb, what)| {
+                let view = *view.lock();
+                match (verb.as_str(), what.as_str()) {
+                    ("get", "path_table") => rmpv::Value::Array(vec![map(vec![
+                        ("hash", rmpv::Value::Binary(destination.as_slice().to_vec())),
+                        ("timestamp", rmpv::Value::F64(learned)),
+                        ("via", rmpv::Value::Binary(vec![0x11; 16])),
+                        ("hops", rmpv::Value::from(view.hops)),
+                        ("expires", rmpv::Value::F64(learned + 604_800.0)),
+                        ("interface", rmpv::Value::from(view.row_over)),
+                    ])]),
+                    ("get", "interface_stats") => map(vec![(
+                        "interfaces",
+                        rmpv::Value::Array(vec![
+                            rnsd_stat(TEAM_RELAY, view.relay_online),
+                            rnsd_stat(PUBLIC_HUB, true),
+                        ]),
+                    )]),
+                    ("drop", "path") => rmpv::Value::from(true),
+                    ("get", "next_hop_if_name") => rmpv::Value::from("None"),
+                    ("get", "first_hop_timeout") => rmpv::Value::F64(6.05),
+                    _ => rmpv::Value::Nil,
+                }
+            })
+            .await
+        }
+
+        /// A node whose shared instance is `stub` and whose local rnsd reads as `rnsd`,
+        /// installed in a slot so its interface watcher runs, that has filed `stub` and
+        /// trusts it.
+        async fn trusting_the_stub(
+            tag: &str,
+            rnsd: &FakeRnsd,
+            rnsd_dir: &TempDir,
+            stub: &PeerStub,
+        ) -> (TestNodeHandle, Arc<MeshSlot>) {
+            let node = TestNode::new(tag)
+                .config(rnsd_config(stub.port()))
+                .options(NodeOptions {
+                    rnsd: rnsd.locator(rnsd_dir),
+                    ..NodeOptions::default()
+                })
+                .start()
+                .await;
+            let runtime = node.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            stub.wait_until_reachable(&runtime).await;
+            (node, slot)
+        }
+
+        fn transitions_of(runtime: &MeshRuntime, kind: TransitionKind) -> usize {
+            runtime
+                .interface_transitions()
+                .snapshot()
+                .iter()
+                .filter(|transition| transition.interface == TEAM_RELAY && transition.kind == kind)
+                .count()
+        }
+
+        /// Asserts for a while that rnsd is told to drop no path.
+        async fn assert_no_drop_for_a_while(rnsd: &FakeRnsd, after: &str) {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                assert_eq!(
+                    rnsd.drops(),
+                    0,
+                    "{after}, Coyote asked rnsd to drop a path: {:?}",
+                    rnsd.asked()
+                );
+                sleep(POLL).await;
+            }
+        }
+
+        /// A trusted session reached in 1 hop over Team Relay; Team Relay goes offline,
+        /// rnsd finds the session 3 hops over the Public Hub, and Team Relay comes back
+        /// online. The route rnsd holds stays as it is: nothing is dropped or asked for.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_upstream_that_comes_back_leaves_rnsds_route_alone() {
+            let stub =
+                PeerStub::listen("node-upstream-back-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let destination = AddressHash::new_from_hex_string(&stub.destination_hex()).unwrap();
+            let view = Arc::new(parking_lot::Mutex::new(RnsdView {
+                relay_online: true,
+                row_over: TEAM_RELAY,
+                hops: 1,
+            }));
+            let rnsd = rnsd_routing(destination, view.clone()).await;
+            let rnsd_dir = TempDir::new("node-upstream-back-rnsd");
+            let (node, slot) =
+                trusting_the_stub("node-upstream-back", &rnsd, &rnsd_dir, &stub).await;
+            let runtime = node.runtime.clone();
+
+            view.lock().relay_online = false;
+            wait_until("the watcher to see Team Relay go offline", || {
+                transitions_of(&runtime, TransitionKind::Down) == 1
+            })
+            .await;
+            sleep(WATCH_SETTLE).await;
+            *view.lock() = RnsdView {
+                relay_online: true,
+                row_over: PUBLIC_HUB,
+                hops: 3,
+            };
+            wait_until("the watcher to see Team Relay come back", || {
+                transitions_of(&runtime, TransitionKind::Up) == 1
+            })
+            .await;
+            assert_no_drop_for_a_while(&rnsd, "after Team Relay came back").await;
+
+            assert!(slot.stop().await.unwrap());
+        }
+
+        /// rnsd holds a trusted session's route over Team Relay, which is offline, and an
+        /// announce for the session arrives. The route rnsd holds stays as it is: nothing
+        /// is dropped or asked for.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_announce_while_an_upstream_is_offline_leaves_rnsds_route_alone() {
+            let stub =
+                PeerStub::listen("node-announce-offline-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let destination = AddressHash::new_from_hex_string(&stub.destination_hex()).unwrap();
+            let view = Arc::new(parking_lot::Mutex::new(RnsdView {
+                relay_online: true,
+                row_over: TEAM_RELAY,
+                hops: 1,
+            }));
+            let rnsd = rnsd_routing(destination, view.clone()).await;
+            let rnsd_dir = TempDir::new("node-announce-offline-rnsd");
+            let (node, slot) =
+                trusting_the_stub("node-announce-offline", &rnsd, &rnsd_dir, &stub).await;
+            let runtime = node.runtime.clone();
+
+            view.lock().relay_online = false;
+            let seen = runtime
+                .rnsd_reader()
+                .unwrap()
+                .read_tcp_interfaces()
+                .await
+                .expect("the stand-in rnsd answers");
+            assert!(
+                seen.iter()
+                    .any(|interface| interface.name == TEAM_RELAY && !interface.online)
+            );
+            let mut announces = runtime
+                .transport_handle()
+                .await
+                .unwrap()
+                .recv_announces()
+                .await;
+            // An announce stamped in the same second as the last one the node took is no
+            // newer, so the stub announces again each second until one is taken.
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            'heard: loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "the node never took the session's announce"
+                );
+                stub.announce(Some("Stub")).await;
+                let next = tokio::time::Instant::now() + Duration::from_secs(1);
+                while let Ok(event) = tokio::time::timeout_at(next, announces.recv()).await {
+                    if event.unwrap().destination.lock().await.desc.address_hash == destination {
+                        break 'heard;
+                    }
+                }
+            }
+            assert_no_drop_for_a_while(&rnsd, "after an announce with Team Relay offline").await;
+
+            assert!(slot.stop().await.unwrap());
+        }
+    }
+
     /// The greeting for an upstream reconnect of the local rnsd or a change of this host's
     /// network: once per transition, under the hourly cap, never moving the floor.
     mod upstream_greeting_tests {
