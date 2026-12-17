@@ -348,8 +348,14 @@ fn only_a_bare_line_opens_the_popup() {
     let mut app = app();
     assert_eq!(send(&mut app, ".mcp enable x"), submitted(".mcp enable x"));
     assert!(app.overlay.is_none());
-    assert_eq!(send(&mut app, ".tool"), submitted(".tool"));
-    assert!(app.overlay.is_none(), "the switch of another area is off");
+    if let Some((name, _)) = BARE_COMMANDS
+        .into_iter()
+        .find(|(_, id)| *id != PopupId::Mcp && !id.opens_on_bare_command())
+    {
+        let line = format!(".{name}");
+        assert_eq!(send(&mut app, &line), submitted(&line));
+        assert!(app.overlay.is_none(), "the switch of another area is off");
+    }
 }
 
 #[test]
@@ -976,6 +982,13 @@ fn open_with_stay_action(app: &mut App, id: PopupId) {
             generation: 1,
             result: Ok(PopupData::Vault(vault::Data::default())),
         },
+        PopupId::Tools => UiMsg::PopupLoaded {
+            id,
+            generation: 1,
+            result: Ok(PopupData::Tools(tools::Data::with_built_in_tool(
+                "execute_command",
+            ))),
+        },
         _ => run_request(app, requests.remove(0)),
     };
     app.handle_msg(msg);
@@ -996,14 +1009,18 @@ fn assert_stay_shown(app: &mut App, label: &str, reason: Option<&str>) {
     }
 }
 
-const STAY_LABELS: [(PopupId, &str); 2] =
-    [(PopupId::Mcp, "enable"), (PopupId::Vault, "add a secret")];
+const STAY_LABELS: [(PopupId, &str); 3] = [
+    (PopupId::Mcp, "enable"),
+    (PopupId::Tools, "toggle"),
+    (PopupId::Vault, "add a secret"),
+];
 
 /// What a reply running does to each Stay action: one that needs the
 /// context waits for it, and the vault's writes, which run without it,
 /// stay enabled.
-const DURING_A_TURN: [(PopupId, &str, Option<&str>); 2] = [
+const DURING_A_TURN: [(PopupId, &str, Option<&str>); 3] = [
     (PopupId::Mcp, "enable", Some(WAIT_FOR_REPLY)),
+    (PopupId::Tools, "toggle", Some(WAIT_FOR_REPLY)),
     (PopupId::Vault, "add a secret", None),
 ];
 
