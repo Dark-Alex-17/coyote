@@ -253,12 +253,33 @@ Spawn `oracle` ONCE to draft the PLAN's `## Advised design` section (schema in
 (the repo's own patterns first, each cited file:line), and any new pattern with its
 justification.
 
+The draft includes a **high-level design pattern analysis** done up front, so the run-closing
+design retrospective (Phase F) has nothing left to find. Ask the retrospective's own questions
+of the planned change before any code exists: if we built this twice, would we make the same
+choices for maintainability, cleanliness and reuse; is there a design pattern that would make it
+cleaner, more reusable, or close off a class of bugs? Check the planned shape for the
+retrospective's usual findings: logic that will be duplicated across tasks and wants one owner,
+shallow modules or pass-throughs, seams that would leak what they hide, ad-hoc state machines
+or flag soup that want an explicit type or table, copy-pasted variants that want one
+parameterised path, error handling scattered across call sites, hand-synced lists, and tests
+coupled to the implementation. Each pattern the analysis adopts goes into the section with the
+tasks it touches; each one considered and rejected gets one line saying why, so neither the
+implementers nor the retrospective re-open it. The analysis covers the whole plan, not task by
+task: duplication and leaky seams usually span tasks.
+
 > `agent__spawn --agent oracle --prompt "Draft the ## Advised design section for the plan at
 > {{plans_dir}}/PLAN-<slug>.md from these explore findings against {{project_dir}}: <findings,
 > each with its file:line>. Cover the module and boundary shape, the patterns to follow (the
 > repo's own patterns first, each cited file:line) and any new pattern with the justification
 > this change gives for it. No speculative abstractions
-> (an abstraction with one user, a layer for a hypothetical future). Return the section as markdown."`
+> (an abstraction with one user, a layer for a hypothetical future). Then load the
+> codebase-design skill and do a high-level design pattern analysis of the whole planned change,
+> as the design-retrospective agent would ask it after implementation: if we built this twice,
+> would we make the same choices; which pattern would make it cleaner, more reusable, or close
+> off a class of bugs; where would logic be duplicated across tasks, seams leak, modules be
+> shallow, state become flag soup, or lists need hand-syncing. Fold every adopted pattern into the
+> section with the tasks it touches, and end with a 'Patterns considered and rejected' list, one
+> line each with the reason. Return the section as markdown."`
 
 Write oracle's draft into the PLAN as its `## Advised design` section, replacing any text the
 design-session pass wrote there. One draft, not an open loop: the Phase C gates check the
@@ -310,8 +331,12 @@ amended, self-contained plan:
 > plan at {{plans_dir}}/PLAN-<slug>.md — its task breakdown and approach — for ground-truth
 > accuracy against {{project_dir}}, one-engineer-day sizing, dependency ordering, and
 > verifiability. Check that its ## Advised design is grounded in the code, not speculative, and
-> prefers the repo's own patterns. Return PLAN_REVIEW: OKAY or REJECT with line-referenced
-> complaints."`
+> prefers the repo's own patterns, and that it records a high-level design pattern analysis of
+> the whole change (adopted patterns tied to the tasks they touch, plus a 'Patterns considered
+> and rejected' list): REJECT when a shape the post-implementation design retrospective would
+> obviously flag (logic duplicated across tasks, a leaky seam, flag soup, hand-synced lists) is
+> planned and neither addressed nor rejected with a reason. Return PLAN_REVIEW: OKAY or REJECT
+> with line-referenced complaints."`
 <!-- when:task_granularity=micro -->
 
 In the oracle prompt replace "one-engineer-day sizing" with "micro sizing per `plan-authoring`'s
