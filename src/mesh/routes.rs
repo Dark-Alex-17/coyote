@@ -956,6 +956,55 @@ mod rnsd_tests {
         assert_eq!(routes.rnsd_holds(&[live]).await, None);
     }
 
+    /// `routed` answers from this node's own paths only when rnsd is unknown or cannot be
+    /// read; rnsd's answer, once read, wins both ways. Nothing wanted reads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_takes_rnsds_answer_when_read_and_this_nodes_own_paths_otherwise() {
+        use crate::mesh::test_support::{Connector, FakeNode};
+        use rns_transport::iface::tcp_server::TcpServer;
+
+        let shared = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+        let mut connector =
+            Connector::connect(shared.listener.port, TcpServer::DEFAULT_CLIENT_MTU).await;
+        let own = shared.listener.desc.address_hash;
+        shared.announce().await;
+        connector.learn(&own).await;
+        assert!(connector.transport.has_path(&own).await);
+        let rnsd_only = AddressHash::new_from_hex_string(&"b1".repeat(16)).unwrap();
+
+        let transitions = InterfaceTransitions::default();
+        let book = RouteBook::default();
+        let mut routes = Routes {
+            transport: &connector.transport,
+            rnsd: None,
+            transitions: &transitions,
+            book: &book,
+        };
+        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+
+        let garbled_tmp = TempDir::new("routes-routed-garbled");
+        let garbled = FakeRnsd::start(|_| Value::from("not a table")).await;
+        let garbled_reader = garbled.reader(&garbled_tmp);
+        routes.rnsd = Some(&garbled_reader);
+        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+
+        let tmp = TempDir::new("routes-routed-held");
+        let rnsd = FakeRnsd::holding(vec![rnsd_only]).await;
+        let reader = rnsd.reader(&tmp);
+        routes.rnsd = Some(&reader);
+        assert_eq!(
+            routes.routed(&[own, rnsd_only]).await,
+            HashSet::from([rnsd_only])
+        );
+
+        let reads = rnsd.path_table_reads();
+        assert!(routes.routed(&[]).await.is_empty());
+        assert_eq!(rnsd.path_table_reads(), reads, "{:?}", rnsd.asked());
+
+        connector.stop().await;
+        shared.stop().await;
+    }
+
     /// rnsd's row over an interface it reads offline is suspect, joined to the stats by
     /// the interface's full name; recovering drops it settled (the drop, then the next hop
     /// read until "None") before asking the network, and sizes the retry from rnsd's
