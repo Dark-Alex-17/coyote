@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/roles.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Roles ──────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ │ reviewer                                                                   │ 
+ │ ~/.config/coyote/roles/reviewer.md                                        ┃│ 
+ │                                                                           ┃│ 
+ │ ⚠ You're in session 'parser-fix'. Roles can't change inside a session.    ┃│ 
+ │   x exits the session (.exit session).                                    ┃│ 
+ │                                                                           ││ 
+ │ Settings                                                                  ││ 
+ │ model          claude:claude-sonnet-4                                     ││ 
+ │ temperature    0.2                                                        ││ 
+ │ ────────────────────────────────────────────────────────────────────────── │ 
+ │ Enter    use (.role reviewer): in a session                                │ 
+ │ x        exit the session (.exit session)                                  │ 
+ └ Enter use  c to composer  Esc back  ? keys ────────────────────────────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Enter use  c to composer  Esc back  ? keys                                      
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

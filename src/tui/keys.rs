@@ -1054,8 +1054,6 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(ModelsPopup, "Enter", "Use the model"),
         row(RolesPopup, "Enter", "Use the role"),
         row(RolesPopup, "x", "Exit the session"),
-        row(RolesPopup, "n", "Write a new role"),
-        row(RolesPopup, "D", "Delete the role"),
         row(RagsPopup, "Enter", "Use the RAG, or start a temporary one"),
         row(RagsPopup, "x", "Stop using the RAG"),
         row(RagsPopup, "R", "Rebuild the RAG"),
@@ -4910,8 +4908,6 @@ mod tests {
                 vec![(plain(KeyCode::Enter), POPUP_LIST, to_popup(PopupKey::Enter))],
             ),
             (H::RolesPopup, "x", vec![acts('x')]),
-            (H::RolesPopup, "n", vec![acts('n')]),
-            (H::RolesPopup, "D", vec![acts('D')]),
             (
                 H::RagsPopup,
                 "Enter",

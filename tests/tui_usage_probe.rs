@@ -6240,3 +6240,301 @@ mod skills_popup {
         quit_and_check(&mut pty);
     }
 }
+
+mod roles_popup {
+    //! The Roles pop-up as a first-time user meets it: a bare `.role` (or
+    //! `/role`, or Alt+O r) opens your roles, then the built-in ones, with
+    //! the model each one sets and the start of its prompt. Enter applies
+    //! the highlighted role as if `.role <name>` were typed; `c` puts that
+    //! line in the composer instead. Inside a session Enter is refused with
+    //! the reason in the pane, and `x` leaves the session (`.exit session`);
+    //! outside a session `x` does nothing.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const TITLE: &str = "\u{250c}Roles";
+    const EMPTY_COMPOSER: &str = "Typeapromptora";
+
+    /// Two roles of your own: `probe-rev` sets a model, `probe-plain` does not.
+    fn boot(scenario: &str, rows: u16, cols: u16) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: both\n");
+        let roles = dir.join("roles");
+        fs::create_dir_all(&roles).unwrap();
+        fs::write(
+            roles.join("probe-rev.md"),
+            "---\nmodel: dryrun:dry-model\ntemperature: 0.2\n---\nYou review diffs rq5 first.\n",
+        )
+        .unwrap();
+        fs::write(roles.join("probe-plain.md"), "You answer tersely rq5.\n").unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(rows, cols).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_with(pty: &mut Pty, line: &[u8]) -> String {
+        pty.send(line).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("probe-rev")
+        })
+    }
+
+    /// Moves down until the pane shows `probe-rev`'s file path.
+    fn highlight_rev(pty: &mut Pty) -> String {
+        let mut seen = frame(pty, 36, 120, |f| f.contains(TITLE));
+        for _ in 0..8 {
+            if seen.contains("probe-rev.md") {
+                return seen;
+            }
+            key(pty, DOWN);
+            seen = frame(pty, 36, 120, |f| f.contains(TITLE));
+        }
+        panic!("the highlight never reached probe-rev:\n{seen}");
+    }
+
+    /// A bare `.role` opens the pop-up: your roles under `Yours`, before
+    /// the built-ins, each with its model (or `(current model)`) and the
+    /// start of its prompt; nothing reaches the REPL; Esc closes it.
+    #[test]
+    fn a_bare_role_lists_yours_then_built_in_with_model_and_prompt() {
+        let (mut pty, _guard) = boot("probe-roles-bare", 36, 120);
+        let open = open_with(&mut pty, b".role");
+        let yours = open.find("Yours");
+        let built_in = open.find("Built-in");
+        let rev = open.find("probe-rev");
+        assert!(
+            yours.is_some() && built_in.is_some() && rev.is_some(),
+            "the pop-up has no Yours/Built-in groups or no own role:\n{open}"
+        );
+        assert!(
+            yours < rev && rev < built_in,
+            "your roles are not listed before the built-in ones:\n{open}"
+        );
+        assert!(
+            open.contains("probe-plain"),
+            "the second own role is missing:\n{open}"
+        );
+        assert!(
+            open.contains("dryrun:dry-model"),
+            "the model a role sets is not shown:\n{open}"
+        );
+        assert!(
+            open.contains("(currentmodel)"),
+            "a role that sets no model does not read `(current model)`:\n{open}"
+        );
+        assert!(
+            open.contains("Youreviewdiffs") && open.contains("Youanswerterse"),
+            "the start of each prompt is not shown:\n{open}"
+        );
+        assert!(
+            !open.contains("Usage:") && !open.contains("Unknowncommand"),
+            "the bare line also reached the REPL:\n{open}"
+        );
+        assert!(
+            open.contains("Escclose"),
+            "the hint row at 120 columns is cut:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(TITLE)
+        });
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(TITLE),
+            "Esc did not close the pop-up:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Alt+O r opens it at 80x24 with a whole hint row; `?` shows key help
+    /// with no `n` (new role) or `D` (delete) rows.
+    #[test]
+    fn alt_o_r_opens_it_at_80_columns_and_key_help_has_no_n_or_d() {
+        let (mut pty, _guard) = boot("probe-roles-alt-o", 24, 80);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"r");
+        let open = frame(&mut pty, 24, 80, |f| {
+            f.contains(TITLE) && f.contains("Escclose")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O r opened no Roles pop-up:\n{open}"
+        );
+        assert!(
+            open.contains("Escclose"),
+            "the hint row at 80 columns is cut:\n{open}"
+        );
+        key(&mut pty, b"?");
+        let help = frame(&mut pty, 24, 80, |f| f.contains("\u{250c}Keys"));
+        assert!(
+            help.contains("\u{250c}Keys"),
+            "`?` opened no key help:\n{help}"
+        );
+        assert!(
+            !help.contains("newrole") && !help.contains(".deleterole"),
+            "key help still lists the unbound n/D rows:\n{help}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 24, 80, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+
+    /// Enter on a role closes the pop-up and applies it as `.role <name>`:
+    /// the `entered role` divider and the role in the composer label.
+    #[test]
+    fn enter_applies_the_highlighted_role() {
+        let (mut pty, _guard) = boot("probe-roles-enter", 36, 120);
+        let _ = open_with(&mut pty, b"/role");
+        let _ = highlight_rev(&mut pty);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "entered role probe-rev", at, "the enter divider");
+        let after = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains("yourturn")
+        });
+        assert!(
+            !after.contains(TITLE),
+            "Enter left the pop-up open:\n{after}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// `c` closes the pop-up with `.role probe-rev` in the composer and
+    /// nothing applied yet; sending that line then enters the role.
+    #[test]
+    fn c_puts_the_role_line_in_the_composer() {
+        let (mut pty, _guard) = boot("probe-roles-c", 36, 120);
+        let _ = open_with(&mut pty, b".role");
+        let _ = highlight_rev(&mut pty);
+        let at = pty.raw().len();
+        key(&mut pty, b"c");
+        let composed = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains(".roleprobe-rev")
+        });
+        assert!(
+            !composed.contains(TITLE) && composed.contains(".roleprobe-rev"),
+            "`c` did not close the pop-up with `.role probe-rev` in the composer:\n{composed}"
+        );
+        assert!(
+            !squeezed(&since(&pty, at)).contains("enteredrole"),
+            "`c` applied the role instead of only composing it:\n{composed}"
+        );
+        // The palette band the line raised takes the first Enter, if open.
+        let sent = pty.raw().len();
+        key(&mut pty, b"\r");
+        pty.read_for(HOTKEY_GAP);
+        if !squeezed(&since(&pty, sent)).contains("enteredroleprobe-rev") {
+            key(&mut pty, b"\r");
+        }
+        wait_for_squeezed_after(
+            &mut pty,
+            "entered role probe-rev",
+            sent,
+            "the enter divider",
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Inside a session the pane gives the reason Enter is refused; Enter
+    /// applies nothing; `x` closes the pop-up and leaves the session.
+    #[test]
+    fn in_a_session_enter_is_refused_with_the_reason_and_x_leaves_the_session() {
+        use super::common::fake_llm::{FakeLlm, Reply};
+        // An empty session still takes `.role` (the REPL refuses it only
+        // once the session holds messages), and a dry-run turn stores none,
+        // so a fake model answers one real exchange first.
+        let dir = fresh_config_dir("probe-roles-session");
+        let _guard = TempDirGuard(dir.clone());
+        let fake = FakeLlm::start(vec![Reply::Text("session reply rq5".to_string())]);
+        write_fake_llm_config_with(&dir, &fake, "command_prefix: both\n");
+        let roles = dir.join("roles");
+        fs::create_dir_all(&roles).unwrap();
+        fs::write(
+            roles.join("probe-rev.md"),
+            "---\nmodel: fake:fake-model\n---\nYou review diffs rq5 first.\n",
+        )
+        .unwrap();
+        fs::write(roles.join("probe-plain.md"), "You answer tersely rq5.\n").unwrap();
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+
+        pty.send(b".session probe-s1\r").unwrap();
+        let _ = frame(&mut pty, 36, 120, |f| f.contains("probe-s1"));
+        fake_exchange(&mut pty, "hello rq5 session", "session reply rq5");
+        let open = open_with(&mut pty, b".role");
+        assert!(
+            open.contains("insession'probe-s1'") && open.contains("insideasession"),
+            "the pane does not give the in-session reason naming the session:\n{open}"
+        );
+        assert!(
+            open.contains(".exitsession"),
+            "the pane does not offer x (.exit session):\n{open}"
+        );
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        pty.read_for(HOTKEY_GAP);
+        let refused = frame(&mut pty, 36, 120, |f| {
+            f.contains("yourturn") || f.contains(TITLE)
+        });
+        assert!(
+            !squeezed(&since(&pty, at)).contains("enteredrole"),
+            "Enter in a session applied a role:\n{refused}"
+        );
+        if !refused.contains(TITLE) {
+            let _ = open_with(&mut pty, b".role");
+        }
+        let left_at = pty.raw().len();
+        key(&mut pty, b"x");
+        wait_for_squeezed_after(&mut pty, "left session", left_at, "the leave divider");
+        let after = frame(&mut pty, 36, 120, |f| {
+            !f.contains(TITLE) && f.contains("nosession")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains("nosession"),
+            "`x` did not close the pop-up and leave the session:\n{after}"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// Outside a session `x` is not offered and does nothing.
+    #[test]
+    fn outside_a_session_x_does_nothing() {
+        let (mut pty, _guard) = boot("probe-roles-x-idle", 36, 120);
+        let open = open_with(&mut pty, b".role");
+        assert!(
+            !open.contains(".exitsession"),
+            "x is offered with no session:\n{open}"
+        );
+        let at = pty.raw().len();
+        key(&mut pty, b"x");
+        pty.read_for(HOTKEY_GAP);
+        let still = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        let tail = squeezed(&since(&pty, at));
+        assert!(
+            still.contains(TITLE),
+            "`x` closed the pop-up with no session:\n{still}"
+        );
+        assert!(
+            !tail.contains("leftsession") && !tail.contains("Error"),
+            "`x` with no session ran something:\n{tail}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        quit_and_check(&mut pty);
+    }
+}
