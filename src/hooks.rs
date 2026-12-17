@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::io::AsyncWriteExt;
@@ -161,6 +162,15 @@ pub enum HookEvent {
     MeshFetchServed,
     MeshAccessRequested,
     MeshAccessDecided,
+    RunQueued,
+    RunStashed,
+    RunStarted,
+    RunPaused,
+    RunResumed,
+    RunCompleted,
+    RunFailed,
+    RunInterrupted,
+    RunRemoved,
 }
 
 impl HookEvent {
@@ -213,10 +223,19 @@ impl HookEvent {
             HookEvent::MeshFetchServed => "mesh.fetch.served",
             HookEvent::MeshAccessRequested => "mesh.access.requested",
             HookEvent::MeshAccessDecided => "mesh.access.decided",
+            HookEvent::RunQueued => "run.queued",
+            HookEvent::RunStashed => "run.stashed",
+            HookEvent::RunStarted => "run.started",
+            HookEvent::RunPaused => "run.paused",
+            HookEvent::RunResumed => "run.resumed",
+            HookEvent::RunCompleted => "run.completed",
+            HookEvent::RunFailed => "run.failed",
+            HookEvent::RunInterrupted => "run.interrupted",
+            HookEvent::RunRemoved => "run.removed",
         }
     }
 
-    pub(crate) const ALL: [HookEvent; 47] = [
+    pub(crate) const ALL: [HookEvent; 56] = [
         HookEvent::TurnStarted,
         HookEvent::TurnCompleted,
         HookEvent::TurnInterrupted,
@@ -264,6 +283,15 @@ impl HookEvent {
         HookEvent::MeshFetchServed,
         HookEvent::MeshAccessRequested,
         HookEvent::MeshAccessDecided,
+        HookEvent::RunQueued,
+        HookEvent::RunStashed,
+        HookEvent::RunStarted,
+        HookEvent::RunPaused,
+        HookEvent::RunResumed,
+        HookEvent::RunCompleted,
+        HookEvent::RunFailed,
+        HookEvent::RunInterrupted,
+        HookEvent::RunRemoved,
     ];
 }
 
@@ -483,6 +511,40 @@ impl RequestContext {
 /// when the triggering action was an agent's `mesh__*` tool call.
 pub(crate) fn resolve_global_hooks(event: HookEvent, global_hooks: &HooksMap) -> Vec<ResolvedHook> {
     resolve_hooks(event, global_hooks, None, None, None)
+}
+
+/// Fires a `run.*` event from the runs daemon. The daemon has no session,
+/// role or agent, so only the global `hooks:` map applies. The base env
+/// leaves out the run variables the daemon itself may have inherited, since
+/// `extras` names the run the event is about. A hook that cannot run or
+/// ends unsuccessfully is reported to `on_failure` instead of the log.
+pub(crate) fn fire_run_hook(
+    event: HookEvent,
+    global_hooks: &HooksMap,
+    extras: &[(&str, String)],
+    payload: String,
+    on_failure: HookFailureSink,
+) {
+    let base_envs = event_envs(event, None, None);
+    publish_hook_event(
+        event,
+        &base_envs,
+        extras,
+        Some(payload.clone()),
+        Origin::detached(),
+    );
+    let resolved = resolve_global_hooks(event, global_hooks);
+    if resolved.is_empty() {
+        return;
+    }
+    fire_resolved_with_sink(
+        event,
+        resolved,
+        base_envs,
+        extras,
+        Some(payload),
+        Some(on_failure),
+    );
 }
 
 fn resolve_hooks(
@@ -884,6 +946,20 @@ pub fn fire_resolved(
     extras: &[(&str, String)],
     payload: Option<String>,
 ) {
+    fire_resolved_with_sink(event, resolved, base_envs, extras, payload, None);
+}
+
+/// Called from the hook's own task with a line saying why the hook failed.
+pub(crate) type HookFailureSink = Arc<dyn Fn(String) + Send + Sync>;
+
+fn fire_resolved_with_sink(
+    event: HookEvent,
+    resolved: Vec<ResolvedHook>,
+    base_envs: Vec<(String, String)>,
+    extras: &[(&str, String)],
+    payload: Option<String>,
+    on_failure: Option<HookFailureSink>,
+) {
     let runtime = tokio::runtime::Handle::try_current();
     for hook in resolved {
         if hook.command.trim().is_empty() {
@@ -924,6 +1000,7 @@ pub fn fire_resolved(
             envs,
             payload,
             SpawnAckGuard::register(),
+            on_failure.clone(),
         )));
     }
 }
@@ -1001,6 +1078,23 @@ fn base_envs(event: HookEvent, ctx: &RequestContext) -> Vec<(String, String)> {
 }
 
 pub(crate) fn base_envs_parts(
+    event: HookEvent,
+    session_name: Option<&str>,
+    agent_name: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut envs = event_envs(event, session_name, agent_name);
+    envs.extend(RUN_ENV_NAMES.iter().filter_map(|name| {
+        let value = std::env::var(name).ok()?;
+        Some((name.to_string(), value))
+    }));
+    envs
+}
+
+/// Set in every process of a run, so a hook fired inside one can tell
+/// which run it belongs to.
+const RUN_ENV_NAMES: [&str; 3] = ["COYOTE_RUN_ID", "COYOTE_RUN_GROUP", "COYOTE_RUN_LABEL"];
+
+fn event_envs(
     event: HookEvent,
     session_name: Option<&str>,
     agent_name: Option<&str>,
@@ -1139,7 +1233,12 @@ async fn run_hook(
     mut envs: Vec<(String, String)>,
     payload: Option<String>,
     ack: SpawnAckGuard,
+    on_failure: Option<HookFailureSink>,
 ) {
+    let report = |message: String| match &on_failure {
+        Some(sink) => sink(message),
+        None => debug!("{message}"),
+    };
     let payload_file = match payload {
         Some(json) => {
             let nonce = Alphanumeric.sample_string(&mut rand::rng(), 16);
@@ -1147,10 +1246,10 @@ async fn run_hook(
             match write_payload_file(&path, &json).await {
                 Ok(()) => Some(path),
                 Err(err) => {
-                    debug!(
+                    report(format!(
                         "Failed to write payload file for hook '{}': {err}",
                         hook.full_name
-                    );
+                    ));
                     None
                 }
             }
@@ -1211,14 +1310,26 @@ async fn run_hook(
     match command.spawn() {
         Ok(mut child) => {
             drop(ack);
-            let _ = child.wait().await;
+            match child.wait().await {
+                Ok(status) if !status.success() => report(format!(
+                    "Hook '{}' in '{}' ended with {status}",
+                    hook.full_name,
+                    hook.cwd.display()
+                )),
+                Ok(_) => {}
+                Err(err) => report(format!(
+                    "Failed to wait for hook '{}' in '{}': {err}",
+                    hook.full_name,
+                    hook.cwd.display()
+                )),
+            }
         }
         Err(err) => {
-            debug!(
+            report(format!(
                 "Failed to spawn hook '{}' in '{}': {err}",
                 hook.full_name,
                 hook.cwd.display()
-            );
+            ));
             drop(ack);
         }
     }
@@ -2121,6 +2232,15 @@ mod tests {
             (HookEvent::MeshFetchServed, "mesh.fetch.served"),
             (HookEvent::MeshAccessRequested, "mesh.access.requested"),
             (HookEvent::MeshAccessDecided, "mesh.access.decided"),
+            (HookEvent::RunQueued, "run.queued"),
+            (HookEvent::RunStashed, "run.stashed"),
+            (HookEvent::RunStarted, "run.started"),
+            (HookEvent::RunPaused, "run.paused"),
+            (HookEvent::RunResumed, "run.resumed"),
+            (HookEvent::RunCompleted, "run.completed"),
+            (HookEvent::RunFailed, "run.failed"),
+            (HookEvent::RunInterrupted, "run.interrupted"),
+            (HookEvent::RunRemoved, "run.removed"),
         ];
         for (event, name) in cases {
             assert_eq!(event.as_str(), name);
@@ -3358,6 +3478,101 @@ mod tests {
             envs.iter()
                 .all(|(key, _)| key != "COYOTE_SESSION_ID" && key != "COYOTE_AGENT_NAME")
         );
+    }
+
+    #[test]
+    #[serial]
+    fn base_envs_parts_carries_the_run_variables_only_when_the_process_has_them() {
+        let run_envs = |envs: Vec<(String, String)>| -> Vec<(String, String)> {
+            envs.into_iter()
+                .filter(|(key, _)| key.starts_with("COYOTE_RUN_"))
+                .collect()
+        };
+        {
+            let _id = testing::EnvVarGuard::set("COYOTE_RUN_ID", "52");
+            let _group = testing::EnvVarGuard::set("COYOTE_RUN_GROUP", "reviews");
+            let _label = testing::EnvVarGuard::set("COYOTE_RUN_LABEL", "nightly");
+
+            assert_eq!(
+                run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)),
+                [
+                    ("COYOTE_RUN_ID".to_string(), "52".to_string()),
+                    ("COYOTE_RUN_GROUP".to_string(), "reviews".to_string()),
+                    ("COYOTE_RUN_LABEL".to_string(), "nightly".to_string()),
+                ]
+            );
+        }
+
+        let _id = testing::EnvVarGuard::unset("COYOTE_RUN_ID");
+        let _group = testing::EnvVarGuard::unset("COYOTE_RUN_GROUP");
+        let _label = testing::EnvVarGuard::unset("COYOTE_RUN_LABEL");
+        assert!(run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn a_run_hook_fires_global_hooks_only_and_names_the_events_run() {
+        let _inherited = testing::EnvVarGuard::set("COYOTE_RUN_ID", "7");
+        let _inherited_group = testing::EnvVarGuard::set("COYOTE_RUN_GROUP", "inherited");
+        let _sink = test_sink::install();
+        test_sink::drain();
+        let bus = crate::events::RecordingSink::install();
+        let global = hooks_map("run.completed", &[("run-probe-q2m", "true")]);
+
+        fire_run_hook(
+            HookEvent::RunCompleted,
+            &global,
+            &[
+                ("COYOTE_RUN_ID", "52".to_string()),
+                ("COYOTE_RUN_GROUP", String::new()),
+            ],
+            r#"{"id":52}"#.to_string(),
+            Arc::new(|_| {}),
+        );
+        fire_run_hook(
+            HookEvent::RunFailed,
+            &global,
+            &[("COYOTE_RUN_ID", "52".to_string())],
+            r#"{"id":52}"#.to_string(),
+            Arc::new(|_| {}),
+        );
+
+        let captures: Vec<_> = test_sink::drain()
+            .into_iter()
+            .filter(|capture| capture.hook_name == "run-probe-q2m")
+            .collect();
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        let capture = &captures[0];
+        assert_eq!(capture.event, HookEvent::RunCompleted);
+        assert_eq!(capture.cwd, paths::config_dir());
+        assert_eq!(capture.envs["COYOTE_EVENT"], "run.completed");
+        assert_eq!(capture.envs["COYOTE_RUN_ID"], "52");
+        assert_eq!(capture.envs["COYOTE_RUN_GROUP"], "");
+        assert!(!capture.envs.contains_key("COYOTE_SESSION_ID"));
+        assert!(!capture.envs.contains_key("COYOTE_AGENT_NAME"));
+        assert_eq!(capture.payload.as_deref(), Some(r#"{"id":52}"#));
+        let run_ids: Vec<Vec<String>> = bus
+            .drain()
+            .into_iter()
+            .filter_map(|published| match published {
+                Event::Hook {
+                    event: HookEvent::RunCompleted,
+                    envs,
+                    origin,
+                    ..
+                } => {
+                    assert_eq!(origin, Origin::detached());
+                    Some(
+                        envs.into_iter()
+                            .filter(|(key, _)| key == "COYOTE_RUN_ID")
+                            .map(|(_, value)| value)
+                            .collect(),
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(run_ids, [vec!["52".to_string()]]);
     }
 
     #[tokio::test]

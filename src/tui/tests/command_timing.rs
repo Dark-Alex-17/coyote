@@ -22,6 +22,7 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".list tools",
     ".list mcp-servers",
     ".list bundles",
+    ".list runs",
     ".vault add",
     ".vault get",
     ".vault update",
@@ -154,6 +155,7 @@ fn reading_and_editor_commands_run_now_and_switches_wait() {
         ".help",
         ".info tools",
         ".list roles",
+        ".list runs reviews",
         ".edit config",
         ".sources rag",
     ] {

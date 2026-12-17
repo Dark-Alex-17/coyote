@@ -12,6 +12,7 @@ mod notices;
 mod rewind;
 mod rich_blocks;
 mod run_loop;
+mod runs;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
@@ -7518,10 +7519,10 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Alt+X"]);
+    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Alt+R", "Alt+X"]);
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Alt+X"]
+        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X"]
     );
     for status in [IDLE_STATUS, IDLE_STATUS_WITH_HELP] {
         let todo = status

@@ -7705,6 +7705,7 @@ impl RequestContext {
                     "tools",
                     "mcp-servers",
                     "bundles",
+                    "runs",
                 ]),
                 ".vault" => {
                     let mut values = vec!["add", "get", "update", "delete", "list"];
@@ -7715,6 +7716,7 @@ impl RequestContext {
                         .collect()
                 }
                 ".client" => super::map_completion_values(vec!["add"]),
+                ".runs" => crate::repl::runs::completions(args),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -7730,6 +7732,10 @@ impl RequestContext {
             }
         } else if cmd == ".mesh" && args.len() >= 2 {
             values = self.mesh_completion(args);
+        } else if cmd == ".runs" && args.len() >= 2 {
+            values = crate::repl::runs::completions(args);
+        } else if cmd == ".list" && args.first() == Some(&"runs") && args.len() == 2 {
+            values = super::map_completion_values(crate::runs::completion::group_names());
         } else if cmd == ".info" && args.first() == Some(&"mcp-server") && args.len() == 2 {
             let mut names: Vec<String> = self
                 .tool_scope
@@ -44734,6 +44740,48 @@ mod tests {
         assert_eq!(
             kept(DestinationFilter::Denied),
             [f, f, f, f, t, f, f, f, t, f, f]
+        );
+    }
+
+    #[test]
+    fn repl_complete_runs_offers_the_verbs_and_narrows_to_the_typed_one() {
+        let ctx = create_test_ctx();
+        let sorted = |args: &[&str]| {
+            let mut rows = crate::testing::completion_pairs(ctx.repl_complete(".runs", args, ""));
+            rows.sort();
+            let mut expected = crate::repl::runs::completions(args);
+            expected.sort();
+            (rows, expected)
+        };
+
+        for args in [&[""][..], &["group", ""], &["kill", "--"]] {
+            let (rows, expected) = sorted(args);
+            assert!(!rows.is_empty(), "{args:?}");
+            assert_eq!(rows, expected, "{args:?}");
+        }
+        let typed = crate::testing::completion_pairs(ctx.repl_complete(".runs", &["ki"], ""));
+        assert_eq!(typed[0].0, "kill ");
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_list_offers_runs_and_then_the_run_groups() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("runs".to_string(), None)), "{lists:?}");
+
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        crate::runs::completion::cache_snapshot(crate::runs::model::RunsSnapshot {
+            groups: vec![crate::runs::model::RunGroup {
+                name: "reviews".to_string(),
+                status: crate::runs::model::GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: Vec::new(),
+        });
+        assert_eq!(
+            crate::testing::completion_pairs(ctx.repl_complete(".list", &["runs", ""], "")),
+            [("reviews".to_string(), None)]
         );
     }
 

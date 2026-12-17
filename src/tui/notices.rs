@@ -259,8 +259,10 @@ pub(super) fn source_style(source: NoticeSource, theme: &Theme) -> Style {
             theme.notice_attention
         }
         NoticeSource::Propagation | NoticeSource::Relay => theme.faded,
-        NoticeSource::Mesh | NoticeSource::Job | NoticeSource::Unknown => theme.notice_event,
-        NoticeSource::JobFailed => theme.notice_failed,
+        NoticeSource::Mesh | NoticeSource::Job | NoticeSource::Run | NoticeSource::Unknown => {
+            theme.notice_event
+        }
+        NoticeSource::JobFailed | NoticeSource::RunFailed => theme.notice_failed,
     }
 }
 

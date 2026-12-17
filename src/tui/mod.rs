@@ -41,6 +41,7 @@ mod rich;
 mod roster;
 mod run_loop;
 mod run_now;
+mod runs;
 mod selection;
 mod sink;
 mod terminal;
@@ -53,14 +54,18 @@ mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
-use crate::config::{AppConfig, RequestContext, jobs_enabled, vision_unsupported_message};
+use crate::config::{
+    AppConfig, RequestContext, RunNotifications, jobs_enabled, vision_unsupported_message,
+};
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
+use crate::hooks::HookEvent;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory};
 use crate::repl::{
     PasteOutcome, PreparedPaste, is_command, place_prepared_paste, recorded_placeholder_indices,
 };
+use crate::runs::model::RunRecord;
 use anyhow::Result;
 use bottom_pane::{
     PaletteSnapshot, PaletteState, PaletteView, RewindTarget, RewindView, SearchState, SearchView,
@@ -103,6 +108,7 @@ pub(crate) use render::plain_text;
 use rewind::opens_exchange;
 use roster::{RosterPopup, RosterRow, RosterSources, RosterState};
 pub use run_loop::{ensure_tty, run};
+use runs::{RunsOutcome, RunsScreen, RunsView};
 use selection::{Pos, Region, Release, SelectionState};
 use sink::{AgentOutcome, LendJob, UiMsg};
 use std::collections::{HashSet, VecDeque};
@@ -182,10 +188,11 @@ const STATUS_TICK: Duration = Duration::from_secs(1);
 /// How long each step of the welcome wordmark's startup sweep shows.
 const WELCOME_SWEEP_INTERVAL: Duration = Duration::from_millis(50);
 /// The UI's own commands, spelled without their sigil: they open the key
-/// help, the thread picker and the notifications list, and none reaches
-/// the REPL.
+/// help, the thread picker, the runs screen and the notifications list, and
+/// none reaches the REPL.
 const KEYS_COMMAND: &str = "keys";
 const THREADS_COMMAND: &str = "threads";
+const RUNS_COMMAND: &str = "runs";
 const NOTIFICATIONS_COMMAND: &str = "notifications";
 /// The UI commands the palette offers beside the REPL's, with their
 /// descriptions. The REPL's completer does not know them.
@@ -193,11 +200,12 @@ const UI_PALETTE_COMMANDS: &[(&str, &str)] =
     &[(NOTIFICATIONS_COMMAND, "Open the notifications list")];
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
-const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Alt+X = todo";
+const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
-const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+X = todo";
+const IDLE_STATUS_WITH_HELP: &str =
+    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
@@ -257,7 +265,7 @@ impl FooterInfo {
         }
     }
 
-    fn parts(&self, (agents, jobs): (usize, usize)) -> Vec<String> {
+    fn parts(&self, (agents, jobs): (usize, usize), runs: Option<String>) -> Vec<String> {
         let mut parts = Vec::new();
         if let Some(who) = &self.who {
             parts.push(who.clone());
@@ -270,15 +278,23 @@ impl FooterInfo {
         );
         parts.push(format!("agents {agents}"));
         parts.push(format!("jobs {jobs}"));
+        parts.extend(runs);
         parts
     }
 
     /// The fields joined by ` . `, which is drawn in a style of its own, in
-    /// at most `room` columns: past that the job and agent counts go, then
-    /// the session, and what is left is cut.
-    fn line(&self, counts: (usize, usize), room: usize, theme: &Theme) -> Line<'static> {
-        let mut parts = self.parts(counts);
-        let kept = parts.len().saturating_sub(FOOTER_DROPPABLE_FIELDS);
+    /// at most `room` columns: past that the runs field goes, then the job
+    /// and agent counts, then the session, and what is left is cut.
+    fn line(
+        &self,
+        counts: (usize, usize),
+        runs: Option<String>,
+        room: usize,
+        theme: &Theme,
+    ) -> Line<'static> {
+        let droppable = FOOTER_DROPPABLE_FIELDS + usize::from(runs.is_some());
+        let mut parts = self.parts(counts, runs);
+        let kept = parts.len().saturating_sub(droppable);
         let joined = |parts: &[String]| {
             parts.iter().map(|part| part.width()).sum::<usize>()
                 + FOOTER_SEPARATOR.width() * parts.len().saturating_sub(1)
@@ -349,9 +365,9 @@ fn footer_right(usage: &str) -> Line<'static> {
 }
 
 /// What is drawn over the transcript while open: Ctrl+T's full-screen
-/// pager, or the key help, the tasks pop-up, the todo pop-up or the
-/// notifications list and the notification opened from it over the
-/// transcript's rows.
+/// pager, or the key help, the tasks pop-up, the todo pop-up, the
+/// notifications list and the notification opened from it, or the runs
+/// screen over the transcript's rows.
 /// The threads pop-up is drawn over the overlay it was opened from, or
 /// over the transcript's rows when there is none.
 enum Overlay {
@@ -361,6 +377,9 @@ enum Overlay {
     Threads(Threads),
     Todo(TodoPopup),
     Notices(NoticeCenter),
+    /// The screen's state lives in `App::runs`, which the feed updates
+    /// while it is closed too.
+    Runs,
 }
 
 impl Overlay {
@@ -372,6 +391,7 @@ impl Overlay {
             Overlay::Threads(_) => OverlayKind::Threads,
             Overlay::Todo(_) => OverlayKind::Todo,
             Overlay::Notices(center) => center.kind(),
+            Overlay::Runs => OverlayKind::Runs,
         }
     }
 
@@ -384,6 +404,7 @@ impl Overlay {
             Overlay::Threads(threads) => threads.move_highlight(delta.signum(), thread_folds),
             Overlay::Todo(popup) => popup.scroll(delta),
             Overlay::Notices(center) => center.scroll(delta, notices),
+            Overlay::Runs => {}
         }
     }
 }
@@ -458,6 +479,9 @@ pub(crate) enum Command {
     Quit,
     Suspend,
     OpenEditor,
+    /// Edit the runs screen's new-run box text in `$EDITOR`; the loop
+    /// sends what comes back as `RunsMsg::Edited`.
+    EditNewRun(String),
     Redraw,
     /// Put a row's output on the clipboard; the notice of how it went
     /// names `from` and the `dropped` bytes the row no longer held.
@@ -570,6 +594,9 @@ pub(crate) struct App {
     /// is the exit's late output.
     exit_first_cell: usize,
     footer: FooterInfo,
+    /// The active agent, never a role: what the runs screen's new-run box
+    /// prefills as `-a`. The footer's name may be a role's instead.
+    agent: Option<String>,
     usage: String,
     /// The agent, session, role and RAG the composer's top rule names,
     /// as the REPL's prompt does.
@@ -642,6 +669,7 @@ pub(crate) struct App {
     /// The threads folded in the threads pop-up, by fold key; kept while
     /// the pop-up is closed.
     thread_folds: HashSet<String>,
+    runs: RunsScreen,
     /// The generation of the newest child read asked for.
     child_reads: u64,
     roster_sources: RosterSources,
@@ -734,6 +762,7 @@ impl App {
             exiting: false,
             exit_first_cell: 0,
             footer,
+            agent: None,
             usage: String::new(),
             context_label: None,
             ctx_snapshot: None,
@@ -766,6 +795,7 @@ impl App {
             overlay: None,
             overlay_stack: Vec::new(),
             thread_folds: HashSet::new(),
+            runs: RunsScreen::default(),
             roster_sources: RosterSources::default(),
             child_live: ChildLive::default(),
             control: None,
@@ -912,6 +942,7 @@ impl App {
     /// messages join the session, so it lags a turn behind.
     pub(crate) fn sync_from_ctx(&mut self, ctx: &mut RequestContext) {
         self.footer = FooterInfo::from_ctx(ctx);
+        self.agent = ctx.agent.as_ref().map(|agent| agent.name().to_string());
         self.context_label = ctx.context_label(&ctx.app.config);
         let model = ctx.current_model();
         self.images_refused = (!model.supports_vision()).then(|| vision_unsupported_message(model));
@@ -1327,7 +1358,7 @@ impl App {
             Some((name, Timing::Now | Timing::Deferred))
                 if !matches!(
                     name.strip_prefix('.'),
-                    Some(KEYS_COMMAND | THREADS_COMMAND | NOTIFICATIONS_COMMAND)
+                    Some(KEYS_COMMAND | THREADS_COMMAND | RUNS_COMMAND | NOTIFICATIONS_COMMAND)
                 )
         );
         if now {
@@ -1356,13 +1387,13 @@ impl App {
         true
     }
 
-    /// Takes a draft that is the `.keys`, `.threads` or `.notifications`
-    /// command and nothing else out of the composer, as any sent line is,
-    /// and opens the key help, the thread picker or the notifications list
-    /// in place of sending it. The plain REPL shares the history file and
-    /// knows none of them, so the line is kept in this session's history
-    /// only. An enabled macro of the same name wins: the line is left for
-    /// the REPL, which runs the macro.
+    /// Takes a draft that is the `.keys`, `.threads`, `.runs` or
+    /// `.notifications` command and nothing else out of the composer, as
+    /// any sent line is, and opens the key help, the thread picker, the runs
+    /// screen or the notifications list in place of sending it. The plain
+    /// REPL shares the history file and knows none of them, so the line is
+    /// kept in this session's history only. An enabled macro of the same
+    /// name wins: the line is left for the REPL, which runs the macro.
     fn take_ui_command(&mut self) -> bool {
         let text = self.composer_text();
         let command = self.config.command_prefix.normalize(text.trim());
@@ -1370,9 +1401,14 @@ impl App {
             .as_deref()
             .and_then(|command| command.strip_prefix('.'))
             .and_then(|name| {
-                [KEYS_COMMAND, THREADS_COMMAND, NOTIFICATIONS_COMMAND]
-                    .into_iter()
-                    .find(|ui| *ui == name)
+                [
+                    KEYS_COMMAND,
+                    THREADS_COMMAND,
+                    RUNS_COMMAND,
+                    NOTIFICATIONS_COMMAND,
+                ]
+                .into_iter()
+                .find(|ui| *ui == name)
             })
         else {
             return false;
@@ -1386,6 +1422,7 @@ impl App {
         match name {
             KEYS_COMMAND => self.push_overlay(Overlay::Help(Help::default())),
             THREADS_COMMAND => self.open_threads(),
+            RUNS_COMMAND => self.open_runs(),
             _ => self.open_notices(),
         }
         true
@@ -1775,6 +1812,7 @@ impl App {
                     ) => {
                         return None;
                     }
+                    Layer::Overlay(OverlayKind::Runs) => self.runs.paste(&text),
                     // A confirm has no field, and the composer is hidden
                     // under the modal: a paste there would land where the
                     // user cannot see it.
@@ -1857,6 +1895,14 @@ impl App {
                             _ => return None,
                         };
                         self.move_notice_selection(|list, store| list.move_by(step, store));
+                    }
+                    Layer::Overlay(OverlayKind::Runs) => {
+                        let step = match mouse.kind {
+                            MouseEventKind::ScrollUp => -1,
+                            MouseEventKind::ScrollDown => 1,
+                            _ => return None,
+                        };
+                        self.runs.move_by(step);
                     }
                     Layer::Overlay(_) => {
                         let delta = match mouse.kind {
@@ -2348,6 +2394,18 @@ impl App {
                 }
                 None
             }
+            Action::ToggleRuns => {
+                if matches!(self.overlay, Some(Overlay::Runs)) {
+                    self.close_runs();
+                } else {
+                    self.open_runs();
+                }
+                None
+            }
+            Action::RunsKey(key) => {
+                let outcome = runs::runs_key(&mut self.runs, key);
+                self.carry_out_runs(outcome)
+            }
             Action::ToggleHelp => {
                 if matches!(self.overlay, Some(Overlay::Help(_))) {
                     self.pop_overlay();
@@ -2666,7 +2724,8 @@ impl App {
                 }
                 self.overlay_stack.push(threads);
             }
-            Some(Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_)) | None => {}
+            Some(Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_) | Overlay::Runs)
+            | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));
     }
@@ -2680,6 +2739,51 @@ impl App {
             .map(str::to_string);
         let threads = self.list_threads(on_show.as_deref());
         self.push_overlay(Overlay::Threads(threads));
+    }
+
+    fn open_runs(&mut self) {
+        if !matches!(self.overlay, Some(Overlay::Runs)) {
+            self.push_overlay(Overlay::Runs);
+            self.runs.opened();
+        }
+    }
+
+    fn close_runs(&mut self) {
+        if matches!(self.overlay, Some(Overlay::Runs)) {
+            self.pop_overlay();
+            self.runs.closed();
+        }
+    }
+
+    fn carry_out_runs(&mut self, outcome: RunsOutcome) -> Option<Command> {
+        let command = match outcome {
+            RunsOutcome::None => None,
+            RunsOutcome::Close => {
+                self.close_runs();
+                None
+            }
+            RunsOutcome::SetComposer(text) => {
+                self.close_runs();
+                self.set_composer_text(&text);
+                None
+            }
+            RunsOutcome::Perform(action) => {
+                self.runs.perform(action);
+                None
+            }
+            RunsOutcome::Help => {
+                self.push_overlay(Overlay::Help(Help::default()));
+                None
+            }
+            RunsOutcome::NewRun => {
+                self.runs
+                    .open_new_run(self.agent.as_deref(), &self.footer.model);
+                None
+            }
+            RunsOutcome::OpenEditor(text) => Some(Command::EditNewRun(text)),
+        };
+        self.schedule_frame();
+        command
     }
 
     fn open_notices(&mut self) {
@@ -2699,6 +2803,34 @@ impl App {
         let received = self.wall().timestamp();
         self.notices
             .file(Notice::new(source, who, summary, body, received).with_next_step(next_step));
+    }
+
+    /// Files the notice for a step of a background run, as far as
+    /// `runs.notifications` asks. A queued run is filed already read: it
+    /// toasts but never waits in the unread count.
+    fn file_run_notice(&mut self, hook: HookEvent, run: &RunRecord) {
+        let (source, happened) = match hook {
+            HookEvent::RunCompleted => (NoticeSource::Run, "finished"),
+            HookEvent::RunFailed => (NoticeSource::RunFailed, "failed"),
+            HookEvent::RunInterrupted => (NoticeSource::RunFailed, "was killed"),
+            HookEvent::RunQueued => (NoticeSource::Run, "queued"),
+            _ => return,
+        };
+        let wanted = match self.config.runs.notifications {
+            RunNotifications::All => true,
+            RunNotifications::Failures => source == NoticeSource::RunFailed,
+            RunNotifications::Off => false,
+        };
+        if !wanted {
+            return;
+        }
+        let who = run.label.clone().unwrap_or_else(|| run.group.clone());
+        let summary = format!("Run {} {happened}", run.id);
+        let received = self.wall().timestamp();
+        self.notices.file(
+            Notice::new(source, who, summary.clone(), summary, received)
+                .with_read(hook == HookEvent::RunQueued),
+        );
     }
 
     pub(crate) fn handle_msg(&mut self, msg: UiMsg) {
@@ -3015,6 +3147,8 @@ impl App {
                 body,
                 next_step,
             } => self.file_notice(source, who, summary, body, next_step),
+            UiMsg::Runs(msg) => self.runs.handle(msg),
+            UiMsg::RunNotice { hook, run } => self.file_run_notice(hook, &run),
         }
         self.schedule_frame();
     }
@@ -3098,6 +3232,7 @@ impl App {
                     | Overlay::Threads(_)
                     | Overlay::Todo(_)
                     | Overlay::Notices(_)
+                    | Overlay::Runs
             )
         )
     }
@@ -3325,11 +3460,24 @@ impl App {
                     },
                     upper,
                 ),
+                Overlay::Runs => frame.render_widget(
+                    RunsView {
+                        screen: &self.runs,
+                        theme: &self.theme,
+                        now: wall,
+                    },
+                    upper,
+                ),
             }
         }
-        // Over the transcript only, so it never covers the todo panel's border.
-        let toast_area = (transcript.width >= TOAST_MIN_COLUMNS && self.layer() == Layer::Composer)
-            .then_some(transcript);
+        // Over the transcript only, so it never covers the todo panel's
+        // border, or over the runs screen while it is open.
+        let toast_area = match self.layer() {
+            Layer::Composer => Some(transcript),
+            Layer::Overlay(OverlayKind::Runs) => Some(upper),
+            _ => None,
+        }
+        .filter(|area| area.width >= TOAST_MIN_COLUMNS);
         self.notices.draw_toast(
             frame.buffer_mut(),
             toast_area,
@@ -3437,6 +3585,7 @@ impl App {
         };
         let mut left = self.footer.line(
             self.roster_sources.running_counts(),
+            self.runs.footer_field(&self.theme),
             fields_room,
             &self.theme,
         );
