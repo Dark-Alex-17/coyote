@@ -19923,8 +19923,8 @@ mod tests {
         }
 
         /// A node holds a path over its own interface, which disconnects and connects
-        /// again. Read without rnsd, the path still reads as up and unchanged, so nothing
-        /// is dropped for it, and the reconnect marks it suspect instead.
+        /// again. Read without rnsd, the path still reads as up and unchanged, and the
+        /// reconnect leaves a mark on it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_own_path_over_a_reconnected_interface_reads_up_and_is_marked() {
             let stub = PeerStub::listen("node-own-path-stub", TcpServer::DEFAULT_CLIENT_MTU).await;

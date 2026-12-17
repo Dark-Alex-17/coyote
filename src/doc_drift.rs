@@ -13646,10 +13646,20 @@ mod mesh_docs {
                 "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
             );
         }
-        assert!(
-            !moving.contains("long way round"),
-            "Mesh-Deployment.md's Moving between networks section still says routes are asked for again the long way round"
-        );
+        let moving_lower = moving.to_lowercase();
+        for stale_phrase in [
+            "long way round",
+            "fewer hops",
+            "always wins over",
+            "return home",
+            "returns home",
+            "shorter route",
+        ] {
+            assert!(
+                !moving_lower.contains(stale_phrase),
+                "Mesh-Deployment.md's Moving between networks section still says {stale_phrase:?}, which describes Coyote asking for routes of its own"
+            );
+        }
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
             stale,

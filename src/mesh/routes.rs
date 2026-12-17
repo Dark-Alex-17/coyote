@@ -520,9 +520,10 @@ impl Routes<'_> {
         if self.book.in_process_unknown(&path.iface) {
             return RouteFacts::Unknown;
         }
-        // Whether an in-process interface is up is not followed: a reconnect marks the
-        // paths over it instead (`after_interface_back`), so such a path reads as up and
-        // unchanged. An interface the manager keeps no name for is told by its hash.
+        // Whether an in-process interface is up is not followed, so an own path reads as
+        // up and unchanged. The mark a reconnect sets (`after_interface_back`) acts only
+        // where rnsd's facts are read. An interface the manager keeps no name for is told
+        // by its hash.
         let interface = path.name.unwrap_or_else(|| path.iface.to_hex_string());
         RouteFacts::Known {
             interface,
