@@ -3343,6 +3343,9 @@ impl MeshRuntime {
     async fn bulletin_audience(&self) -> Option<Vec<PeerRecord>> {
         let transport = self.transport_handle().await?;
         let trusted: Vec<(PeerRecord, AddressHash)> = self.trusted_peers(false).collect();
+        if trusted.is_empty() {
+            return Some(Vec::new());
+        }
         let hashes: Vec<AddressHash> = trusted.iter().map(|(_, hash)| *hash).collect();
         let routed = self.routes(&transport).routed(&hashes).await;
         Some(
@@ -3375,20 +3378,25 @@ impl MeshRuntime {
     }
 
     /// Tells every trusted instance that it is leaving the mesh: one farewell bulletin
-    /// each, the whole fan-out cut off at `FAREWELL_BUDGET` so a leave never waits longer
-    /// on it. An instance a path is held to, as one `routed` read tells, is sent it over a
-    /// link, and handed to the propagation node when the link fails as it would for any
-    /// message; one without a path is handed straight to the propagation node, with no
+    /// each, the path read and the fan-out cut off together at `FAREWELL_BUDGET` so a
+    /// leave never waits longer on them. An instance a path is held to, as one `routed`
+    /// read tells (this node's own paths when rnsd has not answered in time), is sent it
+    /// over a link, and handed to the propagation node when the link fails as it would for
+    /// any message; one without a path is handed straight to the propagation node, with no
     /// path request waited on, one copy per identity as `farewell_audience` builds them.
     /// Nothing is retried, and an instance that has said it left itself is told nothing.
     /// No hook fires: the farewell is presence, not a bulletin the owner sent.
     pub(crate) async fn send_farewell(&self) -> FarewellOutcome {
+        let deadline = tokio::time::Instant::now() + FAREWELL_BUDGET;
         let Some(transport) = self.transport_handle().await else {
             return FarewellOutcome::default();
         };
         let trusted: Vec<(PeerRecord, AddressHash)> = self.trusted_peers(true).collect();
+        if trusted.is_empty() {
+            return FarewellOutcome::default();
+        }
         let hashes: Vec<AddressHash> = trusted.iter().map(|(_, hash)| *hash).collect();
-        let routed = self.routes(&transport).routed(&hashes).await;
+        let routed = self.routes(&transport).routed_by(&hashes, deadline).await;
         let candidates: Vec<_> = trusted
             .into_iter()
             .map(|(peer, hash)| {
@@ -3396,9 +3404,6 @@ impl MeshRuntime {
                 (peer, hash, has_path)
             })
             .collect();
-        if candidates.is_empty() {
-            return FarewellOutcome::default();
-        }
         let audience = candidates.len();
         let legs = farewell_audience(candidates);
         let message = match farewell_message() {
@@ -3413,8 +3418,8 @@ impl MeshRuntime {
         };
         // The link gets half the budget, so a failed one leaves time to post to the
         // propagation node. The post's per-phase caps are upper bounds only, cut down
-        // because the default reject window alone is as long as the whole budget; the
-        // outer `tokio::time::timeout(FAREWELL_BUDGET, ..)` is what enforces the budget.
+        // because the default reject window alone is as long as the whole budget;
+        // `deadline` is what enforces the budget.
         let options = PeerSendOptions {
             request: RequestOptions {
                 request_timeout: FAREWELL_BUDGET / 2,
@@ -3474,7 +3479,7 @@ impl MeshRuntime {
                 }
             }
         });
-        let finished = tokio::time::timeout(FAREWELL_BUDGET, fan_out).await.is_ok();
+        let finished = tokio::time::timeout_at(deadline, fan_out).await.is_ok();
         let (delivered, held) = (
             delivered.load(Ordering::Relaxed),
             held.load(Ordering::Relaxed),

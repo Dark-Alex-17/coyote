@@ -410,9 +410,29 @@ impl Routes<'_> {
     /// Which of `wanted` hold a path: rnsd's answer from one read of its path table, or
     /// this node's own paths when rnsd is unknown or could not be read.
     pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
-        if let Some(held) = self.rnsd_holds(wanted).await {
-            return held;
+        if wanted.is_empty() {
+            return HashSet::new();
         }
+        match self.rnsd_holds(wanted).await {
+            Some(held) => held,
+            None => self.own_paths(wanted).await,
+        }
+    }
+
+    /// `routed` with rnsd's read cut off at `deadline`: a read still unanswered then
+    /// falls back to this node's own paths, as an unreadable one does.
+    pub(crate) async fn routed_by(
+        &self,
+        wanted: &[AddressHash],
+        deadline: tokio::time::Instant,
+    ) -> HashSet<AddressHash> {
+        match tokio::time::timeout_at(deadline, self.rnsd_holds(wanted)).await {
+            Ok(Some(held)) => held,
+            Ok(None) | Err(_) => self.own_paths(wanted).await,
+        }
+    }
+
+    async fn own_paths(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
         let mut own = HashSet::new();
         for hash in wanted {
             if self.transport.has_path(hash).await {
