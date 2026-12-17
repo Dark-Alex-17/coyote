@@ -188,7 +188,6 @@ mod vault_popup {
     use super::common::tui_harness::*;
 
     const ALT_O: &[u8] = b"\x1bo";
-    const DOWN: &[u8] = b"\x1b[B";
     const UP: &[u8] = b"\x1b[A";
     const TAB: &[u8] = b"\t";
     const CTRL_S: &[u8] = b"\x13";
