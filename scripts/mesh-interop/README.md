@@ -4,18 +4,16 @@ The interop half of the mesh conformance suite (`src/mesh/conformance/interop.rs
 test spawns the pinned Python Reticulum/LXMF reference as a subprocess, joins this crate's
 node to it as a TCP client (the production `rnsd` relay topology) and proves the two agree
 on the wire: announce filing, request replies, message delivery and store-and-forward
-through a real LXMF propagation node. Nine cases spawn the pinned `rnsd` itself instead.
-Seven attach this crate's nodes to it as `local` shared-instance clients: a knock lands
+through a real LXMF propagation node. Six cases spawn the pinned `rnsd` itself instead.
+Four attach this crate's nodes to it as `local` shared-instance clients: a knock lands
 through it and both rows follow it down when it is killed and back when it is restarted;
 two sessions of one user started together are both heard by a third user at once; a
 link to the first of two sessions of one user still reaches it after the second attached;
-a listing (`mesh__peers`, with and without status cards, and `.mesh people list`) gets
-back a lost path rnsd still holds without moving the peer's last sighting; a second
-listing inside the refresh gap does not ask rnsd again; a node started again gets back
-the paths rnsd holds without any listing; and a node with a second interface that
-bypasses rnsd never asks it. The eighth runs it as a transport relay with a TCP server
+and a listing (`mesh__peers`, with and without status cards, and `.mesh people list`)
+reads a peer reachable while rnsd still holds its path after this node lost it, without
+moving the peer's last sighting. The fifth runs it as a transport relay with a TCP server
 interface that two sessions of one user and a third user dial with a `private` entry,
-and a link to either session reaches that session. The ninth runs it with an
+and a link to either session reaches that session. The sixth runs it with an
 AutoInterface on a discovery group of its own: a node attached to it reads 0 LAN hosts
 over rnsd's RPC listener, and a wrong `rpc_key` leaves the count unknown, told once at
 debug, rather than warning. The vectors half, which needs nothing but Rust, lives next to
