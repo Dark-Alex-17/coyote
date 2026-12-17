@@ -2623,7 +2623,7 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
 /// A `local` client of rnsd that lost its own path to a peer rnsd still holds one to lists
 /// the peer reachable from rnsd's path table, with its last sighting where it was:
 /// `mesh__peers`, then `mesh__peers` with a status card, then `.mesh people list` without
-/// `no route`, each after its own path was lost again.
+/// `no route`. A listing does not ask for a path, so the one loss lasts all three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial] // the REPL capture `.mesh people list` prints into is process-wide
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
@@ -2660,15 +2660,14 @@ async fn a_listing_reads_a_lost_path_reachable_while_rnsd_still_holds_it() {
     assert!(a.runtime.path_known(&b_hash).await);
     let peers = a.runtime.peers();
     await_settled_sighting(&a, &b_hash).await;
+    let heard = peers.get(&b_hash).unwrap().last_seen;
+    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
 
     for listing in [
         Listing::PeersTool,
         Listing::PeersToolWithStatus,
         Listing::PeopleList,
     ] {
-        let heard = peers.get(&b_hash).unwrap().last_seen;
-        assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-
         match listing {
             Listing::PeopleList => {
                 let out = crate::repl::mesh::capture::run_line(&app, "people list").await;
