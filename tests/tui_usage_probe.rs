@@ -1,6 +1,6 @@
 //! Real-process checks of commands typed during a turn, the welcome
 //! screen and the footer, the elapsed time a long turn shows, the mouse
-//! reports, undo and rename in a session, and the Alt+O pop-up leader.
+//! reports, undo and rename in a session, the Alt+O pop-up leader and pop-ups.
 //! Every module drives the binary
 //! through the shared pty harness in `common`, so the file is unix-only.
 #![cfg(unix)]
@@ -4893,5 +4893,336 @@ mod chart_hint_never_stored {
                 "the resumed request lacks {text:?}:\n{last}"
             );
         }
+    }
+}
+
+mod skills_popup {
+    //! The Skills pop-up as a first-time user meets it from a bare
+    //! `.skill`: installed skills with workspace ones first, each with its
+    //! description and what loading it grants; Enter or Space loads and
+    //! unloads with the pop-up staying open, which `.skill loaded` confirms
+    //! from outside the pop-up; a skill the context does not allow shows
+    //! why; and while a reply runs, loading waits for it.
+    use std::fs;
+    use std::path::Path;
+
+    use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const TITLE: &str = "\u{250c}Skills";
+    const EMPTY_COMPOSER: &str = "Typeapromptora.command";
+    const ALT_O: &[u8] = b"\x1bo";
+
+    /// Installs `name` under `root/skills/<name>/SKILL.md`.
+    fn install(root: &Path, name: &str, description: &str, tools: &str) {
+        let at = root.join("skills").join(name);
+        fs::create_dir_all(&at).unwrap();
+        let tools = if tools.is_empty() {
+            String::new()
+        } else {
+            format!("enabled_tools: {tools}\n")
+        };
+        fs::write(
+            at.join("SKILL.md"),
+            format!("---\ndescription: {description}\n{tools}---\nBody of {name}.\n"),
+        )
+        .unwrap();
+    }
+
+    fn boot_in(dir: &Path) -> Pty {
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_with_bare_skill(pty: &mut Pty, expect: &str) -> String {
+        pty.send(b".skill").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let expect = squeezed(expect);
+        frame(pty, 36, 120, |f| f.contains(TITLE) && f.contains(&expect))
+    }
+
+    fn close(pty: &mut Pty) {
+        key(pty, ESC);
+        let back = frame(pty, 36, 120, |f| !f.contains(TITLE));
+        assert!(
+            !back.contains(TITLE),
+            "Esc did not close the pop-up:\n{back}"
+        );
+    }
+
+    /// Runs `.skill loaded` and returns what it printed.
+    fn loaded(pty: &mut Pty, expect: &str) -> String {
+        let from = pty.raw().len();
+        pty.send(b".skill loaded\r").unwrap();
+        wait_for_squeezed_after(pty, expect, from, "`.skill loaded`")
+    }
+
+    /// Bare `.skill` opens the pop-up (it does not scaffold a skill):
+    /// the workspace skill sorts before the global one even though its
+    /// name sorts after, each row says where it comes from, the highlighted
+    /// skill's description and granted tools are in the detail pane, and
+    /// the hint row is whole at 120 and at 80 columns.
+    #[test]
+    fn bare_skill_lists_workspace_first_with_description_and_grants() {
+        let dir = fresh_config_dir("probe-skills-list");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        install(&dir, "aa-glob-q4", "Global probe skill q4", "fs_read");
+        install(
+            &dir.join(".coyote"),
+            "zz-work-q4",
+            "Workspace probe skill q4",
+            "fs_ls",
+        );
+        let mut pty = boot_in(&dir);
+        // After boot: startup installs the built-in skills.
+        let files_before = walk(&dir);
+        let open = open_with_bare_skill(&mut pty, "aa-glob-q4");
+        assert!(
+            open.contains("zz-work-q4") && open.contains("aa-glob-q4"),
+            "bare .skill did not list both skills:\n{open}"
+        );
+        let ws = open.find("zz-work-q4workspace").expect(&open);
+        let gl = open.find("aa-glob-q4global").expect(&open);
+        assert!(ws < gl, "the workspace skill is not listed first:\n{open}");
+        assert!(
+            open.contains("Workspaceprobeskillq4") && open.contains("fs_ls"),
+            "the first row's description and grants are not shown:\n{open}"
+        );
+        key(&mut pty, DOWN);
+        let second = frame(&mut pty, 36, 120, |f| f.contains("fs_read"));
+        assert!(
+            second.contains("Globalprobeskillq4") && second.contains("fs_read"),
+            "the global skill's description and grants are not shown:\n{second}"
+        );
+        let hint = squeezed("Enter load/unload  ? keys  Esc close");
+        assert!(second.contains(&hint), "hint row cut at 120:\n{second}");
+        // Folded at 80 columns, Enter opens the detail and Space toggles.
+        let hint = squeezed("Space load/unload  ? keys  Esc close");
+        let narrow = frame(&mut pty, 24, 80, |f| f.contains(TITLE));
+        assert!(narrow.contains(&hint), "hint row cut at 80:\n{narrow}");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        close(&mut pty);
+        assert!(
+            new_files_named(&dir, &files_before, "SKILL.md").is_empty(),
+            "bare .skill scaffolded a skill file"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Enter loads the highlighted skill and the pop-up stays open showing
+    /// it loaded; `.skill loaded` lists it; Enter in a reopened pop-up
+    /// unloads it and `.skill loaded` then lists none.
+    #[test]
+    fn enter_loads_then_unloads_round_trip() {
+        let dir = fresh_config_dir("probe-skills-roundtrip");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        install(&dir.join(".coyote"), "rt-skill-q4", "Round trip q4", "");
+        let mut pty = boot_in(&dir);
+        let _ = open_with_bare_skill(&mut pty, "rt-skill-q4");
+        key(&mut pty, b"\r");
+        let on = frame(&mut pty, 36, 120, |f| f.contains("1loaded"));
+        assert!(
+            on.contains(TITLE) && on.contains("1loaded"),
+            "Enter did not load the skill with the pop-up open:\n{on}"
+        );
+        close(&mut pty);
+        let listed = loaded(&mut pty, "Loaded skills: \u{2022} rt-skill-q4");
+        assert!(
+            squeezed(&listed).contains("Loadedskills:\u{2022}rt-skill-q4"),
+            "`.skill loaded` does not list the loaded skill:\n{listed}"
+        );
+        let _ = open_with_bare_skill(&mut pty, "rt-skill-q4");
+        key(&mut pty, b"\r");
+        let off = frame(&mut pty, 36, 120, |f| f.contains("0loaded"));
+        assert!(
+            off.contains(TITLE) && off.contains("0loaded"),
+            "Enter did not unload the skill with the pop-up open:\n{off}"
+        );
+        close(&mut pty);
+        let _ = loaded(&mut pty, "No skills loaded.");
+        quit_and_check(&mut pty);
+    }
+
+    /// Space loads the highlighted skill like Enter.
+    #[test]
+    fn space_loads_the_skill() {
+        let dir = fresh_config_dir("probe-skills-space");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        install(&dir.join(".coyote"), "sp-skill-q4", "Space q4", "");
+        let mut pty = boot_in(&dir);
+        let _ = open_with_bare_skill(&mut pty, "sp-skill-q4");
+        key(&mut pty, b" ");
+        let on = frame(&mut pty, 36, 120, |f| f.contains("1loaded"));
+        assert!(
+            on.contains("1loaded"),
+            "Space did not load the skill:\n{on}"
+        );
+        close(&mut pty);
+        let listed = loaded(&mut pty, "Loaded skills: \u{2022} sp-skill-q4");
+        assert!(squeezed(&listed).contains("Loadedskills:"), "{listed}");
+        quit_and_check(&mut pty);
+    }
+
+    /// A skill outside `enabled_skills` is shown with the reason it cannot
+    /// load, on its row and on the Enter action, and Enter on it loads
+    /// nothing.
+    #[test]
+    fn a_skill_the_context_does_not_allow_shows_why_and_does_not_load() {
+        let dir = fresh_config_dir("probe-skills-disallowed");
+        let _guard = TempDirGuard(dir.clone());
+        write_config(&dir, "save_session: false\nenabled_skills: ok-skill-q4\n");
+        install(&dir.join(".coyote"), "no-skill-q4", "Blocked q4", "");
+        install(&dir.join(".coyote"), "ok-skill-q4", "Allowed q4", "");
+        let mut pty = boot_in(&dir);
+        let open = open_with_bare_skill(&mut pty, "ok-skill-q4");
+        let row = open
+            .split('│')
+            .find(|cell| cell.contains("no-skill-q4workspace"))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            row.contains("notenabled") && !row.contains("Blockedq4"),
+            "the disallowed row does not give its reason:\n{open}"
+        );
+        let mut on_row = open.clone();
+        for _ in 0..3 {
+            if on_row.contains("▸⊘no-skill-q4") {
+                break;
+            }
+            key(&mut pty, DOWN);
+            on_row = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        }
+        assert!(
+            on_row.contains("▸⊘no-skill-q4"),
+            "never highlighted it:\n{on_row}"
+        );
+        assert!(
+            on_row.contains("load:notenabled"),
+            "the Enter action does not carry the reason:\n{on_row}"
+        );
+        key(&mut pty, b"\r");
+        let after = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        assert!(
+            after.contains("0loaded"),
+            "Enter loaded a disallowed skill:\n{after}"
+        );
+        close(&mut pty);
+        let _ = loaded(&mut pty, "No skills loaded.");
+        quit_and_check(&mut pty);
+    }
+
+    /// While a reply runs, the pop-up (opened with Alt+O k) shows the load
+    /// action waiting for the reply and Enter loads nothing; once the
+    /// reply ends the same pop-up loads the skill.
+    #[test]
+    fn loading_waits_for_a_running_reply() {
+        let dir = fresh_config_dir("probe-skills-turn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+            Chunk::Text("held part sk4 ".to_string()),
+            Chunk::WaitFor(release.clone()),
+            Chunk::Text("reply done sk4".to_string()),
+        ])]);
+        write_fake_llm_config(&dir, &fake);
+        install(&dir.join(".coyote"), "tn-skill-q4", "Turn q4", "");
+        let mut pty = boot_in(&dir);
+        let sent = pty.raw().len();
+        pty.send(b"hello sk4\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "held part sk4", sent, "the held stream");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"k");
+        let open = frame(&mut pty, 36, 120, |f| {
+            f.contains(TITLE) && f.contains("tn-skill-q4")
+        });
+        assert!(
+            open.contains(TITLE),
+            "Alt+O k did not open the pop-up:\n{open}"
+        );
+        assert!(
+            open.contains("Waitforthereplytofinish"),
+            "the load action does not wait for the reply:\n{open}"
+        );
+        key(&mut pty, b"\r");
+        let still = frame(&mut pty, 36, 120, |f| f.contains(TITLE));
+        assert!(
+            still.contains("0loaded"),
+            "Enter loaded mid-reply:\n{still}"
+        );
+        fs::write(&release, b"").unwrap();
+        // The open pop-up covers the transcript, so the reply's end shows
+        // only as the pop-up lifting its block.
+        let mut idle = String::new();
+        for _ in 0..20 {
+            idle = frame(&mut pty, 36, 120, |f| {
+                f.contains(TITLE) && !f.contains("Waitforthereplytofinish")
+            });
+            if !idle.contains("Waitforthereplytofinish") {
+                break;
+            }
+        }
+        assert!(
+            idle.contains(TITLE) && !idle.contains("Waitforthereplytofinish"),
+            "the open pop-up still blocks loading after the reply:\n{idle}"
+        );
+        key(&mut pty, b"\r");
+        let on = frame(&mut pty, 36, 120, |f| f.contains("1loaded"));
+        assert!(
+            on.contains("1loaded"),
+            "Enter did not load after the reply:\n{on}"
+        );
+        close(&mut pty);
+        let listed = loaded(&mut pty, "Loaded skills: \u{2022} tn-skill-q4");
+        assert!(squeezed(&listed).contains("Loadedskills:"), "{listed}");
+        quit_and_check(&mut pty);
+    }
+
+    /// `?` lists the pop-up's keys in a Skills section: Enter and Space,
+    /// and no edit, new or delete key, since the pop-up binds none.
+    #[test]
+    fn question_mark_lists_enter_and_space() {
+        let dir = fresh_config_dir("probe-skills-keys");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        install(&dir.join(".coyote"), "ky-skill-q4", "Keys q4", "");
+        let mut pty = boot_in(&dir);
+        let _ = open_with_bare_skill(&mut pty, "ky-skill-q4");
+        key(&mut pty, b"?");
+        let mut pages = frame(&mut pty, 36, 120, |f| f.contains("Keys"));
+        for _ in 0..30 {
+            key(&mut pty, b"\x1b[6~");
+            pages.push_str(&frame(&mut pty, 36, 120, |f| f.contains("Keys")));
+        }
+        let at = pages
+            .find("Skillspop-up")
+            .unwrap_or_else(|| panic!("the key help has no Skills pop-up section:\n{pages}"));
+        let help: String = pages[at..].chars().take(400).collect();
+        assert!(
+            help.contains("Space") && help.contains("Enter"),
+            "`?` does not list Enter and Space:\n{help}"
+        );
+        let section = help.split("Vaultpop-up").next().unwrap_or_default();
+        assert!(
+            !section.contains("Edittheskill") && !section.contains("Deletetheskill"),
+            "`?` lists keys the pop-up does not bind:\n{help}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
+        assert!(back.contains(EMPTY_COMPOSER), "{back}");
+        quit_and_check(&mut pty);
     }
 }
