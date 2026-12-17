@@ -57,10 +57,10 @@ use crate::mesh::knock::{
 };
 use crate::mesh::message::{
     Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
-    INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PATH_REFRESH_WAIT,
-    PEER_LINE_MAX_CHARS, PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError,
-    answered_not_as_coyote, held_sentence, left_mesh_hint_when, own_session_refusal,
-    unanswered_path_request, unreachable_cause, unreachable_head,
+    INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS,
+    PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError, answered_not_as_coyote,
+    held_sentence, left_mesh_hint_when, own_session_refusal, unanswered_path_request,
+    unreachable_cause, unreachable_head,
 };
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
@@ -4748,17 +4748,15 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 /// `PATH_REQUEST_TIMEOUT` holds, followed by the tail its surface appends. The Deployment
 /// and Platform pages tell the restart story as a path request, the Configuration page's
 /// Timers section names the wait and the sweep that skips it, and the three REPL verbs'
-/// pages quote the route line. The listing refresh is told with the numbers the code
-/// holds (`PATH_REFRESH_WAIT`, `PATH_REFRESH_MAX`, `PATH_REFRESH_GAP`) by the `mesh__peers`
-/// declaration (checked on every run), the people list entry, the Timers section and
-/// Mesh.md's `mesh__peers` row, that row and the Relay gotchas tell the background
-/// warm-up, and no mesh page still says a listing only reads the paths held.
+/// pages quote the route line. The `mesh__peers` declaration (checked on every run), the
+/// people list entry, the Timers section, the Relay gotchas and Mesh.md's `mesh__peers`
+/// row say a listing reads rnsd's path table once and asks nothing of the network, with
+/// this session's own paths when rnsd cannot be read; the gotchas say bulletins and card
+/// fetches reach a peer rnsd holds a path to; and no mesh page still says a listing only
+/// reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
-    let refresh_wait = PATH_REFRESH_WAIT.as_secs();
-    let refresh_max = source_reads::const_u64("src/mesh/message.rs", "PATH_REFRESH_MAX");
-    let refresh_gap = source_reads::const_secs("src/mesh/routes.rs", "PATH_REFRESH_GAP");
     let cause = unreachable_cause();
     assert!(
         cause.starts_with("could not be reached: you asked the network for a route to it"),
@@ -4830,27 +4828,31 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         unknown(false),
         format!("asks the network for a path and waits up to {timeout} s for the answer"),
         "a request to one peer (`.mesh people status`, `.mesh messaging send`, a `mesh__ask`) from a restarted node reaches a peer it already knew at once, without waiting for a heartbeat".to_string(),
-        "A bulletin (`.mesh messaging broadcast`) still goes only to peers the transport already has a route to".to_string(),
+        "A bulletin (`.mesh messaging broadcast`) and a background status card fetch go to the peers this host's rnsd holds a path to".to_string(),
+        "after a restart they reach those peers without waiting for their next heartbeat: the link asks rnsd for the path".to_string(),
         "The answer to a path request is not a sighting: `last seen` does not move, and `mesh.peer.discovered` does not fire".to_string(),
-        format!("ask this host's rnsd only for the paths it already holds, waiting up to {refresh_wait} s in total"),
+        "read the table and read the path table of this host's rnsd once".to_string(),
         format!("reports a peer rnsd holds no path to unreachable at once rather than waiting {timeout} s for each"),
-        "it asks rnsd at join, and again when an rnsd interface comes back up, for the paths rnsd already holds to the peers in the table, in the background".to_string(),
+        "when rnsd cannot be read, only the peers this session holds a path to itself are reached".to_string(),
     ];
     let verbs = [format!("{named_head} {FETCH_UNREACHABLE_TAIL}"), route_line];
     let timers = [
         format!(
             "waits up to {timeout} s for the network to answer a path request; that wait is fixed, and the status sweep skips it"
         ),
-        format!(
-            "asks this host's rnsd only for the paths it already holds, up to {refresh_max} per listing, waiting up to {refresh_wait} s in total for all of them, and asks the same path again at most once every {refresh_gap} s"
-        ),
+        "reads the path table of this host's rnsd once and waits on nothing".to_string(),
+        "when rnsd cannot be read, the paths this session holds itself are used".to_string(),
     ];
-    let listing = [format!(
-        "The listing never asks the network beyond this host's rnsd: when your session reaches it only through that rnsd, the listing first asks rnsd for the paths rnsd already holds and your session lost, up to {refresh_max} per listing and waiting up to {refresh_wait} s in all, and asks for the same path at most once every {refresh_gap} s"
-    )];
-    let peers_row = [format!(
-        "a path this host's rnsd already holds is asked for before the rows are read, up to {refresh_wait} s in all, and the session also asks rnsd for those paths in the background when it joins and when an rnsd interface comes back up, so a restarted session reaches the peers it already knew without a listing"
-    )];
+    let listing = [
+        "The listing reads the path table of this host's rnsd once and asks nothing of the network"
+            .to_string(),
+        "a row has a route when rnsd holds a path to that session".to_string(),
+        "when rnsd cannot be read, the paths this session holds itself are used".to_string(),
+    ];
+    let peers_row = [
+        "a row is reachable when this host's rnsd holds a path to it, from one read of rnsd's path table per listing".to_string(),
+        "when rnsd cannot be read, when this session holds one itself; nothing is asked of the network".to_string(),
+    ];
     let peers_keys = ["`session_gone: true`", "`reachable`", "`left_secs_ago`"].map(String::from);
     let peers = mesh_declaration("peers").description;
     for key in &peers_keys {
@@ -4859,11 +4861,9 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "the mesh__peers description does not name {key}"
         );
     }
-    let declared = format!(
-        "a path the local rnsd already holds is asked for first, up to {refresh_wait} s in all"
-    );
+    let declared = "whether a path is known is read from the local rnsd's path table once per listing, or from this session's own paths when rnsd cannot be read";
     assert!(
-        flat(&peers).contains(&declared),
+        flat(&peers).contains(declared),
         "the mesh__peers description does not say {declared:?}"
     );
     let quotes: [(&str, Option<&str>, &[String]); 10] = [

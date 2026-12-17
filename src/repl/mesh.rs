@@ -59,8 +59,8 @@ use crate::mesh::{
     PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord, ReadEffort,
     Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
     canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short,
-    span_text,
+    human_size, listed_destination, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc,
+    session_tail, short, span_text,
 };
 use crate::prompt::Prompter;
 use crate::render::{QuotingError, error_notice};
@@ -1082,13 +1082,14 @@ async fn peers(ctx: &RequestContext) -> Result<()> {
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
     let sessions = runtime.registered_sessions();
     let namer = runtime.namer();
-    runtime.refresh_listed_paths(&records, &sessions).await;
+    let hashes: Vec<_> = records.iter().filter_map(listed_destination).collect();
+    let routed = runtime.routed(&hashes).await;
     let now = SystemTime::now();
     let trust = runtime.trust();
-    let mut facts = Vec::with_capacity(records.len());
-    for peer in &records {
-        facts.push(PeerFacts::of(&runtime, peer, &sessions, &trust).await);
-    }
+    let facts: Vec<PeerFacts> = records
+        .iter()
+        .map(|peer| PeerFacts::of(&runtime, peer, &sessions, &trust, &routed))
+        .collect();
     let heard: Vec<String> = records
         .iter()
         .map(|peer| peer.destination_hash.clone())
@@ -25840,46 +25841,6 @@ mod tests {
             mod peers_listing_tests {
                 use super::*;
 
-                /// `.mesh people list` asks rnsd for the path it holds to a filed peer this
-                /// node has lost before it builds the rows, so the row has a route.
-                #[test]
-                #[serial]
-                fn the_people_list_restores_a_path_rnsd_holds_before_building_rows() {
-                    use crate::mesh::message::held_path_fake::FakeSource;
-                    use crate::mesh::test_support::derived_sighting;
-                    use rns_transport::hash::AddressHash;
-
-                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-held-path");
-                    let _capture = capture::install();
-                    run_async(async {
-                        let started = started_runtime("repl-mesh-peers-held-path").await;
-                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                        let sighting = derived_sighting("repl-mesh-peers-held-path-peer", None);
-                        let destination = sighting.destination_hash.clone();
-                        let hash = AddressHash::new_from_hex_string(&destination).unwrap();
-                        started.runtime.peers().observe(sighting, SystemTime::now());
-                        let source = Arc::new(FakeSource {
-                            held: std::collections::HashSet::from([hash]),
-                            answer_after: Some(0),
-                            ..FakeSource::default()
-                        });
-                        started.runtime.set_held_path_source(source.clone());
-
-                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
-
-                        let row = out
-                            .lines()
-                            .find(|line| line.contains(short(&destination)))
-                            .unwrap_or_else(|| panic!("no row for {destination} in {out}"));
-                        assert!(!row.contains("no route"), "{row}");
-                        assert_eq!(*source.requested.lock(), [hash]);
-
-                        assert!(ctx.app.mesh.stop().await.unwrap());
-                        started.relay_handle.abort();
-                    });
-                }
-
                 /// A node that heard nobody, holds no peer on disk and sits on no relay
                 /// Two configured propagation nodes are filed beside a nearer stranger's and
                 /// none of them answers: a typed sync asks each configured node once, prints
@@ -26090,43 +26051,35 @@ mod tests {
                 }
 
                 /// A peer that said it was leaving reads `left <age>`, not `no route`,
-                /// whether a path to it is still held or it has none and its last link
+                /// whether rnsd still holds a path to it or holds none and its last link
                 /// failed.
                 #[test]
                 #[serial]
                 fn a_peer_that_said_it_left_reads_left_with_or_without_a_route() {
-                    use crate::mesh::message::held_path_fake::FakeSource;
-                    use crate::mesh::test_support::FarewellTime;
-                    use rns_transport::hash::AddressHash;
+                    use crate::mesh::test_support::{FarewellTime, RnsdHeldListing};
 
                     let _guard = TestConfigDirGuard::new("repl-mesh-peers-left");
                     let _capture = capture::install();
                     run_async(async {
-                        let started = started_runtime("repl-mesh-peers-left").await;
+                        let listing = RnsdHeldListing::start("repl-mesh-peers-left").await;
                         let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
-                        let runtime = started.runtime.clone();
+                        let runtime = listing.node.runtime.clone();
+                        ctx.app.mesh.install(runtime.clone()).unwrap();
                         let now = SystemTime::now();
-                        let (routed, _) = heard_peer(&runtime, "Tia", now);
-                        let (failed, _) = heard_peer(&runtime, "Uma", now);
-                        for destination in [&routed, &failed] {
+                        let (routed, failed) = (&listing.held, &listing.unheld);
+                        for destination in [routed, failed] {
                             runtime.peers().mark_left(
                                 destination,
                                 FarewellTime::Stamped(now + Duration::from_millis(1)),
                             );
                         }
-                        runtime.peers().mark_link_failed(&failed);
-                        let routed_hash = AddressHash::new_from_hex_string(&routed).unwrap();
-                        runtime.set_held_path_source(Arc::new(FakeSource {
-                            local: Mutex::new(std::collections::HashSet::from([routed_hash])),
-                            ..FakeSource::default()
-                        }));
-                        assert!(runtime.path_known(&routed).await);
-                        assert!(!runtime.path_known(&failed).await);
+                        runtime.peers().mark_link_failed(failed);
+                        assert!(runtime.path_known(routed).await);
+                        assert!(!runtime.path_known(failed).await);
 
                         let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
                         let rows = table_rows(&out);
-                        for destination in [&routed, &failed] {
+                        for destination in [routed, failed] {
                             let state = &rows
                                 .iter()
                                 .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
@@ -26139,7 +26092,6 @@ mod tests {
                         }
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
-                        started.relay_handle.abort();
                     });
                 }
 

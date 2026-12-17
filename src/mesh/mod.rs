@@ -89,7 +89,7 @@ pub(crate) use node::{
     RETURN_LINE_ONE_TAIL, UPSTREAM_ANNOUNCED_TAIL, UPSTREAM_FAILED_TAIL, UPSTREAM_NETWORK_CHANGED,
     UPSTREAM_PAST_CAP_LEAD, UPSTREAM_PAST_CAP_TAIL, UPSTREAM_RECONNECTED_TAIL,
 };
-pub(crate) use peer_facts::PeerFacts;
+pub(crate) use peer_facts::{PeerFacts, listed_destination};
 pub(crate) use peers::{PEER_STALE_AFTER, PEER_TTL, PeerRecord};
 pub(crate) use propagation_fetch::{
     FetchReport, LoggingInboundSink, MAX_WANTS_PER_FETCH, SyncError,

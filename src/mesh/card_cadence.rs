@@ -975,7 +975,7 @@ impl MeshRuntime {
             self.card_cadence().sent_nothing(destination, trigger);
             return;
         }
-        let Some(desc) = self.resolve_destination_cached(destination).await else {
+        let Some(desc) = self.resolve_destination_kept(destination).await else {
             debug!("Mesh background status card for {dest8} ({trigger:?}) skipped: no route");
             self.card_cadence().sent_nothing(destination, trigger);
             return;

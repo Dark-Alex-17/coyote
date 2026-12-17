@@ -49,9 +49,6 @@ const MAX_HOPS_COUNTED: u8 = 16;
 /// a peer that is down drops the shared path at most once a cycle. A large configured
 /// link timeout can make one cycle outlast it; drops stay bounded to one per window.
 const DROP_ASK_COOLDOWN: Duration = Duration::from_secs(60);
-/// The least time between two read-time requests for one destination's path, the same
-/// gap rns-transport keeps between path requests for a destination.
-pub(crate) const PATH_REFRESH_GAP: Duration = Duration::from_secs(20);
 /// How far before a call's start a path may read as learned and still count as learned
 /// during it. rnsd runs on this host, so its timestamps share the clock; this only covers
 /// the rounding of rnsd's float timestamp.
@@ -254,13 +251,6 @@ pub(crate) fn paths_over(rows: &[(String, String)], affected: &Affected) -> Vec<
         .collect()
 }
 
-/// One destination's last listing or warm-up ask of rnsd.
-struct PathRefresh {
-    at: std::time::Instant,
-    /// The pass that asked is still waiting for the path to arrive.
-    in_flight: bool,
-}
-
 /// This node's memory of the paths a transition made suspect, of its own interfaces'
 /// missed events, and of the drops and asks it made.
 #[derive(Default)]
@@ -272,10 +262,6 @@ pub(crate) struct RouteBook {
     /// so a background caller does so at most once per `DROP_ASK_COOLDOWN`; cleared once
     /// a link to it comes up.
     drop_asked: Mutex<HashMap<String, std::time::Instant>>,
-    /// When each destination's path was last asked of rnsd for a listing or warm-up, so
-    /// repeated listings ask at most once per `PATH_REFRESH_GAP`, and whether that pass
-    /// still waits on it, so a listing meanwhile waits on the same path too.
-    refreshed: Mutex<HashMap<String, PathRefresh>>,
     /// Set when interface events were missed: an in-process interface with no event since
     /// cannot be told, so a path over it reads `Unknown`.
     lagged: Mutex<Option<HashSet<AddressHash>>>,
@@ -362,50 +348,6 @@ impl RouteBook {
             }
         }
     }
-
-    /// Claims the next read-time path request for `destination` at `now`: `false` while
-    /// one ran within `PATH_REFRESH_GAP`. The claim is in flight until settled or
-    /// released.
-    pub(crate) fn claim_refresh(&self, destination: &str, now: std::time::Instant) -> bool {
-        let mut refreshed = self.refreshed.lock();
-        if refreshed
-            .get(destination)
-            .is_some_and(|refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP)
-        {
-            return false;
-        }
-        refreshed.retain(|_, refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP);
-        refreshed.insert(
-            destination.to_string(),
-            PathRefresh {
-                at: now,
-                in_flight: true,
-            },
-        );
-        true
-    }
-
-    /// Whether a pass holding the claim for `destination` may still ask for its path or
-    /// wait for it to arrive.
-    pub(crate) fn refresh_in_flight(&self, destination: &str) -> bool {
-        self.refreshed
-            .lock()
-            .get(destination)
-            .is_some_and(|refresh| refresh.in_flight)
-    }
-
-    /// Ends the wait on `destination`'s path but keeps the claim for the rest of the gap.
-    pub(crate) fn settle_refresh(&self, destination: &str) {
-        if let Some(refresh) = self.refreshed.lock().get_mut(destination) {
-            refresh.in_flight = false;
-        }
-    }
-
-    /// Gives back a claim whose request was never sent or whose read went unanswered, so
-    /// the next listing asks again inside the gap.
-    pub(crate) fn release_refresh(&self, destination: &str) {
-        self.refreshed.lock().remove(destination);
-    }
 }
 
 /// What this node's routes are read from and dropped in: its transport, the local rnsd
@@ -463,6 +405,21 @@ impl Routes<'_> {
                 .map(|row| row.hash)
                 .collect(),
         )
+    }
+
+    /// Which of `wanted` hold a path: rnsd's answer from one read of its path table, or
+    /// this node's own paths when rnsd is unknown or could not be read.
+    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
+        if let Some(held) = self.rnsd_holds(wanted).await {
+            return held;
+        }
+        let mut own = HashSet::new();
+        for hash in wanted {
+            if self.transport.has_path(hash).await {
+                own.insert(*hash);
+            }
+        }
+        own
     }
 
     async fn rnsd_row(&self, destination: &AddressHash) -> RnsdRow {
@@ -977,22 +934,6 @@ mod rnsd_tests {
 
         routes.rnsd = None;
         assert_eq!(routes.rnsd_holds(&[live]).await, None);
-    }
-
-    #[test]
-    fn a_path_refresh_is_claimed_once_per_gap() {
-        let book = RouteBook::default();
-        let start = std::time::Instant::now();
-        assert!(book.claim_refresh("ab", start));
-        assert!(book.refresh_in_flight("ab"));
-        book.settle_refresh("ab");
-        assert!(!book.refresh_in_flight("ab"));
-        assert!(!book.claim_refresh("ab", start + PATH_REFRESH_GAP / 2));
-        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP / 2));
-        assert!(book.claim_refresh("ab", start + PATH_REFRESH_GAP));
-        book.release_refresh("cd");
-        assert!(!book.refresh_in_flight("cd"));
-        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP));
     }
 
     /// rnsd's row over an interface it reads offline is suspect, joined to the stats by

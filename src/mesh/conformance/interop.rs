@@ -13,7 +13,7 @@ use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
 use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
-use crate::mesh::message::{OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
+use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
     RecordingEnvoy, session_destination_name,
@@ -26,7 +26,6 @@ use crate::mesh::test_support::{
     rnsd_config, snapshot_fixture, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
-use crate::mesh::upstream::UPSTREAM_POLL;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
@@ -83,9 +82,6 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long a sighting must hold still to count as settled; longer than rnsd waits before
 /// it retransmits an announce it relayed.
 const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
-/// What a listing may take past `PATH_REFRESH_WAIT` on a loaded box: the tool's own row
-/// building and the last poll of a path. The unit tests pin the bound itself tightly.
-const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
 /// How long rnsd may take to exit on SIGTERM. Since RNS 1.6.2 an AutoInterface's detach
 /// shuts its UDP listeners down one network interface after another
 /// (RNS/Interfaces/AutoInterface.py:619-632), about a second each on a host with several.
@@ -2624,14 +2620,14 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
 }
 
-/// A `local` client of rnsd that lost its path to a peer rnsd still holds one to lists the
-/// peer reachable again, with its last sighting where it was: `mesh__peers`, then once the
-/// refresh gap has passed `mesh__peers` with a status card, then `.mesh people list`
-/// without `no route`, each after the path was lost again.
+/// A `local` client of rnsd that lost its own path to a peer rnsd still holds one to lists
+/// the peer reachable from rnsd's path table, with its last sighting where it was:
+/// `mesh__peers`, then `mesh__peers` with a status card, then `.mesh people list` without
+/// `no route`, each after its own path was lost again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial] // the REPL capture `.mesh people list` prints into is process-wide
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
+async fn a_listing_reads_a_lost_path_reachable_while_rnsd_still_holds_it() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Listing {
         PeersTool,
@@ -2665,20 +2661,13 @@ async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
     let peers = a.runtime.peers();
     await_settled_sighting(&a, &b_hash).await;
 
-    for (index, listing) in [
+    for listing in [
         Listing::PeersTool,
         Listing::PeersToolWithStatus,
         Listing::PeopleList,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            sleep(crate::mesh::routes::PATH_REFRESH_GAP).await;
-        }
+    ] {
         let heard = peers.get(&b_hash).unwrap().last_seen;
         assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-        assert!(!a.runtime.path_known(&b_hash).await);
 
         match listing {
             Listing::PeopleList => {
@@ -2699,129 +2688,12 @@ async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
                 }
             }
         }
-        assert!(
-            a.runtime.path_known(&b_hash).await,
-            "{listing:?}: the held path was not restored"
-        );
         assert_eq!(
             peers.get(&b_hash).unwrap().last_seen,
             heard,
             "{listing:?}: an answered path request is not a sighting"
         );
     }
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// A user's node started again keeps its peer table but holds no paths, and B, which
-/// announced before the restart, does not announce again until its heartbeat; the warm-up
-/// at join asks rnsd for the path it holds, so A has it back without any listing and
-/// without a new sighting of B.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-rnsd-warm-up").await else {
-        return;
-    };
-    let tmp = Arc::new(TempDir::new("interop-rnsd-warm-up-a"));
-    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp.clone()).await;
-    let b = Node::start_local(
-        "interop-rnsd-warm-up-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B's announce relayed by rnsd", || {
-        peers.get(&b_hash).is_some()
-    })
-    .await;
-    await_settled_sighting(&a, &b_hash).await;
-    let heard = peers.get(&b_hash).unwrap().last_seen;
-    a.stop().await;
-
-    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp).await;
-    let peers = a.runtime.peers();
-    assert!(
-        peers.get(&b_hash).is_some(),
-        "the peer table outlived the restart"
-    );
-    let budget = UPSTREAM_POLL * 2 + LINK_TIMEOUT;
-    let deadline = Instant::now() + budget;
-    while !a.runtime.path_known(&b_hash).await {
-        assert!(
-            Instant::now() < deadline,
-            "A did not get its path to B back within {budget:?}"
-        );
-        sleep(POLL).await;
-    }
-    assert_eq!(
-        peers.get(&b_hash).unwrap().last_seen,
-        heard,
-        "the path came back from a new announce, not from rnsd's path table"
-    );
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// The refresh gap is per destination: a listing that restored a path rnsd holds does it
-/// within the shared wait, and a second listing inside the gap after the path was lost
-/// again does not ask rnsd and reads the peer unreachable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-gap").await else {
-        return;
-    };
-    let app = Arc::new(AppState::test_default());
-    let a = Node::start_reading_rnsd(
-        Arc::clone(&app.mesh),
-        &rnsd,
-        Arc::new(TempDir::new("interop-held-paths-gap-a")),
-    )
-    .await;
-    let b = Node::start_local(
-        "interop-held-paths-gap-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
-    await_settled_sighting(&a, &b_hash).await;
-    assert!(a.runtime.path_known(&b_hash).await);
-
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-    let started = Instant::now();
-    let listed = peers_tool(&app, &json!({})).await;
-    let took = started.elapsed();
-    assert_eq!(
-        peer_row(&listed, &b_hash)["reachable"],
-        json!(true),
-        "first listing: {listed}"
-    );
-    assert!(
-        took < PATH_REFRESH_WAIT + REFRESH_SLACK,
-        "the refresh waits up to {PATH_REFRESH_WAIT:?} in all, took {took:?}"
-    );
-
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-    let listed = peers_tool(&app, &json!({})).await;
-    assert_eq!(
-        peer_row(&listed, &b_hash)["reachable"],
-        json!(false),
-        "inside PATH_REFRESH_GAP the same path is not asked again: {listed}"
-    );
 
     a.stop().await;
     b.stop().await;
