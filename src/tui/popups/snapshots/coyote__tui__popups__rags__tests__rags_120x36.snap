@@ -7,7 +7,7 @@ expression: screen
 " │     RAG             Docs Embedding model              │ project-docs                                      ● active │ "
 " │     + Start a temp…      .rag                         │ ~/.config/coyote/rags/project-docs.yaml                    │ "
 " │ ▸ ● project-docs      12 openai:text-embedding-3-sm…  │                                                            │ "
-" │     api-reference     48 openai:text-embedding-3-sm…  │ Documents (3)                                              │ "
+" │     api-reference     48 openai:text-embedding-3-sm…  │ Documents (12)                                             │ "
 " │     handbook           6 local:nomic-embed-text       │ docs/**/*.md                                               │ "
 " │                                                       │ README.md                                                  │ "
 " │                                                       │ https://example.com/guide                                  │ "

@@ -780,7 +780,7 @@ fn rag_detail(rag: &RagEntry) -> DetailPane {
     match &rag.settings {
         Ok(settings) => {
             let documents = settings.documents.iter().fold(
-                Section::new(format!("Documents ({})", settings.documents.len())),
+                Section::new(format!("Documents ({})", settings.files)),
                 |section, document| section.text(document.clone()),
             );
             let chunks = format!(
