@@ -1514,6 +1514,36 @@ mod tests {
         assert!(screen.contains("~/notes/**/*.md"), "{screen}");
     }
 
+    /// The answered mask is a fixed width, so it hides the length too.
+    #[test]
+    fn a_password_the_build_asks_is_masked_in_the_form() {
+        let mut state = building();
+        let (reply, answers) = mpsc::channel();
+        assert!(
+            state
+                .take_question(request(PromptAction::Password, "Enter the API key:"), reply)
+                .is_ok()
+        );
+        assert!(matches!(
+            new_rag(&state).form.value("Enter the API key:"),
+            Some(Value::Secret(_))
+        ));
+
+        type_text(&mut state, "pw-42");
+        let screen = draw(&state, 120, 36);
+        assert!(screen.contains("*****"), "{screen}");
+        assert!(!screen.contains("pw-42"), "{screen}");
+
+        state.on_key(PopupKey::Enter, &WIDE);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("pw-42".to_string()))
+        );
+        let screen = draw(&state, 120, 36);
+        assert!(screen.contains(MASK), "{screen}");
+        assert!(!screen.contains("pw-42"), "{screen}");
+    }
+
     #[test]
     fn esc_cancels_a_question_then_goes_back_to_the_list() {
         let mut state = building();
