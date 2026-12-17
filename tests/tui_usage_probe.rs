@@ -4473,6 +4473,379 @@ mod popup_leader {
     }
 }
 
+mod roles_and_skills_new_edit_delete {
+    //! The keys the Roles and Skills pop-ups gained, used cold: Roles `n`
+    //! takes a name and opens the new role in `$EDITOR` as `.role <name>`
+    //! does, `D` asks first ("Keep it" is the default) and then deletes
+    //! only the highlighted role, and is refused on a built-in role. Skills
+    //! `e` opens a global skill in `$EDITOR`, `n` creates one as
+    //! `.skill <name>` does, `D` asks first and deletes only that skill,
+    //! and `e`/`D` are refused on a workspace skill. A delete runs while a
+    //! reply is still streaming.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use super::common::fake_llm::{Chunk, FakeLlm, Reply};
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const ROLES: &str = "\u{250c}Roles";
+    const SKILLS: &str = "\u{250c}Skills";
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn roles(dir: &Path) -> PathBuf {
+        let roles = dir.join("roles");
+        fs::create_dir_all(&roles).unwrap();
+        fs::write(roles.join("probe-rev.md"), "You review diffs nd7.\n").unwrap();
+        fs::write(roles.join("probe-plain.md"), "You answer tersely nd7.\n").unwrap();
+        roles
+    }
+
+    fn install(root: &Path, name: &str) -> PathBuf {
+        let at = root.join("skills").join(name);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(
+            at.join("SKILL.md"),
+            format!("---\ndescription: Probe skill {name}\n---\nBody of {name}.\n"),
+        )
+        .unwrap();
+        at
+    }
+
+    fn boot(dir: &Path, editor: Option<&str>) -> Pty {
+        let env: Vec<(&str, &str)> = match editor {
+            Some(e) => vec![("EDITOR", e), ("VISUAL", e)],
+            None => vec![],
+        };
+        let mut pty = spawn_tui(dir, &env);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn open(pty: &mut Pty, hotkey: &[u8], title: &str, expect: &str) -> String {
+        key(pty, ALT_O);
+        key(pty, hotkey);
+        frame(pty, |f| f.contains(title) && f.contains(expect))
+    }
+
+    /// Moves down until `highlighted` (squeezed) is on screen.
+    fn highlight(pty: &mut Pty, title: &str, highlighted: &str) -> String {
+        let mut seen = frame(pty, |f| f.contains(title));
+        for _ in 0..60 {
+            if seen.contains(highlighted) {
+                return seen;
+            }
+            key(pty, DOWN);
+            seen = frame(pty, |f| f.contains(title));
+        }
+        if seen.contains(highlighted) {
+            return seen;
+        }
+        panic!("the highlight never reached {highlighted}:\n{seen}");
+    }
+
+    fn wait_gone(pty: &mut Pty, path: &Path, what: &str) {
+        let deadline = std::time::Instant::now() + PTY_DEADLINE;
+        while path.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{what}: {} is still there:\n{}",
+                path.display(),
+                pty.transcript()
+            );
+            pty.read_until(pty.raw().len(), Duration::from_millis(100), |_| {
+                !path.exists()
+            });
+        }
+    }
+
+    /// Roles `n` + a name closes the pop-up and runs `.role <name>`: it
+    /// asks "Create a new role?", and `y` opens `roles/<name>.md`, a file
+    /// that did not exist, in `$EDITOR`.
+    #[test]
+    fn roles_n_with_a_name_opens_the_new_role_in_the_editor() {
+        let dir = fresh_config_dir("probe-nd-role-new");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: both\n");
+        let roles = roles(&dir);
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = boot(&dir, Some(&editor));
+        let _ = open(&mut pty, b"r", ROLES, "probe-rev");
+        key(&mut pty, b"n");
+        let form = frame(&mut pty, |f| f.contains("Newrole"));
+        assert!(form.contains("Newrole"), "`n` opened no name form:\n{form}");
+        pty.send(b"fresh-role-nd7").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        // `.role <name>` asks before it creates, and so does its Leave.
+        wait_for_squeezed_after(&mut pty, "Create a new role?", at, "the create prompt");
+        key(&mut pty, b"y");
+        wait_for_file(&mut pty, &launched, "the editor `n` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = roles.join("fresh-role-nd7.md");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()) && opened.contains("missing"),
+            "`n` did not open the new role's file in the editor: {opened}"
+        );
+        let after = frame(&mut pty, |f| !f.contains(ROLES));
+        assert!(!after.contains(ROLES), "the pop-up stayed open:\n{after}");
+        assert!(want.exists(), "the role the editor saved is gone");
+        quit_and_check(&mut pty);
+    }
+
+    /// A name that is already a role is refused in the form with the name
+    /// in single quotes, and no editor opens.
+    #[test]
+    fn roles_n_refuses_a_name_that_exists() {
+        let dir = fresh_config_dir("probe-nd-role-dup");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: both\n");
+        let _ = roles(&dir);
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = boot(&dir, Some(&editor));
+        let _ = open(&mut pty, b"r", ROLES, "probe-rev");
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, |f| f.contains("Newrole"));
+        pty.send(b"probe-rev").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let form = frame(&mut pty, |f| f.contains("'probe-rev'alreadyexists"));
+        assert!(
+            form.contains("'probe-rev'alreadyexists") && form.contains("Newrole"),
+            "an existing name was not refused in the form:\n{form}"
+        );
+        pty.read_for(Duration::from_millis(500));
+        assert!(!launched.exists(), "an editor opened for an existing name");
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Roles `D` asks with "Keep it" first; Enter keeps the role; Down
+    /// and Enter delete only `probe-rev.md`, and the list drops it.
+    #[test]
+    fn roles_d_deletes_only_the_highlighted_role_after_asking() {
+        let dir = fresh_config_dir("probe-nd-role-del");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: both\n");
+        let roles = roles(&dir);
+        let gone = roles.join("probe-rev.md");
+        let kept = roles.join("probe-plain.md");
+        let mut pty = boot(&dir, None);
+        let _ = open(&mut pty, b"r", ROLES, "probe-rev");
+        let _ = highlight(&mut pty, ROLES, "probe-rev.md");
+        key(&mut pty, b"D");
+        let dialog = frame(&mut pty, |f| f.contains("Deleterole'probe-rev'?"));
+        assert!(
+            dialog.contains("Deleterole'probe-rev'?") && dialog.contains("\u{25b8}Keepit"),
+            "`D` did not ask with Keep it highlighted:\n{dialog}"
+        );
+        key(&mut pty, b"\r");
+        let kept_both = frame(&mut pty, |f| {
+            f.contains(ROLES) && !f.contains("Deleterole'probe-rev'?")
+        });
+        assert!(gone.exists(), "Keep it deleted the role:\n{kept_both}");
+        key(&mut pty, b"D");
+        let _ = frame(&mut pty, |f| f.contains("Deleterole'probe-rev'?"));
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        wait_gone(&mut pty, &gone, "confirming the delete");
+        assert!(kept.exists(), "the other role was deleted too");
+        let after = frame(&mut pty, |f| {
+            f.contains(ROLES) && f.contains("probe-plain") && !f.contains("probe-rev(current")
+        });
+        assert!(
+            !after.contains("probe-rev(currentmodel)") && after.contains("probe-plain"),
+            "the list did not reload without the deleted role:\n{after}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// Roles `D` on a built-in role opens no dialog.
+    #[test]
+    fn roles_d_on_a_built_in_role_is_refused() {
+        let dir = fresh_config_dir("probe-nd-role-builtin");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: both\n");
+        let _ = roles(&dir);
+        let mut pty = boot(&dir, None);
+        let _ = open(&mut pty, b"r", ROLES, "probe-rev");
+        for _ in 0..10 {
+            key(&mut pty, DOWN);
+        }
+        let on = frame(&mut pty, |f| f.contains(ROLES));
+        assert!(
+            on.contains("built-in"),
+            "the last row is not built-in:\n{on}"
+        );
+        key(&mut pty, b"D");
+        pty.read_for(HOTKEY_GAP);
+        let after = frame(&mut pty, |f| f.contains(ROLES));
+        assert!(
+            !after.contains("Deleterole"),
+            "`D` offered to delete a built-in role:\n{after}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// While a reply streams, Roles `D` still deletes the role (a delete
+    /// is a detached job allowed mid-turn), before the reply ends.
+    #[test]
+    fn roles_d_deletes_while_a_reply_streams() {
+        let dir = fresh_config_dir("probe-nd-role-midturn");
+        let _guard = TempDirGuard(dir.clone());
+        let release = dir.join("release");
+        let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+            Chunk::Text("held part nd7 ".to_string()),
+            Chunk::WaitFor(release.clone()),
+            Chunk::Text("reply done nd7".to_string()),
+        ])]);
+        write_fake_llm_config_with(&dir, &fake, "command_prefix: both\n");
+        let roles = roles(&dir);
+        let gone = roles.join("probe-rev.md");
+        let mut pty = boot(&dir, None);
+        let sent = pty.raw().len();
+        pty.send(b"hello nd7\r").unwrap();
+        wait_for_squeezed_after(&mut pty, "held part nd7", sent, "the held stream");
+        let _ = open(&mut pty, b"r", ROLES, "probe-rev");
+        let _ = highlight(&mut pty, ROLES, "probe-rev.md");
+        key(&mut pty, b"D");
+        let _ = frame(&mut pty, |f| f.contains("Deleterole'probe-rev'?"));
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        wait_gone(&mut pty, &gone, "a delete mid-turn");
+        assert!(
+            !squeezed(&since(&pty, sent)).contains("replydonend7"),
+            "the delete waited for the reply"
+        );
+        key(&mut pty, ESC);
+        fs::write(&release, b"").unwrap();
+        let _ = wait_for_squeezed_after(&mut pty, "reply done nd7", sent, "the reply end");
+        pty.read_for(Duration::from_millis(300));
+        quit_and_check(&mut pty);
+    }
+
+    /// Skills `e` on a global skill opens its SKILL.md in `$EDITOR`.
+    #[test]
+    fn skills_e_opens_a_global_skill_in_the_editor() {
+        let dir = fresh_config_dir("probe-nd-skill-edit");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let at = install(&dir, "glob-ed-nd7");
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = boot(&dir, Some(&editor));
+        let _ = open(&mut pty, b"k", SKILLS, "glob-ed-nd7");
+        let _ = highlight(&mut pty, SKILLS, "skills/glob-ed-nd7/SKILL.md");
+        key(&mut pty, b"e");
+        wait_for_file(&mut pty, &launched, "the editor `e` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = at.join("SKILL.md");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()) && opened.contains("existed"),
+            "`e` did not open the skill's SKILL.md: {opened}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Skills `n` + a name opens `skills/<name>/SKILL.md` in `$EDITOR`.
+    #[test]
+    fn skills_n_with_a_name_creates_the_skill_in_the_editor() {
+        let dir = fresh_config_dir("probe-nd-skill-new");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let _ = install(&dir, "glob-any-nd7");
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = boot(&dir, Some(&editor));
+        let _ = open(&mut pty, b"k", SKILLS, "glob-any-nd7");
+        key(&mut pty, b"n");
+        let form = frame(&mut pty, |f| f.contains("Newskill"));
+        assert!(
+            form.contains("Newskill"),
+            "`n` opened no name form:\n{form}"
+        );
+        pty.send(b"fresh-skill-nd7").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        wait_for_file(&mut pty, &launched, "the editor `n` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = dir.join("skills").join("fresh-skill-nd7").join("SKILL.md");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`n` did not open the new skill's SKILL.md: {opened}"
+        );
+        assert!(want.exists(), "the new skill's SKILL.md does not exist");
+        quit_and_check(&mut pty);
+    }
+
+    /// Skills `D` asks first; Keep it spares the skill; Delete removes
+    /// only the highlighted skill's directory. `e`/`D` on a workspace
+    /// skill are refused.
+    #[test]
+    fn skills_d_deletes_only_the_highlighted_skill_and_spares_workspace_ones() {
+        let dir = fresh_config_dir("probe-nd-skill-del");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let gone = install(&dir, "glob-del-nd7");
+        let kept = install(&dir, "glob-keep-nd7");
+        let ws = install(&dir.join(".coyote"), "ws-only-nd7");
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = boot(&dir, Some(&editor));
+        let _ = open(&mut pty, b"k", SKILLS, "ws-only-nd7");
+        let _ = highlight(&mut pty, SKILLS, "skills/ws-only-nd7/SKILL.md");
+        key(&mut pty, b"e");
+        key(&mut pty, b"D");
+        pty.read_for(HOTKEY_GAP);
+        let refused = frame(&mut pty, |f| f.contains(SKILLS));
+        assert!(
+            !refused.contains("Deleteskill") && !launched.exists() && ws.exists(),
+            "`e`/`D` acted on a workspace skill:\n{refused}"
+        );
+        let _ = highlight(&mut pty, SKILLS, "skills/glob-del-nd7/SKILL.md");
+        key(&mut pty, b"D");
+        let dialog = frame(&mut pty, |f| f.contains("Deleteskill'glob-del-nd7'?"));
+        assert!(
+            dialog.contains("\u{25b8}Keepit"),
+            "`D` did not ask with Keep it highlighted:\n{dialog}"
+        );
+        key(&mut pty, b"\r");
+        let _ = frame(&mut pty, |f| !f.contains("Deleteskill'glob-del-nd7'?"));
+        assert!(gone.exists(), "Keep it deleted the skill");
+        key(&mut pty, b"D");
+        let _ = frame(&mut pty, |f| f.contains("Deleteskill'glob-del-nd7'?"));
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        wait_gone(&mut pty, &gone, "confirming the skill delete");
+        assert!(kept.exists(), "the other global skill was deleted");
+        assert!(ws.exists(), "the workspace skill was deleted");
+        let after = frame(&mut pty, |f| {
+            f.contains(SKILLS) && !f.contains("glob-del-nd7global")
+        });
+        assert!(
+            !after.contains("glob-del-nd7global") && after.contains("glob-keep-nd7"),
+            "the list did not reload without the deleted skill:\n{after}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod mcp_popup_bare_command {
     //! The MCP servers pop-up as a first-time user meets it from a bare
     //! `/mcp`: the configured servers are listed, enabling a server whose
@@ -6955,16 +7328,15 @@ mod skills_popup {
         let at = pages
             .find("Skillspop-up")
             .unwrap_or_else(|| panic!("the key help has no Skills pop-up section:\n{pages}"));
-        let help: String = pages[at..].chars().take(400).collect();
+        let section = pages[at..].split("Vaultpop-up").next().unwrap_or_default();
         assert!(
-            help.contains("Space") && help.contains("Enter"),
-            "`?` does not list Enter and Space:\n{help}"
+            section.contains("Space") && section.contains("Enter"),
+            "`?` does not list Enter and Space:\n{section}"
         );
-        let section = help.split("Vaultpop-up").next().unwrap_or_default();
         for row in ["Edittheskill", "Makeanewskill", "Deletetheskill"] {
             assert!(
                 section.contains(row),
-                "`?` does not list {row} in the Skills section:\n{help}"
+                "`?` does not list {row} in the Skills section:\n{section}"
             );
         }
         key(&mut pty, ESC);

@@ -6661,9 +6661,9 @@ impl RequestContext {
     }
 
     /// Removes the one `kind` named `name` that `.delete <kind>` would
-    /// offer, as it removes a pick. Agent data is not one: what of it is in
-    /// use depends on the context. Takes no context so a pop-up job can run
-    /// it while a turn holds the context.
+    /// offer. Agent data is refused, because what of it is in use depends
+    /// on the context. Takes no context, so a pop-up job can run it while a
+    /// turn holds the context.
     pub(crate) fn delete_one(kind: &str, name: &str) -> Result<()> {
         if kind == "agent-data" {
             bail!("Unknown kind '{kind}'");
