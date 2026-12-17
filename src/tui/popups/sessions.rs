@@ -287,16 +287,12 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The screen width as of the last context, which decides whether a
-    /// run result needs the folded detail opened to show.
-    width: u16,
+    /// The last context the pop-up was told of: its width decides whether
+    /// a run result needs the folded detail opened to show, and what runs
+    /// decides which actions are disabled.
+    cx: PopupCx,
     banner: Option<Banner>,
     by_name: bool,
-    /// Why exit, which is sent as a line, cannot start, as of the last
-    /// context the pop-up was told of.
-    exit_blocked: Option<&'static str>,
-    /// Why delete, which only removes a file, cannot start.
-    delete_blocked: Option<&'static str>,
 }
 
 enum Mode {
@@ -325,11 +321,9 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
-            width: u16::MAX,
+            cx: PopupCx::UNTOLD,
             banner: None,
             by_name: false,
-            exit_blocked: None,
-            delete_blocked: None,
         }
     }
 
@@ -364,16 +358,14 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.exit_blocked = stay_blocked(cx);
-        self.delete_blocked = detached_blocked(cx);
-        self.width = cx.width;
+        self.cx = *cx;
     }
 
     /// The banner sits in the detail pane, so a folded screen opens it in
     /// the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
-        if self.banner.is_some() && !side_by_side(self.width) {
+        if self.banner.is_some() && !side_by_side(self.cx.width) {
             self.fold.detail_open = true;
         }
     }
@@ -602,31 +594,19 @@ impl State {
         PopupOutcome::Leave(command(&format!("{TEMP_COMMAND} {name}")))
     }
 
-    /// Closes the dialog and runs the delete, unless another action is
-    /// running, which the banner then says.
+    /// Closes the dialog and runs the delete; the App refuses it while
+    /// another action is running, which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { entry, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(DELETE)) => match self.delete_blocked {
-                Some(reason) => {
-                    self.mode = Mode::List;
-                    self.on_result(RunResult {
-                        output: String::new(),
-                        error: Some(reason.to_string()),
-                        cancelled: false,
-                    });
-                    return PopupOutcome::None;
+            Some(DialogAnswer::Chose(DELETE)) => match &self.data {
+                Some(data) => {
+                    PopupOutcome::Run(delete_job((**entry).clone(), (*data.deleted_hooks).clone()))
                 }
-                None => match &self.data {
-                    Some(data) => PopupOutcome::Run(delete_job(
-                        (**entry).clone(),
-                        (*data.deleted_hooks).clone(),
-                    )),
-                    None => PopupOutcome::None,
-                },
+                None => PopupOutcome::None,
             },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
@@ -705,7 +685,7 @@ impl State {
         if let Some(current) = &data.current {
             actions.push(Action {
                 command: Some(command(EXIT_COMMAND)),
-                disabled: self.exit_blocked.map(str::to_string),
+                disabled: stay_blocked(&self.cx).map(str::to_string),
                 ..Action::new("x", format!("exit '{}'", current.name))
             });
         }
@@ -713,7 +693,7 @@ impl State {
             let disabled = if entry.attached {
                 Some("it's the session you're in".to_string())
             } else {
-                self.delete_blocked.map(str::to_string)
+                detached_blocked(&self.cx).map(str::to_string)
             };
             actions.push(Action {
                 command: Some(command("delete session")),

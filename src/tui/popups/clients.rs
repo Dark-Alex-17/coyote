@@ -197,15 +197,11 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The screen width as of the last context, which decides whether a
-    /// run result needs the folded detail opened to show.
-    width: u16,
+    /// The last context the pop-up was told of: its width decides whether
+    /// a run result needs the folded detail opened to show, and what runs
+    /// decides which actions are disabled.
+    cx: PopupCx,
     banner: Option<Banner>,
-    /// Why sign-in, which runs on the context, cannot start, as of the
-    /// last context the pop-up was told of.
-    sign_in_blocked: Option<&'static str>,
-    /// Why remove, which only writes the config file, cannot start.
-    remove_blocked: Option<&'static str>,
 }
 
 enum Mode {
@@ -230,10 +226,8 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
-            width: u16::MAX,
+            cx: PopupCx::UNTOLD,
             banner: None,
-            sign_in_blocked: None,
-            remove_blocked: None,
         }
     }
 
@@ -285,16 +279,14 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.sign_in_blocked = stay_blocked(cx);
-        self.remove_blocked = detached_blocked(cx);
-        self.width = cx.width;
+        self.cx = *cx;
     }
 
     /// The banner sits in the detail pane, so a folded screen opens it in
     /// the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
-        if self.banner.is_some() && !side_by_side(self.width) {
+        if self.banner.is_some() && !side_by_side(self.cx.width) {
             self.fold.detail_open = true;
         }
     }
@@ -452,26 +444,15 @@ impl State {
         }
     }
 
-    /// Closes the dialog and runs the remove, unless another action is
-    /// running, which the banner then says.
+    /// Closes the dialog and runs the remove; the App refuses it while
+    /// another action is running, which the banner then says.
     fn remove_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Remove { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(REMOVE)) => match self.remove_blocked {
-                Some(reason) => {
-                    self.mode = Mode::List;
-                    self.on_result(RunResult {
-                        output: String::new(),
-                        error: Some(reason.to_string()),
-                        cancelled: false,
-                    });
-                    return PopupOutcome::None;
-                }
-                None => PopupOutcome::Run(remove_job(name.clone())),
-            },
+            Some(DialogAnswer::Chose(REMOVE)) => PopupOutcome::Run(remove_job(name.clone())),
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
         self.mode = Mode::List;
@@ -519,7 +500,7 @@ impl State {
                         "the name has a space; run coyote --authenticate '{name}'"
                     ))
                 } else {
-                    self.sign_in_blocked.map(str::to_string)
+                    stay_blocked(&self.cx).map(str::to_string)
                 };
                 actions.push(Action {
                     command: Some(sign_in_line(name)),
@@ -536,7 +517,7 @@ impl State {
         if let Some(client) = client {
             actions.push(Action {
                 command: Some(format!(".client remove {}", client.name)),
-                disabled: self.remove_blocked.map(str::to_string),
+                disabled: detached_blocked(&self.cx).map(str::to_string),
                 danger: true,
                 ..Action::new("D", "remove")
             });
@@ -1120,7 +1101,7 @@ clients:
     }
 
     #[test]
-    fn remove_confirmed_while_another_action_runs_runs_nothing_and_says_why() {
+    fn remove_confirmed_while_another_action_runs_asks_for_a_job_the_app_refuses() {
         let mut state = state();
         press(&mut state, PopupKey::Act('D'));
         press(&mut state, PopupKey::Down);
@@ -1129,18 +1110,11 @@ clients:
             ..cx(120)
         };
         state.on_context(&busy);
-        assert!(matches!(
-            state.on_key(PopupKey::Enter, &busy),
-            PopupOutcome::None
-        ));
+        let PopupOutcome::Run(job) = state.on_key(PopupKey::Enter, &busy) else {
+            panic!("the remove was not asked for");
+        };
+        assert_eq!(job.blocked(&busy), Some(ANOTHER_RUN));
         assert_eq!(state.pane(), PopupPane::List);
-        assert_eq!(
-            state.banner,
-            Some(Banner {
-                kind: BannerKind::Error,
-                paragraphs: vec![ANOTHER_RUN.to_string()],
-            })
-        );
         assert_eq!(disabled(&state, "D").as_deref(), Some(ANOTHER_RUN));
         assert_eq!(disabled(&state, "a").as_deref(), Some(ANOTHER_RUN));
     }

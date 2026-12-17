@@ -98,10 +98,21 @@ pub(crate) struct OpenOpts {
 }
 
 /// What a pop-up's keys may depend on beyond its own state.
+#[derive(Clone, Copy)]
 pub(crate) struct PopupCx {
     pub(crate) width: u16,
     pub(crate) turn_running: bool,
     pub(crate) run_in_flight: bool,
+}
+
+impl PopupCx {
+    /// What a pop-up assumes until the App first tells it the context:
+    /// a screen wide enough for both panes and nothing running.
+    pub(crate) const UNTOLD: Self = Self {
+        width: u16::MAX,
+        turn_running: false,
+        run_in_flight: false,
+    };
 }
 
 pub(crate) struct RunResult {
