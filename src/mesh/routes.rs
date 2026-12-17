@@ -637,13 +637,13 @@ impl Routes<'_> {
     /// first contact is tried again as it is. A path a network change marked suspect is
     /// replaced before the first try, and a call asks for a path at most once: a failure
     /// after any ask, the caller's own, the mark's or the link's own wait for a path it
-    /// lacked, is tried again as it is. The link's ask is read off a
-    /// path learned after the first try started. The retry's link timeout is sized from
-    /// the route; a retry that still sees no link come up says a far peer can take longer,
-    /// naming `who`, and never that the peer left. Outside the foreground, a failed link
-    /// drops and asks for a destination's path at most once per `DROP_ASK_COOLDOWN` until
-    /// a link to it comes up, and is tried once more as it is otherwise; the mark's
-    /// replacement, driven by a network change, is not held back.
+    /// lacked, is tried again as it is. The link's ask is read off a path learned after the
+    /// first try started. The retry's link timeout is sized from the route; a retry that
+    /// still sees no link come up says a far peer can take longer, naming `who`, and never
+    /// that the peer left. Outside the foreground, a failed link drops and asks for a
+    /// destination's path at most once per `DROP_ASK_COOLDOWN` until a link to it comes up,
+    /// and is tried once more as it is otherwise; the mark's replacement, driven by a
+    /// network change, is not held back.
     pub(crate) async fn recovering<T, E, Fut>(
         &self,
         destination: &AddressHash,

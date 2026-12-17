@@ -13452,13 +13452,12 @@ enum PeerRow {
 }
 
 /// What you know about a heard row beyond its record: whether it has no route, as a row
-/// the transport holds no path to (from the cached path table alone), one whose last link
-/// failed, one that said it left (rendered as left instead) or one of your sessions that
-/// has ended reads; and whether it is one of your own sessions that the instance registry
-/// keeps as ended. Its user and session names come from the `Namer` the table is rendered
-/// with, under the row's identity only when the destination re-derives from it:
-/// `claimed_only` marks a row whose identity column is the peer's word alone, which then
-/// names no user.
+/// the transport holds no path to (from the cached path table alone), one that said it
+/// left (rendered as left instead) or one of your sessions that has ended reads; and
+/// whether it is one of your own sessions that the instance registry keeps as ended. Its
+/// user and session names come from the `Namer` the table is rendered with, under the
+/// row's identity only when the destination re-derives from it: `claimed_only` marks a
+/// row whose identity column is the peer's word alone, which then names no user.
 #[derive(Debug, Default, Clone)]
 struct HeardFacts {
     no_route: bool,
@@ -14108,11 +14107,11 @@ pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
 pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
 pub(crate) const STALE_STATE_TAIL: &str = ")";
 
-/// The `state` of a heard row with no route: the transport holds no path to it, the last
-/// link to it failed, or it is a session of yours that has gone. It outranks `stale`,
-/// which only says how long the row has been silent, and yields to `superseded`, which
-/// says where the identity went. A relay that restarted holds no path to a peer until that
-/// peer announces again, so the marker does not claim the peer has left.
+/// The `state` of a heard row with no route: the transport holds no path to it, or it is
+/// a session of yours that has gone. It outranks `stale`, which only says how long the
+/// row has been silent, and yields to `superseded`, which says where the identity went. A
+/// relay that restarted holds no path to a peer until that peer announces again, so the
+/// marker does not claim the peer has left.
 const NO_ROUTE_STATE: &str = "(no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce)";
 
 /// The `state` of a heard row whose instance said it was leaving the mesh, `left_at` by
