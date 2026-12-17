@@ -939,9 +939,10 @@ mod tests {
     use crate::prompt::{PromptMemory, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::events::{Clock, ManualClock};
-    use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
+    use crate::tui::popups::run::{ANOTHER_RUN, RunId, WAIT_FOR_REPLY};
     use crate::tui::popups::{Popup, PopupId};
     use crate::tui::rewind::rewind_barrier;
+    use crate::tui::sink::UiMsg;
     use crate::tui::{App, Command, FooterInfo};
     use crossterm::event::KeyEvent;
     use ratatui::Terminal;
@@ -1080,6 +1081,30 @@ mod tests {
         Box::new(PromptRequest::new(action, question, Origin::detached()))
     }
 
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+        app.handle_key(KeyEvent::new(code, modifiers))
+    }
+
+    fn type_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            press(app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+    }
+
+    /// Asks `req` as running action `run` would, handing back where the
+    /// answer arrives.
+    fn ask(app: &mut App, run: RunId, req: Box<PromptRequest>) -> mpsc::Receiver<PromptAnswer> {
+        let (reply, answers) = mpsc::channel();
+        app.handle_msg(UiMsg::PopupPrompt { run, req, reply });
+        answers
+    }
+
+    fn app_screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| app.render(frame)).unwrap();
+        terminal.backend().to_string()
+    }
+
     fn draw(state: &State, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -1133,6 +1158,51 @@ mod tests {
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Enter)),
             Some(Command::Submit(".rag".to_string(), Vec::new()))
+        );
+    }
+
+    #[test]
+    fn the_rags_build_asks_its_inputs_in_its_form_through_the_app() {
+        let mut app = app();
+        app.open_popup(PopupId::Rags, None);
+        match app.open_popup_mut(PopupId::Rags) {
+            Some(Popup::Rags(state)) => state.set_data(data()),
+            _ => panic!("the RAGs pop-up is not open"),
+        }
+        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE);
+        type_keys(&mut app, "meeting-notes");
+        let run = match press(&mut app, KeyCode::Char('s'), KeyModifiers::CONTROL) {
+            Some(Command::RunPopup(run)) if matches!(run.job, PopupJob::Call(_)) => run.id,
+            _ => panic!("Ctrl+S did not start the build"),
+        };
+        app.begin_popup_run();
+
+        let answers = ask(
+            &mut app,
+            run,
+            request(PromptAction::Input, "Add documents:"),
+        );
+        assert!(app.popup_question.is_none());
+        assert!(app.prompts.is_empty());
+        type_keys(&mut app, "notes/");
+        let screen = app_screen(&mut app, 120, 36);
+        assert!(screen.contains("Add documents:"), "{screen}");
+        assert!(screen.contains("notes/"), "{screen}");
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text("notes/".to_string()))
+        );
+
+        let mut driver = request(PromptAction::Select, "RAG storage driver:");
+        driver.options = vec!["yaml".to_string(), "sqlite".to_string()];
+        let answers = ask(&mut app, run, driver);
+        assert!(app.popup_question.is_some());
+        assert!(app.prompts.is_empty());
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Selected("yaml".to_string()))
         );
     }
 

@@ -3741,6 +3741,255 @@ mod popup_leader {
     }
 }
 
+mod rags_popup {
+    //! The RAGs pop-up as a first-time user meets it: a bare `/rag` (or
+    //! Alt+O g) lists each RAG with its document count and embedding
+    //! model, opening on the row that starts a temporary RAG; Enter there
+    //! starts it, Enter on a named RAG makes it active and closes the
+    //! pop-up; `n` opens the new-RAG form, which refuses names it cannot
+    //! build and runs the build questions inside the pop-up for one it can.
+    use std::fs;
+    use std::path::Path;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const CTRL_S: &[u8] = b"\x13";
+    const BACKSPACE: &[u8] = b"\x7f";
+    const TEMP_ROW: &str = "+Startatemp";
+    const FORM: &str = "NewRAG";
+    /// Only the build questions list this model: no seeded RAG uses it.
+    const WIZARD_ONLY_MODEL: &str = "dry-embed-c";
+
+    /// Three embedding models; `alpha-r2g` holds two indexed files and
+    /// `beta-r2g` none, both on `dry-embed-a`.
+    fn seed(dir: &Path) {
+        let mut models = String::new();
+        for name in ["dry-embed-a", "dry-embed-b", WIZARD_ONLY_MODEL] {
+            models.push_str(&format!(
+                "\x20     - name: {name}\n\
+                 \x20       type: embedding\n\
+                 \x20       max_input_tokens: 2048\n\
+                 \x20       default_chunk_size: 1000\n\
+                 \x20       max_batch_size: 100\n"
+            ));
+        }
+        write_config(
+            dir,
+            &format!("{models}save_session: false\ncommand_prefix: both\n"),
+        );
+        let rags = dir.join("rags");
+        fs::create_dir_all(&rags).unwrap();
+        let file = |id: usize| {
+            format!(
+                "  {id}:\n    hash: h{id}\n    path: /docs/r2g-{id}.md\n    documents:\n{}",
+                format_args!(
+                    "      - page_content: text {id}\n        metadata:\n          path: /docs/r2g-{id}.md\n"
+                )
+            )
+        };
+        fs::write(
+            rags.join("alpha-r2g.yaml"),
+            format!(
+                "embedding_model: dryrun:dry-embed-a\nchunk_size: 1000\nchunk_overlap: 50\n\
+                 top_k: 4\nnext_file_id: 2\ndocument_paths:\n  - /docs\nfiles:\n{}{}",
+                file(0),
+                file(1)
+            ),
+        )
+        .unwrap();
+        fs::write(
+            rags.join("beta-r2g.yaml"),
+            "embedding_model: dryrun:dry-embed-a\nchunk_size: 1000\nchunk_overlap: 50\n\
+             top_k: 4\ndocument_paths: []\nfiles: {}\n",
+        )
+        .unwrap();
+    }
+
+    fn boot(scenario: &str) -> (Pty, TempDirGuard, std::path::PathBuf) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard, dir)
+    }
+
+    fn frame(pty: &mut Pty, rows: u16, cols: u16, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, rows, cols, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_with_bare_slash_rag(pty: &mut Pty) -> String {
+        pty.send(b"/rag").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        frame(pty, 36, 120, |f| {
+            f.contains(TEMP_ROW) && f.contains("beta-r2g")
+        })
+    }
+
+    fn rag_files(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join("rags"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A bare `/rag` opens the pop-up on the temporary-RAG row; the rows
+    /// show each RAG's document count and embedding model, the footer
+    /// counts the RAGs, and Enter on the highlighted first row starts a
+    /// temporary RAG, whose first question lists the embedding models.
+    #[test]
+    fn a_bare_slash_rag_lists_rags_and_enter_starts_a_temporary_rag() {
+        let (mut pty, _guard, dir) = boot("probe-rags-bare");
+        let open = open_with_bare_slash_rag(&mut pty);
+        assert!(
+            open.contains("alpha-r2g2dryrun:dry-embed-a"),
+            "alpha-r2g's row does not show 2 documents and its model:\n{open}"
+        );
+        assert!(
+            open.contains("beta-r2g0dryrun:dry-embed-a"),
+            "beta-r2g's row does not show 0 documents and its model:\n{open}"
+        );
+        assert!(
+            open.contains("2RAGs"),
+            "the footer does not count 2 RAGs:\n{open}"
+        );
+        assert!(
+            open.contains("/rag\u{b7}Alt+Og"),
+            "the title does not name `/rag · Alt+O g`:\n{open}" // debris-exempt: the dot is the title's separator
+        );
+        let before = pty.raw().len();
+        key(&mut pty, b"\r");
+        let asked = wait_for_squeezed_after(
+            &mut pty,
+            WIZARD_ONLY_MODEL,
+            before,
+            "Enter on the temporary RAG row",
+        );
+        assert!(
+            asked.contains("dry-embed-a") && asked.contains("dry-embed-b"),
+            "the temporary RAG did not ask for an embedding model:\n{asked}"
+        );
+        key(&mut pty, ESC);
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(rag_files(&dir), ["alpha-r2g.yaml", "beta-r2g.yaml"]);
+        quit_and_check(&mut pty);
+    }
+
+    /// Alt+O g opens the same pop-up; Enter on a named RAG closes it and
+    /// makes that RAG active, which the reopened pop-up's footer names.
+    #[test]
+    fn enter_on_a_named_rag_closes_the_popup_with_it_active() {
+        let (mut pty, _guard, dir) = boot("probe-rags-pick");
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"g");
+        let mut seen = frame(&mut pty, 36, 120, |f| f.contains(TEMP_ROW));
+        for _ in 0..4 {
+            if seen.contains("beta-r2g.yaml") {
+                break;
+            }
+            key(&mut pty, DOWN);
+            seen = frame(&mut pty, 36, 120, |f| f.contains(TEMP_ROW));
+        }
+        assert!(
+            seen.contains("beta-r2g.yaml"),
+            "never reached beta-r2g:\n{seen}"
+        );
+        key(&mut pty, b"\r");
+        let closed = frame(&mut pty, 36, 120, |f| !f.contains(TEMP_ROW));
+        assert!(
+            !closed.contains(TEMP_ROW),
+            "Enter on a named RAG left the pop-up open:\n{closed}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        let again = open_with_bare_slash_rag(&mut pty);
+        assert!(
+            again.contains("'beta-r2g'active"),
+            "the picked RAG is not active in the reopened pop-up:\n{again}"
+        );
+        key(&mut pty, ESC);
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(rag_files(&dir), ["alpha-r2g.yaml", "beta-r2g.yaml"]);
+        quit_and_check(&mut pty);
+    }
+
+    /// `n` opens the new-RAG form; Ctrl+S with an empty name, an existing
+    /// name, `temp`, a path or a name whose first word is `attach` builds
+    /// nothing: the form stays, no build question is asked and nothing is
+    /// written under `rags/`.
+    #[test]
+    fn the_new_rag_form_refuses_names_it_cannot_build() {
+        let (mut pty, _guard, dir) = boot("probe-rags-bad-names");
+        let _ = open_with_bare_slash_rag(&mut pty);
+        key(&mut pty, b"n");
+        let form = frame(&mut pty, 36, 120, |f| f.contains(FORM));
+        assert!(form.contains(FORM), "`n` did not open the form:\n{form}");
+        for bad in ["", "alpha-r2g", "temp", "sub/dir-r2g", "attach docs-r2g"] {
+            for _ in 0..24 {
+                pty.send(BACKSPACE).unwrap();
+            }
+            pty.read_for(HOTKEY_GAP);
+            pty.send(bad.as_bytes()).unwrap();
+            pty.read_for(HOTKEY_GAP);
+            let at = pty.raw().len();
+            key(&mut pty, CTRL_S);
+            pty.read_for(HOTKEY_GAP * 3);
+            let tail = squeezed(&since(&pty, at));
+            let still = frame(&mut pty, 36, 120, |f| f.contains(FORM));
+            assert!(
+                still.contains(FORM) && !tail.contains(WIZARD_ONLY_MODEL),
+                "the name {bad:?} started a build or closed the form:\n{tail}\n{still}"
+            );
+            assert_eq!(
+                rag_files(&dir),
+                ["alpha-r2g.yaml", "beta-r2g.yaml"],
+                "the name {bad:?} wrote under rags/"
+            );
+        }
+        // Esc leaves the form for the list, a second Esc closes the pop-up.
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| !f.contains(FORM));
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, 36, 120, |f| !f.contains(TEMP_ROW));
+        pty.read_for(HOTKEY_GAP);
+        quit_and_check(&mut pty);
+    }
+
+    /// A new name in the form and Ctrl+S runs the build inside the pop-up:
+    /// its first question lists the embedding models over the form, which
+    /// is still shown. Esc cancels and writes nothing.
+    #[test]
+    fn a_new_name_runs_the_build_questions_inside_the_popup() {
+        let (mut pty, _guard, dir) = boot("probe-rags-new");
+        let _ = open_with_bare_slash_rag(&mut pty);
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, 36, 120, |f| f.contains(FORM));
+        pty.send(b"gamma-r2g").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, CTRL_S);
+        let asked = frame(&mut pty, 36, 120, |f| f.contains(WIZARD_ONLY_MODEL));
+        assert!(
+            asked.contains(WIZARD_ONLY_MODEL) && asked.contains("\u{250c}New"),
+            "Ctrl+S on a new name asked no embedding model in the pop-up:\n{asked}"
+        );
+        for _ in 0..3 {
+            key(&mut pty, ESC);
+        }
+        let _ = frame(&mut pty, 36, 120, |f| !f.contains(FORM));
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(rag_files(&dir), ["alpha-r2g.yaml", "beta-r2g.yaml"]);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod mcp_popup_bare_command {
     //! The MCP servers pop-up as a first-time user meets it from a bare
     //! `/mcp`: the configured servers are listed, enabling a server whose
