@@ -460,6 +460,7 @@ impl Popup {
             Popup::Clients(state) => state.on_context(cx),
             Popup::Rags(state) => state.on_context(cx),
             Popup::ClientAdd(state) => state.on_context(cx),
+            Popup::Roles(state) => state.on_context(cx),
             Popup::Sessions(state) => state.on_context(cx),
             _ => {}
         }

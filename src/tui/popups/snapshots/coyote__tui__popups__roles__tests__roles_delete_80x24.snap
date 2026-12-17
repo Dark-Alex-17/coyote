@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/roles.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+ ┌ Roles ──────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ │     Role            Model                    Prompt                        │ 
+ │ ── Y ┌ Delete role 'reviewer'? ─────────────────────────────────────┐ ──── │ 
+ │ ▸    │                                                              │ ec…  │ 
+ │      │ '~/.config/coyote/roles/reviewer.md' is removed. This can't  │ ng…  │ 
+ │      │ be undone.                                                   │  a…  │ 
+ │ ── B │                                                              │ ──── │ 
+ │      │ ▸ Keep it                                                    │  s…  │ 
+ │      │   Delete 'reviewer'                                          │ ex…  │ 
+ │      │                                                              │      │ 
+ │      └ ↑↓ choose  Enter confirm  Esc keep ──────────────────────────┘      │ 
+ │                                                                            │ 
+ │ 5 roles · none active                                                      │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────┘ 
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Esc keep                                                                        
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:gpt-4.1 . no session . agents 0 . jobs 0

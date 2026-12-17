@@ -7,15 +7,15 @@ expression: "rows.join(\"\\n\")"
  │ reviewer                                                                   │ 
  │ ~/.config/coyote/roles/reviewer.md                                        ┃│ 
  │                                                                           ┃│ 
- │ ⚠ You're in session 'parser-fix'. Roles can't change inside a session.    ┃│ 
- │   x exits the session (.exit session).                                    ┃│ 
+ │ ⚠ You're in session 'parser-fix'. Roles can't change inside a session.    ││ 
+ │   x exits the session (.exit session).                                    ││ 
  │                                                                           ││ 
  │ Settings                                                                  ││ 
- │ model          claude:claude-sonnet-4                                     ││ 
- │ temperature    0.2                                                        ││ 
  │ ────────────────────────────────────────────────────────────────────────── │ 
  │ Enter    use (.role reviewer): in a session                                │ 
  │ x        exit the session (.exit session)                                  │ 
+ │ n        new role, then $EDITOR: in a session                              │ 
+ │ D        delete (.delete role)                                             │ 
  └ Enter use  c to composer  Esc back  ? keys ────────────────────────────────┘ 
                                                                                 
 ────────────────────────────────────────────────────────────────────────────────

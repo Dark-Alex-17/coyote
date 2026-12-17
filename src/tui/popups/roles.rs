@@ -1,24 +1,30 @@
 //! The roles pop-up: your role files and the built-in roles, each with
-//! its model and prompt, and Enter to switch to one.
+//! its model and prompt, Enter to switch to one, and the actions that
+//! create and delete them.
 
 use super::kit::actions::{Action, ActionList};
 use super::kit::detail::{DetailPane, DetailView, Section};
-use super::kit::frame::{Fold, HubFrame, hub_frame, hub_panes};
+use super::kit::dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
+use super::kit::form::{Field, FormState, FormView, Value};
+use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_panes};
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::kit::{Banner, BannerKind};
-use super::run::result_banner;
+use super::run::{PopupJob, detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::{RequestContext, Role, RoleLike, StateFlags, paths};
 use crate::repl::command_allowed;
+use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
 use crate::tui::notices::cut;
 use crate::tui::theme::Theme;
 use crate::utils::home_relative;
+use crossterm::event::{KeyCode, KeyModifiers};
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Block, Clear, Widget};
 use std::cell::RefCell;
 use unicode_width::UnicodeWidthStr;
 
@@ -41,6 +47,12 @@ const OPENED_HINTS: [&str; 2] = [
     "Enter use  c to composer  Esc back  ? keys",
     "Enter use  Esc back",
 ];
+const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
+const FORM_HINTS: HintLadder = &[&["Enter create", "Esc cancel"]];
+const DIALOG_HINTS: HintLadder = &[
+    &[CHOOSE, "Enter confirm", "Esc keep"],
+    &["Enter confirm", "Esc keep"],
+];
 const LIST_COLUMNS: u16 = 64;
 const COLUMNS: [Column; 4] = [
     Column::fixed("", 1),
@@ -54,6 +66,12 @@ const CURRENT_MODEL: &str = "(current model)";
 /// Columns of the prompt the detail shows.
 const PROMPT_SHOWN: usize = 100;
 const EXIT_SESSION: &str = ".exit session";
+const NAME: &str = "Name";
+const REQUIRED: &str = "Required.";
+const FORM_WIDTH: u16 = 56;
+const FORM_LABEL_WIDTH: u16 = 8;
+/// The borders and a blank inside each of them.
+const FORM_CHROME: u16 = 4;
 
 #[derive(Debug, Default)]
 pub(crate) struct Data {
@@ -172,17 +190,34 @@ fn session_rules(
     (refusal, can_exit)
 }
 
+fn delete_job(name: String) -> PopupJob {
+    PopupJob::Detached(Box::new(move |_, _| {
+        RequestContext::delete_one("role", &name)?;
+        Ok(format!("Deleted role '{name}'."))
+    }))
+}
+
 pub(crate) struct State {
     /// Drawing records the list's page size and selection, and `render`
     /// only gets `&self`.
     list: Box<RefCell<FilterList>>,
     data: Option<Box<Data>>,
+    mode: Mode,
     fold: Fold,
-    /// The screen width as of the last key, which decides whether a run
-    /// result needs the folded detail opened to show.
+    /// The screen width as of the last context, which decides whether a
+    /// run result needs the folded detail opened to show.
     width: u16,
-    /// What the last refused switch said, until the next key.
+    /// What the last refused switch or delete said, until the next key.
     banner: Option<Banner>,
+    /// Why delete, which only removes a file, cannot start, as of the last
+    /// context the pop-up was told of.
+    delete_blocked: Option<&'static str>,
+}
+
+enum Mode {
+    List,
+    Name(Box<FormState>),
+    Delete { name: String, dialog: Box<Dialog> },
 }
 
 impl State {
@@ -194,9 +229,11 @@ impl State {
         Self {
             list: Box::new(RefCell::new(list)),
             data: None,
+            mode: Mode::List,
             fold: Fold::default(),
             width: u16::MAX,
             banner: None,
+            delete_blocked: None,
         }
     }
 
@@ -231,12 +268,26 @@ impl State {
 
     pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
 
-    /// Enter switches to the highlighted role unless `.role` is refused
-    /// here, `c` puts its line in the composer and `x` leaves the session;
-    /// while the filter has the keys they go to it.
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
-        self.banner = None;
+        self.on_context(cx);
+        match self.mode {
+            Mode::List => self.list_key(key, cx.width),
+            Mode::Name(_) => self.name_key(key),
+            Mode::Delete { .. } => self.delete_key(key),
+        }
+    }
+
+    pub(crate) fn on_context(&mut self, cx: &PopupCx) {
+        self.delete_blocked = detached_blocked(cx);
         self.width = cx.width;
+    }
+
+    /// Enter switches to the highlighted role unless `.role` is refused
+    /// here, `c` puts its line in the composer, `x` leaves the session, `n`
+    /// asks a new role's name and `D` asks before deleting; while the
+    /// filter has the keys they go to it.
+    fn list_key(&mut self, key: PopupKey, width: u16) -> PopupOutcome {
+        self.banner = None;
         let Some(data) = self.data.as_deref() else {
             return match key {
                 PopupKey::Esc => PopupOutcome::Close,
@@ -248,7 +299,7 @@ impl State {
             list.on_key(key);
             return PopupOutcome::None;
         }
-        if self.fold.on_key(key, cx.width) {
+        if self.fold.on_key(key, width) {
             return PopupOutcome::None;
         }
         let role = data.role(list.selected_key());
@@ -258,10 +309,31 @@ impl State {
                 line.map_or(PopupOutcome::None, PopupOutcome::Leave)
             }
             PopupKey::Act('c') => line.map_or(PopupOutcome::None, PopupOutcome::ToComposer),
-            PopupKey::Act(_) => ActionList::new(actions(role, data))
-                .fire(key)
-                .and_then(|action| action.command.clone())
-                .map_or(PopupOutcome::None, PopupOutcome::Leave),
+            PopupKey::Act(_) => {
+                let actions = ActionList::new(actions(role, data, self.delete_blocked));
+                let Some(fired) = actions.fire(key) else {
+                    return PopupOutcome::None;
+                };
+                match (fired.key, role) {
+                    ("n", _) => {
+                        let form = FormState::new(vec![Field::text(NAME, "").required()])
+                            .label_width(FORM_LABEL_WIDTH);
+                        self.mode = Mode::Name(Box::new(form));
+                        PopupOutcome::None
+                    }
+                    ("D", Some(role)) => {
+                        self.mode = Mode::Delete {
+                            name: role.name.clone(),
+                            dialog: Box::new(delete_dialog(role)),
+                        };
+                        PopupOutcome::None
+                    }
+                    _ => fired
+                        .command
+                        .clone()
+                        .map_or(PopupOutcome::None, PopupOutcome::Leave),
+                }
+            }
             PopupKey::Esc if !list.on_key(key) => PopupOutcome::Close,
             _ => {
                 list.on_key(key);
@@ -270,9 +342,87 @@ impl State {
         }
     }
 
-    /// Only a refused switch comes back here, as this pop-up runs nothing
-    /// itself. The banner sits in the detail pane, so a folded screen
-    /// opens it in the list's place.
+    /// Enter or Ctrl+S leaves with `.role <name>`, which creates the role
+    /// and opens it in the editor, once the name is one `.role` would
+    /// create rather than switch to.
+    fn name_key(&mut self, key: PopupKey) -> PopupOutcome {
+        let Mode::Name(form) = &mut self.mode else {
+            return PopupOutcome::None;
+        };
+        let submit = match key {
+            PopupKey::Esc => {
+                self.mode = Mode::List;
+                return PopupOutcome::None;
+            }
+            PopupKey::Enter => true,
+            PopupKey::Text(event) => {
+                event.code == KeyCode::Char('s') && event.modifiers.contains(KeyModifiers::CONTROL)
+            }
+            _ => false,
+        };
+        if !submit {
+            form.handle(key);
+            return PopupOutcome::None;
+        }
+        if !form.submit() {
+            return PopupOutcome::None;
+        }
+        let name = match form.value(NAME) {
+            Some(Value::Text(name)) => name.trim().to_string(),
+            _ => String::new(),
+        };
+        let error = if name.is_empty() {
+            Some(REQUIRED.to_string())
+        } else if name.contains(char::is_whitespace) {
+            // `.role` reads what follows a space as a prompt to send.
+            Some("Use a name without spaces.".to_string())
+        } else if self
+            .data
+            .as_ref()
+            .and_then(|data| data.role(Some(&name)))
+            .is_some()
+        {
+            Some(format!("'{name}' already exists."))
+        } else {
+            None
+        };
+        if error.is_some() {
+            form.set_error(NAME, error);
+            return PopupOutcome::None;
+        }
+        self.mode = Mode::List;
+        PopupOutcome::Leave(format!(".role {name}"))
+    }
+
+    /// Closes the dialog and runs the delete, unless another action is
+    /// running, which the banner then says.
+    fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
+        let Mode::Delete { name, dialog } = &mut self.mode else {
+            return PopupOutcome::None;
+        };
+        let outcome = match dialog.on_key(key) {
+            None => return PopupOutcome::None,
+            Some(DialogAnswer::Chose(DELETE)) => match self.delete_blocked {
+                Some(reason) => {
+                    self.mode = Mode::List;
+                    self.on_result(RunResult {
+                        output: String::new(),
+                        error: Some(reason.to_string()),
+                        cancelled: false,
+                    });
+                    return PopupOutcome::None;
+                }
+                None => PopupOutcome::Run(delete_job(name.clone())),
+            },
+            Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
+        };
+        self.mode = Mode::List;
+        outcome
+    }
+
+    /// A refused switch and a delete's result come back here. The banner
+    /// sits in the detail pane, so a folded screen opens it in the list's
+    /// place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
         if self.banner.is_some() && !side_by_side(self.width) {
@@ -281,12 +431,12 @@ impl State {
     }
 
     pub(crate) fn pane(&self) -> PopupPane {
-        if self.list.borrow().filtering() {
-            PopupPane::Filter
-        } else if self.fold.detail_open {
-            PopupPane::Detail
-        } else {
-            PopupPane::List
+        match self.mode {
+            Mode::Name(_) => PopupPane::Form,
+            Mode::Delete { .. } => PopupPane::Dialog,
+            Mode::List if self.list.borrow().filtering() => PopupPane::Filter,
+            Mode::List if self.fold.detail_open => PopupPane::Detail,
+            Mode::List => PopupPane::List,
         }
     }
 
@@ -308,6 +458,32 @@ impl State {
             hints: &ladder,
         };
         let body = hub_frame(area, buf, &hub, theme);
+        let mut list = self.list.borrow_mut();
+        let whole_list = Rect {
+            width: body.width.saturating_sub(1),
+            ..body
+        };
+        match &self.mode {
+            Mode::List => {}
+            Mode::Name(form) => {
+                FilterListView {
+                    list: &mut list,
+                    theme,
+                }
+                .render(whole_list, buf);
+                draw_form(form, area, buf, theme);
+                return;
+            }
+            Mode::Delete { dialog, .. } => {
+                FilterListView {
+                    list: &mut list,
+                    theme,
+                }
+                .render(whole_list, buf);
+                DialogView { dialog, theme }.render(area, buf);
+                return;
+            }
+        }
         let panes = hub_panes(
             body,
             area.width,
@@ -316,7 +492,6 @@ impl State {
             buf,
             theme,
         );
-        let mut list = self.list.borrow_mut();
         if let Some(pane) = panes.list {
             FilterListView {
                 list: &mut list,
@@ -328,7 +503,7 @@ impl State {
             let role = data.role(list.selected_key());
             DetailView {
                 pane: &mut self.detail(role, data),
-                actions: Some(&ActionList::new(actions(role, data))),
+                actions: Some(&ActionList::new(actions(role, data, self.delete_blocked))),
                 theme,
             }
             .render(pane, buf);
@@ -336,6 +511,11 @@ impl State {
     }
 
     pub(crate) fn hint(&self, width: u16) -> &'static str {
+        match self.mode {
+            Mode::Name(_) => return "Esc cancel",
+            Mode::Delete { .. } => return "Esc keep",
+            Mode::List => {}
+        }
         let hints = self.hints(width);
         hints
             .iter()
@@ -408,15 +588,21 @@ impl Data {
 
 /// The actions on the highlighted role, and leaving the session while one
 /// is open. `.role` takes the rest of its line as the name, so the name
-/// goes in unquoted.
-fn actions(role: Option<&RoleEntry>, data: &Data) -> Vec<Action> {
+/// goes in unquoted. A new role is made by `.role`, so it is refused where
+/// `.role` is; only your roles have a file to delete.
+fn actions(
+    role: Option<&RoleEntry>,
+    data: &Data,
+    delete_blocked: Option<&'static str>,
+) -> Vec<Action> {
+    let use_refusal = data
+        .use_refusal
+        .as_ref()
+        .map(|refusal| refusal.short.to_string());
     let mut actions = Vec::new();
     if let Some(role) = role {
         actions.push(Action {
-            disabled: data
-                .use_refusal
-                .as_ref()
-                .map(|refusal| refusal.short.to_string()),
+            disabled: use_refusal.clone(),
             ..Action::new("Enter", format!("use (.role {})", role.name))
         });
     }
@@ -426,7 +612,88 @@ fn actions(role: Option<&RoleEntry>, data: &Data) -> Vec<Action> {
             ..Action::new("x", "exit the session")
         });
     }
+    actions.push(Action {
+        disabled: use_refusal,
+        ..Action::new("n", "new role, then $EDITOR")
+    });
+    if let Some(role) = role {
+        let disabled = match role.path {
+            Some(_) => delete_blocked.map(str::to_string),
+            None => Some("built-in".to_string()),
+        };
+        actions.push(Action {
+            command: Some(".delete role".to_string()),
+            disabled,
+            danger: true,
+            ..Action::new("D", "delete")
+        });
+    }
     actions
+}
+
+/// The delete dialog's option that deletes; the one before it keeps.
+const DELETE: usize = 1;
+
+fn delete_dialog(role: &RoleEntry) -> Dialog {
+    let name = &role.name;
+    let path = role.path.as_deref().unwrap_or_default();
+    Dialog::new(
+        format!("Delete role '{name}'?"),
+        vec![format!("'{path}' is removed. This can't be undone.")],
+        vec![
+            DialogOption {
+                label: "Keep it".to_string(),
+                danger: false,
+            },
+            DialogOption {
+                label: format!("Delete '{name}'"),
+                danger: true,
+            },
+        ],
+        DIALOG_HINTS,
+    )
+}
+
+/// The form boxed in the middle of `upper`, as tall as its rows need, on
+/// a band of the chrome surface a column wider on each side.
+fn draw_form(form: &FormState, upper: Rect, buf: &mut Buffer, theme: &Theme) {
+    let room = upper.inner(MARGIN).intersection(*buf.area());
+    let width = FORM_WIDTH.min(room.width.saturating_sub(2));
+    if width <= FORM_CHROME || room.height <= FORM_CHROME {
+        return;
+    }
+    let fits = |height| {
+        let inner = Block::bordered().inner(Rect::new(0, 0, width, height));
+        form.scroll_range(inner).is_none()
+    };
+    let height = (FORM_CHROME + 1..room.height)
+        .find(|&height| fits(height))
+        .unwrap_or(room.height);
+    let area = Rect {
+        x: upper.x + (upper.width - width) / 2,
+        y: room.y
+            + ((room.height - height) / 2)
+                .max(1)
+                .min(room.height - height),
+        width,
+        height,
+    };
+    let inner = Block::bordered().inner(area);
+    let block = Block::bordered()
+        .title(Span::styled(" New role ", theme.heading))
+        .title(Line::styled(" .role <name> ", theme.faded).right_aligned())
+        .title_bottom(hint_line(FORM_HINTS, width, theme));
+    let band = Rect {
+        x: area.x - 1,
+        width: area.width + 2,
+        ..area
+    }
+    .intersection(room);
+    Clear.render(band, buf);
+    buf.set_style(band, theme.surface_chrome);
+    buf.set_style(area, theme.surface_raised);
+    block.render(area, buf);
+    FormView { state: form, theme }.render(inner, buf);
 }
 
 fn role_row(role: &RoleEntry, active: Option<&str>) -> ListRow {
@@ -462,11 +729,13 @@ fn one_line(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState, WorkingMode};
-    use crate::prompt::PromptMemory;
+    use crate::prompt::{PromptMemory, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
+    use crate::tui::control::{ControlRequest, TurnOutcome};
     use crate::tui::events::{Clock, ManualClock};
-    use crate::tui::popups::run::WAIT_FOR_REPLY;
-    use crate::tui::popups::{Popup, PopupId};
+    use crate::tui::popups::run::{ANOTHER_RUN, PopupRun, WAIT_FOR_REPLY};
+    use crate::tui::popups::{Popup, PopupData, PopupId};
+    use crate::tui::sink::UiMsg;
     use crate::tui::{App, Command, FooterInfo};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
@@ -836,11 +1105,11 @@ mod tests {
             PopupOutcome::None
         ));
         let role = outside.data.as_ref().unwrap().role(Some("reviewer"));
-        let keys: Vec<&str> = actions(role, outside.data.as_ref().unwrap())
+        let keys: Vec<&str> = actions(role, outside.data.as_ref().unwrap(), None)
             .iter()
             .map(|action| action.key)
             .collect();
-        assert_eq!(keys, ["Enter"]);
+        assert_eq!(keys, ["Enter", "n", "D"]);
     }
 
     #[test]
@@ -851,7 +1120,7 @@ mod tests {
             PopupOutcome::None
         ));
         let data = state.data.as_ref().unwrap();
-        let use_action = actions(data.role(Some("reviewer")), data).remove(0);
+        let use_action = actions(data.role(Some("reviewer")), data, None).remove(0);
         assert_eq!(use_action.disabled.as_deref(), Some("in a session"));
     }
 
@@ -943,5 +1212,247 @@ mod tests {
         assert_eq!(state.hint(80), NARROW_HINTS[0]);
         assert_eq!(state.hint(40), NARROW_HINTS[1]);
         assert_eq!(state.hint(10), NARROW_HINTS[1]);
+    }
+
+    fn type_into(state: &mut State, text: &str) {
+        for c in text.chars() {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            state.on_key(PopupKey::Text(key), &WIDE);
+        }
+    }
+
+    /// Why the highlighted role's action `key` is disabled, if it is.
+    fn disabled(state: &State, key: &str) -> Option<String> {
+        let data = state.data.as_ref().unwrap();
+        let role = data.role(state.list.borrow().selected_key());
+        actions(role, data, state.delete_blocked)
+            .into_iter()
+            .find(|action| action.key == key)
+            .expect("the action is listed")
+            .disabled
+    }
+
+    fn select(state: &mut State, name: &str) {
+        while state.list.borrow().selected_key() != Some(name) {
+            state.on_key(PopupKey::Down, &WIDE);
+        }
+    }
+
+    /// `n` leaves with the `.role` line that creates the role, which takes
+    /// the rest of its line as the name.
+    #[test]
+    fn n_asks_a_name_then_leaves_with_the_role_line() {
+        let mut state = loaded(data());
+        state.on_key(PopupKey::Act('n'), &WIDE);
+        assert_eq!(state.pane(), PopupPane::Form);
+        assert_eq!(state.hint(120), "Esc cancel");
+        type_into(&mut state, "auditor");
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &WIDE),
+            PopupOutcome::Leave(line) if line == ".role auditor"
+        ));
+        assert_eq!(state.pane(), PopupPane::List);
+
+        state.on_key(PopupKey::Act('n'), &WIDE);
+        state.on_key(PopupKey::Esc, &WIDE);
+        assert_eq!(state.pane(), PopupPane::List);
+    }
+
+    /// An empty name, one with a space, which `.role` would read as a
+    /// prompt, and one that exists, which `.role` would switch to, stay in
+    /// the form with the reason.
+    #[test]
+    fn the_name_form_refuses_a_name_role_would_not_create() {
+        for (typed, error) in [
+            ("  ", REQUIRED.to_string()),
+            ("my role", "Use a name without spaces.".to_string()),
+            ("reviewer", "'reviewer' already exists.".to_string()),
+            ("code", "'code' already exists.".to_string()),
+        ] {
+            let mut app = app();
+            open(&mut app, data());
+            press(&mut app, KeyCode::Char('n'));
+            type_text(&mut app, typed);
+            assert!(press(&mut app, KeyCode::Enter).is_none(), "{typed}");
+            assert_eq!(state(&mut app).pane(), PopupPane::Form, "{typed}");
+            let shown = screen(&mut app, 120, 36).join("\n");
+            assert!(shown.contains(&error), "{typed}: {shown}");
+        }
+    }
+
+    #[test]
+    fn roles_new_role_snapshots() {
+        for (width, height) in SIZES {
+            let mut app = app();
+            open(&mut app, data());
+            screen(&mut app, width, height);
+            press(&mut app, KeyCode::Char('n'));
+            type_text(&mut app, "code");
+            press(&mut app, KeyCode::Enter);
+            let rows = assert_screen(&mut app, "roles_new_role", width, height);
+            let shown = rows.join("\n");
+            assert!(shown.contains("New role"), "{shown}");
+            assert!(shown.contains("'code' already exists."), "{shown}");
+        }
+    }
+
+    #[test]
+    fn roles_delete_snapshots() {
+        for (width, height) in SIZES {
+            let mut app = app();
+            open(&mut app, data());
+            screen(&mut app, width, height);
+            press(&mut app, KeyCode::Char('D'));
+            assert_eq!(state(&mut app).pane(), PopupPane::Dialog);
+            let rows = assert_screen(&mut app, "roles_delete", width, height);
+            let shown = rows.join("\n");
+            assert!(shown.contains("Delete role 'reviewer'?"), "{shown}");
+            assert!(shown.contains("Keep it"), "{shown}");
+        }
+    }
+
+    /// `n` is refused where `.role` is, and a built-in role has no file
+    /// for `D` to delete.
+    #[test]
+    fn n_follows_the_role_refusal_and_d_only_deletes_your_roles() {
+        let mut state = loaded(in_session());
+        assert_eq!(disabled(&state, "n").as_deref(), Some("in a session"));
+        state.on_key(PopupKey::Act('n'), &WIDE);
+        assert_eq!(state.pane(), PopupPane::List);
+        assert_eq!(disabled(&state, "D"), None);
+
+        select(&mut state, "shell");
+        assert_eq!(disabled(&state, "D").as_deref(), Some("built-in"));
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        assert_eq!(state.pane(), PopupPane::List);
+    }
+
+    /// The dialog opens on "Keep it", so Enter at once deletes nothing.
+    #[test]
+    fn d_keeps_the_role_unless_delete_is_chosen() {
+        let mut state = loaded(data());
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        assert_eq!(state.hint(120), "Esc keep");
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &WIDE),
+            PopupOutcome::None
+        ));
+        assert_eq!(state.pane(), PopupPane::List);
+
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        state.on_key(PopupKey::Esc, &WIDE);
+        assert_eq!(state.pane(), PopupPane::List);
+
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        state.on_key(PopupKey::Down, &WIDE);
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &WIDE),
+            PopupOutcome::Run(PopupJob::Detached(_))
+        ));
+    }
+
+    /// Delete only removes a file, so a reply running leaves it enabled;
+    /// another action running refuses it, in the banner when it was already
+    /// asked for.
+    #[test]
+    fn only_another_running_action_blocks_delete() {
+        let mut popup = Popup::Roles(loaded(data()));
+        let reason = |popup: &Popup| {
+            let Popup::Roles(state) = popup else {
+                panic!("the pop-up is not Roles");
+            };
+            disabled(state, "D")
+        };
+        popup.on_context(&PopupCx {
+            turn_running: true,
+            ..WIDE
+        });
+        assert_eq!(reason(&popup), None);
+        let busy = PopupCx {
+            run_in_flight: true,
+            ..WIDE
+        };
+        popup.on_context(&busy);
+        assert_eq!(reason(&popup).as_deref(), Some(ANOTHER_RUN));
+
+        let mut state = loaded(data());
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        state.on_key(PopupKey::Down, &busy);
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &busy),
+            PopupOutcome::None
+        ));
+        assert_eq!(state.pane(), PopupPane::List);
+        assert_eq!(state.banner.unwrap().paragraphs, [ANOTHER_RUN]);
+    }
+
+    /// The delete removes only the highlighted role's file, reports in the
+    /// banner, and the list the pop-up loads after it no longer has it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_deleted_role_leaves_the_list_when_it_reloads() {
+        let _guard = TestConfigDirGuard::new("roles-popup-delete");
+        let dir = paths::roles_dir();
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["doomed", "kept"] {
+            fs::write(dir.join(format!("{name}.md")), "Prompt.\n").unwrap();
+        }
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+        let mut app = app();
+        open(&mut app, load(&ctx).await.unwrap());
+        app.take_control_requests();
+        screen(&mut app, 120, 36);
+        assert_eq!(state(&mut app).list.borrow().selected_key(), Some("doomed"));
+
+        press(&mut app, KeyCode::Char('D'));
+        press(&mut app, KeyCode::Down);
+        let Some(Command::RunPopup(PopupRun {
+            id,
+            job: PopupJob::Detached(job),
+        })) = press(&mut app, KeyCode::Enter)
+        else {
+            panic!("the delete did not run detached");
+        };
+        let refusing = ScriptedPrompter::refusing();
+        let output = job(&AppState::test_default(), &refusing).unwrap();
+        assert_eq!(output, "Deleted role 'doomed'.");
+        assert!(refusing.requests().is_empty());
+        assert!(!dir.join("doomed.md").exists());
+        assert!(dir.join("kept.md").exists());
+
+        app.finish_popup_run(
+            id,
+            &TurnOutcome {
+                captured: output,
+                ..TurnOutcome::default()
+            },
+        );
+        let generation = app
+            .take_control_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                ControlRequest::LoadPopup {
+                    id: PopupId::Roles,
+                    generation,
+                } => Some(generation),
+                _ => None,
+            })
+            .expect("the pop-up loads again");
+        app.handle_msg(UiMsg::PopupLoaded {
+            id: PopupId::Roles,
+            generation,
+            result: Ok(PopupData::Roles(load(&ctx).await.unwrap())),
+        });
+        let names: Vec<String> = state(&mut app)
+            .data
+            .as_ref()
+            .unwrap()
+            .yours
+            .iter()
+            .map(|role| role.name.clone())
+            .collect();
+        assert_eq!(names, ["kept"]);
+        let shown = screen(&mut app, 120, 36).join("\n");
+        assert!(shown.contains("Deleted role 'doomed'."), "{shown}");
     }
 }
