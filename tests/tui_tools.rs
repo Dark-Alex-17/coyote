@@ -4307,8 +4307,7 @@ mod binary {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         // The partial-text path needs a session; without one the streaming
         // call fails the turn with "Aborted." (the REPL does the same).
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         wait_for_squeezed(&mut pty, "partial text before esc e5p", "the first delta");

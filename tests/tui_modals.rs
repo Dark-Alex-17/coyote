@@ -678,8 +678,7 @@ mod binary_menus {
         let mut pty = spawn_tui(&dir, &[("NO_COLOR", "1")]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         wait_for_squeezed(&mut pty, "partial before esc n3p", "the first delta");

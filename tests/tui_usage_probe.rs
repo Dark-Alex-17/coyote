@@ -174,6 +174,404 @@ mod mid_turn_commands {
     }
 }
 
+mod vault_popup {
+    //! The vault pop-up as a first-time user meets it: a cold vault opens
+    //! empty, the add form stores a secret, the "used by" column names the
+    //! MCP server that refers to it, `r` reveals the value until the
+    //! highlight moves, the add form warns before it overwrites, `u`
+    //! replaces a value, delete asks first and names the reference, and no
+    //! value reaches the screen or a file in plain text except while
+    //! revealed.
+    use std::fs;
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const DOWN: &[u8] = b"\x1b[B";
+    const UP: &[u8] = b"\x1b[A";
+    const TAB: &[u8] = b"\t";
+    const CTRL_S: &[u8] = b"\x13";
+    const ENTER: &[u8] = b"\r";
+    const HEADER: &str = "/vault·Alt+Ov";
+    const EMPTY_COMPOSER: &str = "Typeapromptora.command";
+
+    fn boot(scenario: &str, mcp_json: Option<&str>) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        secure_vault_password_file(&dir);
+        if let Some(json) = mcp_json {
+            fs::write(dir.join("mcp.json"), json).unwrap();
+        }
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// The footer count of an empty vault, in either wording.
+    fn says_empty(f: &str) -> bool {
+        f.contains("0secrets") || f.to_lowercase().contains("nosecrets")
+    }
+
+    fn open_vault(pty: &mut Pty) -> String {
+        key(pty, ALT_O);
+        key(pty, b"v");
+        frame(pty, |f| f.contains(HEADER) && f.contains("secret"))
+    }
+
+    /// `n`, the name, Tab, the value, Ctrl+S; hands back the frame once
+    /// the list shows `name` with the form closed.
+    fn add_secret(pty: &mut Pty, name: &str, value: &str) -> String {
+        key(pty, b"n");
+        let form = frame(pty, |f| f.contains("Addasecret"));
+        assert!(
+            form.contains("Addasecret"),
+            "`n` opened no add form:\n{form}"
+        );
+        pty.send(name.as_bytes()).unwrap();
+        key(pty, TAB);
+        pty.send(value.as_bytes()).unwrap();
+        key(pty, CTRL_S);
+        frame(pty, |f| f.contains(name) && !f.contains("Addasecret"))
+    }
+
+    /// A cold vault opens through Alt+O v with its header, no crash and
+    /// no row; Esc goes back to the composer.
+    #[test]
+    fn a_cold_vault_opens_empty_and_esc_closes_it() {
+        let (mut pty, _guard) = boot("probe-vault-cold", None);
+        let open = open_vault(&mut pty);
+        assert!(
+            open.contains("Vault") && open.contains(HEADER),
+            "Alt+O v did not open the vault pop-up:\n{open}"
+        );
+        assert!(
+            says_empty(&open),
+            "an empty vault does not say it holds no secrets:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, |f| {
+            f.contains(EMPTY_COMPOSER) && !f.contains(HEADER)
+        });
+        assert!(
+            back.contains(EMPTY_COMPOSER) && !back.contains(HEADER),
+            "Esc did not close the vault pop-up:\n{back}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Add stores the secret without painting its value; `r` paints it,
+    /// moving the highlight clears it, and adding the same name again
+    /// warns before anything is saved. Nothing in the config dir holds
+    /// the value in plain text.
+    #[test]
+    fn add_reveal_clears_on_move_and_overwrite_warns_before_save() {
+        let (mut pty, guard) = boot("probe-vault-add", None);
+        let start = pty.raw().len();
+        open_vault(&mut pty);
+        let after_a = add_secret(&mut pty, "AAA_K9", "v4lueAk9q");
+        assert!(
+            after_a.contains("AAA_K9"),
+            "AAA_K9 is not listed:\n{after_a}"
+        );
+        let listed = add_secret(&mut pty, "BBB_K9", "v4lueBk9q");
+        assert!(
+            listed.contains("AAA_K9") && listed.contains("BBB_K9"),
+            "both secrets are not listed:\n{listed}"
+        );
+        let before_reveal = since(&pty, start);
+        assert!(
+            !before_reveal.contains("v4lueAk9q") && !before_reveal.contains("v4lueBk9q"),
+            "a value was painted before `r`:\n{before_reveal}"
+        );
+
+        key(&mut pty, UP);
+        key(&mut pty, UP);
+        let at = pty.raw().len();
+        key(&mut pty, b"r");
+        let shown = frame(&mut pty, |f| {
+            f.contains("v4lueAk9q") || f.contains("v4lueBk9q")
+        });
+        assert!(
+            shown.contains("v4lueAk9q") || shown.contains("v4lueBk9q"),
+            "`r` did not reveal the highlighted value:\n{}",
+            since(&pty, at)
+        );
+        let revealed = if shown.contains("v4lueAk9q") {
+            "v4lueAk9q"
+        } else {
+            "v4lueBk9q"
+        };
+        key(&mut pty, DOWN);
+        let moved = frame(&mut pty, |f| !f.contains(revealed));
+        assert!(
+            !moved.contains(revealed)
+                && !moved.contains("v4lueAk9q")
+                && !moved.contains("v4lueBk9q"),
+            "the revealed value stayed on screen after the highlight moved:\n{moved}"
+        );
+        key(&mut pty, UP);
+        let back = frame(&mut pty, |f| f.contains(HEADER));
+        assert!(
+            !back.contains(revealed),
+            "moving back re-revealed the value without `r`:\n{back}"
+        );
+
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, |f| f.contains("Addasecret"));
+        pty.send(b"AAA_K9").unwrap();
+        let warned = frame(&mut pty, |f| f.contains("Alreadyinthevault"));
+        assert!(
+            warned.contains("Alreadyinthevault") && warned.contains("Addasecret"),
+            "typing an existing name gave no overwrite warning before save:\n{warned}"
+        );
+        key(&mut pty, ESC);
+        let closed = frame(&mut pty, |f| {
+            !f.contains("Addasecret") && f.contains(HEADER)
+        });
+        assert!(
+            !closed.contains("Addasecret") && closed.contains("AAA_K9"),
+            "Esc on the add form did not go back to the list:\n{closed}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+
+        for path in walk(&guard.0) {
+            let bytes = fs::read(&path).unwrap_or_default();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains("v4lueAk9q") && !text.contains("v4lueBk9q"),
+                "{} holds a secret value in plain text",
+                path.display()
+            );
+        }
+    }
+
+    /// Adding a name the vault already holds replaces its value: one
+    /// entry stays, and a reveal shows the new value and not the old.
+    #[test]
+    fn saving_over_a_warned_name_replaces_its_value() {
+        let (mut pty, _guard) = boot("probe-vault-overwrite", None);
+        open_vault(&mut pty);
+        add_secret(&mut pty, "OVR_K9", "firstV4lk9");
+        let after = add_secret(&mut pty, "OVR_K9", "secondV4lk9");
+        assert!(
+            after.contains("1secret"),
+            "saving over 'OVR_K9' did not keep a single entry:\n{after}"
+        );
+        pty.read_for(std::time::Duration::from_secs(2));
+        key(&mut pty, b"r");
+        let shown = frame(&mut pty, |f| {
+            f.contains("secondV4lk9") || f.contains("firstV4lk9")
+        });
+        assert!(
+            shown.contains("secondV4lk9") && !shown.contains("firstV4lk9"),
+            "after saving over 'OVR_K9' the reveal does not show the new value:\n{shown}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// A key pressed while a save runs leaves no "another action is
+    /// running" reason behind once the save reports.
+    #[test]
+    fn a_key_pressed_while_a_save_runs_leaves_no_stale_disabled_reason() {
+        let (mut pty, _guard) = boot("probe-vault-stale-block", None);
+        open_vault(&mut pty);
+        add_secret(&mut pty, "STL_K9", "oldV4lk9");
+        key(&mut pty, b"u");
+        let _ = frame(&mut pty, |f| f.contains("Ctrl+S"));
+        pty.send(b"newV4lk9").unwrap();
+        // Ctrl+S and a key with no action in one write: the key lands
+        // while the save is still running.
+        key(&mut pty, b"\x13x");
+        let done = frame(&mut pty, |f| f.contains("updatedinthevault"));
+        assert!(
+            done.contains("updatedinthevault"),
+            "the update reported no result:\n{done}"
+        );
+        pty.read_for(std::time::Duration::from_secs(2));
+        let settled = frame(&mut pty, |f| !f.contains("Anotheractionisrunning"));
+        assert!(
+            !settled.contains("Anotheractionisrunning"),
+            "the finished save left 'Another action is running' on the actions:\n{settled}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// A save in the sandbox shows the sandbox refusal and never paints
+    /// the value.
+    #[test]
+    fn a_save_in_the_sandbox_shows_the_refusal() {
+        let dir = fresh_config_dir("probe-vault-sandbox");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        secure_vault_password_file(&dir);
+        let mut pty = spawn_tui(&dir, &[("IS_SANDBOX", "1")]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"v");
+        let _ = frame(&mut pty, |f| f.contains(HEADER) && f.contains("secret"));
+        key(&mut pty, b"n");
+        let _ = frame(&mut pty, |f| f.contains("Addasecret"));
+        pty.send(b"SBX_K9").unwrap();
+        key(&mut pty, TAB);
+        pty.send(b"sbxV4lk9").unwrap();
+        key(&mut pty, CTRL_S);
+        let refused = frame(&mut pty, |f| f.to_lowercase().contains("sandbox"));
+        assert!(
+            refused.to_lowercase().contains("sandbox") && !refused.contains("sbxV4lk9"),
+            "a save in the sandbox did not show the sandbox refusal:\n{refused}"
+        );
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// `u` replaces the value: a reveal afterwards shows the new one and
+    /// not the old.
+    #[test]
+    fn update_replaces_the_value() {
+        let (mut pty, _guard) = boot("probe-vault-update", None);
+        open_vault(&mut pty);
+        add_secret(&mut pty, "UPD_K9", "oldV4lk9");
+        key(&mut pty, b"u");
+        let form = frame(&mut pty, |f| f.contains("UPD_K9") && f.contains("Ctrl+S"));
+        assert!(
+            form.contains("Ctrl+S"),
+            "`u` opened no update form:\n{form}"
+        );
+        pty.send(b"newV4lk9").unwrap();
+        key(&mut pty, CTRL_S);
+        let done = frame(&mut pty, |f| f.contains("updatedinthevault"));
+        assert!(
+            done.contains("updatedinthevault"),
+            "the update reported no result:\n{done}"
+        );
+        // The run is over once its result shows: after a short settle the
+        // other actions are free again.
+        pty.read_for(std::time::Duration::from_secs(2));
+        let settled = frame(&mut pty, |f| !f.contains("Anotheractionisrunning"));
+        assert!(
+            !settled.contains("Anotheractionisrunning"),
+            "the actions still say another action is running after the update finished:\n{settled}"
+        );
+        key(&mut pty, b"r");
+        let shown = frame(&mut pty, |f| {
+            f.contains("newV4lk9") || f.contains("oldV4lk9")
+        });
+        assert!(
+            shown.contains("newV4lk9") && !shown.contains("oldV4lk9"),
+            "after `u` the reveal does not show the new value:\n{shown}"
+        );
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+
+    /// An MCP server whose header refers to the secret shows in "used
+    /// by"; `D` asks first, names the server, keeps it on Enter by
+    /// default, and deletes it only on the explicit choice.
+    #[test]
+    fn used_by_names_the_server_and_delete_asks_first() {
+        let mcp = r#"{"mcpServers":{"docs-k9":{"type":"http","url":"http://127.0.0.1:9/mcp","headers":{"Authorization":"Bearer {{DOCS_K9}}"}}}}"#;
+        let (mut pty, _guard) = boot("probe-vault-delete", Some(mcp));
+        open_vault(&mut pty);
+        add_secret(&mut pty, "DOCS_K9", "docsV4lk9");
+        // Reopen so the "used by" scan runs on the stored secret.
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, |f| f.contains(EMPTY_COMPOSER));
+        let list = open_vault(&mut pty);
+        let list = if list.contains("docs-k9") {
+            list
+        } else {
+            frame(&mut pty, |f| f.contains("docs-k9"))
+        };
+        assert!(
+            list.contains("DOCS_K9") && list.contains("docs-k9"),
+            "the used-by column does not name MCP server 'docs-k9':\n{list}"
+        );
+
+        key(&mut pty, b"D");
+        let dialog = frame(&mut pty, |f| f.contains("Delete'DOCS_K9'?"));
+        assert!(
+            dialog.contains("Delete'DOCS_K9'?")
+                && dialog.contains("'docs-k9'")
+                && dialog.contains("Keepit"),
+            "`D` did not ask first, naming 'docs-k9':\n{dialog}"
+        );
+        key(&mut pty, ENTER);
+        let kept = frame(&mut pty, |f| !f.contains("Keepit") && f.contains(HEADER));
+        assert!(
+            kept.contains("DOCS_K9") && !kept.contains("Keepit"),
+            "Enter on the default choice did not keep the secret:\n{kept}"
+        );
+
+        key(&mut pty, b"D");
+        let _ = frame(&mut pty, |f| f.contains("Keepit"));
+        key(&mut pty, DOWN);
+        key(&mut pty, ENTER);
+        pty.read_for(HOTKEY_GAP);
+        let gone = frame(&mut pty, |f| !f.contains("Keepit") && says_empty(f));
+        assert!(
+            !gone.contains("Keepit") && says_empty(&gone),
+            "the confirmed delete did not empty the vault:\n{gone}"
+        );
+        key(&mut pty, ESC);
+        let _ = frame(&mut pty, |f| f.contains(EMPTY_COMPOSER));
+        let at = pty.raw().len();
+        pty.send(b".vault list\r").unwrap();
+        let _ = wait_for_squeezed_after(&mut pty, ".vaultlist", at, "`.vault list`");
+        pty.read_for(HOTKEY_GAP);
+        let after = squeezed(&since(&pty, at));
+        assert!(
+            !after
+                .rsplit(".vaultlist")
+                .next()
+                .unwrap_or("")
+                .contains("DOCS_K9"),
+            "`.vault list` still lists DOCS_K9 after the confirmed delete:\n{after}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// `?` inside the pop-up lists its keys.
+    #[test]
+    fn key_help_lists_the_vault_keys() {
+        let (mut pty, _guard) = boot("probe-vault-help", None);
+        open_vault(&mut pty);
+        key(&mut pty, b"?");
+        let mut help = frame(&mut pty, |f| f.contains("Keys"));
+        for _ in 0..15 {
+            if help.contains("reveal") && help.contains("update") && help.contains("delete") {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            let at = repaint_in_place(&mut pty);
+            help.push_str(&squeezed(&since(&pty, at)));
+        }
+        for word in ["reveal", "update", "delete", "add"] {
+            assert!(
+                help.to_lowercase().contains(word),
+                "the key help does not list the vault's '{word}' key:\n{help}"
+            );
+        }
+        key(&mut pty, ESC);
+        key(&mut pty, ESC);
+        quit_and_check(&mut pty);
+    }
+}
+
 mod macro_run_on_a_terminal {
     //! A prompt-less `--macro` run on a terminal starts no shell, so its
     //! tools are told the REPL's `COYOTE_UI` even where a bare run would
@@ -694,9 +1092,7 @@ mod main_screen_popups_and_chrome {
                 &format!("probe-save-{prefix}"),
                 &format!("command_prefix: {prefix}\n"),
             );
-            let at = pty.raw().len();
-            pty.send(format!("{sigil}session\r").as_bytes()).unwrap();
-            wait_for_squeezed_after(&mut pty, "entered session temp", at, "the enter divider");
+            start_temporary_session(&mut pty, &format!("{sigil}session"));
             dry_run_exchange(&mut pty, "kept-line-s4v");
             let at = pty.raw().len();
             pty.send(format!("{sigil}save session saved-s4v\r").as_bytes())
@@ -819,8 +1215,7 @@ mod footer_usage {
         write_fake_llm_config(&dir, &fake);
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         let sent = pty.raw().len();
         pty.send(b"hello\r").unwrap();
         wait_for_squeezed(&mut pty, "first reply u4a", "the first reply");
@@ -889,8 +1284,7 @@ mod footer_usage {
         let _fake = priced_turn(&dir, "priced reply p7c");
         let mut pty = spawn_tui(&dir, &[]);
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         let sent = pty.raw().len();
         pty.send(b"hello\r").unwrap();
         wait_for_squeezed(&mut pty, "priced reply p7c", "the priced reply");
@@ -1833,9 +2227,7 @@ mod session_undo_and_rename {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(40, 100).unwrap();
         pty.read_for(Duration::from_millis(400));
-        let at = pty.raw().len();
-        pty.send(b".session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the session");
+        start_temporary_session(&mut pty, ".session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-p7q\r").unwrap();
@@ -2387,9 +2779,7 @@ mod drained_undo_and_unsaved_exit {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(40, 100).unwrap();
         pty.read_for(Duration::from_millis(400));
-        let at = pty.raw().len();
-        pty.send(b".session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the session");
+        start_temporary_session(&mut pty, ".session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-d4n\r").unwrap();
@@ -6237,6 +6627,144 @@ mod skills_popup {
         key(&mut pty, ESC);
         let back = frame(&mut pty, 36, 120, |f| f.contains(EMPTY_COMPOSER));
         assert!(back.contains(EMPTY_COMPOSER), "{back}");
+        quit_and_check(&mut pty);
+    }
+}
+
+mod sessions_popup {
+    //! The Sessions pop-up from a bare `/session`: Enter on its first row
+    //! starts a temporary session, a saved session is listed by age and
+    //! `D` deletes its file after asking, and inside a session the pop-up
+    //! marks it and `x` exits it.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const TITLE: &str = "\u{250c}Sessions";
+    const TEMP_ROW: &str = "+Startatemporarysession";
+    const EMPTY_COMPOSER: &str = "Typeapromptora/command";
+
+    fn boot_in(dir: &Path) -> Pty {
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn open_with_bare_session(pty: &mut Pty, expect: &str) -> String {
+        pty.send(b"/session").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+        let expect = squeezed(expect);
+        frame(pty, |f| f.contains(TITLE) && f.contains(&expect))
+    }
+
+    fn saved_session(dir: &Path, name: &str) -> PathBuf {
+        let path = dir.join("sessions").join(format!("{name}.yaml"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "messages: []\n").unwrap();
+        path
+    }
+
+    #[test]
+    fn bare_session_then_enter_starts_a_temporary_session() {
+        let dir = fresh_config_dir("probe-sessions-temp");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut pty = boot_in(&dir);
+        let open = open_with_bare_session(&mut pty, TEMP_ROW);
+        assert!(
+            open.contains("start(/session)") && open.contains("sortedbylastchange"),
+            "bare /session did not open the pop-up on its temporary row:\n{open}"
+        );
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            "entered session temp",
+            at,
+            "the temporary session",
+        );
+        let after = frame(&mut pty, |f| {
+            !f.contains(TITLE) && f.contains("sessiontemp")
+        });
+        assert!(
+            !after.contains(TITLE) && after.contains("sessiontemp"),
+            "Enter on the first row did not close the pop-up into a temporary session:\n{after}"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    fn d_deletes_only_the_highlighted_session_after_asking() {
+        let dir = fresh_config_dir("probe-sessions-delete");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let gone = saved_session(&dir, "old-notes-k7");
+        let kept = saved_session(&dir, "keep-notes-k7");
+        let mut pty = boot_in(&dir);
+        let open = open_with_bare_session(&mut pty, "old-notes-k7");
+        assert!(
+            open.contains("Today") && open.contains("keep-notes-k7"),
+            "the saved sessions are not listed under Today:\n{open}"
+        );
+        // Newest first, and the older file was written first.
+        key(&mut pty, DOWN);
+        key(&mut pty, DOWN);
+        key(&mut pty, b"D");
+        let dialog = frame(&mut pty, |f| f.contains("Deletesession'old-notes-k7'?"));
+        assert!(
+            dialog.contains("Keepit"),
+            "`D` did not ask before deleting:\n{dialog}"
+        );
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        let done = frame(&mut pty, |f| {
+            f.contains("Deletedglobalsession'old-notes-k7'.")
+        });
+        assert!(
+            done.contains("keep-notes-k7"),
+            "the delete did not report or the other session left the list:\n{done}"
+        );
+        assert!(
+            !gone.exists(),
+            "the highlighted session's file is still there"
+        );
+        assert!(kept.exists(), "the other session's file was deleted");
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, |f| f.contains(EMPTY_COMPOSER));
+        assert!(back.contains(EMPTY_COMPOSER), "{back}");
+        quit_and_check(&mut pty);
+    }
+
+    #[test]
+    fn inside_a_session_the_popup_offers_to_exit_it() {
+        let dir = fresh_config_dir("probe-sessions-inside");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "command_prefix: slash\n");
+        let mut pty = boot_in(&dir);
+        start_temporary_session(&mut pty, "/session");
+        let open = open_with_bare_session(&mut pty, "exit'temp'");
+        assert!(
+            open.contains("start:you'rein'temp'"),
+            "inside a session the temporary row is not disabled with its reason:\n{open}"
+        );
+        key(&mut pty, b"x");
+        let exited = frame(&mut pty, |f| {
+            !f.contains(TITLE) && f.contains("nosession") && f.contains(EMPTY_COMPOSER)
+        });
+        assert!(
+            !exited.contains(TITLE) && exited.contains("nosession"),
+            "`x` did not close the pop-up and exit the session:\n{exited}"
+        );
         quit_and_check(&mut pty);
     }
 }
