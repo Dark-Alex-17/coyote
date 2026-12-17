@@ -136,25 +136,60 @@ impl Asking {
     }
 
     fn rebuild(&mut self) {
-        let mut fields = vec![Field::text(PROVIDER, &self.provider).locked()];
-        fields.extend(self.answered.iter().map(|answered| {
+        self.form = self.form_skipping(0);
+    }
+
+    /// The form with its first `skip` locked fields left out.
+    fn form_skipping(&self, skip: usize) -> FormState {
+        let provider = Field::text(PROVIDER, &self.provider).locked();
+        let answered = self.answered.iter().map(|answered| {
             let field = if answered.masked {
                 Field::secret(&answered.label, &answered.shown)
             } else {
                 Field::text(&answered.label, &answered.shown)
             };
             field.locked()
-        }));
+        });
+        let fields = std::iter::once(provider)
+            .chain(answered)
+            .skip(skip)
+            .collect();
         let mut form = FormState::new(fields).label_width(LABEL_WIDTH);
         if let Some(question) = &self.question {
             form.append(question_field(question));
         }
-        form.set_notes(&[format!(
-            "Saved to {} (with a backup). Restart coyote for the change to take effect.",
-            self.config_path
-        )]);
+        // Only a failed or cancelled add sets the banner, and then nothing
+        // was saved.
+        if self.banner.is_none() {
+            form.set_notes(&[format!(
+                "Saved to {} (with a backup). Restart coyote for the change to take effect.",
+                self.config_path
+            )]);
+        }
         form.set_banner(self.banner.clone());
-        self.form = form;
+        form
+    }
+
+    /// With no question to focus the form shows its top, so when it does
+    /// not fit in `inner` this leaves out the oldest answers until it
+    /// does, keeping the note at its end in view. Gives back that form
+    /// and the range of rows it shows.
+    fn tail(&self, inner: Rect) -> Option<(FormState, String)> {
+        if self.question.is_some() {
+            return None;
+        }
+        let full = self.form.scroll_range(inner)?;
+        let (_, total) = full.rsplit_once('/')?;
+        let total: u16 = total.parse().ok()?;
+        let form = (1..=self.answered.len())
+            .map(|skip| self.form_skipping(skip))
+            .find(|form| form.scroll_range(inner).is_none())?;
+        // The form keeps a blank row above and below what it shows.
+        let shown = (2..=inner.height)
+            .find(|&height| form.scroll_range(Rect { height, ..inner }).is_none())?
+            - 2;
+        let first = total.saturating_sub(shown) + 1;
+        Some((form, format!("{first}-{total}/{total}")))
     }
 
     /// A question asked again drops the answer it refused, so each label
@@ -596,7 +631,11 @@ fn draw_form(asking: &Asking, upper: Rect, buf: &mut Buffer, theme: &Theme) {
     };
     let inner = Block::bordered().inner(placed.0);
     let title = format!("Add a client: {}", asking.provider);
-    let range = form.scroll_range(inner);
+    let tail = asking.tail(inner);
+    let (form, range) = match &tail {
+        Some((form, range)) => (form, Some(range.clone())),
+        None => (form, form.scroll_range(inner)),
+    };
     draw_box(placed, &title, range, asking.hints(), buf, theme);
     FormView { state: form, theme }.render(inner, buf);
 }
@@ -898,6 +937,12 @@ mod tests {
                 assert!(screen.contains(shown), "{shown}: {screen}");
             }
             assert!(!screen.contains("sk-lab"), "{screen}");
+            for note in [
+                format!("Saved to {CONFIG_PATH} (with a backup)."),
+                "for the change to take effect.".to_string(),
+            ] {
+                assert!(screen.contains(&note), "{note}: {screen}");
+            }
             assert!(hint_row(&screen).contains("Esc close"), "{screen}");
             insta::assert_snapshot!(format!("client_add_questions_{width}x{height}"), screen);
         }
@@ -1165,6 +1210,9 @@ mod tests {
         for (width, height) in [(120, 36), (80, 24)] {
             let screen = draw(&state, width, height);
             assert!(screen.contains("No client added."), "{screen}");
+            for saved in ["Saved to", "Restart coyote"] {
+                assert!(!screen.contains(saved), "{saved}: {screen}");
+            }
             assert!(hint_row(&screen).contains("Esc close"), "{screen}");
             insta::assert_snapshot!(format!("client_add_failed_{width}x{height}"), screen);
         }
