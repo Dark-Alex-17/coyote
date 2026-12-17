@@ -3,6 +3,7 @@ use super::*;
 use crate::function::prompt_channel::{MARKER, OUT_FD_ENV, REPLY_ENV};
 use std::fs::File;
 use std::io::{self, BufRead, Read};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::mpsc;
 use std::thread;
@@ -22,6 +23,43 @@ fn read_one_line(path: &str) -> mpsc::Receiver<io::Result<Option<String>>> {
         tx.send(result).unwrap();
     });
     rx
+}
+
+/// What a stalled Git Bash run leaves behind: the server's queue, the
+/// stdout lines the pump saw, the processes still alive and the tail of
+/// the shell's trace, each line stamped with its time and subshell pid.
+fn stall_report(shared: &Shared, seen: &[String], trace: &Path) -> String {
+    let delivery = shared.delivery.lock().unwrap();
+    let queue = format!(
+        "queued lines {:?}, waiting clients {}, acceptors {}, accepted {}, closed {}",
+        delivery.lines,
+        delivery.clients.len(),
+        delivery.acceptors,
+        delivery.accepted,
+        delivery.closed
+    );
+    drop(delivery);
+    let processes = Command::new("tasklist")
+        .args(["/fo", "csv", "/nh"])
+        .output()
+        .map(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .filter(|line| {
+                    [
+                        "bash", "sh", "jq", "sleep", "od", "head", "tr", "tput", "cat",
+                    ]
+                    .iter()
+                    .any(|name| line.starts_with(&format!("\"{name}.exe\"")))
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_else(|err| format!("tasklist failed: {err}"));
+    let trace = std::fs::read_to_string(trace).unwrap_or_else(|err| format!("no trace: {err}"));
+    let lines: Vec<&str> = trace.lines().collect();
+    let tail = lines[lines.len().saturating_sub(150)..].join("\n");
+    format!("server: {queue}\nstdout seen: {seen:?}\nprocesses:\n{processes}\ntrace tail:\n{tail}")
 }
 
 #[test]
@@ -215,9 +253,17 @@ fn git_bash_confirms_twice_through_the_named_pipe() {
         "jq must resolve on windows; a silent skip would hide the harness"
     );
     let mut server = Server::open().unwrap();
+    let shared = Arc::clone(&server.shared);
+    let trace = std::env::temp_dir().join(format!(
+        "coyote-git-bash-trace-{}-{}.log",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
     let mut cmd = Command::new(bash);
     cmd.arg("-c")
         .arg(concat!(
+            "exec 7>\"$COYOTE_TEST_TRACE\"; BASH_XTRACEFD=7; ",
+            "PS4='+ ${EPOCHREALTIME} ${BASHPID} '; set -x; ",
             "source \"$PROMPT_UTILS\"; ",
             "a=\"$(confirm \"First? e2e-x7x\")\"; echo \"first=$a\"; ",
             "b=\"$(confirm \"Second? e2e-x7x\")\"; echo \"second=$b\""
@@ -229,6 +275,10 @@ fn git_bash_confirms_twice_through_the_named_pipe() {
         .env(REPLY_ENV, server.env_value())
         .env("TERM", "xterm-256color")
         .env("PROMPT_UTILS", HELPER.replace('\\', "/"))
+        .env(
+            "COYOTE_TEST_TRACE",
+            trace.to_string_lossy().replace('\\', "/"),
+        )
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -242,12 +292,15 @@ fn git_bash_confirms_twice_through_the_named_pipe() {
         text
     });
     let stdout = child.stdout.take().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let pump_seen = Arc::clone(&seen);
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
         let mut answers = [json!(true), json!(false)].into_iter();
         let mut printed = Vec::new();
         for line in io::BufReader::new(stdout).lines() {
             let line = line.unwrap();
+            pump_seen.lock().unwrap().push(line.clone());
             if line.trim_start().as_bytes().starts_with(MARKER) {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let id = req["coyote_prompt"]["id"].as_str().unwrap();
@@ -261,16 +314,19 @@ fn git_bash_confirms_twice_through_the_named_pipe() {
     let printed = match rx.recv_timeout(Duration::from_secs(30)) {
         Ok(printed) => printed,
         Err(mpsc::RecvTimeoutError::Timeout) => {
+            let report = stall_report(&shared, &seen.lock().unwrap(), &trace);
             let _ = child.kill();
-            panic!("bash did not get through both prompts in time");
+            panic!("bash did not get through both prompts in time\n{report}");
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
+            let report = stall_report(&shared, &seen.lock().unwrap(), &trace);
             let _ = child.kill();
-            panic!("the stdout pump died before bash finished");
+            panic!("the stdout pump died before bash finished\n{report}");
         }
     };
     let status = child.wait().unwrap();
     let stderr = stderr_thread.join().unwrap();
+    let _ = std::fs::remove_file(&trace);
     assert!(status.success(), "{status}: {stderr}");
     assert_eq!(printed, ["first=1", "second=0"], "{stderr}");
     assert_eq!(stderr, "");
