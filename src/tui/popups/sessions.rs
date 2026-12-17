@@ -186,6 +186,19 @@ impl Data {
             .find(|entry| entry.key() == key)
             .map(Row::Saved)
     }
+
+    /// Why `entry` cannot be opened: a global session with a workspace
+    /// twin of the same name and agent, which `.session` and `.agent`
+    /// open in its place.
+    fn shadowing(&self, entry: &Entry) -> Option<String> {
+        let twin = entry.scope == SessionScope::Global
+            && self.entries.iter().any(|other| {
+                other.scope == SessionScope::Workspace
+                    && other.name == entry.name
+                    && other.agent == entry.agent
+            });
+        twin.then(|| format!("the workspace session '{}' has the same name", entry.name))
+    }
 }
 
 /// How long ago `modified` was, as the list shows it.
@@ -517,10 +530,11 @@ impl State {
             return PopupOutcome::None;
         };
         let selected = self.selected();
-        data.row(selected.as_deref())
-            .map_or(PopupOutcome::None, |row| {
-                PopupOutcome::ToComposer(row.line())
-            })
+        match data.row(selected.as_deref()) {
+            Some(Row::Saved(entry)) if data.shadowing(entry).is_some() => PopupOutcome::None,
+            Some(row) => PopupOutcome::ToComposer(row.line()),
+            None => PopupOutcome::None,
+        }
     }
 
     fn act(&mut self, key: PopupKey) -> PopupOutcome {
@@ -674,10 +688,14 @@ impl State {
             (Row::Saved(_), None) => "open",
             (Row::Saved(_), Some(_)) => "switch",
         };
+        let shadow = match row {
+            Row::Saved(entry) => data.shadowing(entry),
+            Row::Temp => None,
+        };
         let mut actions = vec![
             Action {
                 command: Some(row.line()),
-                disabled: inside.clone(),
+                disabled: inside.clone().or(shadow),
                 ..Action::new("Enter", enter)
             },
             Action {
@@ -1102,6 +1120,65 @@ mod tests {
         assert!(wide.contains(REQUIRED), "{wide}");
         press(&mut state, PopupKey::Esc);
         assert_eq!(state.pane(), PopupPane::List);
+    }
+
+    #[test]
+    fn a_name_with_a_space_reaches_the_session_arm_whole() {
+        let mut state = state_with(data());
+        press(&mut state, PopupKey::Act('n'));
+        type_text(&mut state, "my notes");
+        let line = leave(press(&mut state, PopupKey::Enter));
+        assert_eq!(line, ".session my notes");
+        let (cmd, args) = crate::repl::parse_command(&line, live_prefix()).unwrap();
+        assert_eq!((cmd.as_ref(), args), (".session", Some("my notes")));
+    }
+
+    /// `.session shared` opens the workspace file, so the global twin's
+    /// row must not offer it; delete goes by path and stays.
+    #[test]
+    fn a_global_session_with_a_workspace_twin_cannot_be_opened() {
+        let mut data = data();
+        data.entries = vec![
+            entry("shared", SessionScope::Workspace, None, HOUR),
+            entry("shared", SessionScope::Global, None, 2 * HOUR),
+            entry("shared", SessionScope::Global, Some("writer"), 3 * HOUR),
+        ];
+        let mut state = state_with(data);
+        let reason = "the workspace session 'shared' has the same name";
+
+        select(&mut state, "shared");
+        assert_eq!(state.selected().as_deref(), Some("shared (workspace)"));
+        assert_eq!(disabled(&state, "Enter"), None);
+        assert_eq!(leave(press(&mut state, PopupKey::Enter)), ".session shared");
+
+        press(&mut state, PopupKey::Down);
+        assert_eq!(state.selected().as_deref(), Some("shared (global)"));
+        assert_eq!(disabled(&state, "Enter").as_deref(), Some(reason));
+        assert_eq!(disabled(&state, "D"), None);
+        assert!(matches!(
+            press(&mut state, PopupKey::Enter),
+            PopupOutcome::None
+        ));
+        assert!(matches!(
+            press(&mut state, PopupKey::Act('c')),
+            PopupOutcome::None
+        ));
+        let wide = draw(&state, 120, 36);
+        assert!(
+            wide.contains("open: the workspace session 'shared'"),
+            "{wide}"
+        );
+        press(&mut state, PopupKey::Act('D'));
+        assert_eq!(state.pane(), PopupPane::Dialog);
+        press(&mut state, PopupKey::Esc);
+
+        press(&mut state, PopupKey::Down);
+        assert_eq!(state.selected().as_deref(), Some("shared (writer, global)"));
+        assert_eq!(disabled(&state, "Enter"), None);
+        assert_eq!(
+            leave(press(&mut state, PopupKey::Enter)),
+            ".agent writer shared"
+        );
     }
 
     #[test]
