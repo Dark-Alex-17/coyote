@@ -29,8 +29,6 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
-#[cfg(test)]
-use std::cell::Cell;
 use std::sync::mpsc;
 
 const LOADING: &str = "Loading...";
@@ -70,11 +68,6 @@ const BARE_COMMANDS: [(&str, PopupId); 11] = [
     ("agent", PopupId::Agents),
 ];
 
-#[cfg(test)]
-thread_local! {
-    static ESC_IGNORED: Cell<bool> = const { Cell::new(false) };
-}
-
 impl PopupId {
     /// The area a command named `name` (no sigil, no arguments) opens.
     pub(crate) fn from_command(name: &str) -> Option<Self> {
@@ -97,24 +90,6 @@ impl PopupId {
             self,
             PopupId::SignIn | PopupId::McpAdd | PopupId::ClientAdd | PopupId::AgentVars
         )
-    }
-}
-
-/// Makes the open pop-up answer Esc with `PopupOutcome::None` on this
-/// thread, as one that backs out of a field would, until the guard drops.
-#[cfg(test)]
-fn ignore_esc() -> IgnoredEsc {
-    ESC_IGNORED.with(|ignored| ignored.set(true));
-    IgnoredEsc
-}
-
-#[cfg(test)]
-struct IgnoredEsc;
-
-#[cfg(test)]
-impl Drop for IgnoredEsc {
-    fn drop(&mut self) {
-        ESC_IGNORED.with(|ignored| ignored.set(false));
     }
 }
 
@@ -385,10 +360,6 @@ impl Popup {
     }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
-        #[cfg(test)]
-        if key == PopupKey::Esc && ESC_IGNORED.with(Cell::get) {
-            return PopupOutcome::None;
-        }
         match self {
             Popup::Mcp(state) => state.on_key(key, cx),
             Popup::Tools(state) => state.on_key(key, cx),
