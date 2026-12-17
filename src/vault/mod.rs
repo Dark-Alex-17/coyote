@@ -230,7 +230,7 @@ impl Vault {
         require_human(prompter, format_args!("add secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.set_secret_value(secret_name, &secret_value)?;
-        announce(&format!("✓ Secret '{secret_name}' added to the vault."));
+        announce(&format!("✓ Secret '{secret_name}' added to the vault.")); // debris-exempt: the vault's existing output
 
         Ok(())
     }
@@ -278,7 +278,7 @@ impl Vault {
         require_human(prompter, format_args!("update secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.update_secret_value(secret_name, &secret_value)?;
-        announce(&format!("✓ Secret '{secret_name}' updated in the vault."));
+        announce(&format!("✓ Secret '{secret_name}' updated in the vault.")); // debris-exempt: the vault's existing output
 
         Ok(())
     }
