@@ -1346,6 +1346,19 @@ pub(super) mod tests {
         ));
     }
 
+    #[test]
+    fn c_sends_nothing_for_an_agent_name_with_whitespace() {
+        let mut state = loaded(Data {
+            agents: vec![agent("my agent", "", Vec::new())],
+            ..Data::default()
+        });
+        highlight(&mut state, "my agent");
+        assert!(matches!(
+            state.on_key(PopupKey::Act('c'), &WIDE),
+            PopupOutcome::None
+        ));
+    }
+
     /// `i`, `E` and `x` act on the running agent, and only on its row.
     #[test]
     fn info_edit_and_exit_leave_only_for_the_running_agent() {

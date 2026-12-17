@@ -315,7 +315,7 @@ fn a_bare_models_opens_the_models_popup_like_model() {
 }
 
 #[test]
-fn no_sub_popup_opens_on_a_bare_command() {
+fn only_areas_open_on_a_bare_command() {
     for id in AREAS {
         assert!(id.opens_on_bare_command(), "{id:?}");
     }
