@@ -23,6 +23,7 @@ mod vault;
 use super::keys::PopupPane;
 use super::theme::Theme;
 use crate::config::RequestContext;
+use crate::prompt::{PromptAnswer, PromptRequest};
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -30,6 +31,7 @@ use ratatui::text::Line;
 use ratatui::widgets::{Clear, Paragraph};
 #[cfg(test)]
 use std::cell::Cell;
+use std::sync::mpsc;
 
 const LOADING: &str = "Loading...";
 const CLOSE_HINT: &str = "Esc close";
@@ -455,7 +457,21 @@ impl Popup {
             Popup::Tools(state) => state.on_context(cx),
             Popup::Vault(state) => state.on_context(cx),
             Popup::Clients(state) => state.on_context(cx),
+            Popup::ClientAdd(state) => state.on_context(cx),
             _ => {}
+        }
+    }
+
+    /// Offers a question its running action asked to the pop-up, which
+    /// may ask it inside itself; one it does not take is handed back.
+    pub(crate) fn take_question(
+        &mut self,
+        req: Box<PromptRequest>,
+        reply: mpsc::Sender<PromptAnswer>,
+    ) -> Result<(), (Box<PromptRequest>, mpsc::Sender<PromptAnswer>)> {
+        match self {
+            Popup::ClientAdd(state) => state.take_question(req, reply),
+            _ => Err((req, reply)),
         }
     }
 
