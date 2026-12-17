@@ -13635,10 +13635,8 @@ mod mesh_docs {
             stale,
             "drops the route (in rnsd's table as well as its own), asks the network for a new one once, and tries the link once more before it reports anything",
             "every route over that interface counts as stale before its next request",
-            "the trusted sessions and the propagation nodes it reached in fewer hops when it went down, and that are now reached the long way round over another interface, are asked for once more",
-            "A route over an interface that is up with no more hops than that is left alone, and so is every route when nothing is known of what the upstream reached, as at session start: a hub that flaps never takes away a shorter route over the LAN.",
+            "when an upstream or a LAN comes back, Coyote asks for no route of its own and leaves the routes rnsd holds alone",
             "has come back since the route was last heard (rnsd's row or this session's own copy, whichever is later, when rnsd is the session's only way in)",
-            "A route over an interface that is up always wins over one over an interface that is down, whatever their hops.",
             "`rnpath -d` is no longer needed after a move.",
             "A link that does not come up over a route on an interface that is up, and not just asked for, gets the same drop, one ask and one more try; background requests do that at most once a minute per session (a retry inside the minute only tries the link once more), while a command you type always does.",
             "A link that came up but could not carry the request is reported as it is.",
@@ -13648,6 +13646,10 @@ mod mesh_docs {
                 "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
             );
         }
+        assert!(
+            !moving.contains("long way round"),
+            "Mesh-Deployment.md's Moving between networks section still says routes are asked for again the long way round"
+        );
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
             stale,

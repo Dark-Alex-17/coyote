@@ -9,7 +9,6 @@
 
 use crate::mesh::lan_count::{RnsdLanReader, RnsdTcpInterface};
 use crate::mesh::redact_hashes;
-use crate::mesh::routes::LanId;
 use log::debug;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -22,9 +21,7 @@ use tokio::time::{Interval, MissedTickBehavior, interval_at};
 pub(crate) const UPSTREAM_POLL: Duration = Duration::from_secs(10);
 
 /// The quiet a transition needs before it is greeted: a reconnect or address change seen
-/// within this of the last one belongs to the same transition. Return home reads it too
-/// (`begin_return_home_transition`): a sighting within this of a transition's start asks
-/// nothing it already asked.
+/// within this of the last one belongs to the same transition.
 pub(crate) const GREETING_DEBOUNCE_SECS: u64 = 30;
 
 /// `GREETING_DEBOUNCE_SECS` as a duration.
@@ -179,40 +176,6 @@ pub(crate) struct SettleStep {
     pub settled: Option<(tokio::time::Instant, UpstreamChange)>,
 }
 
-/// Whether the local rnsd's AutoInterfaces reach anyone. A LAN that goes from nobody to
-/// somebody has come back, and the routes the long way round may have a shorter one
-/// over it.
-#[derive(Debug, Default)]
-pub(crate) struct LanPresence {
-    seen: BTreeMap<LanId, u64>,
-    lost: Vec<LanId>,
-}
-
-impl LanPresence {
-    /// Folds one reading of `counts` (interface, hosts it reaches; `None` unread) in and
-    /// returns the interfaces that reach someone now and reached nobody at the last
-    /// reading; one that went the other way is kept for `take_lost`. An interface's first
-    /// reading is no transition, and an unread one keeps the last count.
-    pub(crate) fn observe(&mut self, counts: &[(LanId, Option<u64>)]) -> Vec<LanId> {
-        let mut gained = Vec::new();
-        for (lan, count) in counts {
-            let Some(count) = count else { continue };
-            match self.seen.insert(*lan, *count) {
-                Some(0) if *count > 0 => gained.push(*lan),
-                Some(before) if before > 0 && *count == 0 => self.lost.push(*lan),
-                _ => {}
-            }
-        }
-        gained
-    }
-
-    /// The interfaces that went from reaching someone to reaching nobody since this was
-    /// last taken.
-    pub(crate) fn take_lost(&mut self) -> Vec<LanId> {
-        std::mem::take(&mut self.lost)
-    }
-}
-
 /// What the watch saw last: each rnsd TCP interface's online state, and the host's
 /// addresses. Neither is set before its first reading, which only sets it.
 #[derive(Debug, Default)]
@@ -223,8 +186,6 @@ pub(crate) struct UpstreamWatch {
     /// been down then, or have dropped and come back inside one poll, so the next
     /// reading that finds it online counts as a reconnect once more.
     after_move: bool,
-    /// The interfaces seen going down since `take_went_down` last ran.
-    went_down: Vec<String>,
 }
 
 impl UpstreamWatch {
@@ -235,7 +196,6 @@ impl UpstreamWatch {
             rnsd: None,
             addresses,
             after_move: false,
-            went_down: Vec::new(),
         }
     }
 
@@ -279,7 +239,6 @@ impl UpstreamWatch {
                 }
                 (Some(true), false) => {
                     transitions.record(name, TransitionKind::Down, now);
-                    self.went_down.push(name.clone());
                 }
                 _ => {}
             }
@@ -296,12 +255,6 @@ impl UpstreamWatch {
             back.extend(online);
         }
         back
-    }
-
-    /// The interfaces that went down, online at one reading and offline at the next, since
-    /// this was last taken. One that was never seen online never went down.
-    pub(crate) fn take_went_down(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.went_down)
     }
 
     /// Folds one reading of the host's addresses in and returns the interfaces whose
@@ -372,11 +325,6 @@ impl UpstreamPoll {
             self.settle_at = None;
             self.tick().await;
         }
-    }
-
-    /// The rnsd interfaces the readings saw go down since this was last taken.
-    pub(crate) fn take_went_down(&mut self) -> Vec<String> {
-        self.watch.take_went_down()
     }
 
     /// One poll: one read of rnsd when there is one (serialised with every other read
@@ -1010,11 +958,10 @@ mod tests {
     }
 
     /// The reads run every `UPSTREAM_POLL`, and every `SETTLE_READ` while a transition
-    /// settles: a return home asked at the first sighting goes out within about 15 s of
-    /// the transition, and the debounce is read finely enough to merge what one switch
-    /// does.
+    /// settles: the debounce is read finely enough to merge what one switch does, and a
+    /// flapping upstream is settled within `SETTLE_CAP`.
     #[test]
-    fn the_watch_reads_often_enough_for_the_debounce_and_return_home() {
+    fn the_watch_reads_often_enough_for_the_debounce() {
         assert_eq!(GREETING_DEBOUNCE_SECS, 30);
         assert!(UPSTREAM_POLL <= Duration::from_secs(10));
         assert!(SETTLE_READ < GREETING_DEBOUNCE);
@@ -1033,61 +980,6 @@ mod tests {
         }
         poll.tick_for(true).await;
         assert_eq!(started.elapsed(), SETTLE_READ, "the first wait's deadline");
-    }
-
-    /// An upstream goes down only from online: one offline at the join read that comes
-    /// up later is a first connect, which leaves nothing for return home to remember, and
-    /// one that drops after it was up is taken once.
-    #[test]
-    fn only_an_upstream_seen_online_goes_down() {
-        let transitions = InterfaceTransitions::default();
-        let now = SystemTime::now();
-        let mut watch = UpstreamWatch::default();
-        watch.seed_rnsd(&[tcp(RELAY, false)]);
-        assert_eq!(
-            watch.observe_rnsd(&[tcp(RELAY, true)], &transitions, now),
-            [RELAY]
-        );
-        assert!(
-            watch.take_went_down().is_empty(),
-            "the session-start connect"
-        );
-        watch.observe_rnsd(&[tcp(RELAY, false)], &transitions, now);
-        assert_eq!(watch.take_went_down(), [RELAY]);
-        assert!(watch.take_went_down().is_empty());
-    }
-
-    /// An rnsd AutoInterface that goes from nobody to somebody has come back; its first
-    /// reading, an unread count, and a LAN that keeps its hosts or loses them are no such
-    /// change.
-    #[test]
-    fn a_lan_that_reaches_hosts_again_is_seen_once() {
-        let mut presence = LanPresence::default();
-        let read = |count: Option<u64>| vec![(LanId::RnsdAuto, count)];
-        assert!(
-            presence.observe(&read(Some(0))).is_empty(),
-            "the first reading"
-        );
-        assert!(presence.observe(&read(None)).is_empty(), "unread");
-        assert_eq!(presence.observe(&read(Some(2))), [LanId::RnsdAuto]);
-        assert!(
-            presence.observe(&read(Some(3))).is_empty(),
-            "still reaching hosts"
-        );
-        assert!(presence.take_lost().is_empty(), "nothing lost yet");
-        assert!(presence.observe(&read(Some(0))).is_empty(), "lost them");
-        assert_eq!(presence.take_lost(), [LanId::RnsdAuto], "the loss is kept");
-        assert!(presence.take_lost().is_empty(), "and taken once");
-        assert_eq!(
-            presence.observe(&read(Some(1))),
-            [LanId::RnsdAuto],
-            "back again"
-        );
-        let mut fresh = LanPresence::default();
-        assert!(
-            fresh.observe(&read(Some(4))).is_empty(),
-            "a LAN first read with hosts is no transition"
-        );
     }
 
     /// A host that moves from Ethernet to Wi-Fi to a cafe network: each move is read as a

@@ -87,7 +87,7 @@ use crate::mesh::request::{
     OriginName, PathHash, RefusalCode, RequestError, RequestOptions, STATUS_PATH, redact_hashes,
     request as link_request, short,
 };
-use crate::mesh::routes::{Affected, LanId, LinkTry, RNSD_LAN, RouteBook, Routes};
+use crate::mesh::routes::{Affected, LinkTry, RouteBook, Routes};
 use crate::mesh::sent_threads::SentThreads;
 use crate::mesh::session_directory::SessionDirectory;
 use crate::mesh::shares::ShareLocations;
@@ -97,8 +97,8 @@ use crate::mesh::trust::{
     parse_hash, row_derives,
 };
 use crate::mesh::upstream::{
-    GREETING_DEBOUNCE, InterfaceTransitions, LanPresence, MoveGreeting, TransitionSettle,
-    UpstreamChange, UpstreamPoll, host_addresses,
+    InterfaceTransitions, MoveGreeting, TransitionSettle, UpstreamChange, UpstreamPoll,
+    host_addresses,
 };
 use crate::mesh::{
     PATH_REQUEST_TIMEOUT, Rfc3339, age_text, canonical_hash, display_text, hex_lower, identity,
@@ -123,8 +123,8 @@ use rns_transport::iface::local::LocalUnixEndpoint;
 use rns_transport::iface::tcp_client::TcpClient;
 use rns_transport::stamp::StampPolicy;
 use rns_transport::transport::{
-    AnnounceEvent, DialFailureKind, DisconnectReason, InterfaceEvent, InterfaceEventKind,
-    SharedInstanceEndpoint, SharedInstanceEvent, SharedInstanceOptions, Transport, TransportConfig,
+    AnnounceEvent, DialFailureKind, DisconnectReason, InterfaceEvent, SharedInstanceEndpoint,
+    SharedInstanceEvent, SharedInstanceOptions, Transport, TransportConfig,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -915,11 +915,6 @@ pub(crate) struct MeshRuntime {
     interface_transitions: InterfaceTransitions,
     /// This node's own interfaces' state and the paths a network change made suspect.
     route_book: RouteBook,
-    /// The destinations return home already asked a shorter path for in the transition
-    /// being settled, so each is asked once per transition.
-    return_home_asked: parking_lot::Mutex<HashSet<String>>,
-    /// When the return-home transition began, so sightings a read apart share it.
-    return_home_began: parking_lot::Mutex<Option<std::time::Instant>>,
     held_path_warm_up: Arc<HeldPathWarmUp>,
     #[cfg(test)]
     held_path_source: parking_lot::Mutex<Option<Arc<dyn HeldPathSource>>>,
@@ -1201,8 +1196,6 @@ impl MeshRuntime {
             rnsd_lan,
             interface_transitions: InterfaceTransitions::default(),
             route_book: RouteBook::default(),
-            return_home_asked: parking_lot::Mutex::new(HashSet::new()),
-            return_home_began: parking_lot::Mutex::new(None),
             held_path_warm_up: Arc::default(),
             #[cfg(test)]
             held_path_source: parking_lot::Mutex::new(None),
@@ -1799,7 +1792,7 @@ impl MeshRuntime {
     }
 
     /// The reader as everything that judges by rnsd's state takes it (routes, the LAN row,
-    /// the silent-LAN note, the return-home LAN check).
+    /// the silent-LAN note).
     fn rnsd_known(&self) -> Option<&RnsdLanReader> {
         self.rnsd_lan.as_ref()
     }
@@ -1818,35 +1811,11 @@ impl MeshRuntime {
         &self.route_book
     }
 
-    /// The destinations a returned interface asks a shorter route for: the sessions the
-    /// peer table holds that this node trusts, and the filed propagation nodes.
-    fn return_home_wanted(&self) -> HashSet<String> {
-        let mut wanted: HashSet<String> = self
-            .peers
-            .snapshot()
-            .into_iter()
-            .filter(|peer| self.trusts_row(peer))
-            .map(|peer| peer.destination_hash)
-            .collect();
-        wanted.extend(
-            self.propagation_nodes
-                .snapshot()
-                .into_iter()
-                .map(|record| record.node.destination.address_hash.to_hex_string()),
-        );
-        wanted
-    }
-
     /// After the watch saw rnsd's upstream come back or the host's network change: every
     /// path over the interface that changed (every path, for a network change) is marked
-    /// suspect, so its next request asks the network first, and the trusted sessions and
-    /// filed nodes routed the long way round are asked for over the one that came back,
-    /// each once per transition: `first_sighting` starts a new transition. Runs off the
-    /// watcher, which it never holds up.
-    fn after_upstream_change(self: &Arc<Self>, change: &UpstreamChange, first_sighting: bool) {
-        if first_sighting {
-            self.begin_return_home_transition();
-        }
+    /// suspect, so its next request asks the network first. Runs off the watcher, which it
+    /// never holds up.
+    fn after_upstream_change(self: &Arc<Self>, change: &UpstreamChange) {
         let reconnected = change.reconnected.clone();
         let moved = !change.network_changed.is_empty();
         self.spawn_with_routes(move |runtime, routes| {
@@ -1866,12 +1835,6 @@ impl MeshRuntime {
                         marked.len()
                     );
                     runtime.route_book.mark(marked);
-                }
-                let wanted = runtime.return_home_wanted();
-                for returned in &reconnected {
-                    routes
-                        .return_home_rnsd(returned, &wanted, &runtime.return_home_asked)
-                        .await;
                 }
             })
         });
@@ -1918,83 +1881,6 @@ impl MeshRuntime {
         self.held_path_source.lock().clone()
     }
 
-    /// After rnsd's interfaces `down` went down: what each offered is remembered, so return
-    /// home asks over it only for what it reaches shorter once it is back.
-    fn after_upstream_down(self: &Arc<Self>, down: Vec<String>) {
-        self.spawn_with_routes(move |_, routes| {
-            Box::pin(async move { routes.remember_rnsd_offers(&down).await })
-        });
-    }
-
-    /// `after_upstream_down` for this node's own in-process interface `iface`.
-    fn after_interface_down(self: &Arc<Self>, iface: AddressHash) {
-        self.spawn_with_routes(move |_, routes| {
-            Box::pin(async move { routes.remember_own_offers(iface).await })
-        });
-    }
-
-    /// `after_upstream_down` for the local rnsd's AutoInterfaces once they went from
-    /// reaching someone to reaching nobody (`lost`, as `lan_presence` names them).
-    fn after_lan_lost(self: &Arc<Self>, lost: Vec<LanId>) {
-        self.spawn_with_routes(move |_, routes| {
-            Box::pin(async move {
-                for lan in lost {
-                    match lan {
-                        LanId::RnsdAuto => {
-                            routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
-                        }
-                    }
-                }
-            })
-        });
-    }
-
-    /// After the local rnsd's AutoInterfaces went from reaching nobody to reaching someone
-    /// (`gained`, as `lan_presence` names them): the trusted sessions and filed nodes
-    /// routed the long way round are asked for over them, each once per transition;
-    /// `first_sighting` starts a new one.
-    fn after_lan_gained(self: &Arc<Self>, gained: Vec<LanId>, first_sighting: bool) {
-        if first_sighting {
-            self.begin_return_home_transition();
-        }
-        self.spawn_with_routes(move |runtime, routes| {
-            Box::pin(async move {
-                let wanted = runtime.return_home_wanted();
-                for lan in gained {
-                    debug!("Mesh LAN interface {lan} reaches hosts again");
-                    match lan {
-                        LanId::RnsdAuto => {
-                            routes
-                                .return_home_rnsd(RNSD_LAN, &wanted, &runtime.return_home_asked)
-                                .await;
-                        }
-                    }
-                }
-            })
-        });
-    }
-
-    /// What the LAN reaches now, for `LanPresence`: the local rnsd's AutoInterfaces
-    /// (`RNSD_LAN`) as its latest reading had them, with no call. `None` for a count that
-    /// could not be read.
-    pub(crate) async fn lan_presence(&self) -> Vec<(LanId, Option<u64>)> {
-        let mut counts = Vec::new();
-        if let Some(lan) = self
-            .rnsd_known()
-            .and_then(RnsdLanReader::reading_seen)
-            .and_then(|reading| reading.lan)
-        {
-            counts.push((
-                LanId::RnsdAuto,
-                match lan {
-                    LanReading::Count(hosts) => Some(hosts),
-                    LanReading::Unknown => None,
-                },
-            ));
-        }
-        counts
-    }
-
     /// Runs route work off the caller as a task the node owns: registered, and ended when
     /// the node stops, so nothing drops or asks for a path after it.
     fn spawn_route_work<F, Fut>(self: &Arc<Self>, work: F)
@@ -2026,59 +1912,13 @@ impl MeshRuntime {
         });
     }
 
-    /// Whether this node's trust policy allows the session a peer row names, the sessions
-    /// return home and announce weighing look after.
-    fn trusts_row(&self, peer: &PeerRecord) -> bool {
-        self.trust
-            .authorize(&peer.identity_hash, &peer.destination_hash)
-            .decision
-            == Decision::Allow
-    }
-
-    /// Whether an announce for `destination` is worth weighing against the path held: some
-    /// interface is down (rnsd's upstream or one of this node's own), and the destination
-    /// is a session this node trusts or a filed propagation node, the ones a stale route
-    /// costs. No call is made.
-    fn worth_weighing(&self, destination: &AddressHash) -> bool {
-        let something_down = self.route_book.any_down()
-            || self.rnsd_known().is_some_and(|reader| {
-                reader
-                    .tcp_interfaces_seen()
-                    .is_some_and(|interfaces| interfaces.iter().any(|interface| !interface.online))
-            });
-        something_down
-            && (self.propagation_nodes.holds(destination, SystemTime::now())
-                || self
-                    .peers
-                    .get(&destination.to_hex_string())
-                    .is_some_and(|peer| self.trusts_row(&peer)))
-    }
-
-    /// Starts a new transition for return home: the destinations it asked are forgotten,
-    /// unless the last transition began within `GREETING_DEBOUNCE`, which this sighting
-    /// is then part of (an upstream, a LAN and an in-process interface seen back a read
-    /// apart are one network change).
-    fn begin_return_home_transition(&self) {
-        let now = std::time::Instant::now();
-        let mut began = self.return_home_began.lock();
-        if began.is_none_or(|at| now.saturating_duration_since(at) >= GREETING_DEBOUNCE) {
-            self.return_home_asked.lock().clear();
-            *began = Some(now);
-        }
-    }
-
-    /// `after_upstream_change` for an in-process interface that connected again after a
-    /// disconnect: its return is a transition of its own.
+    /// `after_upstream_change` for an in-process interface that connected: every own path
+    /// over it is marked suspect.
     fn after_interface_back(self: &Arc<Self>, iface: AddressHash) {
-        self.begin_return_home_transition();
         self.spawn_with_routes(move |runtime, routes| {
             Box::pin(async move {
                 let marked = routes.own_destinations_over(iface).await;
                 runtime.route_book.mark(marked);
-                let wanted = runtime.return_home_wanted();
-                routes
-                    .return_home_in_process(iface, &wanted, &runtime.return_home_asked)
-                    .await;
             })
         });
     }
@@ -4124,19 +3964,6 @@ async fn receive_announces(
         };
         let desc = event.destination.lock().await.desc;
         let now = SystemTime::now();
-        // A path held over an interface that is down gives way to this one, which arrived
-        // over an interface that is up; weighed off the receiver, which never waits on it.
-        if let Some(runtime) = runtime.upgrade()
-            && runtime.worth_weighing(&desc.address_hash)
-        {
-            let destination = desc.address_hash;
-            let arrival = AddressHash::new_from_slice(&event.interface);
-            runtime.spawn_with_routes(move |_, routes| {
-                Box::pin(async move {
-                    routes.prefer_up(&destination, arrival).await;
-                })
-            });
-        }
         if propagation_nodes.observe_announce(
             &desc,
             event.app_data.as_slice(),
@@ -4410,9 +4237,9 @@ impl LocalWatch {
 /// events drive its row, see `follow_local_event`. That client re-announces and redials
 /// by itself, so no announce is sent for it; losing it and having it back are each told
 /// once, and its redials are not told at all. The transport's interface events feed the
-/// route book: an interface back or down marks or remembers the paths over it. The
-/// watcher holds no peer-controlled state: the rnsd from the node's own config and one
-/// dial failure for it. Ends when the node or its slot is gone.
+/// route book: an interface that connects marks the paths over it. The watcher holds no
+/// peer-controlled state: the rnsd from the node's own config and one dial failure for
+/// it. Ends when the node or its slot is gone.
 ///
 /// Every `UPSTREAM_POLL` the watcher also reads the local rnsd's TCP interfaces and this
 /// host's addresses (`UpstreamPoll`): an rnsd upstream that came back online, or a change
@@ -4422,9 +4249,8 @@ impl LocalWatch {
 /// once: an upstream reconnect through `greet`, every one sharing one budget of
 /// `RECONNECT_GREETINGS_PER_HOUR`, and a change of the host's addresses outside it
 /// (`greet_upstream_change`). Each sighting marks the paths over what changed and
-/// asks return home's destinations at once, each once per transition, and a LAN that
-/// reaches hosts again asks the same way (`LanPresence`). Each transition is recorded on
-/// the node (`interface_transitions`).
+/// asks for no route itself: which route a destination takes is rnsd's choice. Each
+/// transition is recorded on the node (`interface_transitions`).
 async fn watch_interfaces(
     slot: Weak<MeshSlot>,
     runtime: Weak<MeshRuntime>,
@@ -4451,7 +4277,6 @@ async fn watch_interfaces(
         .is_some_and(|runtime| runtime.rnsd_reader().is_some());
     let mut move_greeting = MoveGreeting::default();
     let mut settle = TransitionSettle::default();
-    let mut lan_presence = LanPresence::default();
     loop {
         tokio::select! {
             () = cancel.cancelled() => return,
@@ -4468,23 +4293,14 @@ async fn watch_interfaces(
                     ) => change,
                 };
                 runtime.warm_held_paths_in_background(true);
-                // The paths over what changed are marked, and return home asks, at each
-                // sighting, whether or not the greeting waits for the transition to settle.
-                let down = upstream.take_went_down();
-                if !down.is_empty() {
-                    runtime.after_upstream_down(down);
-                }
+                // The paths over what changed are marked at each sighting, whether or not
+                // the greeting waits for the transition to settle.
                 let step = settle.observe(&change, tokio::time::Instant::now());
+                if step.opens {
+                    debug!("Mesh saw a network transition begin: {change:?}");
+                }
                 if !change.is_empty() {
-                    runtime.after_upstream_change(&change, step.opens);
-                }
-                let gained = lan_presence.observe(&runtime.lan_presence().await);
-                let lost = lan_presence.take_lost();
-                if !lost.is_empty() {
-                    runtime.after_lan_lost(lost);
-                }
-                if !gained.is_empty() {
-                    runtime.after_lan_gained(gained, !settle.is_open());
+                    runtime.after_upstream_change(&change);
                 }
                 // While a transition settles nothing is greeted; once it has, it is one
                 // greeting, which a network change held back a poll may still join.
@@ -4507,18 +4323,11 @@ async fn watch_interfaces(
             received = next_interface_event(&mut events) => match received {
                 Ok(event) => {
                     if let Some(runtime) = runtime.upgrade()
-                        && runtime.route_book().note_interface_event(
-                            event.iface(),
-                            event.kind(),
-                            SystemTime::now(),
-                        )
+                        && runtime
+                            .route_book()
+                            .note_interface_event(event.iface(), event.kind())
                     {
                         runtime.after_interface_back(event.iface());
-                    }
-                    if let Some(runtime) = runtime.upgrade()
-                        && matches!(event.kind(), InterfaceEventKind::Disconnected { .. })
-                    {
-                        runtime.after_interface_down(event.iface());
                     }
                 }
                 Err(missed) => {
@@ -17659,37 +17468,6 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
-    /// Return home's transition: the first sighting forgets what was asked, and a sighting
-    /// within `GREETING_DEBOUNCE` of it (an in-process interface back a read after rnsd's
-    /// upstream) is part of the same one and forgets nothing.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_return_home_transition_forgets_what_it_asked_once_per_debounce() {
-        let started = crate::mesh::test_support::started_runtime("node-return-home-began").await;
-        let runtime = &started.runtime;
-        runtime.return_home_asked.lock().insert("ab".repeat(16));
-        runtime.begin_return_home_transition();
-        assert!(
-            runtime.return_home_asked.lock().is_empty(),
-            "a new transition"
-        );
-        runtime.return_home_asked.lock().insert("cd".repeat(16));
-        runtime.begin_return_home_transition();
-        assert_eq!(
-            runtime.return_home_asked.lock().len(),
-            1,
-            "a sighting a moment later is the same transition"
-        );
-        *runtime.return_home_began.lock() =
-            Some(std::time::Instant::now() - GREETING_DEBOUNCE - Duration::from_secs(1));
-        runtime.begin_return_home_transition();
-        assert!(
-            runtime.return_home_asked.lock().is_empty(),
-            "a sighting past the debounce is a new transition"
-        );
-        runtime.shutdown().await.unwrap();
-    }
-
     /// A lone session's table holds no row of its own, so what it lists and resolves is
     /// the whole table, as before.
     #[cfg(unix)]
@@ -19911,7 +19689,7 @@ mod tests {
             reconnected: Vec::new(),
             network_changed: vec!["en0".to_string()],
         };
-        a.runtime.after_upstream_change(&change, false);
+        a.runtime.after_upstream_change(&change);
         let deadline = Instant::now() + Duration::from_secs(20);
         while !a.runtime.route_book().is_marked(&b.hash) {
             assert!(
@@ -19926,14 +19704,19 @@ mod tests {
         relay.stop().await;
     }
 
-    /// rnsd alone decides which route a destination takes: a node attached to it asks
-    /// for no route of its own when one of rnsd's upstreams goes offline and comes back,
-    /// or when an announce arrives while one is offline.
+    /// The transport alone decides which route a destination takes, rnsd for a node
+    /// attached to it: a node asks for no route of its own when one of rnsd's upstreams
+    /// goes offline and comes back, or when an announce arrives while one is offline, and
+    /// its own interfaces' disconnects leave the paths over them reading as they were.
     #[cfg(unix)]
     mod rnsd_route_choice_tests {
         use super::*;
-        use crate::mesh::test_support::{FakeRnsd, PeerStub, map, rnsd_stat, wait_until};
+        use crate::mesh::routes::RouteFacts;
+        use crate::mesh::test_support::{
+            FakeRnsd, PeerStub, map, rnsd_stat, routes_over, wait_until,
+        };
         use crate::mesh::upstream::TransitionKind;
+        use rns_transport::transport::InterfaceEventKind;
 
         const TEAM_RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
         const PUBLIC_HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
@@ -20138,6 +19921,59 @@ mod tests {
 
             assert!(slot.stop().await.unwrap());
         }
+
+        /// A node holds a path over its own interface, which disconnects and connects
+        /// again. Read without rnsd, the path still reads as up and unchanged, so nothing
+        /// is dropped for it, and the reconnect marks it suspect instead.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_own_path_over_a_reconnected_interface_reads_up_and_is_marked() {
+            let stub = PeerStub::listen("node-own-path-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let node = TestNode::new("node-own-path")
+                .config(rnsd_config(stub.port()))
+                .start()
+                .await;
+            let runtime = node.runtime.clone();
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            let destination = AddressHash::new_from_hex_string(&to).unwrap();
+            let transport = runtime.transport_handle().await.unwrap();
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            let path = loop {
+                if let Some(path) = transport.path_interface(&destination).await {
+                    break path;
+                }
+                assert!(Instant::now() < deadline, "the node never held the path");
+                sleep(POLL).await;
+            };
+
+            let book = runtime.route_book();
+            assert!(!book.note_interface_event(
+                path.iface,
+                InterfaceEventKind::Disconnected {
+                    reason: DisconnectReason::PeerClosed,
+                },
+            ));
+            assert!(book.note_interface_event(path.iface, InterfaceEventKind::Connected));
+            let facts = routes_over(&transport, None, &runtime.interface_transitions, book)
+                .facts(&destination)
+                .await;
+            assert!(
+                matches!(
+                    facts,
+                    RouteFacts::Known {
+                        online: Some(true),
+                        changed_since: false,
+                        ..
+                    }
+                ),
+                "{facts:?}"
+            );
+            runtime.after_interface_back(path.iface);
+            wait_until("the reconnect to mark the path", || book.is_marked(&to)).await;
+
+            runtime.shutdown().await.unwrap();
+        }
     }
 
     /// The greeting for an upstream reconnect of the local rnsd or a change of this host's
@@ -20244,11 +20080,11 @@ mod tests {
                 reconnected: Vec::new(),
                 network_changed: vec!["en0".to_string()],
             };
-            runtime.after_upstream_change(&network_only, false);
+            runtime.after_upstream_change(&network_only);
             assert!(!runtime.held_path_warm_up.running(), "no warm-up started");
             assert_eq!(*source.reads.lock(), 0, "no warm-up read rnsd");
 
-            runtime.after_upstream_change(&reconnected(), false);
+            runtime.after_upstream_change(&reconnected());
             wait_until("the reconnect warm-up to be answered", || {
                 runtime.held_path_warm_up.warmed()
             })
