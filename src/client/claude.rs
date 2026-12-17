@@ -405,6 +405,7 @@ pub fn claude_build_chat_completions_body(
         structured_output,
         cache_leading_user_block,
         history_uses_default_ttl,
+        forbid_tool_calls,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -679,12 +680,19 @@ pub fn claude_build_chat_completions_body(
 						})
 					.collect();
     }
+    if forbid_tool_calls {
+        body["tool_choice"] = json!({ "type": "none" });
+    }
     if prompt_cache {
+        // A changed tool_choice invalidates the cached message blocks (tools
+        // and system survive), so a history mark on a text-only request would
+        // pay for a cache write that the next request cannot read.
         apply_prompt_cache_breakpoints(
             &mut body,
             prompt_cache_ttl.as_deref(),
-            cache_leading_user_block,
+            cache_leading_user_block && !forbid_tool_calls,
             history_uses_default_ttl,
+            !forbid_tool_calls,
         );
     }
     Ok(body)
@@ -735,11 +743,14 @@ fn claude_tool_result_content(tool_result: &ToolResult) -> Value {
 /// system prompt is marked, the tools mark is the one given up for it: tools
 /// come before the system prompt, so the system breakpoint caches them too.
 /// A moving breakpoint landing on that same block leaves its mark in place.
+///
+/// Without `mark_history` only the tools and the system prompt are marked.
 fn apply_prompt_cache_breakpoints(
     body: &mut Value,
     ttl: Option<&str>,
     cache_leading_user_block: bool,
     history_uses_default_ttl: bool,
+    mark_history: bool,
 ) {
     let cache_control = match ttl {
         Some(ttl) => json!({ "type": "ephemeral", "ttl": ttl }),
@@ -776,6 +787,9 @@ fn apply_prompt_cache_breakpoints(
             .and_then(|v| v.last_mut())
     {
         tool["cache_control"] = cache_control.clone();
+    }
+    if !mark_history {
+        return;
     }
     let Some(messages) = body.get_mut("messages").and_then(|v| v.as_array_mut()) else {
         return;
@@ -904,6 +918,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -1060,6 +1076,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         claude_build_chat_completions_body(data, model, prompt_cache).unwrap()
     }
@@ -1095,6 +1112,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         }
     }
 
@@ -1300,6 +1318,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         };
 
         for sequence in [false, true] {
@@ -1370,6 +1390,98 @@ mod tests {
         assert_eq!(body.to_string().matches("\"ttl\"").count(), 4, "body: {body}");
     }
 
+    #[test]
+    fn a_text_only_request_forbids_tools_and_marks_no_message() {
+        let functions = vec![function_declaration("a"), function_declaration("b")];
+        let data = ChatCompletionsData {
+            forbid_tool_calls: true,
+            cache_leading_user_block: true,
+            ..multi_turn_data(Some(functions), Some("1h"))
+        };
+        let body =
+            claude_build_chat_completions_body(data, &Model::new("claude", "claude-test"), true)
+                .unwrap();
+
+        assert_eq!(body["tool_choice"], json!({ "type": "none" }), "body: {body}");
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2, "body: {body}");
+        assert!(tools[1]["cache_control"].is_object(), "body: {body}");
+        let system = body["system"].as_array().unwrap();
+        assert!(system.last().unwrap()["cache_control"].is_object(), "body: {body}");
+        assert!(
+            !body["messages"].to_string().contains("cache_control"),
+            "body: {body}"
+        );
+    }
+
+    #[test]
+    fn a_request_with_tools_allowed_sends_no_tool_choice() {
+        let functions = vec![function_declaration("a")];
+        let body = claude_build_chat_completions_body(
+            multi_turn_data(Some(functions), None),
+            &Model::new("claude", "claude-test"),
+            true,
+        )
+        .unwrap();
+
+        assert!(body.get("tool_choice").is_none(), "body: {body}");
+    }
+
+    #[test]
+    fn an_expanded_forced_reply_follows_its_round_in_sequence_mode() {
+        let mut asked = tool_result("toolu_B", None);
+        asked.user_messages = vec!["status?".into()];
+        asked.forced_reply = Some("Working on it.".into());
+        let mut messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("hello".into())),
+            Message::new(
+                MessageRole::Assistant,
+                MessageContent::ToolCalls(MessageContentToolCalls {
+                    tool_results: vec![
+                        tool_result("toolu_A", None),
+                        asked,
+                        tool_result("toolu_C", None),
+                    ],
+                    text: String::new(),
+                    sequence: true,
+                    round_starts: vec![1, 2],
+                }),
+            ),
+        ];
+        crate::client::expand_forced_replies(&mut messages);
+        let data = ChatCompletionsData {
+            messages,
+            ..multi_turn_data(Some(vec![function_declaration("fs_read")]), None)
+        };
+        let body =
+            claude_build_chat_completions_body(data, &Model::new("claude", "claude-test"), false)
+                .unwrap();
+
+        let messages = body["messages"].as_array().unwrap();
+        let roles: Vec<_> = messages.iter().map(|m| m["role"].as_str().unwrap()).collect();
+        for pair in roles.windows(2) {
+            assert_ne!(pair[0], pair[1], "roles must alternate: {body}");
+        }
+        let reply_at = messages
+            .iter()
+            .position(|m| m.to_string().contains("Working on it."))
+            .unwrap();
+        assert_eq!(roles[reply_at], "assistant", "body: {body}");
+        let before = &messages[reply_at - 1]["content"];
+        assert_eq!(before[0]["tool_use_id"], "toolu_B", "body: {body}");
+        assert!(
+            messages[reply_at + 1]
+                .to_string()
+                .contains("Continue the task where you left off"),
+            "body: {body}"
+        );
+        assert_eq!(
+            messages.last().unwrap()["content"][0]["tool_use_id"],
+            "toolu_C",
+            "body: {body}"
+        );
+    }
+
     fn breakpoint_fixture() -> Value {
         json!({
             "system": "sys",
@@ -1385,7 +1497,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_without_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, None, false, false);
+        apply_prompt_cache_breakpoints(&mut body, None, false, false, true);
         assert_eq!(
             body,
             json!({
@@ -1403,7 +1515,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_with_ttl() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, false);
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, false, true);
         assert_eq!(
             body,
             json!({
@@ -1421,7 +1533,7 @@ mod tests {
     #[test]
     fn prompt_cache_breakpoints_exact_shape_with_default_ttl_history() {
         let mut body = breakpoint_fixture();
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, true);
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), false, true, true);
         assert_eq!(
             body,
             json!({
@@ -1447,7 +1559,7 @@ mod tests {
                 { "role": "user", "content": "more" },
             ],
         });
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true);
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true, true);
         assert_eq!(
             body,
             json!({
@@ -1474,7 +1586,7 @@ mod tests {
                 { "role": "user", "content": [{ "type": "text", "text": "shared" }] },
             ],
         });
-        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true);
+        apply_prompt_cache_breakpoints(&mut body, Some("1h"), true, true, true);
 
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
@@ -1526,6 +1638,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: true,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         }
     }
 
