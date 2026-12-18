@@ -437,6 +437,24 @@ fn the_harness_pty_slot_count_equals_the_nextest_pty_group_cap() {
     );
 }
 
+/// The local vault resolves under `XDG_CONFIG_HOME` before `HOME`, so a
+/// shared environment that left it inherited would give every test on a
+/// runner exporting it the same vault file.
+#[test]
+fn the_shared_environment_keeps_xdg_config_home_under_the_test_dir() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let harness = read(&root.join(format!("tests/common/{HARNESS}.rs")));
+    let base_env = harness
+        .split("pub fn base_env(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("tests/common/{HARNESS}.rs defines `pub fn base_env(`"));
+    assert!(
+        base_env.contains(".env(\"XDG_CONFIG_HOME\", dir.join("),
+        "base_env in tests/common/{HARNESS}.rs must set XDG_CONFIG_HOME under the test dir"
+    );
+}
+
 /// `cargo test` exits 0 when its filter matches nothing, so the CI step
 /// proving the debug-only hooks are off in a build without debug
 /// assertions proves something only while a test under that filter
