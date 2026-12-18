@@ -347,6 +347,52 @@ fn mcp_add_of_an_http_server_keeps_header_order_as_the_flags_do() {
     assert!(first < second, "{mcp_json}");
 }
 
+/// Everything after `--` is the stdio command verbatim, even tokens that
+/// spell the verb's own options (`--force`, `--scope`, `--url`) or another
+/// `--`.
+#[test]
+fn mcp_add_keeps_option_like_tokens_after_the_separator_verbatim() {
+    let tail = [
+        "npx", "srv", "--force", "--scope", "user", "--url", "x", "--", "-v",
+    ];
+    let verb: Vec<&str> = ["mcp", "add", "n", "--"]
+        .iter()
+        .chain(&tail)
+        .copied()
+        .collect();
+    let flag: Vec<&str> = ["--mcp-add", "n", "--"]
+        .iter()
+        .chain(&tail)
+        .copied()
+        .collect();
+
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(&verb, &flag);
+
+    assert_eq!(code, Some(0), "{mcp_json}");
+    let server = server_in(&mcp_json, "n");
+    assert_eq!(server["command"], "npx", "{mcp_json}");
+    assert_eq!(
+        server["args"],
+        serde_json::json!([
+            "srv", "--force", "--scope", "user", "--url", "x", "--", "-v"
+        ]),
+        "{mcp_json}"
+    );
+}
+
+#[test]
+fn mcp_add_of_a_stdio_server_with_env_writes_what_the_flags_write() {
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
+        &["mcp", "add", "n", "--env", "K=V", "--", "npx", "srv"],
+        &["--mcp-add", "n", "--env", "K=V", "--", "npx", "srv"],
+    );
+
+    assert_eq!(code, Some(0), "{mcp_json}");
+    let server = server_in(&mcp_json, "n");
+    assert_eq!(server["env"]["K"], "V", "{mcp_json}");
+    assert_eq!(server["command"], "npx", "{mcp_json}");
+}
+
 #[test]
 fn mcp_add_of_an_sse_server_with_oauth_writes_what_the_flags_write() {
     let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
@@ -668,6 +714,24 @@ fn mcp_server_name_verbs_complete_configured_servers() {
 }
 
 #[test]
+fn mcp_option_values_complete_their_choices() {
+    let sandbox = McpSandbox::new();
+
+    assert_eq!(
+        sandbox.complete(&["mcp", "add", "n", "--transport", ""]),
+        ["http", "sse", "stdio"]
+    );
+    for verb in ["list", "get", "remove", "add"] {
+        let mut words = vec!["mcp", verb];
+        if verb != "list" {
+            words.push("n");
+        }
+        words.extend(["--scope", ""]);
+        assert_eq!(sandbox.complete(&words), ["user", "workspace"], "{verb}");
+    }
+}
+
+#[test]
 fn mcp_add_help_shows_force_and_an_example() {
     let sandbox = McpSandbox::new();
 
@@ -679,4 +743,27 @@ fn mcp_add_help_shows_force_and_an_example() {
     assert!(!stdout.contains("--mcp-force"), "{stdout}");
     assert!(stdout.contains("Examples:"), "{stdout}");
     assert!(stdout.contains("coyote mcp add fs -- npx"), "{stdout}");
+}
+
+/// A refusal without a TTY names both spellings of the force flag in the
+/// recorded wording.
+#[test]
+fn a_force_refusal_names_mcp_force_and_force_in_the_recorded_wording() {
+    for (verb, flag) in [
+        (
+            &["mcp", "remove", STDIO_SERVER][..],
+            &["--mcp-remove", STDIO_SERVER][..],
+        ),
+        (
+            &["mcp", "add", STDIO_SERVER, "--", "npx", "other"][..],
+            &["--mcp-add", STDIO_SERVER, "--", "npx", "other"][..],
+        ),
+    ] {
+        let (code, _, stderr, _) = observe_same_by_verb_and_flag(verb, flag);
+        assert_ne!(code, Some(0), "{verb:?}: {stderr}");
+        assert!(
+            stderr.contains(" or pass --mcp-force (--force with `coyote mcp`)."),
+            "{verb:?}: {stderr}"
+        );
+    }
 }
