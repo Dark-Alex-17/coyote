@@ -182,9 +182,21 @@ fn a_serving_daemon_offers_its_groups_and_run_ids_to_the_runs_verbs() {
     assert!(submitted.status.success(), "{}", describe(&submitted));
     let record: Value = serde_json::from_slice(&submitted.stdout).unwrap();
     let id = record["id"].as_u64().unwrap().to_string();
+    let submitted = coyote(sandbox, &["runs", "submit", "--json", "second"]);
+    assert!(submitted.status.success(), "{}", describe(&submitted));
+    let record: Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let finished_id = record["id"].as_u64().unwrap().to_string();
+    let waited = coyote(sandbox, &["runs", "wait", &finished_id]);
+    assert!(
+        matches!(waited.status.code(), Some(0 | 1)),
+        "{}",
+        describe(&waited)
+    );
+    let mut every_id = vec![id.clone(), finished_id];
+    every_id.sort();
 
     assert_eq!(complete(sandbox, &["runs", "kill", ""]), [id.as_str()]);
-    assert_eq!(complete(sandbox, &["runs", "show", ""]), [id.as_str()]);
+    assert_eq!(complete(sandbox, &["runs", "show", ""]), every_id);
     assert_eq!(
         complete(sandbox, &["runs", "list", "--group", ""]),
         ["default", "reviews"]
