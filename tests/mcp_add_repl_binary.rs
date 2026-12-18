@@ -247,7 +247,7 @@ fn stdio_add_without_a_command_and_an_unknown_flag_are_errors() {
     let output = run_macro(&dir, "nocmd", &[".mcp add s --transport stdio"]);
     assert!(!output.status.success());
     assert!(
-        text(&output.stderr).contains("`.mcp add NAME -- npx some-server --flag`"),
+        text(&output.stderr).contains("`.mcp add NAME -- npx <your-mcp-server>`"),
         "{}",
         text(&output.stderr)
     );
