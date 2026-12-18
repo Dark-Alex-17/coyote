@@ -438,11 +438,10 @@ impl State {
 
     pub(crate) fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
         let Some(data) = &self.data else {
-            super::draw_loading(frame, area, theme);
+            super::draw_loading_strip(frame, area, theme);
             return;
         };
         let buf = frame.buffer_mut();
-        Clear.render(area, buf);
         match &self.mode {
             Mode::Pick { banner } => {
                 draw_pick(&mut self.list.borrow_mut(), data, *banner, area, buf, theme);

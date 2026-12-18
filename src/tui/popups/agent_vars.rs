@@ -234,11 +234,8 @@ impl State {
     }
 
     pub(crate) fn render(&self, frame: &mut Frame, area: Rect, theme: &Theme) {
-        if !matches!(self.mode, Mode::Loading) {
-            Clear.render(area, frame.buffer_mut());
-        }
         match &self.mode {
-            Mode::Loading => super::draw_loading(frame, area, theme),
+            Mode::Loading => super::draw_loading_strip(frame, area, theme),
             Mode::Start(start) => {
                 let boxed = Boxed {
                     title: format!("Start {}: new session", start.agent),

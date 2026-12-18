@@ -5289,21 +5289,27 @@ mod mcp_popup_bare_command {
         quit_and_check(&mut pty);
     }
 
-    /// `n` opens the add form over the list, a pop-up whose hint still
-    /// offers Esc, and Esc pops back to it; `c` closes the pop-up and puts
+    /// `n` opens the add form over the list, which stays in sight around
+    /// it, and Esc pops back to the list; `c` closes the pop-up and puts
     /// the row's `.mcp` command in the composer.
     #[test]
     fn n_pushes_the_add_form_and_c_fills_the_composer() {
+        const ADD_FORM: &str = "AddanMCPserver";
         let (mut pty, _guard) = boot("probe-mcp-n-c", &[]);
         let _ = open_with_bare_mcp(&mut pty);
         key(&mut pty, b"n");
-        let shows_add = |f: &str| !f.contains(MCP_POPUP) && f.contains("Esc");
+        let shows_add = |f: &str| f.contains(ADD_FORM) && f.contains(MCP_POPUP);
         let add = frame(&mut pty, 36, 120, shows_add);
-        assert!(shows_add(&add), "`n` did not open the add form:\n{add}");
-        key(&mut pty, ESC);
-        let back = frame(&mut pty, 36, 120, |f| f.contains(MCP_POPUP));
         assert!(
-            back.contains(MCP_POPUP) && back.contains("alpha-srv"),
+            shows_add(&add),
+            "`n` did not open the add form over the list:\n{add}"
+        );
+        key(&mut pty, ESC);
+        let back = frame(&mut pty, 36, 120, |f| {
+            f.contains(MCP_POPUP) && !f.contains(ADD_FORM)
+        });
+        assert!(
+            back.contains(MCP_POPUP) && !back.contains(ADD_FORM) && back.contains("alpha-srv"),
             "Esc did not pop back to the list:\n{back}"
         );
         key(&mut pty, b"c");

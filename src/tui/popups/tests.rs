@@ -1,6 +1,6 @@
 use super::*;
 use crate::cli::McpAddLine;
-use crate::config::{AppConfig, AppState, WorkingMode};
+use crate::config::{AppConfig, AppState, WorkingMode, paths};
 use crate::events::Origin;
 use crate::mcp::McpServersConfig;
 use crate::mcp::manage::McpAddSpec;
@@ -412,6 +412,133 @@ fn a_sub_popup_stacks_and_an_area_replaces() {
     app.open_popup(PopupId::Tools, None);
     assert_eq!(open_popups(&app), [PopupId::Tools]);
     assert!(app.overlay_stack.is_empty());
+}
+
+/// Opens `id` over the pop-up on top, as its opener does.
+fn open_over(app: &mut App, id: PopupId, filter: Option<String>) {
+    app.apply_popup_outcome(PopupOutcome::Open { id, filter });
+}
+
+/// Runs the load the open `id` asked for, as the loop does, and hands
+/// its result over.
+fn finish_load(app: &mut App, id: PopupId) {
+    let request = app
+        .take_control_requests()
+        .into_iter()
+        .find(|request| matches!(request, ControlRequest::LoadPopup { id: asked, .. } if *asked == id))
+        .expect("the pop-up loads");
+    let loaded = run_request(app, request);
+    app.handle_msg(loaded);
+}
+
+/// The sub-pop-up titled `sub` shows over its opener at 120x36, the
+/// opener's framed title still in sight around it, and alone at 80x24;
+/// Esc then gives back the opener as `opener_alone` drew it.
+fn assert_drawn_over(app: &mut App, opener_alone: &[String], opener: &str, sub: &str, name: &str) {
+    let rows = screen(app, 120, 36);
+    row_with(&rows, &format!(" {opener} "));
+    row_with(&rows, &format!(" {sub} "));
+    insta::assert_snapshot!(format!("{name}_120x36"), rows.join("\n"));
+    row_with(&screen(app, 80, 24), &format!(" {sub} "));
+    press(app, KeyCode::Esc, KeyModifiers::NONE);
+    assert_eq!(screen(app, 120, 36), opener_alone);
+}
+
+#[test]
+#[serial]
+fn the_agent_start_form_draws_over_the_agents_popup() {
+    let _guard = TestConfigDirGuard::new("popup-agent-vars-over-agents");
+    std::fs::create_dir_all(paths::agents_data_dir().join("writer")).unwrap();
+    std::fs::write(
+        paths::agent_config_file("writer"),
+        "name: writer\ndescription: Drafts posts\ninstructions: hi\n\
+         variables:\n  - name: audience\n    description: who reads it\n\
+         \x20 - name: tone\n    description: how it sounds\n    default: friendly\n",
+    )
+    .unwrap();
+    let mut app = app();
+    app.open_popup(PopupId::Agents, None);
+    app.take_control_requests();
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Agents,
+        generation: 1,
+        result: Ok(PopupData::Agents(agents::Data::default())),
+    });
+    let opener_alone = screen(&mut app, 120, 36);
+    let target = agents::StartTarget {
+        agent: "writer".to_string(),
+        session: None,
+    };
+    open_over(&mut app, PopupId::AgentVars, Some(target.to_filter()));
+    finish_load(&mut app, PopupId::AgentVars);
+    assert_drawn_over(
+        &mut app,
+        &opener_alone,
+        "Agents",
+        "Start writer: new session",
+        "agent_vars_over_agents",
+    );
+    assert_eq!(open_popups(&app), [PopupId::Agents]);
+}
+
+#[test]
+fn the_mcp_add_form_draws_over_the_mcp_popup() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    let opener_alone = screen(&mut app, 120, 36);
+    open_over(&mut app, PopupId::McpAdd, None);
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::McpAdd,
+        generation: 2,
+        result: Ok(PopupData::McpAdd(mcp_add::Data::default())),
+    });
+    assert_drawn_over(
+        &mut app,
+        &opener_alone,
+        "MCP servers",
+        "Add an MCP server",
+        "mcp_add_over_mcp",
+    );
+    assert_eq!(open_popups(&app), [PopupId::Mcp]);
+}
+
+#[test]
+fn the_client_add_draws_over_the_clients_popup() {
+    let mut app = app();
+    app.open_popup(PopupId::Clients, None);
+    app.take_control_requests();
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Clients,
+        generation: 1,
+        result: Ok(PopupData::Clients(clients::Data::default())),
+    });
+    let opener_alone = screen(&mut app, 120, 36);
+    open_over(&mut app, PopupId::ClientAdd, None);
+    finish_load(&mut app, PopupId::ClientAdd);
+    assert_drawn_over(
+        &mut app,
+        &opener_alone,
+        "Clients",
+        "Add a client: provider",
+        "client_add_over_clients",
+    );
+    assert_eq!(open_popups(&app), [PopupId::Clients]);
+}
+
+/// A sub-pop-up still loading clears only its loading line, so its
+/// opener shows around it.
+#[test]
+fn a_loading_sub_popup_keeps_its_opener_in_sight() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    open_over(&mut app, PopupId::McpAdd, None);
+    let rows = screen(&mut app, 120, 36);
+    row_with(&rows, " MCP servers ");
+    row_with(&rows, LOADING);
 }
 
 /// The pop-up covers the transcript's rows only: the hint row, the
