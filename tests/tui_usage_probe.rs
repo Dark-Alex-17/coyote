@@ -8355,6 +8355,51 @@ mod runs_screen_beside_the_popups {
         quit_and_check(&mut pty);
     }
 
+    /// After a pop-up has opened and closed, the runs screen still takes
+    /// its own keys: Alt+R then `n` opens the New run box, keys typed
+    /// there land in the box rather than opening a pop-up, and Esc backs
+    /// out to the idle row.
+    #[test]
+    fn the_new_run_box_opens_after_a_popup_and_keeps_its_keys() {
+        let (mut pty, _guard, _daemon) = boot("probe-runs-newrun", "");
+        let _ = frame(&mut pty, |f| f.contains(IDLE_ROW));
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let popup = frame(&mut pty, |f| f.contains(MCP_POPUP));
+        assert!(
+            popup.contains(MCP_POPUP),
+            "Alt+O m did not open the MCP pop-up:\n{popup}"
+        );
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the MCP pop-up");
+
+        key(&mut pty, ALT_R);
+        let runs = frame(&mut pty, runs_open);
+        assert!(
+            runs_open(&runs),
+            "Alt+R did not open the runs screen:\n{runs}"
+        );
+        key(&mut pty, b"n");
+        let boxed = frame(&mut pty, |f| f.contains("Newrun"));
+        assert!(
+            boxed.contains("Newrun"),
+            "`n` on the runs screen did not open the New run box:\n{boxed}"
+        );
+        pty.send(b"mqv").unwrap();
+        let typed = frame(&mut pty, |f| f.contains("mqv"));
+        assert!(
+            typed.contains("mqv") && !typed.contains(MCP_POPUP),
+            "keys typed in the New run box did not land in it:\n{typed}"
+        );
+        for _ in 0..3 {
+            key(&mut pty, ESC);
+            pty.read_for(Duration::from_millis(300));
+        }
+        back_idle(&mut pty, "Esc out of the New run box");
+        quit_and_check(&mut pty);
+    }
+
     /// The plain REPL's `.help` lists `.runs` beside `.mcp add` and
     /// `.client remove`, and a bare `.runs` lists the runs commands
     /// rather than refusing the line.
