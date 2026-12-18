@@ -1670,8 +1670,8 @@ mod main_screen_popups_and_chrome {
         let idle = frame_where(&mut pty, |f| f.contains("Alt+S=threads"));
         assert!(
             squeezed(&idle)
-                .contains("?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=pop-ups"),
-            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups`:\n{idle}"
+                .contains("?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage"),
+            "the idle hints do not read `? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage`:\n{idle}"
         );
 
         pty.send(ALT_S).unwrap();
@@ -3487,7 +3487,7 @@ mod surfaces_hints_and_anchored_wordmark {
                 ("Alt+S", "=threads"),
                 ("Alt+R", "=runs"),
                 ("Alt+X", "=todo"),
-                ("Alt+O", "=pop-ups"),
+                ("Alt+O", "=manage"),
             ] {
                 for (hit, _) in flat.match_indices(key) {
                     assert!(
@@ -4721,7 +4721,7 @@ mod popup_leader {
     /// The leader row at full width, whitespace squeezed out.
     const LEADER_ROW: &str =
         "aagentsssessionsomodelsrrolesgRAGsttoolskskillsmMCPvvaultcclientsAlt+OlastEsccancel";
-    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=pop-ups";
+    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
     /// The title of the MCP pop-up that Alt+O `m` opens.
     const MCP_POPUP: &str = "MCPservers";
@@ -4778,7 +4778,7 @@ mod popup_leader {
     #[test]
     fn the_leader_row_is_whole_at_80_columns() {
         let (mut pty, _guard) = boot("probe-leader-80");
-        let _ = frame(&mut pty, 24, 80, |f| f.contains("Alt+O=pop-ups"));
+        let _ = frame(&mut pty, 24, 80, |f| f.contains("Alt+O=manage"));
         key(&mut pty, ALT_O);
         let armed = frame(&mut pty, 24, 80, |f| f.contains("Esccancel"));
         assert!(
@@ -8671,7 +8671,7 @@ mod runs_screen_beside_the_popups {
     const RUNS_GROUPS: &str = "GROUPS";
     const MCP_POPUP: &str = "MCPservers";
     const EMPTY_COMPOSER: &str = "Typeapromptora";
-    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=pop-ups";
+    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=manage";
 
     /// Opening the runs screen starts the runs daemon under the config
     /// dir's cache, and the daemon outlives the TUI by design. Dropped

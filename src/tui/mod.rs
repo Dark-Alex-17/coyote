@@ -209,12 +209,12 @@ const LOAD_FAILED_HINT: &str = "r retry  Esc close";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
 const IDLE_STATUS: &str =
-    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
+    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
 const IDLE_STATUS_WITH_HELP: &str =
-    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
+    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
 /// The status row after Alt+O: the letter of each area's pop-up.
 const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
 /// The leader row where the full one does not fit. Ten area labels cannot

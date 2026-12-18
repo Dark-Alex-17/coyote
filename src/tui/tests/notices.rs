@@ -1127,7 +1127,7 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
     harness.type_text("draft");
     assert_eq!(
         status(&harness, 100),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups"
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Alt+X = todo  Alt+O = manage"
     );
     press_ctrl(&mut harness, 'c');
 

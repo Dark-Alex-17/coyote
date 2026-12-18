@@ -2196,9 +2196,9 @@ mod key_help_discovery {
     /// The roster's legend.
     const ROSTER_MARK: &str = TASKS_HINT;
     const IDLE_HINT: &str =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
     const TEXT_HINT: &str =
-        "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
+        "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
 
     fn boot(scenario: &str, extra: &str) -> (TempDirGuard, Pty) {
         let dir = fresh_config_dir(scenario);
