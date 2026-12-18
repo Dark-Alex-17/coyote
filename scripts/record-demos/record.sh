@@ -10,9 +10,10 @@ set -euo pipefail
 # wiki dir defaults to $COYOTE_WIKI_DIR, else ../coyote.wiki next to the repo.
 # A tape named <area>--<name> shows a feature of another wiki page, so its
 # images land next to that page's REPL images as
-# <wiki dir>/images/<area>/tui-<file>; every other tape writes to
-# <wiki dir>/images/tui/<file>. <file> is whatever the tape names in its
-# Output and Screenshot lines.
+# <wiki dir>/images/<area>/tui-<file>. A tape named <area>--<name>--repl
+# films the REPL twin of such a tape and writes <wiki dir>/images/<area>/<file>.
+# Every other tape writes to <wiki dir>/images/tui/<file>. <file> is whatever
+# the tape names in its Output and Screenshot lines.
 #
 # Needs vhs, ttyd, ffmpeg, gifsicle and python3 on PATH, and the release binary
 # from `cargo build --release`. The agents--sql and agents--conversation-starters
@@ -42,9 +43,12 @@ set -euo pipefail
 #
 # A tape fails when it makes no gif or png, when the model got a request no
 # scripted reply fits, when a scripted reply went unused, or when the mock
-# had to be killed or its log lacks the closing done line. Every tape must
-# write a text dump with an Output <name>.txt line. Before anything is copied
-# into the wiki, two things are scanned for leaks: those dumps and
+# had to be killed or its log lacks the closing done line. A runs daemon the
+# tape started under /tmp/demo is stopped after it, and the tape fails when
+# that daemon ignores SIGTERM or a process still holds its runs dir open.
+# Every tape must write a text dump with an Output <name>.txt line. Before
+# anything is copied into the wiki, two things are scanned for leaks: those
+# dumps and
 # screen.log, every byte Coyote drew during the tape with the escape
 # sequences taken out, plus whatever the launcher printed to stderr.
 # screen.log does not cover the shell, so shell content must stay inside
@@ -132,6 +136,7 @@ fi
 for name in "${names[@]}"; do
   [[ -f "$here/tapes/$name.tape" ]] || die "no tape named $name"
   [[ -f "$here/scenarios/$name.json" ]] || die "no scenario for $name"
+  [[ $name != runs--* ]] || command -v lsof > /dev/null || die "lsof is not on PATH"
 done
 
 demo=/tmp/demo
@@ -145,6 +150,9 @@ run=""
 current=""
 mock_pid=""
 mock_killed=""
+daemon_pids=()
+daemon_killed=""
+held_by=""
 saved_clipboard=""
 
 # A mock that needs SIGKILL never logs its unused replies, so mock_killed
@@ -168,10 +176,62 @@ stop_mock() {
   fi
 }
 
+# Stops the runs daemon a tape started under $demo, so no run outlives the
+# tape. The daemon has no stop command or idle timeout, and the pid in
+# daemon.json is signalled only while its command line is exactly this
+# binary's --runs-daemon, so a daemon of yours is never touched. Returns 1
+# when something still holds the runs dir open, which catches a daemon left
+# running and the orphaned children of a killed one, and names those
+# processes in held_by. daemon_killed works like mock_killed.
+stop_daemon() {
+  local runs="$demo/.cache/coyote/runs" pid args file pgid pids _
+  held_by=""
+  [[ ! -L "$demo" && -f "$runs/daemon.json" ]] || return 0
+  pid="$(python3 -c 'import json,sys;print(json.load(sys.stdin)["pid"])' < "$runs/daemon.json")" \
+    || return 1
+  args="$(ps -o args= -p "$pid" 2> /dev/null)" || args=""
+  if [[ "$args" == "$binary --runs-daemon" ]]; then
+    daemon_pids+=("$pid")
+    kill "$pid" 2> /dev/null || true
+    for _ in $(seq 150); do
+      kill -0 "$pid" 2> /dev/null || break
+      sleep 0.1
+    done
+    if kill -0 "$pid" 2> /dev/null; then
+      daemon_killed=1
+      kill -9 "$pid" 2> /dev/null || true
+    fi
+  fi
+  # The daemon's shutdown SIGKILLs each run's wrapper, but the run itself
+  # leads a process group of its own and would stream on until the mock
+  # went away, writing into $demo after it moved.
+  for file in "$runs"/records/*/child.pgid; do
+    [[ -f "$file" ]] || continue
+    pgid="$(cat "$file")"
+    [[ "$pgid" =~ ^[0-9]+$ ]] || continue
+    args="$(ps -o args= -p "$pgid" 2> /dev/null)" || continue
+    [[ "$args" == "$binary --headless --runs-child-of "* ]] || continue
+    kill -- "-$pgid" 2> /dev/null || true
+    for _ in $(seq 50); do
+      kill -0 -- "-$pgid" 2> /dev/null || break
+      sleep 0.1
+    done
+    kill -9 -- "-$pgid" 2> /dev/null || true
+  done
+  pids="$(lsof -t +D "$runs" 2> /dev/null | sort -u | paste -sd , -)"
+  [[ -n "$pids" ]] || return 0
+  held_by="$(ps -o pid=,args= -p "$pids" 2> /dev/null | sed 's/^ *//' | paste -sd ';' -)"
+  held_by="${held_by:-$pids}"
+  return 1
+}
+
 # Runs on every exit, so no step may stop it before the lock is removed.
 cleanup() {
   local rc=$?
   set +e
+  if [[ -n "$current" ]] && ! stop_daemon; then
+    echo "record.sh: a process still holds $demo/.cache/coyote/runs open: ${held_by:-unknown}" >&2
+  fi
   stop_mock
   # Removed before a failed run's dir is kept, so your clipboard never
   # stays behind in /tmp.
@@ -596,6 +656,26 @@ EOF
     rag--*)
       write_rag_docs "$demo/work"
       ;;
+    # The tape runs this hidden in the filmed shell, so the runs store the
+    # launcher's pinned env and not yours. --run-cwd keeps the stored cwd
+    # under the demo HOME; getcwd would give the /private/tmp path on macOS.
+    runs--*)
+      write_script "$demo/bin/seed-runs" << EOF
+#!/usr/bin/env bash
+set -e
+submit() {
+    coyote-demo --run --run-cwd '$demo/work' "\$@"
+}
+coyote-demo --run-group-add reviews --run-parallel 2
+coyote-demo --run-group-add nightly --run-parallel 1
+submit --run-group reviews --run-label parser "Review the parser changes"
+submit --run-group reviews --run-label renderer "Review the table renderer"
+coyote-demo --run-wait --run-group reviews
+submit --run-group nightly --run-label triage "Triage the open issues"
+submit --run-group nightly --run-label changelog "Draft the release notes"
+submit --run-group nightly --run-label deps "Check the dependency updates"
+EOF
+      ;;
   esac
   case "$name" in
     rag--git-loader)
@@ -685,10 +765,11 @@ EOF
 }
 
 record() {
-  local name="$1" meta="$demo/.demo"
+  local name="$1" meta="$demo/.demo" held=""
   mkdir -m 700 "$demo" || die "could not create $demo for $name"
   [[ -O "$demo" && ! -L "$demo" ]] || die "$demo is not a directory of yours"
   current="$name"
+  daemon_killed=""
   mkdir -p "$conf" "$demo/.cache/coyote" "$demo/work" "$meta" "$stage/$name"
   write_demo_tools "$conf"
   write_demo_agents "$conf"
@@ -707,9 +788,15 @@ record() {
   (cd "$stage/$name" && env -i PATH="$(pinned_path vhs ttyd ffmpeg)" TERM=xterm-256color \
     LANG=en_US.UTF-8 HOME="$meta/home" vhs -q "$meta/run.tape") \
     || die "vhs failed on $name (mock log: $run/$name/.demo/mock.log)"
+  stop_daemon || held=1
   stop_mock
   mv "$demo" "$run/$name"
   current=""
+  if [[ -n "$daemon_killed" ]]; then
+    die "the runs daemon of $name ignored SIGTERM and was killed"
+  fi
+  [[ -z "$held" ]] \
+    || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
   check_mock_log "$name"
   compgen -G "$stage/$name/*.gif" > /dev/null || compgen -G "$stage/$name/*.png" > /dev/null \
     || die "tape $name made no gif or png"
@@ -766,12 +853,20 @@ check_leaks() {
 for name in "${names[@]}"; do
   record "$name"
 done
+for pid in ${daemon_pids[@]+"${daemon_pids[@]}"}; do
+  if kill -0 "$pid" 2> /dev/null; then
+    die "the demo runs daemon (pid $pid) is still running"
+  fi
+done
 
 check_leaks
 optimise
 
 for name in "${names[@]}"; do
-  if [[ $name == *--* ]]; then
+  if [[ $name == *--repl ]]; then
+    target="images/${name%%--*}"
+    prefix=""
+  elif [[ $name == *--* ]]; then
     target="images/${name%%--*}"
     prefix="tui-"
   else
