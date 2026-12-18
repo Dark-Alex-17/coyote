@@ -14864,6 +14864,125 @@ mod tests {
         assert_eq!(record.last_seen, LeftRow::at(2_011));
     }
 
+    /// A path response emitted after the latest announce this run holds is a sighting at
+    /// its receipt, even when it beats the plain announce it copies: that plain copy, with
+    /// the same blob, then reads as a replay.
+    #[test]
+    fn a_path_response_newer_than_the_latest_announce_is_a_sighting_before_its_plain_copy() {
+        let row = LeftRow::new("node-path-response-first");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(4, true, 2_050, 2, 2_051),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.file_stamped(4, false, 2_050, 2, 2_052),
+            None,
+            "the plain copy is a replay"
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.last_seen, LeftRow::at(2_051));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_051));
+    }
+
+    /// A path response no newer than the latest announce this run holds, as a hub answers
+    /// from its store, is no sighting: the left mark, `last_seen` and the trust list's
+    /// sighting stay, while the route facts follow it.
+    #[test]
+    fn a_path_response_no_newer_than_the_latest_announce_is_no_sighting() {
+        let row = LeftRow::new("node-path-response-hub-replay");
+        assert_eq!(row.file_stamped(4, true, 1_990, 2, 2_100), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().left_at,
+            Some(LeftRow::at(LeftRow::LEFT_SECS))
+        );
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(5, true, 2_000, 3, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.hops, 5, "the route facts follow it");
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// After a restart the table holds no announce time for a row, so a path response,
+    /// however new, is no sighting.
+    #[test]
+    fn a_path_response_for_a_row_loaded_from_disk_is_no_sighting() {
+        let row = LeftRow::new("node-path-response-restart");
+        assert!(row.peers.clear_left(&row.destination));
+        row.peers.persist_if_dirty().unwrap();
+        let path = row._dirs.0.path.join("peers.json");
+        let restarted = LeftRow {
+            peers: PeerTable::load(path, LeftRow::at(2_100)).unwrap(),
+            ..row
+        };
+        assert_eq!(
+            restarted.file_stamped(4, true, 2_100, 2, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = restarted.peers.get(&restarted.destination).unwrap();
+        assert_eq!(record.hops, 4, "the route facts follow it");
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(restarted.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// A path response newer than the latest announce lifts a left mark only when made
+    /// after the farewell: one emitted in the farewell's second keeps the mark and
+    /// `last_seen`, one emitted after it lifts the mark and is a sighting.
+    #[test]
+    fn a_newer_path_response_lifts_the_left_mark_only_when_made_after_the_farewell() {
+        let row = LeftRow::new("node-path-response-after-farewell");
+        assert_eq!(
+            row.file_stamped(4, true, LeftRow::LEFT_SECS, 2, 2_012),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+
+        assert_eq!(
+            row.file_stamped(5, true, LeftRow::LEFT_SECS + 1, 3, 2_013),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_013));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_013));
+    }
+
+    /// A path response that is not presence neither moves `last_seen` nor lifts the mark,
+    /// and keeps nothing alive: the row is swept `PEER_TTL` after its last sighting though
+    /// the response came later. A plain announce made after the farewell moves `last_seen`
+    /// and lifts the mark.
+    #[test]
+    fn a_path_response_that_is_not_presence_neither_moves_last_seen_nor_keeps_the_row_alive() {
+        let row = LeftRow::new("node-path-response-ages-out");
+        let late = 2_000 + PEER_TTL.as_secs() - 60;
+        assert_eq!(
+            row.file_stamped(4, true, 2_005, 2, late),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(
+            row.peers.sweep(LeftRow::at(2_000) + PEER_TTL),
+            [row.destination.as_str()]
+        );
+
+        let returned = LeftRow::new("node-plain-announce-returns");
+        assert_eq!(
+            returned.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            Some(PeerChange::Refreshed)
+        );
+        let record = returned.peers.get(&returned.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_011));
+    }
+
     #[cfg(unix)]
     #[derive(Default)]
     struct ReturnCounter(AtomicUsize);
