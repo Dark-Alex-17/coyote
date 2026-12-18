@@ -1021,7 +1021,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Leader, "Esc", "Cancel; any other key cancels too"),
         row(
             Popups,
-            "Up / Down",
+            "j / k / Up / Down",
             "Move the highlight, or scroll the details",
         ),
         row(
@@ -1139,7 +1139,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "Remove the item under the cursor from a list field",
         ),
         row(PopupForm, "Esc", "Cancel the form"),
-        row(PopupDialog, "Up / Down", "Choose"),
+        row(PopupDialog, "j / k / Up / Down", "Choose"),
         row(
             PopupDialog,
             "Enter",
@@ -1677,9 +1677,10 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
 /// focus, which types it. Esc goes to the pop-up from any pane, so it can
 /// clear a filter or leave a field before it closes. `?` opens the key
 /// help outside a field. A field also gets the Ctrl chords, Ctrl+S for a
-/// form's save among them. The rest, a capital `Q` included, go to the
-/// pop-up, and nothing under it is reached. A letter keeps its case, told
-/// by the key as typed or by Shift.
+/// form's save among them. Outside a field, `j` and `k` move down and up
+/// like the arrows. The rest, a capital `Q` included, go to the pop-up,
+/// and nothing under it is reached. A letter keeps its case, told by the
+/// key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -1704,6 +1705,8 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         KeyCode::Tab => PopupKey::Tab,
         KeyCode::BackTab => PopupKey::BackTab,
         _ if typing => PopupKey::Text(key),
+        KeyCode::Char('j') if !upper => PopupKey::Down,
+        KeyCode::Char('k') if !upper => PopupKey::Up,
         KeyCode::Char(' ') => PopupKey::Space,
         KeyCode::Char('/') => PopupKey::Filter,
         KeyCode::Char(c) if upper => PopupKey::Act(c.to_ascii_uppercase()),
@@ -4934,8 +4937,10 @@ mod tests {
             ),
             (
                 H::Popups,
-                "Up / Down",
+                "j / k / Up / Down",
                 vec![
+                    (letter('j'), POPUP_LIST, to_popup(PopupKey::Down)),
+                    (letter('k'), POPUP_DETAIL, to_popup(PopupKey::Up)),
                     (plain(KeyCode::Up), POPUP_LIST, to_popup(PopupKey::Up)),
                     (plain(KeyCode::Down), POPUP_DETAIL, to_popup(PopupKey::Down)),
                 ],
@@ -5138,8 +5143,10 @@ mod tests {
             ),
             (
                 H::PopupDialog,
-                "Up / Down",
+                "j / k / Up / Down",
                 vec![
+                    (letter('j'), POPUP_DIALOG, to_popup(PopupKey::Down)),
+                    (letter('k'), POPUP_DIALOG, to_popup(PopupKey::Up)),
                     (plain(KeyCode::Up), POPUP_DIALOG, to_popup(PopupKey::Up)),
                     (plain(KeyCode::Down), POPUP_DIALOG, to_popup(PopupKey::Down)),
                 ],
@@ -6208,6 +6215,46 @@ mod tests {
         for ctx in [POPUP_LIST, POPUP_DETAIL, POPUP_DIALOG] {
             assert_eq!(map_key(ctrl('s'), &ctx), Action::Nothing, "{ctx:?}");
             assert_eq!(map_key(mark, &ctx), Action::ToggleHelp, "{ctx:?}");
+        }
+    }
+
+    /// `j` and `k` move down and up outside a field, a field types them,
+    /// and Shift+J and Shift+K stay the pop-up's actions.
+    #[test]
+    fn j_and_k_move_in_a_popup_and_a_field_types_them() {
+        let j = plain(KeyCode::Char('j'));
+        let k = plain(KeyCode::Char('k'));
+        for ctx in [POPUP_LIST, POPUP_DETAIL, POPUP_DIALOG, SIGN_IN] {
+            assert_eq!(
+                map_key(j, &ctx),
+                Action::PopupInput(PopupKey::Down),
+                "{ctx:?}"
+            );
+            assert_eq!(
+                map_key(k, &ctx),
+                Action::PopupInput(PopupKey::Up),
+                "{ctx:?}"
+            );
+            for (key, upper) in [
+                (press(KeyCode::Char('j'), KeyModifiers::SHIFT), 'J'),
+                (press(KeyCode::Char('K'), KeyModifiers::SHIFT), 'K'),
+                (plain(KeyCode::Char('J')), 'J'),
+            ] {
+                assert_eq!(
+                    map_key(key, &ctx),
+                    Action::PopupInput(PopupKey::Act(upper)),
+                    "{key:?} in {ctx:?}"
+                );
+            }
+        }
+        for ctx in [POPUP_FILTER, POPUP_FORM] {
+            for key in [j, k] {
+                assert_eq!(
+                    map_key(key, &ctx),
+                    Action::PopupInput(PopupKey::Text(key)),
+                    "{key:?} in {ctx:?}"
+                );
+            }
         }
     }
 
