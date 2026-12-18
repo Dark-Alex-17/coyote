@@ -49,6 +49,61 @@ fn stashed_run(sandbox: &RunsSandbox) -> u64 {
         .unwrap()
 }
 
+/// Asserts the verb line and the flag line exit, print and complain alike.
+fn assert_same_as_flag(sandbox: &RunsSandbox, verb: &[&str], flag: &[&str]) {
+    let by_verb = coyote(sandbox, verb);
+    let by_flag = coyote(sandbox, flag);
+
+    assert_eq!(
+        by_verb.status.code(),
+        by_flag.status.code(),
+        "{verb:?}\nverb: {}\nflag: {}",
+        describe(&by_verb),
+        describe(&by_flag)
+    );
+    assert_eq!(text(&by_verb.stdout), text(&by_flag.stdout), "{verb:?}");
+    assert_eq!(text(&by_verb.stderr), text(&by_flag.stderr), "{verb:?}");
+}
+
+fn show(sandbox: &RunsSandbox, id: u64) -> Option<Value> {
+    let output = coyote(sandbox, &["--run-show", &id.to_string(), "--json"]);
+    output
+        .status
+        .success()
+        .then(|| serde_json::from_slice(&output.stdout).unwrap())
+}
+
+fn group(sandbox: &RunsSandbox, name: &str) -> Option<Value> {
+    let output = coyote(sandbox, &["--list-run-groups", "--json"]);
+    assert!(output.status.success(), "{}", describe(&output));
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["name"] == name)
+        .cloned()
+}
+
+/// Runs `args` and asserts it succeeded.
+fn ok(sandbox: &RunsSandbox, args: &[&str]) -> Output {
+    let output = coyote(sandbox, args);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{args:?}: {}",
+        describe(&output)
+    );
+    output
+}
+
+/// Asserts a usage error (exit 2) that queued nothing and started no daemon.
+fn assert_usage_error(sandbox: &RunsSandbox, output: &Output) {
+    assert_eq!(output.status.code(), Some(2), "{}", describe(output));
+    assert!(output.stdout.is_empty(), "{}", describe(output));
+    assert!(!sandbox.runs_dir().exists(), "{}", describe(output));
+}
+
 #[test]
 fn runs_submit_stores_the_invocation_the_flag_form_stores() {
     let daemon = TestRunsDaemon::start();
@@ -179,9 +234,21 @@ fn runs_kill_takes_ids_by_comma_or_space_and_reports_like_run_kill() {
             .replace(&format!("run {first} "), "run FIRST ")
             .replace(&format!("run {second} "), "run SECOND ");
         reports.push((output.status.code(), masked, text(&output.stderr)));
+        let never_queued = coyote(sandbox, &["--run-show", "999999", "--json"]);
         for id in [&first, &second] {
             let shown = coyote(sandbox, &["--run-show", id, "--json"]);
             assert!(!shown.status.success(), "run {id} survived {args:?}");
+            assert!(
+                text(&shown.stderr).contains(&format!("no run {id} (")),
+                "{args:?}: {}",
+                describe(&shown)
+            );
+            assert_eq!(shown.status.code(), never_queued.status.code());
+            assert_eq!(
+                text(&shown.stderr),
+                text(&never_queued.stderr).replace("999999", id),
+                "{args:?}"
+            );
         }
     }
 
@@ -285,4 +352,299 @@ fn each_runs_verb_help_has_an_about_line_and_an_example() {
         "{submit}"
     );
     assert!(submit.contains("may be left out"), "{submit}");
+}
+
+#[test]
+fn conflicting_verb_options_exit_two_naming_the_verbs_own_spelling() {
+    let sandbox = RunsSandbox::new("cache");
+
+    let submit = coyote(
+        &sandbox,
+        &["runs", "submit", "--stashed", "--immediate", "--", "p"],
+    );
+    assert_usage_error(&sandbox, &submit);
+    let stderr = text(&submit.stderr);
+    assert!(stderr.contains("--stashed"), "{stderr}");
+    assert!(stderr.contains("--immediate"), "{stderr}");
+    assert!(!stderr.contains("--run-"), "{stderr}");
+
+    let log = coyote(&sandbox, &["runs", "log", "5", "--follow", "--lines", "3"]);
+    assert_usage_error(&sandbox, &log);
+    let stderr = text(&log.stderr);
+    assert!(stderr.contains("--follow"), "{stderr}");
+    assert!(stderr.contains("--lines"), "{stderr}");
+    assert!(!stderr.contains("--run-"), "{stderr}");
+}
+
+#[test]
+fn runs_submit_takes_the_run_aliases_and_stores_what_the_flags_store() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    ok(sandbox, &["--run-group-add", "reviews"]);
+
+    let by_flag = submitted(
+        sandbox,
+        &[
+            "--run",
+            "--run-label",
+            "x",
+            "--run-group",
+            "reviews",
+            "--run-stashed",
+            "--run-priority",
+            "-3",
+            "--json",
+            "-a",
+            "reviewer",
+            "p",
+        ],
+    );
+    for verb in [
+        &[
+            "runs",
+            "submit",
+            "--run-label",
+            "x",
+            "--run-group",
+            "reviews",
+            "--run-stashed",
+            "--run-priority",
+            "-3",
+            "--json",
+            "--",
+            "-a",
+            "reviewer",
+            "p",
+        ][..],
+        &[
+            "runs",
+            "submit",
+            "--label",
+            "x",
+            "--group",
+            "reviews",
+            "--stashed",
+            "--priority",
+            "-3",
+            "--json",
+            "-a",
+            "reviewer",
+            "p",
+        ],
+    ] {
+        let by_verb = submitted(sandbox, verb);
+        for key in ["argv", "label", "group", "priority", "status", "prompt"] {
+            assert_eq!(by_verb[key], by_flag[key], "{key} for {verb:?}");
+        }
+        let argv = by_verb["argv"].to_string();
+        for leaked in ["runs", "submit", "--label", "--run-", "--json", "--group"] {
+            assert!(!argv.contains(&format!("\"{leaked}")), "{leaked} in {argv}");
+        }
+    }
+    assert_eq!(by_flag["group"], "reviews");
+    assert_eq!(by_flag["status"], "stashed");
+}
+
+#[test]
+fn a_sandbox_word_inside_the_prompt_text_is_queued_as_text() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+
+    let record = submitted(
+        sandbox,
+        &[
+            "runs",
+            "submit",
+            "--stashed",
+            "--json",
+            "explain --sandbox please",
+        ],
+    );
+
+    assert_eq!(
+        record["argv"],
+        serde_json::json!(["explain --sandbox please"])
+    );
+}
+
+#[test]
+fn sandbox_name_or_fresh_inside_a_submitted_invocation_queues_nothing() {
+    let sandbox = RunsSandbox::new("cache");
+
+    for invocation in [
+        &["--sandbox-name", "box", "p"][..],
+        &["--sandbox", "--fresh", "p"],
+        &["--fresh", "p"],
+    ] {
+        let mut args = vec!["runs", "submit", "--"];
+        args.extend_from_slice(invocation);
+
+        let output = coyote(&sandbox, &args);
+
+        assert_usage_error(&sandbox, &output);
+        assert!(
+            text(&output.stderr).contains("sandbox"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+    }
+}
+
+#[test]
+fn read_only_verbs_print_what_their_flags_print() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    let id = stashed_run(sandbox).to_string();
+    let id = id.as_str();
+
+    let pairs: [(&[&str], &[&str]); 11] = [
+        (&["runs", "show", id], &["--run-show", id]),
+        (
+            &["runs", "show", id, "--json"],
+            &["--run-show", id, "--json"],
+        ),
+        (&["runs", "show", "999"], &["--run-show", "999"]),
+        (&["runs", "log", id], &["--run-log", id]),
+        (
+            &["runs", "log", id, "--lines", "1"],
+            &["--run-log", id, "--run-lines", "1"],
+        ),
+        (&["runs", "list"], &["--list-runs"]),
+        (
+            &["runs", "list", "--group", "default", "--all", "--json"],
+            &[
+                "--list-runs",
+                "--run-group",
+                "default",
+                "--run-all",
+                "--json",
+            ],
+        ),
+        (&["runs", "groups"], &["--list-run-groups"]),
+        (
+            &["runs", "groups", "--json"],
+            &["--list-run-groups", "--json"],
+        ),
+        (&["runs", "group", "list"], &["--list-run-groups"]),
+        (
+            &["runs", "group", "list", "--json"],
+            &["--list-run-groups", "--json"],
+        ),
+    ];
+    for (verb, flag) in pairs {
+        assert_same_as_flag(sandbox, verb, flag);
+    }
+    let missing = coyote(sandbox, &["runs", "show", "999"]);
+    assert_ne!(missing.status.code(), Some(0), "{}", describe(&missing));
+}
+
+#[test]
+fn group_verbs_create_limit_and_delete_groups() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+
+    ok(
+        sandbox,
+        &["runs", "group", "add", "reviews", "--parallel", "3"],
+    );
+    assert_eq!(group(sandbox, "reviews").unwrap()["parallel"], 3);
+
+    ok(sandbox, &["runs", "group", "parallel", "reviews", "2"]);
+    assert_eq!(group(sandbox, "reviews").unwrap()["parallel"], 2);
+
+    ok(
+        sandbox,
+        &["runs", "group", "add", "nightly", "--run-parallel", "4"],
+    );
+    assert_eq!(group(sandbox, "nightly").unwrap()["parallel"], 4);
+
+    ok(sandbox, &["runs", "group", "remove", "reviews"]);
+    assert_eq!(group(sandbox, "reviews"), None);
+
+    // Same report as the flag for a group that is not there.
+    assert_same_as_flag(
+        sandbox,
+        &["runs", "group", "remove", "reviews"],
+        &["--run-group-remove", "reviews"],
+    );
+}
+
+#[test]
+fn stash_enqueue_rerun_and_remove_change_runs_like_their_flags() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    ok(sandbox, &["runs", "group", "add", "hold"]);
+    ok(sandbox, &["runs", "pause", "--group", "hold"]);
+    let queued = submitted(
+        sandbox,
+        &["runs", "submit", "--group", "hold", "--json", "go"],
+    )["id"]
+        .as_u64()
+        .unwrap();
+    let qid = queued.to_string();
+    assert_eq!(show(sandbox, queued).unwrap()["status"], "queued");
+
+    let stashed = ok(sandbox, &["runs", "stash", &qid]);
+    assert_eq!(text(&stashed.stdout), format!("Stashed run {qid}\n"));
+    assert_eq!(show(sandbox, queued).unwrap()["status"], "stashed");
+
+    let enqueued = ok(sandbox, &["runs", "enqueue", &qid]);
+    assert_eq!(text(&enqueued.stdout), format!("Enqueued run {qid}\n"));
+    assert_eq!(show(sandbox, queued).unwrap()["status"], "queued");
+
+    // Enqueueing a run that is already queued reports like the flag.
+    assert_same_as_flag(
+        sandbox,
+        &["runs", "enqueue", &qid],
+        &["--run-enqueue", &qid],
+    );
+
+    let before = stashed_run(sandbox);
+    ok(sandbox, &["runs", "rerun", &qid]);
+    let fresh = before + 1;
+    let copy = show(sandbox, fresh).expect("rerun queued no copy");
+    assert_eq!(copy["argv"], show(sandbox, queued).unwrap()["argv"]);
+
+    let other = stashed_run(sandbox);
+    let ids = format!("{qid},{fresh}");
+    let removed = coyote(sandbox, &["runs", "remove", &ids, &other.to_string()]);
+    assert_eq!(removed.status.code(), Some(0), "{}", describe(&removed));
+    for id in [queued, fresh, other] {
+        assert!(show(sandbox, id).is_none(), "run {id} survived remove");
+    }
+    assert!(show(sandbox, before).is_some());
+}
+
+#[test]
+fn runs_clean_prints_what_run_clean_prints() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+
+    assert_same_as_flag(sandbox, &["runs", "clean"], &["--run-clean"]);
+    assert_same_as_flag(
+        sandbox,
+        &["runs", "clean", "--json"],
+        &["--run-clean", "--json"],
+    );
+    assert_same_as_flag(
+        sandbox,
+        &["runs", "clean", "--group", "default"],
+        &["--run-clean", "--run-group", "default"],
+    );
+}
+
+#[test]
+fn malformed_ids_and_missing_operands_are_usage_errors() {
+    let sandbox = RunsSandbox::new("cache");
+
+    for args in [
+        &["runs", "show", "abc"][..],
+        &["runs", "kill", "3,x"],
+        &["runs", "log"],
+        &["runs", "rerun"],
+        &["runs", "group", "parallel", "reviews"],
+    ] {
+        let output = coyote(&sandbox, args);
+        assert_usage_error(&sandbox, &output);
+    }
 }
