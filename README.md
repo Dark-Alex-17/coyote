@@ -271,8 +271,8 @@ each.
   coyote runs submit --label x -- -a reviewer "p"
   ```
 
-The older flags (`--add-secret`, `--mcp-add`, `--run`, ...) still work. A prompt that starts with `vault`, `mcp` or
-`runs` must be quoted, e.g. `coyote "runs are fast?"`.
+Flat flags such as `--add-secret`, `--mcp-add` and `--run` are also available. A prompt that starts
+with `vault`, `mcp` or `runs` must be quoted, e.g. `coyote "runs are fast?"`.
 
 ### Authentication
 Each client in your configuration needs authentication (with a few exceptions; e.g. ollama). Most clients use an API key

@@ -2,7 +2,7 @@
 //! vault setup runs `coyote vault list`, and a `### Management commands`
 //! section follows it directly, before `### Authentication`, naming the
 //! `vault`, `mcp` and `runs` commands with an example and a wiki link each and
-//! saying the older flags still work.
+//! listing the flat flags that are also available.
 
 use std::fs;
 use std::path::Path;
@@ -120,5 +120,5 @@ fn management_commands_name_each_command_with_an_example_and_a_wiki_link() {
     for flag in ["`--add-secret`", "`--mcp-add`", "`--run`"] {
         assert!(management.contains(flag), "{flag} missing:\n{management}");
     }
-    assert!(management.contains("still work"), "{management}");
+    assert!(management.contains("are also available"), "{management}");
 }

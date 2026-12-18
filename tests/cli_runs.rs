@@ -439,7 +439,12 @@ fn the_top_level_help_lists_the_groups_and_each_group_help_shows_an_example() {
             describe(&output)
         );
         let stdout = text(&output.stdout);
-        assert!(stdout.contains("Example"), "{args:?}: {stdout}");
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "Example:" || line == "Examples:"),
+            "{args:?}: {stdout}"
+        );
         assert!(stdout.contains(example), "{args:?}: {stdout}");
     }
 
