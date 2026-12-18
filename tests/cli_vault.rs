@@ -514,7 +514,7 @@ fn prompts_that_only_resemble_a_command_reach_the_model() {
         &["vaults", "are", "cool"][..],
         &["valut", "is", "cool"][..],
         &["mcp", "is", "a", "protocol"][..],
-        &["runs", "are", "fast"][..],
+        &["runs are fast"][..],
         &["list", "my", "secrets"][..],
     ] {
         let split = sandbox.run(words);

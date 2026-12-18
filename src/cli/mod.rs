@@ -94,7 +94,7 @@ pub struct Cli {
     command: Option<CommandGroup>,
     /// The flat arguments a subcommand was translated to, without the program name.
     #[arg(skip)]
-    desugared_args: Option<Vec<String>>,
+    pub(crate) desugared_args: Option<Vec<String>>,
 
     /// Input text
     #[arg(allow_hyphen_values = true)]
@@ -713,6 +713,7 @@ impl Cli {
         let mut cli = Cli::try_parse_from(
             std::iter::once("coyote".to_string()).chain(flat_args.iter().cloned()),
         )?;
+        commands::refuse_queued_sandbox(&cli)?;
         cli.desugared_args = Some(flat_args);
 
         Ok(cli)

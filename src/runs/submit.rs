@@ -93,15 +93,20 @@ pub(crate) struct SubmitRequest {
 
 impl SubmitRequest {
     /// The submit `coyote --run` asks for, from this process's arguments,
-    /// its working directory and the input piped to it.
+    /// its working directory and the input piped to it. A `coyote runs
+    /// submit` is read from the flat arguments it was translated to, so the
+    /// subcommand's own words are never stored.
     pub(crate) fn from_cli(cli: &Cli) -> Result<Self> {
-        let args = std::env::args_os()
-            .skip(1)
-            .map(|arg| {
-                arg.into_string()
-                    .map_err(|arg| anyhow!("The argument {arg:?} is not UTF-8"))
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let args = match &cli.desugared_args {
+            Some(args) => args.clone(),
+            None => std::env::args_os()
+                .skip(1)
+                .map(|arg| {
+                    arg.into_string()
+                        .map_err(|arg| anyhow!("The argument {arg:?} is not UTF-8"))
+                })
+                .collect::<Result<Vec<_>>>()?,
+        };
         let cwd = std::env::current_dir().context("Failed to read the current directory")?;
         Self::new(cli, &args, piped_stdin()?, &cwd, Local::now())
     }
@@ -1047,5 +1052,103 @@ mod tests {
         assert_eq!(request.group, "reviews");
         assert_eq!(request.argv, strings(&["-a", "probe", "go"]));
         assert_eq!(request.stdin, None);
+    }
+
+    /// The request `from_cli` builds for `coyote <args>`, short of reading
+    /// stdin and the working directory.
+    fn desugared_request(args: &[&str]) -> SubmitRequest {
+        let mut full = vec!["coyote"];
+        full.extend_from_slice(args);
+        let cli = Cli::try_parse_from(full)
+            .unwrap()
+            .desugar_command()
+            .unwrap();
+        let flat_args = cli.desugared_args.clone().unwrap();
+        SubmitRequest::new(&cli, &flat_args, None, &cwd(), noon()).unwrap()
+    }
+
+    #[test]
+    fn runs_submit_stores_what_the_flag_form_stores() {
+        let flag_form =
+            request(&["--run", "--run-label", "x", "-a", "reviewer", "p"], None).unwrap();
+
+        for verb in [
+            &["runs", "submit", "--label", "x", "-a", "reviewer", "p"][..],
+            &[
+                "runs", "submit", "--label", "x", "--", "-a", "reviewer", "p",
+            ],
+        ] {
+            let desugared = desugared_request(verb);
+
+            assert_eq!(
+                desugared.argv,
+                strings(&["-a", "reviewer", "p"]),
+                "{verb:?}"
+            );
+            assert_eq!(desugared.argv, flag_form.argv, "{verb:?}");
+            assert_eq!(desugared.label.as_deref(), Some("x"), "{verb:?}");
+            assert_eq!(desugared.label, flag_form.label, "{verb:?}");
+            assert_eq!(desugared.prompt, flag_form.prompt, "{verb:?}");
+            assert_eq!(desugared.agent, flag_form.agent, "{verb:?}");
+            for word in ["runs", "submit", "--label", "--"] {
+                assert!(
+                    !desugared.argv.iter().any(|arg| arg == word),
+                    "{word} stored for {verb:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn runs_submit_options_reach_the_request_like_their_flags() {
+        let flag_form = request(
+            &[
+                "--run",
+                "--run-group",
+                "reviews",
+                "--run-after",
+                "3,4",
+                "--run-delay",
+                "2h",
+                "--run-stashed",
+                "--run-env",
+                "MODE=fast",
+                "--run-priority",
+                "-2",
+                "--json",
+                "go",
+            ],
+            None,
+        )
+        .unwrap();
+
+        let desugared = desugared_request(&[
+            "runs",
+            "submit",
+            "--group",
+            "reviews",
+            "--after",
+            "3",
+            "--after",
+            "4",
+            "--delay",
+            "2h",
+            "--stashed",
+            "--env",
+            "MODE=fast",
+            "--priority",
+            "-2",
+            "--json",
+            "go",
+        ]);
+
+        assert_eq!(desugared.argv, strings(&["go"]));
+        assert_eq!(desugared.argv, flag_form.argv);
+        assert_eq!(desugared.group, flag_form.group);
+        assert_eq!(desugared.after, flag_form.after);
+        assert_eq!(desugared.enqueue_at, flag_form.enqueue_at);
+        assert_eq!(desugared.stashed, flag_form.stashed);
+        assert_eq!(desugared.literal_env, flag_form.literal_env);
+        assert_eq!(desugared.priority, flag_form.priority);
     }
 }

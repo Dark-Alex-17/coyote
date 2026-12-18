@@ -28,7 +28,7 @@ fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {
 }
 
 /// Top-level command groups. Clap offers them where a flag's value is optional.
-const GROUP_WORDS: &[&str] = &["vault"];
+const GROUP_WORDS: &[&str] = &["vault", "runs"];
 
 /// Run flags whose value is optional (`num_args = 0..`).
 const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-start", "--run-pause"];
@@ -36,6 +36,20 @@ const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-star
 /// Run flags whose value is required.
 const REQUIRED_VALUE_FLAGS: [&str; 4] =
     ["--run-show", "--run-log", "--run-follow", "--run-enqueue"];
+
+/// The `coyote runs` verbs.
+const RUNS_VERBS: [&str; 16] = [
+    "submit", "list", "show", "log", "follow", "wait", "start", "pause", "kill", "rerun", "remove",
+    "stash", "enqueue", "clean", "groups", "group",
+];
+
+/// `coyote runs` lines whose last word completes to run ids or groups.
+const RUNS_VALUE_POSITIONS: [&[&str]; 4] = [
+    &["runs", "kill", ""],
+    &["runs", "show", ""],
+    &["runs", "list", "--group", ""],
+    &["runs", "group", "remove", ""],
+];
 
 /// The values `COMPLETE=bash` offers for the last of `words` typed after
 /// `coyote`, sorted. Flags are left out: clap also offers them where a flag's
@@ -98,6 +112,35 @@ fn with_no_daemon_the_run_flags_offer_no_run_ids_and_no_daemon_starts() {
 }
 
 #[test]
+fn with_no_daemon_the_runs_verbs_complete_to_nothing_and_no_daemon_starts() {
+    let sandbox = RunsSandbox::new("cache");
+
+    for words in RUNS_VALUE_POSITIONS {
+        assert_eq!(complete(&sandbox, words), Vec::<String>::new(), "{words:?}");
+    }
+
+    assert!(!sandbox.runs_dir().exists());
+}
+
+#[test]
+fn runs_completes_its_verbs() {
+    let sandbox = RunsSandbox::new("cache");
+
+    let verbs = complete(&sandbox, &["runs", ""]);
+
+    for verb in RUNS_VERBS {
+        assert!(verbs.iter().any(|offered| offered == verb), "{verbs:?}");
+    }
+    let group_verbs = complete(&sandbox, &["runs", "group", ""]);
+    for verb in ["list", "add", "remove", "parallel"] {
+        assert!(
+            group_verbs.iter().any(|offered| offered == verb),
+            "{group_verbs:?}"
+        );
+    }
+}
+
+#[test]
 fn a_serving_daemon_offers_its_groups_and_run_ids() {
     let daemon = TestRunsDaemon::start();
     let sandbox = daemon.sandbox();
@@ -127,4 +170,31 @@ fn a_serving_daemon_offers_its_groups_and_run_ids() {
             "{flag}"
         );
     }
+}
+
+#[test]
+fn a_serving_daemon_offers_its_groups_and_run_ids_to_the_runs_verbs() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    let added = coyote(sandbox, &["runs", "group", "add", "reviews"]);
+    assert!(added.status.success(), "{}", describe(&added));
+    let submitted = coyote(sandbox, &["runs", "submit", "--stashed", "--json", "first"]);
+    assert!(submitted.status.success(), "{}", describe(&submitted));
+    let record: Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let id = record["id"].as_u64().unwrap().to_string();
+
+    assert_eq!(complete(sandbox, &["runs", "kill", ""]), [id.as_str()]);
+    assert_eq!(complete(sandbox, &["runs", "show", ""]), [id.as_str()]);
+    assert_eq!(
+        complete(sandbox, &["runs", "list", "--group", ""]),
+        ["default", "reviews"]
+    );
+    assert_eq!(
+        complete(sandbox, &["runs", "group", "remove", ""]),
+        ["default", "reviews"]
+    );
+    assert_eq!(
+        complete(sandbox, &["runs", "group", "parallel", "rev"]),
+        ["reviews"]
+    );
 }
