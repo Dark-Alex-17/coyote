@@ -1,10 +1,13 @@
 mod mcp;
+mod runs;
 mod vault;
 
 use clap::Subcommand;
 use clap::builder::StyledStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use mcp::McpCommand;
+use runs::RunsCommand;
+pub(super) use runs::refuse_queued_sandbox;
 use std::ffi::OsStr;
 use vault::VaultCommand;
 
@@ -20,6 +23,8 @@ pub(super) enum CommandGroup {
     Vault(VaultCommand),
     /// Manage MCP server configuration
     Mcp(McpCommand),
+    /// Queue, inspect and control background runs
+    Runs(RunsCommand),
 }
 
 impl CommandGroup {
@@ -27,6 +32,7 @@ impl CommandGroup {
         match self {
             Self::Vault(vault) => vault.flat_args(),
             Self::Mcp(mcp) => mcp.flat_args(),
+            Self::Runs(runs) => runs.flat_args(),
         }
     }
 }

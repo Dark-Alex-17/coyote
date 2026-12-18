@@ -504,8 +504,8 @@ fn a_dash_led_secret_name_after_double_dash_behaves_as_the_flag() {
 }
 
 /// Prompts whose first word is not a command, including near-misses of
-/// `vault` and reserved-but-unimplemented words, still reach the model
-/// exactly as their quoted form does.
+/// `vault`, and a quoted prompt that starts with a command word, still reach
+/// the model exactly as their quoted form does.
 #[test]
 fn prompts_that_only_resemble_a_command_reach_the_model() {
     let sandbox = VaultSandbox::new();
@@ -513,7 +513,7 @@ fn prompts_that_only_resemble_a_command_reach_the_model() {
     for words in [
         &["vaults", "are", "cool"][..],
         &["valut", "is", "cool"][..],
-        &["runs", "are", "fast"][..],
+        &["runs are fast"][..],
         &["list", "my", "secrets"][..],
     ] {
         let split = sandbox.run(words);
