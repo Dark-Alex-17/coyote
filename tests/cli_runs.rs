@@ -157,6 +157,30 @@ fn runs_submit_stores_the_invocation_the_flag_form_stores() {
     assert_eq!(by_flag["argv"], serde_json::json!(["-a", "reviewer", "p"]));
 }
 
+/// The submit example the README and `runs submit --help` share, run as
+/// written (plus `--stashed --json` so nothing starts), queues the invocation
+/// after `--`, and leaving the `--` out queues the same one.
+#[test]
+fn the_readme_and_help_submit_examples_queue_their_invocations() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    let submit = |invocation: &[&str]| {
+        let mut args = vec!["runs", "submit", "--stashed", "--json", "--label", "x"];
+        args.extend_from_slice(invocation);
+        submitted(sandbox, &args)
+    };
+
+    let with_separator = submit(&["--", "-a", "reviewer", "p"]);
+    let without = submit(&["-a", "reviewer", "p"]);
+    assert_eq!(with_separator["label"], "x");
+    assert_eq!(
+        with_separator["argv"],
+        serde_json::json!(["-a", "reviewer", "p"])
+    );
+    assert_eq!(without["argv"], with_separator["argv"]);
+    assert_eq!(without["label"], "x");
+}
+
 #[test]
 fn runs_submit_without_an_invocation_exits_two() {
     let sandbox = RunsSandbox::new("cache");
@@ -352,6 +376,27 @@ fn each_runs_verb_help_has_an_about_line_and_an_example() {
         "{submit}"
     );
     assert!(submit.contains("may be left out"), "{submit}");
+}
+
+#[test]
+fn each_runs_group_verb_help_shows_an_example() {
+    let sandbox = RunsSandbox::new("cache");
+
+    for verb in ["list", "add", "remove", "parallel", "help"] {
+        let output = coyote(&sandbox, &["runs", "group", verb, "--help"]);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{verb}: {}",
+            describe(&output)
+        );
+        let stdout = text(&output.stdout);
+        assert!(
+            stdout.contains(&format!("Example:\n  coyote runs group {verb}")),
+            "{verb}: {stdout}"
+        );
+    }
 }
 
 /// `coyote --help` lists the three groups, and every group, the `runs group`

@@ -409,7 +409,7 @@ fn a_verb_without_its_secret_name_is_a_usage_error_without_the_tip() {
 fn each_verb_help_has_an_about_line_and_an_example() {
     let sandbox = VaultSandbox::new();
 
-    for verb in ["add", "get", "update", "delete", "list"] {
+    for verb in ["add", "get", "update", "delete", "list", "help"] {
         let output = sandbox.run(&["vault", verb, "--help"]);
         assert_eq!(
             output.status.code(),

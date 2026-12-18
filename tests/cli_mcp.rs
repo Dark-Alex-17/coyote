@@ -744,6 +744,33 @@ fn mcp_add_help_shows_force_and_an_example() {
     assert!(stdout.contains("coyote mcp add fs -- npx"), "{stdout}");
 }
 
+#[test]
+fn each_mcp_verb_help_shows_an_example() {
+    let sandbox = McpSandbox::new();
+
+    for verb in ["add", "remove", "list", "get", "auth", "help"] {
+        let output = sandbox.run(&["mcp", verb, "--help"]);
+
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{verb}: {}",
+            describe(&output)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line == "Example:" || line == "Examples:"),
+            "{verb}: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("coyote mcp {verb}")),
+            "{verb}: {stdout}"
+        );
+    }
+}
+
 /// A refusal without a TTY names both spellings of the force flag in the
 /// recorded wording.
 #[test]
