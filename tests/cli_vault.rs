@@ -2,141 +2,31 @@
 //! it stands for, a bare or unknown verb is a usage error, and the verbs and
 //! stored secret names complete through `COMPLETE=bash`.
 
-use std::fs;
-use std::path::PathBuf;
-use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{env, process};
+mod common;
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use common::cli::{CliSandbox, describe};
+use std::fs;
+use std::process::Stdio;
 
 const SEEDED_SECRET: &str = "SEEDED_TOKEN_V7Q";
 
-const DRYRUN_CONFIG_TAIL: &str = r#"clients:
-  - type: openai
-    name: dryrun
-    auth: none
-    api_key: unused
-    models:
-      - name: dry-model
-        max_input_tokens: 100000
-        supports_function_calling: true
-save: false
-"#;
-
-/// A config dir with a vault password file, and a local vault holding one
-/// secret. The local provider keeps its secrets file at
-/// `<XDG_CONFIG_HOME>/<binary name>/vault.yml` on every platform, Windows
-/// included, since it reads the variable itself rather than through `dirs`.
-/// It lists names without decrypting, so a hand-written entry is enough to
-/// be listed.
-struct VaultSandbox {
-    root: PathBuf,
-}
-
-impl VaultSandbox {
-    fn new() -> Self {
-        let root = env::temp_dir().join(format!(
-            "coyote-cli-vault-{}-{}",
-            process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&root);
-        let sandbox = Self { root };
-        fs::create_dir_all(sandbox.config_dir()).unwrap();
-        fs::create_dir_all(sandbox.root.join("home")).unwrap();
-        fs::create_dir_all(sandbox.xdg_dir().join("coyote")).unwrap();
-
-        let vault_pass = sandbox.config_dir().join("vault-pass");
-        fs::write(&vault_pass, "test-password\n").unwrap();
-        fs::write(
-            sandbox.config_dir().join("config.yaml"),
-            format!(
-                "model: dryrun:dry-model\ndry_run: true\nvault_password_file: '{}'\n{DRYRUN_CONFIG_TAIL}",
-                vault_pass.display()
-            ),
-        )
-        .unwrap();
-        fs::write(
-            sandbox.xdg_dir().join("coyote").join("vault.yml"),
-            format!("{SEEDED_SECRET}: not-a-real-envelope\n"),
-        )
-        .unwrap();
-        sandbox
-    }
-
-    fn config_dir(&self) -> PathBuf {
-        self.root.join("config")
-    }
-
-    fn xdg_dir(&self) -> PathBuf {
-        self.root.join("xdg")
-    }
-
-    fn command(&self) -> Command {
-        let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("COYOTE_") {
-                command.env_remove(key);
-            }
-        }
-        command
-            .current_dir(&home)
-            .env("COYOTE_CONFIG_DIR", self.config_dir())
-            .env("COYOTE_CACHE_DIR", home.join("cache"))
-            .env("XDG_CONFIG_HOME", self.xdg_dir())
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
-            .env("NO_COLOR", "1")
-            .env_remove("IS_SANDBOX")
-            .stdin(Stdio::null());
-        command
-    }
-
-    fn run(&self, args: &[&str]) -> Output {
-        self.command().args(args).output().unwrap()
-    }
-
-    /// The values `COMPLETE=bash` offers for the last of `words` typed after
-    /// `coyote`, flags left out.
-    fn complete(&self, words: &[&str]) -> Vec<String> {
-        let output = self
-            .command()
-            .env("COMPLETE", "bash")
-            .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
-            .env_remove("_CLAP_IFS")
-            .args(["--", "coyote"])
-            .args(words)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{}", describe(&output));
-        String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter(|line| !line.is_empty() && !line.starts_with('-'))
-            .map(ToString::to_string)
-            .collect()
-    }
-}
-
-impl Drop for VaultSandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn describe(output: &Output) -> String {
-    format!(
-        "status {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
+/// A sandbox whose local vault holds one secret. The local provider keeps
+/// its secrets file at `<XDG_CONFIG_HOME>/<binary name>/vault.yml` on every
+/// platform, Windows included, since it reads the variable itself rather
+/// than through `dirs`. It lists names without decrypting, so a hand-written
+/// entry is enough to be listed.
+fn vault_sandbox() -> CliSandbox {
+    let sandbox = CliSandbox::new("coyote-cli-vault");
+    sandbox.seed(
+        "xdg/coyote/vault.yml",
+        &format!("{SEEDED_SECRET}: not-a-real-envelope\n"),
+    );
+    sandbox
 }
 
 #[test]
 fn help_and_version_exit_zero_and_help_lists_no_help_command() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let help = sandbox.run(&["--help"]);
     assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
@@ -160,7 +50,7 @@ fn help_and_version_exit_zero_and_help_lists_no_help_command() {
 
 #[test]
 fn vault_list_prints_what_list_secrets_prints() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let verb = sandbox.run(&["vault", "list"]);
     let flag = sandbox.run(&["--list-secrets"]);
@@ -177,7 +67,7 @@ fn vault_list_prints_what_list_secrets_prints() {
 
 #[test]
 fn a_bare_vault_prints_its_help_as_a_usage_error() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["vault"]);
 
@@ -201,7 +91,7 @@ fn a_bare_vault_prints_its_help_as_a_usage_error() {
 
 #[test]
 fn vault_help_exits_zero_lists_every_verb_and_shows_an_example() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["vault", "--help"]);
 
@@ -223,7 +113,7 @@ fn vault_help_exits_zero_lists_every_verb_and_shows_an_example() {
 
 #[test]
 fn an_unknown_vault_verb_exits_two_with_the_quoting_tip() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["vault", "frobnicate"]);
 
@@ -238,7 +128,7 @@ fn an_unknown_vault_verb_exits_two_with_the_quoting_tip() {
 
 #[test]
 fn vault_completes_its_verbs_and_stored_secret_names() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let verbs = sandbox.complete(&["vault", ""]);
     assert_eq!(verbs, ["add", "get", "update", "delete", "list", "help"]);
@@ -249,9 +139,9 @@ fn vault_completes_its_verbs_and_stored_secret_names() {
 
 /// Stdout, stderr (with the sandbox path masked), exit code, and the vault
 /// file afterwards: everything a consumer can observe from one invocation.
-fn observe(sandbox: &VaultSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
+fn observe(sandbox: &CliSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
     let output = sandbox.run(args);
-    let root = sandbox.root.display().to_string();
+    let root = sandbox.root().display().to_string();
     let mask = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&root, "<ROOT>");
     let vault_file =
         fs::read_to_string(sandbox.xdg_dir().join("coyote").join("vault.yml")).unwrap_or_default();
@@ -295,8 +185,8 @@ fn each_vault_verb_behaves_exactly_as_its_flag() {
     ];
 
     for (verb, flag) in cases {
-        let by_verb = observe(&VaultSandbox::new(), verb);
-        let by_flag = observe(&VaultSandbox::new(), flag);
+        let by_verb = observe(&vault_sandbox(), verb);
+        let by_flag = observe(&vault_sandbox(), flag);
         assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
     }
 }
@@ -310,7 +200,7 @@ fn deleting_a_stored_secret_succeeds_through_the_verb_and_the_flag() {
         &["vault", "delete", SEEDED_SECRET][..],
         &["--delete-secret", SEEDED_SECRET][..],
     ] {
-        let sandbox = VaultSandbox::new();
+        let sandbox = vault_sandbox();
         let (code, stdout, _, vault_file) = observe(&sandbox, args);
 
         assert_eq!(code, Some(0), "{args:?}: {stdout}");
@@ -333,7 +223,7 @@ fn deleting_a_stored_secret_succeeds_through_the_verb_and_the_flag() {
 /// the model exactly as its quoted form does.
 #[test]
 fn a_lone_help_word_is_sent_as_a_prompt() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["help"]);
 
@@ -358,14 +248,14 @@ fn each_verb_fails_as_its_flag_without_a_vault_password() {
             &["--delete-secret", SEEDED_SECRET],
         ),
     ];
-    let unlock = |sandbox: VaultSandbox| {
+    let unlock = |sandbox: CliSandbox| {
         fs::remove_file(sandbox.config_dir().join("vault-pass")).unwrap();
         sandbox
     };
 
     for (verb, flag) in cases {
-        let verb_sandbox = unlock(VaultSandbox::new());
-        let flag_sandbox = unlock(VaultSandbox::new());
+        let verb_sandbox = unlock(vault_sandbox());
+        let flag_sandbox = unlock(vault_sandbox());
         let by_verb = observe(&verb_sandbox, verb);
         let by_flag = observe(&flag_sandbox, flag);
         assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
@@ -376,7 +266,7 @@ fn each_verb_fails_as_its_flag_without_a_vault_password() {
 /// different results, so a dropped or swapped argument fails here.
 #[test]
 fn a_verb_acts_on_the_name_it_was_given() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let stored = observe(&sandbox, &["vault", "get", SEEDED_SECRET]);
     let missing = observe(&sandbox, &["vault", "get", "MISSING"]);
@@ -389,7 +279,7 @@ fn a_verb_acts_on_the_name_it_was_given() {
 
 #[test]
 fn a_verb_without_its_secret_name_is_a_usage_error_without_the_tip() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     for verb in ["add", "get", "update", "delete"] {
         let output = sandbox.run(&["vault", verb]);
@@ -407,7 +297,7 @@ fn a_verb_without_its_secret_name_is_a_usage_error_without_the_tip() {
 
 #[test]
 fn each_verb_help_has_an_about_line_and_an_example() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     for verb in ["add", "get", "update", "delete", "list", "help"] {
         let output = sandbox.run(&["vault", verb, "--help"]);
@@ -430,7 +320,7 @@ fn each_verb_help_has_an_about_line_and_an_example() {
 
 #[test]
 fn help_as_the_first_word_is_sent_as_a_prompt() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let words = sandbox.run(&["help", "me", "out"]);
     let quoted = sandbox.run(&["help me out"]);
@@ -447,7 +337,7 @@ fn help_as_the_first_word_is_sent_as_a_prompt() {
 
 #[test]
 fn a_quoted_vault_prompt_reaches_the_model() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let quoted = sandbox.run(&["vault is cool"]);
     let after_flag = sandbox.run(&["-m", "dryrun:dry-model", "vault", "is", "cool"]);
@@ -469,7 +359,7 @@ fn a_quoted_vault_prompt_reaches_the_model() {
 
 #[test]
 fn vault_list_matches_list_secrets_on_a_cold_vault() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
     fs::remove_file(sandbox.xdg_dir().join("coyote").join("vault.yml")).unwrap();
 
     let by_verb = observe(&sandbox, &["vault", "list"]);
@@ -481,7 +371,7 @@ fn vault_list_matches_list_secrets_on_a_cold_vault() {
 
 #[test]
 fn vault_list_with_a_stray_argument_is_a_usage_error() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["vault", "list", "extra"]);
 
@@ -495,8 +385,8 @@ fn vault_list_with_a_stray_argument_is_a_usage_error() {
 
 #[test]
 fn a_dash_led_secret_name_after_double_dash_behaves_as_the_flag() {
-    let by_verb = observe(&VaultSandbox::new(), &["vault", "get", "--", "-x"]);
-    let by_flag = observe(&VaultSandbox::new(), &["--get-secret=-x"]);
+    let by_verb = observe(&vault_sandbox(), &["vault", "get", "--", "-x"]);
+    let by_flag = observe(&vault_sandbox(), &["--get-secret=-x"]);
 
     assert_eq!(by_verb, by_flag);
 }
@@ -506,7 +396,7 @@ fn a_dash_led_secret_name_after_double_dash_behaves_as_the_flag() {
 /// the model exactly as their quoted form does.
 #[test]
 fn prompts_that_only_resemble_a_command_reach_the_model() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     for words in [
         &["vaults", "are", "cool"][..],
@@ -539,7 +429,7 @@ fn prompts_that_only_resemble_a_command_reach_the_model() {
 
 #[test]
 fn a_vault_verb_after_a_flag_is_a_prompt_not_a_command() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let output = sandbox.run(&["-m", "dryrun:dry-model", "vault", "list"]);
 
@@ -557,7 +447,7 @@ fn a_vault_verb_after_a_flag_is_a_prompt_not_a_command() {
 /// and offers no names.
 #[test]
 fn secret_name_completion_on_a_cold_vault_offers_nothing() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
     fs::remove_file(sandbox.xdg_dir().join("coyote").join("vault.yml")).unwrap();
 
     for verb in ["get", "update", "delete"] {
@@ -568,7 +458,7 @@ fn secret_name_completion_on_a_cold_vault_offers_nothing() {
 
 #[test]
 fn secret_name_completion_filters_by_the_typed_prefix() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     assert_eq!(sandbox.complete(&["vault", "get", "SEED"]), [SEEDED_SECRET]);
     assert!(sandbox.complete(&["vault", "get", "ZZZ"]).is_empty());
@@ -581,7 +471,7 @@ fn secret_name_completion_filters_by_the_typed_prefix() {
 #[test]
 fn vault_list_with_piped_stdin_matches_list_secrets() {
     use std::io::Write;
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
     let run = |args: &[&str]| {
         let mut child = sandbox
             .command()
@@ -614,7 +504,7 @@ fn vault_list_with_piped_stdin_matches_list_secrets() {
 
 #[test]
 fn any_unknown_vault_verb_gets_the_quoting_tip() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     for verb in ["LIST", "ls", "is"] {
         let output = sandbox.run(&["vault", verb, "cool"]);
@@ -637,7 +527,7 @@ fn any_unknown_vault_verb_gets_the_quoting_tip() {
 /// only `get`.
 #[test]
 fn update_and_delete_complete_stored_secret_names() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     for verb in ["update", "delete"] {
         assert_eq!(
@@ -652,7 +542,7 @@ fn update_and_delete_complete_stored_secret_names() {
 /// command, which `coyote --help` does not list either.
 #[test]
 fn the_first_word_completes_vault_but_never_help() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
 
     let vault = sandbox.complete(&["va"]);
     assert!(vault.iter().any(|word| word == "vault"), "{vault:?}");
@@ -665,7 +555,7 @@ fn the_first_word_completes_vault_but_never_help() {
 #[test]
 fn a_verb_with_a_stray_argument_after_the_name_changes_nothing() {
     for verb in ["get", "delete", "update", "add"] {
-        let sandbox = VaultSandbox::new();
+        let sandbox = vault_sandbox();
         let (code, stdout, stderr, vault_file) =
             observe(&sandbox, &["vault", verb, SEEDED_SECRET, "extra"]);
 
@@ -678,7 +568,7 @@ fn a_verb_with_a_stray_argument_after_the_name_changes_nothing() {
 /// `vault help [verb]` prints what `vault [verb] --help` prints, and exits 0.
 #[test]
 fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
-    let sandbox = VaultSandbox::new();
+    let sandbox = vault_sandbox();
     let cases: [(&[&str], &[&str]); 2] = [
         (&["vault", "help", "list"], &["vault", "list", "--help"]),
         (&["vault", "help"], &["vault", "--help"]),
