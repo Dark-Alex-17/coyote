@@ -11,6 +11,7 @@ mod hygiene_pins;
 mod rag;
 mod render;
 mod repl;
+mod runs;
 #[macro_use]
 mod utils;
 mod mcp;
@@ -68,7 +69,7 @@ use log4rs::append::rolling_file::policy::compound::trigger::size::SizeTrigger;
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use oauth::OAuthProvider;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -79,6 +80,14 @@ const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The name of the thread `main` hands the runtime to; the UI's panic
 /// echo recognises the main thread by it.
 pub(crate) const MAIN_THREAD_NAME: &str = "main";
+/// Recognised before clap parses, so the daemon starts without the CLI's
+/// completion and config setup.
+const RUNS_DAEMON_FLAG: &str = "--runs-daemon";
+const RUNS_EXEC_FLAG: &str = "--runs-exec";
+
+fn first_arg_is(flag: &str) -> bool {
+    env::args_os().nth(1).as_deref() == Some(OsStr::new(flag))
+}
 
 /// Bootstraps the async entry point on a dedicated thread with an explicit
 /// large stack instead of `#[tokio::main]`, which would poll the root
@@ -92,6 +101,15 @@ pub(crate) const MAIN_THREAD_NAME: &str = "main";
 /// thread without re-invoking the panic hook, keeping panic output and the
 /// exit code identical to the direct arrangement.
 fn main() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no rustls crypto provider is installed before main");
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        // SAFETY: no other thread exists yet; the runtime is built below.
+        // The daemon's tracing layer reads it to keep colour codes out of
+        // its log file.
+        unsafe { env::set_var("NO_COLOR", "1") };
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
@@ -110,6 +128,13 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     load_env_file()?;
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        return runs::engine::daemon::run_daemon().await;
+    }
+    if first_arg_is(RUNS_EXEC_FLAG) {
+        let code = runs::exec::run_exec().await?;
+        process::exit(code);
+    }
     CompleteEnv::with_factory(Cli::command).complete();
     register_envoy_source();
 
@@ -127,6 +152,15 @@ async fn async_main() -> Result<()> {
 
     let cli = Cli::parse();
     reject_unsplit_sandbox(&cli)?;
+    if cli.runs_daemon {
+        bail!("{RUNS_DAEMON_FLAG} must be the first argument");
+    }
+    if cli.runs_exec {
+        bail!("{RUNS_EXEC_FLAG} must be the first argument");
+    }
+    if let Some(id) = cli.runs_child_of {
+        runs::exec::mark_run_child(id);
+    }
 
     if cli.dangerously_skip_permissions {
         unsafe {
@@ -142,6 +176,15 @@ async fn async_main() -> Result<()> {
 
     if cli.tail_logs {
         tail_logs(cli.disable_log_colors).await;
+        return Ok(());
+    }
+
+    if let Some(code) = runs::cli::handle(&cli).await {
+        if code != 0 {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            process::exit(code);
+        }
         return Ok(());
     }
 
@@ -765,7 +808,6 @@ async fn run(
             if json_report {
                 ctx.render_mode = RenderMode::Silent;
             }
-            let run_stats = json_report.then_some(run_stats);
             let started_at = Instant::now();
             let model = ctx.current_model().id();
             let session_id = ctx.session.as_ref().map(|s| s.name().to_string());
@@ -780,9 +822,10 @@ async fn run(
             publish_mesh_snapshot(&ctx, TurnState::idle_now());
             ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
             hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-            if let Some(stats) = run_stats {
-                cli::json_output::emit(&result, model, session_id, &stats, elapsed);
+            if json_report {
+                cli::json_output::emit(&result, model, session_id, &run_stats, elapsed);
             }
+            runs::exec::write_run_usage(&run_stats.snapshot());
             result.map(|_| ())
         }
         true => {

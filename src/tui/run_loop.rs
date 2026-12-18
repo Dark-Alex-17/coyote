@@ -13,6 +13,7 @@ use super::popups::run::{PopupJob, PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
+use super::runs::{RunsFeed, RunsMsg};
 use super::sink::{LendJob, SignInMsg, TuiPrompter, TuiSink, UiMsg, unattended_answer};
 use super::terminal::Screen;
 use super::{
@@ -25,6 +26,7 @@ use crate::prompt::Prompter;
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
+use crate::runs::paths::RunsPaths;
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
@@ -850,6 +852,8 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // does: the palette's command set in particular, which is otherwise
     // the bare one until the first command hands the context back.
     app.sync_from_ctx(&mut ctx);
+    app.runs
+        .attach(RunsFeed::start(RunsPaths::resolve(), tx.clone()));
     // A session resumed at launch shows its history, as the REPL prints it.
     if let Some(session) = &ctx.session {
         let (compressed, active) = crate::repl::replay::snapshot(session);
@@ -1436,8 +1440,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             app.schedule_frame();
                         }
                     }
-                    Some(Command::OpenEditor) => {
-                        let text = app.composer_text();
+                    Some(command @ (Command::OpenEditor | Command::EditNewRun(_))) => {
+                        let (text, for_new_run) = match command {
+                            Command::EditNewRun(text) => (text, true),
+                            _ => (app.composer_text(), false),
+                        };
                         let tty = TtyHandles { _private: () };
                         match app.config.editor() {
                             Ok(_) if !editor_can_open(task.is_some(), tty.has_terminal()) => {
@@ -1450,6 +1457,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                     })
                                     .await;
                                 match edited {
+                                    Ok(Ok(edited)) if for_new_run => {
+                                        app.handle_msg(UiMsg::Runs(RunsMsg::Edited(edited)))
+                                    }
                                     Ok(Ok(edited)) => app.set_composer_text(&edited),
                                     Ok(Err(err)) => app.handle_msg(UiMsg::Notice {
                                         kind: NoticeKind::ToolWarning,

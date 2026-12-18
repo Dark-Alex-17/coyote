@@ -4092,10 +4092,11 @@ impl AnnounceFiler<'_> {
     /// Files a heard announce by what its stamp says. A fresh one files as `file`, or as
     /// `file_path_response` for a path response, and its stamp is noted against the row.
     /// A replay, which a relay may send long after the instance left, files route facts
-    /// only and reads `None`: it is no sighting. A path response for a known row that the
-    /// instance did not make about now, by the learnt clock offset, refreshes the route
-    /// without counting as presence: a relay may answer from a copy this run never heard,
-    /// stored before the instance left.
+    /// only and reads `None`: it is no sighting. A plain copy of an announce heard so far
+    /// only as a path response is no replay, so it files as presence once. A path
+    /// response for a known row that the instance did not make about now, by the learnt
+    /// clock offset, refreshes the route without counting as presence: a relay may answer
+    /// from a copy this run never heard, stored before the instance left.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -4106,7 +4107,10 @@ impl AnnounceFiler<'_> {
         now: SystemTime,
     ) -> Option<PeerChange> {
         let destination_hash = announced.destination_hash.clone();
-        if self.peers.is_replay(&destination_hash, &stamp) {
+        if self
+            .peers
+            .is_replay(&destination_hash, &stamp, !path_response)
+        {
             self.follow_replay(announced, app_data, hops);
             return None;
         }
@@ -14191,6 +14195,15 @@ mod tests {
         }
     }
 
+    /// `wait_until` with no deadline of its own, for waits that an outer `timeout`
+    /// ends so the caller can report what it saw.
+    #[cfg(unix)]
+    async fn poll_until(mut condition: impl FnMut() -> bool) {
+        while !condition() {
+            sleep(POLL).await;
+        }
+    }
+
     fn assert_logged(debugs: &[String], needle: &str) {
         assert!(
             debugs.iter().any(|message| message.contains(needle)),
@@ -14775,6 +14788,163 @@ mod tests {
             Some(PeerChange::Refreshed)
         );
         assert_eq!(peers.get(&a_destination).unwrap().left_at, None);
+    }
+
+    /// An announce first heard as the answer to this node's path request, on a row with
+    /// no learnt clock offset, files route facts only. The relay's plain rebroadcast of
+    /// the same announce is then a sighting, and a second plain copy is a replay.
+    #[test]
+    fn a_plain_copy_of_an_announce_first_heard_as_a_path_response_is_a_sighting_once() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
+        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = identity.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: Some("Ada".to_string()),
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-plain-after-path-response");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
+        let (trust, _trust_dir) = TrustList::default()
+            .destination(&a_destination, &a_hex)
+            .open("node-plain-after-path-response-trust");
+        let hooks = MeshHooks::default();
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let announced = || {
+            AnnouncedDestination::without_key(
+                a_destination.clone(),
+                a_hex.clone(),
+                name_hex.clone(),
+            )
+        };
+        let trust_seen = || {
+            trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == a_destination)
+                .expect("the trusted record is listed")
+                .last_seen_at
+        };
+
+        assert_eq!(
+            filer.file(announced(), &app_data, 2, at(2_000)),
+            Some(PeerChange::Added)
+        );
+        let restarted = AnnounceStamp {
+            emitted: 1_790_000_000 + 3_000,
+            blob: [1; 10],
+        };
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 3, true, restarted, at(3_000)),
+            Some(PeerChange::Refreshed)
+        );
+        let row = peers.get(&a_destination).unwrap();
+        assert_eq!(row.hops, 3, "the path response's route is followed");
+        assert_eq!(row.last_seen, at(2_000), "a path response is no sighting");
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_005)),
+            Some(PeerChange::Refreshed),
+            "the plain copy of the same announce is no replay"
+        );
+        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
+        assert_eq!(trust_seen(), at(3_005));
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_010)),
+            None,
+            "a second plain copy is a replay"
+        );
+        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
+        assert_eq!(trust_seen(), at(3_005));
+    }
+
+    /// A farewell heard between a path response and the relay's plain copy of the same
+    /// announce leaves that copy a replay: the announce was made before the farewell, so
+    /// the row stays left, its `last_seen` and the trust list's sighting stay, and
+    /// nothing fires.
+    #[test]
+    fn a_plain_copy_of_a_path_response_announce_after_a_farewell_keeps_the_left_mark() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
+        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = identity.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: Some("Ada".to_string()),
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-plain-after-farewell");
+        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
+        let (trust, _trust_dir) = TrustList::default()
+            .destination(&a_destination, &a_hex)
+            .open("node-plain-after-farewell-trust");
+        let hooks = MeshHooks::default();
+        let sink = RecordingHookSink::attach(&hooks);
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let announced = || {
+            AnnouncedDestination::without_key(
+                a_destination.clone(),
+                a_hex.clone(),
+                name_hex.clone(),
+            )
+        };
+        let trust_seen = || {
+            trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == a_destination)
+                .expect("the trusted record is listed")
+                .last_seen_at
+        };
+
+        assert_eq!(
+            filer.file(announced(), &app_data, 2, at(2_000)),
+            Some(PeerChange::Added)
+        );
+        let before_farewell = AnnounceStamp {
+            emitted: 1_790_000_000 + 3_000,
+            blob: [1; 10],
+        };
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 3, true, before_farewell, at(3_000)),
+            Some(PeerChange::Refreshed)
+        );
+        sink.drain();
+        let left = at(3_002);
+        assert_eq!(
+            peers.mark_left(&a_destination, FarewellTime::Arrived(left)),
+            LeftMark::Marked
+        );
+
+        assert_eq!(
+            filer.file_stamped(announced(), &app_data, 2, false, before_farewell, at(3_005)),
+            None,
+            "the plain copy of an announce made before the farewell is a replay"
+        );
+        let row = peers.get(&a_destination).unwrap();
+        assert_eq!(row.left_at, Some(left), "the copy does not lift the mark");
+        assert_eq!(row.last_seen, at(2_000));
+        assert_eq!(trust_seen(), at(2_000));
+        assert!(sink.drain().is_empty(), "the copy fires nothing");
     }
 
     /// An announce the peer sent as a path response says where a known peer is, not that
@@ -20917,16 +21087,45 @@ mod tests {
         .await;
     }
 
-    /// How soon after a relay restart two nodes on it must reach each other again.
+    /// How long the transport relay waits before it retries an announce it rebroadcasts.
+    /// Private to `src/transport/announce_table.rs` in coyote-rns-transport 0.18.5.
     #[cfg(unix)]
-    const RELAY_RESTART_REACH: Duration = Duration::from_secs(20);
+    const PATHFINDER_RETRY_GRACE: Duration = Duration::from_secs(5);
+    /// The most random delay the transport relay adds to that wait, from the same file.
+    #[cfg(unix)]
+    const PATHFINDER_RETRY_WINDOW: Duration = Duration::from_millis(500);
+
+    /// How soon after a restarted relay listens again two nodes on it must reach each
+    /// other: two reconnect waits of the private relay's client (the redial refused while
+    /// the relay was down, then the one that connects), the relay's retry of the announces
+    /// it rebroadcasts, and one link timeout for the background card fetch that trusting
+    /// the peer starts. 5 + 5 + 5 + 0.5 + 10 = 25.5 s. Once the card fetch has settled,
+    /// the resolves and status requests run over a fresh link and take well under a second
+    /// each, so they sit inside the budget's slack.
+    #[cfg(unix)]
+    const RELAY_RESTART_REACH: Duration = TcpClient::DEFAULT_RECONNECT_WAIT
+        .saturating_mul(2)
+        .saturating_add(PATHFINDER_RETRY_GRACE)
+        .saturating_add(PATHFINDER_RETRY_WINDOW)
+        .saturating_add(DEFAULT_LINK_TIMEOUT);
+
+    // Waits that start inside the timed block keep their own asserts only when those
+    // cannot fire before `RELAY_RESTART_REACH` ends the block with its report.
+    #[cfg(unix)]
+    const _: () = assert!(
+        crate::mesh::test_support::PEER_FILING_TIMEOUT.as_millis()
+            > RELAY_RESTART_REACH.as_millis()
+    );
 
     /// Two nodes that trust each other on one relay, which restarts seconds after they
     /// joined, inside the floor of their start announces. The restarted relay holds no
     /// path to either and answers path requests only from its own table, so each node
     /// greets it at once: the relay hears both destinations, each node hears the other's
     /// greeting, and a status request each way goes through directly within seconds, with
-    /// neither peer ever marked as having no route.
+    /// neither peer ever marked as having no route. The relay may answer a node's path
+    /// request with the peer's greeting before it rebroadcasts it, and the node's
+    /// transport then drops the plain copy, so the greeting reaches a node either as a
+    /// sighting or as a route: the test asserts reachability within seconds, not presence.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_relay_restart_inside_the_floor_leaves_both_nodes_reachable_within_seconds() {
@@ -20969,41 +21168,141 @@ mod tests {
         relay.stop().await;
         let restarted_at = SystemTime::now();
         let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
+        let listening_at = Instant::now();
+        let mut stages: Vec<(&'static str, Duration)> = Vec::new();
         let reached = timeout(RELAY_RESTART_REACH, async {
-            TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
-            let line = format!("{label} reconnected; announced");
-            wait_for_mesh_line(&a.notifier, &line).await;
-            wait_for_mesh_line(&b.notifier, &line).await;
-            for (hearer, heard) in [(&a, &b), (&b, &a)] {
-                wait_until("each node to hear the other's greeting", || {
-                    hearer
-                        .runtime
-                        .peers()
-                        .get(&heard.hash)
-                        .is_some_and(|peer| peer.last_seen >= restarted_at)
+            let mut finished = |stage| stages.push((stage, listening_at.elapsed()));
+            let mut unheard = [&a.hash, &b.hash]
+                .map(|hash| AddressHash::new_from_hex_string(hash).unwrap())
+                .to_vec();
+            while !unheard.is_empty() {
+                match announces.recv().await {
+                    Ok(event) => {
+                        let heard = event.destination.lock().await.desc.address_hash;
+                        unheard.retain(|hash| *hash != heard);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                }
+            }
+            finished("relay heard both");
+            let line =
+                Notification::new(Source::Mesh, format!("{label} reconnected; announced")).render();
+            poll_until(|| a.notifier.0.lock().contains(&line)).await;
+            finished("a reconnected; announced");
+            poll_until(|| b.notifier.0.lock().contains(&line)).await;
+            finished("b reconnected; announced");
+            for (hearer, heard, stages_by_evidence) in [
+                (
+                    &a,
+                    &b,
+                    [
+                        "a heard b's greeting (sighting)",
+                        "a heard b's greeting (presence)",
+                        "a heard b's greeting (route from a path response)",
+                    ],
+                ),
+                (
+                    &b,
+                    &a,
+                    [
+                        "b heard a's greeting (sighting)",
+                        "b heard a's greeting (presence)",
+                        "b heard a's greeting (route from a path response)",
+                    ],
+                ),
+            ] {
+                let mut evidence = None;
+                poll_until(|| {
+                    let peers = hearer.runtime.peers();
+                    evidence = [
+                        peers.get(&heard.hash).map(|peer| peer.last_seen),
+                        peers.presence_at(&heard.hash),
+                        peers.route_alive_at(&heard.hash),
+                    ]
+                    .iter()
+                    .position(|at| at.is_some_and(|at| at >= restarted_at));
+                    evidence.is_some()
                 })
                 .await;
+                finished(
+                    stages_by_evidence
+                        [evidence.expect("poll_until returns once evidence is found")],
+                );
             }
-            for (asker, answerer) in [(&a, &b), (&b, &a)] {
-                let desc = asker
-                    .runtime
-                    .resolve_destination(&answerer.hash)
-                    .await
-                    .expect("the answerer's destination resolves from its greeting");
-                asker
-                    .runtime
-                    .request_status(Route::unasked(desc))
-                    .await
-                    .unwrap_or_else(|err| {
-                        panic!("the status request through the restarted relay failed: {err:?}")
-                    });
+            // A request made while the card fetch runs would ride that fetch's pending
+            // link, so each direction waits for its fetch to settle first.
+            for (asker, answerer, pair, settled, resolved, answered) in [
+                (
+                    &a,
+                    &b,
+                    "a->b",
+                    "card fetch settled a->b",
+                    "resolved a->b",
+                    "request_status a->b",
+                ),
+                (
+                    &b,
+                    &a,
+                    "b->a",
+                    "card fetch settled b->a",
+                    "resolved b->a",
+                    "request_status b->a",
+                ),
+            ] {
+                wait_for_peer(&asker.runtime, &answerer.hash).await;
+                finished(settled);
+                let Some(desc) = asker.runtime.resolve_destination(&answerer.hash).await else {
+                    return Err(format!("resolve {pair} failed: no destination known"));
+                };
+                finished(resolved);
+                if let Err(err) = asker.runtime.request_status(Route::unasked(desc)).await {
+                    return Err(format!("request_status {pair} failed: {err:?}"));
+                }
+                finished(answered);
             }
+            Ok(())
         })
         .await;
-        assert!(
-            reached.is_ok(),
-            "the nodes did not reach each other within {RELAY_RESTART_REACH:?} of the relay restart"
-        );
+        let cause = match reached {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(format!("timed out after {RELAY_RESTART_REACH:?}")),
+        };
+        if let Some(cause) = cause {
+            let last = stages.last().map_or("none", |(stage, _)| *stage);
+            let logs = debug_snapshot();
+            let tail = logs[logs.len().saturating_sub(40)..].join("\n");
+            let mut pairs = Vec::new();
+            for (hearer, heard, pair) in [(&a, &b, "a->b"), (&b, &a, "b->a")] {
+                let peers = hearer.runtime.peers();
+                let last_seen = peers.get(&heard.hash).map(|peer| peer.last_seen);
+                let presence = peers.presence_at(&heard.hash);
+                let route_alive = peers.route_alive_at(&heard.hash);
+                let hash = AddressHash::new_from_hex_string(&heard.hash).unwrap();
+                let has_path = match hearer.runtime.transport_handle().await {
+                    Some(transport) => Some(transport.has_path(&hash).await),
+                    None => None,
+                };
+                pairs.push(format!(
+                    "{pair}: last_seen {last_seen:?} vs restarted_at {restarted_at:?}, \
+                     presence {presence:?}, route_alive {route_alive:?}, \
+                     has_path {has_path:?}, link_failed {}",
+                    hearer.runtime.link_failed(&heard.hash)
+                ));
+            }
+            panic!(
+                "the nodes did not reach each other after the restarted relay listened\n\
+                 cause: {cause}\nlast stage reached: {last}\nstages: {stages:?}\n\
+                 a's interfaces: {:?}\nb's interfaces: {:?}\n\
+                 card fetch running a->b: {}, b->a: {}\n{}\nlast debug lines:\n{tail}",
+                states_of(&a.runtime),
+                states_of(&b.runtime),
+                a.runtime.card_cadence().fetch_running(&b.hash),
+                b.runtime.card_cadence().fetch_running(&a.hash),
+                pairs.join("\n"),
+            );
+        }
         assert!(
             !a.runtime.link_failed(&b.hash) && !b.runtime.link_failed(&a.hash),
             "neither peer is marked as having no route"

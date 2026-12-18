@@ -631,11 +631,12 @@ fn a_graph_agent_run_prints_its_output_as_the_only_object() {
     assert_eq!(report["num_turns"], json!(1), "{report}");
 }
 
-const USAGE_KEYS: [&str; 4] = [
+const USAGE_KEYS: [&str; 5] = [
     "input_tokens",
     "output_tokens",
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
+    "tool_calls",
 ];
 
 fn usage_keys(report: &Value) -> Vec<String> {
@@ -729,9 +730,10 @@ fn a_failed_call_counts_as_a_turn_and_adds_no_usage() {
     // The plain path sends the request once; a 500 is not retried.
     assert_eq!(report["num_turns"], json!(1), "{report}");
     assert_eq!(usage_keys(&report), USAGE_KEYS, "{report}");
-    for key in USAGE_KEYS {
+    for key in &USAGE_KEYS[..4] {
         assert_eq!(report["usage"][key], Value::Null, "{key}: {report}");
     }
+    assert_eq!(report["usage"]["tool_calls"], json!(0), "{report}");
     assert_eq!(report["session_id"], Value::Null, "{report}");
 }
 
@@ -833,6 +835,28 @@ fn a_tool_call_log_never_reaches_stdout() {
         "under --json the call log is dropped, not moved to stderr:\n{}",
         combined(&output)
     );
+}
+
+#[test]
+fn the_usage_object_counts_each_executed_tool_call() {
+    let dir = TempDir::new("tool-count");
+    write_config(&dir.0, serve(Behaviour::CallToolThenAnswer), false);
+    write_tool_agent(&dir.0);
+
+    let output = run(&dir.0, &["--json", "-a", "lister", "hi"]);
+
+    assert!(output.status.success(), "{}", combined(&output));
+    let report = the_only_object(&output);
+    assert_eq!(report["usage"]["tool_calls"], json!(1), "{report}");
+}
+
+#[test]
+fn a_reply_without_tool_calls_reports_zero_tool_calls() {
+    let output = json_run("no-tools", Behaviour::Answer, false, &["--json", "hi"]);
+
+    assert!(output.status.success(), "{}", combined(&output));
+    let report = the_only_object(&output);
+    assert_eq!(report["usage"]["tool_calls"], json!(0), "{report}");
 }
 
 #[test]

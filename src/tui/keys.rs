@@ -68,6 +68,9 @@ pub(crate) enum OverlayKind {
     Popup(PopupPane),
     /// The Sign in pop-up, over the pop-up that opened it.
     SignIn(PopupPane),
+    /// The runs screen, over the transcript like the notifications; its
+    /// keys are its own (`tui::runs::runs_key`).
+    Runs,
 }
 
 /// Which of an opened notification and the list beside it takes the keys.
@@ -140,14 +143,13 @@ pub(crate) struct KeyContext {
     /// ended; Esc cancels it.
     pub(crate) command_running: bool,
     pub(crate) composer_empty: bool,
-    /// Whether the composer holds one line (an empty one counts): only
-    /// then do Ctrl+P and Ctrl+N walk the history instead of the draft.
-    pub(crate) single_line: bool,
-    /// Whether the composer's cursor is on its first line: Up there walks
-    /// the history instead of moving up a line. True on one line.
+    /// Whether the composer's cursor is on its first line: Up and Ctrl+P
+    /// there walk the history instead of moving up a line. True on one
+    /// line.
     pub(crate) cursor_on_first_line: bool,
-    /// Whether the composer's cursor is on its last line: Down there
-    /// walks the history instead of moving down a line. True on one line.
+    /// Whether the composer's cursor is on its last line: Down and Ctrl+N
+    /// there walk the history instead of moving down a line. True on one
+    /// line.
     pub(crate) cursor_on_last_line: bool,
     pub(crate) modal: Option<ModalKind>,
     /// Whether a second has passed since the last key pressed (accepted
@@ -174,8 +176,7 @@ pub(crate) struct KeyContext {
     /// paging keys, and Ctrl+T for the pager, then go to it.
     pub(crate) question_overflows: bool,
     /// Whether the transcript is scrolled away from its bottom; only
-    /// then do End, and Shift+G on an empty composer, leave the
-    /// composer to jump the view back.
+    /// then does End leave the composer to jump the view back.
     pub(crate) scrolled: bool,
     /// Whether a transcript row holds the focus; an Enter on an empty
     /// composer goes to it, and so does Esc while no turn is running.
@@ -346,6 +347,10 @@ pub(crate) enum Action {
     TodoPopupBottom,
     /// Open the tasks pop-up, or close it when it is open.
     ToggleRoster,
+    /// Open the runs screen, or close it when it is open.
+    ToggleRuns,
+    /// A key for the runs screen, which maps it itself.
+    RunsKey(KeyEvent),
     /// Open the key help, or close it when it is open.
     ToggleHelp,
     /// Move the key help by this many lines, down when positive.
@@ -476,6 +481,8 @@ pub(crate) enum HelpContext {
     PopupForm,
     PopupDialog,
     SignIn,
+    /// The runs screen, which hands every key to `runs::runs_key`.
+    RunsScreen,
     KeyHelp,
 }
 
@@ -512,16 +519,20 @@ impl HelpContext {
             HelpContext::PopupForm => "Pop-up form",
             HelpContext::PopupDialog => "Pop-up dialog",
             HelpContext::SignIn => "Sign in pop-up",
+            HelpContext::RunsScreen => "Runs screen",
             HelpContext::KeyHelp => "This help",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HelpRow {
     pub(crate) context: HelpContext,
     pub(crate) keys: &'static str,
     pub(crate) does: &'static str,
+    /// The action the row's one chord fires, for text that names the
+    /// key; see [`composer_keys`].
+    pub(crate) action: Option<Action>,
 }
 
 const fn row(context: HelpContext, keys: &'static str, does: &'static str) -> HelpRow {
@@ -529,7 +540,32 @@ const fn row(context: HelpContext, keys: &'static str, does: &'static str) -> He
         context,
         keys,
         does,
+        action: None,
     }
+}
+
+const fn bound(
+    context: HelpContext,
+    keys: &'static str,
+    does: &'static str,
+    action: Action,
+) -> HelpRow {
+    HelpRow {
+        context,
+        keys,
+        does,
+        action: Some(action),
+    }
+}
+
+/// The composer key the help lists for `action`, when a row is bound to
+/// it. Only composer rows count: other contexts reuse the same action
+/// under different keys (the todo pop-up closes on `q` too).
+pub(super) fn composer_keys(action: &Action) -> Option<&'static str> {
+    KEY_HELP
+        .iter()
+        .find(|row| row.context == HelpContext::Composer && row.action.as_ref() == Some(action))
+        .map(|row| row.keys)
 }
 
 /// What the key help lists, grouped by context in the order shown. The
@@ -600,7 +636,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             Composer,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Walk the history on one line, and Up / Down from a longer draft's first or last line",
+            "Walk the history on one line, and from a longer draft's first or last line",
         ),
         row(Composer, "Ctrl+R", "Search the history"),
         row(
@@ -622,10 +658,12 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Composer, "Ctrl+T", "Open the transcript view"),
         row(Composer, "Alt+T", "Show or hide the tasks pop-up"),
         row(Composer, "Alt+S", "Open the threads pop-up"),
-        row(
+        row(Composer, "Alt+R", "Show or hide the runs screen"),
+        bound(
             Composer,
             "Alt+X",
             "Open the todo list in a pop-up; a click on the todo panel's title does the same",
+            Action::ToggleTodoPopup,
         ),
         row(Composer, "Alt+Z", "Mute or unmute notifications"),
         row(Composer, "Alt+A", "Open the notifications list"),
@@ -639,11 +677,6 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             Composer,
             "Ctrl+Up / Ctrl+Down",
             "Move the focus between transcript rows",
-        ),
-        row(
-            Composer,
-            "Shift+G",
-            "Jump back to the newest output, when scrolled with an empty composer",
         ),
         row(
             Composer,
@@ -668,7 +701,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(
             ComposerEditing,
             "Up / Down / Ctrl+P / Ctrl+N",
-            "Move the cursor a line in a multi-line draft, except Up on its first line and Down on its last",
+            "Move the cursor a line in a multi-line draft, except on its first line (Up / Ctrl+P) and last line (Down / Ctrl+N)",
         ),
         row(
             ComposerEditing,
@@ -1118,6 +1151,84 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(SignIn, "o", "Open the link in the browser again"),
         row(SignIn, "p", "Paste the code instead"),
         row(SignIn, "Ctrl+C", "Cancel the sign-in"),
+        row(
+            RunsScreen,
+            "j / k / Up / Down",
+            "Move the highlight, or scroll the full log",
+        ),
+        row(
+            RunsScreen,
+            "Tab / Shift+Tab",
+            "Move to the next or previous pane; in the new-run box Tab completes",
+        ),
+        row(
+            RunsScreen,
+            "Enter",
+            "Open the full log of the run, select the group, or queue the new run",
+        ),
+        row(
+            RunsScreen,
+            "Space",
+            "Open the actions menu for the highlighted run or group",
+        ),
+        row(
+            RunsScreen,
+            "n",
+            "Open the new-run box, prefilled with the group, agent and model",
+        ),
+        row(
+            RunsScreen,
+            "Ctrl+E",
+            "In the new-run box, edit its text in $EDITOR",
+        ),
+        row(
+            RunsScreen,
+            "p / s",
+            "Pause (freeze), or start or resume, the run or group",
+        ),
+        row(
+            RunsScreen,
+            "x / d",
+            "Kill or remove the run or group, after a confirm",
+        ),
+        row(RunsScreen, "r", "Rerun the run as a new run"),
+        row(RunsScreen, "i", "Show the run's details, or its log again"),
+        row(RunsScreen, "S / e", "Stash or enqueue a waiting run"),
+        row(
+            RunsScreen,
+            "Ctrl+N / Ctrl+P",
+            "Scroll the log or details a line",
+        ),
+        row(
+            RunsScreen,
+            "PgUp / PgDn",
+            "Scroll the log or details a page",
+        ),
+        row(
+            RunsScreen,
+            "+ / -",
+            "Raise or lower the parallel limit of the group",
+        ),
+        row(
+            RunsScreen,
+            "a",
+            "Show every finished run, or the last five of each group",
+        ),
+        row(RunsScreen, "/", "Filter the runs by label, prompt or agent"),
+        row(RunsScreen, "f / End", "Follow the log again"),
+        row(
+            RunsScreen,
+            "c",
+            "In the menu or a confirm, put the action's .runs command in the composer",
+        ),
+        row(RunsScreen, "y / n", "In a confirm, do it or cancel"),
+        row(RunsScreen, "?", "Show this help"),
+        row(
+            RunsScreen,
+            "Esc / q",
+            "Back out of the confirm, menu, filter or full log, else close the screen; Esc cancels the new-run box",
+        ),
+        row(RunsScreen, "Ctrl+C / Alt+R", "Close the runs screen"),
         row(KeyHelp, "j / k / Up / Down", "Scroll a line"),
         row(KeyHelp, "PgUp / PgDn", "Scroll a page"),
         row(KeyHelp, "Ctrl+D / Ctrl+U", "Scroll half a page down or up"),
@@ -1157,6 +1268,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Popup(pane) | OverlayKind::SignIn(pane)) => {
             return popup_key(key, code, pane);
         }
+        Layer::Overlay(OverlayKind::Runs) => return Action::RunsKey(key),
         Layer::Modal(modal) => Some(modal),
         Layer::Band(_) | Layer::Composer => None,
     };
@@ -1285,6 +1397,7 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         None => match code {
             KeyCode::Char('t') if alt && !ctrl => Action::ToggleRoster,
             KeyCode::Char('s') if alt && !ctrl => Action::OpenThreads,
+            KeyCode::Char('r') if alt && !ctrl => Action::ToggleRuns,
             KeyCode::Char('x') if alt && !ctrl => Action::ToggleTodoPopup,
             KeyCode::Char('z') if alt && !ctrl => Action::ToggleNoticeMute,
             KeyCode::Char('a') if alt && !ctrl => Action::OpenNotices,
@@ -1334,11 +1447,6 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Backspace if ctx.popup == Some(PopupKind::HistorySearch) => {
                 Action::PopupBackspace
             }
-            // A draft keeps the letter: `G` mid-sentence is typing, and a
-            // band that takes letters above gets it as a filter character.
-            KeyCode::Char('g') if shift && !ctrl && ctx.scrolled && ctx.composer_empty => {
-                Action::ScrollToBottom
-            }
             // Interrupting the turn outranks a focused row; the focus
             // goes with it.
             KeyCode::Esc if ctx.turn_running => Action::Interrupt,
@@ -1378,11 +1486,12 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
             KeyCode::Down if ctx.cursor_on_last_line && key.modifiers.is_empty() => {
                 Action::HistoryNext
             }
-            // Readline's history chords: the history on a one-line draft,
-            // the textarea's line moves on a longer one. Under a band they
-            // stay the textarea's.
+            // Readline's history chords follow the arrows: the history from
+            // the edge line, the textarea's line moves elsewhere. Under a
+            // band they stay the textarea's.
             KeyCode::Char('p' | 'n')
-                if ctx.single_line
+                if (code == KeyCode::Char('p') && ctx.cursor_on_first_line
+                    || code == KeyCode::Char('n') && ctx.cursor_on_last_line)
                     && ctx.popup.is_none()
                     && key.modifiers == KeyModifiers::CONTROL =>
             {
@@ -1738,7 +1847,6 @@ mod tests {
         turn_running: false,
         command_running: false,
         composer_empty: true,
-        single_line: true,
         cursor_on_first_line: true,
         cursor_on_last_line: true,
         modal: None,
@@ -2128,8 +2236,8 @@ mod tests {
                 bottom_line,
                 Action::ComposerInput(plain(KeyCode::Up)),
             ),
-            (ctrl('p'), top_line, Action::ComposerInput(ctrl('p'))),
-            (ctrl('n'), bottom_line, Action::ComposerInput(ctrl('n'))),
+            (ctrl('p'), top_line, Action::HistoryPrev),
+            (ctrl('n'), bottom_line, Action::HistoryNext),
             (
                 press(KeyCode::Up, KeyModifiers::SHIFT),
                 top_line,
@@ -2173,13 +2281,11 @@ mod tests {
     }
 
     /// Ctrl+P and Ctrl+N do what Up and Down do in the composer: the
-    /// history on a one-line draft, a line move inside a longer one, where
-    /// unlike the arrows they never leave the draft from its edge lines;
-    /// with the palette open, in a modal or in the transcript view they
-    /// keep the meaning they had.
+    /// history on a one-line draft and from a longer one's edge line, a
+    /// line move elsewhere inside it; under a band, in a modal or in the
+    /// transcript view they keep the meaning they had.
     #[test]
     fn ctrl_p_and_ctrl_n_walk_the_history_like_the_arrows() {
-        let multi_line = MULTI_LINE;
         let running = KeyContext {
             turn_running: true,
             ..IDLE
@@ -2197,20 +2303,33 @@ mod tests {
                 );
             }
         }
-        for (chord, arrow) in [('p', KeyCode::Up), ('n', KeyCode::Down)] {
+        let multi_line_cases = [
+            (ctrl('p'), MULTI_LINE, Action::ComposerInput(ctrl('p'))),
+            (ctrl('n'), MULTI_LINE, Action::ComposerInput(ctrl('n'))),
+            (ctrl('p'), MULTI_LINE_TOP, Action::HistoryPrev),
+            (ctrl('n'), MULTI_LINE_TOP, Action::ComposerInput(ctrl('n'))),
+            (
+                ctrl('p'),
+                MULTI_LINE_BOTTOM,
+                Action::ComposerInput(ctrl('p')),
+            ),
+            (ctrl('n'), MULTI_LINE_BOTTOM, Action::HistoryNext),
+        ];
+        for (key, ctx, expected) in multi_line_cases {
+            assert_eq!(map_key(key, &ctx), expected, "{key:?} in {ctx:?}");
+            let arrow = if key == ctrl('p') {
+                KeyCode::Up
+            } else {
+                KeyCode::Down
+            };
+            let arrow_action = match expected {
+                Action::ComposerInput(_) => Action::ComposerInput(plain(arrow)),
+                history => history,
+            };
             assert_eq!(
-                map_key(ctrl(chord), &multi_line),
-                Action::ComposerInput(ctrl(chord))
-            );
-            for edge in [MULTI_LINE_TOP, MULTI_LINE_BOTTOM] {
-                assert_eq!(
-                    map_key(ctrl(chord), &edge),
-                    Action::ComposerInput(ctrl(chord))
-                );
-            }
-            assert_eq!(
-                map_key(plain(arrow), &multi_line),
-                Action::ComposerInput(plain(arrow))
+                map_key(plain(arrow), &ctx),
+                arrow_action,
+                "{arrow:?} in {ctx:?}"
             );
         }
         let cases = [
@@ -2219,7 +2338,14 @@ mod tests {
             (ctrl('p'), BROWSE, Action::Nothing),
             (ctrl('n'), BROWSE, Action::Nothing),
             (ctrl('n'), PICKER, Action::Nothing),
-            (ctrl('n'), CONFIRM, map_key(ctrl('n'), &CONFIRM)),
+            (ctrl('p'), CONFIRM, Action::Nothing),
+            (ctrl('n'), CONFIRM, Action::Nothing),
+            (ctrl('p'), INPUT, Action::ModalInput(ctrl('p'))),
+            (ctrl('n'), INPUT, Action::ModalInput(ctrl('n'))),
+            (ctrl('p'), SEARCH, Action::ComposerInput(ctrl('p'))),
+            (ctrl('n'), SEARCH, Action::ComposerInput(ctrl('n'))),
+            (ctrl('p'), REWIND, Action::ComposerInput(ctrl('p'))),
+            (ctrl('n'), REWIND, Action::ComposerInput(ctrl('n'))),
             (
                 press(
                     KeyCode::Char('p'),
@@ -2418,9 +2544,9 @@ mod tests {
 
     /// The transcript's keys: Ctrl+X, the page and Shift+arrow scrolls and
     /// the Ctrl+arrow focus walk work whatever the turn is doing; End
-    /// goes to the view only while it is scrolled, Shift+G only while
-    /// it is scrolled and the composer is empty; Enter goes to a
-    /// focused row while the composer is empty, Esc while no turn runs.
+    /// goes to the view only while it is scrolled, and Shift+G is always
+    /// typed; Enter goes to a focused row while the composer is empty,
+    /// Esc while no turn runs.
     /// The plain arrows of a multi-line draft and Tab stay the
     /// composer's.
     #[test]
@@ -2450,7 +2576,6 @@ mod tests {
             ..focused
         };
         let focused_multi_line = KeyContext {
-            single_line: false,
             cursor_on_first_line: false,
             cursor_on_last_line: false,
             ..focused_typing
@@ -2477,7 +2602,11 @@ mod tests {
                 IDLE,
                 Action::ComposerInput(plain(KeyCode::End)),
             ),
-            (shift(KeyCode::Char('G')), scrolled, Action::ScrollToBottom),
+            (
+                shift(KeyCode::Char('G')),
+                scrolled,
+                Action::ComposerInput(shift(KeyCode::Char('G'))),
+            ),
             (
                 shift(KeyCode::Char('G')),
                 scrolled_typing,
@@ -3387,7 +3516,6 @@ mod tests {
         ..IDLE
     };
     const MULTI_LINE: KeyContext = KeyContext {
-        single_line: false,
         cursor_on_first_line: false,
         cursor_on_last_line: false,
         ..TYPING
@@ -3593,6 +3721,10 @@ mod tests {
         overlay: Some(OverlayKind::SignIn(PopupPane::Dialog)),
         ..IDLE
     };
+    const RUNS: KeyContext = KeyContext {
+        overlay: Some(OverlayKind::Runs),
+        ..IDLE
+    };
 
     /// The contexts the key help is checked in, each with the help
     /// contexts whose rows apply there.
@@ -3611,7 +3743,7 @@ mod tests {
             H::SessionsPopup,
             H::AgentsPopup,
         ];
-        let groups: [(&[KeyContext], Vec<HelpContext>); 19] = [
+        let groups: [(&[KeyContext], Vec<HelpContext>); 20] = [
             (
                 &[
                     IDLE,
@@ -3678,6 +3810,7 @@ mod tests {
                 &[SIGN_IN],
                 vec![H::Anywhere, H::Popups, H::PopupDialog, H::SignIn],
             ),
+            (&[RUNS], vec![H::Anywhere, H::RunsScreen]),
         ];
         let mut swept: Vec<(KeyContext, Vec<HelpContext>)> = groups
             .into_iter()
@@ -3706,6 +3839,11 @@ mod tests {
         let opens = |c: char, id: PopupId| (letter(c), LEADER, Action::OpenPopup(id));
         let to_popup = Action::PopupInput;
         let acts = |c: char| (letter(c), POPUP_LIST, Action::PopupInput(PopupKey::Act(c)));
+        let runs = |keys: &[KeyEvent]| -> Vec<Example> {
+            keys.iter()
+                .map(|key| (*key, RUNS, Action::RunsKey(*key)))
+                .collect()
+        };
         vec![
             (
                 H::Anywhere,
@@ -3870,6 +4008,11 @@ mod tests {
             ),
             (
                 H::Composer,
+                "Alt+R",
+                vec![(alt(KeyCode::Char('r')), IDLE, Action::ToggleRuns)],
+            ),
+            (
+                H::Composer,
                 "Alt+X",
                 vec![
                     (alt(KeyCode::Char('x')), IDLE, Action::ToggleTodoPopup),
@@ -3919,11 +4062,6 @@ mod tests {
                     (control(KeyCode::Up), IDLE, Action::FocusPrev),
                     (control(KeyCode::Down), IDLE, Action::FocusNext),
                 ],
-            ),
-            (
-                H::Composer,
-                "Shift+G",
-                vec![(shift(KeyCode::Char('G')), SCROLLED, Action::ScrollToBottom)],
             ),
             (
                 H::Composer,
@@ -5046,6 +5184,61 @@ mod tests {
                 vec![(ctrl('c'), SIGN_IN, Action::PopupClose)],
             ),
             (
+                H::RunsScreen,
+                "j / k / Up / Down",
+                runs(&[
+                    letter('j'),
+                    letter('k'),
+                    plain(KeyCode::Up),
+                    plain(KeyCode::Down),
+                ]),
+            ),
+            (
+                H::RunsScreen,
+                "Tab / Shift+Tab",
+                runs(&[plain(KeyCode::Tab), plain(KeyCode::BackTab)]),
+            ),
+            (H::RunsScreen, "Enter", runs(&[plain(KeyCode::Enter)])),
+            (H::RunsScreen, "Space", runs(&[letter(' ')])),
+            (H::RunsScreen, "n", runs(&[letter('n')])),
+            (H::RunsScreen, "Ctrl+E", runs(&[ctrl('e')])),
+            (H::RunsScreen, "p / s", runs(&[letter('p'), letter('s')])),
+            (H::RunsScreen, "x / d", runs(&[letter('x'), letter('d')])),
+            (H::RunsScreen, "r", runs(&[letter('r')])),
+            (H::RunsScreen, "i", runs(&[letter('i')])),
+            (H::RunsScreen, "S / e", runs(&[letter('S'), letter('e')])),
+            (
+                H::RunsScreen,
+                "Ctrl+N / Ctrl+P",
+                runs(&[ctrl('n'), ctrl('p')]),
+            ),
+            (
+                H::RunsScreen,
+                "PgUp / PgDn",
+                runs(&[plain(KeyCode::PageUp), plain(KeyCode::PageDown)]),
+            ),
+            (H::RunsScreen, "+ / -", runs(&[letter('+'), letter('-')])),
+            (H::RunsScreen, "a", runs(&[letter('a')])),
+            (H::RunsScreen, "/", runs(&[letter('/')])),
+            (
+                H::RunsScreen,
+                "f / End",
+                runs(&[letter('f'), plain(KeyCode::End)]),
+            ),
+            (H::RunsScreen, "c", runs(&[letter('c')])),
+            (H::RunsScreen, "y / n", runs(&[letter('y'), letter('n')])),
+            (H::RunsScreen, "?", runs(&[letter('?')])),
+            (
+                H::RunsScreen,
+                "Esc / q",
+                runs(&[plain(KeyCode::Esc), letter('q')]),
+            ),
+            (
+                H::RunsScreen,
+                "Ctrl+C / Alt+R",
+                runs(&[ctrl('c'), alt(KeyCode::Char('r'))]),
+            ),
+            (
                 H::KeyHelp,
                 "j / k / Up / Down",
                 vec![
@@ -5092,8 +5285,8 @@ mod tests {
         matches!(keys, "Mouse wheel" | "Shift+drag / Option+drag")
     }
 
-    /// Typing handed on to a field, a filter or the composer, or a key
-    /// swallowed: what an unbound key produces.
+    /// Typing handed on to a field, a filter, the composer or the runs
+    /// screen, or a key swallowed: what an unbound key produces.
     fn passes_through(action: &Action) -> bool {
         matches!(
             action,
@@ -5101,6 +5294,7 @@ mod tests {
                 | Action::ModalInput(_)
                 | Action::PopupChar(_)
                 | Action::PagerFindChar(_)
+                | Action::RunsKey(_)
                 | Action::Nothing
         )
     }
@@ -5251,7 +5445,8 @@ mod tests {
     /// nothing. A composer editing key must reach the text area as
     /// typed, or be one of the edits the app makes on it itself; any
     /// other row may also hand its key to the text area, as Ctrl+D does
-    /// with a draft, so long as it binds the key somewhere.
+    /// with a draft, so long as it binds the key somewhere. A runs screen
+    /// row's key must reach the screen, whose own tests hold its bindings.
     #[test]
     fn every_help_row_replays_through_the_key_map() {
         let swept = swept_contexts();
@@ -5264,7 +5459,15 @@ mod tests {
                 is_mouse_row(row.keys),
                 "{row:?}: only a mouse row replays no key"
             );
-            if row.context != HelpContext::ComposerEditing && !replays.is_empty() {
+            let handed_on = |key: KeyEvent| match row.context {
+                HelpContext::RunsScreen => Action::RunsKey(key),
+                _ => Action::ComposerInput(key),
+            };
+            if !matches!(
+                row.context,
+                HelpContext::ComposerEditing | HelpContext::RunsScreen
+            ) && !replays.is_empty()
+            {
                 assert!(
                     replays.iter().any(|(_, _, action)| !passes_through(action)),
                     "{row:?} binds no key"
@@ -5278,7 +5481,7 @@ mod tests {
                     "{row:?}: {ctx:?} is not a swept context the row applies to"
                 );
                 if passes_through(expected) {
-                    assert_eq!(*expected, Action::ComposerInput(*key), "{row:?}");
+                    assert_eq!(*expected, handed_on(*key), "{row:?}");
                 } else if row.context == HelpContext::ComposerEditing {
                     assert!(
                         matches!(expected, Action::DeleteToLineHead | Action::Undo),
@@ -5386,6 +5589,26 @@ mod tests {
         assert_eq!(map_key(press(code, modifiers), &IDLE), Action::OpenNotices);
     }
 
+    #[test]
+    fn every_bound_help_row_names_one_chord_that_fires_its_action() {
+        let bound: Vec<_> = KEY_HELP.iter().filter(|row| row.action.is_some()).collect();
+        assert!(!bound.is_empty());
+        for row in bound {
+            let action = row.action.clone().expect("filtered on a bound action");
+            let named = label_keys(row.keys);
+            assert_eq!(named.len(), 1, "{:?} names {named:?}", row.keys);
+            let (code, modifiers) = named[0];
+            for ctx in [IDLE, TYPING] {
+                assert_eq!(
+                    map_key(press(code, modifiers), &ctx),
+                    action,
+                    "{:?}",
+                    row.keys
+                );
+            }
+        }
+    }
+
     /// Every binding the key map reaches, in every swept context, is
     /// that key with that action among the replays of a help row
     /// applying there; modifiers the key map ignores for the key do not
@@ -5454,6 +5677,32 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The runs screen decides what its keys do, filter typing included,
+    /// so the key map hands it every key but suspend and redraw: `?`,
+    /// `q`, Alt+Q and Esc reach it rather than toggling the help or
+    /// closing an overlay.
+    #[test]
+    fn the_runs_screen_gets_every_key_but_suspend_and_redraw() {
+        for key in [
+            plain(KeyCode::Char('?')),
+            plain(KeyCode::Char('q')),
+            press(KeyCode::Char('q'), KeyModifiers::ALT),
+            press(KeyCode::Char('r'), KeyModifiers::ALT),
+            plain(KeyCode::Esc),
+            plain(KeyCode::Char(' ')),
+            plain(KeyCode::Enter),
+            plain(KeyCode::Char('x')),
+            plain(KeyCode::Char('/')),
+            ctrl('c'),
+            ctrl('t'),
+            plain(KeyCode::PageUp),
+        ] {
+            assert_eq!(map_key(key, &RUNS), Action::RunsKey(key), "{key:?}");
+        }
+        assert_eq!(map_key(ctrl('z'), &RUNS), Action::Suspend);
+        assert_eq!(map_key(ctrl('l'), &RUNS), Action::ScheduleFrame);
     }
 
     /// `?` opens the help only on an empty composer with nothing over
@@ -6157,7 +6406,7 @@ mod tests {
 
     /// The contexts of the wiki's keys table, each with the test of
     /// whether a swept context is one its keys apply in.
-    const WIKI_CONTEXTS: [(&str, AppliesIn); 19] = [
+    const WIKI_CONTEXTS: [(&str, AppliesIn); 20] = [
         ("Anywhere", |_| true),
         ("Transcript", |ctx| {
             ctx.overlay.is_none() && !ctx.leader_armed
@@ -6218,6 +6467,7 @@ mod tests {
                 Some(OverlayKind::Popup(_) | OverlayKind::SignIn(_))
             )
         }),
+        ("Runs screen", |ctx| ctx.overlay == Some(OverlayKind::Runs)),
     ];
 
     /// The swept contexts a keys table context of the wiki stands for;
@@ -6298,10 +6548,12 @@ mod tests {
 
     /// The keys table of the wiki's `TUI.md` agrees with the key map
     /// both ways: each chord it lists does something in a context its
-    /// row names, each key help replay that binds a key is listed, case
-    /// kept, under a context covering the replay's and does there what
-    /// the replay does, and no context lists a chord twice. Runs only
-    /// with `COYOTE_WIKI_DIR` set, since the wiki is a separate clone.
+    /// row names (a runs screen chord need only reach the screen, whose
+    /// own tests hold its bindings), each key help replay that binds a
+    /// key is listed, case kept, under a context covering the replay's
+    /// and does there what the replay does, and no context lists a chord
+    /// twice. Runs only with `COYOTE_WIKI_DIR` set, since the wiki is a
+    /// separate clone.
     #[test]
     fn the_wiki_keys_table_matches_the_key_map_both_ways() {
         let Some(wiki) = wiki_dir() else { return };
@@ -6336,10 +6588,11 @@ mod tests {
         for (label, chord) in &documented {
             let contexts = wiki_context(label);
             for key in wiki_chord(chord) {
-                if contexts
-                    .iter()
-                    .all(|ctx| passes_through(&map_key(key, ctx)))
-                {
+                let binds = |ctx: &KeyContext| match *label {
+                    "Runs screen" => map_key(key, ctx) == Action::RunsKey(key),
+                    _ => !passes_through(&map_key(key, ctx)),
+                };
+                if !contexts.iter().any(binds) {
                     unbound.push(format!("{label}: {chord} ({key:?})"));
                 }
             }

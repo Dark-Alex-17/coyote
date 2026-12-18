@@ -369,6 +369,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -388,6 +389,32 @@ mod tests {
 
         let config: OpenAICompatibleConfig = serde_yaml::from_str("wire_api: chat").unwrap();
         assert_eq!(config.wire_api, Some(WireApi::Chat));
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_both_wire_bodies_unchanged() {
+        for wire in [WireApi::Chat, WireApi::Responses] {
+            let client = make_client(compat_config(Some(wire)));
+            let body = |forbid| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(prepare_chat_completions(
+                        &client,
+                        &ReqwestClient::new(),
+                        tools_data(forbid),
+                    ))
+                    .unwrap()
+                    .0
+                    .body
+            };
+
+            let forced = body(true);
+            assert_eq!(forced, body(false), "{wire:?}");
+            assert!(forced.get("tool_choice").is_none(), "{forced}");
+            assert!(forced["tools"].is_array(), "{forced}");
+        }
     }
 
     #[test]

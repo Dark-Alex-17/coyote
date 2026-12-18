@@ -538,6 +538,15 @@ impl RouteBook {
             .is_some_and(|refresh| refresh.in_flight)
     }
 
+    /// How long ago the refresh claim for `destination` was taken, if one is held.
+    #[cfg(all(test, unix))]
+    pub(crate) fn refresh_age(&self, destination: &str) -> Option<Duration> {
+        self.refreshed
+            .lock()
+            .get(destination)
+            .map(|refresh| refresh.at.elapsed())
+    }
+
     /// Ends the wait on `destination`'s path but keeps the claim for the rest of the gap.
     pub(crate) fn settle_refresh(&self, destination: &str) {
         if let Some(refresh) = self.refreshed.lock().get_mut(destination) {

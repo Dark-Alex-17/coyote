@@ -2,17 +2,16 @@ use super::model::{ModelData, PriceTier, ProviderModels};
 use super::oauth::OAuthConfig;
 use std::cmp::Ordering;
 
-use crate::utils::fetch;
+use crate::utils::{fetch, glob_matches};
 
 use anyhow::{Result, bail};
-use fancy_regex::Regex;
 use log::warn;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::LazyLock;
 
 pub const QUIRKS_YAML: &str = include_str!("../../quirks.yaml");
 
@@ -874,35 +873,6 @@ pub fn quirks_for<'a>(
         })
 }
 
-static GLOB_CACHE: LazyLock<Mutex<HashMap<String, Arc<Regex>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-fn glob_matches(pattern: &str, name: &str) -> bool {
-    let regex = {
-        let mut cache = GLOB_CACHE
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        cache
-            .entry(pattern.to_string())
-            .or_insert_with(|| Arc::new(compile_glob(pattern)))
-            .clone()
-    };
-    regex.is_match(name).unwrap_or(false)
-}
-
-fn compile_glob(pattern: &str) -> Regex {
-    let translated = format!(
-        "^{}$",
-        fancy_regex::escape(pattern)
-            .replace("\\*", ".*")
-            .replace("\\?", ".")
-    );
-    Regex::new(&translated).unwrap_or_else(|error| {
-        warn!("Invalid model quirk pattern '{pattern}': {error}. It will match nothing.");
-        Regex::new("(?!)").expect("'(?!)' is a valid never-matching regex")
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1087,18 +1057,6 @@ rules:
         data.supports_structured_output = true;
         apply_rules(&quirks, &mut data);
         assert!(!data.supports_structured_output);
-    }
-
-    #[test]
-    fn glob_semantics() {
-        assert!(glob_matches("claude-*", "claude-opus-4-8"));
-        assert!(!glob_matches("claude-*", "gpt-4"));
-        assert!(glob_matches("claude-*", "claude-"));
-        assert!(glob_matches("gpt-?", "gpt-4"));
-        assert!(!glob_matches("gpt-?", "gpt-45"));
-        assert!(!glob_matches("gpt-?", "gpt-"));
-        assert!(glob_matches("o3", "o3"));
-        assert!(!glob_matches("o3", "o3-mini"));
     }
 
     #[test]

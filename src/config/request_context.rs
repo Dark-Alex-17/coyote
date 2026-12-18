@@ -1289,7 +1289,7 @@ fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<
 /// Where a `.mesh envoy answer <TAB>` row cuts the question it describes.
 const ANSWER_COMPLETION_QUESTION_CHARS: usize = 60;
 
-const SET_COMPLETION_KEYS: [&str; 29] = [
+const SET_COMPLETION_KEYS: [&str; 30] = [
     "auto_continue",
     "command_prefix",
     "continuation_prompt",
@@ -1319,6 +1319,7 @@ const SET_COMPLETION_KEYS: [&str; 29] = [
     "save",
     "highlight",
     "raw_markdown",
+    "tui_command_hints",
 ];
 
 fn toggled_enabled_macros(
@@ -4929,6 +4930,7 @@ impl RequestContext {
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
+            ("tui_command_hints", app.tui_command_hints.to_string()),
             (
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
@@ -7422,6 +7424,10 @@ impl RequestContext {
                 let value = value.parse().with_context(|| "Invalid value")?;
                 self.update_app_config(|app| app.raw_markdown = value);
             }
+            "tui_command_hints" => {
+                let value = value.parse().with_context(|| "Invalid value")?;
+                self.update_app_config(|app| app.tui_command_hints = value);
+            }
             "command_prefix" => {
                 let value = value.parse()?;
                 self.update_app_config(|app| app.command_prefix = value);
@@ -7726,6 +7732,7 @@ impl RequestContext {
                     "tools",
                     "mcp-servers",
                     "bundles",
+                    "runs",
                 ]),
                 ".vault" => {
                     let mut values = vec!["add", "get", "update", "delete", "list"];
@@ -7736,6 +7743,7 @@ impl RequestContext {
                         .collect()
                 }
                 ".client" => super::map_completion_values(vec!["add"]),
+                ".runs" => crate::repl::runs::completions(args),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -7751,6 +7759,10 @@ impl RequestContext {
             }
         } else if cmd == ".mesh" && args.len() >= 2 {
             values = self.mesh_completion(args);
+        } else if cmd == ".runs" && args.len() >= 2 {
+            values = crate::repl::runs::completions(args);
+        } else if cmd == ".list" && args.first() == Some(&"runs") && args.len() == 2 {
+            values = super::map_completion_values(crate::runs::completion::group_names());
         } else if cmd == ".info" && args.first() == Some(&"mcp-server") && args.len() == 2 {
             let mut names: Vec<String> = self
                 .tool_scope
@@ -8044,6 +8056,7 @@ impl RequestContext {
                     .collect(),
                 "highlight" => super::complete_bool(app.highlight),
                 "raw_markdown" => super::complete_bool(app.raw_markdown),
+                "tui_command_hints" => super::complete_bool(app.tui_command_hints),
                 "auto_continue" => {
                     let config = self.auto_continue_config();
                     super::complete_bool(config.enabled)
@@ -11452,6 +11465,8 @@ struct SummaryToolResult<'a> {
     thinking: Vec<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a str>,
 }
 
 impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
@@ -11465,6 +11480,8 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             user_messages: _,
             user_images: _,
             user_message_images: _,
+            forced_reply,
+            unanswered_user_messages: _,
         } = result;
         let thinking = thinking
             .iter()
@@ -11482,6 +11499,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             text: text.as_deref(),
             thinking,
             images: attachments.iter().map(|a| a.source.as_str()).collect(),
+            reply: forced_reply.as_deref(),
         }
     }
 }
@@ -13907,6 +13925,28 @@ mod tests {
         assert!(rendered.contains("TOOL: "));
         assert!(rendered.contains("fs_cat"));
         assert!(rendered.contains("the file contents"));
+    }
+
+    #[test]
+    fn render_summarization_chunk_keeps_a_forced_reply() {
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_cat".to_string(), json!({}), Some("call-1".to_string())),
+            json!("the file contents"),
+        );
+        result.user_messages = vec!["status?".into()];
+        result.forced_reply = Some("Halfway through the file.".into());
+        let messages = [Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        )];
+        let units: Vec<SummaryUnit<'_>> = messages.iter().map(SummaryUnit::Message).collect();
+
+        let rendered = render_summarization_chunk(&units);
+
+        assert!(
+            rendered.contains("\"reply\":\"Halfway through the file.\""),
+            "{rendered}"
+        );
     }
 
     /// A tool message carrying reasoning payloads, as a long Claude session
@@ -44838,6 +44878,48 @@ mod tests {
         assert_eq!(
             kept(DestinationFilter::Denied),
             [f, f, f, f, t, f, f, f, t, f, f]
+        );
+    }
+
+    #[test]
+    fn repl_complete_runs_offers_the_verbs_and_narrows_to_the_typed_one() {
+        let ctx = create_test_ctx();
+        let sorted = |args: &[&str]| {
+            let mut rows = crate::testing::completion_pairs(ctx.repl_complete(".runs", args, ""));
+            rows.sort();
+            let mut expected = crate::repl::runs::completions(args);
+            expected.sort();
+            (rows, expected)
+        };
+
+        for args in [&[""][..], &["group", ""], &["kill", "--"]] {
+            let (rows, expected) = sorted(args);
+            assert!(!rows.is_empty(), "{args:?}");
+            assert_eq!(rows, expected, "{args:?}");
+        }
+        let typed = crate::testing::completion_pairs(ctx.repl_complete(".runs", &["ki"], ""));
+        assert_eq!(typed[0].0, "kill ");
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_list_offers_runs_and_then_the_run_groups() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("runs".to_string(), None)), "{lists:?}");
+
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        crate::runs::completion::cache_snapshot(crate::runs::model::RunsSnapshot {
+            groups: vec![crate::runs::model::RunGroup {
+                name: "reviews".to_string(),
+                status: crate::runs::model::GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: Vec::new(),
+        });
+        assert_eq!(
+            crate::testing::completion_pairs(ctx.repl_complete(".list", &["runs", ""], "")),
+            [("reviews".to_string(), None)]
         );
     }
 

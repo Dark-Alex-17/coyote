@@ -105,6 +105,7 @@ fn lines(width: u16, heading: Style) -> Vec<Line<'static>> {
         context: row_context,
         keys,
         does,
+        ..
     } in KEY_HELP
     {
         if context != Some(*row_context) {

@@ -3,6 +3,7 @@
 //! palette, the history search, the rewind picker. The prompt modal is not
 //! a view: a question outranks all of them and closes whatever is open.
 
+use super::UI_PALETTE_COMMANDS;
 use super::cells::{Cell, RewindBarrier};
 use super::history::ComposerHistory;
 use super::theme::{DIM, PLAIN_ROWS, RowStyles, Theme};
@@ -196,6 +197,24 @@ impl PaletteState {
                         description: command.description().to_string(),
                     }),
             );
+            let ui_commands = macro_candidates(
+                UI_PALETTE_COMMANDS
+                    .iter()
+                    .filter(|(name, _)| !macros.iter().any(|(macro_name, _)| macro_name == name))
+                    .map(|(name, description)| (name.to_string(), *description))
+                    .collect(),
+                &command_filter,
+            );
+            rows.extend(
+                ui_commands
+                    .into_iter()
+                    .map(|(name, description)| PaletteRow {
+                        value: format!("{} ", with_sigil(&name)),
+                        kind: None,
+                        description: description.to_string(),
+                    }),
+            );
+            rows.sort_by(|a, b| a.value.cmp(&b.value));
             let macros = macro_candidates(
                 macros
                     .iter()
@@ -666,9 +685,17 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The palette and the rustyline completer offer the same command
-    /// names for the bare sigil, under every prefix and with and without
-    /// function calling in the state. The verbs whose prompts go through
+    fn ui_rows(sigil: &str) -> HashSet<String> {
+        UI_PALETTE_COMMANDS
+            .iter()
+            .map(|(name, _)| format!("{sigil}{name}"))
+            .collect()
+    }
+
+    /// The palette offers the rustyline completer's command names for the
+    /// bare sigil and the TUI's own palette commands, under every prefix
+    /// and with and without function calling in the state, and nothing
+    /// for a sigil the prefix refuses. The verbs whose prompts go through
     /// the prompter (`.rag`, `.vault`, `.install`, `.uninstall`, `.update`)
     /// are listed like every other. Both sides read the same context,
     /// with one enabled macro seeded so the macro rows are compared too.
@@ -688,9 +715,12 @@ mod tests {
                 for sigil in [".", "/"] {
                     let ctx = ctx_with(prefix, function_calling);
                     let palette = palette_names(&ctx, sigil);
-                    let completer = completer_names(ctx, sigil);
+                    let mut expected = completer_names(ctx, sigil);
+                    if prefix.accepts(sigil.chars().next().unwrap()) {
+                        expected.extend(ui_rows(sigil));
+                    }
                     assert_eq!(
-                        palette, completer,
+                        palette, expected,
                         "{prefix} fc={function_calling} {sigil:?}"
                     );
                     if prefix.accepts(sigil.chars().next().unwrap()) {
@@ -717,8 +747,9 @@ mod tests {
     /// description once its name is typed (as `<sigil>name`, or by verb
     /// alone once the space puts the palette at a group's sub-verbs), every
     /// command row the palette lists bare or while a name is typed is a
-    /// completer candidate, and the bare band's rows shown plus its
-    /// `(+N more)` tail add up to the completer's count.
+    /// completer candidate or one of the TUI's own palette commands, and the
+    /// bare band's rows shown plus its `(+N more)` tail add up to the
+    /// completer's count plus those.
     #[test]
     #[serial]
     fn every_completer_command_is_a_palette_row_once_its_name_is_typed() {
@@ -765,7 +796,7 @@ mod tests {
                 let shown = lines.iter().filter(|line| line.starts_with(sigil)).count();
                 assert_eq!(
                     shown + more,
-                    listed.len(),
+                    listed.len() + UI_PALETTE_COMMANDS.len(),
                     "{prefix} fc={function_calling} {sigil:?}: {lines:?}"
                 );
 
@@ -794,10 +825,12 @@ mod tests {
                 );
                 strangers.sort();
                 strangers.dedup();
-                assert!(
-                    strangers.is_empty(),
+                let mut ui_only: Vec<String> = ui_rows(sigil).into_iter().collect();
+                ui_only.sort();
+                assert_eq!(
+                    strangers, ui_only,
                     "{prefix} fc={function_calling} {sigil:?}: the palette lists rows the \
-                     completer does not offer: {strangers:?}"
+                     completer does not offer"
                 );
             }
         }
@@ -853,7 +886,8 @@ mod tests {
     }
 
     /// Both surfaces list the built-in commands A-Z and then the macros
-    /// A-Z, for the bare sigil and for a typed prefix.
+    /// A-Z, for the bare sigil and for a typed prefix. The palette's own
+    /// commands sort in among the built-in ones.
     #[test]
     #[serial]
     fn commands_then_macros_are_each_listed_by_name() {
@@ -898,7 +932,13 @@ mod tests {
             (".se", vec![".se-order-macro"]),
         ] {
             let (palette, completer) = ordered(line);
-            assert_eq!(palette, completer, "{line:?}");
+            let ui = ui_rows(".");
+            let repl: Vec<String> = palette
+                .iter()
+                .filter(|row| !ui.contains(*row))
+                .cloned()
+                .collect();
+            assert_eq!(repl, completer, "{line:?}");
             let split = palette.len() - macros.len();
             let (commands, tail) = palette.split_at(split);
             assert_eq!(tail, macros.as_slice(), "{line:?}: {palette:?}");
@@ -916,7 +956,8 @@ mod tests {
     /// A session or an agent cannot be seated on a bare test context
     /// without a config directory, so those states are pinned at the
     /// shared table: the palette's command rows under a snapshot of the
-    /// state are the table's candidates for it.
+    /// state are the table's candidates for it and the TUI's own palette
+    /// commands.
     #[test]
     fn palette_command_rows_are_the_shared_table_for_every_state() {
         let states = [
@@ -943,10 +984,11 @@ mod tests {
                         .into_iter()
                         .map(|row| row.value.trim_end()[1..].to_string())
                         .collect();
-                let table: HashSet<String> = command_candidates(state, false, ".")
+                let mut table: HashSet<String> = command_candidates(state, false, ".")
                     .into_iter()
                     .map(|command| command.name()[1..].to_string())
                     .collect();
+                table.extend(UI_PALETTE_COMMANDS.iter().map(|(name, _)| name.to_string()));
                 assert_eq!(palette, table, "{state:?} {prefix}");
             }
         }
@@ -1055,6 +1097,47 @@ mod tests {
                     .map(|row| row.value.trim_end().to_string())
                     .collect();
             assert!(rows.contains(&".keys".to_string()), "{prefix}: {rows:?}");
+        }
+    }
+
+    /// `.notifications` is the TUI's own command, so the palette offers it
+    /// beside the REPL's commands while the REPL's completer does not. A
+    /// macro named `notifications` takes the line, and its row is the only
+    /// one.
+    #[test]
+    fn the_palette_offers_dot_notifications_unless_a_macro_takes_it() {
+        for (prefix, sigil) in [
+            (CommandPrefix::Dot, "."),
+            (CommandPrefix::Both, "."),
+            (CommandPrefix::Slash, "/"),
+        ] {
+            let name = format!("{sigil}notifications");
+            for typed in ["", "no", "notif", "notifications"] {
+                let line = format!("{sigil}{typed}");
+                let names = palette_names(&ctx_with(prefix, true), &line);
+                assert!(names.contains(&name), "{prefix} {line:?}: {names:?}");
+                let completer = completer_names(ctx_with(prefix, true), &line);
+                assert!(!completer.contains(&name), "{prefix} {line:?}");
+            }
+
+            let ctx = ctx_with(prefix, true);
+            let macros = [("notifications".to_string(), "my notifications".to_string())];
+            let line = format!("{sigil}notif");
+            let palette = PaletteState::build(
+                &line,
+                prefix,
+                PaletteSnapshot::from_ctx(&ctx),
+                &macros,
+                None,
+            )
+            .expect("the macro is a row");
+            let rows: Vec<&PaletteRow> = palette
+                .rows
+                .iter()
+                .filter(|row| row.value.trim_end() == name)
+                .collect();
+            assert_eq!(rows.len(), 1, "{prefix}: {rows:?}");
+            assert_eq!(rows[0].description, "my notifications");
         }
     }
 

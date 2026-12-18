@@ -4,7 +4,8 @@ use crate::client::structured_output::SchemaDialect;
 use crate::client::{
     ChatCompletionsData, Client, ImageUrl, Message, MessageContent, MessageContentPart,
     MessageContentToolCalls, MessageRole, Model, TokenUsage, UsageEstimate,
-    estimate_reply_output_tokens, fill_missing_usage, init_client, patch_messages,
+    estimate_reply_output_tokens, expand_forced_replies, fill_missing_usage, init_client,
+    patch_messages,
 };
 use crate::function::ToolResult;
 use crate::utils::{
@@ -103,6 +104,9 @@ pub struct Input {
     /// A spawned child or a graph llm node, which defaults to the 5m TTL.
     is_subordinate: bool,
     chart_hint: bool,
+    /// The next request asks for a text-only response: the round just merged
+    /// handed the model a mid-turn user message it has to answer visibly.
+    reply_only: bool,
 }
 
 impl Input {
@@ -141,6 +145,7 @@ impl Input {
             node_prompt_cache_history_ttl: None,
             is_subordinate: captured.is_subordinate,
             chart_hint,
+            reply_only: false,
         })
     }
 
@@ -212,6 +217,7 @@ impl Input {
             node_prompt_cache_history_ttl: None,
             is_subordinate: is_subordinate(ctx),
             chart_hint: chart_hint(ctx),
+            reply_only: false,
         })
     }
 
@@ -258,6 +264,7 @@ impl Input {
             node_prompt_cache_history_ttl: None,
             is_subordinate: false,
             chart_hint: false,
+            reply_only: false,
         }
     }
 
@@ -362,6 +369,7 @@ impl Input {
             node_prompt_cache_history_ttl: None,
             is_subordinate: captured.is_subordinate,
             chart_hint,
+            reply_only: false,
         })
     }
 
@@ -551,6 +559,7 @@ impl Input {
     }
 
     pub fn merge_tool_results(mut self, output: String, tool_results: Vec<ToolResult>) -> Self {
+        self.reply_only = false;
         match self.tool_calls.as_mut() {
             Some(exist_tool_results) => {
                 exist_tool_results.merge(tool_results, output);
@@ -558,6 +567,27 @@ impl Input {
             None => self.tool_calls = Some(MessageContentToolCalls::new(tool_results, output)),
         }
         self
+    }
+
+    pub(crate) fn set_reply_only(&mut self, reply_only: bool) {
+        self.reply_only = reply_only;
+    }
+
+    pub(crate) fn reply_only(&self) -> bool {
+        self.reply_only
+    }
+
+    /// Records the visible reply of a forced text-only response on the round
+    /// that carried the mid-turn message (the in-flight rounds' last result).
+    pub(crate) fn attach_forced_reply(&mut self, reply: String) {
+        if let Some(last) = self
+            .tool_calls
+            .as_mut()
+            .and_then(|tc| tc.tool_results.last_mut())
+        {
+            debug_assert!(!last.user_messages.is_empty());
+            last.forced_reply = Some(reply);
+        }
     }
 
     pub(crate) fn tool_calls_mut(&mut self) -> Option<&mut MessageContentToolCalls> {
@@ -577,6 +607,7 @@ impl Input {
         self.last_reply = None;
         self.continue_output = None;
         self.regenerate = false;
+        self.reply_only = false;
         self.refresh_session(ctx);
         self
     }
@@ -636,6 +667,7 @@ impl Input {
             None
         };
         limit_outgoing_images(&mut messages, model, current_user);
+        expand_forced_replies(&mut messages);
         patch_messages(&mut messages, model);
         model.guard_max_input_tokens(&messages)?;
         let (temperature, top_p) = (self.role().temperature(), self.role().top_p());
@@ -670,6 +702,7 @@ impl Input {
             prompt_cache_ttl.as_deref(),
             self.node_prompt_cache_history_ttl.as_deref(),
         );
+        let forbid_tool_calls = self.reply_only && functions.is_some();
         Ok(ChatCompletionsData {
             messages,
             temperature,
@@ -681,6 +714,7 @@ impl Input {
             structured_output,
             cache_leading_user_block: self.cached_prefix.is_some(),
             history_uses_default_ttl,
+            forbid_tool_calls,
         })
     }
 
@@ -1465,6 +1499,7 @@ mod tests {
     use crate::config::session::KeepPolicy;
     use crate::config::{AppState, WorkingMode};
     use crate::function::{ImageAttachment, ToolCall};
+    use crate::supervisor::notification::FORCED_REPLY_RESUME_TEXT;
     use serde_json::json;
     use std::fs;
     use std::sync::Arc;
@@ -2631,6 +2666,109 @@ mod tests {
         assert_eq!(tool_calls.tool_results.len(), 4);
         assert!(tool_calls.tool_results.iter().all(|t| t.text.is_none()));
         assert_eq!(tool_calls.round_starts, vec![1, 3]);
+    }
+
+    fn mid_turn_result(id: &str) -> ToolResult {
+        let mut result = tool_result(id, "ok");
+        result.user_messages = vec!["are you there?".into()];
+        result
+    }
+
+    #[test]
+    fn forbid_tool_calls_needs_reply_only_and_declared_functions() {
+        for (reply_only, functions, expected) in [
+            (false, Some(vec![declaration("lookup")]), false),
+            (true, None, false),
+            (true, Some(vec![declaration("lookup")]), true),
+        ] {
+            let mut input = structured_input(None, false, functions)
+                .merge_tool_results(String::new(), vec![mid_turn_result("id-1")]);
+            input.set_reply_only(reply_only);
+            let model = input.role().model().clone();
+
+            let data = input.prepare_completion_data(&model, false).unwrap();
+
+            assert_eq!(data.forbid_tool_calls, expected, "reply_only {reply_only}");
+        }
+    }
+
+    #[test]
+    fn a_forced_reply_is_sent_with_the_resume_prompt_but_never_built_into_history() {
+        let mut input = structured_input(None, false, Some(vec![declaration("lookup")]))
+            .merge_tool_results(String::new(), vec![mid_turn_result("id-1")]);
+        input.attach_forced_reply("on it".into());
+        let model = input.role().model().clone();
+
+        let sent = input
+            .prepare_completion_data(&model, false)
+            .unwrap()
+            .messages;
+        let built = input.build_messages().unwrap();
+
+        let tail: Vec<_> = sent[sent.len() - 2..]
+            .iter()
+            .map(|m| (m.role, m.content.to_text()))
+            .collect();
+        assert_eq!(
+            tail,
+            vec![
+                (MessageRole::Assistant, "on it".to_string()),
+                (MessageRole::User, FORCED_REPLY_RESUME_TEXT.to_string()),
+            ]
+        );
+        assert!(
+            built
+                .iter()
+                .all(|m| !m.content.to_text().contains(FORCED_REPLY_RESUME_TEXT))
+        );
+        let Some(MessageContent::ToolCalls(tool_calls)) = built.last().map(|m| &m.content) else {
+            panic!("the built history ends with the tool rounds");
+        };
+        assert_eq!(
+            tool_calls.tool_results[0].forced_reply.as_deref(),
+            Some("on it")
+        );
+    }
+
+    #[test]
+    fn attach_forced_reply_lands_on_the_last_in_flight_result() {
+        let mut input = Input::from_str(&create_test_ctx(), "test", None)
+            .unwrap()
+            .merge_tool_results(String::new(), vec![tool_result("id-1", "ok")])
+            .merge_tool_results(
+                String::new(),
+                vec![tool_result("id-2", "ok"), mid_turn_result("id-3")],
+            );
+
+        input.attach_forced_reply("reply".into());
+
+        let replies: Vec<_> = input
+            .tool_calls()
+            .as_ref()
+            .unwrap()
+            .tool_results
+            .iter()
+            .map(|r| r.forced_reply.as_deref())
+            .collect();
+        assert_eq!(replies, vec![None, None, Some("reply")]);
+    }
+
+    #[test]
+    fn merging_a_round_or_checkpointing_clears_reply_only() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let mut input = Input::from_str(&ctx, "test", None)
+            .unwrap()
+            .merge_tool_results(String::new(), vec![mid_turn_result("id-1")]);
+        input.set_reply_only(true);
+
+        let mut merged = input
+            .clone()
+            .merge_tool_results(String::new(), vec![tool_result("id-2", "ok")]);
+        assert!(!merged.reply_only());
+
+        merged.set_reply_only(true);
+        assert!(!merged.into_checkpoint_continuation(&ctx).reply_only());
     }
 
     #[test]

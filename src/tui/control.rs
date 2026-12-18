@@ -1,4 +1,5 @@
 use super::cells::{Cell, LineCache, ToolStatus};
+use super::command_hints::command_hint;
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
 use super::popups::run::{DetachedJob, EXITING, PopupJob, PopupRun, RunId};
@@ -681,6 +682,7 @@ impl App {
                 opened,
                 rewind_barrier: barrier,
                 fold,
+                hint,
                 ..
             }) = self.transcript.cell_mut(index)
             else {
@@ -698,6 +700,9 @@ impl App {
             // later step already recorded the exchanges before it.
             *barrier = (outcome.error.is_none() || turn.requested)
                 .then(|| rewind_barrier(name, prefix, &self.macros, turn.requested))
+                .flatten();
+            *hint = (outcome.error.is_none() && !turn.requested)
+                .then(|| command_hint(&self.config, name))
                 .flatten();
             // `.undo` took the last exchange out of the context; the
             // transcript drops it too, back to the cell that opened it,
@@ -742,14 +747,17 @@ impl App {
         result: Result<CommandOutput, String>,
     ) {
         let mut cell = Cell::command(line);
-        let (text, error) = match result {
-            Ok(CommandOutput::Text(text)) => (text, None),
-            Ok(CommandOutput::Deferred) => (format!("{line} applies from the next turn\n"), None),
-            Ok(CommandOutput::Failed { text, error }) => (text, Some(error)),
-            Err(error) => (String::new(), Some(error)),
+        let (text, tip, error) = match result {
+            Ok(CommandOutput::Text(text)) => (text, command_hint(&self.config, line), None),
+            Ok(CommandOutput::Deferred) => {
+                (format!("{line} applies from the next turn\n"), None, None)
+            }
+            Ok(CommandOutput::Failed { text, error }) => (text, None, Some(error)),
+            Err(error) => (String::new(), None, Some(error)),
         };
-        if let Cell::Command { output, .. } = &mut cell {
+        if let Cell::Command { output, hint, .. } = &mut cell {
             *output = text;
+            *hint = tip;
         }
         self.transcript.cut_stream();
         self.transcript.push(cell);

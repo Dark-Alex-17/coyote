@@ -261,6 +261,19 @@ lxmf-wire = "0.14.0"
 # transport dependency above.
 rmpv = "1.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+# The runs queue embeds the pueue daemon and talks to it through pueue-lib; only
+# `src/runs/engine/` names either crate.
+pueue = "=4.0.5"
+pueue-lib = { version = "=0.32.0", default-features = false, features = [
+  "client",
+  "network",
+  "settings",
+  "log",
+  "secret",
+] }
+# pueue enables rustls' `ring` provider and reqwest enables `aws-lc-rs`, so with both
+# linked rustls cannot pick a process default on its own; `main` installs aws-lc-rs.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 
 [dependencies.reqwest]
 version = "0.13.3"

@@ -475,6 +475,8 @@ fn command_line(notice: &Notice) -> Option<String> {
         | NoticeSource::Mesh
         | NoticeSource::Job
         | NoticeSource::JobFailed
+        | NoticeSource::Run
+        | NoticeSource::RunFailed
         | NoticeSource::Unknown => return None,
     };
     Some(format!("also viewable with {listing}"))

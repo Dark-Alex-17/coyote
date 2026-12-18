@@ -250,6 +250,16 @@ memory_round_chains: supersede   # What a write of <base>-r<N> does to older <ba
 # Nothing is persisted under `dry_run: true`.
 child_sessions: null             # null = enabled; false = never persist child sessions (a spawn-time knob, not settable with .set)
 
+# ---- Runs ----
+# A background run keeps the environment it was submitted from, minus every variable whose name
+# matches one of the env.exclude globs (`*` matches any run of characters, `?` one character).
+# Only the names of the dropped variables are recorded, never a value. Inside a Coyote sandbox
+# (IS_SANDBOX set) nothing is dropped.
+runs:
+  env:
+    exclude: ['*_TOKEN', '*_SECRET', '*_KEY', '*_API_KEY', '*PASSWORD*', '*_CREDENTIALS'] # The default; [] keeps every variable
+  notifications: all # Full-screen UI notices: all, failures (failed or killed runs only) or off
+
 # ---- Workspace Instructions ----
 # Human-curated project instructions injected read-only into the system prompt, in full.
 # Coyote walks up from the current directory and injects the first match from the file
@@ -405,6 +415,8 @@ tui_chart_height: 12             # Rows a ```chart block in a reply takes in the
                                  # overrides it, within the same range
 tui_chart_hint: false            # When true, the TUI tells the model it can draw charts with a ```chart block (one short
                                  # line added to your conversation with the model). The REPL and one-shot runs never send it
+tui_command_hints: true          # A command whose output the TUI also shows on a screen of its own ends with a dim tip naming
+                                 # the key that opens it, such as Alt+X after `.info todo`. The model never sees the tip
 tui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,
                                  # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed. Off when NO_COLOR is set
 auto_expand_thinking: false      # The reasoning a model writes before its reply is folded behind a `Thinking` row in the TUI;

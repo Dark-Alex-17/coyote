@@ -7,6 +7,7 @@ use super::pager::ChildEntry;
 use super::popups::run::RunId;
 use super::popups::{PopupData, PopupDetail, PopupId};
 use super::run_now::CommandOutput;
+use super::runs::RunsMsg;
 use crate::client::SseEvent;
 use crate::client::oauth::{SignInEvent, SignInUi};
 use crate::config::child_sessions::ChildSessionRoot;
@@ -15,7 +16,9 @@ use crate::config::todo::TodoItem;
 use crate::config::{AppConfig, RequestContext};
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
+use crate::hooks::HookEvent;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter, Reach};
+use crate::runs::model::RunRecord;
 use crate::turn::UiSink;
 use crate::utils::AbortSignal;
 use anyhow::Result;
@@ -210,6 +213,14 @@ pub(crate) enum UiMsg {
         /// The command that answers it, kept in the dot form; the active
         /// prefix is applied when it is handed to the composer.
         next_step: Option<String>,
+    },
+    /// What the runs feed or a runs action reports, for the runs screen.
+    Runs(RunsMsg),
+    /// A step a background run took that may file a notice: the runs feed
+    /// sends a queued step only for a run this process submitted.
+    RunNotice {
+        hook: HookEvent,
+        run: Box<RunRecord>,
     },
 }
 

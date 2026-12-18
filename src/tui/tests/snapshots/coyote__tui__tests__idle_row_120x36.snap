@@ -31,7 +31,7 @@ expression: frame
 "                                                                                                                        "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-"? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups                                                "
+"? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups                                   "
 "───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn "
 " Type a prompt or a .command; Enter sends                                                                               "
 "                                                                                                                        "

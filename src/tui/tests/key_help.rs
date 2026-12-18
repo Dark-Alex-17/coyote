@@ -37,7 +37,7 @@ fn assert_help_closed(harness: &mut Harness, by: &str) {
 fn help_pages(harness: &mut Harness) -> Vec<String> {
     let mut pages = vec![harness.draw()];
     while !squeezed(pages.last().unwrap()).contains(&squeezed(LAST_HELP_ROW)) {
-        assert!(pages.len() < 40, "the key help never reached its end");
+        assert!(pages.len() < 60, "the key help never reached its end");
         harness.press(KeyCode::PageDown);
         let page = harness.draw();
         let stuck = page == *pages.last().unwrap();
@@ -302,9 +302,10 @@ fn the_palette_does_not_offer_dot_keys() {
 fn the_idle_hint_names_the_key_help_and_the_chords() {
     let mut harness = Harness::standalone(80, 24);
     let frame = harness.draw();
+    let hint = fitted(IDLE_STATUS_WITH_HELP, 80);
     assert!(
-        frame.contains(IDLE_STATUS_WITH_HELP),
-        "the idle status row lacks `{IDLE_STATUS_WITH_HELP}`:\n{frame}"
+        frame.contains(&hint),
+        "the idle status row lacks `{hint}`:\n{frame}"
     );
     if let Some(named) = names_a_function_key(&frame) {
         panic!("the idle screen names {named}:\n{frame}");
@@ -387,7 +388,7 @@ fn the_key_help_lists_the_terminal_selection_and_the_copy_and_diagram_chords() {
     harness.press(KeyCode::Esc);
     let frame = harness.draw();
     assert!(
-        frame.contains(IDLE_STATUS_WITH_HELP),
+        frame.contains(&fitted(IDLE_STATUS_WITH_HELP, 80)),
         "Esc did not close the key help:\n{frame}"
     );
 }

@@ -4,6 +4,7 @@ mod command;
 mod crypto;
 mod cursor_sync;
 pub(crate) mod fs;
+mod glob;
 mod html_to_md;
 mod image_prep;
 mod input;
@@ -29,6 +30,7 @@ pub use self::clipboard::{
 pub use self::command::*;
 pub use self::crypto::*;
 pub use self::cursor_sync::*;
+pub(crate) use self::glob::glob_matches;
 pub use self::html_to_md::*;
 pub use self::image_prep::*;
 pub use self::input::*;

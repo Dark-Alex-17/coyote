@@ -1129,6 +1129,159 @@ mod queue_vi_and_headless {
         );
     }
 
+    /// The start of the prompt coyote sends after a forced reply; it lives
+    /// only in requests.
+    const RESUME_MARK: &str = "Automatic message from coyote, not from the user";
+
+    /// On Claude, a line sent during a tool round makes the next request
+    /// forbid tool calls; its text reply is shown as assistant text, and the
+    /// request after it allows tools again and ends with the resume prompt.
+    /// The saved session keeps the reply and never the resume prompt, and a
+    /// resumed session shows the reply.
+    #[test]
+    fn a_line_sent_mid_turn_gets_a_visible_reply() {
+        let dir = fresh_config_dir("forced-reply-claude");
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("noted, still on it f7r".to_string()),
+            Reply::Text("all done f7r".to_string()),
+        ]);
+        write_fake_claude_config(&dir, &fake);
+        replace_in_config(&dir, "save_session: false", "save_session: true");
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("forced-f7r", PTY_DEADLINE).unwrap();
+
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work f7r\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
+        );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going f7r\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done f7r", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+        repainted_frame_showing(&mut pty, "noted, still on it f7r", "the forced reply");
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 3, "{}", bodies.join("\n---\n"));
+        let forced: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            bodies[1].contains("how is it going f7r"),
+            "the line did not ride the tool round:\n{}",
+            bodies[1]
+        );
+        assert_eq!(
+            forced["tool_choice"],
+            serde_json::json!({"type": "none"}),
+            "{}",
+            bodies[1]
+        );
+        assert!(
+            forced["tools"].is_array(),
+            "the tools were not declared:\n{}",
+            bodies[1]
+        );
+        assert!(
+            !forced["messages"].to_string().contains("cache_control"),
+            "the forced request marked a message for caching:\n{}",
+            bodies[1]
+        );
+        let last_tool_cached = forced["tools"]
+            .as_array()
+            .and_then(|tools| tools.last())
+            .is_some_and(|tool| tool["cache_control"].is_object());
+        let last_system_cached = forced["system"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .is_some_and(|block| block["cache_control"].is_object());
+        assert!(
+            last_tool_cached || last_system_cached,
+            "the forced request dropped the tools and system cache marks:\n{}",
+            bodies[1]
+        );
+        let resumed: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        assert!(resumed.get("tool_choice").is_none(), "{}", bodies[2]);
+        let sent = messages(&bodies[2]);
+        let (role, text, _, _) = sent.last().unwrap();
+        assert!(
+            role == "user" && text.contains(RESUME_MARK),
+            "the request after the reply does not end with the resume prompt:\n{}",
+            bodies[2]
+        );
+        assert!(
+            bodies[2].contains("noted, still on it f7r"),
+            "the reply was not sent back:\n{}",
+            bodies[2]
+        );
+        quit_and_check(&mut pty);
+        let stored: Vec<PathBuf> = files_containing(&dir, RESUME_MARK)
+            .into_iter()
+            .filter(|path| path.extension().is_none_or(|ext| ext != "log"))
+            .collect();
+        assert_eq!(
+            stored,
+            Vec::<PathBuf>::new(),
+            "the resume prompt was stored"
+        );
+
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("previous conversation", PTY_DEADLINE)
+            .expect("the resumed history never showed its divider");
+        let frame = repainted_frame_showing(&mut pty, "all done f7r", "the resumed history");
+        assert!(
+            squeezed(&frame).contains(&squeezed("noted, still on it f7r")),
+            "the resumed history does not show the forced reply:\n{frame}"
+        );
+        assert!(!frame.contains("Automatic message"), "{frame}");
+        quit_and_check(&mut pty);
+    }
+
+    /// Only Claude through Anthropic's API is forced: on an
+    /// OpenAI-compatible model the request carrying a line sent mid-turn
+    /// leaves tool_choice unset and no text-only request follows it.
+    #[test]
+    fn a_line_sent_mid_turn_is_not_forced_on_an_openai_compatible_model() {
+        let dir = fresh_config_dir("unforced-openai");
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("all done u5n".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work u5n\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
+        );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going u5n\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done u5n", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 2, "{}", bodies.join("\n---\n"));
+        assert!(bodies[1].contains("how is it going u5n"), "{}", bodies[1]);
+        let after: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(after.get("tool_choice").is_none(), "{}", bodies[1]);
+        quit_and_check(&mut pty);
+    }
+
     /// A root agent that may spawn agents on the `fake` client, and the
     /// `kid` it spawns on the `kidfake` client. Only `fake` follows
     /// `write_config`: under `write_fake_claude_config` the boss speaks the
@@ -2043,8 +2196,9 @@ mod key_help_discovery {
     /// The roster's legend.
     const ROSTER_MARK: &str = TASKS_HINT;
     const IDLE_HINT: &str =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
-    const TEXT_HINT: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo  Alt+O = pop-ups";
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
+    const TEXT_HINT: &str =
+        "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = pop-ups";
 
     fn boot(scenario: &str, extra: &str) -> (TempDirGuard, Pty) {
         let dir = fresh_config_dir(scenario);
@@ -2431,6 +2585,58 @@ mod editor_status_history_reset_and_bare_agent {
             walk,
             [both, both, "old-m3l", both, both, ""],
             "Up x3, Down x3"
+        );
+    }
+
+    /// The same two entries walked with Ctrl+P and Ctrl+N: they climb and
+    /// descend inside the recalled two-line entry and leave it from its
+    /// edge lines, as Up and Down do.
+    #[test]
+    fn ctrl_p_and_ctrl_n_walk_through_a_recalled_multi_line_entry() {
+        const CTRL_J: &[u8] = b"\n";
+        const CTRL_P: &[u8] = b"\x10";
+        const CTRL_N: &[u8] = b"\x0e";
+        let dir = fresh_config_dir("history-multi-line-ctrl-p-n");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(40, 100).unwrap();
+        pty.read_for(Duration::from_millis(400));
+        dry_run_exchange(&mut pty, "old-c4m");
+        key(&mut pty, b"top-c4m");
+        key(&mut pty, CTRL_J);
+        key(&mut pty, b"bottom-c4m");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        let cell = squeezed("\u{258E} top-c4m");
+        assert!(
+            pty.read_until(at, PTY_DEADLINE, |raw| squeezed(&stripped(raw))
+                .contains(&cell)),
+            "the two-line prompt was not sent:\n{}",
+            squeezed(&since(&pty, at))
+        );
+        wait_until_no_turn_runs(&mut pty, "the two-line exchange");
+        let footer = "dryrun:dry-model";
+        let mut toggle = false;
+        let mut walk = Vec::new();
+        for chord in [CTRL_P, CTRL_P, CTRL_P, CTRL_N, CTRL_N, CTRL_N] {
+            key(&mut pty, chord);
+            let frame = next_frame(&mut pty, &mut toggle);
+            let draft = if shows_placeholder(&squeezed(&frame)) {
+                String::new()
+            } else {
+                composer_row_with_footer(&frame, footer)
+            };
+            walk.push(draft);
+        }
+        clear_any_draft(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let both = "top-c4m bottom-c4m";
+        assert_eq!(
+            walk,
+            [both, both, "old-c4m", both, both, ""],
+            "Ctrl+P x3, Ctrl+N x3"
         );
     }
 

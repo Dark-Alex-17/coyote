@@ -22,6 +22,7 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".list tools",
     ".list mcp-servers",
     ".list bundles",
+    ".list runs",
     ".vault add",
     ".vault get",
     ".vault update",
@@ -88,7 +89,7 @@ fn timing(line: &str) -> Option<Timing> {
 #[test]
 fn every_command_has_exactly_one_timing_and_every_timing_a_command() {
     let commands: BTreeSet<&str> = repl_command_names()
-        .chain([".keys", ".threads"])
+        .chain([".keys", ".threads", ".notifications"])
         .chain(DISPATCHER_ONLY.iter().copied())
         .chain(
             COMMAND_TIMINGS
@@ -154,6 +155,7 @@ fn reading_and_editor_commands_run_now_and_switches_wait() {
         ".help",
         ".info tools",
         ".list roles",
+        ".list runs reviews",
         ".edit config",
         ".sources rag",
     ] {

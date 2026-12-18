@@ -13,6 +13,7 @@ pub struct RunStats {
 #[derive(Debug, Default)]
 struct RunStatsInner {
     model_calls: u64,
+    tool_calls: u64,
     usage: TokenUsage,
     cost_usd: f64,
     cost_unknown: bool,
@@ -140,6 +141,7 @@ pub struct RunStatsSnapshot {
     pub cache_creation_input_tokens: Option<u64>,
     /// `None` when any succeeded call lacked usage or a computable cost.
     pub total_cost_usd: Option<f64>,
+    pub tool_calls: u64,
 }
 
 impl RunStats {
@@ -168,6 +170,11 @@ impl RunStats {
         inner.model_calls = inner.model_calls.saturating_add(1);
     }
 
+    pub fn record_tool_call(&self) {
+        let mut inner = self.inner.lock();
+        inner.tool_calls = inner.tool_calls.saturating_add(1);
+    }
+
     pub fn snapshot(&self) -> RunStatsSnapshot {
         let inner = self.inner.lock();
         RunStatsSnapshot {
@@ -177,6 +184,7 @@ impl RunStats {
             cache_read_input_tokens: inner.usage.cache_read_input_tokens,
             cache_creation_input_tokens: inner.usage.cache_creation_input_tokens,
             total_cost_usd: (!inner.cost_unknown).then_some(inner.cost_usd),
+            tool_calls: inner.tool_calls,
         }
     }
 
@@ -313,6 +321,17 @@ mod tests {
         assert_eq!(snapshot.model_calls, 1);
         assert_eq!(snapshot.input_tokens, None);
         assert_eq!(snapshot.total_cost_usd, Some(0.0));
+    }
+
+    #[test]
+    fn tool_calls_are_counted_apart_from_model_calls() {
+        let stats = RunStats::default();
+        stats.record_tool_call();
+        stats.record_tool_call();
+
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.tool_calls, 2);
+        assert_eq!(snapshot.model_calls, 0);
     }
 
     #[test]
