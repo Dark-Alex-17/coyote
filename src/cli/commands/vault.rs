@@ -69,7 +69,8 @@ impl VaultVerb {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{desugared_fields, fields, parse};
+    use crate::cli::Cli;
+    use clap::Parser;
 
     /// Each verb and the flat flag it stands for.
     const VERB_FLAGS: [(&[&str], &[&str]); 5] = [
@@ -79,6 +80,12 @@ mod tests {
         (&["vault", "delete", "KEY"], &["--delete-secret=KEY"]),
         (&["vault", "list"], &["--list-secrets"]),
     ];
+
+    fn parse(args: &[&str]) -> Cli {
+        let mut full_args = vec!["coyote"];
+        full_args.extend_from_slice(args);
+        Cli::try_parse_from(full_args).unwrap()
+    }
 
     #[test]
     fn each_vault_verb_translates_to_its_flag() {
@@ -91,10 +98,14 @@ mod tests {
     fn each_vault_verb_desugars_to_the_same_cli_as_its_flag() {
         for (verb, flags) in VERB_FLAGS {
             let desugared = parse(verb).desugar_command().unwrap();
-
+            let flat = parse(flags);
+            assert_eq!(desugared.add_secret, flat.add_secret, "{verb:?}");
+            assert_eq!(desugared.get_secret, flat.get_secret, "{verb:?}");
+            assert_eq!(desugared.update_secret, flat.update_secret, "{verb:?}");
+            assert_eq!(desugared.delete_secret, flat.delete_secret, "{verb:?}");
+            assert_eq!(desugared.list_secrets, flat.list_secrets, "{verb:?}");
             assert!(desugared.command.is_none(), "{verb:?}");
             assert_eq!(desugared.desugared_args.unwrap(), flags, "{verb:?}");
-            assert_eq!(desugared_fields(verb), fields(flags), "{verb:?}");
         }
     }
 }
