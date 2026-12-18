@@ -431,17 +431,91 @@ fn finish_load(app: &mut App, id: PopupId) {
     app.handle_msg(loaded);
 }
 
-/// The sub-pop-up titled `sub` shows over its opener at 120x36, the
-/// opener's framed title still in sight around it, and alone at 80x24;
-/// Esc then gives back the opener as `opener_alone` drew it.
-fn assert_drawn_over(app: &mut App, opener_alone: &[String], opener: &str, sub: &str, name: &str) {
+/// The start of every opener's bottom border, where its hints begin.
+const OPENER_HINTS: &str = "└ ↑↓ move"; // debris-exempt: the arrows are the drawn hint
+
+/// What a sub-pop-up and its opener show: the opener's title, the
+/// sub-pop-up's title, a line of its body and the first of its hints.
+struct SubPopupLook {
+    opener: &'static str,
+    title: &'static str,
+    body: &'static str,
+    hint: &'static str,
+    snapshot: &'static str,
+}
+
+/// The rows of the sub-pop-up's top border and bottom border, asserting
+/// its body shows between them.
+fn sub_popup_box(rows: &[String], look: &SubPopupLook) -> (usize, usize) {
+    let top = row_with(rows, &format!(" {} ", look.title));
+    let body = row_with(rows, look.body);
+    let bottom = row_with(rows, &format!("└ {}", look.hint));
+    assert!(
+        top < body && body < bottom,
+        "the body is not inside the box:\n{}",
+        rows.join("\n")
+    );
+    (top, bottom)
+}
+
+/// The sub-pop-up shows over its opener at 120x36, the opener's top and
+/// bottom border rows whole around it, and readable at 80x24; Esc then
+/// gives back the opener as `opener_alone` drew it.
+fn assert_drawn_over(app: &mut App, opener_alone: &[String], look: &SubPopupLook) {
     let rows = screen(app, 120, 36);
-    row_with(&rows, &format!(" {opener} "));
-    row_with(&rows, &format!(" {sub} "));
-    insta::assert_snapshot!(format!("{name}_120x36"), rows.join("\n"));
-    row_with(&screen(app, 80, 24), &format!(" {sub} "));
+    let (top, bottom) = sub_popup_box(&rows, look);
+    assert!(
+        row_with(&rows, &format!("┌ {} ", look.opener)) < top
+            && bottom < row_with(&rows, OPENER_HINTS),
+        "the box breaks the opener's border:\n{}",
+        rows.join("\n")
+    );
+    insta::assert_snapshot!(format!("{}_120x36", look.snapshot), rows.join("\n"));
+    let rows = screen(app, 80, 24);
+    sub_popup_box(&rows, look);
+    insta::assert_snapshot!(format!("{}_80x24", look.snapshot), rows.join("\n"));
     press(app, KeyCode::Esc, KeyModifiers::NONE);
     assert_eq!(screen(app, 120, 36), opener_alone);
+}
+
+fn agents_opened() -> App {
+    let mut app = app();
+    app.open_popup(PopupId::Agents, None);
+    app.take_control_requests();
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Agents,
+        generation: 1,
+        result: Ok(PopupData::Agents(agents::Data::default())),
+    });
+    app
+}
+
+fn mcp_opened() -> App {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, None);
+    app.take_control_requests();
+    app.handle_msg(mcp_loaded(1, Ok(())));
+    app
+}
+
+fn clients_opened() -> App {
+    let mut app = app();
+    app.open_popup(PopupId::Clients, None);
+    app.take_control_requests();
+    app.handle_msg(UiMsg::PopupLoaded {
+        id: PopupId::Clients,
+        generation: 1,
+        result: Ok(PopupData::Clients(clients::Data::default())),
+    });
+    app
+}
+
+fn writer_target() -> String {
+    agents::StartTarget {
+        agent: "writer".to_string(),
+        session: None,
+    }
+    .to_filter()
 }
 
 #[test]
@@ -456,37 +530,27 @@ fn the_agent_start_form_draws_over_the_agents_popup() {
          \x20 - name: tone\n    description: how it sounds\n    default: friendly\n",
     )
     .unwrap();
-    let mut app = app();
-    app.open_popup(PopupId::Agents, None);
-    app.take_control_requests();
-    app.handle_msg(UiMsg::PopupLoaded {
-        id: PopupId::Agents,
-        generation: 1,
-        result: Ok(PopupData::Agents(agents::Data::default())),
-    });
+    let mut app = agents_opened();
     let opener_alone = screen(&mut app, 120, 36);
-    let target = agents::StartTarget {
-        agent: "writer".to_string(),
-        session: None,
-    };
-    open_over(&mut app, PopupId::AgentVars, Some(target.to_filter()));
+    open_over(&mut app, PopupId::AgentVars, Some(writer_target()));
     finish_load(&mut app, PopupId::AgentVars);
     assert_drawn_over(
         &mut app,
         &opener_alone,
-        "Agents",
-        "Start writer: new session",
-        "agent_vars_over_agents",
+        &SubPopupLook {
+            opener: "Agents",
+            title: "Start writer: new session",
+            body: "audience *",
+            hint: "Tab next",
+            snapshot: "agent_vars_over_agents",
+        },
     );
     assert_eq!(open_popups(&app), [PopupId::Agents]);
 }
 
 #[test]
 fn the_mcp_add_form_draws_over_the_mcp_popup() {
-    let mut app = app();
-    app.open_popup(PopupId::Mcp, None);
-    app.take_control_requests();
-    app.handle_msg(mcp_loaded(1, Ok(())));
+    let mut app = mcp_opened();
     let opener_alone = screen(&mut app, 120, 36);
     open_over(&mut app, PopupId::McpAdd, None);
     app.handle_msg(UiMsg::PopupLoaded {
@@ -497,48 +561,59 @@ fn the_mcp_add_form_draws_over_the_mcp_popup() {
     assert_drawn_over(
         &mut app,
         &opener_alone,
-        "MCP servers",
-        "Add an MCP server",
-        "mcp_add_over_mcp",
+        &SubPopupLook {
+            opener: "MCP servers",
+            title: "Add an MCP server",
+            body: "Name *",
+            hint: "Tab next",
+            snapshot: "mcp_add_over_mcp",
+        },
     );
     assert_eq!(open_popups(&app), [PopupId::Mcp]);
 }
 
 #[test]
 fn the_client_add_draws_over_the_clients_popup() {
-    let mut app = app();
-    app.open_popup(PopupId::Clients, None);
-    app.take_control_requests();
-    app.handle_msg(UiMsg::PopupLoaded {
-        id: PopupId::Clients,
-        generation: 1,
-        result: Ok(PopupData::Clients(clients::Data::default())),
-    });
+    let mut app = clients_opened();
     let opener_alone = screen(&mut app, 120, 36);
     open_over(&mut app, PopupId::ClientAdd, None);
     finish_load(&mut app, PopupId::ClientAdd);
     assert_drawn_over(
         &mut app,
         &opener_alone,
-        "Clients",
-        "Add a client: provider",
-        "client_add_over_clients",
+        &SubPopupLook {
+            opener: "Clients",
+            title: "Add a client: provider",
+            body: "openai-compatible",
+            hint: "type to filter",
+            snapshot: "client_add_over_clients",
+        },
     );
     assert_eq!(open_popups(&app), [PopupId::Clients]);
 }
 
 /// A sub-pop-up still loading clears only its loading line, so its
-/// opener shows around it.
+/// opener shows around it at either size.
 #[test]
 fn a_loading_sub_popup_keeps_its_opener_in_sight() {
-    let mut app = app();
-    app.open_popup(PopupId::Mcp, None);
-    app.take_control_requests();
-    app.handle_msg(mcp_loaded(1, Ok(())));
-    open_over(&mut app, PopupId::McpAdd, None);
-    let rows = screen(&mut app, 120, 36);
-    row_with(&rows, " MCP servers ");
-    row_with(&rows, LOADING);
+    for sub in [PopupId::AgentVars, PopupId::McpAdd, PopupId::ClientAdd] {
+        let (mut app, filter, opener) = match sub {
+            PopupId::AgentVars => (agents_opened(), Some(writer_target()), "Agents"),
+            PopupId::McpAdd => (mcp_opened(), None, "MCP servers"),
+            _ => (clients_opened(), None, "Clients"),
+        };
+        open_over(&mut app, sub, filter);
+        for (width, height) in [(120, 36), (80, 24)] {
+            let rows = screen(&mut app, width, height);
+            let loading = row_with(&rows, LOADING);
+            assert!(
+                row_with(&rows, &format!("┌ {opener} ")) < loading
+                    && loading < row_with(&rows, OPENER_HINTS),
+                "the loading line is not inside the opener at {width}x{height}:\n{}",
+                rows.join("\n")
+            );
+        }
+    }
 }
 
 /// The pop-up covers the transcript's rows only: the hint row, the

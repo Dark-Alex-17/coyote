@@ -533,26 +533,33 @@ fn add_job(provider: String) -> PopupJob {
     }))
 }
 
-/// Where a box `width` wide goes in the middle of `upper`: as tall as the
-/// first height whose inside `fits`, or as the room allows. Gives back the
-/// box and the room it sits in.
-fn place(
-    upper: Rect,
-    buf: &Buffer,
-    width: u16,
-    fits: impl Fn(Rect) -> bool,
-) -> Option<(Rect, Rect)> {
-    let room = upper.inner(MARGIN).intersection(*buf.area());
-    let width = width.min(room.width.saturating_sub(2));
-    if width <= CHROME || room.height <= CHROME {
-        return None;
-    }
-    let inside = |height| Block::bordered().inner(Rect::new(0, 0, width, height));
-    let height = (CHROME + 1..room.height)
-        .find(|&height| fits(inside(height)))
-        .unwrap_or(room.height);
+/// The room inside the frame of the Clients pop-up drawn on `upper`, then
+/// the room that pop-up takes up.
+fn rooms(upper: Rect, buf: &Buffer) -> [Rect; 2] {
+    let framed = upper.inner(MARGIN).intersection(*buf.area());
+    [framed.inner(Margin::new(1, 1)), framed]
+}
+
+/// Where a box `width` wide goes: in the middle of the first of `rooms`
+/// with a height whose inside `fits`, as tall as the first such height,
+/// or as tall as the last room when none has. Gives back the box and the
+/// room it sits in.
+fn place(rooms: &[Rect], width: u16, fits: impl Fn(Rect) -> bool) -> Option<(Rect, Rect)> {
+    let sized: Vec<(Rect, u16)> = rooms
+        .iter()
+        .map(|&room| (room, width.min(room.width.saturating_sub(2))))
+        .filter(|&(room, width)| width > CHROME && room.height > CHROME)
+        .collect();
+    let fitting = |&(room, width): &(Rect, u16)| {
+        (CHROME + 1..=room.height)
+            .find(|&height| fits(Block::bordered().inner(Rect::new(0, 0, width, height))))
+    };
+    let ((room, width), height) = sized
+        .iter()
+        .find_map(|sized| Some((*sized, fitting(sized)?)))
+        .or_else(|| sized.last().map(|&sized| (sized, sized.0.height)))?;
     let area = Rect {
-        x: upper.x + (upper.width - width) / 2,
+        x: room.x + (room.width - width) / 2,
         y: room.y
             + ((room.height - height) / 2)
                 .max(1)
@@ -608,7 +615,10 @@ fn draw_pick(
     let banner_rows = if banner.is_some() { 2 } else { 0 };
     let rows = u16::try_from(data.providers.len()).unwrap_or(u16::MAX);
     let wanted = rows.saturating_add(3 + banner_rows);
-    let Some(placed) = place(upper, buf, LIST_WIDTH, |inner| inner.height >= wanted) else {
+    // The list scrolls, so the box keeps inside the frame however many
+    // providers there are.
+    let inside = &rooms(upper, buf)[..1];
+    let Some(placed) = place(inside, LIST_WIDTH, |inner| inner.height >= wanted) else {
         return;
     };
     draw_box(placed, PICK_TITLE, None, PICK_HINTS, buf, theme);
@@ -626,7 +636,7 @@ fn draw_pick(
 
 fn draw_form(asking: &Asking, upper: Rect, buf: &mut Buffer, theme: &Theme) {
     let form = &asking.form;
-    let Some(placed) = place(upper, buf, FORM_WIDTH, |inner| {
+    let Some(placed) = place(&rooms(upper, buf), FORM_WIDTH, |inner| {
         form.scroll_range(inner).is_none()
     }) else {
         return;

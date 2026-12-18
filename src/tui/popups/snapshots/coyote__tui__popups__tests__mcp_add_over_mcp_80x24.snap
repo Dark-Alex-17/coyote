@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                
+  ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-10/17 ┐  
+  │                                                                          │  
+  │ Server                                                                   ┃  
+  │ Name *            ▸ ▏                                                    ┃  
+  │                                                                          ┃  
+  │ Transport           ‹ stdio ›                                            ┃  
+  │                     Left/Right to change. Sets which fields follow.      ┃  
+  │                                                                          │  
+  │ Save to             ‹ user ·  ›                                          │  
+  │                                                                          │  
+  │ Command                                                                  │  
+  │ Command *                                                                │  
+  │                                                                          │  
+  └ Tab next  Shift+Tab back  Del remove item  Ctrl+S save  Esc cancel ──────┘  
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+Ctrl+S save  Esc cancel                                                         
+───────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                       
+                                                                                
+                                                                                
+────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

@@ -3,8 +3,9 @@ source: src/tui/popups/tests.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Clients ────────────────────── ┌ Add a client: provider ───────────── .client add ┐ ──────────── /client · Alt+O c ┐ 
- │   Client     Provider          │                                                  │ ured                           │ 
+ ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── /client · Alt+O c ┐ 
+ │   Client     Provider          ┌ Add a client: provider ───────────── .client add ┐ ured                           │ 
+ │                                │                                                  │                                │ 
  │                                │ / type to filter                                 │                                │ 
  │                                │ ▸ openai                                         │                                │ 
  │                                │   openai-compatible                              │                                │ 
@@ -25,10 +26,9 @@ expression: "rows.join(\"\\n\")"
  │                                │   minimax                                        │                                │ 
  │                                │   mistral                                        │                                │ 
  │                                │   moonshot                                       │                                │ 
- │                                │   openrouter                                     │                                │ 
- │                                │   perplexity                                     │ ────────────────────────────── │ 
- │ 0 clients                      │                                                  │  (.client add)                 │ 
- └ ↑↓ move  / filter  c to compos └ type to filter  ↑↓ move  Enter next  Esc cancel ─┘ ───────────────────────────────┘ 
+ │                                │                                                  │ ────────────────────────────── │ 
+ │ 0 clients                      └ type to filter  ↑↓ move  Enter next  Esc cancel ─┘  (.client add)                 │ 
+ └ ↑↓ move  / filter  c to composer  ? keys  Esc close ───────────────────────────────────────────────────────────────┘ 
                                                                                                                         
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Enter next  Esc cancel                                                                                                  
