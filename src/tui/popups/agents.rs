@@ -125,7 +125,6 @@ impl SessionEntry {
 struct Refusal {
     /// The reason the action row shows.
     short: &'static str,
-    /// The banner's paragraphs.
     paragraphs: Vec<String>,
 }
 

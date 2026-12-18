@@ -101,9 +101,8 @@ struct SessionFile {
 #[derive(Debug, Default)]
 pub(crate) struct Detail {}
 
-/// Every agent's variables and saved sessions, as the agent and session
-/// this pop-up opens for travel in its filter, which the load is not
-/// given.
+/// Every agent's variables and saved sessions. The agent and session the
+/// pop-up opens for travel in its filter, so the load takes neither.
 pub(crate) async fn load(_ctx: &RequestContext) -> anyhow::Result<Data> {
     let now = SystemTime::now();
     let agents = list_agents_with_descriptions()

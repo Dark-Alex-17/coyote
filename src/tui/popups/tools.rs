@@ -1,5 +1,3 @@
-//! The tools pop-up.
-
 use super::kit::actions::{Action, ActionList};
 use super::kit::detail::{DetailPane, DetailView, Section};
 use super::kit::frame::{Fold, HintLadder, HubFrame, hub_frame, hub_panes};

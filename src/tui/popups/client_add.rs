@@ -247,7 +247,7 @@ impl Asking {
             shown,
             masked,
         });
-        // An add that gave up has nothing left to tell.
+        // The add dropped its receiver when it gave up, so a failed send is fine.
         let _ = question.reply.send(PromptAnswer::Text(answer));
         self.rebuild();
     }

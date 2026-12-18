@@ -5769,7 +5769,7 @@ mod mcp_add_form {
     }
 }
 
-mod mcp_add_form_probe_delta {
+mod mcp_add_form_edge_cases {
     //! The MCP add form beyond its first save: a secret already in the
     //! vault is marked as in the vault, a name that exists asks before it
     //! overwrites, an empty form is refused field by field, Esc keeps the
@@ -6091,7 +6091,7 @@ mod mcp_add_form_probe_delta {
     }
 }
 
-mod mcp_popup_probe_delta {
+mod mcp_popup_quoted_names_and_filter {
     //! The MCP servers pop-up with quoted names, the filter and a narrow
     //! terminal: a `c` line for a name with a space and a quote reaches
     //! that server when submitted, `a` on a remote server whose vault
@@ -6103,7 +6103,7 @@ mod mcp_popup_probe_delta {
     use super::common::tui_harness::*;
 
     const MCP_POPUP: &str = "MCPservers";
-    const SECRET: &str = "K9_DELTA_SECRET";
+    const SECRET: &str = "K9_MISSING_SECRET";
 
     /// Boots the TUI on a config dir whose `mcp.json` holds `servers`,
     /// each a `(name, json body)` pair; `SECRET` is never set.

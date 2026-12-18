@@ -2821,7 +2821,6 @@ mod editor_status_history_reset_and_bare_agent {
             ));
         }
 
-        // Move the highlight onto the row carrying `marker`.
         let walk_to = |pty: &mut Pty, grid: &[String], marker: &str| {
             let target = row(grid, marker).expect("seeded row is listed");
             let cursor = row(grid, "\u{25b8} ").expect("a row is highlighted");
