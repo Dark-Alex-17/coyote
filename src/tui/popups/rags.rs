@@ -1451,9 +1451,9 @@ mod tests {
     /// The build job and the rebuild line both fire the `rag.sync.*`
     /// hooks: the job builds through the wizard, answered here, and the
     /// line runs through the REPL's own dispatch.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[test]
     #[serial]
-    async fn the_build_and_the_rebuild_fire_the_sync_hooks() {
+    fn the_build_and_the_rebuild_fire_the_sync_hooks() {
         let guard = TestConfigDirGuard::new("rags-popup-sync-hooks");
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
         let _sink = test_sink::install();
@@ -1509,14 +1509,46 @@ mod tests {
         let PopupOutcome::Run(PopupJob::Call(build)) = state.on_key(ctrl_s(), &WIDE) else {
             panic!("Ctrl+S did not start the build");
         };
-        build(&mut ctx).await.unwrap();
-        assert_eq!(fired(), synced);
-        assert!(ctx.rag.is_some());
+        run_with_headroom(async {
+            build(&mut ctx).await.unwrap();
+            assert_eq!(fired(), synced);
+            assert!(ctx.rag.is_some());
 
-        crate::repl::run_repl_command(&mut ctx, create_abort_signal(), REBUILD)
+            Box::pin(crate::repl::run_repl_command(
+                &mut ctx,
+                create_abort_signal(),
+                REBUILD,
+            ))
             .await
             .unwrap();
-        assert_eq!(fired(), synced);
+            assert_eq!(fired(), synced);
+        });
+    }
+
+    /// Drives `f` on threads with room for its poll frames: the build and
+    /// the REPL dispatch poll deep in debug builds, and a test thread's
+    /// default stack, smallest on Windows, overflows.
+    fn run_with_headroom<F: Future + Send>(f: F) -> F::Output
+    where
+        F::Output: Send,
+    {
+        const STACK: usize = 8 * 1024 * 1024;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .thread_stack_size(STACK)
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(f)
+                })
+                .unwrap()
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        })
     }
 
     #[test]
