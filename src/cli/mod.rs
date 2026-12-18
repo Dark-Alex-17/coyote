@@ -713,7 +713,9 @@ impl Cli {
         let mut cli = Cli::try_parse_from(
             std::iter::once("coyote".to_string()).chain(flat_args.iter().cloned()),
         )?;
-        commands::refuse_queued_sandbox(&cli)?;
+        if matches!(command, CommandGroup::Runs(_)) {
+            commands::refuse_queued_sandbox(&cli)?;
+        }
         cli.desugared_args = Some(flat_args);
 
         Ok(cli)
