@@ -150,7 +150,12 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let cli = Cli::parse();
+    let cli = Cli::try_parse()
+        .and_then(Cli::desugar_command)
+        .unwrap_or_else(|mut err| {
+            cli::add_prompt_quoting_tip(&mut err, raw_args.first().map(OsString::as_os_str));
+            err.exit()
+        });
     reject_unsplit_sandbox(&cli)?;
     if cli.runs_daemon {
         bail!("{RUNS_DAEMON_FLAG} must be the first argument");

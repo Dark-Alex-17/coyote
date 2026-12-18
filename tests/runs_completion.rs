@@ -27,9 +27,12 @@ fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {
         .unwrap()
 }
 
+/// Top-level commands clap offers next to an optional flag value.
+const COMMANDS: &[&str] = &["vault"];
+
 /// The values `COMPLETE=bash` offers for the last of `words` typed after
-/// `coyote`. Flags are left out: clap also offers them where a flag's value
-/// is optional, as for `--run-kill`.
+/// `coyote`. Flags and commands are left out: clap also offers them where a
+/// flag's value is optional, as for `--run-kill`.
 fn complete(sandbox: &RunsSandbox, words: &[&str]) -> Vec<String> {
     let output = sandbox
         .command()
@@ -44,7 +47,7 @@ fn complete(sandbox: &RunsSandbox, words: &[&str]) -> Vec<String> {
     assert!(output.status.success(), "{}", describe(&output));
     String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('-'))
+        .filter(|line| !line.is_empty() && !line.starts_with('-') && !COMMANDS.contains(line))
         .map(ToString::to_string)
         .collect()
 }
