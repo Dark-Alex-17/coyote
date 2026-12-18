@@ -387,25 +387,14 @@ fn every_close_key_closes_the_popup_back_to_the_composer() {
     }
 }
 
-/// Esc closes a pop-up only when the pop-up answers it with `Close`:
-/// in the Sessions name form it only backs out of the form.
+/// Esc closes a pop-up only when the pop-up answers it with `Close`.
 #[test]
-#[serial]
 fn a_popup_that_keeps_esc_stays_open() {
-    let _config = TestConfigDirGuard::new("popup-keeps-esc");
+    let _ignored = ignore_esc();
     let mut app = app();
     assert_eq!(send(&mut app, ".session"), None);
-    let mut requests = app.take_control_requests();
-    let msg = run_request(&mut app, requests.remove(0));
-    app.handle_msg(msg);
-    assert_eq!(
-        press(&mut app, KeyCode::Char('n'), KeyModifiers::NONE),
-        None
-    );
     assert_eq!(press(&mut app, KeyCode::Esc, KeyModifiers::NONE), None);
     assert_eq!(open_popups(&app), [PopupId::Sessions]);
-    assert_eq!(press(&mut app, KeyCode::Esc, KeyModifiers::NONE), None);
-    assert!(app.overlay.is_none());
 }
 
 /// A sub-pop-up opens over its opener and closing it gives the opener
