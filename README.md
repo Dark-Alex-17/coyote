@@ -264,11 +264,11 @@ each.
   ```
 * `coyote mcp` manages the configured [MCP servers](https://github.com/Dark-Alex-17/coyote/wiki/MCP-Servers):
   ```sh
-  coyote mcp add fs -- npx some-server --flag
+  coyote mcp add fs -- npx <your-mcp-server>
   ```
 * `coyote runs` queues, inspects and controls background [runs](https://github.com/Dark-Alex-17/coyote/wiki/Runs):
   ```sh
-  coyote runs submit --label review -- -a reviewer "review the diff"
+  coyote runs submit --label x -- -a reviewer "p"
   ```
 
 The older flags (`--add-secret`, `--mcp-add`, `--run`, ...) still work. A prompt that starts with `vault`, `mcp` or

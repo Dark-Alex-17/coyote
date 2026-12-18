@@ -557,7 +557,7 @@ fn mcp_add_of_a_stdio_server_without_a_command_shows_the_verb_form_hint() {
 
     assert_ne!(code, Some(0), "{stderr}");
     assert!(
-        stderr.contains("coyote mcp add NAME -- npx some-server --flag"),
+        stderr.contains("coyote mcp add NAME -- npx <your-mcp-server>"),
         "{stderr}"
     );
 }

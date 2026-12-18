@@ -7,7 +7,7 @@ use clap_complete::ArgValueCompleter;
 #[derive(Args, Debug)]
 #[command(
     arg_required_else_help = true,
-    after_help = "Examples:\n  coyote mcp list\n  coyote mcp add fs -- npx some-server --flag\n  coyote mcp get fs"
+    after_help = "Examples:\n  coyote mcp list\n  coyote mcp add fs -- npx <your-mcp-server>\n  coyote mcp get fs"
 )]
 pub(in crate::cli) struct McpCommand {
     #[command(subcommand)]
@@ -24,7 +24,7 @@ impl McpCommand {
 enum McpVerb {
     /// Add an MCP server: `-- <cmd> [args...]` for stdio, or `--url <URL>` for http/sse
     #[command(
-        after_help = "Examples:\n  coyote mcp add github --transport http --url https://api.example.com/mcp\n  coyote mcp add fs -- npx some-server --flag"
+        after_help = "Examples:\n  coyote mcp add github --transport http --url https://api.example.com/mcp\n  coyote mcp add fs -- npx <your-mcp-server>"
     )]
     Add(McpAddArgs),
     /// Remove an MCP server by name

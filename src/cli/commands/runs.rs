@@ -12,7 +12,7 @@ const SANDBOX_REFUSAL: &str = "a queued run cannot launch a sandbox; to queue th
 #[derive(Args, Debug)]
 #[command(
     arg_required_else_help = true,
-    after_help = "Examples:\n  coyote runs submit --label review -- -a reviewer \"review the diff\"\n  coyote runs list\n  coyote runs log 3 --follow\n  coyote runs kill 3 4"
+    after_help = "Examples:\n  coyote runs submit --label x -- -a reviewer \"p\"\n  coyote runs list\n  coyote runs log 3 --follow\n  coyote runs kill 3 4"
 )]
 pub(in crate::cli) struct RunsCommand {
     #[command(subcommand)]

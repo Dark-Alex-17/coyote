@@ -224,8 +224,8 @@ fn build_stdio(cli: &Cli, has_url: bool) -> Result<McpServer> {
     if cli.mcp_command.is_empty() {
         bail!(
             "stdio MCP server requires a command. Pass it after `--`, e.g. \
-             `coyote mcp add NAME -- npx some-server --flag` or \
-             `--mcp-add NAME -- npx some-server --flag`"
+             `coyote mcp add NAME -- npx <your-mcp-server>` or \
+             `--mcp-add NAME -- npx <your-mcp-server>`"
         );
     }
     if has_url {

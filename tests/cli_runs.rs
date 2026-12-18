@@ -318,7 +318,7 @@ fn a_bare_runs_prints_its_help_as_a_usage_error() {
         );
     }
     assert!(
-        stderr.contains("Examples:\n  coyote runs submit --label review -- -a reviewer"),
+        stderr.contains("Examples:\n  coyote runs submit --label x -- -a reviewer"),
         "{stderr}"
     );
 }
