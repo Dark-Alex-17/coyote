@@ -1,6 +1,6 @@
-//! The `.runs` commands. Each verb is spelled as the run flags of the
-//! command line, parsed by clap and performed by the shared runs actions,
-//! so it prints exactly what its flag prints.
+//! The `.runs` commands. Each line is read as the `coyote runs` command of
+//! the same words, parsed by clap and performed by the shared runs actions,
+//! so it prints exactly what that command prints.
 
 use crate::cli::Cli;
 use crate::repl::mesh::{err_path_text, err_text, out_path_text, out_text};
@@ -22,6 +22,7 @@ const TUI_HINT: &str = "Alt+R opens the runs screen.";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
     Help,
+    List,
     Show,
     Log,
     Follow,
@@ -63,6 +64,13 @@ pub(crate) const VERBS: &[VerbRow] = &[
         flag: "",
     },
     VerbRow {
+        verb: Verb::List,
+        words: "list",
+        args: "[--group NAME] [--all]",
+        summary: "List the runs by group",
+        flag: "--list-runs",
+    },
+    VerbRow {
         verb: Verb::Show,
         words: "show",
         args: "<id>",
@@ -72,7 +80,7 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::Log,
         words: "log",
-        args: "<id> [--run-lines N]",
+        args: "<id> [--lines N]",
         summary: "Print a run's log, or only its last N lines",
         flag: "--run-log",
     },
@@ -86,28 +94,28 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::Wait,
         words: "wait",
-        args: "[ids] [--run-group NAME]",
+        args: "[ids] [--group NAME]",
         summary: "Wait until these runs, or the whole group, finish",
         flag: "--run-wait",
     },
     VerbRow {
         verb: Verb::Start,
         words: "start",
-        args: "<ids> [--run-group NAME]",
-        summary: "Resume paused runs and start queued ones; with --run-group, resume the group",
+        args: "<ids> [--group NAME]",
+        summary: "Resume paused runs and start queued ones; with --group, resume the group",
         flag: "--run-start",
     },
     VerbRow {
         verb: Verb::Pause,
         words: "pause",
-        args: "<ids> [--run-group NAME]",
-        summary: "Freeze runs; with --run-group, stop the group starting new runs",
+        args: "<ids> [--group NAME]",
+        summary: "Freeze runs; with --group, stop the group starting new runs",
         flag: "--run-pause",
     },
     VerbRow {
         verb: Verb::Kill,
         words: "kill",
-        args: "<ids> [--run-group NAME]",
+        args: "<ids> [--group NAME]",
         summary: "Stop runs, or every run of the group",
         flag: "--run-kill",
     },
@@ -142,7 +150,7 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::Clean,
         words: "clean",
-        args: "[--run-group NAME]",
+        args: "[--group NAME]",
         summary: "Remove finished runs, of one group only when given",
         flag: "--run-clean",
     },
@@ -156,7 +164,7 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::GroupAdd,
         words: "group add",
-        args: "NAME [--run-parallel N]",
+        args: "NAME [--parallel N]",
         summary: "Create a run group; its parallel limit is 1 unless given",
         flag: "--run-group-add",
     },
@@ -262,19 +270,40 @@ fn parse(args: &str) -> Parsed {
     }
     match row.verb {
         Verb::Help if rest.is_empty() => Parsed::Help,
+        // Intercepted before clap, whose own `runs help` prints clap's help.
         Verb::Help => Parsed::Usage(row),
-        Verb::Submit => match SubmitRequest::from_args(rest) {
-            Ok(request) => Parsed::Action(RunsAction::Submit(Box::new(request))),
-            Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
-            Err(err) => Parsed::Failed(err),
-        },
-        _ => match flags_action(cli_args(row, rest)) {
+        _ => match runs_action(row, &tokens) {
             Ok(Some(action)) => Parsed::Action(action),
             Ok(None) => Parsed::Usage(row),
             Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
             Err(err) => Parsed::Failed(err),
         },
     }
+}
+
+/// The runs action `coyote runs <tokens>` asks for. A submit is read from
+/// the flat arguments it stands for alone, never from this process's
+/// arguments or the input piped to it.
+fn runs_action(row: &VerbRow, tokens: &[String]) -> Result<Option<RunsAction>> {
+    let submit = |args: &[String]| -> Result<Option<RunsAction>> {
+        let request = SubmitRequest::from_args(args)?;
+        Ok(Some(RunsAction::Submit(Box::new(request))))
+    };
+    // The grammar rejects a bare submit for its missing invocation; the
+    // submit's own error says a prompt is needed.
+    if row.verb == Verb::Submit && tokens.len() == 1 {
+        return submit(&[]);
+    }
+    let argv = ["coyote", "runs"]
+        .into_iter()
+        .map(str::to_string)
+        .chain(tokens.iter().cloned());
+    let cli = Cli::try_parse_from(argv)?.desugar_command()?;
+    if row.verb != Verb::Submit {
+        return RunsAction::from_cli(&cli);
+    }
+    let flat = cli.desugared_args.as_deref().unwrap_or_default();
+    submit(flat.get(1..).unwrap_or_default())
 }
 
 fn find_row(tokens: &[String]) -> Option<(&'static VerbRow, &[String])> {
@@ -301,21 +330,6 @@ fn typed_command(tokens: &[String]) -> String {
     }
 }
 
-/// The command line `coyote` would be given for `row` with `rest` typed
-/// after it.
-fn cli_args(row: &VerbRow, rest: &[String]) -> Vec<String> {
-    let mut args = vec!["coyote".to_string(), row.flag.to_string()];
-    match (row.verb, rest.split_first()) {
-        (Verb::GroupParallel, Some((name, parallel))) => {
-            args.push(name.clone());
-            args.push("--run-parallel".to_string());
-            args.extend_from_slice(parallel);
-        }
-        _ => args.extend_from_slice(rest),
-    }
-    args
-}
-
 /// The runs action the run flags in `args` ask for. Words left over for a
 /// prompt are not run flags, so they ask for none.
 fn flags_action(args: Vec<String>) -> Result<Option<RunsAction>> {
@@ -329,7 +343,8 @@ fn flags_action(args: Vec<String>) -> Result<Option<RunsAction>> {
 /// Completions after `.runs`, `args` ending with the word being typed: the
 /// verbs' words, then the flags the verb takes, and the values of the flag
 /// before the word. Other words are values of the verb's own flag, as
-/// `cli_args` passes them, so they complete as its shell completer does.
+/// the flat command line takes them, so they complete as its shell
+/// completer does.
 pub(crate) fn completions(args: &[&str]) -> Vec<(String, Option<String>)> {
     let Some((typed, before)) = args.split_last() else {
         return Vec::new();
@@ -433,7 +448,13 @@ fn flag_values(command: &Command, flag: &str, typed: &str) -> Vec<(String, Optio
 /// is not enough, as clap waives a requirement that conflicts with a flag
 /// given: `--run-kill 3 --run-label x` parses.
 fn flags(command: &mut Command, row: &VerbRow) -> Vec<(String, Option<String>)> {
-    let base = cli_args(row, &["1".to_string(), "1".to_string()]);
+    let base: Vec<String> = match row.verb {
+        Verb::GroupParallel => vec!["coyote", "--run-group", "1", "--run-parallel", "1"],
+        _ => vec!["coyote", row.flag, "1", "1"],
+    }
+    .into_iter()
+    .map(str::to_string)
+    .collect();
     let alone = &base[..1];
     let candidates: Vec<Arg> = command
         .get_arguments()
@@ -661,6 +682,21 @@ mod tests {
         }
     }
 
+    /// The action `.runs <args>` asks for, then the one `coyote runs <args>`
+    /// asks for.
+    fn repl_and_cli_actions(args: &str) -> [RunsAction; 2] {
+        let mut argv = vec!["coyote".to_string(), "runs".to_string()];
+        argv.extend(shell_words::split(args).unwrap());
+        let cli = Cli::try_parse_from(argv)
+            .unwrap()
+            .desugar_command()
+            .unwrap();
+        let cli_action = RunsAction::from_cli(&cli)
+            .unwrap()
+            .unwrap_or_else(|| panic!("`coyote runs {args}` asks for no action"));
+        [action(args), cli_action]
+    }
+
     fn ids(ids: &[u64]) -> Vec<RunId> {
         ids.iter().copied().map(RunId).collect()
     }
@@ -819,12 +855,115 @@ mod tests {
     }
 
     #[test]
+    fn each_verb_reads_as_coyote_runs_reads_it() {
+        let all = |args: &str, check: fn(&RunsAction) -> bool| {
+            for (surface, action) in ["repl", "cli"].iter().zip(repl_and_cli_actions(args)) {
+                assert!(check(&action), "{surface}: {args}");
+            }
+        };
+        all("list", |a| {
+            matches!(
+                a,
+                RunsAction::List {
+                    group: None,
+                    all: false
+                }
+            )
+        });
+        all(
+            "list --group reviews --all",
+            |a| matches!(a, RunsAction::List { group: Some(group), all: true } if group == "reviews"),
+        );
+        all("show 5", |a| matches!(a, RunsAction::Show(RunId(5))));
+        all("log 5 --lines 10", |a| {
+            matches!(
+                a,
+                RunsAction::Log {
+                    id: RunId(5),
+                    lines: Some(10)
+                }
+            )
+        });
+        all("log 5 --follow", |a| {
+            matches!(a, RunsAction::Follow(RunId(5)))
+        });
+        all("follow 5", |a| matches!(a, RunsAction::Follow(RunId(5))));
+        all(
+            "wait 1,2",
+            |a| matches!(a, RunsAction::Wait { ids: waited, group: None } if *waited == ids(&[1, 2])),
+        );
+        all(
+            "start 3 4",
+            |a| matches!(a, RunsAction::Start { ids: started, group: None } if *started == ids(&[3, 4])),
+        );
+        all(
+            "pause --group reviews",
+            |a| matches!(a, RunsAction::Pause { ids: paused, group: Some(group) } if paused.is_empty() && group == "reviews"),
+        );
+        all(
+            "kill --group reviews",
+            |a| matches!(a, RunsAction::Kill { ids: killed, group: Some(group) } if killed.is_empty() && group == "reviews"),
+        );
+        all(
+            "kill 3 --group reviews",
+            |a| matches!(a, RunsAction::Kill { ids: killed, group: Some(group) } if *killed == ids(&[3]) && group == "reviews"),
+        );
+        all(
+            "rerun 1 2",
+            |a| matches!(a, RunsAction::Rerun(rerun) if *rerun == ids(&[1, 2])),
+        );
+        all(
+            "remove 1",
+            |a| matches!(a, RunsAction::Remove(removed) if *removed == ids(&[1])),
+        );
+        all(
+            "stash 1",
+            |a| matches!(a, RunsAction::Stash(stashed) if *stashed == ids(&[1])),
+        );
+        all(
+            "enqueue 1",
+            |a| matches!(a, RunsAction::Enqueue(queued) if *queued == ids(&[1])),
+        );
+        all("clean", |a| matches!(a, RunsAction::Clean { group: None }));
+        all(
+            "clean --group reviews",
+            |a| matches!(a, RunsAction::Clean { group: Some(group) } if group == "reviews"),
+        );
+        all("groups", |a| matches!(a, RunsAction::Groups));
+        all(
+            "group add reviews --parallel 3",
+            |a| matches!(a, RunsAction::GroupAdd { name, parallel: 3 } if name == "reviews"),
+        );
+        all(
+            "group remove reviews",
+            |a| matches!(a, RunsAction::GroupRemove(name) if name == "reviews"),
+        );
+        all(
+            "group parallel \"code reviews\" 4",
+            |a| matches!(a, RunsAction::Parallel { group, parallel: 4 } if group == "code reviews"),
+        );
+    }
+
+    #[test]
+    fn documented_submit_lines_queue_a_run() {
+        let submit = |args: &str| match parse(args) {
+            Parsed::Action(RunsAction::Submit(request)) => request,
+            _ => panic!("`.runs {args}` did not parse as a submit"),
+        };
+        let request = submit("submit -a reviewer \"p\"");
+        assert_eq!(request.agent.as_deref(), Some("reviewer"));
+        assert_eq!(request.prompt.as_deref(), Some("p"));
+        let request = submit("submit --run-label x \"p\"");
+        assert_eq!(request.label.as_deref(), Some("x"));
+        assert_eq!(request.prompt.as_deref(), Some("p"));
+    }
+
+    #[test]
     fn arguments_a_verb_does_not_take_give_its_usage() {
         assert_eq!(usage_of("show"), Verb::Show);
         assert_eq!(usage_of("show abc"), Verb::Show);
         assert_eq!(usage_of("show 5 extra words"), Verb::Show);
         assert_eq!(usage_of("show 5 --run-group reviews"), Verb::Show);
-        assert_eq!(usage_of("kill 3 --group reviews"), Verb::Kill);
         assert_eq!(usage_of("kill 3 --run-show 4"), Verb::Kill);
         assert_eq!(usage_of("group parallel reviews"), Verb::GroupParallel);
         assert_eq!(usage_of("group parallel"), Verb::GroupParallel);
@@ -837,6 +976,7 @@ mod tests {
         for row in VERBS {
             let target = match row.verb {
                 Verb::Help | Verb::Groups => "",
+                Verb::List => "--group reviews --all",
                 Verb::Show | Verb::Follow => "5",
                 Verb::Log => "5 --run-lines 20",
                 Verb::Wait | Verb::Start | Verb::Pause | Verb::Kill => "--run-group reviews",
@@ -865,16 +1005,44 @@ mod tests {
     }
 
     #[test]
-    fn usage_lines_name_the_group_flag_the_command_line_takes() {
+    fn usage_lines_name_the_short_options_coyote_runs_takes() {
         for row in VERBS {
             let usage = usage_line(row);
-            assert!(!usage.contains("--group "), "{usage}");
+            assert!(!usage.contains("--run-"), "{usage}");
             assert!(usage.starts_with("Usage: .runs "), "{usage}");
         }
         assert_eq!(
             usage_line(Verb::Kill.row()),
-            "Usage: .runs kill <ids> [--run-group NAME]"
+            "Usage: .runs kill <ids> [--group NAME]"
         );
+    }
+
+    #[test]
+    fn every_verb_names_a_coyote_runs_command_and_its_options() {
+        let mut command = Cli::command();
+        command.build();
+        let runs = command
+            .find_subcommand("runs")
+            .expect("coyote has a runs command");
+        for row in VERBS {
+            let verb = row.words.split(' ').fold(runs, |command, word| {
+                command
+                    .find_subcommand(word)
+                    .unwrap_or_else(|| panic!("coyote runs has no command `{}`", row.words))
+            });
+            let options = row
+                .args
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .filter_map(|word| word.strip_prefix("--"));
+            for option in options {
+                assert!(
+                    verb.get_arguments()
+                        .any(|arg| arg.get_long() == Some(option)),
+                    "coyote runs {} takes no --{option}",
+                    row.words
+                );
+            }
+        }
     }
 
     #[test]
@@ -919,7 +1087,7 @@ mod tests {
         assert_eq!(
             printed(&no_daemon(), false, "kill --help").await,
             [out(
-                "Usage: .runs kill <ids> [--run-group NAME]\n  Stop runs, or every run of the group"
+                "Usage: .runs kill <ids> [--group NAME]\n  Stop runs, or every run of the group"
             )]
         );
         assert_eq!(
@@ -932,7 +1100,10 @@ mod tests {
     #[serial]
     async fn an_unknown_verb_is_named_with_the_usage_line() {
         let usage = commands_usage();
-        assert!(usage.starts_with("Usage: .runs <help|show|log|"), "{usage}");
+        assert!(
+            usage.starts_with("Usage: .runs <help|list|show|log|"),
+            "{usage}"
+        );
         assert!(usage.contains("|groups|group|submit>"), "{usage}");
         assert_eq!(
             printed(&no_daemon(), false, "frobnicate 3").await,
