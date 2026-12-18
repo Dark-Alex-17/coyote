@@ -393,17 +393,19 @@ mod tests {
     }
 
     #[test]
-    fn mcp_add_help_shows_force_but_hides_the_mcp_force_alias() {
-        let mut cli = Cli::command();
-        let help = cli
-            .find_subcommand_mut("mcp")
-            .unwrap()
-            .find_subcommand_mut("add")
-            .unwrap()
-            .render_help()
-            .to_string();
+    fn mcp_add_and_remove_help_show_force_but_hide_the_mcp_force_alias() {
+        for verb in ["add", "remove"] {
+            let mut cli = Cli::command();
+            let help = cli
+                .find_subcommand_mut("mcp")
+                .unwrap()
+                .find_subcommand_mut(verb)
+                .unwrap()
+                .render_help()
+                .to_string();
 
-        assert!(help.contains("--force"), "{help}");
-        assert!(!help.contains("--mcp-force"), "{help}");
+            assert!(help.contains("--force"), "{verb}: {help}");
+            assert!(!help.contains("--mcp-force"), "{verb}: {help}");
+        }
     }
 }

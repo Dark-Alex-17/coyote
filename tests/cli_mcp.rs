@@ -32,6 +32,27 @@ struct McpSandbox {
     root: PathBuf,
 }
 
+/// Runs `verb` and `flag` each in a fresh sandbox, asserts every observable
+/// part matches, and returns the verb's observation.
+fn observe_same_by_verb_and_flag(
+    verb: &[&str],
+    flag: &[&str],
+) -> (Option<i32>, String, String, String) {
+    let by_verb = observe(&McpSandbox::new(), verb);
+    let by_flag = observe(&McpSandbox::new(), flag);
+    assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+    by_verb
+}
+
+fn server_in(mcp_json: &str, name: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(mcp_json).unwrap()["mcpServers"][name].clone()
+}
+
+fn seeded_mcp_json() -> String {
+    let sandbox = McpSandbox::new();
+    fs::read_to_string(sandbox.mcp_json()).unwrap()
+}
+
 impl McpSandbox {
     fn new() -> Self {
         let root = env::temp_dir().join(format!(
@@ -126,6 +147,150 @@ impl McpSandbox {
         values.sort();
         values
     }
+}
+
+#[test]
+fn mcp_add_of_a_stdio_server_writes_what_the_flags_write() {
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
+        &["mcp", "add", "n", "--", "npx", "a", "--b"],
+        &["--mcp-add", "n", "--", "npx", "a", "--b"],
+    );
+
+    assert_eq!(code, Some(0), "{mcp_json}");
+    let server = server_in(&mcp_json, "n");
+    assert_eq!(server["command"], "npx", "{mcp_json}");
+    assert_eq!(
+        server["args"],
+        serde_json::json!(["a", "--b"]),
+        "{mcp_json}"
+    );
+}
+
+#[test]
+fn mcp_add_of_an_http_server_keeps_header_order_as_the_flags_do() {
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
+        &[
+            "mcp",
+            "add",
+            "n",
+            "--transport",
+            "http",
+            "--url",
+            "https://h/mcp",
+            "--header",
+            "A: b",
+            "--header",
+            "C: d",
+        ],
+        &[
+            "--mcp-add",
+            "n",
+            "--transport",
+            "http",
+            "--url",
+            "https://h/mcp",
+            "--header",
+            "A: b",
+            "--header",
+            "C: d",
+        ],
+    );
+
+    assert_eq!(code, Some(0), "{mcp_json}");
+    assert_eq!(server_in(&mcp_json, "n")["url"], "https://h/mcp");
+    let first = mcp_json.find(r#""A": "b""#).expect(&mcp_json);
+    let second = mcp_json.find(r#""C": "d""#).expect(&mcp_json);
+    assert!(first < second, "{mcp_json}");
+}
+
+#[test]
+fn mcp_add_with_user_scope_writes_what_the_flags_write() {
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
+        &["mcp", "add", "n", "--scope", "user", "--", "npx", "a"],
+        &["--mcp-add", "n", "--scope", "user", "--", "npx", "a"],
+    );
+
+    assert_eq!(code, Some(0), "{mcp_json}");
+    assert_eq!(server_in(&mcp_json, "n")["command"], "npx", "{mcp_json}");
+}
+
+#[test]
+fn mcp_add_of_an_existing_server_is_refused_without_force_and_overwrites_with_it() {
+    let refused = observe_same_by_verb_and_flag(
+        &["mcp", "add", STDIO_SERVER, "--", "npx", "other"],
+        &["--mcp-add", STDIO_SERVER, "--", "npx", "other"],
+    );
+    assert_ne!(refused.0, Some(0), "{refused:?}");
+    assert!(
+        refused.2.contains("--mcp-force (--force with"),
+        "{refused:?}"
+    );
+    assert_eq!(refused.3, seeded_mcp_json());
+
+    let forced = observe_same_by_verb_and_flag(
+        &["mcp", "add", STDIO_SERVER, "--force", "--", "npx", "other"],
+        &[
+            "--mcp-add",
+            STDIO_SERVER,
+            "--mcp-force",
+            "--",
+            "npx",
+            "other",
+        ],
+    );
+    assert_eq!(forced.0, Some(0), "{forced:?}");
+    assert_eq!(
+        server_in(&forced.3, STDIO_SERVER)["args"],
+        serde_json::json!(["other"]),
+        "{forced:?}"
+    );
+}
+
+#[test]
+fn mcp_remove_is_refused_without_force_and_removes_with_it() {
+    let refused = observe_same_by_verb_and_flag(
+        &["mcp", "remove", STDIO_SERVER],
+        &["--mcp-remove", STDIO_SERVER],
+    );
+    assert_ne!(refused.0, Some(0), "{refused:?}");
+    assert!(
+        refused.2.contains("--mcp-force (--force with"),
+        "{refused:?}"
+    );
+    assert_eq!(refused.3, seeded_mcp_json());
+
+    let forced = observe_same_by_verb_and_flag(
+        &["mcp", "remove", STDIO_SERVER, "--force"],
+        &["--mcp-remove", STDIO_SERVER, "--mcp-force"],
+    );
+    assert_eq!(forced.0, Some(0), "{forced:?}");
+    assert!(server_in(&forced.3, STDIO_SERVER).is_null(), "{forced:?}");
+    assert!(!server_in(&forced.3, HTTP_SERVER).is_null(), "{forced:?}");
+}
+
+/// Without `--transport stdio` an add with neither a command nor a URL is
+/// taken as http and asks for `--url` instead of a command.
+#[test]
+fn mcp_add_of_a_stdio_server_without_a_command_shows_the_verb_form_hint() {
+    let (code, _, stderr, _) = observe_same_by_verb_and_flag(
+        &["mcp", "add", "n", "--transport", "stdio"],
+        &["--mcp-add", "n", "--transport", "stdio"],
+    );
+
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("coyote mcp add NAME -- npx some-server --flag"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn mcp_list_rejects_json_as_a_usage_error() {
+    let sandbox = McpSandbox::new();
+
+    let output = sandbox.run(&["mcp", "list", "--json"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
 }
 
 impl Drop for McpSandbox {
@@ -301,8 +466,8 @@ fn mcp_completes_exactly_its_verbs() {
     );
 }
 
-/// The server-name completer offers only http/sse servers, since it serves
-/// `--auth-mcp`; the stdio server is left out for every verb.
+/// The verbs share the flags' server-name completer, which offers only
+/// http/sse servers, so the stdio server is left out for every verb.
 #[test]
 fn mcp_server_name_verbs_complete_configured_servers() {
     let sandbox = McpSandbox::new();
