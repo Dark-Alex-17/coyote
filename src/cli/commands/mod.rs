@@ -1,9 +1,11 @@
+mod mcp;
 mod runs;
 mod vault;
 
 use clap::Subcommand;
 use clap::builder::StyledStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use mcp::McpCommand;
 use runs::RunsCommand;
 pub(super) use runs::refuse_queued_sandbox;
 use std::ffi::OsStr;
@@ -19,6 +21,8 @@ const COMMAND_WORDS: [&str; 3] = ["mcp", "vault", "runs"];
 pub(super) enum CommandGroup {
     /// Manage secrets in the Coyote vault
     Vault(VaultCommand),
+    /// Manage MCP server configuration
+    Mcp(McpCommand),
     /// Queue, inspect and control background runs
     Runs(RunsCommand),
 }
@@ -27,6 +31,7 @@ impl CommandGroup {
     pub(super) fn flat_args(&self) -> Vec<String> {
         match self {
             Self::Vault(vault) => vault.flat_args(),
+            Self::Mcp(mcp) => mcp.flat_args(),
             Self::Runs(runs) => runs.flat_args(),
         }
     }

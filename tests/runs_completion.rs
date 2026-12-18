@@ -28,7 +28,7 @@ fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {
 }
 
 /// Top-level command groups. Clap offers them where a flag's value is optional.
-const GROUP_WORDS: &[&str] = &["vault", "runs"];
+const GROUP_WORDS: &[&str] = &["vault", "mcp", "runs"];
 
 /// Run flags whose value is optional (`num_args = 0..`).
 const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-start", "--run-pause"];

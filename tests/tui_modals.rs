@@ -2985,10 +2985,10 @@ mod binary_menus {
     /// `--mcp-remove <name>` and `--mcp-add <name>` for a server that is
     /// already configured are confirms; with no terminal they are refused in
     /// the shared shape (`remove MCP server '<name>'` / `overwrite MCP server
-    /// '<name>'`, remedy ` or pass --mcp-force.`), exit non-zero and leave
-    /// mcp.json byte-for-byte as it was. A terminal on stdout with stdin from
-    /// /dev/null asks instead, and Enter takes the `No` default with mcp.json
-    /// untouched.
+    /// '<name>'`, remedy ``" or pass --mcp-force (--force with `coyote mcp`)."``),
+    /// exit non-zero and leave mcp.json byte-for-byte as it was. A terminal on
+    /// stdout with stdin from /dev/null asks instead, and Enter takes the `No`
+    /// default with mcp.json untouched.
     #[test]
     fn tty_less_mcp_remove_and_re_add_of_an_existing_server_are_refused_and_leave_mcp_json_alone() {
         let dir = fresh_config_dir("ttyless-mcp-remove-overwrite");
@@ -3017,7 +3017,10 @@ mod binary_menus {
         let (action, remedy) = refusal_shape(&out)
             .unwrap_or_else(|| panic!("`--mcp-remove` is not refused in the shared shape:\n{out}"));
         assert_eq!(action, "remove MCP server 'probe-srv-r7m'", "{out}");
-        assert_eq!(remedy, " or pass --mcp-force.", "{out}");
+        assert_eq!(
+            remedy, " or pass --mcp-force (--force with `coyote mcp`).",
+            "{out}"
+        );
         assert!(
             !out.contains("Remove MCP server"),
             "the tty-less `--mcp-remove` asked anyway:\n{out}"
@@ -3041,7 +3044,10 @@ mod binary_menus {
             panic!("`--mcp-add` of an existing server is not refused in the shared shape:\n{out}")
         });
         assert_eq!(action, "overwrite MCP server 'probe-srv-r7m'", "{out}");
-        assert_eq!(remedy, " or pass --mcp-force.", "{out}");
+        assert_eq!(
+            remedy, " or pass --mcp-force (--force with `coyote mcp`).",
+            "{out}"
+        );
         assert_eq!(
             fs::read(&mcp_json).unwrap(),
             before,
