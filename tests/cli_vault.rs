@@ -3,7 +3,7 @@
 //! stored secret names complete through `COMPLETE=bash`.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, process};
@@ -74,8 +74,12 @@ impl VaultSandbox {
     }
 
     fn command(&self) -> Command {
+        self.command_for(Path::new(env!("CARGO_BIN_EXE_coyote")))
+    }
+
+    fn command_for(&self, program: &Path) -> Command {
         let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        let mut command = Command::new(program);
         for (key, _) in env::vars_os() {
             if key.to_string_lossy().starts_with("COYOTE_") {
                 command.env_remove(key);
@@ -696,4 +700,75 @@ fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
         "{}",
         describe(&list)
     );
+}
+
+/// The built binary under another file name, as on Windows where it runs as
+/// `coyote.exe`. Hard-linked inside the target dir, so no copy is made.
+struct RenamedBinary {
+    path: PathBuf,
+}
+
+impl RenamedBinary {
+    fn new() -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+            "renamed-coyote-{}-{}{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            env::consts::EXE_SUFFIX
+        ));
+        let _ = fs::remove_file(&path);
+        if fs::hard_link(env!("CARGO_BIN_EXE_coyote"), &path).is_err() {
+            fs::copy(env!("CARGO_BIN_EXE_coyote"), &path).unwrap();
+        }
+        Self { path }
+    }
+}
+
+impl Drop for RenamedBinary {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// Clap names the binary after the file it was started as, so the help a
+/// group's `help` verb prints, and a usage error raised after the verb is
+/// translated, name it exactly as `--help` does.
+#[test]
+fn desugared_help_and_errors_name_the_binary_as_it_was_invoked() {
+    let sandbox = VaultSandbox::new();
+    let renamed = RenamedBinary::new();
+    let run = |args: &[&str]| {
+        sandbox
+            .command_for(&renamed.path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let cases: [(&[&str], &[&str]); 4] = [
+        (&["vault", "help", "list"], &["vault", "list", "--help"]),
+        (&["mcp", "help", "add"], &["mcp", "add", "--help"]),
+        (&["runs", "help", "kill"], &["runs", "kill", "--help"]),
+        (
+            &["runs", "group", "help", "add"],
+            &["runs", "group", "add", "--help"],
+        ),
+    ];
+
+    for (verb, flag) in cases {
+        let by_verb = run(verb);
+        let by_flag = run(flag);
+        assert_eq!(by_verb.status.code(), Some(0), "{}", describe(&by_verb));
+        let stdout = String::from_utf8_lossy(&by_verb.stdout);
+        assert_eq!(stdout, String::from_utf8_lossy(&by_flag.stdout), "{verb:?}");
+        assert!(
+            stdout.contains("Usage: renamed-coyote-"),
+            "{verb:?}: {stdout}"
+        );
+    }
+
+    let refused = run(&["runs", "submit", "--", "--sandbox", "p"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", describe(&refused));
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("Usage: renamed-coyote-"), "{stderr}");
+    assert!(stderr.contains(" runs submit "), "{stderr}");
 }

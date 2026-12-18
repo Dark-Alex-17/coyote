@@ -4,7 +4,9 @@ use crate::cli::completer::{run_group_completer, run_id_completer, unfinished_ru
 use clap::error::ErrorKind;
 use clap::{Args, Command, Subcommand, ValueHint};
 use clap_complete::ArgValueCompleter;
+use std::ffi::OsStr;
 use std::fmt::Display;
+use std::path::Path;
 
 const SANDBOX_REFUSAL: &str = "a queued run cannot launch a sandbox; to queue the run inside one, \
      put --sandbox first: coyote --sandbox runs submit ... or coyote --sandbox --run ...";
@@ -27,13 +29,18 @@ impl RunsCommand {
 
 /// Refuses a re-parsed invocation that asks for a sandbox. The sandbox
 /// pre-scan in main stops at `--`, so it never sees these options inside a
-/// queued invocation, and they would otherwise be stored with the run.
-pub(in crate::cli) fn refuse_queued_sandbox(cli: &Cli) -> Result<(), clap::Error> {
+/// queued invocation, and they would otherwise be stored with the run. The
+/// usage line names the binary after `program`, as clap does.
+pub(in crate::cli) fn refuse_queued_sandbox(cli: &Cli, program: &OsStr) -> Result<(), clap::Error> {
     if !(cli.sandbox || cli.sandbox_name.is_some() || cli.fresh) {
         return Ok(());
     }
+    let bin = Path::new(program)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or("coyote");
     let mut submit =
-        SubmitArgs::augment_args(Command::new("submit").bin_name("coyote runs submit"));
+        SubmitArgs::augment_args(Command::new("submit").bin_name(format!("{bin} runs submit")));
     Err(submit.error(ErrorKind::ArgumentConflict, SANDBOX_REFUSAL))
 }
 

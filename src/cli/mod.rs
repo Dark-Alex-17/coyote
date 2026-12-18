@@ -17,6 +17,7 @@ use clap::{Parser, crate_authors, crate_description, crate_version};
 use clap_complete::ArgValueCompleter;
 use is_terminal::IsTerminal;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, stdin};
 use std::path::PathBuf;
 
@@ -703,18 +704,25 @@ impl Cli {
         &self.text
     }
 
-    /// Re-parses a subcommand as the flat flags it stands for, so every flag
-    /// rule and handler applies to it unchanged.
+    /// `desugar_command_as` for callers with no command line of their own,
+    /// such as the REPL: help and errors name the binary `coyote`.
     pub(crate) fn desugar_command(self) -> Result<Cli, clap::Error> {
+        self.desugar_command_as(OsStr::new("coyote"))
+    }
+
+    /// Re-parses a subcommand as the flat flags it stands for, so every flag
+    /// rule and handler applies to it unchanged. `program` is the argv[0] of
+    /// the first parse: clap names the binary after it in help and errors.
+    pub(crate) fn desugar_command_as(self, program: &OsStr) -> Result<Cli, clap::Error> {
         let Some(command) = &self.command else {
             return Ok(self);
         };
         let flat_args = command.flat_args();
         let mut cli = Cli::try_parse_from(
-            std::iter::once("coyote".to_string()).chain(flat_args.iter().cloned()),
+            std::iter::once(program.to_os_string()).chain(flat_args.iter().map(OsString::from)),
         )?;
         if matches!(command, CommandGroup::Runs(_)) {
-            commands::refuse_queued_sandbox(&cli)?;
+            commands::refuse_queued_sandbox(&cli, program)?;
         }
         cli.desugared_args = Some(flat_args);
 

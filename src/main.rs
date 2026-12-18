@@ -150,8 +150,11 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
+    let program = env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("coyote"));
     let cli = Cli::try_parse()
-        .and_then(Cli::desugar_command)
+        .and_then(|cli| cli.desugar_command_as(&program))
         .unwrap_or_else(|mut err| {
             cli::add_prompt_quoting_tip(&mut err, raw_args.first().map(OsString::as_os_str));
             err.exit()
