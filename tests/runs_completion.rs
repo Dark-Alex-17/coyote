@@ -126,18 +126,13 @@ fn with_no_daemon_the_runs_verbs_complete_to_nothing_and_no_daemon_starts() {
 fn runs_completes_its_verbs() {
     let sandbox = RunsSandbox::new("cache");
 
-    let verbs = complete(&sandbox, &["runs", ""]);
-
-    for verb in RUNS_VERBS {
-        assert!(verbs.iter().any(|offered| offered == verb), "{verbs:?}");
-    }
-    let group_verbs = complete(&sandbox, &["runs", "group", ""]);
-    for verb in ["list", "add", "remove", "parallel"] {
-        assert!(
-            group_verbs.iter().any(|offered| offered == verb),
-            "{group_verbs:?}"
-        );
-    }
+    let mut verbs: Vec<&str> = RUNS_VERBS.into_iter().chain(["help"]).collect();
+    verbs.sort_unstable();
+    assert_eq!(complete(&sandbox, &["runs", ""]), verbs);
+    assert_eq!(
+        complete(&sandbox, &["runs", "group", ""]),
+        ["add", "help", "list", "parallel", "remove"]
+    );
 }
 
 #[test]

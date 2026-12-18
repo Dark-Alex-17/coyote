@@ -1,3 +1,4 @@
+use super::HelpVerb;
 use crate::cli::Cli;
 use crate::cli::completer::{run_group_completer, run_id_completer, unfinished_run_id_completer};
 use clap::error::ErrorKind;
@@ -128,6 +129,8 @@ enum RunsVerb {
     },
     /// Create, delete and limit run groups
     Group(GroupCommand),
+    /// Print this message or the help of the given subcommand(s)
+    Help(HelpVerb),
 }
 
 impl RunsVerb {
@@ -168,6 +171,7 @@ impl RunsVerb {
             ]),
             Self::Groups { json } => list_groups(*json),
             Self::Group(group) => group.verb.flat_args(),
+            Self::Help(help) => help.flat_args(&["runs"]),
         }
     }
 }
@@ -346,6 +350,8 @@ enum GroupVerb {
         #[arg(value_name = "N")]
         parallel: usize,
     },
+    /// Print this message or the help of the given subcommand(s)
+    Help(HelpVerb),
 }
 
 impl GroupVerb {
@@ -361,6 +367,7 @@ impl GroupVerb {
                 format!("--run-group={name}"),
                 format!("--run-parallel={parallel}"),
             ],
+            Self::Help(help) => help.flat_args(&["runs", "group"]),
         }
     }
 }

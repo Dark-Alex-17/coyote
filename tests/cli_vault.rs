@@ -241,9 +241,7 @@ fn vault_completes_its_verbs_and_stored_secret_names() {
     let sandbox = VaultSandbox::new();
 
     let verbs = sandbox.complete(&["vault", ""]);
-    for verb in ["add", "get", "update", "delete", "list"] {
-        assert!(verbs.iter().any(|offered| offered == verb), "{verbs:?}");
-    }
+    assert_eq!(verbs, ["add", "get", "update", "delete", "list", "help"]);
 
     let names = sandbox.complete(&["vault", "get", ""]);
     assert_eq!(names, [SEEDED_SECRET]);
@@ -675,4 +673,27 @@ fn a_verb_with_a_stray_argument_after_the_name_changes_nothing() {
         assert!(vault_file.contains(SEEDED_SECRET), "{verb}: {vault_file}");
         assert!(stderr.contains("extra"), "{verb}: {stderr}");
     }
+}
+
+/// `vault help [verb]` prints what `vault [verb] --help` prints, and exits 0.
+#[test]
+fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
+    let sandbox = VaultSandbox::new();
+    let cases: [(&[&str], &[&str]); 2] = [
+        (&["vault", "help", "list"], &["vault", "list", "--help"]),
+        (&["vault", "help"], &["vault", "--help"]),
+    ];
+
+    for (verb, flag) in cases {
+        let by_verb = sandbox.run(verb);
+        let by_flag = sandbox.run(flag);
+        assert_eq!(by_verb.status.code(), Some(0), "{}", describe(&by_verb));
+        assert_eq!(by_verb.stdout, by_flag.stdout, "{verb:?}");
+    }
+    let list = sandbox.run(&["vault", "help", "list"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout).contains("Example:\n  coyote vault list"),
+        "{}",
+        describe(&list)
+    );
 }

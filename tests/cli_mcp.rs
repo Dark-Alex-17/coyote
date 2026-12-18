@@ -687,14 +687,13 @@ fn mcp_verbs_reject_json_as_a_usage_error() {
     );
 }
 
-/// Clap leaves its generated `help` verb out of the completions.
 #[test]
 fn mcp_completes_exactly_its_verbs() {
     let sandbox = McpSandbox::new();
 
     assert_eq!(
         sandbox.complete(&["mcp", ""]),
-        ["add", "auth", "get", "list", "remove"]
+        ["add", "auth", "get", "help", "list", "remove"]
     );
 }
 
@@ -766,4 +765,27 @@ fn a_force_refusal_names_mcp_force_and_force_in_the_recorded_wording() {
             "{verb:?}: {stderr}"
         );
     }
+}
+
+/// `mcp help [verb]` prints what `mcp [verb] --help` prints, and exits 0.
+#[test]
+fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
+    let sandbox = McpSandbox::new();
+    let cases: [(&[&str], &[&str]); 2] = [
+        (&["mcp", "help", "add"], &["mcp", "add", "--help"]),
+        (&["mcp", "help"], &["mcp", "--help"]),
+    ];
+
+    for (verb, flag) in cases {
+        let by_verb = sandbox.run(verb);
+        let by_flag = sandbox.run(flag);
+        assert_eq!(by_verb.status.code(), Some(0), "{}", describe(&by_verb));
+        assert_eq!(by_verb.stdout, by_flag.stdout, "{verb:?}");
+    }
+    let add = sandbox.run(&["mcp", "help", "add"]);
+    assert!(
+        String::from_utf8_lossy(&add.stdout).contains("Examples:\n  coyote mcp add github"),
+        "{}",
+        describe(&add)
+    );
 }

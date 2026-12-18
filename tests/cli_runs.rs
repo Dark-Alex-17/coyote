@@ -852,3 +852,35 @@ fn an_unquoted_runs_are_fast_is_a_usage_error_with_the_quoting_tip() {
         describe(&unquoted)
     );
 }
+
+/// `runs help [verb]` and `runs group help [verb]` print what the same words
+/// with `--help` print, and exit 0.
+#[test]
+fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
+    let sandbox = RunsSandbox::new("cache");
+    let cases: [(&[&str], &[&str]); 4] = [
+        (&["runs", "help", "kill"], &["runs", "kill", "--help"]),
+        (&["runs", "help"], &["runs", "--help"]),
+        (
+            &["runs", "help", "group", "add"],
+            &["runs", "group", "add", "--help"],
+        ),
+        (
+            &["runs", "group", "help", "add"],
+            &["runs", "group", "add", "--help"],
+        ),
+    ];
+
+    for (verb, flag) in cases {
+        let by_verb = coyote(&sandbox, verb);
+        let by_flag = coyote(&sandbox, flag);
+        assert_eq!(by_verb.status.code(), Some(0), "{}", describe(&by_verb));
+        assert_eq!(by_verb.stdout, by_flag.stdout, "{verb:?}");
+    }
+    let kill = coyote(&sandbox, &["runs", "help", "kill"]);
+    assert!(
+        text(&kill.stdout).contains("Examples:\n  coyote runs kill 3 4"),
+        "{}",
+        describe(&kill)
+    );
+}

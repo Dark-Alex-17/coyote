@@ -2,9 +2,9 @@ mod mcp;
 mod runs;
 mod vault;
 
-use clap::Subcommand;
 use clap::builder::StyledStr;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{Args, Subcommand};
 use mcp::McpCommand;
 use runs::RunsCommand;
 pub(super) use runs::refuse_queued_sandbox;
@@ -34,6 +34,28 @@ impl CommandGroup {
             Self::Mcp(mcp) => mcp.flat_args(),
             Self::Runs(runs) => runs.flat_args(),
         }
+    }
+}
+
+/// The `help` verb of a group. Keeping `help` free as a first word means
+/// turning clap's help subcommand off, and clap applies that to every group
+/// too, so each group carries this verb instead.
+#[derive(Args, Debug)]
+struct HelpVerb {
+    #[arg(value_name = "COMMAND")]
+    verbs: Vec<String>,
+}
+
+impl HelpVerb {
+    /// The same words with `--help`, so clap prints that help and exits as it
+    /// does for `--help`.
+    fn flat_args(&self, group: &[&str]) -> Vec<String> {
+        group
+            .iter()
+            .map(ToString::to_string)
+            .chain(self.verbs.iter().cloned())
+            .chain(["--help".to_string()])
+            .collect()
     }
 }
 

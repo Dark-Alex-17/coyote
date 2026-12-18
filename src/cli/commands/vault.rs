@@ -1,3 +1,4 @@
+use super::HelpVerb;
 use crate::cli::completer::secrets_completer;
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
@@ -47,6 +48,8 @@ enum VaultVerb {
     /// List all secrets stored in the Coyote vault
     #[command(after_help = "Example:\n  coyote vault list")]
     List,
+    /// Print this message or the help of the given subcommand(s)
+    Help(HelpVerb),
 }
 
 impl VaultVerb {
@@ -59,6 +62,7 @@ impl VaultVerb {
             Self::Update { name } => ("--update-secret", name),
             Self::Delete { name } => ("--delete-secret", name),
             Self::List => return vec!["--list-secrets".to_string()],
+            Self::Help(help) => return help.flat_args(&["vault"]),
         };
         vec![format!("{flag}={name}")]
     }

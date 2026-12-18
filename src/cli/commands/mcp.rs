@@ -1,3 +1,4 @@
+use super::HelpVerb;
 use crate::cli::completer::mcp_server_completer;
 use crate::cli::{McpScopeArg, McpTransportArg, mcp_scope_help};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -60,6 +61,8 @@ enum McpVerb {
         #[arg(value_name = "SERVER_NAME", add = ArgValueCompleter::new(mcp_server_completer))]
         name: String,
     },
+    /// Print this message or the help of the given subcommand(s)
+    Help(HelpVerb),
 }
 
 #[derive(Args, Debug)]
@@ -128,6 +131,7 @@ impl McpVerb {
                 args
             }
             Self::Auth { name } => vec![format!("--auth-mcp={name}")],
+            Self::Help(help) => help.flat_args(&["mcp"]),
         }
     }
 }
