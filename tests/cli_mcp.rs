@@ -32,27 +32,6 @@ struct McpSandbox {
     root: PathBuf,
 }
 
-/// Runs `verb` and `flag` each in a fresh sandbox, asserts every observable
-/// part matches, and returns the verb's observation.
-fn observe_same_by_verb_and_flag(
-    verb: &[&str],
-    flag: &[&str],
-) -> (Option<i32>, String, String, String) {
-    let by_verb = observe(&McpSandbox::new(), verb);
-    let by_flag = observe(&McpSandbox::new(), flag);
-    assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
-    by_verb
-}
-
-fn server_in(mcp_json: &str, name: &str) -> serde_json::Value {
-    serde_json::from_str::<serde_json::Value>(mcp_json).unwrap()["mcpServers"][name].clone()
-}
-
-fn seeded_mcp_json() -> String {
-    let sandbox = McpSandbox::new();
-    fs::read_to_string(sandbox.mcp_json()).unwrap()
-}
-
 impl McpSandbox {
     fn new() -> Self {
         let root = env::temp_dir().join(format!(
@@ -149,6 +128,171 @@ impl McpSandbox {
     }
 }
 
+impl Drop for McpSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// Stdout, stderr (with the sandbox path masked), exit code, and the
+/// `mcp.json` afterwards: everything a consumer can observe from one
+/// invocation.
+fn observe(sandbox: &McpSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
+    let output = sandbox.run(args);
+    let root = sandbox.root.display().to_string();
+    let mask = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&root, "<ROOT>");
+    let mcp_json = fs::read_to_string(sandbox.mcp_json()).unwrap_or_default();
+    (
+        output.status.code(),
+        mask(&output.stdout),
+        mask(&output.stderr),
+        mcp_json,
+    )
+}
+
+/// Runs `verb` and `flag` each in a fresh sandbox, asserts every observable
+/// part matches, and returns the verb's observation.
+fn observe_same_by_verb_and_flag(
+    verb: &[&str],
+    flag: &[&str],
+) -> (Option<i32>, String, String, String) {
+    let by_verb = observe(&McpSandbox::new(), verb);
+    let by_flag = observe(&McpSandbox::new(), flag);
+    assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+    by_verb
+}
+
+fn server_in(mcp_json: &str, name: &str) -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(mcp_json).unwrap()["mcpServers"][name].clone()
+}
+
+fn seeded_mcp_json() -> String {
+    let sandbox = McpSandbox::new();
+    fs::read_to_string(sandbox.mcp_json()).unwrap()
+}
+
+#[test]
+fn mcp_list_prints_what_mcp_list_flag_prints() {
+    let sandbox = McpSandbox::new();
+
+    for (verb, flag) in [
+        (&["mcp", "list"][..], &["--mcp-list"][..]),
+        (
+            &["mcp", "list", "--scope", "user"][..],
+            &["--mcp-list", "--scope", "user"][..],
+        ),
+    ] {
+        let by_verb = observe(&sandbox, verb);
+        let by_flag = observe(&sandbox, flag);
+        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+        assert_eq!(by_verb.0, Some(0), "{by_verb:?}");
+        assert!(by_verb.1.contains(STDIO_SERVER), "{by_verb:?}");
+        assert!(by_verb.1.contains(HTTP_SERVER), "{by_verb:?}");
+    }
+}
+
+#[test]
+fn mcp_get_prints_what_mcp_get_flag_prints() {
+    let sandbox = McpSandbox::new();
+
+    for name in [STDIO_SERVER, HTTP_SERVER, "missing"] {
+        let by_verb = observe(&sandbox, &["mcp", "get", name]);
+        let by_flag = observe(&sandbox, &["--mcp-get", name]);
+        assert_eq!(by_verb, by_flag, "{name}");
+    }
+    let found = observe(&sandbox, &["mcp", "get", HTTP_SERVER]);
+    assert_eq!(found.0, Some(0), "{found:?}");
+    assert!(found.1.contains("https://docs.example/mcp"), "{found:?}");
+}
+
+#[test]
+fn mcp_list_and_get_carry_scope_as_the_flags_do() {
+    let sandbox = McpSandbox::new();
+
+    for (verb, flag) in [
+        (
+            &["mcp", "list", "--scope", "workspace"][..],
+            &["--mcp-list", "--scope", "workspace"][..],
+        ),
+        (
+            &["mcp", "get", HTTP_SERVER, "--scope", "user"][..],
+            &["--mcp-get", HTTP_SERVER, "--scope", "user"][..],
+        ),
+        (
+            &["mcp", "get", HTTP_SERVER, "--scope", "workspace"][..],
+            &["--mcp-get", HTTP_SERVER, "--scope", "workspace"][..],
+        ),
+    ] {
+        let by_verb = observe(&sandbox, verb);
+        let by_flag = observe(&sandbox, flag);
+        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+    }
+    let user = observe(&sandbox, &["mcp", "get", HTTP_SERVER, "--scope", "user"]);
+    assert_eq!(user.0, Some(0), "{user:?}");
+    assert!(user.1.contains("https://docs.example/mcp"), "{user:?}");
+}
+
+#[test]
+fn mcp_list_and_get_on_a_cold_config_match_the_flags() {
+    let cold = || {
+        let sandbox = McpSandbox::new();
+        fs::remove_file(sandbox.mcp_json()).unwrap();
+        sandbox
+    };
+
+    for (verb, flag) in [
+        (&["mcp", "list"][..], &["--mcp-list"][..]),
+        (&["mcp", "get", "nope"][..], &["--mcp-get", "nope"][..]),
+    ] {
+        let by_verb = observe(&cold(), verb);
+        let by_flag = observe(&cold(), flag);
+        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+    }
+    let listed = observe(&cold(), &["mcp", "list"]);
+    assert_eq!(listed.0, Some(0), "{listed:?}");
+}
+
+#[test]
+fn mcp_auth_of_a_stdio_server_fails_as_auth_mcp_does() {
+    let sandbox = McpSandbox::new();
+
+    let by_verb = observe(&sandbox, &["mcp", "auth", STDIO_SERVER]);
+    let by_flag = observe(&sandbox, &["--auth-mcp", STDIO_SERVER]);
+
+    assert_eq!(by_verb, by_flag);
+    assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
+    assert!(
+        by_verb
+            .2
+            .contains("is a stdio server; OAuth is only supported for http/sse servers"),
+        "{by_verb:?}"
+    );
+}
+
+#[test]
+fn mcp_remove_and_auth_of_an_unknown_server_fail_as_the_flags_do() {
+    let removed = observe_same_by_verb_and_flag(
+        &["mcp", "remove", "nope", "--force"],
+        &["--mcp-remove", "nope", "--mcp-force"],
+    );
+    assert_eq!(removed.3, seeded_mcp_json(), "{removed:?}");
+
+    let sandbox = McpSandbox::new();
+    let by_verb = observe(&sandbox, &["mcp", "auth", "nope"]);
+    let by_flag = observe(&sandbox, &["--auth-mcp", "nope"]);
+    assert_eq!(by_verb, by_flag);
+    assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
+}
+
 #[test]
 fn mcp_add_of_a_stdio_server_writes_what_the_flags_write() {
     let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
@@ -201,6 +345,39 @@ fn mcp_add_of_an_http_server_keeps_header_order_as_the_flags_do() {
     let first = mcp_json.find(r#""A": "b""#).expect(&mcp_json);
     let second = mcp_json.find(r#""C": "d""#).expect(&mcp_json);
     assert!(first < second, "{mcp_json}");
+}
+
+#[test]
+fn mcp_add_of_an_sse_server_with_oauth_writes_what_the_flags_write() {
+    let (code, _, _, mcp_json) = observe_same_by_verb_and_flag(
+        &[
+            "mcp",
+            "add",
+            "s",
+            "--transport",
+            "sse",
+            "--url",
+            "https://s/sse",
+            "--client-id",
+            "cid",
+        ],
+        &[
+            "--mcp-add",
+            "s",
+            "--transport",
+            "sse",
+            "--url",
+            "https://s/sse",
+            "--client-id",
+            "cid",
+        ],
+    );
+    assert_eq!(code, Some(0), "{mcp_json}");
+    assert_eq!(
+        server_in(&mcp_json, "s")["url"],
+        "https://s/sse",
+        "{mcp_json}"
+    );
 }
 
 #[test]
@@ -268,113 +445,6 @@ fn mcp_remove_is_refused_without_force_and_removes_with_it() {
     assert!(!server_in(&forced.3, HTTP_SERVER).is_null(), "{forced:?}");
 }
 
-/// Without `--transport stdio` an add with neither a command nor a URL is
-/// taken as http and asks for `--url` instead of a command.
-#[test]
-fn mcp_add_of_a_stdio_server_without_a_command_shows_the_verb_form_hint() {
-    let (code, _, stderr, _) = observe_same_by_verb_and_flag(
-        &["mcp", "add", "n", "--transport", "stdio"],
-        &["--mcp-add", "n", "--transport", "stdio"],
-    );
-
-    assert_ne!(code, Some(0), "{stderr}");
-    assert!(
-        stderr.contains("coyote mcp add NAME -- npx some-server --flag"),
-        "{stderr}"
-    );
-}
-
-#[test]
-fn mcp_list_rejects_json_as_a_usage_error() {
-    let sandbox = McpSandbox::new();
-
-    let output = sandbox.run(&["mcp", "list", "--json"]);
-
-    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
-}
-
-impl Drop for McpSandbox {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
-fn describe(output: &Output) -> String {
-    format!(
-        "status {}\nstdout:\n{}\nstderr:\n{}",
-        output.status,
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    )
-}
-
-/// Stdout, stderr (with the sandbox path masked), exit code, and the
-/// `mcp.json` afterwards: everything a consumer can observe from one
-/// invocation.
-fn observe(sandbox: &McpSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
-    let output = sandbox.run(args);
-    let root = sandbox.root.display().to_string();
-    let mask = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&root, "<ROOT>");
-    let mcp_json = fs::read_to_string(sandbox.mcp_json()).unwrap_or_default();
-    (
-        output.status.code(),
-        mask(&output.stdout),
-        mask(&output.stderr),
-        mcp_json,
-    )
-}
-
-#[test]
-fn mcp_list_prints_what_mcp_list_flag_prints() {
-    let sandbox = McpSandbox::new();
-
-    for (verb, flag) in [
-        (&["mcp", "list"][..], &["--mcp-list"][..]),
-        (
-            &["mcp", "list", "--scope", "user"][..],
-            &["--mcp-list", "--scope", "user"][..],
-        ),
-    ] {
-        let by_verb = observe(&sandbox, verb);
-        let by_flag = observe(&sandbox, flag);
-        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
-        assert_eq!(by_verb.0, Some(0), "{by_verb:?}");
-        assert!(by_verb.1.contains(STDIO_SERVER), "{by_verb:?}");
-        assert!(by_verb.1.contains(HTTP_SERVER), "{by_verb:?}");
-    }
-}
-
-#[test]
-fn mcp_get_prints_what_mcp_get_flag_prints() {
-    let sandbox = McpSandbox::new();
-
-    for name in [STDIO_SERVER, HTTP_SERVER, "missing"] {
-        let by_verb = observe(&sandbox, &["mcp", "get", name]);
-        let by_flag = observe(&sandbox, &["--mcp-get", name]);
-        assert_eq!(by_verb, by_flag, "{name}");
-    }
-    let found = observe(&sandbox, &["mcp", "get", HTTP_SERVER]);
-    assert_eq!(found.0, Some(0), "{found:?}");
-    assert!(found.1.contains("https://docs.example/mcp"), "{found:?}");
-}
-
-#[test]
-fn mcp_auth_of_a_stdio_server_fails_as_auth_mcp_does() {
-    let sandbox = McpSandbox::new();
-
-    let by_verb = observe(&sandbox, &["mcp", "auth", STDIO_SERVER]);
-    let by_flag = observe(&sandbox, &["--auth-mcp", STDIO_SERVER]);
-
-    assert_eq!(by_verb, by_flag);
-    assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
-    assert!(
-        by_verb
-            .2
-            .contains("is a stdio server; OAuth is only supported for http/sse servers"),
-        "{by_verb:?}"
-    );
-}
-
 #[test]
 fn mcp_add_of_a_stdio_server_with_a_url_fails_as_the_flags_do() {
     let by_verb = observe(
@@ -389,6 +459,61 @@ fn mcp_add_of_a_stdio_server_with_a_url_fails_as_the_flags_do() {
     assert_eq!(by_verb, by_flag);
     assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
     assert!(by_verb.2.contains("does not accept --url"), "{by_verb:?}");
+}
+
+#[test]
+fn mcp_add_remote_option_mismatches_fail_as_the_flags_do() {
+    for (verb, flag) in [
+        (
+            &["mcp", "add", "x", "--header", "A: b", "--", "npx", "srv"][..],
+            &["--mcp-add", "x", "--header", "A: b", "--", "npx", "srv"][..],
+        ),
+        (
+            &[
+                "mcp",
+                "add",
+                "x",
+                "--transport",
+                "http",
+                "--url",
+                "https://h",
+                "--env",
+                "K=V",
+            ][..],
+            &[
+                "--mcp-add",
+                "x",
+                "--transport",
+                "http",
+                "--url",
+                "https://h",
+                "--env",
+                "K=V",
+            ][..],
+        ),
+    ] {
+        let by_verb = observe(&McpSandbox::new(), verb);
+        let by_flag = observe(&McpSandbox::new(), flag);
+        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+        assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
+        assert_eq!(by_verb.3, seeded_mcp_json(), "{by_verb:?}");
+    }
+}
+
+/// `--transport stdio` with no command after `--` fails as the flag form
+/// does, and the error shows the verb form of the stdio example.
+#[test]
+fn mcp_add_of_a_stdio_server_without_a_command_shows_the_verb_form_hint() {
+    let (code, _, stderr, _) = observe_same_by_verb_and_flag(
+        &["mcp", "add", "n", "--transport", "stdio"],
+        &["--mcp-add", "n", "--transport", "stdio"],
+    );
+
+    assert_ne!(code, Some(0), "{stderr}");
+    assert!(
+        stderr.contains("coyote mcp add NAME -- npx some-server --flag"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -452,6 +577,67 @@ fn a_quoted_mcp_prompt_reaches_the_model_and_an_unquoted_one_is_a_usage_error() 
             .contains("tip: to send a prompt that starts with \"mcp\", quote it"),
         "{}",
         describe(&unquoted)
+    );
+}
+
+#[test]
+fn mcp_verbs_with_the_wrong_arity_are_usage_errors() {
+    let sandbox = McpSandbox::new();
+
+    for args in [
+        &["mcp", "get"][..],
+        &["mcp", "remove"][..],
+        &["mcp", "auth"][..],
+        &["mcp", "list", "extra"][..],
+    ] {
+        let output = sandbox.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(sandbox.mcp_json()).unwrap(),
+        seeded_mcp_json()
+    );
+
+    let help = sandbox.run(&["mcp", "--help"]);
+    assert_eq!(help.status.code(), Some(0), "{}", describe(&help));
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for verb in ["add", "remove", "list", "get", "auth"] {
+        assert!(stdout.contains(verb), "{verb}: {stdout}");
+    }
+}
+
+#[test]
+fn mcp_verbs_reject_json_as_a_usage_error() {
+    let sandbox = McpSandbox::new();
+
+    for args in [
+        &["mcp", "list", "--json"][..],
+        &["mcp", "get", HTTP_SERVER, "--json"][..],
+        &["mcp", "auth", HTTP_SERVER, "--json"][..],
+        &["mcp", "remove", HTTP_SERVER, "--json"][..],
+        &["mcp", "add", "n", "--json", "--", "npx", "srv"][..],
+    ] {
+        let output = sandbox.run(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unexpected argument '--json'"),
+            "{args:?}\n{}",
+            describe(&output)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(sandbox.mcp_json()).unwrap(),
+        seeded_mcp_json()
     );
 }
 
