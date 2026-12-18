@@ -3,7 +3,7 @@ source: src/tui/popups/kit/frame.rs
 expression: "text(&draw(&mut hub, width, height, true))"
 ---
 "                                                                                                                        "
-" ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │   Client   Auth    State                                     │ gemini                                needs sign-in │ "
 " │   openai   API key ✓ key set                                 │ Gemini · OAuth · ~/.config/coyote/config.yaml       │ "
 " │   claude   OAuth   ✓ signed in                               │                                                     │ "

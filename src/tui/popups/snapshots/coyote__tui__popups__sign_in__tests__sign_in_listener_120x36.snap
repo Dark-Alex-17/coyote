@@ -12,7 +12,7 @@ Loading...
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                  ┌ Sign in to 'gemini' ─────────────────────────────────────── /authenticate gemini ┐                  
+                  ┌ Sign in to 'gemini' ─────────────────────────────────────── .authenticate gemini ┐                  
                   │                                                                                  │                  
                   │ Your browser should have opened the sign-in page. If it didn't, open this link:  │                  
                   │ https://accounts.example.com/o/oauth2/auth?client_id=coyote&state=9f2c4e1a7b3d5… │                  

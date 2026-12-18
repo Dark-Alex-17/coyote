@@ -66,7 +66,7 @@ pub(crate) fn hub_frame(upper: Rect, buf: &mut Buffer, frame: &HubFrame, theme: 
         return Rect::default();
     }
     let title = format!(" {} ", frame.title);
-    let command = format!(" {} ", live_prefix().render_hints(frame.command));
+    let command = format!(" {} ", live_prefix().spell(frame.command));
     let fits_command = title.width() + command.width() + HINT_CHROME <= usize::from(area.width);
     let mut block = Block::bordered()
         .title(Span::styled(title, theme.heading))

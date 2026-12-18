@@ -192,7 +192,7 @@ mod vault_popup {
     const TAB: &[u8] = b"\t";
     const CTRL_S: &[u8] = b"\x13";
     const ENTER: &[u8] = b"\r";
-    const HEADER: &str = "/vault·Alt+Ov";
+    const HEADER: &str = ".vault·Alt+Ov";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
 
     fn boot(scenario: &str, mcp_json: Option<&str>) -> (Pty, TempDirGuard) {
@@ -5073,8 +5073,8 @@ mod rags_popup {
             "the footer does not count 2 RAGs:\n{open}"
         );
         assert!(
-            open.contains("/rag\u{b7}Alt+Og"),
-            "the title does not name `/rag · Alt+O g`:\n{open}" // debris-exempt: the dot is the title's separator
+            open.contains(".rag\u{b7}Alt+Og"),
+            "the title does not name `.rag · Alt+O g`:\n{open}" // debris-exempt: the dot is the title's separator
         );
         let before = pty.raw().len();
         key(&mut pty, b"\r");

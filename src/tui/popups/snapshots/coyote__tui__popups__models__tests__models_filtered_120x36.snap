@@ -3,7 +3,7 @@ source: src/tui/popups/models.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Models ────────────────────────────────────────────────────────────────────────────────────────── /model · Alt+O o ┐ 
+ ┌ Models ────────────────────────────────────────────────────────────────────────────────────────── .model · Alt+O o ┐ 
  │ / flash▏                                                                                                    4 of 7 │ 
  │     Model                                                 Context  Output  $/M in $/M out Can    Reasoning         │ 
  │ ▸   gemini:gemini-2.5-flash                                    1M     65k    0.30    2.50 👁 ⚒ 🧠  low medium high   │ 

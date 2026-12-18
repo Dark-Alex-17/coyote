@@ -3,7 +3,7 @@ source: src/tui/popups/models.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                 
- ┌ Models ────────────────────────────────────────────────── /model · Alt+O o ┐ 
+ ┌ Models ────────────────────────────────────────────────── .model · Alt+O o ┐ 
  │     Model                                          Context  Output Can     │ 
  │ ── openai ──────────────────────────────────────────────────────────────── │ 
  │ ▸ ● openai:gpt-4.1                                      1M     32k 👁 ⚒     │ 

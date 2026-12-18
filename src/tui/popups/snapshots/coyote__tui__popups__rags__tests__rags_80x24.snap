@@ -3,7 +3,7 @@ source: src/tui/popups/rags.rs
 expression: screen
 ---
 "                                                                                "
-" ┌ RAGs ────────────────────────────────────────────────────── /rag · Alt+O g ┐ "
+" ┌ RAGs ────────────────────────────────────────────────────── .rag · Alt+O g ┐ "
 " │     RAG             Docs Embedding model                                   │ "
 " │     + Start a temp…      .rag                                              │ "
 " │ ▸ ● project-docs      12 openai:text-embedding-3-small                     │ "

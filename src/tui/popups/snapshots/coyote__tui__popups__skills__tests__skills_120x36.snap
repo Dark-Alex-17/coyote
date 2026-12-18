@@ -3,7 +3,7 @@ source: src/tui/popups/skills.rs
 expression: wide
 ---
 "                                                                                                                        "
-" ┌ Skills ────────────────────────────────────────────────────────────────────────────────────────── /skill · Alt+O k ┐ "
+" ┌ Skills ────────────────────────────────────────────────────────────────────────────────────────── .skill · Alt+O k ┐ "
 " │     Skill            From      Description                       │ rust-testing                           ● loaded │ "
 " │ ── Loaded ────────────────────────────────────────────────────── │ .coyote/skills/rust-testing/SKILL.md            │ "
 " │ ▸ ● rust-testing     workspace Write and run Rust tests the pr…  │ (workspace)                                     │ "

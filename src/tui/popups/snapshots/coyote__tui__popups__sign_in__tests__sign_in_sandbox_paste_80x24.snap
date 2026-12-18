@@ -4,7 +4,7 @@ expression: "rows.join(\"\\n\")"
 ---
 Loading...                                                                      
                                                                                 
-  ┌ Sign in to 'gemini' ─────────────────────────────── /authenticate gemini ┐  
+  ┌ Sign in to 'gemini' ─────────────────────────────── .authenticate gemini ┐  
   │                                                                          │  
   │ Sign-in link:                                                            │  
   │ https://accounts.example.com/o/oauth2/auth?client_id=coyote&state=9f2c4… │  

@@ -3,7 +3,7 @@ source: src/tui/popups/clients.rs
 expression: narrow
 ---
 "                                                                                "
-" ┌ Clients ──────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │ / zzz                                                               0 of 4 │ "
 " │   Client     Provider          Auth    State                       Models  │ "
 " │   No matches                                                               │ "

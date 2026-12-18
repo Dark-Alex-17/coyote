@@ -12,7 +12,7 @@ Loading...
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                  ┌ Sign in to 'github' ─────────────────────────────────────────── /mcp auth github ┐                  
+                  ┌ Sign in to 'github' ─────────────────────────────────────────── .mcp auth github ┐                  
                   │                                                                                  │                  
                   │ Your browser should have opened the sign-in page. If it didn't, open this link:  │                  
                   │ https://auth.example.com/authorize?client_id=coyote&state=9f2c4e1a7b3d5f60       │                  

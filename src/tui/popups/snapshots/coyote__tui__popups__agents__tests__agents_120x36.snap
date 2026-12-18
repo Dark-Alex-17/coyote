@@ -3,7 +3,7 @@ source: src/tui/popups/agents.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Agents ────────────────────────────────────────────────────────────────────────────────────────── /agent · Alt+O a ┐ 
+ ┌ Agents ────────────────────────────────────────────────────────────────────────────────────────── .agent · Alt+O a ┐ 
  │   Agent       Description                              Sessions  │ writer                                          │ 
  │   coder       Implements a change end to end                  4  │ ~/.config/coyote/agents/writer/config.yaml      │ 
  │   researcher  Looks things up and cites sources               1  │                                                 │ 

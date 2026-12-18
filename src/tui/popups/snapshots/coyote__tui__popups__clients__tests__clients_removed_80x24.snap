@@ -3,7 +3,7 @@ source: src/tui/popups/clients.rs
 expression: folded
 ---
 "                                                                                "
-" ┌ Clients ──────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │ groq                                                                     - │ "
 " │ OpenAI-compatible · none · ~/.config/coyote/config.yaml                    │ "
 " │                                                                            │ "

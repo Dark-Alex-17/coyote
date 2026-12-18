@@ -3,7 +3,7 @@ source: src/tui/popups/tools.rs
 expression: "text(&draw(&state, width, height))"
 ---
 "                                                                                "
-" ┌ Tools · role 'parser-fix' ──────────────────────────────── /tool · Alt+O t ┐ "
+" ┌ Tools · role 'parser-fix' ──────────────────────────────── .tool · Alt+O t ┐ "
 " │ fs_read                                                                 on │ "
 " │ Built-in · Read a file from disk                                           │ "
 " │                                                                            │ "

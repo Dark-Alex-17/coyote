@@ -3,7 +3,7 @@ source: src/tui/popups/skills.rs
 expression: narrow
 ---
 "                                                                                "
-" ┌ Skills ────────────────────────────────────────────────── /skill · Alt+O k ┐ "
+" ┌ Skills ────────────────────────────────────────────────── .skill · Alt+O k ┐ "
 " │     Skill            From      Description                                 │ "
 " │ ── Loaded ──────────────────────────────────────────────────────────────── │ "
 " │ ▸ ● rust-testing     workspace Write and run Rust tests the project's wa…  │ "

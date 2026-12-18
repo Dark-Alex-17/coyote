@@ -3,7 +3,7 @@ source: src/tui/popups/roles.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Roles ──────────────────────────────────────────────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ ┌ Roles ──────────────────────────────────────────────────────────────────────────────────────────── .role · Alt+O r ┐ 
  │     Role            Model                    Prompt              │ reviewer                                        │ 
  │ ── Yours ─────────────────────────────────────────────────────── │ ~/.config/coyote/roles/reviewer.md              │ 
  │ ▸   reviewer        claude:claude-sonnet-4   You review diffs …  │                                                 │ 

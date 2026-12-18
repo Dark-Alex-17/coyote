@@ -3,7 +3,7 @@ source: src/tui/popups/kit/frame.rs
 expression: "text(&draw(&mut hub, 80, 24, true))"
 ---
 "                                                                                "
-" ┌ MCP servers ─────────────────────────────────────────────── /mcp · Alt+O m ┐ "
+" ┌ MCP servers ─────────────────────────────────────────────── .mcp · Alt+O m ┐ "
 " │     Server        Kind  State                                       Tools  │ "
 " │ ── Enabled here ────────────────────────────────────────────────────────── │ "
 " │ ▸ ● filesystem    stdio running                                        14  │ "

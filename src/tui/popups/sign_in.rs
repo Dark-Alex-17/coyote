@@ -3,7 +3,7 @@
 
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::client::oauth::{CaptureMode, SignInEvent};
-use crate::config::RequestContext;
+use crate::config::{RequestContext, live_prefix};
 use crate::tui::cells::elapsed_text;
 use crate::tui::help::MARGIN;
 use crate::tui::hint_spans;
@@ -267,9 +267,9 @@ impl State {
 
     fn command(&self) -> String {
         if self.provider == MCP_PROVIDER {
-            format!("/mcp auth {}", self.client)
+            format!(".mcp auth {}", self.client)
         } else {
-            format!("/authenticate {}", self.client)
+            format!(".authenticate {}", self.client)
         }
     }
 
@@ -410,7 +410,7 @@ impl State {
             height,
         };
         let title = format!(" Sign in to '{}' ", self.client);
-        let command = format!(" {} ", self.command());
+        let command = format!(" {} ", live_prefix().spell(&self.command()));
         let fits_command =
             title.width() + command.width() + usize::from(CHROME) <= usize::from(width);
         let room = usize::from(width).saturating_sub(CHROME.into());
@@ -638,7 +638,7 @@ mod tests {
         let rows = screen(&mut app, 120, 36);
         assert!(
             rows.iter()
-                .any(|row| row.contains(" /authenticate gemini "))
+                .any(|row| row.contains(" .authenticate gemini "))
         );
         assert!(
             rows.iter()
@@ -756,7 +756,7 @@ mod tests {
         assert_eq!(app.overlay_stack.len(), 1);
         assert_screens(&mut app, "sign_in_mcp", LISTENER_HINTS[0]);
         let rows = screen(&mut app, 120, 36);
-        assert!(rows.iter().any(|row| row.contains(" /mcp auth github ")));
+        assert!(rows.iter().any(|row| row.contains(" .mcp auth github ")));
     }
 
     #[test]

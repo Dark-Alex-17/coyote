@@ -3,7 +3,7 @@ source: src/tui/popups/sessions.rs
 expression: folded
 ---
 "                                                                                "
-" ┌ Sessions ────────────────────────────────────────────── /session · Alt+O s ┐ "
+" ┌ Sessions ────────────────────────────────────────────── .session · Alt+O s ┐ "
 " │ release-checklist                                                          │ "
 " │ ~/.config/coyote/sessions/release-checklist.yaml                          ┃│ "
 " │                                                                           ┃│ "

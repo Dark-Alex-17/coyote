@@ -3,7 +3,7 @@ source: src/tui/popups/clients.rs
 expression: wide
 ---
 "                                                                                                                        "
-" ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │   Client     Provider          Auth    State         Models  │ groq                                              - │ "
 " │   openai     OpenAI            API key ✓ key set         12  │ OpenAI-compatible · none · ~/.config/coyote/        │ "
 " │   claude     Claude            OAuth   ✓ signed in        9  │ config.yaml                                         │ "

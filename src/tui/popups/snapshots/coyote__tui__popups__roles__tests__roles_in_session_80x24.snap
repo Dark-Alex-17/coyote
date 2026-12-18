@@ -3,7 +3,7 @@ source: src/tui/popups/roles.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                 
- ┌ Roles ──────────────────────────────────────────────────── /role · Alt+O r ┐ 
+ ┌ Roles ──────────────────────────────────────────────────── .role · Alt+O r ┐ 
  │ reviewer                                                                   │ 
  │ ~/.config/coyote/roles/reviewer.md                                        ┃│ 
  │                                                                           ┃│ 

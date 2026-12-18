@@ -3,7 +3,7 @@ source: src/tui/popups/kit/frame.rs
 expression: "text(&draw(&mut hub, width, height, true))"
 ---
 "                                                                                "
-" ┌ Clients ──────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │   Client   Auth    State                                                   │ "
 " │   openai   API key ✓ key set                                               │ "
 " │   claude   OAuth   ✓ signed in                                             │ "
