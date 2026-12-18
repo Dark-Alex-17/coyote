@@ -301,3 +301,77 @@ fn runs_lines_read_the_coyote_runs_grammar_and_the_documented_spellings() {
     repl.send(".exit\r").unwrap();
     repl.expect(Eof).expect("the REPL exits after .exit");
 }
+
+/// Bad `.runs` lines print a usage or error line, queue and create nothing,
+/// and leave the REPL going; a group verb with the short `--group` acts on
+/// the group as `coyote runs` does.
+#[test]
+fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    write_config(sandbox);
+    let gate = sandbox.config_dir().join("gate");
+    let child = gated_child(sandbox, &gate);
+    let mut repl = spawn_repl(sandbox, &child);
+    wait_for(&mut repl, PROMPT);
+
+    // Cold start: listing with nothing queued prints no error.
+    repl.send(".runs list\r").unwrap();
+    wait_for(&mut repl, r"Started the runs daemon");
+    let listed = wait_for(&mut repl, PROMPT);
+    assert!(!listed.to_lowercase().contains("error"), "{listed}");
+
+    // A value clap rejects gives the verb's usage line and adds no group.
+    repl.send(".runs group add reviews --parallel abc\r")
+        .unwrap();
+    wait_for(
+        &mut repl,
+        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+    );
+    wait_for(&mut repl, PROMPT);
+    assert_eq!(group_parallel(sandbox, "reviews"), None);
+
+    // A missing operand gives the usage line.
+    repl.send(".runs show\r").unwrap();
+    wait_for(&mut repl, r"Usage: \.runs show");
+    wait_for(&mut repl, PROMPT);
+
+    // `--help` on submit gives its usage line.
+    repl.send(".runs submit --help\r").unwrap();
+    wait_for(&mut repl, r"Usage: \.runs submit");
+    wait_for(&mut repl, PROMPT);
+
+    // An unbalanced quote is refused without queueing anything.
+    repl.send(".runs submit \"unterminated\r").unwrap();
+    wait_for(&mut repl, r"error: missing closing quote");
+    wait_for(&mut repl, PROMPT);
+
+    // The short `--group` pauses and resumes the group.
+    repl.send(".runs group add reviews --parallel 1\r").unwrap();
+    wait_for(&mut repl, r"Added group reviews \(parallel 1\)");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs pause --group reviews\r").unwrap();
+    wait_for(&mut repl, r"Paused group reviews");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs groups\r").unwrap();
+    wait_for(&mut repl, r"\nreviews +paused +1 ");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs start --group reviews\r").unwrap();
+    wait_for(&mut repl, r"Resumed group reviews");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs groups\r").unwrap();
+    wait_for(&mut repl, r"\nreviews +running +1 ");
+    wait_for(&mut repl, PROMPT);
+
+    // None of the bad lines queued a run.
+    let none = sandbox
+        .command()
+        .args(["--run-show", "1", "--json"])
+        .output()
+        .unwrap();
+    assert!(!none.status.success(), "a bad .runs line queued run 1");
+
+    fs::write(&gate, "").unwrap();
+    repl.send(".exit\r").unwrap();
+    repl.expect(Eof).expect("the REPL exits after .exit");
+}
