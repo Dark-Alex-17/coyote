@@ -33,11 +33,9 @@ const GROUP_WORDS: &[&str] = &["vault", "mcp", "runs"];
 /// Run flags whose value is optional (`num_args = 0..`).
 const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-start", "--run-pause"];
 
-/// Run flags whose value is required.
 const REQUIRED_VALUE_FLAGS: [&str; 4] =
     ["--run-show", "--run-log", "--run-follow", "--run-enqueue"];
 
-/// The `coyote runs` verbs.
 const RUNS_VERBS: [&str; 16] = [
     "submit", "list", "show", "log", "follow", "wait", "start", "pause", "kill", "rerun", "remove",
     "stash", "enqueue", "clean", "groups", "group",

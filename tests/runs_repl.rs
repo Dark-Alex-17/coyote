@@ -265,7 +265,6 @@ fn runs_lines_read_the_coyote_runs_grammar_and_the_documented_spellings() {
     wait_for(&mut repl, r"a queued run cannot launch a sandbox");
     wait_for(&mut repl, PROMPT);
 
-    // `list` lists the runs by group.
     repl.send(".runs list --group reviews\r").unwrap();
     wait_for(&mut repl, r"reviews +running . parallel 3");
     wait_for(&mut repl, r"\n +3 +stashed +y +reviewer");
