@@ -49,6 +49,7 @@ enum VaultVerb {
     #[command(after_help = "Example:\n  coyote vault list")]
     List,
     /// Print this message or the help of the given subcommand(s)
+    #[command(after_help = "Example:\n  coyote vault help list")]
     Help(HelpVerb),
 }
 

@@ -62,6 +62,7 @@ enum McpVerb {
         name: String,
     },
     /// Print this message or the help of the given subcommand(s)
+    #[command(after_help = "Example:\n  coyote mcp help add")]
     Help(HelpVerb),
 }
 

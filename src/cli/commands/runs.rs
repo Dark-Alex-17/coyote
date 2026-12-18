@@ -41,7 +41,7 @@ pub(in crate::cli) fn refuse_queued_sandbox(cli: &Cli) -> Result<(), clap::Error
 enum RunsVerb {
     /// Queue a coyote invocation as a run instead of executing it
     #[command(
-        after_help = "Example:\n  coyote runs submit --label review -- -a reviewer \"review the diff\"\n\nThe `--` before the invocation may be left out."
+        after_help = "Example:\n  coyote runs submit --label x -- -a reviewer \"p\"\n\nThe `--` before the invocation may be left out."
     )]
     Submit(SubmitArgs),
     /// List the runs by group
@@ -130,6 +130,7 @@ enum RunsVerb {
     /// Create, delete and limit run groups
     Group(GroupCommand),
     /// Print this message or the help of the given subcommand(s)
+    #[command(after_help = "Example:\n  coyote runs help submit")]
     Help(HelpVerb),
 }
 
@@ -351,6 +352,7 @@ enum GroupVerb {
         parallel: usize,
     },
     /// Print this message or the help of the given subcommand(s)
+    #[command(after_help = "Example:\n  coyote runs group help add")]
     Help(HelpVerb),
 }
 

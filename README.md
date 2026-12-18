@@ -251,8 +251,28 @@ Then, you need to set up the Coyote vault by creating a vault password file. Coy
 guide you through the process when you first attempt to access the vault. So, to get started, you can run:
 
 ```sh
-coyote --list-secrets
+coyote vault list
 ```
+
+### Management commands
+Coyote groups its management tasks into three commands. Run `coyote <command> --help` for the verbs and examples of
+each.
+
+* `coyote vault` manages the secrets in the [vault](https://github.com/Dark-Alex-17/coyote/wiki/Vault):
+  ```sh
+  coyote vault add OPENAI_API_KEY
+  ```
+* `coyote mcp` manages the configured [MCP servers](https://github.com/Dark-Alex-17/coyote/wiki/MCP-Servers):
+  ```sh
+  coyote mcp add fs -- npx some-server --flag
+  ```
+* `coyote runs` queues, inspects and controls background [runs](https://github.com/Dark-Alex-17/coyote/wiki/Runs):
+  ```sh
+  coyote runs submit --label review -- -a reviewer "review the diff"
+  ```
+
+The older flags (`--add-secret`, `--mcp-add`, `--run`, ...) still work. A prompt that starts with `vault`, `mcp` or
+`runs` must be quoted, e.g. `coyote "runs are fast?"`.
 
 ### Authentication
 Each client in your configuration needs authentication (with a few exceptions; e.g. ollama). Most clients use an API key

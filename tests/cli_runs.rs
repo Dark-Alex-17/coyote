@@ -348,7 +348,7 @@ fn each_runs_verb_help_has_an_about_line_and_an_example() {
     }
     let submit = text(&coyote(&sandbox, &["runs", "submit", "--help"]).stdout);
     assert!(
-        submit.contains("coyote runs submit --label review -- -a reviewer"),
+        submit.contains("coyote runs submit --label x -- -a reviewer \"p\""),
         "{submit}"
     );
     assert!(submit.contains("may be left out"), "{submit}");
