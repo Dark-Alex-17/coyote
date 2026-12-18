@@ -697,17 +697,62 @@ fn mcp_completes_exactly_its_verbs() {
     );
 }
 
-/// The verbs share the flags' server-name completer, which offers only
-/// http/sse servers, so the stdio server is left out for every verb.
 #[test]
 fn mcp_server_name_verbs_complete_configured_servers() {
     let sandbox = McpSandbox::new();
 
-    for verb in ["get", "remove", "auth"] {
+    for verb in ["get", "remove"] {
         assert_eq!(
             sandbox.complete(&["mcp", verb, ""]),
-            [HTTP_SERVER],
+            [HTTP_SERVER, STDIO_SERVER],
             "{verb}"
+        );
+    }
+    assert_eq!(sandbox.complete(&["mcp", "auth", ""]), [HTTP_SERVER]);
+}
+
+/// Get and remove offer every server in either mcp.json, each once, while
+/// auth keeps to the user file's http/sse servers.
+#[test]
+fn get_and_remove_complete_workspace_servers_too() {
+    let sandbox = McpSandbox::new();
+    fs::write(
+        sandbox.root.join("home").join(".mcp.json"),
+        format!(
+            r#"{{"mcpServers": {{
+  "workspace-only": {{"type": "stdio", "command": "npx"}},
+  "{HTTP_SERVER}": {{"type": "http", "url": "https://docs.example/mcp"}}
+}}}}"#
+        ),
+    )
+    .unwrap();
+    let get_and_remove: [&[&str]; 4] = [
+        &["mcp", "get", ""],
+        &["mcp", "remove", ""],
+        &["--mcp-get", ""],
+        &["--mcp-remove", ""],
+    ];
+
+    for words in get_and_remove {
+        assert_eq!(
+            sandbox.complete(words),
+            [HTTP_SERVER, STDIO_SERVER, "workspace-only"],
+            "{words:?}"
+        );
+        let mut prefixed = words.to_vec();
+        *prefixed.last_mut().unwrap() = "w";
+        assert_eq!(sandbox.complete(&prefixed), ["workspace-only"], "{words:?}");
+    }
+    for words in [&["mcp", "auth", ""][..], &["--auth-mcp", ""]] {
+        assert_eq!(sandbox.complete(words), [HTTP_SERVER], "{words:?}");
+    }
+
+    fs::write(sandbox.mcp_json(), "not json").unwrap();
+    for words in get_and_remove {
+        assert_eq!(
+            sandbox.complete(words),
+            [HTTP_SERVER, "workspace-only"],
+            "{words:?}"
         );
     }
 }

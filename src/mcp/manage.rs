@@ -111,28 +111,59 @@ fn handle_get(name: &str, scope: Option<McpScopeArg>) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq)]
+enum ChangeOutcome {
+    Done,
+    Aborted,
+}
+
 fn handle_remove(name: &str, scope: Option<McpScopeArg>, force: bool) -> Result<()> {
+    if remove_with(name, scope, force, &terminal_prompter())? == ChangeOutcome::Aborted {
+        println!("Aborted.");
+    }
+    Ok(())
+}
+
+fn remove_with(
+    name: &str,
+    scope: Option<McpScopeArg>,
+    force: bool,
+    prompter: &dyn Prompter,
+) -> Result<ChangeOutcome> {
     let (path, mut cfg) = load_for_scope_or_search(name, scope)?;
-    if !force {
-        let ok = confirm_on_the_terminal(
+    if !force
+        && !confirm_with_a_human(
+            prompter,
             format_args!("remove MCP server '{name}'"),
             format!("Remove MCP server '{name}' from {}?", path.display()),
             " or pass --mcp-force (--force with `coyote mcp`).",
-        )?;
-        if !ok {
-            println!("Aborted.");
-            return Ok(());
-        }
+        )?
+    {
+        return Ok(ChangeOutcome::Aborted);
     }
 
     cfg.mcp_servers.shift_remove(name);
     save_config(&path, &cfg)?;
     println!("✓ Removed MCP server '{name}' from {}", path.display());
 
-    Ok(())
+    Ok(ChangeOutcome::Done)
 }
 
 fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
+    if add_with(cli, name, vault, &terminal_prompter())? == ChangeOutcome::Aborted {
+        println!(
+            "Aborted. Use --mcp-force (--force with `coyote mcp`) to overwrite without prompting."
+        );
+    }
+    Ok(())
+}
+
+fn add_with(
+    cli: &Cli,
+    name: &str,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+) -> Result<ChangeOutcome> {
     validate_name(name)?;
     let server = build_server(cli)?;
     server.validate(name)?;
@@ -141,21 +172,19 @@ fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
     let path = write_path_for_scope(scope);
     let mut cfg = load_config_raw(&path)?;
 
-    if cfg.mcp_servers.contains_key(name) && !cli.mcp_force {
-        let ok = confirm_on_the_terminal(
+    if cfg.mcp_servers.contains_key(name)
+        && !cli.mcp_force
+        && !confirm_with_a_human(
+            prompter,
             format_args!("overwrite MCP server '{name}'"),
             format!(
                 "MCP server '{name}' already exists in {}. Overwrite?",
                 path.display()
             ),
             " or pass --mcp-force (--force with `coyote mcp`).",
-        )?;
-        if !ok {
-            println!(
-                "Aborted. Use --mcp-force (--force with `coyote mcp`) to overwrite without prompting."
-            );
-            return Ok(());
-        }
+        )?
+    {
+        return Ok(ChangeOutcome::Aborted);
     }
 
     provision_secrets(cli, name, vault)?;
@@ -164,24 +193,28 @@ fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
     save_config(&path, &cfg)?;
     println!("✓ Added MCP server '{name}' to {}", path.display());
 
-    Ok(())
+    Ok(ChangeOutcome::Done)
 }
 
-/// A yes/no question on the terminal, defaulting to no. A run with
-/// nowhere to ask is refused in the shared shape rather than left on a
-/// widget nothing can answer; `remedy` names the flag that skips it.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "the --mcp flow; the process never reaches a UI"
-)]
-fn confirm_on_the_terminal(
+/// A yes/no question defaulting to no. A run with nowhere to ask is
+/// refused in the shared shape rather than left on a widget nothing can
+/// answer; `remedy` names the flag that skips it.
+fn confirm_with_a_human(
+    prompter: &dyn Prompter,
     action: fmt::Arguments<'_>,
     question: String,
     remedy: &str,
 ) -> Result<bool> {
-    let prompter = InquirePrompter::new(Arc::default());
-    require_human(&prompter, action, remedy)?;
-    crate::prompt::confirm(&prompter, question, false)
+    require_human(prompter, action, remedy)?;
+    crate::prompt::confirm(prompter, question, false)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the --mcp flow; the process never reaches a UI"
+)]
+fn terminal_prompter() -> InquirePrompter {
+    InquirePrompter::new(Arc::default())
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -506,7 +539,7 @@ fn save_config(path: &Path, config: &McpServersConfig) -> Result<()> {
 mod tests {
     use super::*;
     use crate::config::conflict::prompt_script;
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use clap::Parser;
     use serial_test::serial;
@@ -611,6 +644,49 @@ mod tests {
             "Refusing to overwrite MCP server 'github' non-interactively. \
              Re-run in a terminal or pass --mcp-force (--force with `coyote mcp`)."
         );
+        assert_eq!(mcp_json(&dir), before);
+    }
+
+    #[test]
+    #[serial]
+    fn declining_to_remove_an_mcp_server_keeps_it() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let dir = config_dir_with_server("remove-declined", "github");
+        let before = mcp_json(&dir);
+        let declining = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let outcome = remove_with("github", Some(McpScopeArg::User), false, &declining).unwrap();
+
+        assert_eq!(outcome, ChangeOutcome::Aborted);
+        assert_eq!(declining.requests().len(), 1);
+        assert_eq!(mcp_json(&dir), before);
+        let cfg = load_config_raw(&dir.path.join("mcp.json")).unwrap();
+        assert!(cfg.mcp_servers.contains_key("github"));
+    }
+
+    #[test]
+    #[serial]
+    fn declining_to_overwrite_an_mcp_server_leaves_the_file_alone() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let dir = config_dir_with_server("overwrite-declined", "github");
+        let before = mcp_json(&dir);
+        let cli = Cli::try_parse_from([
+            "coyote",
+            "--mcp-add",
+            "github",
+            "--url",
+            "https://example.test/other",
+        ])
+        .unwrap();
+        let vault = Vault::init_bare().unwrap();
+        let declining = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let outcome = add_with(&cli, "github", &vault, &declining).unwrap();
+
+        assert_eq!(outcome, ChangeOutcome::Aborted);
+        assert_eq!(declining.requests().len(), 1);
         assert_eq!(mcp_json(&dir), before);
     }
 }
