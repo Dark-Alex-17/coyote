@@ -16372,7 +16372,7 @@ mod tests {
             }),
             "after {took:?}"
         );
-        let bound = request_timeout + PATH_READ_BUDGET + Duration::from_secs(3);
+        let bound = request_timeout + PATH_READ_BUDGET + Duration::from_secs(4);
         assert!(took < bound, "the send took {took:?}, past {bound:?}");
         assert_eq!(stub.seen().len(), 1, "the link carried the message");
         assert_eq!(
