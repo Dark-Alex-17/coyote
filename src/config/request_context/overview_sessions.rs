@@ -2,7 +2,7 @@
 
 use super::RequestContext;
 use crate::config::agent::list_agents;
-use crate::config::session::{SessionScope, list_session_names, session_scope_dirs};
+use crate::config::session::{SessionScope, saved_session_files};
 use std::fs;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,27 +35,17 @@ impl RequestContext {
         let owners = std::iter::once(None).chain(agents.iter().map(|agent| Some(agent.as_str())));
         let mut entries = Vec::new();
         for agent in owners {
-            let (workspace, global) = session_scope_dirs(agent);
-            for (dir, scope) in [
-                (workspace, SessionScope::Workspace),
-                (global, SessionScope::Global),
-            ] {
-                for name in list_session_names(&dir) {
-                    let path = dir.join(format!("{name}.yaml"));
-                    let modified = fs::metadata(&path)
-                        .and_then(|metadata| metadata.modified())
-                        .unwrap_or(UNIX_EPOCH);
-                    let is_attached = attached.is_some()
-                        && fs::canonicalize(&path).ok().as_ref() == attached.as_ref();
-                    entries.push(SessionEntry {
-                        name,
-                        scope,
-                        agent: agent.map(str::to_string),
-                        modified,
-                        path,
-                        attached: is_attached,
-                    });
-                }
+            for file in saved_session_files(agent) {
+                let is_attached = attached.is_some()
+                    && fs::canonicalize(&file.path).ok().as_ref() == attached.as_ref();
+                entries.push(SessionEntry {
+                    name: file.name,
+                    scope: file.scope,
+                    agent: agent.map(str::to_string),
+                    modified: file.modified.unwrap_or(UNIX_EPOCH),
+                    path: file.path,
+                    attached: is_attached,
+                });
             }
         }
         entries
@@ -65,7 +55,7 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, Session, WorkingMode, paths};
+    use crate::config::{AppState, Session, WorkingMode, paths, session_scope_dirs};
     use crate::testing::TestConfigDirGuard;
     use serial_test::serial;
     use std::path::Path;

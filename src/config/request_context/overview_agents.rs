@@ -3,12 +3,13 @@
 use super::RequestContext;
 use crate::config::agent::{AgentConfig, AgentVariable, list_agents_with_descriptions};
 use crate::config::paths;
-use crate::config::session::{SessionScope, labeled_session_names, session_scope_dirs};
+use crate::config::session::{SavedSessionFile, saved_session_files};
 use crate::utils::home_relative;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
 use std::cmp::Reverse;
-use std::fs::{metadata, read_to_string};
+use std::collections::HashSet;
+use std::fs::read_to_string;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -85,7 +86,7 @@ impl RequestContext {
                     (config_path, definition)
                 };
                 AgentRow {
-                    sessions: saved_sessions(&name),
+                    sessions: saved_sessions(self.agent_session_files(&name)),
                     path: home_relative(&path),
                     name,
                     description,
@@ -93,6 +94,16 @@ impl RequestContext {
                     definition,
                 }
             })
+            .collect()
+    }
+
+    /// The agent's saved session files in both scopes, a workspace one
+    /// shadowing a global one of the same name, as `.agent` finds them.
+    pub(crate) fn agent_session_files(&self, agent: &str) -> Vec<SavedSessionFile> {
+        let mut seen = HashSet::new();
+        saved_session_files(Some(agent))
+            .into_iter()
+            .filter(|file| seen.insert(file.name.clone()))
             .collect()
     }
 }
@@ -113,26 +124,19 @@ fn variables(variables: Vec<AgentVariable>) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// The agent's saved sessions in both scopes, a workspace one shadowing a
-/// global one of the same name, newest first.
-fn saved_sessions(agent: &str) -> Vec<SavedSession> {
-    let (workspace, global) = session_scope_dirs(Some(agent));
-    let mut sessions: Vec<SavedSession> = labeled_session_names(&workspace, &global)
+/// The sessions in `files`, newest first.
+fn saved_sessions(files: Vec<SavedSessionFile>) -> Vec<SavedSession> {
+    let mut sessions: Vec<SavedSession> = files
         .into_iter()
-        .map(|(name, scope)| {
-            let dir = match scope {
-                SessionScope::Workspace => &workspace,
-                SessionScope::Global => &global,
-            };
-            let file = dir.join(format!("{name}.yaml"));
-            let messages = read_to_string(&file)
+        .map(|file| {
+            let messages = read_to_string(&file.path)
                 .ok()
                 .and_then(|contents| serde_yaml::from_str::<SessionMessages>(&contents).ok())
                 .map_or(0, |session| session.messages.len());
             SavedSession {
-                modified: metadata(&file).and_then(|meta| meta.modified()).ok(),
+                modified: file.modified,
                 messages,
-                name,
+                name: file.name,
             }
         })
         .collect();
