@@ -200,13 +200,13 @@ fn runs_list_json_prints_what_list_runs_json_prints() {
     let sandbox = daemon.sandbox();
     stashed_run(sandbox);
 
-    let by_verb = coyote(sandbox, &["runs", "list", "--json"]);
-    let by_flag = coyote(sandbox, &["--list-runs", "--json"]);
-
-    assert_eq!(by_verb.status.code(), Some(0), "{}", describe(&by_verb));
-    assert_eq!(by_verb.status.code(), by_flag.status.code());
-    assert_eq!(text(&by_verb.stdout), text(&by_flag.stdout));
-    assert_eq!(text(&by_verb.stderr), text(&by_flag.stderr));
+    let listed = coyote(sandbox, &["runs", "list", "--json"]);
+    assert!(listed.status.success(), "{}", describe(&listed));
+    assert_same_as_flag(
+        sandbox,
+        &["runs", "list", "--json"],
+        &["--list-runs", "--json"],
+    );
 }
 
 #[test]
@@ -647,4 +647,208 @@ fn malformed_ids_and_missing_operands_are_usage_errors() {
         let output = coyote(&sandbox, args);
         assert_usage_error(&sandbox, &output);
     }
+}
+
+/// Record keys that differ between two identical submits: the id and log
+/// path always, timestamps whenever a second boundary falls between them.
+fn noisy_keys(a: &Value, b: &Value) -> Vec<String> {
+    let mut noise: Vec<String> = a
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, value)| b.get(key.as_str()) != Some(value))
+        .map(|(key, _)| key.clone())
+        .collect();
+    noise.extend(["id", "log_path", "created_at"].map(String::from));
+    noise
+}
+
+/// `by_verb` and `by_flag` agree on every key that is not per-submit noise.
+fn assert_same_record(noise: &[String], by_verb: &Value, by_flag: &Value, what: &str) {
+    let mut keys: Vec<&String> = by_flag.as_object().unwrap().keys().collect();
+    keys.extend(by_verb.as_object().unwrap().keys());
+    for key in keys {
+        if noise.contains(key) {
+            continue;
+        }
+        assert_eq!(
+            by_verb.get(key.as_str()),
+            by_flag.get(key.as_str()),
+            "{key} differs for {what}\nverb: {by_verb}\nflag: {by_flag}"
+        );
+    }
+}
+
+#[test]
+fn every_submit_option_and_its_run_alias_store_what_the_flag_stores() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    let after = stashed_run(sandbox).to_string();
+    let cwd = sandbox.cache_dir().to_string_lossy().into_owned();
+
+    let options: [(&str, &str); 4] = [
+        ("after", after.as_str()),
+        ("delay", "1h"),
+        ("env", "K=V"),
+        ("cwd", cwd.as_str()),
+    ];
+    for (name, value) in options {
+        let short = format!("--{name}");
+        let alias = format!("--run-{name}");
+        let flag = |sandbox: &RunsSandbox| {
+            submitted(
+                sandbox,
+                &["--run", &alias, value, "--run-stashed", "--json", "go"],
+            )
+        };
+        let first = flag(sandbox);
+        let noise = noisy_keys(&first, &flag(sandbox));
+        for spelling in [&short, &alias] {
+            let by_verb = submitted(
+                sandbox,
+                &[
+                    "runs",
+                    "submit",
+                    spelling,
+                    value,
+                    "--stashed",
+                    "--json",
+                    "go",
+                ],
+            );
+            assert_same_record(&noise, &by_verb, &first, spelling);
+            assert_eq!(by_verb["argv"], serde_json::json!(["go"]), "{spelling}");
+        }
+    }
+}
+
+#[test]
+fn runs_submit_immediate_and_its_alias_exit_like_the_flag() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+
+    let by_flag = coyote(sandbox, &["--run", "--run-immediate", "--json", "go"]);
+    for spelling in ["--immediate", "--run-immediate"] {
+        let by_verb = coyote(sandbox, &["runs", "submit", spelling, "--json", "go"]);
+        assert_eq!(
+            by_verb.status.code(),
+            by_flag.status.code(),
+            "{spelling}\nverb: {}\nflag: {}",
+            describe(&by_verb),
+            describe(&by_flag)
+        );
+    }
+}
+
+#[test]
+fn options_inside_a_started_invocation_are_read_as_the_flag_form_reads_them() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+
+    let invocations: [&[&str]; 3] = [
+        &["-a", "reviewer", "--", "p"],
+        &["-a", "reviewer", "--env", "K=V", "p"],
+        &["-a", "reviewer", "--label", "x", "p"],
+    ];
+    for invocation in invocations {
+        let mut flag = vec!["--run", "--run-stashed", "--json"];
+        flag.extend_from_slice(invocation);
+        let mut verb = vec!["runs", "submit", "--stashed", "--json"];
+        verb.extend_from_slice(invocation);
+
+        let by_flag = coyote(sandbox, &flag);
+        let by_verb = coyote(sandbox, &verb);
+
+        assert_eq!(
+            by_verb.status.code(),
+            by_flag.status.code(),
+            "{invocation:?}\nverb: {}\nflag: {}",
+            describe(&by_verb),
+            describe(&by_flag)
+        );
+        if by_flag.status.success() {
+            let by_flag: Value = serde_json::from_slice(&by_flag.stdout).unwrap();
+            let by_verb: Value = serde_json::from_slice(&by_verb.stdout).unwrap();
+            for key in ["argv", "label", "prompt", "env", "cwd"] {
+                assert_eq!(
+                    by_verb.get(key),
+                    by_flag.get(key),
+                    "{key} for {invocation:?}"
+                );
+            }
+        } else {
+            assert!(by_verb.stdout.is_empty(), "{}", describe(&by_verb));
+        }
+    }
+}
+
+#[test]
+fn log_follow_follow_and_run_follow_print_the_same_finished_log() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    let id = submitted(sandbox, &["runs", "submit", "--json", "go"])["id"]
+        .as_u64()
+        .unwrap()
+        .to_string();
+    let waited = coyote(sandbox, &["runs", "wait", &id]);
+    assert!(
+        matches!(waited.status.code(), Some(0 | 1)),
+        "{}",
+        describe(&waited)
+    );
+
+    for verb in [
+        &["runs", "follow", id.as_str()][..],
+        &["runs", "log", &id, "--follow"],
+        &["runs", "log", &id, "-f"],
+        &["runs", "log", &id, "--run-follow"],
+    ] {
+        assert_same_as_flag(sandbox, verb, &["--run-follow", &id]);
+    }
+}
+
+#[test]
+fn targeted_group_actions_and_mixed_id_lists_act_like_their_flags() {
+    let daemon = TestRunsDaemon::start();
+    let sandbox = daemon.sandbox();
+    ok(sandbox, &["runs", "group", "add", "hold"]);
+
+    for (verb, flag) in [("pause", "--run-pause"), ("start", "--run-start")] {
+        for group_spelling in ["--group", "--run-group"] {
+            assert_same_as_flag(
+                sandbox,
+                &["runs", verb, group_spelling, "hold"],
+                &[flag, "--run-group", "hold"],
+            );
+        }
+    }
+
+    // `3,4 5`: commas and spaces mix.
+    let ids: Vec<String> = (0..3).map(|_| stashed_run(sandbox).to_string()).collect();
+    let joined = format!("{},{}", ids[0], ids[1]);
+    let output = ok(sandbox, &["runs", "kill", &joined, &ids[2]]);
+    for id in &ids {
+        assert!(
+            text(&output.stdout).contains(&format!("run {id} ")),
+            "{}",
+            describe(&output)
+        );
+        assert!(
+            show(sandbox, id.parse().unwrap()).is_none(),
+            "run {id} survived"
+        );
+    }
+}
+
+#[test]
+fn an_unquoted_runs_are_fast_is_a_usage_error_with_the_quoting_tip() {
+    let sandbox = RunsSandbox::new("cache");
+
+    let unquoted = coyote(&sandbox, &["runs", "are", "fast"]);
+    assert_usage_error(&sandbox, &unquoted);
+    assert!(
+        text(&unquoted.stderr).contains("quote it"),
+        "{}",
+        describe(&unquoted)
+    );
 }
