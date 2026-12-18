@@ -380,6 +380,7 @@ fn list_groups(json: bool) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{desugared_fields, fields, parse};
     use crate::cli::Cli;
     use crate::sandbox::split_sandbox_args;
     use clap::Parser;
@@ -581,24 +582,8 @@ mod tests {
         Cli::try_parse_from(full_args)
     }
 
-    fn parse(args: &[&str]) -> Cli {
-        try_parse(args).unwrap()
-    }
-
     fn flat_args(args: &[&str]) -> Vec<String> {
         parse(args).command.unwrap().flat_args()
-    }
-
-    /// Everything the desugared `Cli` holds but the flat args it records,
-    /// which a `Cli` parsed from those args lacks.
-    fn desugared_fields(args: &[&str]) -> String {
-        let mut cli = parse(args).desugar_command().unwrap();
-        cli.desugared_args = None;
-        format!("{cli:?}")
-    }
-
-    fn fields(args: &[&str]) -> String {
-        format!("{:?}", parse(args))
     }
 
     fn os(args: &[&str]) -> Vec<OsString> {

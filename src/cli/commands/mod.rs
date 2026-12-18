@@ -106,6 +106,30 @@ pub(crate) fn add_prompt_quoting_tip(err: &mut clap::Error, first_arg: Option<&O
 }
 
 #[cfg(test)]
+mod test_support {
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    pub(super) fn parse(args: &[&str]) -> Cli {
+        let mut full_args = vec!["coyote"];
+        full_args.extend_from_slice(args);
+        Cli::try_parse_from(full_args).unwrap()
+    }
+
+    /// Everything the desugared `Cli` holds but the flat args it records,
+    /// which a `Cli` parsed from those args lacks.
+    pub(super) fn desugared_fields(args: &[&str]) -> String {
+        let mut cli = parse(args).desugar_command().unwrap();
+        cli.desugared_args = None;
+        format!("{cli:?}")
+    }
+
+    pub(super) fn fields(args: &[&str]) -> String {
+        format!("{:?}", parse(args))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::Cli;

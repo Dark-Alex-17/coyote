@@ -175,8 +175,9 @@ fn value_name(value: impl ValueEnum) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{desugared_fields, fields, parse};
     use crate::cli::Cli;
-    use clap::{CommandFactory, Parser};
+    use clap::CommandFactory;
 
     /// Each verb and the flat flags it stands for.
     const VERB_FLAGS: [(&[&str], &[&str]); 17] = [
@@ -300,12 +301,6 @@ mod tests {
         (&["mcp", "auth", "--", "-x"], &["--auth-mcp=-x"]),
     ];
 
-    fn parse(args: &[&str]) -> Cli {
-        let mut full_args = vec!["coyote"];
-        full_args.extend_from_slice(args);
-        Cli::try_parse_from(full_args).unwrap()
-    }
-
     #[test]
     fn each_mcp_verb_translates_to_its_flags() {
         for (verb, flags) in VERB_FLAGS {
@@ -317,26 +312,10 @@ mod tests {
     fn each_mcp_verb_desugars_to_the_same_cli_as_its_flags() {
         for (verb, flags) in VERB_FLAGS {
             let desugared = parse(verb).desugar_command().unwrap();
-            let flat = parse(flags);
-            assert_eq!(desugared.mcp_add, flat.mcp_add, "{verb:?}");
-            assert_eq!(desugared.mcp_remove, flat.mcp_remove, "{verb:?}");
-            assert_eq!(desugared.mcp_list, flat.mcp_list, "{verb:?}");
-            assert_eq!(desugared.mcp_get, flat.mcp_get, "{verb:?}");
-            assert_eq!(desugared.auth_mcp, flat.auth_mcp, "{verb:?}");
-            assert_eq!(desugared.transport, flat.transport, "{verb:?}");
-            assert_eq!(desugared.url, flat.url, "{verb:?}");
-            assert_eq!(desugared.scope, flat.scope, "{verb:?}");
-            assert_eq!(desugared.env, flat.env, "{verb:?}");
-            assert_eq!(desugared.header, flat.header, "{verb:?}");
-            assert_eq!(desugared.cwd, flat.cwd, "{verb:?}");
-            assert_eq!(desugared.client_id, flat.client_id, "{verb:?}");
-            assert_eq!(desugared.client_secret, flat.client_secret, "{verb:?}");
-            assert_eq!(desugared.callback_port, flat.callback_port, "{verb:?}");
-            assert_eq!(desugared.redirect_host, flat.redirect_host, "{verb:?}");
-            assert_eq!(desugared.mcp_force, flat.mcp_force, "{verb:?}");
-            assert_eq!(desugared.mcp_command, flat.mcp_command, "{verb:?}");
+
             assert!(desugared.command.is_none(), "{verb:?}");
             assert_eq!(desugared.desugared_args.unwrap(), flags, "{verb:?}");
+            assert_eq!(desugared_fields(verb), fields(flags), "{verb:?}");
         }
     }
 
