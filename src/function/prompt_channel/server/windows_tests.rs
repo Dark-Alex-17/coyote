@@ -25,6 +25,28 @@ fn read_one_line(path: &str) -> mpsc::Receiver<io::Result<Option<String>>> {
     rx
 }
 
+/// A fresh pipe instance with a client connected to it.
+fn connected_instance() -> (OwnedHandle, File) {
+    let path = format!(
+        r"\\.\pipe\coyote-prompt-test-{}",
+        uuid::Uuid::new_v4().simple()
+    );
+    let descriptor = win::OwnerOnlyDescriptor::new().unwrap();
+    let pipe = win::create_instance(&win::wide(&path), true, &descriptor).unwrap();
+    let client = File::open(&path).unwrap();
+    assert!(matches!(
+        win::connect(&pipe).unwrap(),
+        win::Arrival::Present
+    ));
+    (pipe, client)
+}
+
+fn deliver_on_a_thread(pipe: OwnedHandle, line: String) -> mpsc::Receiver<io::Result<()>> {
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || tx.send(win::deliver(&pipe, line.as_bytes())).unwrap());
+    rx
+}
+
 /// What a stalled Git Bash run leaves behind: the server's queue, the
 /// stdout lines the pump saw, the processes still alive and the tail of
 /// the shell's trace, each line stamped with its time and subshell pid.
@@ -235,6 +257,58 @@ fn clients_that_open_and_leave_at_once_never_find_the_pipe_busy() {
     server.reply("after-probes", &json!(true));
     let line = rx.recv_timeout(WAIT).unwrap().unwrap();
     assert_eq!(line, Some(reply_line("after-probes", &json!(true))));
+}
+
+/// A write must not report a line delivered while the client has read
+/// none of it: a buffered line is discarded without error when the
+/// client closes unread. The write stays pending until the client
+/// closes, then fails. A correct pipe never completes the write early,
+/// so a slow machine can only make the pending check pass.
+#[test]
+fn a_write_completes_only_once_the_client_has_read_it() {
+    let (pipe, client) = connected_instance();
+    let rx = deliver_on_a_thread(pipe, reply_line("x", &json!(true)));
+    assert!(matches!(
+        rx.recv_timeout(Duration::from_millis(200)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    ));
+    drop(client);
+    assert!(rx.recv_timeout(WAIT).unwrap().is_err());
+}
+
+/// The pending write completes once the client has read up to the
+/// newline.
+#[test]
+fn a_write_completes_once_the_client_reads_the_line() {
+    let (pipe, mut client) = connected_instance();
+    let rx = deliver_on_a_thread(pipe, reply_line("x", &json!(true)));
+    let line = read_line_bytewise(&mut client).unwrap();
+    assert_eq!(line, Some(reply_line("x", &json!(true))));
+    rx.recv_timeout(WAIT).unwrap().unwrap();
+}
+
+/// Git Bash's probe open, served: the delivery thread is writing to a
+/// client that closes without reading, and the line it was writing
+/// must still reach the client that opens the pipe next.
+#[test]
+fn a_client_that_closes_without_reading_leaves_the_line_for_the_next() {
+    let server = Server::open().unwrap();
+    let path = server.env_value();
+    server.reply("x", &json!(true));
+    let unread = File::open(&path).unwrap();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let delivery = server.shared.delivery.lock().unwrap();
+        if delivery.accepted >= 1 && delivery.clients.is_empty() {
+            break;
+        }
+        drop(delivery);
+        assert!(Instant::now() < deadline, "the client was never served");
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(unread);
+    let line = read_one_line(&path).recv_timeout(WAIT).unwrap().unwrap();
+    assert_eq!(line, Some(reply_line("x", &json!(true))));
 }
 
 /// The bash helper end to end under Git Bash: the pipe is opened by its
