@@ -3614,7 +3614,7 @@ impl DiscoveredThrottle {
 /// Where a heard announce goes: the peer table, the trust list's sightings, and
 /// `mesh.peer.discovered`, trusted or not, compatible or not, as far as the throttle
 /// lets it through. An announce the peer sent as a path response goes to the peer table's
-/// route facts only.
+/// route facts only, unless it is newer than anything the row's instance said this run.
 struct AnnounceFiler<'a> {
     peers: &'a PeerTable,
     trust: &'a TrustStore,
@@ -3623,15 +3623,17 @@ struct AnnounceFiler<'a> {
 }
 
 impl AnnounceFiler<'_> {
-    /// Files a heard announce by what its stamp says. A fresh one files as `file`, or as
-    /// `file_path_response` for a path response, and its stamp is noted against the row.
-    /// A replay, which a relay may send long after the instance left, files route facts
-    /// only and reads `None`: it is no sighting. A path response for a known row that the
-    /// instance did not make about now, by the learnt clock offset, refreshes the route
-    /// without counting as presence: a relay may answer from a copy this run never heard,
-    /// stored before the instance left. So does an announce of either kind made no later
-    /// than the row's farewell, which a relay may forward after it: it leaves the mark in
-    /// place.
+    /// Files a heard announce by what its stamp says, and notes a fresh stamp against the
+    /// row. A replay, which a relay may send long after the instance left, files route
+    /// facts only and reads `None`: it is no sighting. An announce of either kind made no
+    /// later than the row's farewell, which a relay may forward after it, follows the
+    /// route and leaves the mark in place. Otherwise a plain announce files as `file`, and
+    /// so does a path response for a destination without a row or one emitted after the
+    /// newest announce this run holds for the row. Any other path response for a known
+    /// row is no sighting, since a relay may answer from a copy it stored and a restart
+    /// holds no announce to compare with: it files as `file_path_response` when the
+    /// instance made it about now by the learnt clock offset, and only follows the route
+    /// otherwise.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -3646,18 +3648,20 @@ impl AnnounceFiler<'_> {
             self.follow_replay(announced, app_data, hops);
             return None;
         }
-        let change = if self.peers.emitted_before_left(&destination_hash, &stamp)
-            || (path_response
-                && self.peers.get(&destination_hash).is_some()
-                && !self
-                    .peers
-                    .emission_is_current(&destination_hash, &stamp, now))
-        {
+        let change = if self.peers.emitted_before_left(&destination_hash, &stamp) {
             self.follow_path_response(announced, app_data, hops, now)
-        } else if path_response {
+        } else if !path_response
+            || self.peers.get(&destination_hash).is_none()
+            || self.peers.emitted_after_latest(&destination_hash, &stamp)
+        {
+            self.file(announced, app_data, hops, now)
+        } else if self
+            .peers
+            .emission_is_current(&destination_hash, &stamp, now)
+        {
             self.file_path_response(announced, app_data, hops, now)
         } else {
-            self.file(announced, app_data, hops, now)
+            self.follow_path_response(announced, app_data, hops, now)
         }?;
         self.peers
             .note_stamp(&destination_hash, stamp, !path_response, now);
@@ -3686,8 +3690,6 @@ impl AnnounceFiler<'_> {
         if !followed {
             return self.file(announced, app_data, hops, now);
         }
-        self.peers
-            .note_route_alive(&announced.destination_hash, now);
         debug!(
             "Followed the route to session {} from an announce it may not have made now",
             short(&announced.destination_hash)
@@ -3942,7 +3944,7 @@ async fn receive_announces(
         let still_left = peers
             .get(&destination)
             .is_some_and(|row| row.left_at.is_some());
-        if had_left && filed && !event.is_path_response && !still_left {
+        if had_left && filed && !still_left {
             note_return(&runtime, &destination);
         }
         if filed && let Some(runtime) = runtime.upgrade() {

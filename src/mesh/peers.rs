@@ -326,20 +326,15 @@ pub(crate) struct PeerTable {
     inner: Mutex<BTreeMap<String, PeerRecord>>,
     /// Set by every change since the last write, so a burst of announces costs one write.
     dirty: AtomicBool,
-    /// When each row was last heard by a path response or a request over a live link,
-    /// which do not move `last_seen`. Held in memory only, so the shared file keeps the
-    /// shape older sessions read; after a restart a row's latest presence is its
-    /// `last_seen` until it is heard again.
+    /// When each row was last heard by a current path response that is not a sighting,
+    /// or by a request over a live link, neither of which moves `last_seen`. Held in
+    /// memory only, so the shared file keeps the shape older sessions read; after a
+    /// restart a row's latest presence is its `last_seen` until it is heard again.
     presence: Mutex<BTreeMap<String, SystemTime>>,
     /// Each row's announce times and blobs from this run, held in memory only like
     /// `presence`, so a replay is known and a fetched farewell is ordered on its
     /// sender's clock.
     announce_clocks: Mutex<BTreeMap<String, AnnounceClock>>,
-    /// When each row was last heard by a path response that may be a relay's stored
-    /// copy, which is neither presence nor a sighting: it only keeps the row from aging
-    /// out while the route stays known. Never read for farewell ordering and never lifts
-    /// a `left` mark. Held in memory only.
-    route_alive: Mutex<BTreeMap<String, SystemTime>>,
     /// The node this table marks `served_instances` for, set by `claim_served`; until
     /// then nothing is marked.
     own_instance: Mutex<Option<String>>,
@@ -397,7 +392,6 @@ impl PeerTable {
             dirty: AtomicBool::new(false),
             presence: Mutex::new(BTreeMap::new()),
             announce_clocks: Mutex::new(BTreeMap::new()),
-            route_alive: Mutex::new(BTreeMap::new()),
             own_instance: Mutex::new(None),
             served_previous_run: Mutex::new(BTreeSet::new()),
             removed: Mutex::new(BTreeMap::new()),
@@ -416,32 +410,12 @@ impl PeerTable {
         self.presence.lock().keys().cloned().collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn route_alive_keys(&self) -> Vec<String> {
-        self.route_alive.lock().keys().cloned().collect()
-    }
-
     #[cfg(all(test, unix))]
     pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
         self.announce_clocks
             .lock()
             .get(destination_hash)
             .map(|clock| clock.latest_emitted)
-    }
-
-    /// Holds `route_alive` so a test can see what waits on it. The holder may probe the
-    /// row lock only with `try_lock` (`row_lock_is_held`), since production takes `inner`
-    /// before `route_alive`.
-    #[cfg(test)]
-    pub(crate) fn hold_route_alive(
-        &self,
-    ) -> parking_lot::MutexGuard<'_, BTreeMap<String, SystemTime>> {
-        self.route_alive.lock()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn row_lock_is_held(&self) -> bool {
-        self.inner.try_lock().is_none()
     }
 
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
@@ -499,7 +473,6 @@ impl PeerTable {
             peers.remove(&oldest);
             self.presence.lock().remove(&oldest);
             self.announce_clocks.lock().remove(&oldest);
-            self.route_alive.lock().remove(&oldest);
             self.removed.lock().insert(oldest, now);
         }
         self.dirty.store(true, Ordering::Release);
@@ -546,6 +519,19 @@ impl PeerTable {
             })
     }
 
+    /// Whether `stamp` was emitted after the newest emission held for the row this run.
+    /// A destination with nothing held, as after a restart, never is.
+    pub(crate) fn emitted_after_latest(
+        &self,
+        destination_hash: &str,
+        stamp: &AnnounceStamp,
+    ) -> bool {
+        self.announce_clocks
+            .lock()
+            .get(destination_hash)
+            .is_some_and(|clock| stamp.emitted > clock.latest_emitted)
+    }
+
     /// Whether a fresh path response stamped `stamp` was made by the instance about now:
     /// its emission, moved onto this node's clock by the offset plain announces taught,
     /// is within `CURRENT_EMISSION_MS` of `now` on either side. Only such a response says
@@ -554,7 +540,7 @@ impl PeerTable {
     /// after a restart, nothing can tell the two apart, so none is. An emission is cut to
     /// whole seconds, which only makes it read older, so the bound ahead needs no
     /// allowance for it. A false "not current" costs only presence: the route is still
-    /// followed and the row kept alive.
+    /// followed.
     pub(crate) fn emission_is_current(
         &self,
         destination_hash: &str,
@@ -599,18 +585,6 @@ impl PeerTable {
             .and_then(AnnounceClock::offset)
             .unwrap_or(0);
         emitted_millis(stamp.emitted) <= unix_millis(left_at).saturating_sub(offset)
-    }
-
-    /// Notes that a route to `destination_hash` was heard at `at` from a path response
-    /// that may be a stored copy: the row does not age out for `PEER_TTL` after it.
-    pub(crate) fn note_route_alive(&self, destination_hash: &str, at: SystemTime) {
-        // Nested as `sweep` nests them, so a row swept or evicted meanwhile is never left noted.
-        let peers = self.inner.lock();
-        if peers.contains_key(destination_hash) {
-            self.route_alive
-                .lock()
-                .insert(destination_hash.to_string(), at);
-        }
     }
 
     /// Notes a fresh announce (`plain`) or path response for `destination_hash` received
@@ -753,15 +727,9 @@ impl PeerTable {
 
     pub(crate) fn sweep(&self, now: SystemTime) -> Vec<String> {
         let mut peers = self.inner.lock();
-        let mut route_alive = self.route_alive.lock();
         let expired: Vec<String> = peers
             .values()
-            .filter(|record| {
-                is_expired(record, now)
-                    && route_alive
-                        .get(&record.destination_hash)
-                        .is_none_or(|at| now.duration_since(*at).unwrap_or_default() >= PEER_TTL)
-            })
+            .filter(|record| is_expired(record, now))
             .map(|record| record.destination_hash.clone())
             .collect();
         let mut presence = self.presence.lock();
@@ -771,7 +739,6 @@ impl PeerTable {
             peers.remove(hash);
             presence.remove(hash);
             announce_clocks.remove(hash);
-            route_alive.remove(hash);
             removed.insert(hash.clone(), now);
         }
         removed.retain(|_, at| now.duration_since(*at).unwrap_or_default() < PEER_TTL);
@@ -1484,7 +1451,6 @@ mod tests {
         );
         let before = table.get("aa").unwrap();
         assert!(table.follow_route(sighting("aa", Some("Renamed"))));
-        table.note_route_alive("aa", t0 + Duration::from_secs(120));
         let after = table.get("aa").unwrap();
         assert_eq!(after.left_at, Some(left));
         assert_eq!(after.last_seen, before.last_seen);
@@ -1510,17 +1476,15 @@ mod tests {
         );
     }
 
-    /// A row heard only through path responses that may be stored copies is not aged
-    /// out while they keep coming, and is once they stop; a fetched farewell after such
-    /// a response is still applied, as the response is no presence.
+    /// A row heard since its last sighting only through path responses that may be
+    /// stored copies ages out `PEER_TTL` after that sighting; until then a fetched
+    /// farewell after such a response is still applied, as the response is no presence.
     #[test]
-    fn a_row_kept_alive_by_path_responses_is_not_swept_and_still_takes_a_farewell() {
-        let (table, _tmp) = table("peers-route-alive");
+    fn a_row_followed_by_path_responses_ages_out_by_last_seen_and_still_takes_a_farewell() {
+        let (table, _tmp) = table("peers-route-followed");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let emitted = hear_behind(&table, t0, 1).emitted;
-        let late = t0 + PEER_TTL - Duration::from_secs(60);
-        table.note_route_alive("aa", late);
-        assert!(table.sweep(t0 + PEER_TTL).is_empty(), "kept by the route");
+        assert!(table.follow_route(sighting("aa", Some("Renamed"))));
         assert_eq!(
             table.mark_left(
                 "aa",
@@ -1529,10 +1493,12 @@ mod tests {
             LeftMark::Marked,
             "the stored-copy response is no presence"
         );
-        assert!(table.clear_left("aa"));
-        assert_eq!(table.sweep(late + PEER_TTL), ["aa"]);
-        table.note_route_alive("unknown", t0);
-        assert!(table.get("unknown").is_none());
+        assert!(
+            table
+                .sweep(t0 + PEER_TTL - Duration::from_secs(1))
+                .is_empty()
+        );
+        assert_eq!(table.sweep(t0 + PEER_TTL), ["aa"]);
     }
 
     /// A direct farewell keeps its arrival time once an announce time is held, even from
@@ -1892,7 +1858,7 @@ mod tests {
     }
 
     #[test]
-    fn cap_eviction_drops_the_victims_presence_announce_times_and_route() {
+    fn cap_eviction_drops_the_victims_presence_and_announce_times() {
         let (table, _tmp) = table("peers-cap-runtime");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         for i in 0..PEER_TABLE_MAX_ENTRIES {
@@ -1904,59 +1870,14 @@ mod tests {
         let heard = stamp(t0, 1);
         table.note_presence("0000", t0 + Duration::from_secs(5));
         table.note_stamp("0000", heard, true, t0);
-        table.note_route_alive("0000", t0 + Duration::from_secs(5));
         assert!(table.presence_keys().contains(&"0000".to_string()));
         assert!(table.is_replay("0000", &heard));
-        assert!(table.route_alive_keys().contains(&"0000".to_string()));
 
         table.observe(sighting("newcomer", None), t0 + Duration::from_secs(10_000));
 
         assert!(table.get("0000").is_none(), "the oldest row is evicted");
         assert!(!table.presence_keys().contains(&"0000".to_string()));
         assert!(!table.is_replay("0000", &heard));
-        assert!(!table.route_alive_keys().contains(&"0000".to_string()));
-    }
-
-    #[test]
-    fn route_alive_keeps_only_rows_still_in_the_table_under_churn() {
-        let (table, _tmp) = table("peers-cap-route-alive");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        for i in 0..3 * PEER_TABLE_MAX_ENTRIES {
-            let hash = format!("{i:04}");
-            let at = t0 + Duration::from_secs(i as u64);
-            table.observe(sighting(&hash, None), at);
-            table.note_route_alive(&hash, at);
-        }
-
-        assert_eq!(
-            table.route_alive_keys(),
-            hashes(&table),
-            "route_alive holds exactly the rows of a table capped at {PEER_TABLE_MAX_ENTRIES}"
-        );
-    }
-
-    #[test]
-    fn note_route_alive_waits_on_its_entry_holding_the_row_lock() {
-        let (table, _tmp) = table("peers-route-alive-nested");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        table.observe(sighting("aa", None), t0);
-
-        std::thread::scope(|scope| {
-            let held = table.hold_route_alive();
-            let noting = scope.spawn(|| table.note_route_alive("aa", t0));
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while !table.row_lock_is_held() && std::time::Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert!(
-                table.row_lock_is_held(),
-                "the row lock is held while the entry waits"
-            );
-            drop(held);
-            noting.join().unwrap();
-        });
-
-        assert_eq!(table.route_alive_keys(), ["aa"]);
     }
 
     #[test]
