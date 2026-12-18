@@ -1199,7 +1199,8 @@ clients:
         fs::write(guard.path.join("config.yaml"), CONFIG).unwrap();
         let (mut state, output) = remove_groq_through_the_popup();
         assert!(output.contains(RESTART), "{output}");
-        let output = output.replace(&guard.path.display().to_string(), "~/.config/coyote");
+        let written = guard.path.join("config.yaml").display().to_string();
+        let output = output.replace(&written, CONFIG_PATH);
 
         state.on_result(RunResult {
             output: output.clone(),
