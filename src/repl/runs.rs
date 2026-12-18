@@ -272,38 +272,62 @@ fn parse(args: &str) -> Parsed {
         Verb::Help if rest.is_empty() => Parsed::Help,
         // Intercepted before clap, whose own `runs help` prints clap's help.
         Verb::Help => Parsed::Usage(row),
-        _ => match runs_action(row, &tokens) {
-            Ok(Some(action)) => Parsed::Action(action),
-            Ok(None) => Parsed::Usage(row),
-            Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
-            Err(err) => Parsed::Failed(err),
-        },
+        _ => runs_action(row, &tokens),
     }
 }
 
 /// The runs action `coyote runs <tokens>` asks for. A submit is read from
 /// the flat arguments it stands for alone, never from this process's
 /// arguments or the input piped to it.
-fn runs_action(row: &VerbRow, tokens: &[String]) -> Result<Option<RunsAction>> {
+fn runs_action(row: &'static VerbRow, tokens: &[String]) -> Parsed {
     let submit = |args: &[String]| -> Result<Option<RunsAction>> {
         let request = SubmitRequest::from_args(args)?;
         Ok(Some(RunsAction::Submit(Box::new(request))))
     };
-    // The grammar rejects a bare submit for its missing invocation; the
-    // submit's own error says a prompt is needed.
-    if row.verb == Verb::Submit && tokens.len() == 1 {
-        return submit(&[]);
-    }
     let argv = ["coyote", "runs"]
         .into_iter()
         .map(str::to_string)
         .chain(tokens.iter().cloned());
-    let cli = Cli::try_parse_from(argv)?.desugar_command()?;
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(cli) => cli,
+        // The invocation is the only argument submit requires; the submit's
+        // own error for a missing one says a prompt is needed.
+        Err(err)
+            if row.verb == Verb::Submit && err.kind() == ErrorKind::MissingRequiredArgument =>
+        {
+            return action_or_usage(row, submit(&[]));
+        }
+        Err(_) => return Parsed::Usage(row),
+    };
+    let cli = match cli.desugar_command() {
+        Ok(cli) => cli,
+        Err(err) if err.kind() == ErrorKind::ArgumentConflict => {
+            return Parsed::Failed(anyhow!(clap_message(&err)));
+        }
+        Err(_) => return Parsed::Usage(row),
+    };
     if row.verb != Verb::Submit {
-        return RunsAction::from_cli(&cli);
+        return action_or_usage(row, RunsAction::from_cli(&cli));
     }
     let flat = cli.desugared_args.as_deref().unwrap_or_default();
-    submit(flat.get(1..).unwrap_or_default())
+    action_or_usage(row, submit(flat.get(1..).unwrap_or_default()))
+}
+
+fn action_or_usage(row: &'static VerbRow, action: Result<Option<RunsAction>>) -> Parsed {
+    match action {
+        Ok(Some(action)) => Parsed::Action(action),
+        Ok(None) => Parsed::Usage(row),
+        Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
+        Err(err) => Parsed::Failed(err),
+    }
+}
+
+/// The message line of a clap error, without the usage and help lines that
+/// follow it, which name the `coyote runs` command rather than `.runs`.
+fn clap_message(err: &clap::Error) -> String {
+    let rendered = err.to_string();
+    let first = rendered.lines().next().unwrap_or_default();
+    first.strip_prefix("error: ").unwrap_or(first).to_string()
 }
 
 fn find_row(tokens: &[String]) -> Option<(&'static VerbRow, &[String])> {
@@ -1064,6 +1088,66 @@ mod tests {
         assert_eq!(request.model, None);
         assert_eq!(request.group, "default");
         assert!(matches!(parse("submit"), Parsed::Failed(_)));
+    }
+
+    fn failure_of(args: &str) -> String {
+        match parse(args) {
+            Parsed::Failed(err) => format!("{err:#}"),
+            _ => panic!("`.runs {args}` does not fail"),
+        }
+    }
+
+    #[test]
+    fn a_submit_with_no_prompt_says_it_needs_one() {
+        for args in ["submit", "submit --label x", "submit --run-label x"] {
+            let message = failure_of(args);
+            assert!(
+                message.contains("--run requires a prompt"),
+                "{args}: {message}"
+            );
+        }
+    }
+
+    /// The message line of the refusal `coyote runs submit -- --sandbox p` gives.
+    fn cli_sandbox_refusal() -> String {
+        let argv = ["coyote", "runs", "submit", "--", "--sandbox", "p"];
+        let err = Cli::try_parse_from(argv)
+            .unwrap()
+            .desugar_command()
+            .expect_err("coyote runs refuses a queued sandbox");
+        let rendered = err.to_string();
+        let first = rendered.lines().next().unwrap();
+        first.strip_prefix("error: ").unwrap().to_string()
+    }
+
+    #[test]
+    fn a_queued_sandbox_is_refused_with_the_message_coyote_runs_gives() {
+        let refusal = cli_sandbox_refusal();
+        assert!(
+            refusal.starts_with("a queued run cannot launch a sandbox"),
+            "{refusal}"
+        );
+        for args in [
+            "submit --sandbox p",
+            "submit -- --sandbox p",
+            "submit --sandbox --sandbox-name n p",
+            "submit --sandbox --fresh p",
+        ] {
+            assert_eq!(failure_of(args), refusal, "{args}");
+        }
+        // `coyote runs` rejects these for the missing --sandbox they require
+        // before it gets to the refusal.
+        assert_eq!(usage_of("submit --sandbox-name n p"), Verb::Submit);
+        assert_eq!(usage_of("submit --fresh p"), Verb::Submit);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_queued_sandbox_refusal_prints_as_an_error_line() {
+        assert_eq!(
+            printed(&no_daemon(), false, "submit --sandbox p").await,
+            [err(&format!("error: {}", cli_sandbox_refusal()))]
+        );
     }
 
     #[tokio::test]
