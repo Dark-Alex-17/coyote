@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+                                                                                                                        
+ ┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────── /mcp · Alt+O m ┐ 
+ │     Server        Kind  State                           Tools  │ MCP servers                                       │ 
+ │                    ┌ Add an MCP server ───────────────────────────────────────────── /mcp add ┐                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Server                                                                   │                    │ 
+ │                    │ Name *            ▸ ▏                                                    │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Transport           ‹ stdio ›                                            │                    │ 
+ │                    │                     Left/Right to change. Sets which fields follow.      │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Save to             ‹ user ·  ›                                          │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Command                                                                  │                    │ 
+ │                    │ Command *                                                                │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Arguments           + add                                                │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Working dir         (current directory)                                  │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    │ Environment         + add                                                │                    │ 
+ │                    │ Restart coyote to load the server.                                       │                    │ 
+ │                    │                                                                          │                    │ 
+ │                    └ Tab next  Shift+Tab back  Del remove item  Ctrl+S save  Esc cancel ──────┘ ────────────────── │ 
+ │                                                                │ n        add a server (.mcp add)                  │ 
+ │ 0 configured · 0 running                                       │ E        edit mcp.json (.edit mcp-config)         │ 
+ └ ↑↓ move  / filter  Enter open  c to composer  ? keys  Esc close ───────────────────────────────────────────────────┘ 
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+Ctrl+S save  Esc cancel                                                                                                 
+───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn 
+ Type a prompt or a .command; Enter sends                                                                               
+                                                                                                                        
+                                                                                                                        
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+openai:test-model . no session . agents 0 . jobs 0

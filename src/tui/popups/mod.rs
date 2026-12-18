@@ -506,5 +506,24 @@ fn draw_loading(frame: &mut Frame, area: Rect, theme: &Theme) {
     );
 }
 
+/// A sub-pop-up with nothing to show yet: only a strip in the middle of
+/// `area` is cleared for the loading line, so its opener stays in sight.
+fn draw_loading_strip(frame: &mut Frame, area: Rect, theme: &Theme) {
+    let width = u16::try_from(LOADING.len() + 2)
+        .unwrap_or(u16::MAX)
+        .min(area.width);
+    let strip = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + area.height / 2,
+        width,
+        height: area.height.min(1),
+    };
+    frame.render_widget(Clear, strip);
+    frame.render_widget(
+        Paragraph::new(Line::styled(LOADING, theme.faded).centered()).style(theme.surface_raised),
+        strip,
+    );
+}
+
 #[cfg(test)]
 mod tests;
