@@ -3,7 +3,7 @@ source: src/tui/popups/mcp_add.rs
 expression: "draw(&state, 80, 24)"
 ---
 "                                                                                "
-"  ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-10/25 ┐  "
+"  ┌ Add an MCP server ─────────────────────────────────── .mcp add ─ 1-10/25 ┐  "
 "  │                                                                          │  "
 "  │ Server                                                                   ┃  "
 "  │ Name *            ▸ docs search▏                                         ┃  "

@@ -3,7 +3,7 @@ source: src/tui/popups/mcp.rs
 expression: "text(&draw(&state, width, height))"
 ---
 "                                                                                "
-" ┌ MCP servers ─────────────────────────────────────────────── /mcp · Alt+O m ┐ "
+" ┌ MCP servers ─────────────────────────────────────────────── .mcp · Alt+O m ┐ "
 " │ github                                                     ● needs sign-in │ "
 " │ http · https://mcp.example.com/github                                     ┃│ "
 " │                                                                           ┃│ "

@@ -3,7 +3,7 @@ source: src/tui/popups/sessions.rs
 expression: narrow
 ---
 "                                                                                "
-" ┌ Sessions ────────────────────────────────────────────── /session · Alt+O s ┐ "
+" ┌ Sessions ────────────────────────────────────────────── .session · Alt+O s ┐ "
 " │     Session                                 Scope     Agent       Changed  │ "
 " │ ▸   + Start a temporary session                                  .session  │ "
 " │ ── Today ───────────────────────────────────────────────────────────────── │ "

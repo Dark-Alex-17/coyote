@@ -175,7 +175,10 @@ fn session_rules(
                 "You're in session '{session}'. Roles can't change inside a session."
             )];
             if can_exit {
-                paragraphs.push(format!("x exits the session ({EXIT_SESSION})."));
+                paragraphs.push(format!(
+                    "x exits the session ({}).",
+                    live_prefix().spell(EXIT_SESSION)
+                ));
             }
             Some(Refusal {
                 short: "in a session",
@@ -605,7 +608,10 @@ fn actions(
     if let Some(role) = role {
         actions.push(Action {
             disabled: use_refusal.clone(),
-            ..Action::new("Enter", format!("use (.role {})", role.name))
+            ..Action::new(
+                "Enter",
+                format!("use ({})", line(&format!("role {}", role.name))),
+            )
         });
     }
     if data.can_exit_session {
@@ -683,7 +689,7 @@ fn draw_form(form: &FormState, upper: Rect, buf: &mut Buffer, theme: &Theme) {
     let inner = Block::bordered().inner(area);
     let block = Block::bordered()
         .title(Span::styled(" New role ", theme.heading))
-        .title(Line::styled(" .role <name> ", theme.faded).right_aligned())
+        .title(Line::styled(format!(" {} ", line("role <name>")), theme.faded).right_aligned())
         .title_bottom(hint_line(FORM_HINTS, width, theme));
     let band = Rect {
         x: area.x - 1,
@@ -1150,6 +1156,24 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
     }
 
+    /// Under the slash prefix Enter still runs the role's line as a `.`
+    /// command.
+    #[test]
+    fn enter_runs_the_role_as_a_dot_command_under_the_slash_prefix() {
+        let mut app = app();
+        app.config = Arc::new(AppConfig {
+            command_prefix: CommandPrefix::Slash,
+            ..AppConfig::clone(&app.config)
+        });
+        open(&mut app, data());
+        screen(&mut app, 120, 36);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Command::RunLine(".role reviewer".to_string()))
+        );
+        assert!(app.overlay.is_none());
+    }
+
     /// Every key, in the list, the filter and the opened detail, each
     /// pressed on a fresh pop-up so a key that closes or leaves does not
     /// hide the next.
@@ -1350,6 +1374,48 @@ mod tests {
         live.store(CommandPrefix::Slash);
         let _prefix = live_prefix_override::install(live);
         assert_eq!(delete_command().as_deref(), Some("/delete role"));
+    }
+
+    #[test]
+    #[serial]
+    fn the_popup_shows_every_command_in_the_prefix_in_use() {
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        for (data, wanted) in [
+            (data(), ["use (/role reviewer)", "delete (/delete role)"]),
+            (
+                in_session(),
+                [
+                    "x exits the session (/exit session).",
+                    "exit the session (/exit session)",
+                ],
+            ),
+        ] {
+            let mut app = app();
+            open(&mut app, data);
+            let rows = screen(&mut app, 120, 36);
+            let popup = rows
+                .iter()
+                .filter(|row| [" │", " ┌", " └"].iter().any(|edge| row.starts_with(edge)))
+                .cloned()
+                .collect::<Vec<_>>()
+                .join("\n");
+            for text in wanted {
+                assert!(popup.contains(text), "{text}:\n{popup}");
+            }
+            assert_eq!(
+                super::super::dot_commands(&popup),
+                Vec::<&str>::new(),
+                "{popup}"
+            );
+        }
+
+        let mut app = app();
+        open(&mut app, data());
+        press(&mut app, KeyCode::Char('n'));
+        let form = screen(&mut app, 120, 36).join("\n");
+        assert!(form.contains(" /role <name> "), "{form}");
     }
 
     /// The dialog opens on "Keep it", so Enter at once deletes nothing.

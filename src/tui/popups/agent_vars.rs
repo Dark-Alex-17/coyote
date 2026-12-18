@@ -9,7 +9,7 @@ use super::kit::frame::{HintLadder, hint_line};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
     Agent, AgentVariable, AgentVariables, RequestContext, SessionScope, labeled_session_names,
-    list_agents_with_descriptions, session_scope_dirs, try_load_agent_variables,
+    list_agents_with_descriptions, live_prefix, session_scope_dirs, try_load_agent_variables,
 };
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -239,7 +239,7 @@ impl State {
             Mode::Start(start) => {
                 let boxed = Boxed {
                     title: format!("Start {}: new session", start.agent),
-                    command: format!(".agent {} {MORE}", start.agent),
+                    command: live_prefix().spell(&format!(".agent {} {MORE}", start.agent)),
                     hints: START_HINTS,
                 };
                 draw_form(&start.form, &boxed, area, frame.buffer_mut(), theme);
@@ -247,10 +247,10 @@ impl State {
             Mode::Resume(resume) => {
                 let boxed = Boxed {
                     title: format!("Resume {}: {}", resume.agent, resume.session),
-                    command: resume
-                        .line
-                        .clone()
-                        .unwrap_or_else(|| format!(".agent {}", resume.agent)),
+                    command: resume.line.as_deref().map_or_else(
+                        || live_prefix().spell(&format!(".agent {}", resume.agent)),
+                        |line| live_prefix().spell(line),
+                    ),
                     hints: RESUME_HINTS,
                 };
                 draw_form(&resume.form, &boxed, area, frame.buffer_mut(), theme);
@@ -391,7 +391,10 @@ impl StartForm {
         let banner = if start_line(&self.agent, None, &[]).is_none() {
             unstartable(&self.agent, None)
         } else {
-            "'.agent' can't carry the values marked below.".to_string()
+            format!(
+                "'{}' can't carry the values marked below.",
+                live_prefix().spell(".agent")
+            )
         };
         if let Some(session) = session
             && start_line(&self.agent, Some(session), &[]).is_none()

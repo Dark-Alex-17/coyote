@@ -56,7 +56,8 @@ mod transcript;
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
 use crate::config::{
-    AppConfig, RequestContext, RunNotifications, jobs_enabled, vision_unsupported_message,
+    AppConfig, CommandPrefix, RequestContext, RunNotifications, jobs_enabled,
+    vision_unsupported_message,
 };
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
@@ -505,6 +506,9 @@ pub(crate) enum Command {
     /// A line to run, with the images pasted into it by path; its
     /// `[Image #N]` names the Nth.
     Submit(String, Vec<String>),
+    /// A pop-up's command line in `.` form; it runs as a typed command
+    /// does, never as a prompt, whatever prefix the user set.
+    RunLine(String),
     /// A prompt typed during a turn, with its pasted images as `Submit`
     /// has them; the loop offers it to the running turn's model.
     Queue(String, Vec<String>),
@@ -1480,12 +1484,15 @@ impl App {
                     self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
                     return None;
                 }
+                let job = match job {
+                    PopupJob::Line(line) => PopupJob::Line(CommandPrefix::canonical(&line)),
+                    job => job,
+                };
                 if let PopupJob::Line(line) = &job {
                     // The line leaves no command cell, so the rewind
                     // picker could never stop at it.
                     debug_assert!(
-                        rewind_barrier(line, self.config.command_prefix, &self.macros, true)
-                            .is_none(),
+                        rewind_barrier(line, CommandPrefix::Dot, &self.macros, true).is_none(),
                         "a pop-up ran a line the rewind picker must stop at"
                     );
                 }
@@ -1503,7 +1510,7 @@ impl App {
                     return None;
                 }
                 self.close_popups();
-                Some(Command::Submit(line, Vec::new()))
+                Some(Command::RunLine(CommandPrefix::canonical(&line)))
             }
             PopupOutcome::Open { id, filter } => {
                 self.open_popup(id, filter);

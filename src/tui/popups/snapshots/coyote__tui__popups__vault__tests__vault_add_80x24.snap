@@ -3,7 +3,7 @@ source: src/tui/popups/vault.rs
 expression: "draw(&state, 80, 24)"
 ---
 "                                                                                "
-" ┌ Vault ─────────────────────────────────────────────────── /vault · Alt+O v ┐ "
+" ┌ Vault ─────────────────────────────────────────────────── .vault · Alt+O v ┐ "
 " │   Secret                 Used by                                           │ "
 " │ ▸ AN ┌ Add a secret ──────────────────────────────────── .vault add ┐      │ "
 " │   DO │                                                              │      │ "

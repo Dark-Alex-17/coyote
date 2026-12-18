@@ -3,7 +3,7 @@ source: src/tui/popups/vault.rs
 expression: narrow
 ---
 "                                                                                "
-" ┌ Vault ─────────────────────────────────────────────────── /vault · Alt+O v ┐ "
+" ┌ Vault ─────────────────────────────────────────────────── .vault · Alt+O v ┐ "
 " │ DOCS_TOKEN                                                                 │ "
 " │                                                                           ┃│ "
 " │ ✓ Secret 'DOCS_TOKEN' updated in the vault.                               ┃│ "

@@ -715,7 +715,10 @@ impl State {
 mod tests {
     use super::*;
     use crate::config::test_fixtures::{FixtureServer, add_fixture_server};
-    use crate::config::{AppConfig, AppState, McpRuntime, McpToolDetail, WorkingMode};
+    use crate::config::{
+        AppConfig, AppState, CommandPrefix, LivePrefix, McpRuntime, McpToolDetail, WorkingMode,
+        live_prefix_override,
+    };
     use crate::mcp::{McpServer, McpServersConfig, McpTransportType};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::popups::run::{ANOTHER_RUN, WAIT_FOR_REPLY};
@@ -917,6 +920,29 @@ mod tests {
                 text(&draw(&state, width, height))
             );
         }
+    }
+
+    #[test]
+    #[serial]
+    fn the_popup_shows_every_command_in_the_prefix_in_use() {
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        let mut state = hub();
+        let shown = text(&draw(&state, 120, 36));
+        for wanted in [
+            "disable (/mcp disable 'filesystem')",
+            "add a server (/mcp add)",
+            "edit mcp.json (/edit mcp-config)",
+        ] {
+            assert!(shown.contains(wanted), "{wanted}:\n{shown}");
+        }
+        assert_eq!(popups::dot_commands(&shown), Vec::<&str>::new(), "{shown}");
+
+        select(&mut state, "github", 120);
+        let shown = text(&draw(&state, 120, 36));
+        assert!(shown.contains("sign in (/mcp auth 'github')"), "{shown}");
+        assert_eq!(popups::dot_commands(&shown), Vec::<&str>::new(), "{shown}");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The actions a row offers: each one's key, label, the command line it
 //! runs and why it is disabled, if it is.
 
+use crate::config::live_prefix;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
@@ -41,10 +42,12 @@ impl Action {
     }
 
     fn text(&self) -> String {
+        let prefix = live_prefix();
+        let label = prefix.render_hints(&self.label);
         match (&self.disabled, &self.command) {
-            (Some(reason), _) => format!("{}: {reason}", self.label),
-            (None, Some(command)) => format!("{} ({command})", self.label),
-            (None, None) => self.label.clone(),
+            (Some(reason), _) => format!("{label}: {}", prefix.render_hints(reason)),
+            (None, Some(command)) => format!("{label} ({})", prefix.spell(command)),
+            (None, None) => label.into_owned(),
         }
     }
 }

@@ -11,7 +11,7 @@ Loading...
                                                                                                                         
                                                                                                                         
                                                                                                                         
-                  ┌ Sign in to 'claude' ─────────────────────────────────────── /authenticate claude ┐                  
+                  ┌ Sign in to 'claude' ─────────────────────────────────────── .authenticate claude ┐                  
                   │                                                                                  │                  
                   │ Your browser should have opened the sign-in page. If it didn't, open this link:  │                  
                   │ https://claude.example.com/oauth/authorize?client_id=coyote&state=4b1e8c2d9a7f3… │                  

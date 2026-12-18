@@ -3,7 +3,7 @@ source: src/tui/popups/mcp_add.rs
 expression: wide
 ---
 "                                                                                                                        "
-"                      ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-22/25 ┐                      "
+"                      ┌ Add an MCP server ─────────────────────────────────── .mcp add ─ 1-22/25 ┐                      "
 "                      │                                                                          │                      "
 "                      │ Server                                                                   ┃                      "
 "                      │ Name *            ▸ docs search▏                                         ┃                      "

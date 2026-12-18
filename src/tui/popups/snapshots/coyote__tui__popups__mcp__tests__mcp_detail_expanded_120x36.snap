@@ -3,7 +3,7 @@ source: src/tui/popups/mcp.rs
 expression: "text(&draw(&state, width, height))"
 ---
 "                                                                                                                        "
-" ┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────── /mcp · Alt+O m ┐ "
+" ┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────── .mcp · Alt+O m ┐ "
 " │     Server        Kind  State                           Tools  │ filesystem                              ● running │ "
 " │ ── Enabled here ────────────────────────────────────────────── │ ▾ Tools (14)                                     ││ "
 " │ ▸ ● filesystem    stdio running                            14  │ read_file  Read a file's contents                ││ "

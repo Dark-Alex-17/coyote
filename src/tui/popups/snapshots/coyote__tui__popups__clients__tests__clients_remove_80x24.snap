@@ -3,7 +3,7 @@ source: src/tui/popups/clients.rs
 expression: "draw(&state, 80, 24)"
 ---
 "                                                                                "
-" ┌ Clients ──────────────────────────────────────────────── /client · Alt+O c ┐ "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
 " │   Client     Provider          Auth    State                       Models  │ "
 " │   op ┌ Remove client 'gemini'? ─────────────────────────────────────┐  12  │ "
 " │   cl │                                                              │   9  │ "

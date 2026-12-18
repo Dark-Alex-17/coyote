@@ -111,6 +111,18 @@ fn ignore_esc() -> IgnoredEsc {
 #[cfg(test)]
 struct IgnoredEsc;
 
+/// The words of `text` that read as a command written with a `.`.
+#[cfg(test)]
+fn dot_commands(text: &str) -> Vec<&str> {
+    text.split_whitespace()
+        .map(|word| word.trim_start_matches(['(', '\'', '`', '"']))
+        .filter(|word| {
+            word.strip_prefix('.')
+                .is_some_and(|name| name.starts_with(|c: char| c.is_ascii_lowercase()))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 impl Drop for IgnoredEsc {
     fn drop(&mut self) {
@@ -168,7 +180,8 @@ pub(crate) enum PopupOutcome {
     LoadDetail(String),
     /// Run an action and stay open for its result.
     Run(run::PopupJob),
-    /// Close and send this line as a turn.
+    /// Close and run this command line, `.` or `/` alike, as a typed
+    /// command's turn.
     Leave(String),
     /// Close and put this line in the composer.
     ToComposer(String),

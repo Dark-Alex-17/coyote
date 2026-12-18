@@ -520,7 +520,7 @@ fn a_dry_run_turn_streams_into_the_transcript() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("hello", false);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), tx);
+        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), None, tx);
 
         let mut first_delta = None;
         let (mut returned, outcome) = loop {
@@ -586,7 +586,7 @@ fn a_command_turn_becomes_one_preformatted_cell() {
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".info", true);
         let (mut returned, outcome) =
-            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), tx)
+            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), None, tx)
                 .await
                 .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -663,7 +663,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child() {
         let mut harness = Harness::for_ctx(&ctx);
         let line = "!printf 'bang-first\\nbang-second\\n'";
         harness.app.begin_turn(line, true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -743,7 +743,7 @@ fn a_silent_bang_line_is_not_foldable_child() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("!true", true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -788,7 +788,7 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
             "!printf 'bang-abort-%s\\n' $((6*7)); touch '{}'; sleep 30",
             started.display()
         );
-        let turn = spawn_turn(ctx, abort.clone(), line, tx);
+        let turn = spawn_turn(ctx, abort.clone(), line, None, tx);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1227,7 +1227,13 @@ fn exit_session_asks_to_save_through_the_modal() {
         assert!(sessions_dir.starts_with(&guard.path));
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".exit session", true);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), ".exit session".to_string(), tx);
+        let mut handle = spawn_turn(
+            ctx,
+            create_abort_signal(),
+            ".exit session".to_string(),
+            None,
+            tx,
+        );
 
         loop {
             tokio::select! {

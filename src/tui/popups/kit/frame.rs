@@ -1,6 +1,7 @@
 //! The border every pop-up is drawn in, with its title, its command and
 //! its key hint.
 
+use crate::config::live_prefix;
 use crate::tui::help::MARGIN;
 use crate::tui::hint_spans;
 use crate::tui::notice_center::side_by_side;
@@ -65,7 +66,7 @@ pub(crate) fn hub_frame(upper: Rect, buf: &mut Buffer, frame: &HubFrame, theme: 
         return Rect::default();
     }
     let title = format!(" {} ", frame.title);
-    let command = format!(" {} ", frame.command);
+    let command = format!(" {} ", live_prefix().spell(frame.command));
     let fits_command = title.width() + command.width() + HINT_CHROME <= usize::from(area.width);
     let mut block = Block::bordered()
         .title(Span::styled(title, theme.heading))

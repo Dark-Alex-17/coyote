@@ -3,7 +3,7 @@ source: src/tui/popups/skills.rs
 expression: folded
 ---
 "                                                                                "
-" ┌ Skills ────────────────────────────────────────────────── /skill · Alt+O k ┐ "
+" ┌ Skills ────────────────────────────────────────────────── .skill · Alt+O k ┐ "
 " │ release-notes                                                 ⊘ not loaded │ "
 " │ ~/.config/coyote/skills/release-notes/SKILL.md (global)                   ┃│ "
 " │                                                                           ┃│ "

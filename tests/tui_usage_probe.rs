@@ -192,7 +192,7 @@ mod vault_popup {
     const TAB: &[u8] = b"\t";
     const CTRL_S: &[u8] = b"\x13";
     const ENTER: &[u8] = b"\r";
-    const HEADER: &str = "/vault·Alt+Ov";
+    const HEADER: &str = ".vault·Alt+Ov";
     const EMPTY_COMPOSER: &str = "Typeapromptora.command";
 
     fn boot(scenario: &str, mcp_json: Option<&str>) -> (Pty, TempDirGuard) {
@@ -793,6 +793,482 @@ mod welcome_and_footer {
             colored.is_empty(),
             "NO_COLOR frame still sets colors: {colored:?}\n{frame}"
         );
+        quit_and_check(&mut pty);
+    }
+}
+
+mod popup_leave_lines_under_every_prefix {
+    //! A pop-up action that leaves (or stays) with a command line runs it
+    //! as a command whatever `command_prefix` is: under `slash` a role or
+    //! a RAG picked from its pop-up becomes active and Clients `a` opens
+    //! the Sign in pop-up; under `dot` and `both` an agent and a model
+    //! still start. None of them sends a request to the model.
+    use std::fs;
+    use std::path::Path;
+
+    use super::common::fake_llm::FakeLlm;
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const AGENT: &str = "zq-lead";
+    const MODEL: &str = "zeta-model-p7d";
+
+    fn boot_with(
+        scenario: &str,
+        fake: &FakeLlm,
+        prefix: &str,
+        seed: impl Fn(&Path),
+    ) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_fake_llm_config_with(&dir, fake, &format!("command_prefix: {prefix}\n"));
+        seed(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn filter(pty: &mut Pty, text: &str) {
+        key(pty, b"/");
+        pty.send(text.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(pty, b"\r");
+    }
+
+    fn seed_roles(dir: &Path) {
+        let roles = dir.join("roles");
+        fs::create_dir_all(&roles).unwrap();
+        fs::write(roles.join("probe-rev.md"), "You review diffs p7d.\n").unwrap();
+    }
+
+    fn seed_rags(dir: &Path) {
+        replace_in_config(
+            dir,
+            "\x20     - name: fake-model\n",
+            "\x20     - name: fake-embed\n\
+             \x20       type: embedding\n\
+             \x20       max_input_tokens: 2048\n\
+             \x20       default_chunk_size: 1000\n\
+             \x20       max_batch_size: 100\n\
+             \x20     - name: fake-model\n",
+        );
+        let rags = dir.join("rags");
+        fs::create_dir_all(&rags).unwrap();
+        fs::write(
+            rags.join("beta-p7d.yaml"),
+            "embedding_model: fake:fake-embed\nchunk_size: 1000\nchunk_overlap: 50\n\
+             top_k: 4\ndocument_paths: []\nfiles: {}\n",
+        )
+        .unwrap();
+    }
+
+    fn seed_agent_and_model(dir: &Path) {
+        replace_in_config(
+            dir,
+            "\x20     - name: fake-model\n",
+            &format!(
+                "\x20     - name: {MODEL}\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20     - name: fake-model\n"
+            ),
+        );
+        let agent_dir = dir.join("agents").join(AGENT);
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {AGENT}\ninstructions: You lead.\n"),
+        )
+        .unwrap();
+    }
+
+    /// Under slash, Enter on a role in the Roles pop-up enters the role,
+    /// echoes `/role probe-rev` and sends nothing to the model.
+    #[test]
+    fn slash_enter_on_a_role_enters_it_without_a_model_request() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot_with("probe-p7d-slash-role", &fake, "slash", seed_roles);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"r");
+        frame(&mut pty, |f| f.contains("\u{250c}Roles"));
+        filter(&mut pty, "probe-rev");
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "entered role probe-rev", at, "the role divider");
+        let seen = squeezed(&since(&pty, at));
+        assert!(seen.contains("/roleprobe-rev"), "no `/role` echo:\n{seen}");
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "using the role sent a request to the model"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Under slash, Enter on a named RAG makes it active (the reopened
+    /// pop-up names it) and sends nothing to the model.
+    #[test]
+    fn slash_enter_on_a_rag_makes_it_active_without_a_model_request() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot_with("probe-p7d-slash-rag", &fake, "slash", seed_rags);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"g");
+        let mut seen = frame(&mut pty, |f| f.contains("beta-p7d"));
+        for _ in 0..4 {
+            if seen.contains("beta-p7d.yaml") {
+                break;
+            }
+            key(&mut pty, DOWN);
+            seen = frame(&mut pty, |f| f.contains("beta-p7d"));
+        }
+        assert!(
+            seen.contains("beta-p7d.yaml"),
+            "never reached beta-p7d:\n{seen}"
+        );
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "/rag beta-p7d", at, "the rag command's echo");
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"g");
+        let again = frame(&mut pty, |f| f.contains("'beta-p7d'active"));
+        assert!(
+            again.contains("'beta-p7d'active"),
+            "the picked RAG is not active:\n{again}"
+        );
+        key(&mut pty, ESC);
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "using the RAG sent a request to the model"
+        );
+        quit_and_check(&mut pty);
+    }
+
+    /// Under slash, Clients `a` on an OAuth client opens the Sign in
+    /// pop-up for it (no browser: `o` is never pressed); Ctrl+C cancels
+    /// with nothing saved, and the model got no request.
+    #[test]
+    fn slash_clients_a_opens_the_sign_in_popup() {
+        let fake = FakeLlm::start(Vec::new());
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let seed = |dir: &Path| {
+            replace_in_config(
+                dir,
+                "workspace_instructions: false\n",
+                &format!(
+                    "\x20 - type: openai-compatible\n\
+                     \x20   name: demo-p7d\n\
+                     \x20   api_base: http://127.0.0.1:1/v1\n\
+                     \x20   auth: oauth\n\
+                     \x20   oauth:\n\
+                     \x20     client_id: demo-id\n\
+                     \x20     token_url: http://127.0.0.1:1/token\n\
+                     \x20     authorize_url: http://127.0.0.1:1/authorize\n\
+                     \x20     redirect_port: {port}\n\
+                     \x20   models:\n\
+                     \x20     - name: d1\n\
+                     \x20       max_input_tokens: 1000\n\
+                     workspace_instructions: false\n"
+                ),
+            );
+        };
+        let (mut pty, _guard) = boot_with("probe-p7d-slash-signin", &fake, "slash", seed);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"c");
+        frame(&mut pty, |f| f.contains("\u{250c}Clients"));
+        filter(&mut pty, "demo-p7d");
+        let at = pty.raw().len();
+        key(&mut pty, b"a");
+        let shown =
+            wait_for_squeezed_after(&mut pty, "Sign in to 'demo-p7d'", at, "the Sign in pop-up");
+        assert!(!shown.contains("Unknowncommand"), "{shown}");
+        let at = pty.raw().len();
+        key(&mut pty, CTRL_C);
+        wait_for_squeezed_after(&mut pty, "Sign-in cancelled", at, "the cancel");
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "sign-in sent a request to the model");
+        // Esc dismisses what the cancel left in the pane, then Clients.
+        let mut closed = String::new();
+        for _ in 0..3 {
+            key(&mut pty, ESC);
+            pty.read_for(HOTKEY_GAP);
+            closed = frame(&mut pty, |f| f.contains("yourturn"));
+            if !closed.contains("\u{250c}Clients") {
+                break;
+            }
+        }
+        assert!(
+            !closed.contains("\u{250c}Clients"),
+            "Esc left Clients open:\n{closed}"
+        );
+        quit_clearing_any_draft(&mut pty);
+    }
+
+    /// Under `both`, starting an agent from the Agents pop-up still runs
+    /// `.agent <name>`: the footer names it and the model got no request.
+    #[test]
+    fn both_starting_an_agent_from_its_popup_still_runs_it() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) =
+            boot_with("probe-p7d-both-agent", &fake, "both", seed_agent_and_model);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"a");
+        frame(&mut pty, |f| f.contains("\u{250c}Agents"));
+        filter(&mut pty, AGENT);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, &format!(".agent{AGENT}"), at, "the agent echo");
+        let active = format!("{AGENT}.fake:fake-model");
+        let footer = frame(&mut pty, |f| {
+            !f.contains("\u{250c}Agents") && f.contains(&active)
+        });
+        assert!(
+            footer.contains(&active),
+            "the agent is not active:\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "starting the agent sent a request to the model"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// Under `dot`, picking a model from the Models pop-up still runs
+    /// `.model <id>`: the footer shows it and the model got no request.
+    #[test]
+    fn dot_picking_a_model_from_its_popup_still_runs_it() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) =
+            boot_with("probe-p7d-dot-model", &fake, "dot", seed_agent_and_model);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        frame(&mut pty, |f| f.contains(MODEL));
+        filter(&mut pty, MODEL);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            &format!(".modelfake:{MODEL}"),
+            at,
+            "the model echo",
+        );
+        let active = format!("fake:{MODEL}.nosession");
+        let footer = frame(&mut pty, |f| f.contains(&active));
+        assert!(
+            footer.contains(&active),
+            "the model is not active:\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "picking the model sent a request to the model"
+        );
+        quit_and_check(&mut pty);
+    }
+}
+
+mod popup_editor_lines_under_slash {
+    //! Under `command_prefix: slash`, the pop-up actions that leave with
+    //! an editor command still run it: Skills `e` opens the skill's
+    //! SKILL.md, Skills `n` scaffolds a new skill, Roles `n` asks to
+    //! create the role and opens it, and MCP `E` opens `mcp.json`, each in
+    //! `$EDITOR`. The transcript echoes the slash spelling and the model
+    //! gets no request.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::common::fake_llm::FakeLlm;
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const SKILLS: &str = "\u{250c}Skills";
+    const ROLES: &str = "\u{250c}Roles";
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// A slash-prefix config on a fake LLM, a recording `$EDITOR`, and
+    /// `seed` run on the config dir before boot.
+    fn boot(scenario: &str, fake: &FakeLlm, seed: impl Fn(&Path)) -> (Pty, TempDirGuard, PathBuf) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_fake_llm_config_with(&dir, fake, "command_prefix: slash\n");
+        seed(&dir);
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = spawn_tui(&dir, &[("EDITOR", &editor), ("VISUAL", &editor)]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard, launched)
+    }
+
+    fn install_skill(dir: &Path, name: &str) -> PathBuf {
+        let at = dir.join("skills").join(name);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(
+            at.join("SKILL.md"),
+            format!("---\ndescription: Probe skill {name}\n---\nBody of {name}.\n"),
+        )
+        .unwrap();
+        at
+    }
+
+    /// Skills `e` on the only global skill opens its SKILL.md in the
+    /// editor under slash; no model request.
+    #[test]
+    fn slash_skills_e_opens_the_skill_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-skill-e", &fake, |dir| {
+            install_skill(dir, "solo-q1");
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"k");
+        frame(&mut pty, |f| f.contains(SKILLS) && f.contains("solo-q1"));
+        key(&mut pty, b"/");
+        pty.send(b"solo-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"e");
+        wait_for_file(&mut pty, &launched, "the editor Skills `e` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = guard.0.join("skills").join("solo-q1").join("SKILL.md");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`e` under slash did not open the skill's SKILL.md: {opened}\n{}",
+            squeezed(&since(&pty, at))
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Skills `e` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// Skills `n` + a name scaffolds `skills/<name>/SKILL.md` and opens it
+    /// in the editor under slash; no model request.
+    #[test]
+    fn slash_skills_n_creates_the_skill_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-skill-n", &fake, |dir| {
+            install_skill(dir, "seed-q1");
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"k");
+        frame(&mut pty, |f| f.contains(SKILLS) && f.contains("seed-q1"));
+        key(&mut pty, b"n");
+        frame(&mut pty, |f| f.contains("Newskill"));
+        pty.send(b"fresh-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_file(&mut pty, &launched, "the editor Skills `n` launches");
+        let want = guard.0.join("skills").join("fresh-q1").join("SKILL.md");
+        let opened = fs::read_to_string(&launched).unwrap();
+        assert!(
+            opened.starts_with(want.to_str().unwrap()) && want.exists(),
+            "`n` under slash did not scaffold the skill: {opened}\n{}",
+            squeezed(&since(&pty, at))
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(seen.contains("/skillfresh-q1"), "no `/skill` echo:\n{seen}");
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Skills `n` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// Roles `n` + a name asks "Create a new role?" and `y` opens the new
+    /// role file in the editor under slash; no model request.
+    #[test]
+    fn slash_roles_n_creates_the_role_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-role-n", &fake, |dir| {
+            let roles = dir.join("roles");
+            fs::create_dir_all(&roles).unwrap();
+            fs::write(roles.join("probe-q1.md"), "You review q1.\n").unwrap();
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"r");
+        frame(&mut pty, |f| f.contains(ROLES) && f.contains("probe-q1"));
+        key(&mut pty, b"n");
+        frame(&mut pty, |f| f.contains("Newrole"));
+        pty.send(b"fresh-role-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "Create a new role?", at, "the create prompt");
+        key(&mut pty, b"y");
+        wait_for_file(&mut pty, &launched, "the editor Roles `n` launches");
+        let want = guard.0.join("roles").join("fresh-role-q1.md");
+        let opened = fs::read_to_string(&launched).unwrap();
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`n` under slash did not open the new role: {opened}"
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(
+            seen.contains("/rolefresh-role-q1"),
+            "no `/role` echo:\n{seen}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Roles `n` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// MCP `E` opens `mcp.json` in the editor under slash; the echo is
+    /// `/edit mcp-config` and the model gets no request.
+    #[test]
+    fn slash_mcp_e_opens_the_mcp_config_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-mcp-e", &fake, |dir| {
+            fs::write(
+                dir.join("mcp.json"),
+                "{\"mcpServers\": {\"alpha-q1\": {\"type\": \"stdio\", \
+                 \"command\": \"echo\", \"args\": [\"hi\"]}}}\n",
+            )
+            .unwrap();
+        });
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        frame(&mut pty, |f| {
+            f.contains("MCPservers") && f.contains("alpha-q1")
+        });
+        let at = pty.raw().len();
+        key(&mut pty, b"E");
+        wait_for_file(&mut pty, &launched, "the editor MCP `E` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = guard.0.join("mcp.json");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`E` under slash did not open mcp.json: {opened}"
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(
+            seen.contains("/editmcp-config") && !seen.contains("Unknowncommand"),
+            "no `/edit mcp-config` echo:\n{seen}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "MCP `E` sent a request to the model");
         quit_and_check(&mut pty);
     }
 }
@@ -4597,8 +5073,8 @@ mod rags_popup {
             "the footer does not count 2 RAGs:\n{open}"
         );
         assert!(
-            open.contains("/rag\u{b7}Alt+Og"),
-            "the title does not name `/rag · Alt+O g`:\n{open}" // debris-exempt: the dot is the title's separator
+            open.contains(".rag\u{b7}Alt+Og"),
+            "the title does not name `.rag · Alt+O g`:\n{open}" // debris-exempt: the dot is the title's separator
         );
         let before = pty.raw().len();
         key(&mut pty, b"\r");
@@ -8448,5 +8924,137 @@ mod runs_screen_beside_the_popups {
             .wait_for("tty-probe-done", REPL_PROMPT_DEADLINE)
             .unwrap();
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    }
+}
+
+mod popup_commands_under_slash {
+    //! Under `command_prefix: slash`, a pop-up action that leaves with a
+    //! command line runs it as a command: starting an agent from the
+    //! Agents pop-up and picking a model from the Models pop-up each make
+    //! the setting active, echo the command as the user types it, and
+    //! send nothing to the model.
+    use std::fs;
+    use std::path::Path;
+
+    use super::common::fake_llm::FakeLlm;
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const AGENT: &str = "zq-plan";
+    const MODEL: &str = "zeta-model-s4q";
+
+    /// The fake-LLM config under the slash prefix, with a second model
+    /// and an agent that has no variables and no saved sessions.
+    fn boot(scenario: &str, fake: &FakeLlm) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_fake_llm_config_with(&dir, fake, "command_prefix: slash\n");
+        replace_in_config(
+            &dir,
+            "\x20     - name: fake-model\n",
+            &format!(
+                "\x20     - name: {MODEL}\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20     - name: fake-model\n"
+            ),
+        );
+        write_agent(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn write_agent(dir: &Path) {
+        let agent_dir = dir.join("agents").join(AGENT);
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {AGENT}\ninstructions: You design.\n"),
+        )
+        .unwrap();
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// Alt+O a, a filter on the agent and Enter leaves with
+    /// `/agent <name>`: the footer names the agent, the transcript echoes
+    /// the slash command, and the model got no request.
+    #[test]
+    fn starting_an_agent_from_its_popup_runs_the_agent_command() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot("probe-slash-popup-agent", &fake);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"a");
+        frame(&mut pty, |f| f.contains("\u{250c}Agents"));
+        key(&mut pty, b"/");
+        pty.send(AGENT.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        let echoed = wait_for_squeezed_after(
+            &mut pty,
+            &format!("/agent{AGENT}"),
+            at,
+            "the agent command's echo",
+        );
+        let active = format!("{AGENT}.fake:fake-model");
+        let footer = frame(&mut pty, |f| {
+            !f.contains("\u{250c}Agents") && f.contains(&active)
+        });
+        assert!(
+            footer.contains(&active),
+            "the footer does not name the started agent:\n{echoed}\n---\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "starting the agent sent a request to the model"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// Alt+O o, a filter on the second model and Enter leaves with
+    /// `/model <id>`: the footer shows the picked model, and the model got
+    /// no request.
+    #[test]
+    fn picking_a_model_from_its_popup_runs_the_model_command() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot("probe-slash-popup-model", &fake);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        frame(&mut pty, |f| f.contains(MODEL));
+        key(&mut pty, b"/");
+        pty.send(MODEL.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            &format!("/modelfake:{MODEL}"),
+            at,
+            "the model command's echo",
+        );
+        let active = format!("fake:{MODEL}.nosession");
+        let footer = frame(&mut pty, |f| f.contains(&active));
+        assert!(
+            footer.contains(&active),
+            "the footer does not show the picked model:\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "picking the model sent a request to the model"
+        );
+        quit_and_check(&mut pty);
     }
 }

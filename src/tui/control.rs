@@ -16,11 +16,11 @@ use super::{
     render,
 };
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
-use crate::config::{AppState, RequestContext, publish_mesh_snapshot};
+use crate::config::{AppState, CommandPrefix, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
 use crate::prompt::Prompter;
-use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command};
+use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
 use crate::utils::{AbortSignal, wait_abort_signal};
@@ -78,7 +78,8 @@ where
 }
 
 /// Runs one line the way the REPL would, on its own task, with fds 1 and 2
-/// captured. The context comes back with the outcome.
+/// captured. The context comes back with the outcome. `prefix` overrides
+/// the configured command prefix the line is parsed under.
 ///
 /// Runtime rule: the work task must never sit on a runtime worker. The
 /// turn blocks its thread for the whole of a tool call and of a sync
@@ -91,6 +92,7 @@ pub(crate) fn spawn_turn(
     mut ctx: RequestContext,
     abort: AbortSignal,
     line: String,
+    prefix: Option<CommandPrefix>,
     ui: UnboundedSender<UiMsg>,
 ) -> JoinHandle<(RequestContext, TurnOutcome)> {
     spawn_work(async move {
@@ -105,7 +107,8 @@ pub(crate) fn spawn_turn(
             }
         };
         publish_mesh_snapshot(&ctx, TurnState::working_now());
-        let result = Box::pin(run_repl_command(&mut ctx, abort, &line)).await;
+        let prefix = prefix.unwrap_or_else(|| ctx.command_prefix());
+        let result = Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await;
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
         let captured = guard.map(FdRedirect::finish).unwrap_or_default();
         #[cfg(debug_assertions)]
@@ -156,9 +159,11 @@ pub(crate) fn spawn_popup_run(
             PopupJob::Detached(job) => {
                 job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
             }
-            PopupJob::Line(line) => Box::pin(run_repl_command(&mut seated, abort, &line))
-                .await
-                .map(|exit| (exit, String::new())),
+            PopupJob::Line(line) => {
+                let run =
+                    run_repl_command_with_prefix(&mut seated, abort, &line, CommandPrefix::Dot);
+                Box::pin(run).await.map(|exit| (exit, String::new()))
+            }
             PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
         };
         publish_mesh_snapshot(&seated, TurnState::idle_now());

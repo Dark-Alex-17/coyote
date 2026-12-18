@@ -1,10 +1,11 @@
 use super::*;
 use crate::cli::McpAddLine;
-use crate::config::{AppConfig, AppState, WorkingMode, paths};
+use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
 use crate::events::Origin;
 use crate::mcp::McpServersConfig;
 use crate::mcp::manage::McpAddSpec;
 use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest, Prompter, Reach};
+use crate::repl::parse_command;
 use crate::testing::{TempLocalVault, TestConfigDirGuard};
 use crate::tui::cells::Cell;
 use crate::tui::control::{
@@ -44,9 +45,14 @@ const AREAS: [PopupId; 10] = [
 ];
 
 fn app() -> App {
+    app_under(CommandPrefix::Dot)
+}
+
+fn app_under(command_prefix: CommandPrefix) -> App {
     let config = Arc::new(AppConfig {
         highlight: false,
         save_shell_history: false,
+        command_prefix,
         ..Default::default()
     });
     let footer = FooterInfo {
@@ -1024,16 +1030,78 @@ fn a_failed_stay_action_reports_its_error_to_its_popup() {
     assert!(errors(&app).is_empty(), "{:?}", errors(&app));
 }
 
-/// A Leave action closes every pop-up and sends its line as a turn.
+/// A Leave action closes every pop-up and runs its line as a command.
 #[test]
-fn a_leave_action_closes_the_popups_and_submits_its_line() {
+fn a_leave_action_closes_the_popups_and_runs_its_line_as_a_command() {
     let mut app = app();
     app.open_popup(PopupId::Sessions, None);
     app.open_popup(PopupId::AgentVars, None);
     let command = app.apply_popup_outcome(PopupOutcome::Leave(".session 'parser-fix'".to_string()));
-    assert_eq!(command, submitted(".session 'parser-fix'"));
+    assert_eq!(
+        command,
+        Some(Command::RunLine(".session 'parser-fix'".to_string()))
+    );
     assert!(app.overlay.is_none());
     assert!(app.overlay_stack.is_empty());
+}
+
+/// The lines the Leave producers build, in the spelling each uses, with
+/// the command each names.
+const LEAVE_LINES: [(&str, &str); 9] = [
+    (".agent triage", "agent triage"),
+    (".model openai:o3", "model openai:o3"),
+    (".role reviewer", "role reviewer"),
+    (".rag project-docs", "rag project-docs"),
+    ("/session parser-fix", "session parser-fix"),
+    ("/exit session", "exit session"),
+    ("/skill review", "skill review"),
+    (".agent triage s1 tone=dry", "agent triage s1 tone=dry"),
+    (".edit mcp-config", "edit mcp-config"),
+];
+
+/// Whatever sigil a producer used, a Leave line runs as a `.` command
+/// under every prefix, which the dispatcher parses under the dot prefix.
+#[test]
+fn a_leave_line_runs_as_a_dot_command_under_every_prefix() {
+    for prefix in [
+        CommandPrefix::Dot,
+        CommandPrefix::Slash,
+        CommandPrefix::Both,
+    ] {
+        for (left, command) in LEAVE_LINES {
+            let mut app = app_under(prefix);
+            app.open_popup(PopupId::Agents, None);
+            let expected = format!(".{command}");
+            assert_eq!(
+                app.apply_popup_outcome(PopupOutcome::Leave(left.to_string())),
+                Some(Command::RunLine(expected.clone())),
+                "{prefix}: {left}"
+            );
+            assert!(
+                parse_command(&expected, CommandPrefix::Dot).is_some(),
+                "{prefix}: {expected}"
+            );
+        }
+    }
+}
+
+/// A pop-up's line run is put in `.` form too, whatever sigil its
+/// producer used, so it parses under the dot prefix it runs under.
+#[test]
+fn a_line_run_is_put_in_dot_form_under_the_slash_prefix() {
+    let mut app = app_under(CommandPrefix::Slash);
+    app.open_popup(PopupId::Clients, None);
+    let Some(Command::RunPopup(PopupRun {
+        job: PopupJob::Line(line),
+        ..
+    })) = app.apply_popup_outcome(PopupOutcome::Run(PopupJob::Line(
+        "/authenticate openai".to_string(),
+    )))
+    else {
+        panic!("the line did not run");
+    };
+    assert_eq!(line, ".authenticate openai");
+    assert!(parse_command(&line, CommandPrefix::Dot).is_some());
 }
 
 /// While a reply runs the context is away, so actions are refused with

@@ -3,7 +3,7 @@ source: src/tui/popups/vault.rs
 expression: wide
 ---
 "                                                                                                                        "
-" ┌ Vault ─────────────────────────────────────────────────────────────────────────────────────────── /vault · Alt+O v ┐ "
+" ┌ Vault ─────────────────────────────────────────────────────────────────────────────────────────── .vault · Alt+O v ┐ "
 " │   Secret                 Used by                         │ DOCS_TOKEN                                              │ "
 " │   ANTHROPIC_API_KEY      client 'claude'                 │                                                         │ "
 " │ ▸ DOCS_TOKEN             MCP 'docs-search' (header)      │ Value                                                   │ "

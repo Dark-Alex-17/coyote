@@ -5,7 +5,7 @@ expression: "rows.join(\"\\n\")"
 Loading...                                                                      
                                                                                 
                                                                                 
-  ┌ Sign in to 'gemini' ─────────────────────────────── /authenticate gemini ┐  
+  ┌ Sign in to 'gemini' ─────────────────────────────── .authenticate gemini ┐  
   │                                                                          │  
   │ Your browser should have opened the sign-in page. If it didn't, open     │  
   │ this link:                                                               │  
