@@ -514,7 +514,7 @@ mod tests {
     ];
 
     /// Each short option beside its hidden `--run-*` alias.
-    const ALIASES: [(&[&str], &[&str]); 15] = [
+    const ALIASES: [(&[&str], &[&str]); 19] = [
         (
             &["runs", "submit", "--label", "x", "p"],
             &["runs", "submit", "--run-label", "x", "p"],
@@ -552,6 +552,22 @@ mod tests {
             &["runs", "submit", "--run-priority", "2", "p"],
         ),
         (&["runs", "list", "--all"], &["runs", "list", "--run-all"]),
+        (
+            &["runs", "list", "--group", "g"],
+            &["runs", "list", "--run-group", "g"],
+        ),
+        (
+            &["runs", "wait", "--group", "g"],
+            &["runs", "wait", "--run-group", "g"],
+        ),
+        (
+            &["runs", "start", "--group", "g"],
+            &["runs", "start", "--run-group", "g"],
+        ),
+        (
+            &["runs", "pause", "--group", "g"],
+            &["runs", "pause", "--run-group", "g"],
+        ),
         (
             &["runs", "kill", "--group", "g"],
             &["runs", "kill", "--run-group", "g"],
