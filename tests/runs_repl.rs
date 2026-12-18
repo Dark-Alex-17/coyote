@@ -270,17 +270,14 @@ fn runs_lines_read_the_coyote_runs_grammar_and_the_documented_spellings() {
     wait_for(&mut repl, r"\n +3 +stashed +y +reviewer");
     wait_for(&mut repl, PROMPT);
 
-    // Usage names the `list` verb and the short option names.
+    // The help names each verb with what it does; a verb's help is clap's.
     repl.send(".runs help\r").unwrap();
-    wait_for(
-        &mut repl,
-        r"\.runs list \[--group NAME\] \[--all\] +List the runs by group",
-    );
+    wait_for(&mut repl, r"\.runs list +List the runs by group");
     wait_for(&mut repl, PROMPT);
     repl.send(".runs group add --help\r").unwrap();
     wait_for(
         &mut repl,
-        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+        r"Usage: \.runs group add \[OPTIONS\] <NAME>\r?\n",
     );
     wait_for(&mut repl, PROMPT);
 
@@ -325,7 +322,7 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
         .unwrap();
     wait_for(
         &mut repl,
-        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+        r"Usage: \.runs group add \[OPTIONS\] <NAME>\r?\n",
     );
     wait_for(&mut repl, PROMPT);
     assert_eq!(group_parallel(sandbox, "reviews"), None);
@@ -335,7 +332,7 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     wait_for(&mut repl, r"Usage: \.runs show");
     wait_for(&mut repl, PROMPT);
 
-    // `--help` on submit gives its usage line.
+    // `--help` on submit gives its help, usage line included.
     repl.send(".runs submit --help\r").unwrap();
     wait_for(&mut repl, r"Usage: \.runs submit");
     wait_for(&mut repl, PROMPT);
