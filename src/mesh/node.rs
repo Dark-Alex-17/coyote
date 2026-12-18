@@ -2258,6 +2258,7 @@ impl MeshRuntime {
                     path_requested: options.path_requested,
                     asked: options.path_requested,
                     foreground: options.foreground,
+                    recovers: true,
                 },
                 |link| {
                     let options = PropagationOptions {
@@ -2308,7 +2309,21 @@ impl MeshRuntime {
         options: RequestOptions,
     ) -> Result<rmpv::Value, RequestError> {
         let envelope = self.envelope(data).await;
-        self.request_envelope(destination, path, envelope, options)
+        self.request_envelope(destination, path, envelope, options, true)
+            .await
+    }
+
+    /// `request` whose link is tried once: a link that fails or never comes up is
+    /// reported as it is, with no path dropped, asked for or tried again.
+    pub(crate) async fn request_without_recovery(
+        &self,
+        destination: &DestinationDesc,
+        path: &str,
+        data: rmpv::Value,
+        options: RequestOptions,
+    ) -> Result<rmpv::Value, RequestError> {
+        let envelope = self.envelope(data).await;
+        self.request_envelope(destination, path, envelope, options, false)
             .await
     }
 
@@ -2323,13 +2338,15 @@ impl MeshRuntime {
     /// that time, and otherwise links over the path that came back. A link that then
     /// fails is recovered alike for both kinds, as `Routes::recovering` says, so a
     /// background request too may drop its path, ask once and try again; only the wait
-    /// for a gone peer's path is the foreground's.
+    /// for a gone peer's path is the foreground's. Without `recovers` a failed link is
+    /// not recovered at all.
     async fn request_envelope(
         &self,
         destination: &DestinationDesc,
         path: &str,
         envelope: Envelope,
         options: RequestOptions,
+        recovers: bool,
     ) -> Result<rmpv::Value, RequestError> {
         #[cfg(all(test, unix))]
         self.requests_made.lock().push((path.to_string(), options));
@@ -2404,6 +2421,7 @@ impl MeshRuntime {
                 path_requested: options.path_requested,
                 asked,
                 foreground: options.foreground,
+                recovers,
             },
             |link| {
                 link_request(
@@ -2660,6 +2678,7 @@ impl MeshRuntime {
                     path_requested: defaults.path_requested,
                     asked: defaults.path_requested,
                     foreground,
+                    recovers: true,
                 },
                 |link| {
                     let options = FetchOptions {
@@ -16270,6 +16289,87 @@ mod tests {
         relay.stop().await;
     }
 
+    /// A farewell to a peer that went away, over a path a network change marked suspect,
+    /// is held at the propagation node as soon as its one link fails: rnsd is never told
+    /// to drop the path, and the mark stays for the next request that recovers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_whose_link_fails_goes_to_the_propagation_node_without_asking_for_a_path() {
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub =
+            PeerStub::listen("node-farewell-no-ask-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to).unwrap()]).await;
+        let rnsd_dir = TempDir::new("node-farewell-no-ask-rnsd");
+        let node = TestNode::new("node-farewell-no-ask")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop().await;
+        node.runtime.route_book().mark([to.clone()]);
+
+        let started = Instant::now();
+        let outcome = node.runtime.send_farewell().await;
+        let took = started.elapsed();
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                held: 1,
+                ..FarewellOutcome::default()
+            },
+            "after {took:?}"
+        );
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        assert_eq!(
+            rnsd.drops(),
+            0,
+            "rnsd was told to drop a path: {:?}",
+            rnsd.asked()
+        );
+        assert!(node.runtime.route_book().is_marked(&to));
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the held farewell");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        posting.stop().await;
+        relay.stop().await;
+    }
+
     /// With no trusted peer, neither a leave nor a bulletin reads rnsd's path table.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -27287,7 +27387,13 @@ mod tests {
         envelope.version = newer;
 
         let err = runtime
-            .request_envelope(&desc, STATUS_PATH, envelope, RequestOptions::default())
+            .request_envelope(
+                &desc,
+                STATUS_PATH,
+                envelope,
+                RequestOptions::default(),
+                true,
+            )
             .await
             .unwrap_err();
 

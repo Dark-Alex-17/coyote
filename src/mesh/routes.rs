@@ -182,6 +182,14 @@ fn link_came_up(err: &RequestError) -> bool {
     )
 }
 
+/// Whether a try's `outcome` came over a link that came up, which ends the cooldown.
+fn linked<T, E>(outcome: &mut Result<T, E>, link_error: LinkErrorOf<E>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(err) => link_error(err).is_some_and(|failed| link_came_up(failed)),
+    }
+}
+
 /// The link timeout of the one retry: rnsd's first-hop figure plus `PER_HOP` a hop and the
 /// maintenance slack, as a link's own establishment timeout runs, never less than
 /// `link_timeout` and never more than twice it, so a retry adds at most one more link
@@ -599,12 +607,15 @@ impl Routes<'_> {
 /// its caller (`path_requested`), and whether a path request for the destination was
 /// actually sent just before it, by this call or the resolve that led to it (`asked`):
 /// only such a try is a first contact. A `foreground` try is one a user typed.
+/// A try with `recovers` unset is made once and never drops, asks for or retries a path,
+/// as a farewell that falls back to a propagation node at once needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkTry {
     pub link_timeout: Duration,
     pub path_requested: bool,
     pub asked: bool,
     pub foreground: bool,
+    pub recovers: bool,
 }
 
 /// How a caller's error is read for recovery: the link error it carries, if any.
@@ -643,7 +654,8 @@ impl Routes<'_> {
     /// that the peer left. Outside the foreground, a failed link drops and asks for a
     /// destination's path at most once per `DROP_ASK_COOLDOWN` until a link to it comes up,
     /// and is tried once more as it is otherwise; the mark's replacement, driven by a
-    /// network change, is not held back.
+    /// network change, is not held back. A first try that does not recover is only run:
+    /// its mark stays for the next call that does.
     pub(crate) async fn recovering<T, E, Fut>(
         &self,
         destination: &AddressHash,
@@ -656,6 +668,13 @@ impl Routes<'_> {
         Fut: Future<Output = Result<T, E>>,
     {
         let destination_hex = destination.to_hex_string();
+        if !first.recovers {
+            let mut outcome = attempt(first).await;
+            if linked(&mut outcome, link_error) {
+                self.book.clear_drop_ask(&destination_hex);
+            }
+            return outcome;
+        }
         let dest8 = short(&destination_hex).to_string();
         let mut first = first;
         let mut said = false;
@@ -752,13 +771,10 @@ impl Routes<'_> {
             path_requested,
             asked,
             foreground: first.foreground,
+            recovers: true,
         })
         .await;
-        let retry_linked = match &mut retried {
-            Ok(_) => true,
-            Err(err) => link_error(err).is_some_and(|failed| link_came_up(failed)),
-        };
-        if retry_linked {
+        if linked(&mut retried, link_error) {
             self.book.clear_drop_ask(&destination_hex);
         }
         // A retry that found no path at all says less than the first failure did.
@@ -1125,6 +1141,7 @@ mod rnsd_tests {
             path_requested: asked,
             asked,
             foreground: false,
+            recovers: true,
         };
         let book = RouteBook::default();
         recover_on(
@@ -1617,6 +1634,7 @@ mod rnsd_tests {
             path_requested: false,
             asked: false,
             foreground,
+            recovers: true,
         };
         let learned = SystemTime::now() - Duration::from_secs(3600);
         recover_on(book, tag, learned, true, Mark::No, first_try, answers).await
@@ -1656,6 +1674,7 @@ mod rnsd_tests {
             path_requested: false,
             asked: false,
             foreground: false,
+            recovers: true,
         };
         let learned = SystemTime::now() - Duration::from_secs(3600);
         let failing = || [Some(never_linked()), Some(never_linked())];
@@ -1762,6 +1781,63 @@ mod rnsd_tests {
 
         let run = recover_with_book(&book, "routes-cooldown-after", false, failing()).await;
         assert_eq!(run.drops, 0);
+    }
+
+    /// A try that does not recover is made once whatever its link did, over a sound old
+    /// path or a marked one: nothing is dropped, asked for or said, the first error comes
+    /// back as it is, and a mark stays for the next call. Its link coming up still ends
+    /// the cooldown.
+    #[tokio::test]
+    async fn a_try_that_does_not_recover_is_made_once_and_keeps_the_mark() {
+        let first_try = LinkTry {
+            link_timeout: Duration::from_secs(10),
+            path_requested: false,
+            asked: false,
+            foreground: false,
+            recovers: false,
+        };
+        let learned = SystemTime::now() - Duration::from_secs(3600);
+        for (tag, marked, first) in [
+            (
+                "routes-no-recovery-failed",
+                Mark::No,
+                RequestError::LinkFailed("request not sent".to_string()),
+            ),
+            (
+                "routes-no-recovery-not-opened",
+                Mark::No,
+                RequestError::LinkNotOpened("no link".to_string()),
+            ),
+            ("routes-no-recovery-never-linked", Mark::No, never_linked()),
+            (
+                "routes-no-recovery-marked",
+                Mark::AfterChange,
+                never_linked(),
+            ),
+        ] {
+            let book = RouteBook::default();
+            let label = format!("{first:?}");
+            let answers = [Some(first.clone()), None];
+            let run = recover_on(&book, tag, learned, true, marked, first_try, answers).await;
+            assert_eq!(run.tries, [first_try], "{label}");
+            assert_eq!(run.drops, 0, "{label}");
+            assert!(run.said.is_empty(), "{label}: {:?}", run.said);
+            assert_eq!(run.outcome, Err(first), "{label}");
+            assert_eq!(
+                book.is_marked(&destination().to_hex_string()),
+                marked != Mark::No,
+                "{label}"
+            );
+        }
+
+        let book = RouteBook::default();
+        let failing = || [Some(never_linked()), Some(never_linked())];
+        recover_with_book(&book, "routes-no-recovery-cooled", false, failing()).await;
+        let tag = "routes-no-recovery-up";
+        let run = recover_on(&book, tag, learned, true, Mark::No, first_try, [None, None]).await;
+        assert_eq!(run.outcome, Ok(()));
+        let run = recover_with_book(&book, "routes-no-recovery-after", false, failing()).await;
+        assert_eq!(run.drops, 1, "a link that came up ended the cooldown");
     }
 }
 

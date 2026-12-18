@@ -3093,7 +3093,8 @@ impl MeshRuntime {
 
     /// `reads_route` is false for a farewell leg, whose outcome never says how the peer
     /// had gone: it skips the path-table read after a failed link, which beside an rnsd
-    /// that does not answer would take the whole farewell budget from the post.
+    /// that does not answer would take the whole farewell budget from the post, and its
+    /// link is tried once, with no path dropped or asked for, before the post.
     async fn send_peer_inner(
         &self,
         destination_hex: &str,
@@ -3151,15 +3152,13 @@ impl MeshRuntime {
         let attempt = if skips_link {
             None
         } else {
-            Some(
-                self.request(
-                    &desc,
-                    MESSAGE_PATH,
-                    to_request_body(message, unix_now()),
-                    request,
-                )
-                .await,
-            )
+            let body = to_request_body(message, unix_now());
+            Some(if reads_route {
+                self.request(&desc, MESSAGE_PATH, body, request).await
+            } else {
+                self.request_without_recovery(&desc, MESSAGE_PATH, body, request)
+                    .await
+            })
         };
         let unreachable = match attempt {
             None => None,
