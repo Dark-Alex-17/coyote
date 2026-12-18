@@ -513,7 +513,6 @@ fn prompts_that_only_resemble_a_command_reach_the_model() {
     for words in [
         &["vaults", "are", "cool"][..],
         &["valut", "is", "cool"][..],
-        &["mcp", "is", "a", "protocol"][..],
         &["runs", "are", "fast"][..],
         &["list", "my", "secrets"][..],
     ] {

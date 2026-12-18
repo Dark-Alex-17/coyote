@@ -117,7 +117,7 @@ fn handle_remove(name: &str, scope: Option<McpScopeArg>, force: bool) -> Result<
         let ok = confirm_on_the_terminal(
             format_args!("remove MCP server '{name}'"),
             format!("Remove MCP server '{name}' from {}?", path.display()),
-            " or pass --mcp-force.",
+            " or pass --force (or --mcp-force).",
         )?;
         if !ok {
             println!("Aborted.");
@@ -148,10 +148,10 @@ fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
                 "MCP server '{name}' already exists in {}. Overwrite?",
                 path.display()
             ),
-            " or pass --mcp-force.",
+            " or pass --force (or --mcp-force).",
         )?;
         if !ok {
-            println!("Aborted. Use --mcp-force to overwrite without prompting.");
+            println!("Aborted. Use --force (or --mcp-force) to overwrite without prompting.");
             return Ok(());
         }
     }
@@ -222,6 +222,7 @@ fn build_stdio(cli: &Cli, has_url: bool) -> Result<McpServer> {
     if cli.mcp_command.is_empty() {
         bail!(
             "stdio MCP server requires a command. Pass it after `--`, e.g. \
+             `coyote mcp add NAME -- npx some-server --flag` or \
              `--mcp-add NAME -- npx some-server --flag`"
         );
     }
@@ -579,7 +580,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Refusing to remove MCP server 'github' non-interactively. \
-             Re-run in a terminal or pass --mcp-force."
+             Re-run in a terminal or pass --force (or --mcp-force)."
         );
         assert_eq!(mcp_json(&dir), before);
     }
@@ -606,7 +607,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "Refusing to overwrite MCP server 'github' non-interactively. \
-             Re-run in a terminal or pass --mcp-force."
+             Re-run in a terminal or pass --force (or --mcp-force)."
         );
         assert_eq!(mcp_json(&dir), before);
     }
