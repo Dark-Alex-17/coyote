@@ -1,6 +1,9 @@
+mod commands;
 mod completer;
 pub mod json_output;
 
+use crate::cli::commands::CommandGroup;
+pub(crate) use crate::cli::commands::add_prompt_quoting_tip;
 use crate::cli::completer::{
     ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
     model_completer, oauth_client_completer, rag_completer, role_completer, run_group_completer,
@@ -14,6 +17,7 @@ use clap::{Parser, crate_authors, crate_description, crate_version};
 use clap_complete::ArgValueCompleter;
 use is_terminal::IsTerminal;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, stdin};
 use std::path::PathBuf;
 
@@ -42,6 +46,8 @@ pub enum McpScopeArg {
 	author = crate_authors!(),
 	version = crate_version!(),
 	about = crate_description!(),
+	args_conflicts_with_subcommands = true,
+	disable_help_subcommand = true,
 	help_template = "\
 {before-help}{name} {version}
 {author-with-newline}
@@ -85,6 +91,12 @@ pub enum McpScopeArg {
 	),
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    command: Option<CommandGroup>,
+    /// The flat arguments a subcommand was translated to, without the program name.
+    #[arg(skip)]
+    pub(crate) desugared_args: Option<Vec<String>>,
+
     /// Input text
     #[arg(allow_hyphen_values = true)]
     text: Vec<String>,
@@ -692,6 +704,31 @@ impl Cli {
         &self.text
     }
 
+    /// `desugar_command_as` for callers with no command line of their own,
+    /// such as the REPL: help and errors name the binary `coyote`.
+    pub(crate) fn desugar_command(self) -> Result<Cli, clap::Error> {
+        self.desugar_command_as(OsStr::new("coyote"))
+    }
+
+    /// Re-parses a subcommand as the flat flags it stands for, so every flag
+    /// rule and handler applies to it unchanged. `program` is the argv[0] of
+    /// the first parse: clap names the binary after it in help and errors.
+    pub(crate) fn desugar_command_as(self, program: &OsStr) -> Result<Cli, clap::Error> {
+        let Some(command) = &self.command else {
+            return Ok(self);
+        };
+        let flat_args = command.flat_args();
+        let mut cli = Cli::try_parse_from(
+            std::iter::once(program.to_os_string()).chain(flat_args.iter().map(OsString::from)),
+        )?;
+        if matches!(command, CommandGroup::Runs(_)) {
+            commands::refuse_queued_sandbox(&cli, program)?;
+        }
+        cli.desugared_args = Some(flat_args);
+
+        Ok(cli)
+    }
+
     pub fn text(&self) -> Result<Option<String>> {
         let mut stdin_text = String::new();
         if !stdin().is_terminal() {
@@ -736,12 +773,64 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     fn parse(args: &[&str]) -> Cli {
         let mut full_args = vec!["coyote"];
         full_args.extend_from_slice(args);
         Cli::try_parse_from(full_args).unwrap()
+    }
+
+    fn desugar(args: &[&str]) -> Cli {
+        parse(args).desugar_command().unwrap()
+    }
+
+    #[test]
+    fn the_command_definition_passes_clap_debug_asserts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn help_as_the_first_word_is_a_prompt() {
+        let cli = parse(&["help", "me", "out"]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.prompt_args(), ["help", "me", "out"]);
+
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("help ")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn a_command_word_after_another_argument_or_inside_one_token_is_a_prompt() {
+        let words = parse(&["hello", "world"]);
+        assert_eq!(words.prompt_args(), ["hello", "world"]);
+
+        let after_flag = parse(&["-m", "x", "vault", "is", "cool"]);
+        assert!(after_flag.command.is_none());
+        assert_eq!(after_flag.prompt_args(), ["vault", "is", "cool"]);
+
+        let quoted = parse(&["vault is cool"]);
+        assert!(quoted.command.is_none());
+        assert_eq!(quoted.prompt_args(), ["vault is cool"]);
+    }
+
+    #[test]
+    fn without_a_subcommand_desugaring_changes_nothing() {
+        let cli = desugar(&["-m", "x", "hello"]);
+        assert_eq!(cli.model.as_deref(), Some("x"));
+        assert_eq!(cli.prompt_args(), ["hello"]);
+        assert!(cli.desugared_args.is_none());
+    }
+
+    #[test]
+    fn a_secret_name_starting_with_a_dash_survives_desugaring() {
+        let desugared = desugar(&["vault", "get", "--", "-x"]);
+        assert_eq!(desugared.get_secret.as_deref(), Some("-x"));
     }
 
     #[test]
