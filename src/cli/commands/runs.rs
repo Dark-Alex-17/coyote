@@ -1,9 +1,10 @@
-use super::{HelpVerb, ids_flag, present, switch, with_value};
+use super::HelpVerb;
 use crate::cli::Cli;
 use crate::cli::completer::{run_group_completer, run_id_completer, unfinished_run_id_completer};
 use clap::error::ErrorKind;
 use clap::{Args, Command, Subcommand, ValueHint};
 use clap_complete::ArgValueCompleter;
+use std::fmt::Display;
 
 const SANDBOX_REFUSAL: &str = "a queued run cannot launch a sandbox; to queue the run inside one, \
      put --sandbox first: coyote --sandbox runs submit ... or coyote --sandbox --run ...";
@@ -134,6 +135,8 @@ enum RunsVerb {
 }
 
 impl RunsVerb {
+    /// Values are attached with `=` so one starting with `-` is not read
+    /// back as a flag when the flat args are parsed again.
     fn flat_args(&self) -> Vec<String> {
         match self {
             Self::Submit(submit) => submit.flat_args(),
@@ -376,6 +379,27 @@ fn list_groups(json: bool) -> Vec<String> {
         Some("--list-run-groups".to_string()),
         switch("--json", json),
     ])
+}
+
+fn present<const N: usize>(args: [Option<String>; N]) -> Vec<String> {
+    args.into_iter().flatten().collect()
+}
+
+fn with_value(flag: &str, value: Option<impl Display>) -> Option<String> {
+    value.map(|value| format!("{flag}={value}"))
+}
+
+fn switch(flag: &str, on: bool) -> Option<String> {
+    on.then(|| flag.to_string())
+}
+
+/// With no ids the flag stands alone, as typing it without a value does.
+fn ids_flag(flag: &str, ids: &[u64]) -> String {
+    if ids.is_empty() {
+        return flag.to_string();
+    }
+    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
+    format!("{flag}={}", ids.join(","))
 }
 
 #[cfg(test)]

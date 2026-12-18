@@ -1,4 +1,4 @@
-use super::{HelpVerb, present, with_value};
+use super::HelpVerb;
 use crate::cli::completer::secrets_completer;
 use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
@@ -54,6 +54,8 @@ enum VaultVerb {
 }
 
 impl VaultVerb {
+    /// Names are attached with `=` so one starting with `-` is not read back
+    /// as a flag when the flat args are parsed again.
     fn flat_args(&self) -> Vec<String> {
         let (flag, name) = match self {
             Self::Add { name } => ("--add-secret", name),
@@ -63,7 +65,7 @@ impl VaultVerb {
             Self::List => return vec!["--list-secrets".to_string()],
             Self::Help(help) => return help.flat_args(&["vault"]),
         };
-        present([with_value(flag, Some(name))])
+        vec![format!("{flag}={name}")]
     }
 }
 

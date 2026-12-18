@@ -1,4 +1,4 @@
-use super::{HelpVerb, present, switch, with_value};
+use super::HelpVerb;
 use crate::cli::completer::mcp_server_completer;
 use crate::cli::{McpScopeArg, McpTransportArg, mcp_scope_help};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
@@ -108,19 +108,30 @@ struct McpAddArgs {
 }
 
 impl McpVerb {
+    /// Values are attached with `=` so one starting with `-` is not read back
+    /// as a flag when the flat args are parsed again.
     fn flat_args(&self) -> Vec<String> {
         match self {
             Self::Add(add) => add.flat_args(),
-            Self::Remove { name, scope, force } => present([
-                with_value("--mcp-remove", Some(name)),
-                scope_arg(*scope),
-                switch("--mcp-force", *force),
-            ]),
-            Self::List { scope } => present([Some("--mcp-list".to_string()), scope_arg(*scope)]),
-            Self::Get { name, scope } => {
-                present([with_value("--mcp-get", Some(name)), scope_arg(*scope)])
+            Self::Remove { name, scope, force } => {
+                let mut args = vec![format!("--mcp-remove={name}")];
+                args.extend(scope_arg(*scope));
+                if *force {
+                    args.push("--mcp-force".to_string());
+                }
+                args
             }
-            Self::Auth { name } => present([with_value("--auth-mcp", Some(name))]),
+            Self::List { scope } => {
+                let mut args = vec!["--mcp-list".to_string()];
+                args.extend(scope_arg(*scope));
+                args
+            }
+            Self::Get { name, scope } => {
+                let mut args = vec![format!("--mcp-get={name}")];
+                args.extend(scope_arg(*scope));
+                args
+            }
+            Self::Auth { name } => vec![format!("--auth-mcp={name}")],
             Self::Help(help) => help.flat_args(&["mcp"]),
         }
     }
@@ -128,30 +139,38 @@ impl McpVerb {
 
 impl McpAddArgs {
     fn flat_args(&self) -> Vec<String> {
-        let mut args = present([
-            with_value("--mcp-add", Some(&self.name)),
-            with_value("--transport", self.transport.map(value_name)),
-            with_value("--url", self.url.as_ref()),
-            scope_arg(self.scope),
-        ]);
-        args.extend(
-            self.env
-                .iter()
-                .filter_map(|env| with_value("--env", Some(env))),
-        );
+        let mut args = vec![format!("--mcp-add={}", self.name)];
+        if let Some(transport) = self.transport {
+            args.push(format!("--transport={}", value_name(transport)));
+        }
+        args.extend(self.url.iter().map(|url| format!("--url={url}")));
+        args.extend(scope_arg(self.scope));
+        args.extend(self.env.iter().map(|env| format!("--env={env}")));
         args.extend(
             self.header
                 .iter()
-                .filter_map(|header| with_value("--header", Some(header))),
+                .map(|header| format!("--header={header}")),
         );
-        args.extend(present([
-            with_value("--cwd", self.cwd.as_ref()),
-            with_value("--client-id", self.client_id.as_ref()),
-            with_value("--client-secret", self.client_secret.as_ref()),
-            with_value("--callback-port", self.callback_port),
-            with_value("--redirect-host", self.redirect_host.as_ref()),
-            switch("--mcp-force", self.force),
-        ]));
+        args.extend(self.cwd.iter().map(|cwd| format!("--cwd={cwd}")));
+        args.extend(self.client_id.iter().map(|id| format!("--client-id={id}")));
+        args.extend(
+            self.client_secret
+                .iter()
+                .map(|secret| format!("--client-secret={secret}")),
+        );
+        args.extend(
+            self.callback_port
+                .iter()
+                .map(|port| format!("--callback-port={port}")),
+        );
+        args.extend(
+            self.redirect_host
+                .iter()
+                .map(|host| format!("--redirect-host={host}")),
+        );
+        if self.force {
+            args.push("--mcp-force".to_string());
+        }
         if !self.command.is_empty() {
             args.push("--".to_string());
             args.extend(self.command.iter().cloned());
@@ -161,7 +180,7 @@ impl McpAddArgs {
 }
 
 fn scope_arg(scope: Option<McpScopeArg>) -> Option<String> {
-    with_value("--scope", scope.map(value_name))
+    scope.map(|scope| format!("--scope={}", value_name(scope)))
 }
 
 /// The name clap accepts for `value` on the command line.

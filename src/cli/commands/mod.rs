@@ -9,7 +9,6 @@ use mcp::McpCommand;
 use runs::RunsCommand;
 pub(super) use runs::refuse_queued_sandbox;
 use std::ffi::OsStr;
-use std::fmt::Display;
 use vault::VaultCommand;
 
 /// First words reserved for command groups. A prompt that begins with one of
@@ -58,29 +57,6 @@ impl HelpVerb {
             .chain(["--help".to_string()])
             .collect()
     }
-}
-
-fn present<const N: usize>(args: [Option<String>; N]) -> Vec<String> {
-    args.into_iter().flatten().collect()
-}
-
-/// Values are attached with `=` so one starting with `-` is not read back as
-/// a flag when the flat args are parsed again.
-fn with_value(flag: &str, value: Option<impl Display>) -> Option<String> {
-    value.map(|value| format!("{flag}={value}"))
-}
-
-fn switch(flag: &str, on: bool) -> Option<String> {
-    on.then(|| flag.to_string())
-}
-
-/// With no ids the flag stands alone, as typing it without a value does.
-fn ids_flag(flag: &str, ids: &[u64]) -> String {
-    if ids.is_empty() {
-        return flag.to_string();
-    }
-    let ids: Vec<String> = ids.iter().map(u64::to_string).collect();
-    format!("{flag}={}", ids.join(","))
 }
 
 /// Adds a tip on quoting to an unknown-verb error when the invocation starts
