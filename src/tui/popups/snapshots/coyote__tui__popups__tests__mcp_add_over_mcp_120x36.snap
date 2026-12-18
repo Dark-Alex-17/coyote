@@ -3,9 +3,9 @@ source: src/tui/popups/tests.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────── /mcp · Alt+O m ┐ 
+ ┌ MCP servers ─────────────────────────────────────────────────────────────────────────────────────── .mcp · Alt+O m ┐ 
  │     Server        Kind  State                           Tools  │ MCP servers                                       │ 
- │                    ┌ Add an MCP server ───────────────────────────────────────────── /mcp add ┐                    │ 
+ │                    ┌ Add an MCP server ───────────────────────────────────────────── .mcp add ┐                    │ 
  │                    │                                                                          │                    │ 
  │                    │ Server                                                                   │                    │ 
  │                    │ Name *            ▸ ▏                                                    │                    │ 

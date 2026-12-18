@@ -3,7 +3,7 @@ source: src/tui/popups/tests.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── /client · Alt+O c ┐ 
+ ┌ Clients ──────────────────────────────────────────────────────────────────────────────────────── .client · Alt+O c ┐ 
  │   Client     Provider          ┌ Add a client: provider ───────────── .client add ┐ ured                           │ 
  │                                │                                                  │                                │ 
  │                                │ / type to filter                                 │                                │ 

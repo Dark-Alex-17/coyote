@@ -3,7 +3,7 @@ source: src/tui/popups/tests.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                                                         
- ┌ Agents ────────────────────────────────────────────────────────────────────────────────────────── /agent · Alt+O a ┐ 
+ ┌ Agents ────────────────────────────────────────────────────────────────────────────────────────── .agent · Alt+O a ┐ 
  │   Agent       Description                              Sessions  │ No agents                                       │ 
  │                                                                  │                                                 │ 
  │                                                                  │                                                 │ 

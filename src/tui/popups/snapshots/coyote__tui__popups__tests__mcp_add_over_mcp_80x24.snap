@@ -3,7 +3,7 @@ source: src/tui/popups/tests.rs
 expression: "rows.join(\"\\n\")"
 ---
                                                                                 
-  ┌ Add an MCP server ─────────────────────────────────── /mcp add ─ 1-10/17 ┐  
+  ┌ Add an MCP server ─────────────────────────────────── .mcp add ─ 1-10/17 ┐  
   │                                                                          │  
   │ Server                                                                   ┃  
   │ Name *            ▸ ▏                                                    ┃  
