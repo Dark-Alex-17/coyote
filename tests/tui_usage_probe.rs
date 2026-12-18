@@ -1084,6 +1084,195 @@ mod popup_leave_lines_under_every_prefix {
     }
 }
 
+mod popup_editor_lines_under_slash {
+    //! Under `command_prefix: slash`, the pop-up actions that leave with
+    //! an editor command still run it: Skills `e` opens the skill's
+    //! SKILL.md, Skills `n` scaffolds a new skill, Roles `n` asks to
+    //! create the role and opens it, and MCP `E` opens `mcp.json`, each in
+    //! `$EDITOR`. The transcript echoes the slash spelling and the model
+    //! gets no request.
+    use std::fs;
+    use std::path::{Path, PathBuf};
+
+    use super::common::fake_llm::FakeLlm;
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const SKILLS: &str = "\u{250c}Skills";
+    const ROLES: &str = "\u{250c}Roles";
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// A slash-prefix config on a fake LLM, a recording `$EDITOR`, and
+    /// `seed` run on the config dir before boot.
+    fn boot(scenario: &str, fake: &FakeLlm, seed: impl Fn(&Path)) -> (Pty, TempDirGuard, PathBuf) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_fake_llm_config_with(&dir, fake, "command_prefix: slash\n");
+        seed(&dir);
+        let launched = dir.join("editor-launched");
+        let editor = recording_editor(&dir, &launched);
+        let mut pty = spawn_tui(&dir, &[("EDITOR", &editor), ("VISUAL", &editor)]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard, launched)
+    }
+
+    fn install_skill(dir: &Path, name: &str) -> PathBuf {
+        let at = dir.join("skills").join(name);
+        fs::create_dir_all(&at).unwrap();
+        fs::write(
+            at.join("SKILL.md"),
+            format!("---\ndescription: Probe skill {name}\n---\nBody of {name}.\n"),
+        )
+        .unwrap();
+        at
+    }
+
+    /// Skills `e` on the only global skill opens its SKILL.md in the
+    /// editor under slash; no model request.
+    #[test]
+    fn slash_skills_e_opens_the_skill_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-skill-e", &fake, |dir| {
+            install_skill(dir, "solo-q1");
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"k");
+        frame(&mut pty, |f| f.contains(SKILLS) && f.contains("solo-q1"));
+        key(&mut pty, b"/");
+        pty.send(b"solo-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"e");
+        wait_for_file(&mut pty, &launched, "the editor Skills `e` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = guard.0.join("skills").join("solo-q1").join("SKILL.md");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`e` under slash did not open the skill's SKILL.md: {opened}\n{}",
+            squeezed(&since(&pty, at))
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Skills `e` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// Skills `n` + a name scaffolds `skills/<name>/SKILL.md` and opens it
+    /// in the editor under slash; no model request.
+    #[test]
+    fn slash_skills_n_creates_the_skill_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-skill-n", &fake, |dir| {
+            install_skill(dir, "seed-q1");
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"k");
+        frame(&mut pty, |f| f.contains(SKILLS) && f.contains("seed-q1"));
+        key(&mut pty, b"n");
+        frame(&mut pty, |f| f.contains("Newskill"));
+        pty.send(b"fresh-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_file(&mut pty, &launched, "the editor Skills `n` launches");
+        let want = guard.0.join("skills").join("fresh-q1").join("SKILL.md");
+        let opened = fs::read_to_string(&launched).unwrap();
+        assert!(
+            opened.starts_with(want.to_str().unwrap()) && want.exists(),
+            "`n` under slash did not scaffold the skill: {opened}\n{}",
+            squeezed(&since(&pty, at))
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(seen.contains("/skillfresh-q1"), "no `/skill` echo:\n{seen}");
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Skills `n` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// Roles `n` + a name asks "Create a new role?" and `y` opens the new
+    /// role file in the editor under slash; no model request.
+    #[test]
+    fn slash_roles_n_creates_the_role_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-role-n", &fake, |dir| {
+            let roles = dir.join("roles");
+            fs::create_dir_all(&roles).unwrap();
+            fs::write(roles.join("probe-q1.md"), "You review q1.\n").unwrap();
+        });
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"r");
+        frame(&mut pty, |f| f.contains(ROLES) && f.contains("probe-q1"));
+        key(&mut pty, b"n");
+        frame(&mut pty, |f| f.contains("Newrole"));
+        pty.send(b"fresh-role-q1").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(&mut pty, "Create a new role?", at, "the create prompt");
+        key(&mut pty, b"y");
+        wait_for_file(&mut pty, &launched, "the editor Roles `n` launches");
+        let want = guard.0.join("roles").join("fresh-role-q1.md");
+        let opened = fs::read_to_string(&launched).unwrap();
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`n` under slash did not open the new role: {opened}"
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(
+            seen.contains("/rolefresh-role-q1"),
+            "no `/role` echo:\n{seen}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "Roles `n` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+
+    /// MCP `E` opens `mcp.json` in the editor under slash; the echo is
+    /// `/edit mcp-config` and the model gets no request.
+    #[test]
+    fn slash_mcp_e_opens_the_mcp_config_in_the_editor() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, guard, launched) = boot("probe-q1-slash-mcp-e", &fake, |dir| {
+            fs::write(
+                dir.join("mcp.json"),
+                "{\"mcpServers\": {\"alpha-q1\": {\"type\": \"stdio\", \
+                 \"command\": \"echo\", \"args\": [\"hi\"]}}}\n",
+            )
+            .unwrap();
+        });
+        pty.send(b"/mcp").unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        frame(&mut pty, |f| {
+            f.contains("MCPservers") && f.contains("alpha-q1")
+        });
+        let at = pty.raw().len();
+        key(&mut pty, b"E");
+        wait_for_file(&mut pty, &launched, "the editor MCP `E` launches");
+        let opened = fs::read_to_string(&launched).unwrap();
+        let want = guard.0.join("mcp.json");
+        assert!(
+            opened.starts_with(want.to_str().unwrap()),
+            "`E` under slash did not open mcp.json: {opened}"
+        );
+        let seen = squeezed(&since(&pty, at));
+        assert!(
+            seen.contains("/editmcp-config") && !seen.contains("Unknowncommand"),
+            "no `/edit mcp-config` echo:\n{seen}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(fake.served(), 0, "MCP `E` sent a request to the model");
+        quit_and_check(&mut pty);
+    }
+}
+
 mod sessions_popup {
     //! The Sessions pop-up from a bare `/session` or Alt+O s: Enter on its
     //! first row starts a temporary session, rows sit under Today / This
