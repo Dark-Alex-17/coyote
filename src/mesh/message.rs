@@ -2196,8 +2196,7 @@ pub(crate) struct SendOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Departure {
     /// Its farewell arrived at this time, by this node's clock. Until it announces again
-    /// or reaches this node over one, it is tried over a link only while a path to it is
-    /// held.
+    /// or reaches this node over one, it is tried over a link only on a path heard since.
     Left(SystemTime),
     /// No path to it is held; `last_seen` is its latest announce.
     NoRoute { last_seen: SystemTime },
@@ -2249,7 +2248,7 @@ pub(crate) const HELD_REPLY_FOR_DEPARTED: &str =
 /// Why a send or access request to a peer that said it left was not tried over a link,
 /// as the debug log says it.
 pub(crate) const NO_LINK_TRIED_TO_A_LEFT_PEER: &str =
-    "it said it left the mesh and no path to it is held, so no link was tried";
+    "it said it left the mesh and no path to it was heard since, so no link was tried";
 
 /// What a sender is told when a peer that had gone gets its message held by the
 /// propagation node: `bob left 2h ago; held at the propagation node, delivered to any of
@@ -3060,9 +3059,9 @@ impl MeshRuntime {
     /// a dropped link is a link failure and is stored too. Posts to
     /// the propagation node queue behind `posting`, since `propagate` needs one caller
     /// per node at a time. A peer that said it left the mesh is tried over a link while
-    /// the send may be stored only when a path to it is held; with none, its message is
-    /// stored at once. The outcome of a stored send says how the peer had gone, if it
-    /// had.
+    /// the send may be stored only when a path to it was heard since it left; with a
+    /// path held from before, or none, its message is stored at once. The outcome of a
+    /// stored send says how the peer had gone, if it had.
     pub(crate) async fn send_peer_with(
         &self,
         destination_hex: &str,
@@ -3146,14 +3145,16 @@ impl MeshRuntime {
         let desc = route.desc;
         let dest8 = short(&destination);
         let (kind, id) = (message.kind, message.id.as_str());
-        // A peer that said it left is tried over a link only while a path to it is held,
+        // A peer that said it left is tried over a link only on a path heard since then,
         // which is read only when it decides the try. A send that may go only over a link
         // still tries it, and so does a bulletin, whose fan-out reports each recipient on
         // its own row; a farewell is a bulletin, so its legs pay no read.
-        let skips_link = options.store_and_forward
-            && message.kind != PeerKind::Bulletin
-            && peer.left_at.is_some()
-            && !self.path_known(&destination).await;
+        let skips_link = match peer.left_at {
+            Some(left_at) if options.store_and_forward && message.kind != PeerKind::Bulletin => {
+                !self.path_heard_since(&destination, left_at).await
+            }
+            _ => false,
+        };
         let attempt = if skips_link {
             None
         } else {
@@ -3772,6 +3773,20 @@ impl MeshRuntime {
             return false;
         };
         self.routed(&[hash]).await.contains(&hash)
+    }
+
+    /// Whether a path to `destination_hex` was heard after `since`, from one
+    /// `Routes::heard_since` read; false once the node has stopped.
+    pub(crate) async fn path_heard_since(&self, destination_hex: &str, since: SystemTime) -> bool {
+        let Some(hash) = canonical_hash(destination_hex)
+            .and_then(|hex| AddressHash::new_from_hex_string(&hex).ok())
+        else {
+            return false;
+        };
+        match self.transport_handle().await {
+            Some(transport) => self.routes(&transport).heard_since(&hash, since).await,
+            None => false,
+        }
     }
 
     /// How the peer at `destination_hex` had gone, as its row reads now and given whether

@@ -436,6 +436,26 @@ impl Routes<'_> {
         }
     }
 
+    /// Whether a path to `destination` was heard after `since`, from one read of rnsd's
+    /// path table: its live row, last heard as `facts()` reads it, or this node's own
+    /// path when rnsd is unknown or could not be read. A path held from before `since`
+    /// is not.
+    pub(crate) async fn heard_since(&self, destination: &AddressHash, since: SystemTime) -> bool {
+        let own = self
+            .transport
+            .path_interface(destination)
+            .await
+            .map(|path| path.learned_at);
+        match self.rnsd_row(destination).await {
+            // A row whose timestamp is zero was dropped and not culled yet.
+            RnsdRow::Row(row) => {
+                row.timestamp > 0.0 && last_heard(learned_at(row.timestamp), own) > since
+            }
+            RnsdRow::None => false,
+            RnsdRow::Unreadable => own.is_some_and(|learned| learned > since),
+        }
+    }
+
     /// What is known of the path to `destination`: rnsd's row and its interface's state
     /// when the node attaches to an rnsd that holds one, this node's own path otherwise.
     pub(crate) async fn facts(&self, destination: &AddressHash) -> RouteFacts {

@@ -777,9 +777,9 @@ impl MeshRuntime {
     /// exchange reached the peer, so nothing is held for later.
     /// A request whose upload ran out before the peer had all of it falls back too: the
     /// peer never read it, so the stored copy cannot land twice.
-    /// A peer that said it left the mesh is tried over a link only when a path to it is
-    /// held; with none, the request goes to the propagation node at once, and the
-    /// outcome says the peer left.
+    /// A peer that said it left the mesh is tried over a link only when a path to it was
+    /// heard since it left; with a path held from before, or none, the request goes to
+    /// the propagation node at once, and the outcome says the peer left.
     pub(crate) async fn request_access_wire(
         &self,
         destination: &DestinationDesc,
@@ -789,11 +789,13 @@ impl MeshRuntime {
         let dest_hex = destination.address_hash.to_hex_string();
         let dest8 = short(&dest_hex);
         let id = request.id.as_str();
-        // Whether a path is held is read only for a peer that said it left, the one case
-        // where it decides the try.
-        let attempt = if matches!(self.departure(&dest_hex, true), Some(Departure::Left(_)))
-            && !self.path_known(&dest_hex).await
-        {
+        // Whether a path was heard since is read only for a peer that said it left, the
+        // one case where it decides the try.
+        let skips_link = match self.departure(&dest_hex, true) {
+            Some(Departure::Left(left_at)) => !self.path_heard_since(&dest_hex, left_at).await,
+            _ => false,
+        };
+        let attempt = if skips_link {
             None
         } else {
             Some(
