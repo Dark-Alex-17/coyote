@@ -1,0 +1,92 @@
+use crate::cli::completer::secrets_completer;
+use clap::{Args, Subcommand};
+use clap_complete::ArgValueCompleter;
+
+#[derive(Args, Debug)]
+pub(in crate::cli) struct VaultCommand {
+    #[command(subcommand)]
+    verb: VaultVerb,
+}
+
+impl VaultCommand {
+    pub(super) fn flat_args(&self) -> Vec<String> {
+        self.verb.flat_args()
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum VaultVerb {
+    /// Add a secret to the Coyote vault
+    #[command(after_help = "Example:\n  coyote vault add OPENAI_API_KEY")]
+    Add {
+        #[arg(value_name = "SECRET_NAME")]
+        name: String,
+    },
+    /// Decrypt a secret from the Coyote vault and print the plaintext
+    #[command(after_help = "Example:\n  coyote vault get OPENAI_API_KEY")]
+    Get {
+        #[arg(value_name = "SECRET_NAME", add = ArgValueCompleter::new(secrets_completer))]
+        name: String,
+    },
+    /// Update an existing secret in the Coyote vault
+    #[command(after_help = "Example:\n  coyote vault update OPENAI_API_KEY")]
+    Update {
+        #[arg(value_name = "SECRET_NAME", add = ArgValueCompleter::new(secrets_completer))]
+        name: String,
+    },
+    /// Delete a secret from the Coyote vault
+    #[command(after_help = "Example:\n  coyote vault delete OPENAI_API_KEY")]
+    Delete {
+        #[arg(value_name = "SECRET_NAME", add = ArgValueCompleter::new(secrets_completer))]
+        name: String,
+    },
+    /// List all secrets stored in the Coyote vault
+    #[command(after_help = "Example:\n  coyote vault list")]
+    List,
+}
+
+impl VaultVerb {
+    /// Names are attached with `=` so one starting with `-` is not read back
+    /// as a flag when the flat args are parsed again.
+    fn flat_args(&self) -> Vec<String> {
+        let (flag, name) = match self {
+            Self::Add { name } => ("--add-secret", name),
+            Self::Get { name } => ("--get-secret", name),
+            Self::Update { name } => ("--update-secret", name),
+            Self::Delete { name } => ("--delete-secret", name),
+            Self::List => return vec!["--list-secrets".to_string()],
+        };
+        vec![format!("{flag}={name}")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::cli::Cli;
+    use clap::Parser;
+
+    fn flat_args(args: &[&str]) -> Vec<String> {
+        let mut full_args = vec!["coyote"];
+        full_args.extend_from_slice(args);
+        Cli::try_parse_from(full_args)
+            .unwrap()
+            .command
+            .unwrap()
+            .flat_args()
+    }
+
+    #[test]
+    fn each_vault_verb_translates_to_its_flag() {
+        let cases: [(&[&str], &[&str]); 5] = [
+            (&["vault", "add", "KEY"], &["--add-secret=KEY"]),
+            (&["vault", "get", "KEY"], &["--get-secret=KEY"]),
+            (&["vault", "update", "KEY"], &["--update-secret=KEY"]),
+            (&["vault", "delete", "KEY"], &["--delete-secret=KEY"]),
+            (&["vault", "list"], &["--list-secrets"]),
+        ];
+
+        for (args, flat) in cases {
+            assert_eq!(flat_args(args), flat, "{args:?}");
+        }
+    }
+}
