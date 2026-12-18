@@ -27,12 +27,19 @@ fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {
         .unwrap()
 }
 
-/// Top-level commands clap offers next to an optional flag value.
-const COMMANDS: &[&str] = &["vault"];
+/// Top-level command groups. Clap offers them where a flag's value is optional.
+const GROUP_WORDS: &[&str] = &["vault"];
+
+/// Run flags whose value is optional (`num_args = 0..`).
+const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-start", "--run-pause"];
+
+/// Run flags whose value is required.
+const REQUIRED_VALUE_FLAGS: [&str; 4] =
+    ["--run-show", "--run-log", "--run-follow", "--run-enqueue"];
 
 /// The values `COMPLETE=bash` offers for the last of `words` typed after
-/// `coyote`. Flags and commands are left out: clap also offers them where a
-/// flag's value is optional, as for `--run-kill`.
+/// `coyote`, sorted. Flags are left out: clap also offers them where a flag's
+/// value is optional, as for `--run-kill`.
 fn complete(sandbox: &RunsSandbox, words: &[&str]) -> Vec<String> {
     let output = sandbox
         .command()
@@ -45,26 +52,45 @@ fn complete(sandbox: &RunsSandbox, words: &[&str]) -> Vec<String> {
         .output()
         .unwrap();
     assert!(output.status.success(), "{}", describe(&output));
-    String::from_utf8_lossy(&output.stdout)
+    let mut values: Vec<String> = String::from_utf8_lossy(&output.stdout)
         .lines()
-        .filter(|line| !line.is_empty() && !line.starts_with('-') && !COMMANDS.contains(line))
+        .filter(|line| !line.is_empty() && !line.starts_with('-'))
         .map(ToString::to_string)
-        .collect()
+        .collect();
+    values.sort();
+    values
+}
+
+/// `values` plus the group words, sorted the way `complete` returns them.
+fn with_group_words(values: &[&str]) -> Vec<String> {
+    let mut all: Vec<String> = values
+        .iter()
+        .chain(GROUP_WORDS)
+        .map(ToString::to_string)
+        .collect();
+    all.sort();
+    all
 }
 
 #[test]
-fn with_no_daemon_the_run_flags_complete_to_nothing_and_no_daemon_starts() {
+fn with_no_daemon_the_run_flags_offer_no_run_ids_and_no_daemon_starts() {
     let sandbox = RunsSandbox::new("cache");
 
-    for flag in [
-        "--run-group",
-        "--run-group-remove",
-        "--run-kill",
-        "--run-show",
-    ] {
-        assert!(
-            complete(&sandbox, &[flag, ""]).is_empty(),
-            "{flag} offered candidates with no daemon"
+    for flag in ["--run-group", "--run-group-remove"]
+        .into_iter()
+        .chain(REQUIRED_VALUE_FLAGS)
+    {
+        assert_eq!(
+            complete(&sandbox, &[flag, ""]),
+            Vec::<String>::new(),
+            "{flag}"
+        );
+    }
+    for flag in OPTIONAL_VALUE_FLAGS {
+        assert_eq!(
+            complete(&sandbox, &[flag, ""]),
+            with_group_words(&[]),
+            "{flag}"
         );
     }
 
@@ -91,7 +117,14 @@ fn a_serving_daemon_offers_its_groups_and_run_ids() {
         complete(sandbox, &["--run-group-remove", ""]),
         ["default", "reviews"]
     );
-    for flag in ["--run-kill", "--run-show", "--run-enqueue"] {
+    for flag in REQUIRED_VALUE_FLAGS {
         assert_eq!(complete(sandbox, &[flag, ""]), [id.as_str()], "{flag}");
+    }
+    for flag in OPTIONAL_VALUE_FLAGS {
+        assert_eq!(
+            complete(sandbox, &[flag, ""]),
+            with_group_words(&[id.as_str()]),
+            "{flag}"
+        );
     }
 }

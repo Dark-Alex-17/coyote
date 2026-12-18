@@ -817,29 +817,6 @@ mod tests {
     }
 
     #[test]
-    fn each_vault_verb_desugars_to_the_same_cli_as_its_flag() {
-        let cases: [(&[&str], &[&str]); 5] = [
-            (&["vault", "add", "KEY"], &["--add-secret=KEY"]),
-            (&["vault", "get", "KEY"], &["--get-secret=KEY"]),
-            (&["vault", "update", "KEY"], &["--update-secret=KEY"]),
-            (&["vault", "delete", "KEY"], &["--delete-secret=KEY"]),
-            (&["vault", "list"], &["--list-secrets"]),
-        ];
-
-        for (verb, flags) in cases {
-            let desugared = desugar(verb);
-            let flat = parse(flags);
-            assert_eq!(desugared.add_secret, flat.add_secret, "{verb:?}");
-            assert_eq!(desugared.get_secret, flat.get_secret, "{verb:?}");
-            assert_eq!(desugared.update_secret, flat.update_secret, "{verb:?}");
-            assert_eq!(desugared.delete_secret, flat.delete_secret, "{verb:?}");
-            assert_eq!(desugared.list_secrets, flat.list_secrets, "{verb:?}");
-            assert!(desugared.command.is_none(), "{verb:?}");
-            assert_eq!(desugared.desugared_args.unwrap(), flags, "{verb:?}");
-        }
-    }
-
-    #[test]
     fn a_secret_name_starting_with_a_dash_survives_desugaring() {
         let desugared = desugar(&["vault", "get", "--", "-x"]);
         assert_eq!(desugared.get_secret.as_deref(), Some("-x"));

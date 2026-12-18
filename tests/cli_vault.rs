@@ -331,6 +331,49 @@ fn deleting_a_stored_secret_succeeds_through_the_verb_and_the_flag() {
     }
 }
 
+/// `help` alone is a one-word prompt, not clap's help subcommand: it reaches
+/// the model exactly as its quoted form does.
+#[test]
+fn a_lone_help_word_is_sent_as_a_prompt() {
+    let sandbox = VaultSandbox::new();
+
+    let output = sandbox.run(&["help"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("Usage:"), "{}", describe(&output));
+    assert!(stdout.contains("help"), "{}", describe(&output));
+}
+
+/// Without a vault password file every verb fails exactly as its flag does:
+/// same exit code, same stdout and stderr, vault file untouched.
+#[test]
+fn each_verb_fails_as_its_flag_without_a_vault_password() {
+    let cases: [(&[&str], &[&str]); 3] = [
+        (&["vault", "list"], &["--list-secrets"]),
+        (
+            &["vault", "get", SEEDED_SECRET],
+            &["--get-secret", SEEDED_SECRET],
+        ),
+        (
+            &["vault", "delete", SEEDED_SECRET],
+            &["--delete-secret", SEEDED_SECRET],
+        ),
+    ];
+    let unlock = |sandbox: VaultSandbox| {
+        fs::remove_file(sandbox.config_dir().join("vault-pass")).unwrap();
+        sandbox
+    };
+
+    for (verb, flag) in cases {
+        let verb_sandbox = unlock(VaultSandbox::new());
+        let flag_sandbox = unlock(VaultSandbox::new());
+        let by_verb = observe(&verb_sandbox, verb);
+        let by_flag = observe(&flag_sandbox, flag);
+        assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
+    }
+}
+
 /// The verb passes its name through: a stored and a missing name give
 /// different results, so a dropped or swapped argument fails here.
 #[test]
