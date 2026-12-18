@@ -3966,8 +3966,10 @@ enum Unrouted {
 /// runs up to `PATH_REQUEST_TIMEOUT` and Ctrl-C ends it like the request that follows. A
 /// held description whose path expired is returned at once too, but the request's link
 /// asks for the path, so the same line is printed before that wait, except for a peer
-/// that said it left, whose request waits only a short grace for that path. Every route
-/// is a foreground one, since each verb that links over it is a command the user typed.
+/// that said it left: a request that links to it waits at most `GONE_PATH_GRACE` for the
+/// path, and an access request is stored without a link when no path to it was heard
+/// since it left. Every route is a foreground one, since each verb that links over it is
+/// a command the user typed.
 /// `asked` says the command just asked the mesh for the unheard session, so the route
 /// is a first contact; it changes nothing about the path asking above.
 async fn route_to(
@@ -39787,11 +39789,10 @@ mod tests {
 
             /// A trusted peer that said it left, to which no path is held, is tried over no
             /// link and waited on for no path, though it would answer: with no propagation
-            /// node known,
-            /// `.mesh messaging send`, `.mesh files request` and mesh__send, mesh__ask and
-            /// mesh__request_access each say at once that it is unreachable and queue
-            /// nothing, and `.mesh messaging sent` shows the question still open to it
-            /// beside `peer left`.
+            /// node known, `.mesh messaging send`, `.mesh files request` and mesh__send,
+            /// mesh__ask and mesh__request_access each say at once that it is unreachable
+            /// and queue nothing, and `.mesh messaging sent` shows the question still open
+            /// to it beside `peer left`.
             #[test]
             #[serial]
             fn a_peer_that_said_it_left_is_not_tried_and_pending_says_it_left() {
