@@ -2190,8 +2190,9 @@ pub(crate) struct SendOutcome {
 }
 
 /// How a peer had gone: it said it was leaving the mesh, which lasts until it announces
-/// again or is heard over a link, or its link failed and no path to it was left after
-/// asking the network for a new one.
+/// again or is heard over a link, or its link failed and no path to it was held after
+/// the send, read from rnsd or this node's own paths. The path was dropped and asked for
+/// only when the failed try recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Departure {
     /// Its farewell arrived at this time, by this node's clock. Nothing is tried over a
@@ -3067,7 +3068,7 @@ impl MeshRuntime {
         options: PeerSendOptions,
     ) -> Result<SendOutcome, SendError> {
         let outcome = self
-            .send_peer_inner(destination_hex, message, options, true)
+            .send_peer_inner(destination_hex, message, options, false)
             .await;
         // A bulletin's fan-out reports once, through `mesh.bulletin.sent`.
         if message.kind != PeerKind::Bulletin {
@@ -3091,7 +3092,7 @@ impl MeshRuntime {
         outcome
     }
 
-    /// `reads_route` is false for a farewell leg, whose outcome never says how the peer
+    /// `farewell_leg` is true only for a farewell, whose outcome never says how the peer
     /// had gone: it skips the path-table read after a failed link, which beside an rnsd
     /// that does not answer would take the whole farewell budget from the post, and its
     /// link is tried once, with no path dropped or asked for, before the post.
@@ -3100,7 +3101,7 @@ impl MeshRuntime {
         destination_hex: &str,
         message: &OutboundPeer,
         options: PeerSendOptions,
-        reads_route: bool,
+        farewell_leg: bool,
     ) -> Result<SendOutcome, SendError> {
         // The error text names the destination, so a value that is not a hash is
         // cleaned before it can carry anything into a hook or the model's view.
@@ -3153,11 +3154,11 @@ impl MeshRuntime {
             None
         } else {
             let body = to_request_body(message, unix_now());
-            Some(if reads_route {
-                self.request(&desc, MESSAGE_PATH, body, request).await
-            } else {
+            Some(if farewell_leg {
                 self.request_without_recovery(&desc, MESSAGE_PATH, body, request)
                     .await
+            } else {
+                self.request(&desc, MESSAGE_PATH, body, request).await
             })
         };
         let unreachable = match attempt {
@@ -3241,11 +3242,13 @@ impl MeshRuntime {
             Some(err) => redact_hashes(&err.to_string()),
             None => NO_LINK_TRIED_TO_A_LEFT_PEER.to_string(),
         };
-        // A failed link has dropped the path and asked for a new one by now, so whether
-        // rnsd holds a path again says whether the peer still has a route.
+        // A failed link dropped the path and asked for a new one only if its try
+        // recovered, which it does not inside the drop-ask cooldown or for a farewell
+        // leg; otherwise rnsd's held path stands. Either way, whether a path is held now
+        // says whether the peer still has a route.
         let departed = Departure::of(
             &peer,
-            !reads_route
+            farewell_leg
                 || peer.left_at.is_some()
                 || unreachable.is_none()
                 || self.path_known(&destination).await,
@@ -3462,7 +3465,7 @@ impl MeshRuntime {
                 (&delivered, &held, &skip_reasons, &message, &transport);
             async move {
                 let via = if leg.direct {
-                    self.send_peer_inner(&leg.peer.destination_hash, message, options, false)
+                    self.send_peer_inner(&leg.peer.destination_hash, message, options, true)
                         .await
                         .map(|sent| sent.via)
                         .map_err(|err| {

@@ -857,8 +857,10 @@ impl MeshRuntime {
                 }
             }),
         };
-        // The row is read again after the attempt: a failed link has dropped the path and
-        // asked for a new one by now.
+        // The row is read again after the attempt. A failed link dropped the path and
+        // asked for a new one only if its try recovered, which it does not inside the
+        // drop-ask cooldown; otherwise rnsd's held path stands, so the read says whether a
+        // route is held now.
         let departed = self.departure(
             &dest_hex,
             unreachable.is_none() || self.path_known(&dest_hex).await,

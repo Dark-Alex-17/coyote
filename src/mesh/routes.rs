@@ -36,7 +36,7 @@ use std::time::{Duration, SystemTime};
 /// tick, a quarter second, so this leaves room for a loaded host.
 const SETTLE_BUDGET: Duration = Duration::from_secs(2);
 /// Bound on one path-table or first-hop read from rnsd.
-const PATH_READ_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const PATH_READ_BUDGET: Duration = Duration::from_secs(2);
 /// Reticulum's `DEFAULT_PER_HOP_TIMEOUT`, which a link's establishment timeout adds per
 /// hop, and the first hop's figure when rnsd cannot be asked for it.
 const PER_HOP: Duration = Duration::from_secs(6);

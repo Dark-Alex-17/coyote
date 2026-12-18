@@ -16289,6 +16289,109 @@ mod tests {
         relay.stop().await;
     }
 
+    /// A background send whose link carries the message and draws no answer, beside an rnsd
+    /// that has stopped answering reads of its path table, is held at the propagation node
+    /// once the post-attempt read gives up at `PATH_READ_BUDGET`. The try fails at
+    /// `request_timeout` over a link that came up, which recovery leaves alone, so no route
+    /// read, drop or path wait comes before that read and it is the one rnsd wait after the
+    /// link. The departure comes from this node's own path, which the peer's announce left
+    /// in place: a route is held, so it reads none. The slack covers the post to the
+    /// propagation node, a link and an upload over the local relay that take one to two
+    /// seconds here, and still fails a read that waits a second budget.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_send_beside_an_rnsd_that_stops_answering_is_held_within_the_read_budget() {
+        use crate::mesh::message::{PeerSendOptions, PeerVia, SendOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::routes::PATH_READ_BUDGET;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-hung-read-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let hang = Arc::new(AtomicBool::new(false));
+        let rnsd = FakeRnsd::holding_until(
+            vec![AddressHash::new_from_hex_string(&to).unwrap()],
+            hang.clone(),
+        )
+        .await;
+        let rnsd_dir = TempDir::new("node-hung-read-rnsd");
+        let node = TestNode::new("node-hung-read")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop_answering();
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        let request_timeout = Duration::from_secs(1);
+        let options = PeerSendOptions {
+            request: RequestOptions {
+                request_timeout,
+                link_timeout: Duration::from_secs(1),
+                ..PeerSendOptions::default().request
+            },
+            ..PeerSendOptions::default()
+        };
+        let before = rnsd.path_table_reads();
+        hang.store(true, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let sent = node.runtime.send_peer_with(&to, &message, options).await;
+        let took = started.elapsed();
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: None,
+            }),
+            "after {took:?}"
+        );
+        let bound = request_timeout + PATH_READ_BUDGET + Duration::from_secs(3);
+        assert!(took < bound, "the send took {took:?}, past {bound:?}");
+        assert_eq!(stub.seen().len(), 1, "the link carried the message");
+        assert_eq!(
+            rnsd.path_table_reads(),
+            before + 1,
+            "only the post-attempt read went to rnsd"
+        );
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the message");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+        posting.stop().await;
+        relay.stop().await;
+    }
+
     /// A farewell to a peer that went away, over a path a network change marked suspect,
     /// is held at the propagation node as soon as its one link fails: rnsd is never told
     /// to drop the path, and the mark stays for the next request that recovers.
