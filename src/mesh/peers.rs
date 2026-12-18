@@ -534,8 +534,9 @@ impl PeerTable {
 
     /// Whether a fresh path response stamped `stamp` was made by the instance about now:
     /// its emission, moved onto this node's clock by the offset plain announces taught,
-    /// is within `CURRENT_EMISSION_MS` of `now` on either side. Only such a response says
-    /// the instance is there; one a relay answers from a copy it stored, perhaps from
+    /// is within `CURRENT_EMISSION_MS` of `now` on either side. Of the path responses no
+    /// newer than the row's latest announce, only such a response says the instance is
+    /// there; one a relay answers from a copy it stored, perhaps from
     /// before the instance left, says only where it was. Without a learnt offset, as
     /// after a restart, nothing can tell the two apart, so none is. An emission is cut to
     /// whole seconds, which only makes it read older, so the bound ahead needs no
