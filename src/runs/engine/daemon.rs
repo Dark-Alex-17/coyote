@@ -27,6 +27,8 @@ struct DaemonInfo {
 /// SIGINT or a shutdown request; pueue then removes the socket and the pid
 /// file and exits the process itself, so this returns only on an error.
 pub(crate) async fn run_daemon() -> Result<()> {
+    #[cfg(windows)]
+    leave_own_console();
     let paths = RunsPaths::resolve();
     create_runs_dir(&paths)?;
     if let Ok(mut engine) = Engine::connect(&paths).await
@@ -89,6 +91,23 @@ pub(crate) async fn run_daemon() -> Result<()> {
     pueue::daemon::run(Some(settings_file), None, false)
         .await
         .map_err(|error| anyhow!("The runs daemon stopped: {error:#}"))
+}
+
+/// Started at logon from the Run key, the daemon gets a console window of
+/// its own; with no other process attached it lets the console go, which
+/// closes the window. Started from a shell it shares the shell's console and
+/// keeps it, and `spawn_daemon` starts it with no console at all.
+#[cfg(windows)]
+fn leave_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut attached = [0u32; 2];
+    // SAFETY: the buffer outlives the call and its length is the one passed.
+    let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) };
+    if count == 1 {
+        // SAFETY: FreeConsole takes no arguments, and stderr is pointed at
+        // the daemon log once the daemon starts.
+        unsafe { FreeConsole() };
+    }
 }
 
 /// Opens the daemon log for the watcher, after a line naming the daemon

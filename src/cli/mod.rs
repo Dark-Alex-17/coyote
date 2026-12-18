@@ -67,6 +67,7 @@ pub enum McpScopeArg {
 				"run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
 				"run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
 				"run_stash", "run_enqueue", "run_clean", "run_group_add", "run_group_remove",
+				"install_daemon", "uninstall_daemon",
 			])
 			.multiple(false)
 	),
@@ -203,7 +204,8 @@ pub struct Cli {
             "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
             "run_show", "run_log", "run_lines", "run_follow", "run_wait", "run_start",
             "run_pause", "run_kill", "run_rerun", "run_remove", "run_stash", "run_enqueue",
-            "run_clean", "run_group_add", "run_group_remove", "run_parallel",
+            "run_clean", "run_group_add", "run_group_remove", "run_parallel", "install_daemon",
+            "uninstall_daemon",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -412,11 +414,18 @@ pub struct Cli {
         conflicts_with_all = [
             "run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
             "run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
-            "run_stash", "run_enqueue", "run_clean", "run_group_remove",
+            "run_stash", "run_enqueue", "run_clean", "run_group_remove", "install_daemon",
+            "uninstall_daemon",
         ],
         help_heading = RUNS_HELP_HEADING
     )]
     pub run_parallel: Option<usize>,
+    /// Start the runs daemon at login, so queued and scheduled runs resume after a reboot
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub install_daemon: bool,
+    /// Stop starting the runs daemon at login; a daemon with active runs keeps serving
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub uninstall_daemon: bool,
 
     /// Install assets from a remote git repository (a URL or <owner>/<repo> shorthand, optionally suffixed with #<ref>), or update an already-installed bundle by name
     #[arg(
