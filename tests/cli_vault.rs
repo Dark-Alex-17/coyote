@@ -191,6 +191,24 @@ fn a_bare_vault_prints_its_help_as_a_usage_error() {
             "{verb} missing from the vault help:\n{stderr}"
         );
     }
+    assert!(
+        stderr.contains("Examples:\n  coyote vault list"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn vault_help_exits_zero_and_shows_an_example() {
+    let sandbox = VaultSandbox::new();
+
+    let output = sandbox.run(&["vault", "--help"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Examples:\n  coyote vault list"),
+        "{stdout}"
+    );
 }
 
 #[test]
@@ -275,6 +293,49 @@ fn each_vault_verb_behaves_exactly_as_its_flag() {
     }
 }
 
+/// Deleting needs no decryption, so it succeeds on the seeded entry. A verb
+/// mapped to the wrong flag, or a dropped name, would leave the entry behind
+/// or fail.
+#[test]
+fn deleting_a_stored_secret_succeeds_through_the_verb_and_the_flag() {
+    for args in [
+        &["vault", "delete", SEEDED_SECRET][..],
+        &["--delete-secret", SEEDED_SECRET][..],
+    ] {
+        let sandbox = VaultSandbox::new();
+        let (code, stdout, _, vault_file) = observe(&sandbox, args);
+
+        assert_eq!(code, Some(0), "{args:?}: {stdout}");
+        assert!(stdout.contains(SEEDED_SECRET), "{args:?}: {stdout}");
+        assert!(
+            !vault_file.contains(SEEDED_SECRET),
+            "{args:?}: {vault_file}"
+        );
+
+        let listed = sandbox.run(&["vault", "list"]);
+        assert!(
+            !String::from_utf8_lossy(&listed.stdout).contains(SEEDED_SECRET),
+            "{}",
+            describe(&listed)
+        );
+    }
+}
+
+/// The verb passes its name through: a stored and a missing name give
+/// different results, so a dropped or swapped argument fails here.
+#[test]
+fn a_verb_acts_on_the_name_it_was_given() {
+    let sandbox = VaultSandbox::new();
+
+    let stored = observe(&sandbox, &["vault", "get", SEEDED_SECRET]);
+    let missing = observe(&sandbox, &["vault", "get", "MISSING"]);
+    assert_ne!(stored, missing);
+
+    let missing = observe(&sandbox, &["vault", "delete", "MISSING"]);
+    assert_ne!(missing.0, Some(0), "{missing:?}");
+    assert!(missing.3.contains(SEEDED_SECRET), "{missing:?}");
+}
+
 #[test]
 fn a_verb_without_its_secret_name_is_a_usage_error_without_the_tip() {
     let sandbox = VaultSandbox::new();
@@ -352,5 +413,110 @@ fn a_quoted_vault_prompt_reaches_the_model() {
         String::from_utf8_lossy(&quoted.stdout).contains("vault is cool"),
         "{}",
         describe(&quoted)
+    );
+}
+
+#[test]
+fn vault_list_matches_list_secrets_on_a_cold_vault() {
+    let sandbox = VaultSandbox::new();
+    fs::remove_file(sandbox.xdg_dir().join("coyote").join("vault.yml")).unwrap();
+
+    let by_verb = observe(&sandbox, &["vault", "list"]);
+    let by_flag = observe(&sandbox, &["--list-secrets"]);
+
+    assert_eq!(by_verb, by_flag);
+    assert_ne!(by_verb.0, None, "{by_verb:?}");
+}
+
+#[test]
+fn vault_help_exits_zero_and_lists_every_verb() {
+    let sandbox = VaultSandbox::new();
+
+    let output = sandbox.run(&["vault", "--help"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for verb in ["add", "get", "update", "delete", "list"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{verb} "))),
+            "{verb} missing:\n{stdout}"
+        );
+    }
+}
+
+#[test]
+fn vault_list_with_a_stray_argument_is_a_usage_error() {
+    let sandbox = VaultSandbox::new();
+
+    let output = sandbox.run(&["vault", "list", "extra"]);
+
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
+    assert!(
+        !String::from_utf8_lossy(&output.stdout).contains(SEEDED_SECRET),
+        "{}",
+        describe(&output)
+    );
+}
+
+#[test]
+fn a_dash_led_secret_name_after_double_dash_behaves_as_the_flag() {
+    let by_verb = observe(&VaultSandbox::new(), &["vault", "get", "--", "-x"]);
+    let by_flag = observe(&VaultSandbox::new(), &["--get-secret=-x"]);
+
+    assert_eq!(by_verb, by_flag);
+}
+
+/// Prompts whose first word is not a command, including near-misses of
+/// `vault` and reserved-but-unimplemented words, still reach the model
+/// exactly as their quoted form does.
+#[test]
+fn prompts_that_only_resemble_a_command_reach_the_model() {
+    let sandbox = VaultSandbox::new();
+
+    for words in [
+        &["vaults", "are", "cool"][..],
+        &["valut", "is", "cool"][..],
+        &["mcp", "is", "a", "protocol"][..],
+        &["runs", "are", "fast"][..],
+        &["list", "my", "secrets"][..],
+    ] {
+        let split = sandbox.run(words);
+        let joined = words.join(" ");
+        let quoted = sandbox.run(&[joined.as_str()]);
+        assert_eq!(
+            split.status.code(),
+            Some(0),
+            "{words:?}: {}",
+            describe(&split)
+        );
+        assert_eq!(
+            split.stdout,
+            quoted.stdout,
+            "{words:?}: {}",
+            describe(&split)
+        );
+        assert!(
+            String::from_utf8_lossy(&split.stdout).contains(&joined),
+            "{words:?}: {}",
+            describe(&split)
+        );
+    }
+}
+
+#[test]
+fn a_vault_verb_after_a_flag_is_a_prompt_not_a_command() {
+    let sandbox = VaultSandbox::new();
+
+    let output = sandbox.run(&["-m", "dryrun:dry-model", "vault", "list"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("vault list"), "{}", describe(&output));
+    assert!(
+        !stdout.lines().any(|line| line.trim() == SEEDED_SECRET),
+        "{}",
+        describe(&output)
     );
 }

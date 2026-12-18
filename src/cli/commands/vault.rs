@@ -3,6 +3,10 @@ use clap::{Args, Subcommand};
 use clap_complete::ArgValueCompleter;
 
 #[derive(Args, Debug)]
+#[command(
+    arg_required_else_help = true,
+    after_help = "Examples:\n  coyote vault list\n  coyote vault get OPENAI_API_KEY"
+)]
 pub(in crate::cli) struct VaultCommand {
     #[command(subcommand)]
     verb: VaultVerb,

@@ -15,7 +15,6 @@ const COMMAND_WORDS: [&str; 3] = ["mcp", "vault", "runs"];
 #[derive(Subcommand, Debug)]
 pub(super) enum CommandGroup {
     /// Manage secrets in the Coyote vault
-    #[command(arg_required_else_help = true)]
     Vault(VaultCommand),
 }
 
