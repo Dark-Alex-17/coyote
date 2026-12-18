@@ -1867,4 +1867,75 @@ mod tests {
             ["default"]
         );
     }
+
+    /// Tab on any `.runs` line, however malformed, offers something or
+    /// nothing and never takes the REPL down; the `=` spellings of the group
+    /// options complete to group names as the spaced spellings do.
+    #[test]
+    #[serial]
+    fn tab_on_odd_runs_lines_never_panics() {
+        let _tui = tui_with_runs();
+        let lines: &[&[&str]] = &[
+            &[""],
+            &["-"],
+            &["--"],
+            &["--help", ""],
+            &["kill", "--", ""],
+            &["kill", "--", "-"],
+            &["kill", "--bogus", ""],
+            &["kill", "--bogus", "-"],
+            &["kill", "-x"],
+            &["kill", "--json", "-"],
+            &["kill", "--group", "--"],
+            &["kill", "--group", "reviews", ""],
+            &["kill", "--group", "reviews", "-"],
+            &["kill", "1", "2", "3", ""],
+            &["kill", "--group="],
+            &["kill", "--run-group="],
+            &["kill", "\u{e9}"],
+            &["list", "--all", "-"],
+            &["list", "--group=", "-"],
+            &["list", "--run-all", "-"],
+            &["log", "1", "--run-follow", "-"],
+            &["log", "--lines", "x", ""],
+            &["group", "add", "x", "--run-parallel", ""],
+            &["group", "add", "x", "--parallel=", ""],
+            &["group", "help", ""],
+            &["group", "nope", "-"],
+            &["help", "kill", ""],
+            &["help", "-"],
+            &["submit", "-"],
+            &["submit", "--", ""],
+            &["submit", "--", "--"],
+            &["submit", "--", "--model", ""],
+            &["submit", "--run-group="],
+            &["submit", "--group", "x", "--label", ""],
+            &["submit", "--bogus", "-"],
+            &["submit", "prompt", "words", "-"],
+            &["submit", "-m", ""],
+            &["submit", "-m", "x", "-a", "y", "--", "-"],
+            &["submit", "--json", "--json", "-"],
+            &["groups", "--json", "-"],
+        ];
+        for line in lines {
+            let offered = std::panic::catch_unwind(|| completions(line));
+            let offered = offered.unwrap_or_else(|_| panic!("Tab on .runs {line:?} panicked"));
+            assert!(
+                offered.iter().all(|(value, _)| !value.is_empty()),
+                "{line:?}: {offered:?}"
+            );
+        }
+        assert_eq!(
+            values(completions(&["kill", "--group="])),
+            ["--group=default", "--group=reviews"]
+        );
+        assert_eq!(
+            values(completions(&["list", "--run-group="])),
+            ["--run-group=default", "--run-group=reviews"]
+        );
+        assert!(
+            !values(completions(&["kill", "--group", "--"])).contains(&"1".to_string()),
+            "a flag being typed after --group is never a run id"
+        );
+    }
 }

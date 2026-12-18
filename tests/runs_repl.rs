@@ -375,3 +375,49 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     repl.send(".exit\r").unwrap();
     repl.expect(Eof).expect("the REPL exits after .exit");
 }
+
+/// Tab in the real REPL: a verb's short option and a group name complete
+/// inline from the daemon the REPL started, the completed line acts, and
+/// Tab on a malformed `.runs` line leaves the REPL going.
+#[test]
+fn tab_completes_a_runs_option_and_a_group_name_in_the_repl() {
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    write_config(sandbox);
+    let gate = sandbox.config_dir().join("gate");
+    let child = gated_child(sandbox, &gate);
+    let mut repl = spawn_repl(sandbox, &child);
+    wait_for(&mut repl, PROMPT);
+
+    repl.send(".runs group add reviews --parallel 2\r").unwrap();
+    wait_for(&mut repl, r"Added group reviews \(parallel 2\)");
+    wait_for(&mut repl, PROMPT);
+
+    repl.send(".runs pause --gro\t").unwrap();
+    wait_for(&mut repl, r"\.runs pause --group");
+    // Option candidates carry no trailing space; the separator is typed.
+    repl.send(" revi\t").unwrap();
+    wait_for(&mut repl, r"\.runs pause --group reviews");
+    repl.send("\r").unwrap();
+    wait_for(&mut repl, r"Paused group reviews");
+    wait_for(&mut repl, PROMPT);
+
+    // Malformed lines: Tab offers what it can and the REPL stays up.
+    for line in [
+        ".runs kill --bogus -",
+        ".runs submit -- --",
+        ".runs group nope -",
+    ] {
+        repl.send(format!("{line}\t")).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        repl.send("\x03").unwrap();
+        wait_for(&mut repl, PROMPT);
+    }
+    repl.send(".runs groups\r").unwrap();
+    wait_for(&mut repl, r"\nreviews +paused +2 ");
+    wait_for(&mut repl, PROMPT);
+
+    fs::write(&gate, "").unwrap();
+    repl.send(".exit\r").unwrap();
+    repl.expect(Eof).expect("the REPL exits after .exit");
+}
