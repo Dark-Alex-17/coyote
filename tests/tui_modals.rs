@@ -678,8 +678,7 @@ mod binary_menus {
         let mut pty = spawn_tui(&dir, &[("NO_COLOR", "1")]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         wait_for_squeezed(&mut pty, "partial before esc n3p", "the first delta");
@@ -4959,9 +4958,10 @@ mod binary_wizards {
         answer_and_expect_session(pty, b"n", name, true);
     }
 
-    /// `.rag` with no name recreates the temporary rag by asking which
-    /// embedding model and documents to use, and removes the previous one
-    /// only once the wizard has answered; under the UI the embedding model is
+    /// `.rag` with no name opens the RAGs pop-up on its temporary RAG row,
+    /// and Enter there recreates the temporary rag by asking which
+    /// embedding model and documents to use, removing the previous one only
+    /// once the wizard has answered; under the UI the embedding model is
     /// asked in the Select modal while the seeded temp rag stays on disk
     /// untouched. Esc cancels it with the old temp rag still in place and
     /// byte-identical, the terminal is never released, and the UI keeps
@@ -4979,8 +4979,17 @@ mod binary_wizards {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        let before = pty.raw().len();
+        let opened_at = pty.raw().len();
         pty.send(b".rag\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "+ Start a temp",
+            opened_at,
+            "the bare `.rag` did not open the RAGs pop-up",
+        );
+        pty.read_for(HOTKEY_GAP);
+        let before = pty.raw().len();
+        pty.send(b"\r").unwrap();
         let modal = wait_for_the_modal(
             &mut pty,
             before,

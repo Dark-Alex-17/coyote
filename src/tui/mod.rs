@@ -33,6 +33,7 @@ mod modal;
 mod notice_center;
 mod notices;
 mod pager;
+mod popups;
 mod queued;
 mod redirect;
 mod render;
@@ -55,13 +56,14 @@ mod transcript;
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
 use crate::config::{
-    AppConfig, RequestContext, RunNotifications, jobs_enabled, vision_unsupported_message,
+    AppConfig, CommandPrefix, RequestContext, RunNotifications, jobs_enabled,
+    vision_unsupported_message,
 };
 use crate::events::NoticeKind;
 use crate::function::agents::CANCEL_CLEANUP_WAIT;
 use crate::function::jobs::JOB_KILL_GRACE;
 use crate::hooks::HookEvent;
-use crate::prompt::{PromptAction, PromptAnswer, PromptMemory};
+use crate::prompt::{PromptAction, PromptAnswer, PromptMemory, PromptRequest};
 use crate::repl::{
     PasteOutcome, PreparedPaste, is_command, place_prepared_paste, recorded_placeholder_indices,
 };
@@ -76,13 +78,15 @@ use child_live::{ChildLive, ChildThread, ToolEnd};
 use command_timing::Timing;
 use composer::Composer;
 use context::{CtxSnapshot, SAVED_SESSION_LINE, divider_text};
-use control::{ControlRequest, cancel_report, is_plain_session_id};
+use control::{ControlRequest, PopupLoads, cancel_report, is_plain_session_id};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 pub(crate) use debug_timing::job_kill_grace;
 use events::{Clock, FrameScheduler, TermInput};
 use help::Help;
 use history::ComposerHistory;
-use keys::{Action, KeyContext, Layer, NoticeFocus, OverlayKind, PagerMode, PopupKind, ViMode};
+use keys::{
+    Action, KeyContext, Layer, NoticeFocus, OverlayKind, PagerMode, PopupKind, PopupPane, ViMode,
+};
 #[cfg(test)]
 pub(crate) use lend::OwnerGuard;
 use lend::{Owner, owner};
@@ -94,18 +98,20 @@ use modal::{PendingPrompt, PromptModal};
 use notice_center::{NoticeCenter, NoticeCenterView, NoticeList};
 use notices::{Notices, TOAST_MIN_COLUMNS, cut};
 use pager::{Pager, PagerView, text_area};
+use popups::run::{PopupJob, PopupQuestion, PopupRun, RunId, stay_blocked};
+use popups::{OpenOpts, Popup, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use queued::{QueuedLine, QueuedPreview, remove_sent};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Constraint, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph, Widget};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Widget, Wrap};
 use ratatui_textarea::TextArea;
 pub(crate) use redirect::{CAPTURE_LIMIT, output_captured};
 use render::Renderer;
 pub(crate) use render::plain_text;
-use rewind::opens_exchange;
+use rewind::{opens_exchange, rewind_barrier};
 use roster::{RosterPopup, RosterRow, RosterSources, RosterState};
 pub use run_loop::{ensure_tty, run};
 use runs::{RunsOutcome, RunsScreen, RunsView};
@@ -198,41 +204,63 @@ const NOTIFICATIONS_COMMAND: &str = "notifications";
 /// descriptions. The REPL's completer does not know them.
 const UI_PALETTE_COMMANDS: &[(&str, &str)] =
     &[(NOTIFICATIONS_COMMAND, "Open the notifications list")];
+/// The status row of a pop-up whose data failed to load.
+const LOAD_FAILED_HINT: &str = "r retry  Esc close";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
-const IDLE_STATUS: &str = "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo";
+const IDLE_STATUS: &str =
+    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
 const IDLE_STATUS_WITH_HELP: &str =
-    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo";
+    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+/// The status row after Alt+O: the letter of each area's pop-up.
+const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
+/// The leader row where the full one does not fit. Ten area labels cannot
+/// share 80 columns with the other entries, so the letters stand alone.
+const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
 
-/// The idle hint's `key = label` entries as key and label spans: each
-/// entry's key in one style, the rest in the other. Only the leading
-/// entries that fit in `width` columns whole are kept, so the row never
-/// ends in a cut hint.
+/// Hint entries as key and label spans: each entry's key in one style,
+/// the rest in the other. The key ends at ` = `, or at the first space in
+/// an entry without one. Only the leading entries that fit in `width`
+/// columns whole are kept, so the row never ends in a cut hint.
 fn hint_spans(entries: &[&'static str], width: usize, theme: &Theme) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut used = 0;
     for (i, &entry) in entries.iter().enumerate() {
         let gap = if i > 0 { 2 } else { 0 };
-        used += gap + entry.len();
+        used += gap + entry.width();
         if used > width {
             break;
         }
         if i > 0 {
             spans.push(Span::styled("  ", theme.hint_label));
         }
-        let (key, label) = entry.split_at(entry.find(" = ").unwrap_or(entry.len()));
+        let key_end = entry
+            .find(" = ")
+            .or_else(|| entry.find(' '))
+            .unwrap_or(entry.len());
+        let (key, label) = entry.split_at(key_end);
         spans.push(Span::styled(key, theme.hint_key));
         if !label.is_empty() {
             spans.push(Span::styled(label, theme.hint_label));
         }
     }
     spans
+}
+
+/// The leader row's entries for a status row `width` columns wide.
+fn leader_entries(width: usize) -> Vec<&'static str> {
+    let row = if LEADER_STATUS.width() <= width {
+        LEADER_STATUS
+    } else {
+        LEADER_STATUS_COMPACT
+    };
+    row.split("  ").collect()
 }
 
 /// Rows of the rule under the transcript on a frame `area_height` tall
@@ -366,10 +394,11 @@ fn footer_right(usage: &str) -> Line<'static> {
 
 /// What is drawn over the transcript while open: Ctrl+T's full-screen
 /// pager, or the key help, the tasks pop-up, the todo pop-up, the
-/// notifications list and the notification opened from it, or the runs
-/// screen over the transcript's rows.
+/// notifications list and the notification opened from it, the runs
+/// screen, or an area's pop-up over the transcript's rows.
 /// The threads pop-up is drawn over the overlay it was opened from, or
-/// over the transcript's rows when there is none.
+/// over the transcript's rows when there is none, and so is a pop-up
+/// that opens over its opener.
 enum Overlay {
     Pager(Box<Pager>),
     Help(Help),
@@ -377,6 +406,9 @@ enum Overlay {
     Threads(Threads),
     Todo(TodoPopup),
     Notices(NoticeCenter),
+    Popup(Box<Popup>),
+    /// Always holds `Popup::SignIn`.
+    SignIn(Box<Popup>),
     /// The screen's state lives in `App::runs`, which the feed updates
     /// while it is closed too.
     Runs,
@@ -391,6 +423,8 @@ impl Overlay {
             Overlay::Threads(_) => OverlayKind::Threads,
             Overlay::Todo(_) => OverlayKind::Todo,
             Overlay::Notices(center) => center.kind(),
+            Overlay::Popup(popup) => OverlayKind::Popup(popup.pane()),
+            Overlay::SignIn(popup) => OverlayKind::SignIn(popup.pane()),
             Overlay::Runs => OverlayKind::Runs,
         }
     }
@@ -404,19 +438,24 @@ impl Overlay {
             Overlay::Threads(threads) => threads.move_highlight(delta.signum(), thread_folds),
             Overlay::Todo(popup) => popup.scroll(delta),
             Overlay::Notices(center) => center.scroll(delta, notices),
+            Overlay::Popup(_) | Overlay::SignIn(_) => {}
             Overlay::Runs => {}
         }
     }
 }
 
 /// The overlays on screen, the bottom one first: the overlay a threads
-/// pop-up was opened from is drawn under it.
+/// pop-up, or a pop-up that opens over its opener, was opened from is
+/// drawn under it.
 fn on_screen<'a>(
     overlay: &'a mut Option<Overlay>,
     below: &'a mut [Overlay],
 ) -> impl Iterator<Item = &'a mut Overlay> {
     let below = match overlay {
         Some(Overlay::Threads(_)) => below.last_mut(),
+        Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) if popup.id().opens_over_opener() => {
+            below.last_mut()
+        }
         _ => None,
     };
     below.into_iter().chain(overlay.as_mut())
@@ -432,6 +471,18 @@ fn shown_pager<'a>(
         Overlay::Pager(pager) => Some(&mut **pager),
         _ => None,
     })
+}
+
+/// A pop-up whose data failed to load: its rows cleared, and why in
+/// place of the loading line.
+fn draw_load_failed(frame: &mut Frame, area: Rect, reason: &str, theme: &Theme) {
+    frame.render_widget(Clear, area);
+    frame.render_widget(
+        Paragraph::new(Line::styled(reason.to_string(), theme.thread_failed))
+            .wrap(Wrap { trim: false })
+            .style(theme.surface_raised),
+        area,
+    );
 }
 
 struct TurnStatus {
@@ -455,6 +506,9 @@ pub(crate) enum Command {
     /// A line to run, with the images pasted into it by path; its
     /// `[Image #N]` names the Nth.
     Submit(String, Vec<String>),
+    /// A pop-up's command line in `.` form; it runs as a typed command
+    /// does, never as a prompt, whatever prefix the user set.
+    RunLine(String),
     /// A prompt typed during a turn, with its pasted images as `Submit`
     /// has them; the loop offers it to the running turn's model.
     Queue(String, Vec<String>),
@@ -496,6 +550,9 @@ pub(crate) enum Command {
     /// Take the chosen exchanges out of the session and the transcript
     /// and give the oldest one's prompt back to the composer.
     Rewind(RewindTarget),
+    /// Run a pop-up's action on the context, as a turn that leaves no
+    /// cell and reports to the pop-up.
+    RunPopup(PopupRun),
 }
 
 /// The kind of question an escalated `question` asks, from the `[kind] `
@@ -666,12 +723,39 @@ pub(crate) struct App {
     /// The overlays the open ones were opened from, the newest last;
     /// closing an overlay gives back the one under it.
     overlay_stack: Vec<Overlay>,
+    /// The area pop-up opened last, kept once it is closed; Alt+O twice
+    /// reopens it.
+    last_popup: Option<PopupId>,
+    /// Whether Alt+O was the last key, so the next one picks a pop-up.
+    leader_armed: bool,
     /// The threads folded in the threads pop-up, by fold key; kept while
     /// the pop-up is closed.
     thread_folds: HashSet<String>,
     runs: RunsScreen,
     /// The generation of the newest child read asked for.
     child_reads: u64,
+    /// The generation of the newest pop-up load asked for, data or detail.
+    popup_loads: u64,
+    popup_data_loads: PopupLoads,
+    popup_detail_loads: PopupLoads,
+    /// Each pop-up load handed to its pop-up, by pop-up and generation.
+    #[cfg(test)]
+    popup_deliveries: Vec<(PopupId, u64)>,
+    /// Why an open pop-up's data failed to load, shown in its place until
+    /// it is loaded again.
+    popup_load_failures: Vec<(PopupId, String)>,
+    /// How many pop-up actions were asked for; each gets the next id.
+    popup_runs: u64,
+    /// The pop-up action running, and the pop-up it reports to.
+    popup_run: Option<(RunId, PopupId)>,
+    /// Whether that action runs without the context, so a turn may run
+    /// beside it.
+    popup_run_detached: bool,
+    /// A question the running action asked, and the pop-up it shows over.
+    popup_question: Option<(PopupId, PopupQuestion)>,
+    /// Each result handed to a pop-up: its output and its error.
+    #[cfg(test)]
+    popup_results: Vec<(PopupId, String, Option<String>)>,
     roster_sources: RosterSources,
     /// Each spawned child's tool calls and graph nodes as they happen.
     child_live: ChildLive,
@@ -794,6 +878,8 @@ impl App {
             prompt_memory,
             overlay: None,
             overlay_stack: Vec::new(),
+            last_popup: None,
+            leader_armed: false,
             thread_folds: HashSet::new(),
             runs: RunsScreen::default(),
             roster_sources: RosterSources::default(),
@@ -804,6 +890,18 @@ impl App {
             control_tasks: JoinSet::new(),
             command_running: false,
             child_reads: 0,
+            popup_loads: 0,
+            popup_data_loads: PopupLoads::default(),
+            popup_detail_loads: PopupLoads::default(),
+            #[cfg(test)]
+            popup_deliveries: Vec::new(),
+            popup_load_failures: Vec::new(),
+            popup_runs: 0,
+            popup_run: None,
+            popup_run_detached: false,
+            popup_question: None,
+            #[cfg(test)]
+            popup_results: Vec::new(),
             escalation_answers: Vec::new(),
         })
     }
@@ -1107,7 +1205,7 @@ impl App {
             focused: self.transcript.focused(),
             popup: self.popup(),
             vi: self.vi_mode,
-            overlay: self.overlay.as_ref().map(Overlay::kind),
+            overlay: self.overlay_kind(),
             child_thread: self
                 .pager()
                 .is_some_and(|pager| pager.child_session().is_some()),
@@ -1115,7 +1213,14 @@ impl App {
                 .pager()
                 .is_some_and(|pager| pager.question_id().is_some()),
             composer_selection: self.composer.has_selection(),
+            leader_armed: self.leader_active(),
         }
+    }
+
+    /// Whether Alt+O still picks a pop-up: a question or a panel that
+    /// arrived after it takes the next key instead.
+    fn leader_active(&self) -> bool {
+        self.leader_armed && self.prompts.is_empty() && self.overlay.is_none()
     }
 
     /// Whether the front question fits both the cap the frame allows and
@@ -1143,10 +1248,29 @@ impl App {
 
     fn layer(&self) -> Layer {
         keys::layer(
-            self.overlay.as_ref().map(Overlay::kind),
+            self.overlay_kind(),
             self.prompts.front().map(PendingPrompt::kind),
             self.popup(),
         )
+    }
+
+    /// The open overlay's kind. A pop-up showing why its load failed
+    /// takes its keys as a list does, and one showing a question as the
+    /// question's field or choice does.
+    fn overlay_kind(&self) -> Option<OverlayKind> {
+        let kind = self.overlay.as_ref().map(Overlay::kind)?;
+        let pane = self.top_popup().and_then(|id| {
+            if self.popup_load_failure(id).is_some() {
+                Some(PopupPane::List)
+            } else {
+                self.popup_question_over(id).map(PopupQuestion::pane)
+            }
+        });
+        Some(match (kind, pane) {
+            (OverlayKind::Popup(_), Some(pane)) => OverlayKind::Popup(pane),
+            (OverlayKind::SignIn(_), Some(pane)) => OverlayKind::SignIn(pane),
+            (kind, _) => kind,
+        })
     }
 
     /// The pager on screen, as `shown_pager` finds it.
@@ -1179,6 +1303,323 @@ impl App {
     /// Closes the open overlay, giving back the one it was opened from.
     fn pop_overlay(&mut self) {
         self.overlay = self.overlay_stack.pop();
+        let open: Vec<PopupId> = self.open_popup_ids().collect();
+        self.popup_load_failures.retain(|(id, _)| open.contains(id));
+    }
+
+    /// Opens pop-up `id`: over the pop-up open when `id` opens over its
+    /// opener, in place of it and anything it opened otherwise. Nothing
+    /// opens once the exit has begun, as there is no context to load from.
+    fn open_popup(&mut self, id: PopupId, filter: Option<String>) {
+        if self.control.is_none() {
+            self.transcript.push_notice(
+                self.notice_merge_from(),
+                NoticeKind::ToolWarning,
+                "Pop-ups cannot open while the session is ending".to_string(),
+            );
+            return;
+        }
+        if !id.opens_over_opener() {
+            self.close_popups();
+        }
+        let popup = Box::new(Popup::open(id, OpenOpts { filter }));
+        self.push_overlay(if id == PopupId::SignIn {
+            Overlay::SignIn(popup)
+        } else {
+            Overlay::Popup(popup)
+        });
+        if !id.opens_over_opener() {
+            self.last_popup = Some(id);
+        }
+        self.load_popup(id);
+        self.settle_popup_question();
+        self.popup_context_changed();
+    }
+
+    /// The open pop-up `id`, on top or under the pop-ups it opened.
+    fn open_popup_mut(&mut self, id: PopupId) -> Option<&mut Popup> {
+        self.overlay
+            .iter_mut()
+            .chain(self.overlay_stack.iter_mut())
+            .find_map(|overlay| match overlay {
+                Overlay::Popup(popup) | Overlay::SignIn(popup) if popup.id() == id => {
+                    Some(&mut **popup)
+                }
+                _ => None,
+            })
+    }
+
+    /// Hands the current `popup_cx` to every open pop-up, so one uncovered
+    /// later is current too.
+    fn popup_context_changed(&mut self) {
+        let cx = self.popup_cx();
+        for overlay in self.overlay.iter_mut().chain(self.overlay_stack.iter_mut()) {
+            if let Overlay::Popup(popup) | Overlay::SignIn(popup) = overlay {
+                popup.on_context(&cx);
+            }
+        }
+    }
+
+    /// Closes every pop-up open, back to what the first was opened over.
+    fn close_popups(&mut self) {
+        while matches!(self.overlay, Some(Overlay::Popup(_) | Overlay::SignIn(_))) {
+            self.pop_overlay();
+        }
+    }
+
+    /// The pop-ups open, on top or under the pop-ups they opened.
+    fn open_popup_ids(&self) -> impl Iterator<Item = PopupId> + '_ {
+        self.overlay
+            .iter()
+            .chain(&self.overlay_stack)
+            .filter_map(|overlay| match overlay {
+                Overlay::Popup(popup) | Overlay::SignIn(popup) => Some(popup.id()),
+                _ => None,
+            })
+    }
+
+    fn popup_open(&self, id: PopupId) -> bool {
+        self.open_popup_ids().any(|open| open == id)
+    }
+
+    /// The pop-up on top, when the top overlay is one.
+    fn top_popup(&self) -> Option<PopupId> {
+        match &self.overlay {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => Some(popup.id()),
+            _ => None,
+        }
+    }
+
+    fn popup_load_failure(&self, id: PopupId) -> Option<&str> {
+        self.popup_load_failures
+            .iter()
+            .find(|(failed, _)| *failed == id)
+            .map(|(_, reason)| reason.as_str())
+    }
+
+    fn popup_question_over(&self, id: PopupId) -> Option<&PopupQuestion> {
+        self.popup_question
+            .as_ref()
+            .filter(|(opener, _)| *opener == id)
+            .map(|(_, question)| question)
+    }
+
+    /// Hands `key` to the open pop-up and does what it asks. A pop-up
+    /// whose load failed takes only `r` to load again and Esc to close,
+    /// and a question over it takes every key until it is answered.
+    fn popup_input(&mut self, key: PopupKey) -> Option<Command> {
+        let id = self.top_popup()?;
+        if self.popup_load_failure(id).is_some() {
+            match key {
+                PopupKey::Act('r') => self.load_popup(id),
+                PopupKey::Esc => self.pop_overlay(),
+                _ => {}
+            }
+            return None;
+        }
+        if let Some((opener, question)) = self.popup_question.as_mut()
+            && *opener == id
+        {
+            if let Some(answer) = question.on_key(key)
+                && let Some((_, question)) = self.popup_question.take()
+            {
+                question.answer(answer);
+            }
+            return None;
+        }
+        let cx = self.popup_cx();
+        let outcome = match self.overlay.as_mut() {
+            Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => popup.on_key(key, &cx),
+            _ => return None,
+        };
+        self.apply_popup_outcome(outcome)
+    }
+
+    /// Types a bracketed paste into the top pop-up's filter or field, one
+    /// key per character. The fields hold one line, so only the first
+    /// non-blank line goes in: joined lines would make a value, maybe a
+    /// credential, the user never wrote. A load failure or a question over
+    /// the pop-up takes no paste.
+    fn popup_paste(&mut self, text: &str) -> Option<Command> {
+        let id = self.top_popup()?;
+        if self.popup_load_failure(id).is_some() || self.popup_question_over(id).is_some() {
+            return None;
+        }
+        let line = text.lines().find(|line| !line.trim().is_empty())?;
+        for c in line.chars().filter(|c| !c.is_control()) {
+            if !matches!(
+                self.layer(),
+                Layer::Overlay(
+                    OverlayKind::Popup(PopupPane::Form | PopupPane::Filter)
+                        | OverlayKind::SignIn(PopupPane::Form | PopupPane::Filter)
+                )
+            ) {
+                return None;
+            }
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            if let Some(command) = self.popup_input(PopupKey::Text(key)) {
+                return Some(command);
+            }
+        }
+        None
+    }
+
+    /// What the open pop-up's keys may depend on beyond its own state.
+    /// A context action holds `turn` for the status row; that is no turn.
+    fn popup_cx(&self) -> PopupCx {
+        PopupCx {
+            width: self.frame_area.map_or(0, |area| area.width),
+            turn_running: self.turn.is_some()
+                && (self.popup_run.is_none() || self.popup_run_detached),
+            run_in_flight: self.popup_run.is_some(),
+        }
+    }
+
+    fn apply_popup_outcome(&mut self, outcome: PopupOutcome) -> Option<Command> {
+        match outcome {
+            PopupOutcome::None => None,
+            PopupOutcome::Run(job) => {
+                let opener = self.top_popup()?;
+                if let Some(reason) = job.blocked(&self.popup_cx()) {
+                    self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+                    return None;
+                }
+                let job = match job {
+                    PopupJob::Line(line) => PopupJob::Line(CommandPrefix::canonical(&line)),
+                    job => job,
+                };
+                if let PopupJob::Line(line) = &job {
+                    // The line leaves no command cell, so the rewind
+                    // picker could never stop at it.
+                    debug_assert!(
+                        rewind_barrier(line, CommandPrefix::Dot, &self.macros, true).is_none(),
+                        "a pop-up ran a line the rewind picker must stop at"
+                    );
+                }
+                self.popup_runs += 1;
+                let id = RunId(self.popup_runs);
+                self.popup_run = Some((id, opener));
+                self.popup_run_detached = matches!(job, PopupJob::Detached(_));
+                self.popup_context_changed();
+                Some(Command::RunPopup(PopupRun { id, job }))
+            }
+            PopupOutcome::Leave(line) => {
+                if let Some(reason) = self.popup_run_refusal() {
+                    let opener = self.top_popup()?;
+                    self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+                    return None;
+                }
+                self.close_popups();
+                Some(Command::RunLine(CommandPrefix::canonical(&line)))
+            }
+            PopupOutcome::Open { id, filter } => {
+                self.open_popup(id, filter);
+                None
+            }
+            PopupOutcome::Close => {
+                self.pop_overlay();
+                None
+            }
+            PopupOutcome::LoadDetail(key) => {
+                self.load_popup_detail(key);
+                None
+            }
+            PopupOutcome::ToComposer(line) => {
+                self.close_popups();
+                self.next_step_to_composer(&line)
+            }
+        }
+    }
+
+    /// Why a pop-up's action cannot have the context now, if it cannot.
+    fn popup_run_refusal(&self) -> Option<&'static str> {
+        stay_blocked(&self.popup_cx())
+    }
+
+    /// Hands an action's output and error to pop-up `id`, if it is open.
+    fn hand_popup_result(&mut self, id: PopupId, output: String, error: Option<String>) {
+        #[cfg(test)]
+        self.popup_results.push((id, output.clone(), error.clone()));
+        if let Some(popup) = self.open_popup_mut(id) {
+            popup.on_result(RunResult {
+                output,
+                error,
+                cancelled: false,
+            });
+        }
+    }
+
+    /// The loop had no context to run action `run` on: it went to a turn
+    /// or to the exit after the action was asked for. Only a turn has a
+    /// reason to wait for.
+    pub(crate) fn popup_run_not_started(&mut self, run: RunId) {
+        let Some((id, opener)) = self.popup_run else {
+            return;
+        };
+        if id == run {
+            self.popup_run = None;
+            self.popup_run_detached = false;
+            self.popup_context_changed();
+            if let Some(reason) = self.popup_run_refusal() {
+                self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
+            }
+        }
+    }
+
+    /// Shows the question action `run` asked in the pop-up that ran it,
+    /// or over it when the pop-up does not take it. The modal asks it
+    /// instead when that pop-up has closed or is under another, another
+    /// question is up, or the pop-up does not ask its kind.
+    fn popup_prompt(
+        &mut self,
+        run: RunId,
+        req: Box<PromptRequest>,
+        reply: mpsc::Sender<PromptAnswer>,
+    ) {
+        let opener = self
+            .popup_run
+            .filter(|(id, _)| *id == run && self.popup_question.is_none())
+            .map(|(_, opener)| opener)
+            .filter(|opener| self.top_popup() == Some(*opener));
+        let offered = match (opener, self.overlay.as_mut()) {
+            (Some(_), Some(Overlay::Popup(popup) | Overlay::SignIn(popup))) => {
+                popup.take_question(req, reply)
+            }
+            _ => Err((req, reply)),
+        };
+        let Err((req, reply)) = offered else {
+            return;
+        };
+        let asked = match opener {
+            Some(opener) => PopupQuestion::new(req, reply).map(|question| (opener, question)),
+            None => Err((req, reply)),
+        };
+        match asked {
+            Ok(asked) => self.popup_question = Some(asked),
+            Err((req, reply)) => self.enqueue_prompt(*req, reply),
+        }
+    }
+
+    /// Hands the question over a pop-up that has since closed, or that
+    /// another pop-up now covers, to the modal: it only shows and takes
+    /// keys over the top pop-up, and its asker waits for an answer.
+    fn settle_popup_question(&mut self) {
+        let orphaned = self
+            .popup_question
+            .as_ref()
+            .is_some_and(|(opener, _)| self.top_popup() != Some(*opener));
+        if orphaned && let Some((_, question)) = self.popup_question.take() {
+            let (req, reply) = question.into_request();
+            self.enqueue_prompt(*req, reply);
+        }
+    }
+
+    /// Gives the question over a pop-up its unattended answer; used when
+    /// the UI is about to go away without a human to ask.
+    pub(crate) fn abandon_popup_question(&mut self) {
+        if let Some((_, question)) = self.popup_question.take() {
+            question.abandon();
+        }
     }
 
     /// Moves the notifications list's selection with `step`; a notification
@@ -1388,10 +1829,11 @@ impl App {
     }
 
     /// Takes a draft that is the `.keys`, `.threads`, `.runs` or
-    /// `.notifications` command and nothing else out of the composer, as
-    /// any sent line is, and opens the key help, the thread picker, the runs
-    /// screen or the notifications list in place of sending it. The plain
-    /// REPL shares the history file and knows none of them, so the line is
+    /// `.notifications` command, or an area's command whose bare line opens
+    /// its pop-up, and nothing else out of the composer, as any sent line
+    /// is, and opens the key help, the thread picker, the runs screen, the
+    /// notifications list or the pop-up in place of sending it. The plain
+    /// REPL shares the history file and knows none of these, so the line is
     /// kept in this session's history only. An enabled macro of the same
     /// name wins: the line is left for the REPL, which runs the macro.
     fn take_ui_command(&mut self) -> bool {
@@ -1400,37 +1842,42 @@ impl App {
         let Some(name) = command
             .as_deref()
             .and_then(|command| command.strip_prefix('.'))
-            .and_then(|name| {
-                [
-                    KEYS_COMMAND,
-                    THREADS_COMMAND,
-                    RUNS_COMMAND,
-                    NOTIFICATIONS_COMMAND,
-                ]
-                .into_iter()
-                .find(|ui| *ui == name)
-            })
         else {
             return false;
         };
+        let popup = PopupId::from_command(name).filter(|id| id.opens_on_bare_command());
+        if popup.is_none()
+            && ![
+                KEYS_COMMAND,
+                THREADS_COMMAND,
+                RUNS_COMMAND,
+                NOTIFICATIONS_COMMAND,
+            ]
+            .contains(&name)
+        {
+            return false;
+        }
         if self.macros.iter().any(|(macro_name, _)| macro_name == name) {
             return false;
         }
         if let Some(line) = self.clear_sent_draft() {
             self.history.push(&line);
         }
-        match name {
-            KEYS_COMMAND => self.push_overlay(Overlay::Help(Help::default())),
-            THREADS_COMMAND => self.open_threads(),
-            RUNS_COMMAND => self.open_runs(),
-            _ => self.open_notices(),
+        match popup {
+            Some(id) => self.open_popup(id, None),
+            None => match name {
+                KEYS_COMMAND => self.push_overlay(Overlay::Help(Help::default())),
+                THREADS_COMMAND => self.open_threads(),
+                RUNS_COMMAND => self.open_runs(),
+                _ => self.open_notices(),
+            },
         }
         true
     }
 
     /// Holds the draft for the running turn. A prompt is returned for the
-    /// loop, which offers it to the model; a command only waits, and
-    /// `.keys` and `.threads` open their view without waiting.
+    /// loop, which offers it to the model; a command only waits, and the
+    /// commands `take_ui_command` takes open their view without waiting.
     fn hold_composer_line(&mut self) -> Option<QueuedLine> {
         if self.take_ui_command() {
             return None;
@@ -1800,15 +2247,27 @@ impl App {
                             pager.paste(&text);
                         }
                     }
-                    // The help and the pop-ups have the keyboard, so a paste
-                    // reaches nothing under them, as a typed key would not.
+                    // A pop-up's filter or field takes it as typed text.
+                    Layer::Overlay(
+                        OverlayKind::Popup(PopupPane::Form | PopupPane::Filter)
+                        | OverlayKind::SignIn(PopupPane::Form | PopupPane::Filter),
+                    ) => {
+                        let command = self.popup_paste(&text);
+                        self.schedule_frame();
+                        return command;
+                    }
+                    // The help and the other pop-up panes have the keyboard,
+                    // so a paste reaches nothing under them, as a typed key
+                    // would not.
                     Layer::Overlay(
                         OverlayKind::Help
                         | OverlayKind::Tasks
                         | OverlayKind::Threads
                         | OverlayKind::Todo
                         | OverlayKind::Notices
-                        | OverlayKind::Notice(_),
+                        | OverlayKind::Notice(_)
+                        | OverlayKind::Popup(_)
+                        | OverlayKind::SignIn(_),
                     ) => {
                         return None;
                     }
@@ -1965,7 +2424,8 @@ impl App {
 
     pub(crate) fn handle_key(&mut self, key: KeyEvent) -> Option<Command> {
         self.settle_welcome_sweep();
-        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty();
+        // The Esc that backs out of the leader does nothing else.
+        let esc = key.code == KeyCode::Esc && key.modifiers.is_empty() && !self.leader_active();
         // Like the composer's, a question field's selection takes the
         // first Esc, so the typed answer survives; the next one cancels.
         if esc
@@ -1987,6 +2447,7 @@ impl App {
             self.schedule_frame();
         }
         let action = keys::map_key(key, &self.key_context());
+        self.leader_armed = false;
         // An Esc with nothing to do but clear the selection stops there;
         // one that would interrupt, cancel or close goes on to do it.
         if cleared && esc && matches!(action, Action::IdleEsc | Action::Nothing) {
@@ -2605,9 +3066,30 @@ impl App {
                 self.transcript.clear_focus();
                 None
             }
+            Action::PopupInput(key) => self.popup_input(key),
+            Action::PopupClose => {
+                self.pop_overlay();
+                None
+            }
+            Action::ArmLeader => {
+                self.leader_armed = true;
+                None
+            }
+            Action::DisarmLeader => None,
+            Action::OpenPopup(id) => {
+                self.open_popup(id, None);
+                None
+            }
+            Action::OpenLastPopup => {
+                if let Some(id) = self.last_popup {
+                    self.open_popup(id, None);
+                }
+                None
+            }
             Action::Nothing => None,
         };
         self.settle_escalation_answers();
+        self.settle_popup_question();
         self.schedule_frame();
         command
     }
@@ -2724,7 +3206,14 @@ impl App {
                 }
                 self.overlay_stack.push(threads);
             }
-            Some(Overlay::Help(_) | Overlay::Todo(_) | Overlay::Notices(_) | Overlay::Runs)
+            Some(
+                Overlay::Help(_)
+                | Overlay::Todo(_)
+                | Overlay::Notices(_)
+                | Overlay::Runs
+                | Overlay::Popup(_)
+                | Overlay::SignIn(_),
+            )
             | None => {}
         }
         self.overlay = Some(Overlay::Pager(Box::new(pager)));
@@ -3088,8 +3577,22 @@ impl App {
                 }
             }
             UiMsg::Prompt { req, reply } => self.enqueue_prompt(*req, reply),
+            UiMsg::PopupPrompt { run, req, reply } => self.popup_prompt(run, req, reply),
             UiMsg::LendTerminal(job) => self.lend_requests.push(job),
             UiMsg::Copy(text) => self.copy_requests.push(text),
+            UiMsg::SignIn(sink::SignInMsg::Show(event, link)) => {
+                if matches!(event, crate::client::oauth::SignInEvent::Opened { .. })
+                    && !self.popup_open(PopupId::SignIn)
+                {
+                    self.open_popup(PopupId::SignIn, None);
+                }
+                if let Some(Popup::SignIn(state)) = self.open_popup_mut(PopupId::SignIn) {
+                    state.show(event, link);
+                }
+            }
+            // The loop copies the link itself; one drained with a turn's
+            // last messages is copied as any other text.
+            UiMsg::SignIn(sink::SignInMsg::Copy(url)) => self.copy_requests.push(url),
             UiMsg::ClipboardPasted(prepared) => self.paste_prepared(prepared),
             UiMsg::History(entries) => self.transcript.push_history(entries),
             UiMsg::ChildTranscriptFlushed { session_id } => {
@@ -3134,6 +3637,17 @@ impl App {
                     self.read_open_child(session_id, file);
                 }
             }
+            UiMsg::PopupLoaded {
+                id,
+                generation,
+                result,
+            } => self.popup_loaded(id, generation, result),
+            UiMsg::PopupDetailLoaded {
+                id,
+                key,
+                generation,
+                result,
+            } => self.popup_detail_loaded(id, &key, generation, result),
             UiMsg::TaskCancelled { id, result } => {
                 let (kind, text) = cancel_report(&id, &result);
                 self.transcript
@@ -3150,6 +3664,7 @@ impl App {
             UiMsg::Runs(msg) => self.runs.handle(msg),
             UiMsg::RunNotice { hook, run } => self.file_run_notice(hook, &run),
         }
+        self.settle_popup_question();
         self.schedule_frame();
     }
 
@@ -3167,7 +3682,9 @@ impl App {
     /// style changed, so a shared style would let a turn's first frame
     /// skip the letters it has in common with the hint and leave a torn
     /// word in the output stream. Modifiers survive `NO_COLOR`, so this
-    /// holds there too. The idle hint is fitted to `width` columns.
+    /// holds there too. The idle hint is fitted to `width` columns. After
+    /// Alt+O the row lists the pop-ups' letters even over a turn, since
+    /// the next key goes to the leader alone.
     fn status_text(&self, width: u16) -> Option<Line<'static>> {
         if self.exiting {
             return Some(Line::from(Span::styled(
@@ -3175,23 +3692,32 @@ impl App {
                 self.theme.status_runtime,
             )));
         }
+        if self.leader_active() {
+            return Some(Line::from(hint_spans(
+                &leader_entries(usize::from(width)),
+                usize::from(width),
+                &self.theme,
+            )));
+        }
         let Some(turn) = self.turn.as_ref() else {
-            // The key help and the tasks pop-up take the chords the idle
-            // hint names.
-            if !self.prompts.is_empty() || self.covers_transcript() {
+            if !self.prompts.is_empty() {
                 return None;
             }
-            let status = if self.key_context().question_mark_opens_help() {
-                IDLE_STATUS_WITH_HELP
-            } else {
-                IDLE_STATUS
+            let entries: Vec<&'static str> = match &self.overlay {
+                // A pop-up takes the chords the idle hint names and
+                // names its own keys instead.
+                Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => {
+                    let hint = match self.popup_load_failure(popup.id()) {
+                        Some(_) => LOAD_FAILED_HINT,
+                        None => popup.hint(width),
+                    };
+                    hint.split("  ").collect()
+                }
+                // The key help and the other panels over the transcript
+                // take those chords too.
+                _ if self.covers_transcript() => return None,
+                _ => self.idle_entries(),
             };
-            let mut entries: Vec<&'static str> = status.split("  ").collect();
-            if self.notices.store().unread() > 0
-                && let Some(threads) = entries.iter().position(|entry| *entry == THREADS_HINT)
-            {
-                entries.insert(threads + 1, NOTICES_HINT);
-            }
             return Some(Line::from(hint_spans(
                 &entries,
                 usize::from(width),
@@ -3221,8 +3747,26 @@ impl App {
         Some(Line::from(spans))
     }
 
-    /// Whether the key help or a pop-up is open over the transcript,
-    /// taking Esc and the panel chords.
+    /// The idle hint's entries: `?` first when it opens the key help, and
+    /// the notifications chord after the threads one while a notice is
+    /// unread.
+    fn idle_entries(&self) -> Vec<&'static str> {
+        let status = if self.key_context().question_mark_opens_help() {
+            IDLE_STATUS_WITH_HELP
+        } else {
+            IDLE_STATUS
+        };
+        let mut entries: Vec<&'static str> = status.split("  ").collect();
+        if self.notices.store().unread() > 0
+            && let Some(threads) = entries.iter().position(|entry| *entry == THREADS_HINT)
+        {
+            entries.insert(threads + 1, NOTICES_HINT);
+        }
+        entries
+    }
+
+    /// Whether the key help, a panel or a pop-up is open over the
+    /// transcript, taking Esc and the panel chords.
     fn covers_transcript(&self) -> bool {
         matches!(
             self.overlay,
@@ -3232,6 +3776,8 @@ impl App {
                     | Overlay::Threads(_)
                     | Overlay::Todo(_)
                     | Overlay::Notices(_)
+                    | Overlay::Popup(_)
+                    | Overlay::SignIn(_)
                     | Overlay::Runs
             )
         )
@@ -3460,6 +4006,22 @@ impl App {
                     },
                     upper,
                 ),
+                Overlay::Popup(popup) | Overlay::SignIn(popup) => {
+                    let id = popup.id();
+                    match self
+                        .popup_load_failures
+                        .iter()
+                        .find(|(failed, _)| *failed == id)
+                    {
+                        Some((_, reason)) => draw_load_failed(frame, upper, reason, &self.theme),
+                        None => popup.render(frame, upper, &self.theme),
+                    }
+                    if let Some((opener, question)) = &self.popup_question
+                        && *opener == id
+                    {
+                        question.render(frame, upper, &self.theme);
+                    }
+                }
                 Overlay::Runs => frame.render_widget(
                     RunsView {
                         screen: &self.runs,
@@ -3690,3 +4252,34 @@ impl Widget for FooterBar {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod hint_spans_tests {
+    use super::*;
+
+    fn texts(spans: &[Span<'_>]) -> Vec<String> {
+        spans.iter().map(|span| span.content.to_string()).collect()
+    }
+
+    #[test]
+    fn an_entry_without_an_equals_sign_styles_its_key_up_to_the_first_space() {
+        let theme = Theme::fallback(false);
+        let spans = hint_spans(&["↑↓ move", "a = agents"], 80, &theme); // debris-exempt
+        assert_eq!(texts(&spans), ["↑↓", " move", "  ", "a", " = agents"]); // debris-exempt
+        assert_eq!(spans[0].style, theme.hint_key);
+        assert_eq!(spans[1].style, theme.hint_label);
+        assert_eq!(spans[3].style, theme.hint_key);
+    }
+
+    /// The glyphs take one column each but three bytes, so a byte count
+    /// would drop the second entry from a row it fits in.
+    #[test]
+    fn the_ladder_drops_whole_entries_by_display_width() {
+        let theme = Theme::fallback(false);
+        let entries = ["↑↓ move", "⇧Tab back"]; // debris-exempt
+        let row = |width| texts(&hint_spans(&entries, width, &theme)).concat();
+        assert_eq!(row(18), "↑↓ move  ⇧Tab back"); // debris-exempt
+        assert_eq!(row(17), "↑↓ move"); // debris-exempt
+        assert_eq!(row(6), "");
+    }
+}

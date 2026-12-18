@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/clients.rs
+expression: folded
+---
+"                                                                                "
+" ┌ Clients ──────────────────────────────────────────────── .client · Alt+O c ┐ "
+" │ groq                                                                     - │ "
+" │ OpenAI-compatible · none · ~/.config/coyote/config.yaml                    │ "
+" │                                                                            │ "
+" │ ✓ Removed client 'groq' from '~/.config/coyote/config.yaml'.               │ "
+" │   Restart coyote for the change to take effect.                            │ "
+" │                                                                            │ "
+" │ Models (3)                                                                 │ "
+" │ llama3, llama3, llama3                                                     │ "
+" │ ────────────────────────────────────────────────────────────────────────── │ "
+" │ m        its models (opens Models, filtered)                               │ "
+" │ n        add a client (.client add)                                        │ "
+" │ D        remove (.client remove groq)                                      │ "
+" └ Esc back  ? keys ──────────────────────────────────────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "

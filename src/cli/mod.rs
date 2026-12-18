@@ -13,7 +13,7 @@ use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
 use anyhow::{Context, Result};
 use clap::{ArgGroup, ValueHint};
-use clap::{Parser, crate_authors, crate_description, crate_version};
+use clap::{CommandFactory, Parser, crate_authors, crate_description, crate_version};
 use clap_complete::ArgValueCompleter;
 use is_terminal::IsTerminal;
 use std::collections::HashSet;
@@ -684,6 +684,64 @@ fn mcp_scope_help() -> String {
         "Scope for MCP config: user (~/.config/coyote/mcp.json) or workspace ({}/mcp.json). Default: user",
         paths::workspace_config_dir_name()
     )
+}
+
+/// The REPL's `.mcp add` line, without the stdio command after `--`. Its
+/// flags are the `--mcp-add` flags of the same names, except `--force`
+/// for `--mcp-force`.
+#[derive(Parser, Debug)]
+#[command(
+    name = ".mcp add",
+    no_binary_name = true,
+    disable_help_flag = true,
+    override_usage = ".mcp add <name> [--transport <stdio|http|sse>] [--url <url>] \
+                      [--scope <user|workspace>] [--env <KEY=VALUE>]... [--header <'Name: Value'>]... \
+                      [--cwd <path>] [--client-id <id>] [--client-secret <secret>] \
+                      [--callback-port <port>] [--redirect-host <host>] [--force] \
+                      [-- <cmd> [args]...]"
+)]
+pub struct McpAddLine {
+    pub name: String,
+    #[arg(long, value_enum)]
+    pub transport: Option<McpTransportArg>,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long, value_enum)]
+    pub scope: Option<McpScopeArg>,
+    #[arg(long)]
+    pub env: Vec<String>,
+    #[arg(long)]
+    pub header: Vec<String>,
+    #[arg(long)]
+    pub cwd: Option<String>,
+    #[arg(long)]
+    pub client_id: Option<String>,
+    #[arg(long)]
+    pub client_secret: Option<String>,
+    #[arg(long)]
+    pub callback_port: Option<u16>,
+    #[arg(long)]
+    pub redirect_host: Option<String>,
+    #[arg(long)]
+    pub force: bool,
+}
+
+impl McpAddLine {
+    pub fn usage() -> String {
+        Self::command().render_usage().to_string()
+    }
+
+    /// Parses the words before `--`; an error is clap's one-line reason.
+    pub fn parse_words(words: &[String]) -> Result<Self, String> {
+        Self::try_parse_from(words).map_err(|err| {
+            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument {
+                return "missing server name".to_string();
+            }
+            let rendered = err.to_string();
+            let reason = rendered.lines().next().unwrap_or_default();
+            reason.trim_start_matches("error: ").to_string()
+        })
+    }
 }
 
 impl Cli {
@@ -1605,6 +1663,49 @@ mod tests {
     #[test]
     fn parse_mcp_action_group_is_exclusive() {
         assert!(Cli::try_parse_from(["coyote", "--mcp-list", "--mcp-get", "foo"]).is_err());
+    }
+
+    #[test]
+    fn every_mcp_add_line_flag_is_a_cli_flag_of_the_same_name() {
+        let cli = Cli::command();
+        let line = McpAddLine::command();
+        let longs: Vec<&str> = line.get_arguments().filter_map(|a| a.get_long()).collect();
+        assert!(longs.contains(&"force"), "{longs:?}");
+        for long in longs {
+            let cli_long = if long == "force" { "mcp-force" } else { long };
+            assert!(
+                cli.get_arguments().any(|a| a.get_long() == Some(cli_long)),
+                "--{long} has no --{cli_long} on the command line"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_add_line_parses_without_a_binary_name() {
+        let words: Vec<String> = ["notes", "--scope", "workspace", "--env", "A=1", "--force"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let line = McpAddLine::parse_words(&words).unwrap();
+        assert_eq!(line.name, "notes");
+        assert_eq!(line.scope, Some(McpScopeArg::Workspace));
+        assert_eq!(line.env, vec!["A=1"]);
+        assert!(line.force);
+
+        let words = vec!["notes".to_string(), "--mcp-force".to_string()];
+        assert_eq!(
+            McpAddLine::parse_words(&words).unwrap_err(),
+            "unexpected argument '--mcp-force' found"
+        );
+    }
+
+    #[test]
+    fn mcp_add_line_without_a_name_says_the_name_is_missing() {
+        let words = vec!["--force".to_string()];
+        assert_eq!(
+            McpAddLine::parse_words(&words).unwrap_err(),
+            "missing server name"
+        );
     }
 
     #[test]

@@ -4,10 +4,12 @@ use crate::client::oauth::{
 };
 use crate::config::paths;
 use crate::events::Origin;
+use crate::mcp::McpOAuthConfig;
 use crate::prompt::{
     NO_HUMAN_FOR_OAUTH, PromptAction, PromptAnswer, PromptRequest, Prompter, Reach, ask,
     require_human,
 };
+use crate::utils::AbortSignal;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use log::{debug, warn};
@@ -118,11 +120,10 @@ impl OAuthProvider for McpOAuthProvider {
 pub async fn run_mcp_oauth_flow(
     server_name: &str,
     server_url: &str,
-    configured_client_id: Option<&str>,
-    callback_port: Option<u16>,
-    redirect_host: Option<&str>,
+    oauth: Option<&McpOAuthConfig>,
     prompter: &dyn Prompter,
     origin: &Origin,
+    abort: &AbortSignal,
 ) -> Result<()> {
     // Checked before discovery so a headless run never reaches the point
     // where a prompter's placeholder answer could be persisted as a client_id.
@@ -144,7 +145,11 @@ pub async fn run_mcp_oauth_flow(
     let metadata = discovered.metadata;
     let resource = resolve_resource(discovered.resource, server_url)?;
 
-    let host = redirect_host.unwrap_or("127.0.0.1");
+    let configured_client_id = oauth.and_then(|o| o.client_id.as_deref());
+    let callback_port = oauth.and_then(|o| o.callback_port);
+    let host = oauth
+        .and_then(|o| o.redirect_host.as_deref())
+        .unwrap_or("127.0.0.1");
 
     // Reuse a cached dynamic registration together with the exact redirect
     // URI it was registered with (AWS et al. match redirect URIs exactly).
@@ -218,7 +223,14 @@ pub async fn run_mcp_oauth_flow(
         resource,
     };
 
-    run_oauth_flow(&provider, &mcp_token_key(server_name), prompter, origin).await
+    run_oauth_flow(
+        &provider,
+        &mcp_token_key(server_name),
+        prompter,
+        origin,
+        abort,
+    )
+    .await
 }
 
 fn ask_client_id(prompter: &dyn Prompter, server_name: &str, origin: &Origin) -> Result<String> {
@@ -411,6 +423,12 @@ fn redact_refresh_error(e: &anyhow::Error) -> String {
 
 fn mcp_token_key(server_name: &str) -> String {
     format!("mcp_{server_name}")
+}
+
+/// The token saved for `server_name`, read from disk as is: never
+/// refreshed, so reading it never reaches the network.
+pub(crate) fn saved_mcp_token(server_name: &str) -> Option<OAuthTokens> {
+    load_oauth_tokens(&mcp_token_key(server_name))
 }
 
 fn load_registration(server_name: &str) -> Option<McpRegistration> {
@@ -713,7 +731,7 @@ mod tests {
     use crate::events::{Event, RecordingSink};
     use crate::prompt::{ScriptedPrompter, prompt_events};
     use crate::testing::AtomicFlagGuard;
-    use crate::utils::HEADLESS;
+    use crate::utils::{HEADLESS, create_abort_signal};
     use serial_test::serial;
     use std::fs;
 
@@ -828,10 +846,9 @@ mod tests {
             "srv-hl-4k",
             "http://127.0.0.1:9",
             None,
-            None,
-            None,
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await
         .unwrap_err();
@@ -854,10 +871,9 @@ mod tests {
             "srv-tty-6m",
             "http://127.0.0.1:9",
             None,
-            None,
-            None,
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await
         .unwrap_err();

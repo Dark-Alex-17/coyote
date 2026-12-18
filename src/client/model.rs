@@ -170,30 +170,16 @@ impl Model {
                     max_output_tokens,
                     input_price,
                     output_price,
-                    supports_vision,
-                    supports_function_calling,
-                    reasoning_levels,
                     ..
                 } = &self.data;
                 let max_input_tokens = stringify_option_value(max_input_tokens);
                 let max_output_tokens = stringify_option_value(max_output_tokens);
                 let input_price = stringify_option_value(input_price);
                 let output_price = stringify_option_value(output_price);
-                let mut capabilities = vec![];
-                if *supports_vision {
-                    capabilities.push('👁');
-                };
-                if *supports_function_calling {
-                    capabilities.push('⚒');
-                };
-                if !reasoning_levels.is_empty() {
-                    capabilities.push('🧠');
-                };
-                let capabilities: String = capabilities
-                    .into_iter()
-                    .map(|v| format!("{v} "))
-                    .collect::<Vec<String>>()
-                    .join("");
+                let mut capabilities = self.capability_glyphs();
+                if !capabilities.is_empty() {
+                    capabilities.push(' ');
+                }
                 format!(
                     "{max_input_tokens:>8} / {max_output_tokens:>8}  |  {input_price:>6} / {output_price:>6}  {capabilities:>6}"
                 )
@@ -212,6 +198,32 @@ impl Model {
             }
             ModelType::Reranker => String::new(),
         }
+    }
+
+    /// What the model can take or do, space-separated: an eye for images,
+    /// hammer and pick for tool calls, a brain for reasoning.
+    pub fn capability_glyphs(&self) -> String {
+        let ModelData {
+            supports_vision,
+            supports_function_calling,
+            reasoning_levels,
+            ..
+        } = &self.data;
+        let mut glyphs = vec![];
+        if *supports_vision {
+            glyphs.push('👁');
+        }
+        if *supports_function_calling {
+            glyphs.push('⚒');
+        }
+        if !reasoning_levels.is_empty() {
+            glyphs.push('🧠');
+        }
+        glyphs
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn patch(&self) -> Option<&Value> {
@@ -700,6 +712,28 @@ mod tests {
 
         model.data.reasoning_levels.clear();
         assert!(!model.description().contains('🧠'));
+    }
+
+    #[test]
+    fn chat_description_lists_limits_prices_and_capabilities() {
+        let mut model = Model::new("gemini", "gemini-2.5-flash");
+        model.data.max_input_tokens = Some(1_048_576);
+        model.data.max_output_tokens = Some(65_536);
+        model.data.input_price = Some(0.3);
+        model.data.output_price = Some(2.5);
+        model.data.supports_vision = true;
+        model.data.supports_function_calling = true;
+        model.data.reasoning_levels = vec!["low".to_string(), "high".to_string()];
+        assert_eq!(
+            model.description(),
+            " 1048576 /    65536  |     0.3 /    2.5  👁 ⚒ 🧠 "
+        );
+
+        let bare = Model::new("gemini", "gemini-unknown");
+        assert_eq!(
+            bare.description(),
+            "       - /        -  |       - /      -        "
+        );
     }
 
     #[test]
