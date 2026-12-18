@@ -637,8 +637,10 @@ impl State {
     fn detail(&self, row: Option<Row>, data: &Data) -> DetailPane {
         let mut pane = match row {
             None => DetailPane::new("No matches"),
-            Some(Row::Temp) => DetailPane::new("Temporary session")
-                .subtitle("Not saved unless you save it (.save session)."),
+            Some(Row::Temp) => DetailPane::new("Temporary session").subtitle(format!(
+                "Not saved unless you save it ({}).",
+                command("save session")
+            )),
             Some(Row::Saved(entry)) => {
                 let mut pane =
                     DetailPane::new(entry.name.clone()).subtitle(home_relative(&entry.path));
@@ -664,8 +666,10 @@ impl State {
             }
         };
         if let Some(current) = &data.current {
-            pane =
-                pane.section(Section::new(format!("In '{}'", current.name)).text(SESSION_ACTIONS));
+            pane = pane.section(
+                Section::new(format!("In '{}'", current.name))
+                    .text(live_prefix().render_hints(SESSION_ACTIONS)),
+            );
         }
         pane.set_banner(self.banner.clone());
         pane

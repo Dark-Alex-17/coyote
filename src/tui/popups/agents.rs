@@ -9,7 +9,7 @@ use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::kit::{Banner, BannerKind};
 use super::run::result_banner;
 use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
-use crate::config::{RequestContext, StateFlags};
+use crate::config::{RequestContext, StateFlags, live_prefix};
 use crate::repl::command_allowed;
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -243,7 +243,7 @@ fn start_refusal(
     };
     Some(Refusal {
         short,
-        paragraphs: vec![paragraph],
+        paragraphs: vec![live_prefix().render_hints(&paragraph).into_owned()],
     })
 }
 
@@ -267,12 +267,13 @@ fn start(agent: &str, variables: bool, session: Option<&str>) -> Result<PopupOut
 
 /// Why `start_line` has no line for `agent` and `session`.
 pub(crate) fn unstartable(agent: &str, session: Option<&str>) -> String {
-    match session {
+    let text = match session {
         Some(session) if start_line(agent, None, &[]).is_some() => {
             format!("Session '{session}' can't be resumed from here: .agent can't take its name.")
         }
         _ => format!("Agent '{agent}' can't be started from here: .agent can't take its name."),
-    }
+    };
+    live_prefix().render_hints(&text).into_owned()
 }
 
 /// The `.agent` line that starts `agent`, resumes `session` and sets
@@ -836,7 +837,9 @@ fn draw_choice(
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode, paths};
+    use crate::config::{
+        AppConfig, AppState, CommandPrefix, LivePrefix, WorkingMode, live_prefix_override, paths,
+    };
     use crate::prompt::PromptMemory;
     use crate::repl::{parse_command, split_args_text};
     use crate::testing::TestConfigDirGuard;
@@ -1419,6 +1422,40 @@ pub(super) mod tests {
             assert_eq!(start.label, "start");
             assert_eq!(start.disabled.as_deref(), Some(short));
         }
+    }
+
+    #[test]
+    #[serial]
+    fn the_popup_shows_every_command_in_the_prefix_in_use() {
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        let mut state = loaded(data_in(StateFlags::AGENT, Some("coder"), None));
+        highlight(&mut state, "coder");
+        let shown = draw(&state, 120, 36);
+        for text in [
+            "info (/info agent)",
+            "edit config (/edit agent-config)",
+            "exit (/exit agent)",
+        ] {
+            assert!(shown.contains(text), "{text}:\n{shown}");
+        }
+        assert_eq!(
+            super::super::dot_commands(&shown),
+            Vec::<&str>::new(),
+            "{shown}"
+        );
+
+        let refusal = |flags, running| {
+            start_refusal(flags, running, None)
+                .expect("the start is refused")
+                .paragraphs
+                .join(" ")
+        };
+        assert!(refusal(StateFlags::AGENT, Some("coder")).contains("(/exit agent)"));
+        assert!(refusal(StateFlags::ROLE, None).contains("(/exit role)"));
+        assert!(refusal(StateFlags::RAG, None).contains("(/exit rag)"));
+        assert!(unstartable("bad name", None).contains(" /agent can't take its name."));
     }
 
     /// On a narrow screen Enter opens the detail, the next Enter starts

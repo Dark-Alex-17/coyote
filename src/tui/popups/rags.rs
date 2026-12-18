@@ -10,7 +10,7 @@ use super::kit::frame::{Fold, HintLadder, HubFrame, hint_line, hub_frame, hub_pa
 use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::run::{PopupJob, TypedJob, result_banner, stay_blocked};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
-use crate::config::{RequestContext, TEMP_RAG_NAME};
+use crate::config::{RequestContext, TEMP_RAG_NAME, live_prefix};
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, input_default_text};
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -840,10 +840,14 @@ fn actions(picked: Option<Picked>, data: &Data, blocked: Option<&'static str>) -
 
 fn temp_row(active: bool) -> ListRow {
     let mark = if active { ACTIVE_MARK } else { "" };
-    let cells = [mark, TEMP_LABEL, "", ".rag"];
+    let command = live_prefix().spell(FORM_COMMAND);
+    let cells = [mark, TEMP_LABEL, "", &command];
     ListRow {
         key: TEMP_KEY.to_string(),
-        cells: cells.into_iter().map(Span::raw).collect(),
+        cells: cells
+            .into_iter()
+            .map(|cell| Span::raw(cell.to_string()))
+            .collect(),
         faded: false,
     }
 }
@@ -904,11 +908,14 @@ fn draw_form(new: &NewRag, upper: Rect, buf: &mut Buffer, theme: &Theme) {
         height,
     };
     let inner = Block::bordered().inner(area);
-    let right: Vec<String> = [Some(FORM_COMMAND.to_string()), form.scroll_range(inner)]
-        .into_iter()
-        .flatten()
-        .map(|text| format!(" {text} "))
-        .collect();
+    let right: Vec<String> = [
+        Some(live_prefix().spell(FORM_COMMAND)),
+        form.scroll_range(inner),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|text| format!(" {text} "))
+    .collect();
     let entries = ladder(new.hints());
     let hints: Vec<&[&'static str]> = entries.iter().map(Vec::as_slice).collect();
     let block = Block::bordered()

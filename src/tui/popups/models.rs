@@ -8,7 +8,7 @@ use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::run::result_banner;
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::client::Model;
-use crate::config::RequestContext;
+use crate::config::{RequestContext, live_prefix};
 use crate::tui::keys::PopupPane;
 use crate::tui::theme::Theme;
 use ratatui::Frame;
@@ -138,7 +138,10 @@ impl State {
             .as_ref()
             .map(|scope| format!(" · applies to {scope}"))
             .unwrap_or_default();
-        let full = format!("{current} · Enter use (.model <id>){scope}");
+        let full = format!(
+            "{current} · Enter use ({}){scope}",
+            live_prefix().spell(".model <id>")
+        );
         if full.width() <= usize::from(width) {
             Line::raw(full)
         } else {

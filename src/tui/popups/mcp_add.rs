@@ -7,7 +7,7 @@ use super::mcp::add_server_job;
 use super::run::{detached_blocked, result_banner};
 use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
 use crate::cli::McpScopeArg;
-use crate::config::{RequestContext, paths};
+use crate::config::{RequestContext, live_prefix, paths};
 use crate::mcp::McpTransportType;
 use crate::mcp::manage::{McpAddSource, McpAddSpec, parse_env_pair, parse_header, validate_name};
 use crate::tui::help::MARGIN;
@@ -25,7 +25,7 @@ use std::env;
 use std::path::Path;
 
 const TITLE: &str = "Add an MCP server";
-const COMMAND: &str = "/mcp add";
+const COMMAND: &str = ".mcp add";
 const FORM_WIDTH: u16 = 76;
 /// The borders and a blank inside each of them.
 const FORM_CHROME: u16 = 4;
@@ -636,7 +636,7 @@ fn draw_form(form: &FormState, upper: Rect, buf: &mut Buffer, theme: &Theme) {
         height,
     };
     let inner = Block::bordered().inner(area);
-    let right: Vec<String> = [Some(COMMAND.to_string()), form.scroll_range(inner)]
+    let right: Vec<String> = [Some(live_prefix().spell(COMMAND)), form.scroll_range(inner)]
         .into_iter()
         .flatten()
         .map(|text| format!(" {text} "))

@@ -1,5 +1,5 @@
 use crate::cli::{Cli, McpAddLine, McpScopeArg, McpTransportArg};
-use crate::config::{ensure_parent_exists, paths};
+use crate::config::{ensure_parent_exists, live_prefix, paths};
 use crate::events::Origin;
 use crate::mcp::{JsonField, McpOAuthConfig, McpServer, McpServersConfig, McpTransportType};
 use crate::prompt::{
@@ -43,17 +43,21 @@ impl McpAddSource {
         }
     }
 
-    fn stdio_example(self) -> &'static str {
+    fn stdio_example(self) -> String {
         match self {
-            McpAddSource::Cli => "--mcp-add NAME -- npx some-server --flag",
-            McpAddSource::Repl | McpAddSource::Popup => ".mcp add NAME -- npx some-server --flag",
+            McpAddSource::Cli => "--mcp-add NAME -- npx some-server --flag".to_string(),
+            McpAddSource::Repl | McpAddSource::Popup => {
+                live_prefix().spell(".mcp add NAME -- npx some-server --flag")
+            }
         }
     }
 
     fn add_secret_hint(self, name: &str) -> String {
         match self {
             McpAddSource::Cli => format!("coyote --add-secret {name}"),
-            McpAddSource::Repl | McpAddSource::Popup => format!(".vault add {name}"),
+            McpAddSource::Repl | McpAddSource::Popup => {
+                live_prefix().spell(&format!(".vault add {name}"))
+            }
         }
     }
 

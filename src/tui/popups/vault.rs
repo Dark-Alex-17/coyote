@@ -201,8 +201,8 @@ impl SecretForm {
 
     fn command(&self) -> String {
         match &self.update {
-            Some(name) => format!(".vault update {name}"),
-            None => ".vault add".to_string(),
+            Some(name) => line(&format!("vault update {name}")),
+            None => line("vault add"),
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::config::add_client::{
     AddClientDispatch, SANDBOX_REFUSAL, add_client_dispatch, add_client_with_provider,
     added_client_message,
 };
-use crate::config::{RequestContext, paths};
+use crate::config::{RequestContext, live_prefix, paths};
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, input_default_text};
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -575,7 +575,7 @@ fn draw_box(
     buf: &mut Buffer,
     theme: &Theme,
 ) {
-    let right: Vec<String> = [Some(COMMAND.to_string()), extra]
+    let right: Vec<String> = [Some(live_prefix().spell(COMMAND)), extra]
         .into_iter()
         .flatten()
         .map(|text| format!(" {text} "))
