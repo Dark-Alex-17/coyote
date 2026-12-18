@@ -209,11 +209,15 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The last context the pop-up was told of: its width decides whether
-    /// a run result needs the folded detail opened to show, and what runs
-    /// decides which actions are disabled.
-    cx: PopupCx,
+    /// The screen width as of the last context, which decides whether a
+    /// run result needs the folded detail opened to show.
+    width: u16,
     banner: Option<Banner>,
+    /// Why load and unload, which run on the context, cannot start, as of
+    /// the last context the pop-up was told of.
+    blocked: Option<&'static str>,
+    /// Why delete, which only removes files, cannot start.
+    delete_blocked: Option<&'static str>,
 }
 
 enum Mode {
@@ -238,8 +242,10 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
-            cx: PopupCx::UNTOLD,
+            width: u16::MAX,
             banner: None,
+            blocked: None,
+            delete_blocked: None,
         }
     }
 
@@ -311,14 +317,16 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.cx = *cx;
+        self.blocked = stay_blocked(cx);
+        self.delete_blocked = detached_blocked(cx);
+        self.width = cx.width;
     }
 
     /// The banner sits in the detail pane, so a folded screen opens it in
     /// the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
-        if self.banner.is_some() && !side_by_side(self.cx.width) {
+        if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
     }
@@ -523,15 +531,26 @@ impl State {
         PopupOutcome::Leave(line(&format!("skill {name}")))
     }
 
-    /// Closes the dialog and runs the delete; the App refuses it while
-    /// another action is running, which the banner then says.
+    /// Closes the dialog and runs the delete, unless another action is
+    /// running, which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(DELETE)) => PopupOutcome::Run(delete_job(name.clone())),
+            Some(DialogAnswer::Chose(DELETE)) => match self.delete_blocked {
+                Some(reason) => {
+                    self.mode = Mode::List;
+                    self.on_result(RunResult {
+                        output: String::new(),
+                        error: Some(reason.to_string()),
+                        cancelled: false,
+                    });
+                    return PopupOutcome::None;
+                }
+                None => PopupOutcome::Run(delete_job(name.clone())),
+            },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
         self.mode = Mode::List;
@@ -585,10 +604,7 @@ impl State {
         vec![
             Action {
                 command: Some(command(verb, &skill.name)),
-                disabled: skill
-                    .disallowed
-                    .or(stay_blocked(&self.cx))
-                    .map(str::to_string),
+                disabled: skill.disallowed.or(self.blocked).map(str::to_string),
                 ..Action::new("Enter", verb)
             },
             Action {
@@ -599,7 +615,7 @@ impl State {
             new,
             Action {
                 command: Some(line("delete skill")),
-                disabled: workspace.or(detached_blocked(&self.cx)).map(str::to_string),
+                disabled: workspace.or(self.delete_blocked).map(str::to_string),
                 danger: true,
                 ..Action::new("D", "delete")
             },
@@ -1254,8 +1270,8 @@ mod tests {
     }
 
     /// Delete only removes files, so a reply running leaves it enabled;
-    /// another action running disables it, and the App refuses a delete
-    /// already asked for. The dialog opens on "Keep it".
+    /// another action running refuses it, in the banner when it was already
+    /// asked for. The dialog opens on "Keep it".
     #[test]
     fn only_another_running_action_blocks_delete() {
         let mut state = state_with(data());
@@ -1280,11 +1296,15 @@ mod tests {
         state.on_key(PopupKey::Act('D'), &cx(120));
         state.on_key(PopupKey::Down, &busy);
         assert_eq!(action_disabled(&state, "D").as_deref(), Some(ANOTHER_RUN));
-        let PopupOutcome::Run(job) = state.on_key(PopupKey::Enter, &busy) else {
-            panic!("the delete was not asked for");
-        };
-        assert_eq!(job.blocked(&busy), Some(ANOTHER_RUN));
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &busy),
+            PopupOutcome::None
+        ));
         assert_eq!(state.pane(), PopupPane::List);
+        assert_eq!(
+            state.banner.as_ref().unwrap().paragraphs,
+            [ANOTHER_RUN.to_string()]
+        );
     }
 
     /// The delete removes only the highlighted skill's dir, and the list

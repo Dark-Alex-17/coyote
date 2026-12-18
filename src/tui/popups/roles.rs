@@ -207,12 +207,14 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The last context the pop-up was told of: its width decides whether
-    /// a run result needs the folded detail opened to show, and whether an
-    /// action runs decides if delete is disabled.
-    cx: PopupCx,
+    /// The screen width as of the last context, which decides whether a
+    /// run result needs the folded detail opened to show.
+    width: u16,
     /// What the last refused switch or delete said, until the next key.
     banner: Option<Banner>,
+    /// Why delete, which only removes a file, cannot start, as of the last
+    /// context the pop-up was told of.
+    delete_blocked: Option<&'static str>,
 }
 
 enum Mode {
@@ -232,8 +234,9 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
-            cx: PopupCx::UNTOLD,
+            width: u16::MAX,
             banner: None,
+            delete_blocked: None,
         }
     }
 
@@ -278,7 +281,8 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.cx = *cx;
+        self.delete_blocked = detached_blocked(cx);
+        self.width = cx.width;
     }
 
     /// Enter switches to the highlighted role unless `.role` is refused
@@ -309,7 +313,7 @@ impl State {
             }
             PopupKey::Act('c') => line.map_or(PopupOutcome::None, PopupOutcome::ToComposer),
             PopupKey::Act(_) => {
-                let actions = ActionList::new(actions(role, data, &self.cx));
+                let actions = ActionList::new(actions(role, data, self.delete_blocked));
                 let Some(fired) = actions.fire(key) else {
                     return PopupOutcome::None;
                 };
@@ -393,15 +397,26 @@ impl State {
         PopupOutcome::Leave(format!(".role {name}"))
     }
 
-    /// Closes the dialog and runs the delete; the App refuses it while
-    /// another action is running, which the banner then says.
+    /// Closes the dialog and runs the delete, unless another action is
+    /// running, which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(DELETE)) => PopupOutcome::Run(delete_job(name.clone())),
+            Some(DialogAnswer::Chose(DELETE)) => match self.delete_blocked {
+                Some(reason) => {
+                    self.mode = Mode::List;
+                    self.on_result(RunResult {
+                        output: String::new(),
+                        error: Some(reason.to_string()),
+                        cancelled: false,
+                    });
+                    return PopupOutcome::None;
+                }
+                None => PopupOutcome::Run(delete_job(name.clone())),
+            },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
         self.mode = Mode::List;
@@ -413,7 +428,7 @@ impl State {
     /// place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
-        if self.banner.is_some() && !side_by_side(self.cx.width) {
+        if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
     }
@@ -491,7 +506,7 @@ impl State {
             let role = data.role(list.selected_key());
             DetailView {
                 pane: &mut self.detail(role, data),
-                actions: Some(&ActionList::new(actions(role, data, &self.cx))),
+                actions: Some(&ActionList::new(actions(role, data, self.delete_blocked))),
                 theme,
             }
             .render(pane, buf);
@@ -578,7 +593,11 @@ impl Data {
 /// is open. `.role` takes the rest of its line as the name, so the name
 /// goes in unquoted. A new role is made by `.role`, so it is refused where
 /// `.role` is; only your roles have a file to delete.
-fn actions(role: Option<&RoleEntry>, data: &Data, cx: &PopupCx) -> Vec<Action> {
+fn actions(
+    role: Option<&RoleEntry>,
+    data: &Data,
+    delete_blocked: Option<&'static str>,
+) -> Vec<Action> {
     let use_refusal = data
         .use_refusal
         .as_ref()
@@ -602,7 +621,7 @@ fn actions(role: Option<&RoleEntry>, data: &Data, cx: &PopupCx) -> Vec<Action> {
     });
     if let Some(role) = role {
         let disabled = match role.path {
-            Some(_) => detached_blocked(cx).map(str::to_string),
+            Some(_) => delete_blocked.map(str::to_string),
             None => Some("built-in".to_string()),
         };
         actions.push(Action {
@@ -1091,7 +1110,7 @@ mod tests {
             PopupOutcome::None
         ));
         let role = outside.data.as_ref().unwrap().role(Some("reviewer"));
-        let keys: Vec<&str> = actions(role, outside.data.as_ref().unwrap(), &WIDE)
+        let keys: Vec<&str> = actions(role, outside.data.as_ref().unwrap(), None)
             .iter()
             .map(|action| action.key)
             .collect();
@@ -1106,7 +1125,7 @@ mod tests {
             PopupOutcome::None
         ));
         let data = state.data.as_ref().unwrap();
-        let use_action = actions(data.role(Some("reviewer")), data, &WIDE).remove(0);
+        let use_action = actions(data.role(Some("reviewer")), data, None).remove(0);
         assert_eq!(use_action.disabled.as_deref(), Some("in a session"));
     }
 
@@ -1211,7 +1230,7 @@ mod tests {
     fn disabled(state: &State, key: &str) -> Option<String> {
         let data = state.data.as_ref().unwrap();
         let role = data.role(state.list.borrow().selected_key());
-        actions(role, data, &state.cx)
+        actions(role, data, state.delete_blocked)
             .into_iter()
             .find(|action| action.key == key)
             .expect("the action is listed")
@@ -1320,7 +1339,7 @@ mod tests {
         let delete_command = || {
             let data = state.data.as_ref().unwrap();
             let role = data.role(state.list.borrow().selected_key());
-            actions(role, data, &state.cx)
+            actions(role, data, state.delete_blocked)
                 .into_iter()
                 .find(|action| action.key == "D")
                 .expect("the action is listed")
@@ -1359,8 +1378,8 @@ mod tests {
     }
 
     /// Delete only removes a file, so a reply running leaves it enabled;
-    /// another action running refuses it, and the App says so in the banner
-    /// when it was already asked for.
+    /// another action running refuses it, in the banner when it was already
+    /// asked for.
     #[test]
     fn only_another_running_action_blocks_delete() {
         let mut popup = Popup::Roles(loaded(data()));
@@ -1382,26 +1401,15 @@ mod tests {
         popup.on_context(&busy);
         assert_eq!(reason(&popup).as_deref(), Some(ANOTHER_RUN));
 
-        let mut app = app();
-        open(&mut app, data());
-        screen(&mut app, 120, 36);
-        press(&mut app, KeyCode::Char('D'));
-        press(&mut app, KeyCode::Down);
-        let running = PopupJob::Detached(Box::new(|_, _| Ok(String::new())));
+        let mut state = loaded(data());
+        state.on_key(PopupKey::Act('D'), &WIDE);
+        state.on_key(PopupKey::Down, &busy);
         assert!(matches!(
-            app.apply_popup_outcome(PopupOutcome::Run(running)),
-            Some(Command::RunPopup(_))
+            state.on_key(PopupKey::Enter, &busy),
+            PopupOutcome::None
         ));
-        assert_eq!(press(&mut app, KeyCode::Enter), None);
-        let state = state(&mut app);
         assert_eq!(state.pane(), PopupPane::List);
-        assert_eq!(
-            state.banner,
-            Some(Banner {
-                kind: BannerKind::Error,
-                paragraphs: vec![ANOTHER_RUN.to_string()],
-            })
-        );
+        assert_eq!(state.banner.unwrap().paragraphs, [ANOTHER_RUN]);
     }
 
     /// The delete removes only the highlighted role's file, reports in the

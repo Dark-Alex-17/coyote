@@ -115,16 +115,18 @@ pub(crate) struct State {
     data: Option<Box<Data>>,
     mode: Mode,
     fold: Fold,
-    /// The last context the pop-up was told of: its width decides whether
-    /// a run result needs the folded detail opened to show, and whether an
-    /// action runs decides if the writes are disabled.
-    cx: PopupCx,
+    /// The screen width as of the last context, which decides whether a
+    /// run result needs the folded detail opened to show.
+    width: u16,
     banner: Option<Banner>,
     /// The highlighted secret's value, once `r` brought it; moving the
     /// highlight drops it.
     revealed: Option<(String, Revealed)>,
     /// The secret `r` asked for, until its value arrives.
     revealing: Option<String>,
+    /// Why the actions that run on the context cannot, as of the last
+    /// context the pop-up was told of.
+    blocked: Option<&'static str>,
 }
 
 enum Mode {
@@ -219,10 +221,11 @@ impl State {
             data: None,
             mode: Mode::List,
             fold: Fold::default(),
-            cx: PopupCx::UNTOLD,
+            width: u16::MAX,
             banner: None,
             revealed: None,
             revealing: None,
+            blocked: None,
         }
     }
 
@@ -270,14 +273,15 @@ impl State {
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        self.cx = *cx;
+        self.blocked = detached_blocked(cx);
+        self.width = cx.width;
     }
 
     /// The banner sits in the detail pane, so a folded screen opens it in
     /// the list's place.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
-        if self.banner.is_some() && !side_by_side(self.cx.width) {
+        if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
     }
@@ -479,7 +483,7 @@ impl State {
         let Mode::Form(form) = &mut self.mode else {
             return PopupOutcome::None;
         };
-        if let Some(reason) = detached_blocked(&self.cx) {
+        if let Some(reason) = self.blocked {
             form.form.set_banner(Some(reason.to_string()));
             return PopupOutcome::None;
         }
@@ -503,15 +507,26 @@ impl State {
         PopupOutcome::Run(save_job(name, value, replace))
     }
 
-    /// Closes the dialog and runs the delete; the App refuses it while
-    /// another action is running, which the banner then says.
+    /// Closes the dialog and runs the delete, unless another action is
+    /// running, which the banner then says.
     fn delete_key(&mut self, key: PopupKey) -> PopupOutcome {
         let Mode::Delete { name, dialog } = &mut self.mode else {
             return PopupOutcome::None;
         };
         let outcome = match dialog.on_key(key) {
             None => return PopupOutcome::None,
-            Some(DialogAnswer::Chose(DELETE)) => PopupOutcome::Run(delete_job(name.clone())),
+            Some(DialogAnswer::Chose(DELETE)) => match self.blocked {
+                Some(reason) => {
+                    self.mode = Mode::List;
+                    self.on_result(RunResult {
+                        output: String::new(),
+                        error: Some(reason.to_string()),
+                        cancelled: false,
+                    });
+                    return PopupOutcome::None;
+                }
+                None => PopupOutcome::Run(delete_job(name.clone())),
+            },
             Some(DialogAnswer::Chose(_) | DialogAnswer::Dismissed) => PopupOutcome::None,
         };
         self.mode = Mode::List;
@@ -553,7 +568,7 @@ impl State {
     /// The actions on the highlighted secret, or only adding one when
     /// none is highlighted.
     fn actions(&self, name: Option<&str>) -> ActionList {
-        let blocked = detached_blocked(&self.cx).map(str::to_string);
+        let blocked = self.blocked.map(str::to_string);
         let mut actions = Vec::new();
         if let Some(name) = name {
             let shown = self
@@ -1121,7 +1136,7 @@ mod tests {
     }
 
     #[test]
-    fn delete_confirmed_while_another_action_runs_asks_for_a_job_the_app_refuses() {
+    fn delete_confirmed_while_another_action_runs_runs_nothing_and_says_why() {
         let mut state = state(&SECRETS);
         press(&mut state, PopupKey::Down);
         press(&mut state, PopupKey::Act('D'));
@@ -1131,12 +1146,18 @@ mod tests {
             ..cx(120)
         };
         state.on_context(&busy);
-        let PopupOutcome::Run(job) = state.on_key(PopupKey::Enter, &busy) else {
-            panic!("the delete was not asked for");
-        };
-        assert_eq!(job.blocked(&busy), Some(ANOTHER_RUN));
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &busy),
+            PopupOutcome::None
+        ));
         assert_eq!(state.pane(), PopupPane::List);
-        assert!(state.banner.is_none());
+        assert_eq!(
+            state.banner,
+            Some(Banner {
+                kind: BannerKind::Error,
+                paragraphs: vec![ANOTHER_RUN.to_string()],
+            })
+        );
     }
 
     #[test]
