@@ -15,6 +15,7 @@ use std::time::Duration;
 use common::runs::{AutostartSandbox, RunsSandbox};
 use expectrl::session::{OsProcess, OsStream};
 use expectrl::{Any, Eof, Expect, Regex, Session};
+use serde_json::Value;
 
 const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 const EXPECT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -180,6 +181,122 @@ fn ctrl_c_detaches_a_follow_and_leaves_the_run_and_the_repl_going() {
     let followed = wait_for(&mut repl, r"run 1 ended: success");
     assert!(followed.contains("second"), "{followed}");
     wait_for(&mut repl, PROMPT);
+
+    repl.send(".exit\r").unwrap();
+    repl.expect(Eof).expect("the REPL exits after .exit");
+}
+
+/// Reads `coyote <args> --json` from outside the REPL, against the daemon
+/// the REPL started.
+fn json_of(sandbox: &RunsSandbox, args: &[&str]) -> Value {
+    let output = sandbox.command().args(args).arg("--json").output().unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn group_parallel(sandbox: &RunsSandbox, name: &str) -> Option<Value> {
+    json_of(sandbox, &["--list-run-groups"])["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|group| group["name"] == name)
+        .map(|group| group["parallel"].clone())
+}
+
+#[test]
+fn runs_lines_read_the_coyote_runs_grammar_and_the_documented_spellings() {
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    write_config(sandbox);
+    let gate = sandbox.config_dir().join("gate");
+    let child = gated_child(sandbox, &gate);
+    let mut repl = spawn_repl(sandbox, &child);
+    wait_for(&mut repl, PROMPT);
+
+    // The short name `coyote runs group add` takes, and the documented
+    // `--run-parallel` spelling.
+    repl.send(".runs group add reviews --parallel 3\r").unwrap();
+    wait_for(&mut repl, r"Added group reviews \(parallel 3\)");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs group add nightly --run-parallel 2\r")
+        .unwrap();
+    wait_for(&mut repl, r"Added group nightly \(parallel 2\)");
+    wait_for(&mut repl, PROMPT);
+    assert_eq!(group_parallel(sandbox, "reviews"), Some(Value::from(3)));
+    assert_eq!(group_parallel(sandbox, "nightly"), Some(Value::from(2)));
+
+    // Coyote options before the prompt, without `--`.
+    repl.send(".runs submit --stashed -a reviewer \"p one\"\r")
+        .unwrap();
+    wait_for(&mut repl, r"Queued run 1 in group default");
+    wait_for(&mut repl, PROMPT);
+    // The documented `--run-label` spelling, and the short `--label`.
+    repl.send(".runs submit --stashed --run-label x \"p two\"\r")
+        .unwrap();
+    wait_for(&mut repl, r"Queued run 2 in group default");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs submit --label y --group reviews --stashed -- -a reviewer \"p three\"\r")
+        .unwrap();
+    wait_for(&mut repl, r"Queued run 3 in group reviews");
+    wait_for(&mut repl, PROMPT);
+
+    let one = json_of(sandbox, &["--run-show", "1"]);
+    assert_eq!(one["argv"], serde_json::json!(["-a", "reviewer", "p one"]));
+    let two = json_of(sandbox, &["--run-show", "2"]);
+    assert_eq!(two["label"], "x", "{two}");
+    assert_eq!(two["argv"], serde_json::json!(["p two"]));
+    let three = json_of(sandbox, &["--run-show", "3"]);
+    assert_eq!(three["label"], "y", "{three}");
+    assert_eq!(
+        three["argv"],
+        serde_json::json!(["-a", "reviewer", "p three"])
+    );
+
+    // No prompt keeps the `--run` error; nothing is queued.
+    repl.send(".runs submit --label z\r").unwrap();
+    wait_for(&mut repl, r"--run requires a prompt");
+    wait_for(&mut repl, PROMPT);
+    // A sandbox inside the invocation shows the real refusal.
+    repl.send(".runs submit --sandbox \"p four\"\r").unwrap();
+    wait_for(&mut repl, r"a queued run cannot launch a sandbox");
+    wait_for(&mut repl, PROMPT);
+
+    // `list` lists the runs by group.
+    repl.send(".runs list --group reviews\r").unwrap();
+    wait_for(&mut repl, r"reviews +running . parallel 3");
+    wait_for(&mut repl, r"\n +3 +stashed +y +reviewer");
+    wait_for(&mut repl, PROMPT);
+
+    // Usage names the `list` verb and the short option names.
+    repl.send(".runs help\r").unwrap();
+    wait_for(
+        &mut repl,
+        r"\.runs list \[--group NAME\] \[--all\] +List the runs by group",
+    );
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs group add --help\r").unwrap();
+    wait_for(
+        &mut repl,
+        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+    );
+    wait_for(&mut repl, PROMPT);
+
+    // An unknown verb is a usage error and the REPL keeps going.
+    repl.send(".runs frobnicate\r").unwrap();
+    wait_for(&mut repl, r"Usage: \.runs <help\|list\|show\|");
+    wait_for(&mut repl, PROMPT);
+
+    // Only the three good submits queued a run.
+    let fourth = sandbox
+        .command()
+        .args(["--run-show", "4", "--json"])
+        .output()
+        .unwrap();
+    assert!(!fourth.status.success(), "a refused submit queued run 4");
 
     repl.send(".exit\r").unwrap();
     repl.expect(Eof).expect("the REPL exits after .exit");

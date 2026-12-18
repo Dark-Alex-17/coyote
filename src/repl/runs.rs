@@ -966,6 +966,31 @@ mod tests {
             "group parallel \"code reviews\" 4",
             |a| matches!(a, RunsAction::Parallel { group, parallel: 4 } if group == "code reviews"),
         );
+        all(
+            "kill --run-group g",
+            |a| matches!(a, RunsAction::Kill { ids: killed, group: Some(group) } if killed.is_empty() && group == "g"),
+        );
+        all("log 1 --run-lines 3", |a| {
+            matches!(
+                a,
+                RunsAction::Log {
+                    id: RunId(1),
+                    lines: Some(3)
+                }
+            )
+        });
+        all(
+            "clean --run-group g",
+            |a| matches!(a, RunsAction::Clean { group: Some(group) } if group == "g"),
+        );
+        all(
+            "list --run-group g --run-all",
+            |a| matches!(a, RunsAction::List { group: Some(group), all: true } if group == "g"),
+        );
+        all(
+            "group add g --run-parallel 2",
+            |a| matches!(a, RunsAction::GroupAdd { name, parallel: 2 } if name == "g"),
+        );
     }
 
     #[test]
@@ -980,6 +1005,80 @@ mod tests {
         let request = submit("submit --run-label x \"p\"");
         assert_eq!(request.label.as_deref(), Some("x"));
         assert_eq!(request.prompt.as_deref(), Some("p"));
+    }
+
+    /// The submit `.runs <args>` asks for, then the one `coyote runs <args>`
+    /// asks for, read from the flat arguments it desugars to.
+    fn repl_and_cli_submits(args: &str) -> [SubmitRequest; 2] {
+        let Parsed::Action(RunsAction::Submit(repl)) = parse(args) else {
+            panic!("`.runs {args}` did not parse as a submit");
+        };
+        let mut argv = vec!["coyote".to_string(), "runs".to_string()];
+        argv.extend(shell_words::split(args).unwrap());
+        let cli = Cli::try_parse_from(argv)
+            .unwrap()
+            .desugar_command()
+            .unwrap();
+        let flat = cli.desugared_args.unwrap();
+        let cli = SubmitRequest::from_args(&flat[1..]).unwrap();
+        [*repl, cli]
+    }
+
+    #[test]
+    fn each_submit_reads_as_coyote_runs_submit_reads_it() {
+        let cwd = std::env::temp_dir();
+        let scheduled = format!(
+            "submit --after 1,2 --delay 2030-01-02T09:00 --env K=V --cwd {} --priority 2 --stashed p",
+            shell_words::quote(&cwd.to_string_lossy())
+        );
+        let lines = [
+            "submit p",
+            "submit -a reviewer \"p\"",
+            "submit --label x p",
+            "submit --group g -- -a reviewer p",
+            "submit --run-label x p",
+            scheduled.as_str(),
+        ];
+        for args in lines {
+            let [repl, cli] = repl_and_cli_submits(args);
+            assert_eq!(repl.argv, cli.argv, "argv: {args}");
+            assert_eq!(repl.prompt, cli.prompt, "prompt: {args}");
+            assert_eq!(repl.agent, cli.agent, "agent: {args}");
+            assert_eq!(repl.model, cli.model, "model: {args}");
+            assert_eq!(repl.label, cli.label, "label: {args}");
+            assert_eq!(repl.group, cli.group, "group: {args}");
+            assert_eq!(repl.literal_env, cli.literal_env, "literal_env: {args}");
+            assert_eq!(repl.deferred_env, cli.deferred_env, "deferred_env: {args}");
+            assert_eq!(repl.cwd, cli.cwd, "cwd: {args}");
+            assert_eq!(repl.after, cli.after, "after: {args}");
+            assert_eq!(repl.enqueue_at, cli.enqueue_at, "enqueue_at: {args}");
+            assert_eq!(repl.stashed, cli.stashed, "stashed: {args}");
+            assert_eq!(
+                repl.start_immediately, cli.start_immediately,
+                "start_immediately: {args}"
+            );
+            assert_eq!(repl.priority, cli.priority, "priority: {args}");
+        }
+
+        let [labelled, _] = repl_and_cli_submits("submit --label x p");
+        assert_eq!(labelled.label.as_deref(), Some("x"));
+        let [grouped, _] = repl_and_cli_submits("submit --group g -- -a reviewer p");
+        assert_eq!(grouped.group, "g");
+        assert_eq!(grouped.argv, ["-a", "reviewer", "p"]);
+        assert_eq!(grouped.agent.as_deref(), Some("reviewer"));
+        let [scheduled, _] = repl_and_cli_submits(&scheduled);
+        assert_eq!(scheduled.after, ids(&[1, 2]));
+        assert_eq!(
+            scheduled.enqueue_at.map(|at| at.naive_local().to_string()),
+            Some("2030-01-02 09:00:00".to_string())
+        );
+        assert_eq!(
+            scheduled.literal_env.get("K").map(String::as_str),
+            Some("V")
+        );
+        assert_eq!(scheduled.cwd, cwd);
+        assert_eq!(scheduled.priority, 2);
+        assert!(scheduled.stashed);
     }
 
     #[test]
