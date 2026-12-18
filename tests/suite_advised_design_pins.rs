@@ -190,7 +190,7 @@ const PHASE_E: &str = "### Phase E";
 const SPAWN_CONTEXT: &str = "## CONTEXT\n   Quality bar:";
 const SPAWN_CONTEXT_END: &str = "\n   \"\n   ```\n";
 
-const PHASE_B_ANCHORS: [&str; 11] = [
+const PHASE_B_ANCHORS: [&str; 15] = [
     "with Problem, Scope, Approach, Advised design, Alternatives,",
     "Each explore lane also reports the repo's existing patterns and structure in the areas the \
      plan touches, each with a file:line example.",
@@ -199,8 +199,14 @@ const PHASE_B_ANCHORS: [&str; 11] = [
      cited file:line), and any new pattern with its justification.",
     "Draft the ## Advised design section for the plan at",
     "No speculative abstractions",
-    "(an abstraction with one user, a layer for a hypothetical future). Return the section as \
-     markdown.",
+    "(an abstraction with one user, a layer for a hypothetical future). Then load the",
+    "codebase-design skill and do a high-level design pattern analysis of the whole planned \
+     change,",
+    "line each with the reason. Return the section as markdown.",
+    "The draft includes a **high-level design pattern analysis** done up front, so the \
+     run-closing design retrospective (Phase F) has nothing left to find.",
+    "The analysis covers the whole plan, not task by task: duplication and leaky seams usually \
+     span tasks.",
     "Write oracle's draft into the PLAN as its `## Advised design` section, replacing any text \
      the design-session pass wrote there.",
     "One draft, not an open loop",
@@ -214,9 +220,10 @@ const GATE_1_ANCHORS: [&str; 2] = [
     "every new pattern carries a justification tied to the change.",
 ];
 
-const GATE_2_ANCHORS: [&str; 2] = [
+const GATE_2_ANCHORS: [&str; 3] = [
     "Check that its ## Advised design is grounded in the code, not speculative, and",
-    "prefers the repo's own patterns.",
+    "prefers the repo's own patterns, and that it records a high-level design pattern analysis of",
+    "planned and neither addressed nor rejected with a reason.",
 ];
 
 const PHASE_D_ANCHORS: [&str; 4] = [
