@@ -11688,7 +11688,7 @@ pub(crate) mod network {
         );
         assert!(
             waited < PATH_REQUEST_TIMEOUT,
-            "a peer that left is not waited on: {waited:?}"
+            "a held description is not waited on: {waited:?}"
         );
         assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
         node.next_received().await;
