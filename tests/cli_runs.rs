@@ -354,6 +354,57 @@ fn each_runs_verb_help_has_an_about_line_and_an_example() {
     assert!(submit.contains("may be left out"), "{submit}");
 }
 
+/// `coyote --help` lists the three groups, and every group, the `runs group`
+/// subgroup and each `help` verb show an example in their `--help`.
+#[test]
+fn the_top_level_help_lists_the_groups_and_each_group_help_shows_an_example() {
+    let sandbox = RunsSandbox::new("cache");
+
+    let top = coyote(&sandbox, &["--help"]);
+    assert_eq!(top.status.code(), Some(0), "{}", describe(&top));
+    let stdout = text(&top.stdout);
+    for group in ["vault", "mcp", "runs"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{group} "))),
+            "{group} missing from coyote --help:\n{stdout}"
+        );
+    }
+
+    let cases: [(&[&str], &str); 8] = [
+        (&["vault", "--help"], "coyote vault list"),
+        (&["mcp", "--help"], "coyote mcp list"),
+        (&["runs", "--help"], "coyote runs submit"),
+        (&["runs", "group", "--help"], "coyote runs group add"),
+        (&["vault", "help", "--help"], "coyote vault help list"),
+        (&["mcp", "help", "--help"], "coyote mcp help add"),
+        (&["runs", "help", "--help"], "coyote runs help submit"),
+        (
+            &["runs", "group", "help", "--help"],
+            "coyote runs group help add",
+        ),
+    ];
+    for (args, example) in cases {
+        let output = coyote(&sandbox, args);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        let stdout = text(&output.stdout);
+        assert!(stdout.contains("Example"), "{args:?}: {stdout}");
+        assert!(stdout.contains(example), "{args:?}: {stdout}");
+    }
+
+    let submit = text(&coyote(&sandbox, &["runs", "submit", "--help"]).stdout);
+    assert!(
+        submit.contains("Example:\n  coyote runs submit --label x -- -a reviewer \"p\""),
+        "{submit}"
+    );
+}
+
 #[test]
 fn conflicting_verb_options_exit_two_naming_the_verbs_own_spelling() {
     let sandbox = RunsSandbox::new("cache");
