@@ -10,6 +10,10 @@ use std::{env, process};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
+/// The built binary. Every run starts it through `VaultSandbox::command_for`,
+/// which pins the config and cache dirs.
+const BUILT_BINARY: &str = env!("CARGO_BIN_EXE_coyote");
+
 const SEEDED_SECRET: &str = "SEEDED_TOKEN_V7Q";
 
 const DRYRUN_CONFIG_TAIL: &str = r#"clients:
@@ -74,7 +78,7 @@ impl VaultSandbox {
     }
 
     fn command(&self) -> Command {
-        self.command_for(Path::new(env!("CARGO_BIN_EXE_coyote")))
+        self.command_for(Path::new(BUILT_BINARY))
     }
 
     fn command_for(&self, program: &Path) -> Command {
@@ -717,8 +721,8 @@ impl RenamedBinary {
             env::consts::EXE_SUFFIX
         ));
         let _ = fs::remove_file(&path);
-        if fs::hard_link(env!("CARGO_BIN_EXE_coyote"), &path).is_err() {
-            fs::copy(env!("CARGO_BIN_EXE_coyote"), &path).unwrap();
+        if fs::hard_link(BUILT_BINARY, &path).is_err() {
+            fs::copy(BUILT_BINARY, &path).unwrap();
         }
         Self { path }
     }
