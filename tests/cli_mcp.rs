@@ -2,52 +2,155 @@
 //! it stands for, a bare or unknown verb is a usage error, and the verbs and
 //! configured server names complete through `COMPLETE=bash`.
 
-mod common;
-
-use common::cli::{CliSandbox, describe};
 use std::fs;
 use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::{env, process};
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const STDIO_SERVER: &str = "seeded-fs";
 const HTTP_SERVER: &str = "seeded-docs";
 
-/// A sandbox with a user-scope `mcp.json` holding one stdio and one http
-/// server. With `COYOTE_CONFIG_DIR` set and no legacy file,
-/// `paths::mcp_config_file()` resolves to `<config>/mcp.json`.
-fn mcp_sandbox() -> CliSandbox {
-    let sandbox = CliSandbox::new("coyote-cli-mcp");
-    sandbox.seed(
-        "config/mcp.json",
-        &format!(
-            r#"{{"mcpServers": {{
+const DRYRUN_CONFIG_TAIL: &str = r#"clients:
+  - type: openai
+    name: dryrun
+    auth: none
+    api_key: unused
+    models:
+      - name: dry-model
+        max_input_tokens: 100000
+        supports_function_calling: true
+save: false
+"#;
+
+/// A config dir with a vault password file and a user-scope `mcp.json`
+/// holding one stdio and one http server. With `COYOTE_CONFIG_DIR` set and no
+/// legacy file, `paths::mcp_config_file()` resolves to `<config>/mcp.json`.
+struct McpSandbox {
+    root: PathBuf,
+}
+
+impl McpSandbox {
+    fn new() -> Self {
+        let root = env::temp_dir().join(format!(
+            "coyote-cli-mcp-{}-{}",
+            process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let sandbox = Self { root };
+        fs::create_dir_all(sandbox.config_dir()).unwrap();
+        fs::create_dir_all(sandbox.root.join("home")).unwrap();
+        fs::create_dir_all(sandbox.xdg_dir().join("coyote")).unwrap();
+
+        let vault_pass = sandbox.config_dir().join("vault-pass");
+        fs::write(&vault_pass, "test-password\n").unwrap();
+        fs::write(
+            sandbox.config_dir().join("config.yaml"),
+            format!(
+                "model: dryrun:dry-model\ndry_run: true\nvault_password_file: '{}'\n{DRYRUN_CONFIG_TAIL}",
+                vault_pass.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sandbox.mcp_json(),
+            format!(
+                r#"{{"mcpServers": {{
   "{STDIO_SERVER}": {{"type": "stdio", "command": "npx", "args": ["srv"]}},
   "{HTTP_SERVER}": {{"type": "http", "url": "https://docs.example/mcp"}}
 }}}}"#
-        ),
-    );
-    sandbox
+            ),
+        )
+        .unwrap();
+        sandbox
+    }
+
+    fn config_dir(&self) -> PathBuf {
+        self.root.join("config")
+    }
+
+    fn xdg_dir(&self) -> PathBuf {
+        self.root.join("xdg")
+    }
+
+    fn mcp_json(&self) -> PathBuf {
+        self.config_dir().join("mcp.json")
+    }
+
+    fn command(&self) -> Command {
+        let home = self.root.join("home");
+        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        for (key, _) in env::vars_os() {
+            if key.to_string_lossy().starts_with("COYOTE_") {
+                command.env_remove(key);
+            }
+        }
+        command
+            .current_dir(&home)
+            .env("COYOTE_CONFIG_DIR", self.config_dir())
+            .env("COYOTE_CACHE_DIR", home.join("cache"))
+            .env("XDG_CONFIG_HOME", self.xdg_dir())
+            .env("HOME", &home)
+            .env("USERPROFILE", &home)
+            .env("NO_COLOR", "1")
+            .env_remove("IS_SANDBOX")
+            .stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    /// The values `COMPLETE=bash` offers for the last of `words` typed after
+    /// `coyote`, flags left out, sorted.
+    fn complete(&self, words: &[&str]) -> Vec<String> {
+        let output = self
+            .command()
+            .env("COMPLETE", "bash")
+            .env("_CLAP_COMPLETE_INDEX", words.len().to_string())
+            .env_remove("_CLAP_IFS")
+            .args(["--", "coyote"])
+            .args(words)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", describe(&output));
+        let mut values: Vec<String> = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter(|line| !line.is_empty() && !line.starts_with('-'))
+            .map(ToString::to_string)
+            .collect();
+        values.sort();
+        values
+    }
 }
 
-fn mcp_json(sandbox: &CliSandbox) -> PathBuf {
-    sandbox.config_dir().join("mcp.json")
+impl Drop for McpSandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
 }
 
-/// The values `COMPLETE=bash` offers for the last of `words` typed after
-/// `coyote`, flags left out, sorted.
-fn sorted_completions(sandbox: &CliSandbox, words: &[&str]) -> Vec<String> {
-    let mut values = sandbox.complete(words);
-    values.sort();
-    values
+fn describe(output: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
 }
 
 /// Stdout, stderr (with the sandbox path masked), exit code, and the
 /// `mcp.json` afterwards: everything a consumer can observe from one
 /// invocation.
-fn observe(sandbox: &CliSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
+fn observe(sandbox: &McpSandbox, args: &[&str]) -> (Option<i32>, String, String, String) {
     let output = sandbox.run(args);
-    let root = sandbox.root().display().to_string();
+    let root = sandbox.root.display().to_string();
     let mask = |bytes: &[u8]| String::from_utf8_lossy(bytes).replace(&root, "<ROOT>");
-    let mcp_json = fs::read_to_string(mcp_json(sandbox)).unwrap_or_default();
+    let mcp_json = fs::read_to_string(sandbox.mcp_json()).unwrap_or_default();
     (
         output.status.code(),
         mask(&output.stdout),
@@ -62,8 +165,8 @@ fn observe_same_by_verb_and_flag(
     verb: &[&str],
     flag: &[&str],
 ) -> (Option<i32>, String, String, String) {
-    let by_verb = observe(&mcp_sandbox(), verb);
-    let by_flag = observe(&mcp_sandbox(), flag);
+    let by_verb = observe(&McpSandbox::new(), verb);
+    let by_flag = observe(&McpSandbox::new(), flag);
     assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
     by_verb
 }
@@ -73,13 +176,13 @@ fn server_in(mcp_json: &str, name: &str) -> serde_json::Value {
 }
 
 fn seeded_mcp_json() -> String {
-    let sandbox = mcp_sandbox();
-    fs::read_to_string(mcp_json(&sandbox)).unwrap()
+    let sandbox = McpSandbox::new();
+    fs::read_to_string(sandbox.mcp_json()).unwrap()
 }
 
 #[test]
 fn mcp_list_prints_what_mcp_list_flag_prints() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for (verb, flag) in [
         (&["mcp", "list"][..], &["--mcp-list"][..]),
@@ -99,7 +202,7 @@ fn mcp_list_prints_what_mcp_list_flag_prints() {
 
 #[test]
 fn mcp_get_prints_what_mcp_get_flag_prints() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for name in [STDIO_SERVER, HTTP_SERVER, "missing"] {
         let by_verb = observe(&sandbox, &["mcp", "get", name]);
@@ -113,7 +216,7 @@ fn mcp_get_prints_what_mcp_get_flag_prints() {
 
 #[test]
 fn mcp_list_and_get_carry_scope_as_the_flags_do() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for (verb, flag) in [
         (
@@ -141,8 +244,8 @@ fn mcp_list_and_get_carry_scope_as_the_flags_do() {
 #[test]
 fn mcp_list_and_get_on_a_cold_config_match_the_flags() {
     let cold = || {
-        let sandbox = mcp_sandbox();
-        fs::remove_file(mcp_json(&sandbox)).unwrap();
+        let sandbox = McpSandbox::new();
+        fs::remove_file(sandbox.mcp_json()).unwrap();
         sandbox
     };
 
@@ -160,7 +263,7 @@ fn mcp_list_and_get_on_a_cold_config_match_the_flags() {
 
 #[test]
 fn mcp_auth_of_a_stdio_server_fails_as_auth_mcp_does() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     let by_verb = observe(&sandbox, &["mcp", "auth", STDIO_SERVER]);
     let by_flag = observe(&sandbox, &["--auth-mcp", STDIO_SERVER]);
@@ -183,7 +286,7 @@ fn mcp_remove_and_auth_of_an_unknown_server_fail_as_the_flags_do() {
     );
     assert_eq!(removed.3, seeded_mcp_json(), "{removed:?}");
 
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
     let by_verb = observe(&sandbox, &["mcp", "auth", "nope"]);
     let by_flag = observe(&sandbox, &["--auth-mcp", "nope"]);
     assert_eq!(by_verb, by_flag);
@@ -391,11 +494,11 @@ fn mcp_remove_is_refused_without_force_and_removes_with_it() {
 #[test]
 fn mcp_add_of_a_stdio_server_with_a_url_fails_as_the_flags_do() {
     let by_verb = observe(
-        &mcp_sandbox(),
+        &McpSandbox::new(),
         &["mcp", "add", "x", "--url", "https://h", "--", "npx", "srv"],
     );
     let by_flag = observe(
-        &mcp_sandbox(),
+        &McpSandbox::new(),
         &["--mcp-add", "x", "--url", "https://h", "--", "npx", "srv"],
     );
 
@@ -435,8 +538,8 @@ fn mcp_add_remote_option_mismatches_fail_as_the_flags_do() {
             ][..],
         ),
     ] {
-        let by_verb = observe(&mcp_sandbox(), verb);
-        let by_flag = observe(&mcp_sandbox(), flag);
+        let by_verb = observe(&McpSandbox::new(), verb);
+        let by_flag = observe(&McpSandbox::new(), flag);
         assert_eq!(by_verb, by_flag, "{verb:?} vs {flag:?}");
         assert_ne!(by_verb.0, Some(0), "{by_verb:?}");
         assert_eq!(by_verb.3, seeded_mcp_json(), "{by_verb:?}");
@@ -461,7 +564,7 @@ fn mcp_add_of_a_stdio_server_without_a_command_shows_the_verb_form_hint() {
 
 #[test]
 fn a_bare_mcp_prints_its_help_as_a_usage_error() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     let output = sandbox.run(&["mcp"]);
 
@@ -482,7 +585,7 @@ fn a_bare_mcp_prints_its_help_as_a_usage_error() {
 
 #[test]
 fn an_unknown_mcp_verb_exits_two_with_the_quoting_tip_and_no_model_output() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     let output = sandbox.run(&["mcp", "tell", "me", "a", "joke"]);
 
@@ -503,7 +606,7 @@ fn an_unknown_mcp_verb_exits_two_with_the_quoting_tip_and_no_model_output() {
 
 #[test]
 fn a_quoted_mcp_prompt_reaches_the_model_and_an_unquoted_one_is_a_usage_error() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     let quoted = sandbox.run(&["mcp is a protocol"]);
     assert_eq!(quoted.status.code(), Some(0), "{}", describe(&quoted));
@@ -525,7 +628,7 @@ fn a_quoted_mcp_prompt_reaches_the_model_and_an_unquoted_one_is_a_usage_error() 
 
 #[test]
 fn mcp_verbs_with_the_wrong_arity_are_usage_errors() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for args in [
         &["mcp", "get"][..],
@@ -542,7 +645,7 @@ fn mcp_verbs_with_the_wrong_arity_are_usage_errors() {
         );
     }
     assert_eq!(
-        fs::read_to_string(mcp_json(&sandbox)).unwrap(),
+        fs::read_to_string(sandbox.mcp_json()).unwrap(),
         seeded_mcp_json()
     );
 
@@ -556,7 +659,7 @@ fn mcp_verbs_with_the_wrong_arity_are_usage_errors() {
 
 #[test]
 fn mcp_verbs_reject_json_as_a_usage_error() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for args in [
         &["mcp", "list", "--json"][..],
@@ -579,17 +682,17 @@ fn mcp_verbs_reject_json_as_a_usage_error() {
         );
     }
     assert_eq!(
-        fs::read_to_string(mcp_json(&sandbox)).unwrap(),
+        fs::read_to_string(sandbox.mcp_json()).unwrap(),
         seeded_mcp_json()
     );
 }
 
 #[test]
 fn mcp_completes_exactly_its_verbs() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     assert_eq!(
-        sorted_completions(&sandbox, &["mcp", ""]),
+        sandbox.complete(&["mcp", ""]),
         ["add", "auth", "get", "help", "list", "remove"]
     );
 }
@@ -598,11 +701,11 @@ fn mcp_completes_exactly_its_verbs() {
 /// http/sse servers, so the stdio server is left out for every verb.
 #[test]
 fn mcp_server_name_verbs_complete_configured_servers() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for verb in ["get", "remove", "auth"] {
         assert_eq!(
-            sorted_completions(&sandbox, &["mcp", verb, ""]),
+            sandbox.complete(&["mcp", verb, ""]),
             [HTTP_SERVER],
             "{verb}"
         );
@@ -611,10 +714,10 @@ fn mcp_server_name_verbs_complete_configured_servers() {
 
 #[test]
 fn mcp_option_values_complete_their_choices() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     assert_eq!(
-        sorted_completions(&sandbox, &["mcp", "add", "n", "--transport", ""]),
+        sandbox.complete(&["mcp", "add", "n", "--transport", ""]),
         ["http", "sse", "stdio"]
     );
     for verb in ["list", "get", "remove", "add"] {
@@ -623,17 +726,13 @@ fn mcp_option_values_complete_their_choices() {
             words.push("n");
         }
         words.extend(["--scope", ""]);
-        assert_eq!(
-            sorted_completions(&sandbox, &words),
-            ["user", "workspace"],
-            "{verb}"
-        );
+        assert_eq!(sandbox.complete(&words), ["user", "workspace"], "{verb}");
     }
 }
 
 #[test]
 fn mcp_add_help_shows_force_and_an_example() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     let output = sandbox.run(&["mcp", "add", "--help"]);
 
@@ -647,7 +746,7 @@ fn mcp_add_help_shows_force_and_an_example() {
 
 #[test]
 fn each_mcp_verb_help_shows_an_example() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
 
     for verb in ["add", "remove", "list", "get", "auth", "help"] {
         let output = sandbox.run(&["mcp", verb, "--help"]);
@@ -698,7 +797,7 @@ fn a_force_refusal_names_mcp_force_and_force_in_the_recorded_wording() {
 /// `mcp help [verb]` prints what `mcp [verb] --help` prints, and exits 0.
 #[test]
 fn the_help_verb_prints_the_help_of_the_group_or_the_named_verb() {
-    let sandbox = mcp_sandbox();
+    let sandbox = McpSandbox::new();
     let cases: [(&[&str], &[&str]); 2] = [
         (&["mcp", "help", "add"], &["mcp", "add", "--help"]),
         (&["mcp", "help"], &["mcp", "--help"]),
