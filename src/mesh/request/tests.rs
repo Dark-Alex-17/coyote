@@ -11697,11 +11697,78 @@ pub(crate) mod network {
         node.stop().await;
     }
 
-    /// Node B said it was leaving, but A still holds a path to it: the message goes over
-    /// the link and nothing reaches the propagation node. Delivering to B does not lift
-    /// its mark; only a request from B does.
+    /// Drops A's path to B and asks the network for it again, so the path A then holds
+    /// was heard after anything done before; B's mark, if any, is left in place.
+    async fn path_to_b_heard_again(pair: &NodePair) {
+        let b_hash = pair.responder.desc.address_hash;
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
+        assert!(
+            transport
+                .await_path(&b_hash, PATH_REQUEST_TIMEOUT, None)
+                .await,
+            "B answered A's path request"
+        );
+        assert!(
+            pair.node_a
+                .peers()
+                .get(&b_hash.to_hex_string())
+                .is_some_and(|row| row.left_at.is_some()),
+            "a path response does not lift B's mark"
+        );
+    }
+
+    /// Node B said it was leaving, and A still holds the path it heard before then: that
+    /// path says nothing of whether B is still there, so no link is tried and nothing
+    /// waits for one. The message goes to the propagation node at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_that_said_it_left_with_a_held_path_is_reached_over_the_link() {
+    async fn a_peer_that_said_it_left_with_a_path_from_before_is_held_at_once() {
+        let (pair, mut node) =
+            pair_with_propagation_node_trusting("request-peer-left-old-path", trusting_b).await;
+        pair.introduce_b_to_a().await;
+        let b_instance = pair.responder.desc.address_hash.to_hex_string();
+        let left_at = SystemTime::now();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(left_at)),
+            LeftMark::Marked
+        );
+        assert!(pair.node_a.path_known(&b_instance).await);
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        pair.recorder_b
+            .queue(Script::Reply(Reply::Value(received_reply(&message.id))));
+
+        let asked = Instant::now();
+        let sent = pair
+            .node_a
+            .send_peer_with(&b_instance, &message, peer_send_options())
+            .await
+            .unwrap();
+        let waited = asked.elapsed();
+
+        assert_eq!(
+            sent,
+            SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: Some(Departure::Left(left_at)),
+            }
+        );
+        assert!(waited < PATH_REQUEST_TIMEOUT, "{waited:?}");
+        assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
+        node.next_received().await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// Node B said it was leaving, but A has heard a path to it since: the message goes
+    /// over the link and nothing reaches the propagation node. Delivering to B does not
+    /// lift its mark; only a request from B does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_said_it_left_with_a_path_heard_since_is_reached_over_the_link() {
         let (pair, mut node) =
             pair_with_propagation_node_trusting("request-peer-left-routed", trusting_b).await;
         pair.introduce_b_to_a().await;
@@ -11712,7 +11779,7 @@ pub(crate) mod network {
                 .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
             LeftMark::Marked
         );
-        assert!(pair.node_a.path_known(&b_instance).await);
+        path_to_b_heard_again(&pair).await;
         let message =
             OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
         pair.recorder_b
@@ -11871,10 +11938,53 @@ pub(crate) mod network {
         node.stop().await;
     }
 
-    /// An access request to a peer that said it left, while A still holds a path to it,
-    /// goes over the link and reads the peer's own answer; nothing is stored.
+    /// An access request to a peer that said it left, while A holds only the path it
+    /// heard before then, is stored with the propagation node at once with no link tried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_access_request_to_a_peer_that_said_it_left_with_a_held_path_goes_over_the_link() {
+    async fn an_access_request_to_a_peer_that_said_it_left_with_a_path_from_before_is_held() {
+        let (pair, mut node) = pair_with_propagation_node("request-access-left-old-path").await;
+        pair.introduce_b_to_a().await;
+        let b_instance = pair.responder.desc.address_hash.to_hex_string();
+        let left_at = SystemTime::now();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(left_at)),
+            LeftMark::Marked
+        );
+        assert!(pair.node_a.path_known(&b_instance).await);
+        let request = access_request("acc-left-old", &["src/x.rs"], "need it");
+
+        let asked = Instant::now();
+        let outcome = pair
+            .node_a
+            .request_access_wire(&pair.responder.desc, &request, fallback_access_options())
+            .await
+            .unwrap();
+        let waited = asked.elapsed();
+
+        assert_eq!(
+            outcome,
+            AccessRequestOutcome {
+                id: "acc-left-old".to_string(),
+                status: AccessOutcome::Pending,
+                via: PeerVia::StoreAndForward,
+                departed: Some(Departure::Left(left_at)),
+            }
+        );
+        assert!(waited < PATH_REQUEST_TIMEOUT, "{waited:?}");
+        assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
+        node.next_received().await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// An access request to a peer that said it left, once A has heard a path to it
+    /// since, goes over the link and reads the peer's own answer; nothing is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_access_request_to_a_peer_that_said_it_left_with_a_path_heard_since_goes_over_the_link()
+     {
         let (pair, mut node) = pair_with_propagation_node("request-access-left-routed").await;
         pair.introduce_b_to_a().await;
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
@@ -11884,7 +11994,7 @@ pub(crate) mod network {
                 .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
             LeftMark::Marked
         );
-        assert!(pair.node_a.path_known(&b_instance).await);
+        path_to_b_heard_again(&pair).await;
         pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
             ("v", Value::from(PEER_WIRE_VERSION)),
             ("id", Value::from("acc-left-routed")),

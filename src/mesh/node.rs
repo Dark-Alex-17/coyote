@@ -19350,10 +19350,10 @@ mod tests {
                 .collect()
         }
 
-        /// A holds B marked left, though B is still up and A holds a path to it: a send
-        /// from A goes over the link and leaves the mark. B asks A over a link, which lifts
-        /// the mark at once and tells A's owner once that B is back; A's reply then goes
-        /// over the link. B's next request says nothing more.
+        /// A holds B marked left, though B is still up: A's path to it was heard before
+        /// then, so a send from A skips the link. B asks A over a link, which lifts the
+        /// mark at once and tells A's owner once that B is back; A's reply then goes over
+        /// the link. B's next request says nothing more.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_left_peer_that_asks_over_a_link_is_back_and_its_reply_goes_over_the_link() {
             let pair = Pair::start("node-left-asks").await;
@@ -19369,13 +19369,11 @@ mod tests {
             );
             let stale =
                 OutboundPeer::new(PeerKind::Message, "still there?", None, None, None).unwrap();
-            let sent = pair.a.runtime.send_peer(&to_b, &stale).await.unwrap();
-            assert_eq!(sent.via, PeerVia::Direct);
+            let err = pair.a.runtime.send_peer(&to_b, &stale).await.unwrap_err();
             assert!(
-                pair.left_at_on_a().is_some(),
-                "a delivery to B leaves the mark"
+                matches!(&err, SendError::LeftNoPropagationNode { destination, .. } if *destination == to_b),
+                "while marked left, no link is tried to B: {err:?}"
             );
-            assert!(back_lines(&idle).is_empty(), "{:?}", back_lines(&idle));
 
             let ask = OutboundPeer::new(PeerKind::Ask, "are you up?", None, None, None).unwrap();
             let asked = pair.b.runtime.send_peer(&to_a, &ask).await.unwrap();

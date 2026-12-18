@@ -12434,4 +12434,164 @@ mod tests {
         stub.stop().await;
         relay.stop().await;
     }
+
+    /// A node behind a stand-in rnsd whose row to a trusted stub was learned at
+    /// `rnsd_learned` (at each read when `None`), with the stub, which announced and was
+    /// then marked as having said it left; the stub is up and answers.
+    #[cfg(unix)]
+    struct LeftPeerBehindRnsd {
+        relay: crate::mesh::test_support::TransportRelay,
+        stub: crate::mesh::test_support::PeerStub,
+        node: crate::mesh::test_support::TestNodeHandle,
+        _rnsd: crate::mesh::test_support::FakeRnsd,
+        _rnsd_dir: TempDir,
+        to: String,
+    }
+
+    #[cfg(unix)]
+    impl LeftPeerBehindRnsd {
+        async fn start(tag: &str, rnsd_learned: Option<SystemTime>) -> Self {
+            use crate::mesh::node::NodeOptions;
+            use crate::mesh::peers::{FarewellTime, LeftMark};
+            use crate::mesh::test_support::{
+                FakeRnsd, PeerStub, TestNode, TransportRelay, wait_for_peer,
+            };
+            use rns_transport::iface::tcp_server::TcpServer;
+
+            let relay = TransportRelay::start().await;
+            let stub =
+                PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+            relay.dial(stub.port()).await;
+            let to = stub.destination_hex();
+            let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+            let held = vec![AddressHash::new_from_hex_string(&to).unwrap()];
+            let rnsd = match rnsd_learned {
+                Some(learned) => FakeRnsd::holding_learned_at(held, learned).await,
+                None => FakeRnsd::holding(held).await,
+            };
+            let rnsd_dir = TempDir::new(&format!("{tag}-rnsd"));
+            let node = TestNode::new(tag)
+                .rnsd_port(relay.port)
+                .options(NodeOptions {
+                    rnsd: rnsd.locator(&rnsd_dir),
+                    ..NodeOptions::default()
+                })
+                .prepare(move |paths| trusted.write(&paths.config_dir))
+                .start()
+                .await;
+            let runtime = &node.runtime;
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(None).await;
+            wait_for_peer(runtime, &to).await;
+            assert_eq!(
+                runtime
+                    .peers()
+                    .mark_left(&to, FarewellTime::Arrived(SystemTime::now())),
+                LeftMark::Marked
+            );
+            Self {
+                relay,
+                stub,
+                node,
+                _rnsd: rnsd,
+                _rnsd_dir: rnsd_dir,
+                to,
+            }
+        }
+
+        async fn send(&self) -> Result<SendOutcome, SendError> {
+            let message =
+                OutboundPeer::new(PeerKind::Message, "still there?", None, None, None).unwrap();
+            self.node.runtime.send_peer(&self.to, &message).await
+        }
+
+        async fn stop(self) {
+            use crate::mesh::MeshSlot;
+
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(self.node.runtime.clone()).unwrap();
+            assert!(slot.stop().await.unwrap());
+            self.stub.stop().await;
+            self.relay.stop().await;
+        }
+    }
+
+    /// A left peer to which rnsd and this node hold only the path they heard before its
+    /// farewell is not tried over a link, though it is up: the send fails at once for
+    /// want of a propagation node instead of waiting out a link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_peer_whose_path_was_heard_only_before_its_farewell_is_not_tried() {
+        let left = LeftPeerBehindRnsd::start(
+            "message-left-old-rnsd-row",
+            Some(SystemTime::now() - Duration::from_secs(60)),
+        )
+        .await;
+
+        let asked = Instant::now();
+        let err = left.send().await.unwrap_err();
+        let waited = asked.elapsed();
+
+        assert!(
+            matches!(&err, SendError::LeftNoPropagationNode { destination, .. } if *destination == left.to),
+            "{err:?}"
+        );
+        assert!(waited < PATH_REQUEST_TIMEOUT, "{waited:?}");
+        assert!(left.stub.seen().is_empty(), "no link was tried");
+        left.stop().await;
+    }
+
+    /// A left peer whose path rnsd heard after its farewell is reached over the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_peer_whose_path_rnsd_heard_since_its_farewell_is_reached_over_the_link() {
+        let left = LeftPeerBehindRnsd::start("message-left-fresh-rnsd-row", None).await;
+
+        let sent = left.send().await;
+
+        assert_eq!(sent.map(|sent| sent.via), Ok(PeerVia::Direct));
+        assert_eq!(left.stub.seen().len(), 1);
+        left.stop().await;
+    }
+
+    /// rnsd may keep a row under the time it first learned it, so a path this node heard
+    /// again after the farewell counts though rnsd's row is older: the peer is reached
+    /// over the link.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_peer_this_node_heard_again_is_reached_though_rnsds_row_is_older() {
+        use crate::mesh::test_support::expire_path;
+
+        let left = LeftPeerBehindRnsd::start(
+            "message-left-own-path-again",
+            Some(SystemTime::now() - Duration::from_secs(60)),
+        )
+        .await;
+        let runtime = &left.node.runtime;
+        assert!(
+            expire_path(runtime, &left.to).await,
+            "a path to the stub was held"
+        );
+        let hash = AddressHash::new_from_hex_string(&left.to).unwrap();
+        let transport = runtime.transport_handle().await.unwrap();
+        assert!(
+            transport
+                .await_path(&hash, PATH_REQUEST_TIMEOUT, None)
+                .await,
+            "the stub answered the path request"
+        );
+        assert!(
+            runtime
+                .peers()
+                .get(&left.to)
+                .is_some_and(|row| row.left_at.is_some()),
+            "a path response does not lift the mark"
+        );
+
+        let sent = left.send().await;
+
+        assert_eq!(sent.map(|sent| sent.via), Ok(PeerVia::Direct));
+        assert_eq!(left.stub.seen().len(), 1);
+        left.stop().await;
+    }
 }

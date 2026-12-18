@@ -2181,12 +2181,17 @@ fn rpc_verb(request: &Value) -> (String, String) {
 }
 
 /// What `FakeRnsd::holding` answers `verb` with: a live one-hop row to each of `held`
-/// over an interface its stats do not list.
+/// over an interface its stats do not list, learned at `learned` or else at the read.
 #[cfg(unix)]
-fn holding_reply(held: &[AddressHash], (verb, what): &(String, String)) -> Value {
+fn holding_reply(
+    held: &[AddressHash],
+    learned: Option<SystemTime>,
+    (verb, what): &(String, String),
+) -> Value {
     match (verb.as_str(), what.as_str()) {
         ("get", "path_table") => {
-            let learned = SystemTime::now()
+            let learned = learned
+                .unwrap_or_else(SystemTime::now)
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
                 .as_secs_f64();
@@ -2283,7 +2288,13 @@ impl FakeRnsd {
     /// A stand-in rnsd whose path table holds a live one-hop row to each of `held` at
     /// every read, over an interface its stats do not list.
     pub(crate) async fn holding(held: Vec<AddressHash>) -> Self {
-        Self::start(move |verb| holding_reply(&held, verb)).await
+        Self::start(move |verb| holding_reply(&held, None, verb)).await
+    }
+
+    /// `holding` with every row learned at `learned` rather than at the read, as rnsd
+    /// keeps a row under the time it first learned it.
+    pub(crate) async fn holding_learned_at(held: Vec<AddressHash>, learned: SystemTime) -> Self {
+        Self::start(move |verb| holding_reply(&held, Some(learned), verb)).await
     }
 
     /// `holding` until `hang` is set; from then on every read of its path table is
@@ -2291,7 +2302,7 @@ impl FakeRnsd {
     pub(crate) async fn holding_until(held: Vec<AddressHash>, hang: Arc<AtomicBool>) -> Self {
         Self::serve(move |verb| {
             let read = verb.0 == "get" && verb.1 == "path_table";
-            (!read || !hang.load(Ordering::Relaxed)).then(|| holding_reply(&held, verb))
+            (!read || !hang.load(Ordering::Relaxed)).then(|| holding_reply(&held, None, verb))
         })
         .await
     }
