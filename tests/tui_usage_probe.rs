@@ -8167,3 +8167,235 @@ mod command_hints_and_notifications {
         quit_and_check(&mut pty);
     }
 }
+
+mod runs_screen_beside_the_popups {
+    //! The runs screen and the area pop-ups in one binary, as a user
+    //! meets them: Alt+R and `.runs` open the runs screen, Alt+O and a
+    //! bare area command still open their pop-ups before and after it,
+    //! the key help lists both, and the plain REPL knows `.runs`,
+    //! `.mcp add` and `.client remove` side by side.
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::common::pty::{Pty, strip_ansi};
+    use super::common::runs::daemon_info_pid;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const ALT_R: &[u8] = b"\x1br";
+    /// The runs screen's frame title and its groups column, squeezed.
+    const RUNS_TITLE: &str = "\u{250c}Runs";
+    const RUNS_GROUPS: &str = "GROUPS";
+    const MCP_POPUP: &str = "MCPservers";
+    const EMPTY_COMPOSER: &str = "Typeapromptora";
+    const IDLE_ROW: &str = "?=keysAlt+T=tasksAlt+S=threadsAlt+R=runsAlt+X=todoAlt+O=pop-ups";
+
+    /// Opening the runs screen starts the runs daemon under the config
+    /// dir's cache, and the daemon outlives the TUI by design. Dropped
+    /// before the dir's guard, this stops the daemon `daemon.json` names.
+    struct StopRunsDaemon(PathBuf);
+
+    impl Drop for StopRunsDaemon {
+        fn drop(&mut self) {
+            let Some(pid) = daemon_info_pid(&self.0.join("cache").join("runs")) else {
+                return;
+            };
+            let pid = pid.to_string();
+            let alive = |pid: &str| {
+                Command::new("kill")
+                    .args(["-0", pid])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while alive(&pid) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            if alive(&pid) {
+                let _ = Command::new("kill").args(["-KILL", &pid]).status();
+            }
+        }
+    }
+
+    fn boot(scenario: &str, extra: &str) -> (Pty, TempDirGuard, StopRunsDaemon) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, extra);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard, StopRunsDaemon(dir))
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    fn runs_open(f: &str) -> bool {
+        f.contains(RUNS_TITLE) && f.contains(RUNS_GROUPS)
+    }
+
+    fn back_idle(pty: &mut Pty, what: &str) {
+        let back = frame(pty, |f| {
+            f.contains(IDLE_ROW) && !f.contains(RUNS_TITLE) && !f.contains(MCP_POPUP)
+        });
+        assert!(
+            back.contains(IDLE_ROW) && back.contains(EMPTY_COMPOSER),
+            "{what} did not go back to the idle row and the empty composer:\n{back}"
+        );
+        assert!(
+            !back.contains(RUNS_TITLE) && !back.contains(MCP_POPUP),
+            "{what} left an overlay open:\n{back}"
+        );
+    }
+
+    /// Alt+R opens the runs screen and Esc closes it; Alt+O `m` then
+    /// opens the MCP pop-up as before, and after that pop-up closes
+    /// Alt+R opens the runs screen again.
+    #[test]
+    fn alt_r_and_the_alt_o_leader_both_work_one_after_the_other() {
+        let (mut pty, _guard, _daemon) = boot("probe-runs-leader", "");
+        let _ = frame(&mut pty, |f| f.contains(IDLE_ROW));
+
+        key(&mut pty, ALT_R);
+        let runs = frame(&mut pty, runs_open);
+        assert!(
+            runs_open(&runs),
+            "Alt+R did not open the runs screen:\n{runs}"
+        );
+        assert!(!runs.contains(MCP_POPUP), "Alt+R opened a pop-up:\n{runs}");
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the runs screen");
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"m");
+        let popup = frame(&mut pty, |f| f.contains(MCP_POPUP));
+        assert!(
+            popup.contains(MCP_POPUP) && !popup.contains(RUNS_TITLE),
+            "Alt+O m after the runs screen did not open the MCP pop-up:\n{popup}"
+        );
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the MCP pop-up");
+
+        key(&mut pty, ALT_R);
+        let again = frame(&mut pty, runs_open);
+        assert!(
+            runs_open(&again),
+            "Alt+R after a pop-up did not open the runs screen:\n{again}"
+        );
+        key(&mut pty, b"q");
+        back_idle(&mut pty, "q on the runs screen");
+        quit_and_check(&mut pty);
+    }
+
+    /// A bare `/runs` opens the runs screen and a bare `/mcp` opens the
+    /// MCP pop-up, neither reaching the transcript as a sent line.
+    #[test]
+    fn bare_runs_and_bare_mcp_each_open_their_own_overlay() {
+        let (mut pty, _guard, _daemon) = boot("probe-runs-bare", "command_prefix: slash\n");
+        let _ = frame(&mut pty, |f| f.contains(IDLE_ROW));
+
+        pty.send(b"/runs\r").unwrap();
+        let runs = frame(&mut pty, runs_open);
+        assert!(
+            runs_open(&runs),
+            "`/runs` did not open the runs screen:\n{runs}"
+        );
+        assert!(
+            !runs.contains(MCP_POPUP),
+            "`/runs` opened a pop-up:\n{runs}"
+        );
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the runs screen opened by `/runs`");
+
+        pty.send(b"/mcp\r").unwrap();
+        let popup = frame(&mut pty, |f| f.contains(MCP_POPUP));
+        assert!(
+            popup.contains(MCP_POPUP) && !popup.contains(RUNS_TITLE),
+            "`/mcp` did not open the MCP pop-up:\n{popup}"
+        );
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the MCP pop-up opened by `/mcp`");
+        quit_and_check(&mut pty);
+    }
+
+    /// `?` on the empty composer opens the key help, whose pages hold
+    /// the runs screen's section and the pop-up sections together.
+    #[test]
+    fn the_key_help_lists_the_runs_screen_and_the_popups() {
+        let (mut pty, _guard, _daemon) = boot("probe-runs-help", "");
+        let _ = frame(&mut pty, |f| f.contains(IDLE_ROW));
+        key(&mut pty, b"?");
+        let mut help = frame(&mut pty, |f| f.contains("Keys"));
+        let mut pages = help.clone();
+        let wanted = [
+            "Runsscreen",
+            "Closetherunsscreen",
+            "AfterAlt+O",
+            "OpentheMCPserverspop-up",
+            "MCPserverspop-up",
+        ];
+        for _ in 0..60 {
+            if wanted.iter().all(|w| pages.contains(w)) {
+                break;
+            }
+            key(&mut pty, b"\x1b[6~");
+            help = frame(&mut pty, |f| f.contains("Keys"));
+            pages.push_str(&help);
+        }
+        for w in wanted {
+            assert!(pages.contains(w), "the key help has no {w:?}:\n{pages}");
+        }
+        key(&mut pty, ESC);
+        back_idle(&mut pty, "Esc on the key help");
+        quit_and_check(&mut pty);
+    }
+
+    /// The plain REPL's `.help` lists `.runs` beside `.mcp add` and
+    /// `.client remove`, and a bare `.runs` lists the runs commands
+    /// rather than refusing the line.
+    #[test]
+    fn the_repl_knows_dot_runs_and_the_popup_commands() {
+        let dir = fresh_config_dir("probe-runs-repl");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config(&dir);
+        let mut pty = spawn_repl_under(&dir, &[], WAIT_WRAPPER, "/dev/tty");
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", 0);
+        pty.send(b".help\r").unwrap();
+        pty.wait_for_after(".client remove", at, REPL_PROMPT_DEADLINE)
+            .expect("`.help` never listed .client remove");
+        let listed = find(pty.raw(), b".client remove", at).unwrap();
+        let at = wait_for_repl_prompt(&mut pty, "dry-model)>", listed);
+        let help = strip_ansi(&String::from_utf8_lossy(pty.raw()));
+        for command in [".runs", ".mcp add", ".client remove"] {
+            assert!(
+                help.lines().any(|l| l.trim_start().starts_with(command)),
+                "`.help` does not list {command}:\n{help}"
+            );
+        }
+
+        pty.send(b".runs\r").unwrap();
+        pty.wait_for_after("follow", at, REPL_PROMPT_DEADLINE)
+            .expect("`.runs` never named the follow command");
+        let named = find(pty.raw(), b"follow", at).unwrap();
+        let done = wait_for_repl_prompt(&mut pty, "dry-model)>", named);
+        let out = strip_ansi(&String::from_utf8_lossy(&pty.raw()[at..done]));
+        assert!(
+            !out.contains("Unknown command"),
+            "the REPL refused `.runs`:\n{out}"
+        );
+        assert!(
+            out.contains("follow") && out.contains("show"),
+            "`.runs` did not list the runs commands:\n{out}"
+        );
+        pty.send(b".exit\r").unwrap();
+        let transcript = pty
+            .wait_for("tty-probe-done", REPL_PROMPT_DEADLINE)
+            .unwrap();
+        assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    }
+}
