@@ -26,8 +26,10 @@ save: false
 
 /// A config dir with a vault password file, and a local vault holding one
 /// secret. The local provider keeps its secrets file at
-/// `<XDG_CONFIG_HOME>/<binary name>/vault.yml` and lists names without
-/// decrypting, so a hand-written entry is enough to be listed.
+/// `<XDG_CONFIG_HOME>/<binary name>/vault.yml` on every platform, Windows
+/// included, since it reads the variable itself rather than through `dirs`.
+/// It lists names without decrypting, so a hand-written entry is enough to
+/// be listed.
 struct VaultSandbox {
     root: PathBuf,
 }
@@ -198,13 +200,21 @@ fn a_bare_vault_prints_its_help_as_a_usage_error() {
 }
 
 #[test]
-fn vault_help_exits_zero_and_shows_an_example() {
+fn vault_help_exits_zero_lists_every_verb_and_shows_an_example() {
     let sandbox = VaultSandbox::new();
 
     let output = sandbox.run(&["vault", "--help"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let stdout = String::from_utf8_lossy(&output.stdout);
+    for verb in ["add", "get", "update", "delete", "list"] {
+        assert!(
+            stdout
+                .lines()
+                .any(|line| line.trim_start().starts_with(&format!("{verb} "))),
+            "{verb} missing:\n{stdout}"
+        );
+    }
     assert!(
         stdout.contains("Examples:\n  coyote vault list"),
         "{stdout}"
@@ -425,25 +435,7 @@ fn vault_list_matches_list_secrets_on_a_cold_vault() {
     let by_flag = observe(&sandbox, &["--list-secrets"]);
 
     assert_eq!(by_verb, by_flag);
-    assert_ne!(by_verb.0, None, "{by_verb:?}");
-}
-
-#[test]
-fn vault_help_exits_zero_and_lists_every_verb() {
-    let sandbox = VaultSandbox::new();
-
-    let output = sandbox.run(&["vault", "--help"]);
-
-    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for verb in ["add", "get", "update", "delete", "list"] {
-        assert!(
-            stdout
-                .lines()
-                .any(|line| line.trim_start().starts_with(&format!("{verb} "))),
-            "{verb} missing:\n{stdout}"
-        );
-    }
+    assert_eq!(by_verb.0, Some(0), "{by_verb:?}");
 }
 
 #[test]
@@ -519,4 +511,84 @@ fn a_vault_verb_after_a_flag_is_a_prompt_not_a_command() {
         "{}",
         describe(&output)
     );
+}
+
+/// Completing a secret name on a vault that holds nothing yet still succeeds
+/// and offers no names.
+#[test]
+fn secret_name_completion_on_a_cold_vault_offers_nothing() {
+    let sandbox = VaultSandbox::new();
+    fs::remove_file(sandbox.xdg_dir().join("coyote").join("vault.yml")).unwrap();
+
+    for verb in ["get", "update", "delete"] {
+        let names = sandbox.complete(&["vault", verb, ""]);
+        assert!(names.is_empty(), "{verb}: {names:?}");
+    }
+}
+
+#[test]
+fn secret_name_completion_filters_by_the_typed_prefix() {
+    let sandbox = VaultSandbox::new();
+
+    assert_eq!(sandbox.complete(&["vault", "get", "SEED"]), [SEEDED_SECRET]);
+    assert!(sandbox.complete(&["vault", "get", "ZZZ"]).is_empty());
+    let verbs = sandbox.complete(&["vault", "de"]);
+    assert_eq!(verbs, ["delete"]);
+}
+
+/// Piped stdin does not turn the verb into a prompt: it lists exactly as the
+/// flag does with the same stdin.
+#[test]
+fn vault_list_with_piped_stdin_matches_list_secrets() {
+    use std::io::Write;
+    let sandbox = VaultSandbox::new();
+    let run = |args: &[&str]| {
+        let mut child = sandbox
+            .command()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let _ = child.stdin.take().unwrap().write_all(b"piped text\n");
+        child.wait_with_output().unwrap()
+    };
+
+    let verb = run(&["vault", "list"]);
+    let flag = run(&["--list-secrets"]);
+
+    assert_eq!(
+        verb.status.code(),
+        flag.status.code(),
+        "{}",
+        describe(&verb)
+    );
+    assert_eq!(verb.stdout, flag.stdout, "{}", describe(&verb));
+    assert!(
+        String::from_utf8_lossy(&verb.stdout).contains(SEEDED_SECRET),
+        "{}",
+        describe(&verb)
+    );
+}
+
+#[test]
+fn any_unknown_vault_verb_gets_the_quoting_tip() {
+    let sandbox = VaultSandbox::new();
+
+    for verb in ["LIST", "ls", "is"] {
+        let output = sandbox.run(&["vault", verb, "cool"]);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{verb}: {}",
+            describe(&output)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("tip: to send a prompt that starts with \"vault\", quote it"),
+            "{verb}: {}",
+            describe(&output)
+        );
+    }
 }
