@@ -295,16 +295,20 @@ fn binary_command_under(
 
 /// `extra_env` may add to the shared environment but never move the
 /// binary out of the test's own dir: a test that overrode one of these
-/// would run against the developer's real config, cache, sessions or
-/// home.
+/// would run against the developer's real config, cache, sessions,
+/// home or vault.
 fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
     assert!(
         !extra_env.iter().any(|(k, _)| matches!(
             *k,
-            "COYOTE_CONFIG_DIR" | "COYOTE_CACHE_DIR" | "COYOTE_SESSIONS_DIR" | "HOME"
+            "COYOTE_CONFIG_DIR"
+                | "COYOTE_CACHE_DIR"
+                | "COYOTE_SESSIONS_DIR"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
         )),
-        "extra_env must not override COYOTE_CONFIG_DIR, COYOTE_CACHE_DIR, COYOTE_SESSIONS_DIR \
-         or HOME: {extra_env:?}"
+        "extra_env must not override COYOTE_CONFIG_DIR, COYOTE_CACHE_DIR, COYOTE_SESSIONS_DIR, \
+         HOME or XDG_CONFIG_HOME: {extra_env:?}"
     );
 }
 
@@ -315,9 +319,10 @@ fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
 pub const THEME_ENV: (&str, &str) = ("COYOTE_THEME", "dark");
 
 /// The environment every spawn of the binary shares: working dir, config
-/// and cache dirs and `HOME` all under `dir`, the fixture bin first on
-/// `PATH`, the hotkey gate shortened, the theme pinned by [`THEME_ENV`],
-/// and no other inherited `COYOTE_*` or color variables.
+/// and cache dirs, `HOME` and `XDG_CONFIG_HOME` all under `dir`, the
+/// fixture bin first on `PATH`, the hotkey gate shortened, the theme
+/// pinned by [`THEME_ENV`], and no other inherited `COYOTE_*` or color
+/// variables.
 pub fn base_env(cmd: &mut Command, dir: &Path) {
     let fixture_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
     let path = env::join_paths(
@@ -333,6 +338,10 @@ pub fn base_env(cmd: &mut Command, dir: &Path) {
         .env("COYOTE_CONFIG_DIR", dir)
         .env("COYOTE_CACHE_DIR", dir.join("cache"))
         .env("HOME", dir.join("home"))
+        // The local vault lives under XDG_CONFIG_HOME when it is set, and
+        // Linux CI runners export it, so an inherited value would share one
+        // vault file across every test.
+        .env("XDG_CONFIG_HOME", dir.join("home").join(".config"))
         .env(HOTKEY_IDLE_ENV, TEST_HOTKEY_IDLE_MS)
         .env(THEME_ENV.0, THEME_ENV.1)
         .env("TERM", "xterm-256color")
