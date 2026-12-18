@@ -27,7 +27,6 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
 use uuid::Uuid;
 
 static RE_AUTONAME_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{8}T\d{6}-").unwrap());
@@ -324,43 +323,6 @@ pub fn labeled_session_names(
         }
     }
     values
-}
-
-/// A session file in one of the dirs `session_scope_dirs` names.
-#[derive(Debug, Clone)]
-pub struct SavedSessionFile {
-    /// As `.session` takes it: a nested file is `dir/name`.
-    pub name: String,
-    pub scope: SessionScope,
-    pub path: PathBuf,
-    /// `None` when the file's modification time can't be read.
-    pub modified: Option<SystemTime>,
-}
-
-/// Every session file saved for `agent`, or outside any agent when `None`:
-/// the workspace dir's first and then the global dir's, each sorted by name.
-/// A global file with a workspace twin of the same name is listed too.
-pub fn saved_session_files(agent: Option<&str>) -> Vec<SavedSessionFile> {
-    let (workspace, global) = session_scope_dirs(agent);
-    [
-        (workspace, SessionScope::Workspace),
-        (global, SessionScope::Global),
-    ]
-    .into_iter()
-    .flat_map(|(dir, scope)| {
-        list_session_names(&dir).into_iter().map(move |name| {
-            let path = dir.join(format!("{name}.yaml"));
-            SavedSessionFile {
-                modified: std::fs::metadata(&path)
-                    .and_then(|meta| meta.modified())
-                    .ok(),
-                name,
-                scope,
-                path,
-            }
-        })
-    })
-    .collect()
 }
 
 /// Every session saved under `dir`, sorted, a nested one named by its path

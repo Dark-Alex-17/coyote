@@ -8,8 +8,8 @@ use super::kit::form::{Field, FormState, FormView, Value};
 use super::kit::frame::{HintLadder, hint_line};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
-    Agent, AgentVariable, AgentVariables, RequestContext, list_agents_with_descriptions,
-    try_load_agent_variables,
+    Agent, AgentVariable, AgentVariables, RequestContext, SessionScope, labeled_session_names,
+    list_agents_with_descriptions, session_scope_dirs, try_load_agent_variables,
 };
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -23,7 +23,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use std::fs::read_to_string;
+use std::fs::{metadata, read_to_string};
 use std::time::SystemTime;
 
 const FORM_WIDTH: u16 = 76;
@@ -104,13 +104,13 @@ pub(crate) struct Detail {}
 /// Every agent's variables and saved sessions, as the agent and session
 /// this pop-up opens for travel in its filter, which the load is not
 /// given.
-pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
+pub(crate) async fn load(_ctx: &RequestContext) -> anyhow::Result<Data> {
     let now = SystemTime::now();
     let agents = list_agents_with_descriptions()
         .into_iter()
         .map(|(name, _)| AgentEntry {
             variables: try_load_agent_variables(&name).map_err(|error| format!("{error:#}")),
-            sessions: saved_sessions(ctx, &name, now),
+            sessions: saved_sessions(&name, now),
             name,
         })
         .collect();
@@ -121,25 +121,36 @@ pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Re
     Ok(Detail::default())
 }
 
-fn saved_sessions(ctx: &RequestContext, agent: &str, now: SystemTime) -> Vec<SavedSession> {
-    ctx.agent_session_files(agent)
+/// The agent's saved sessions in both scopes, a workspace one shadowing a
+/// global one of the same name, as `.agent` finds them.
+fn saved_sessions(agent: &str, now: SystemTime) -> Vec<SavedSession> {
+    let (workspace, global) = session_scope_dirs(Some(agent));
+    labeled_session_names(&workspace, &global)
         .into_iter()
-        .map(|file| {
-            let contents = read_to_string(&file.path)
+        .map(|(name, scope)| {
+            let dir = match scope {
+                SessionScope::Workspace => &workspace,
+                SessionScope::Global => &global,
+            };
+            let file = dir.join(format!("{name}.yaml"));
+            let contents = read_to_string(&file)
                 .ok()
                 .and_then(|contents| serde_yaml::from_str::<SessionFile>(&contents).ok())
                 .map(|saved| SessionContents {
                     messages: saved.messages.len(),
                     variables: saved.agent_variables,
                 });
-            let saved_ago = file.modified.map(|modified| {
-                let secs = now.duration_since(modified).unwrap_or_default().as_secs();
-                age(i64::try_from(secs).unwrap_or(i64::MAX), 0)
-            });
+            let saved_ago = metadata(&file)
+                .and_then(|meta| meta.modified())
+                .ok()
+                .map(|modified| {
+                    let secs = now.duration_since(modified).unwrap_or_default().as_secs();
+                    age(i64::try_from(secs).unwrap_or(i64::MAX), 0)
+                });
             SavedSession {
                 age: saved_ago,
                 contents,
-                name: file.name,
+                name,
             }
         })
         .collect()
@@ -536,7 +547,7 @@ fn draw_form(form: &FormState, boxed: &Boxed, upper: Rect, buf: &mut Buffer, the
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode, paths};
+    use crate::config::paths;
     use crate::testing::TestConfigDirGuard;
     use crate::tui::popups::agents::tests::read_back;
     use crossterm::event::KeyEvent;
@@ -545,7 +556,6 @@ mod tests {
     use ratatui::backend::TestBackend;
     use serial_test::serial;
     use std::fs;
-    use std::sync::Arc;
 
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
@@ -823,8 +833,7 @@ mod tests {
         let sessions = paths::agent_sessions_dir("writer");
         fs::create_dir_all(&sessions).unwrap();
         fs::write(sessions.join("broken.yaml"), "messages: [unclosed\n").unwrap();
-        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
-        let saved = saved_sessions(&ctx, "writer", SystemTime::now());
+        let saved = saved_sessions("writer", SystemTime::now());
         assert_eq!(saved.len(), 1);
         assert!(saved[0].contents.is_none());
 
