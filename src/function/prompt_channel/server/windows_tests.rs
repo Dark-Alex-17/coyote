@@ -405,37 +405,3 @@ fn git_bash_confirms_twice_through_the_named_pipe() {
     assert_eq!(printed, ["first=1", "second=0"], "{stderr}");
     assert_eq!(stderr, "");
 }
-
-fn repeat_git_bash_confirms() {
-    let mut failures = Vec::new();
-    for round in 0..20 {
-        let started = Instant::now();
-        if let Err(err) = std::panic::catch_unwind(git_bash_confirms_twice_through_the_named_pipe) {
-            let text = err
-                .downcast_ref::<String>()
-                .cloned()
-                .or_else(|| err.downcast_ref::<&str>().map(|s| s.to_string()))
-                .unwrap_or_default();
-            failures.push(format!(
-                "round {round} after {:?}:\n{text}",
-                started.elapsed()
-            ));
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n=====\n"));
-}
-
-#[test]
-fn stress_probe_a() {
-    repeat_git_bash_confirms();
-}
-
-#[test]
-fn stress_probe_b() {
-    repeat_git_bash_confirms();
-}
-
-#[test]
-fn stress_probe_c() {
-    repeat_git_bash_confirms();
-}
