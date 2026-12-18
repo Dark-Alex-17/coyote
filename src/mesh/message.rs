@@ -1881,9 +1881,9 @@ pub(crate) enum SendError {
         max: u16,
     },
     NoPropagationNode,
-    /// The peer said it left `age` ago (as `age_text` reads it), so no link was tried,
-    /// and no propagation node is known to hold the message. `who` names it by the
-    /// owner's own names or its hashes.
+    /// The peer said it left `age` ago (as `age_text` reads it), its message was not
+    /// delivered over a link, and no propagation node is known to hold it. `who` names
+    /// it by the owner's own names or its hashes.
     LeftNoPropagationNode {
         destination: String,
         who: String,
@@ -2195,8 +2195,9 @@ pub(crate) struct SendOutcome {
 /// only when the failed try recovered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Departure {
-    /// Its farewell arrived at this time, by this node's clock. Nothing is tried over a
-    /// link until it announces again or reaches this node over one.
+    /// Its farewell arrived at this time, by this node's clock. Until it announces again
+    /// or reaches this node over one, it is tried over a link only while a path to it is
+    /// held.
     Left(SystemTime),
     /// No path to it is held; `last_seen` is its latest announce.
     NoRoute { last_seen: SystemTime },
@@ -2248,7 +2249,7 @@ pub(crate) const HELD_REPLY_FOR_DEPARTED: &str =
 /// Why a send or access request to a peer that said it left was not tried over a link,
 /// as the debug log says it.
 pub(crate) const NO_LINK_TRIED_TO_A_LEFT_PEER: &str =
-    "it said it left the mesh, so no link was tried";
+    "it said it left the mesh and no path to it is held, so no link was tried";
 
 /// What a sender is told when a peer that had gone gets its message held by the
 /// propagation node: `bob left 2h ago; held at the propagation node, delivered to any of
@@ -3058,9 +3059,10 @@ impl MeshRuntime {
     /// the peer never read it, so the stored copy cannot land twice. An answer cut off by
     /// a dropped link is a link failure and is stored too. Posts to
     /// the propagation node queue behind `posting`, since `propagate` needs one caller
-    /// per node at a time. A peer that said it left the mesh is not tried over a link at
-    /// all while the send may be stored: its farewell holds until it is back. The
-    /// outcome of a stored send says how the peer had gone, if it had.
+    /// per node at a time. A peer that said it left the mesh is tried over a link while
+    /// the send may be stored only when a path to it is held; with none, its message is
+    /// stored at once. The outcome of a stored send says how the peer had gone, if it
+    /// had.
     pub(crate) async fn send_peer_with(
         &self,
         destination_hex: &str,
@@ -3144,12 +3146,14 @@ impl MeshRuntime {
         let desc = route.desc;
         let dest8 = short(&destination);
         let (kind, id) = (message.kind, message.id.as_str());
-        // A peer that said it left is not tried over a link until it is back. A
-        // send that may go only over a link still tries it, and so does a bulletin, whose
-        // fan-out reports each recipient on its own row.
+        // A peer that said it left is tried over a link only while a path to it is held,
+        // which is read only when it decides the try. A send that may go only over a link
+        // still tries it, and so does a bulletin, whose fan-out reports each recipient on
+        // its own row; a farewell is a bulletin, so its legs pay no read.
         let skips_link = options.store_and_forward
             && message.kind != PeerKind::Bulletin
-            && peer.left_at.is_some();
+            && peer.left_at.is_some()
+            && !self.path_known(&destination).await;
         let attempt = if skips_link {
             None
         } else {
@@ -3609,25 +3613,20 @@ impl MeshRuntime {
     /// answered at once with no request, even when its path has expired (the link then
     /// asks for the path itself), and one it does not hold is asked for once over the
     /// network and waited for up to `PATH_REQUEST_TIMEOUT`, coming back only with the path
-    /// that answered. `None` otherwise. For a peer that said it left nothing is waited on
-    /// while a stored key or a description is held: that is used now, and the path request
-    /// the request itself sends serves the next attempt, as its farewell already says no
-    /// answer is coming. With neither held it is asked for and waited on as any other.
+    /// that answered. `None` otherwise. A peer that said it left is resolved as any other.
     pub(crate) async fn resolve_route(&self, destination_hex: &str) -> Option<Route> {
         let destination = canonical_hash(destination_hex)?;
         let address_hash = AddressHash::new_from_hex_string(&destination).ok()?;
         let transport = self.transport_handle().await?;
-        let record = self.peers().get(&destination);
-        let skips_wait = record
-            .as_ref()
-            .is_some_and(|record| record.left_at.is_some());
-        let persisted = record.and_then(|record| record.verified_destination());
+        let persisted = self
+            .peers()
+            .get(&destination)
+            .and_then(|record| record.verified_destination());
         let route = match persisted {
             Some(desc) => {
                 let known = transport.destination_desc(&address_hash).await.is_some()
                     || transport.has_path(&address_hash).await;
                 if !known
-                    && !skips_wait
                     && !transport
                         .await_path(&address_hash, PATH_REQUEST_TIMEOUT, None)
                         .await
@@ -3645,20 +3644,10 @@ impl MeshRuntime {
                     first_contact: false,
                 })
             }
-            None => {
-                let held = if skips_wait {
-                    transport.destination_desc(&address_hash).await
-                } else {
-                    None
-                };
-                match held {
-                    Some(desc) => Some(Route::unasked(desc)),
-                    None => transport
-                        .resolve_destination(&address_hash, PATH_REQUEST_TIMEOUT)
-                        .await
-                        .map(Route::unasked),
-                }
-            }
+            None => transport
+                .resolve_destination(&address_hash, PATH_REQUEST_TIMEOUT)
+                .await
+                .map(Route::unasked),
         };
         if route.is_none() {
             debug!("Mesh found no route to {}", short(&destination));

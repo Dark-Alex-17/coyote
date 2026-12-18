@@ -3965,8 +3965,9 @@ enum Unrouted {
 /// description but no path to it; otherwise the user is told the network is being asked, since the wait
 /// runs up to `PATH_REQUEST_TIMEOUT` and Ctrl-C ends it like the request that follows. A
 /// held description whose path expired is returned at once too, but the request's link
-/// asks for the path, so the same line is printed before that wait. Every route is a
-/// foreground one, since each verb that links over it is a command the user typed.
+/// asks for the path, so the same line is printed before that wait, except for a peer
+/// that said it left, whose request waits only a short grace for that path. Every route
+/// is a foreground one, since each verb that links over it is a command the user typed.
 /// `asked` says the command just asked the mesh for the unheard session, so the route
 /// is a first contact; it changes nothing about the path asking above.
 async fn route_to(
@@ -3975,8 +3976,6 @@ async fn route_to(
     asked: bool,
     abort_signal: &AbortSignal,
 ) -> Result<Route, Unrouted> {
-    // A peer that said it left is not waited on while anything to link with is held, so
-    // the route line would mislead.
     let gone = runtime.departure(destination, true).is_some();
     if let Some(desc) = runtime.resolve_destination_cached(destination).await {
         if !gone && !runtime.path_known(destination).await {
@@ -3985,14 +3984,8 @@ async fn route_to(
         }
         return Ok(Route::unasked(desc).foreground().first_contact(asked));
     }
-    let key_held = runtime
-        .peer_row(destination)
-        .and_then(|peer| peer.verified_destination())
-        .is_some();
-    if !(gone && key_held) {
-        out_text(&route_request_line(destination));
-        result_follows();
-    }
+    out_text(&route_request_line(destination));
+    result_follows();
     tokio::select! {
         resolved = runtime.resolve_route(destination) => {
             resolved
@@ -40130,6 +40123,9 @@ mod tests {
                             serde_json::json!({ "peer": peer, "paths": ["docs/b.md"], "reason": "to read it" }),
                         ),
                     ] {
+                        // A path that came back since the first send would have this one
+                        // tried over the link, so it is dropped again.
+                        crate::mesh::test_support::expire_path(&runtime, &peer).await;
                         started_at = std::time::Instant::now();
                         let result = handle_mesh_tool(&mut ctx, tool, &args).await.unwrap();
                         timings.push((tool, started_at.elapsed()));
@@ -40152,6 +40148,7 @@ mod tests {
                     }
                     // A held reply is taken only by the session that asked, so its
                     // sentence names that session rather than any of the peer's.
+                    crate::mesh::test_support::expire_path(&runtime, &peer).await;
                     let result = handle_mesh_tool(
                         &mut ctx,
                         "mesh__send",
@@ -40171,6 +40168,7 @@ mod tests {
                     pn.next_received().await;
                     // An interim note names a question too, but it is not a reply: any of
                     // the peer's sessions takes it.
+                    crate::mesh::test_support::expire_path(&runtime, &peer).await;
                     let result = handle_mesh_tool(
                         &mut ctx,
                         "mesh__send",
