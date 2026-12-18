@@ -635,3 +635,45 @@ fn any_unknown_vault_verb_gets_the_quoting_tip() {
         );
     }
 }
+
+/// Every verb that takes an existing secret completes the stored names, not
+/// only `get`.
+#[test]
+fn update_and_delete_complete_stored_secret_names() {
+    let sandbox = VaultSandbox::new();
+
+    for verb in ["update", "delete"] {
+        assert_eq!(
+            sandbox.complete(&["vault", verb, ""]),
+            [SEEDED_SECRET],
+            "{verb}"
+        );
+    }
+}
+
+/// The first word completes to the `vault` group, and never to a `help`
+/// command, which `coyote --help` does not list either.
+#[test]
+fn the_first_word_completes_vault_but_never_help() {
+    let sandbox = VaultSandbox::new();
+
+    let vault = sandbox.complete(&["va"]);
+    assert!(vault.iter().any(|word| word == "vault"), "{vault:?}");
+    let help = sandbox.complete(&["he"]);
+    assert!(!help.iter().any(|word| word == "help"), "{help:?}");
+}
+
+/// A stray word after the secret name is a usage error: nothing is read or
+/// deleted, and the vault file is left as it was.
+#[test]
+fn a_verb_with_a_stray_argument_after_the_name_changes_nothing() {
+    for verb in ["get", "delete", "update", "add"] {
+        let sandbox = VaultSandbox::new();
+        let (code, stdout, stderr, vault_file) =
+            observe(&sandbox, &["vault", verb, SEEDED_SECRET, "extra"]);
+
+        assert_eq!(code, Some(2), "{verb}: {stdout}\n{stderr}");
+        assert!(vault_file.contains(SEEDED_SECRET), "{verb}: {vault_file}");
+        assert!(stderr.contains("extra"), "{verb}: {stderr}");
+    }
+}
