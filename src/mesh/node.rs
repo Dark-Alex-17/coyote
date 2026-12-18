@@ -17541,6 +17541,67 @@ mod tests {
         stub.stop().await;
     }
 
+    /// The same restart with the peer marked as having said it left: its transport holds
+    /// neither its description nor a path, so the send waits on the path request the
+    /// resolve sends as it would for any peer, and the peer, which answers it, is reached
+    /// over the link on that same send.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_peer_known_by_its_stored_key_that_answers_the_path_request_is_reached_on_the_same_send()
+     {
+        use crate::mesh::trust::TrustOptions;
+
+        let stub =
+            PeerStub::listen("node-left-stored-key-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let mut started = started_runtime_on("node-left-stored-key", stub.port()).await;
+        stub.announce(Some("Stub")).await;
+        let to = stub.destination_hex();
+        stub.wait_to_be_filed(&started.runtime.peers(), &to).await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        started.restart_on(stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &to,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .peers()
+                .mark_left(&to, FarewellTime::Stamped(SystemTime::now())),
+            LeftMark::Marked
+        );
+        let hash = AddressHash::new_from_hex_string(&to).unwrap();
+        let transport = runtime.transport_handle().await.unwrap();
+        assert!(transport.destination_desc(&hash).await.is_none());
+        assert!(!transport.has_path(&hash).await);
+        let message = OutboundPeer::new(PeerKind::Message, "back yet?", None, None, None).unwrap();
+
+        let sent = runtime.send_peer(&to, &message).await;
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::Direct,
+                departed: None,
+            })
+        );
+        assert_eq!(stub.seen().len(), 1);
+
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+    }
+
     /// A reference the send never carried is not left lent: the one-off grant written
     /// before the send is taken back when the send fails, and the error is the send's.
     #[cfg(unix)]
@@ -19289,9 +19350,10 @@ mod tests {
                 .collect()
         }
 
-        /// A holds B marked left, though B is still up: a send from A would skip the link.
-        /// B asks A over a link, which lifts the mark at once and tells A's owner once that
-        /// B is back; A's reply then goes over the link. B's next request says nothing more.
+        /// A holds B marked left, though B is still up and A holds a path to it: a send
+        /// from A goes over the link and leaves the mark. B asks A over a link, which lifts
+        /// the mark at once and tells A's owner once that B is back; A's reply then goes
+        /// over the link. B's next request says nothing more.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_left_peer_that_asks_over_a_link_is_back_and_its_reply_goes_over_the_link() {
             let pair = Pair::start("node-left-asks").await;
@@ -19307,11 +19369,13 @@ mod tests {
             );
             let stale =
                 OutboundPeer::new(PeerKind::Message, "still there?", None, None, None).unwrap();
-            let err = pair.a.runtime.send_peer(&to_b, &stale).await.unwrap_err();
+            let sent = pair.a.runtime.send_peer(&to_b, &stale).await.unwrap();
+            assert_eq!(sent.via, PeerVia::Direct);
             assert!(
-                matches!(&err, SendError::LeftNoPropagationNode { destination, .. } if *destination == to_b),
-                "while marked left, no link is tried to B: {err:?}"
+                pair.left_at_on_a().is_some(),
+                "a delivery to B leaves the mark"
             );
+            assert!(back_lines(&idle).is_empty(), "{:?}", back_lines(&idle));
 
             let ask = OutboundPeer::new(PeerKind::Ask, "are you up?", None, None, None).unwrap();
             let asked = pair.b.runtime.send_peer(&to_a, &ask).await.unwrap();

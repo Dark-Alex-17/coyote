@@ -12389,4 +12389,60 @@ mod tests {
         }
         relay.stop().await;
     }
+
+    /// A farewell leg to a peer that came to be marked left after the audience was read
+    /// is tried over the link as it was listed, and reads no path table first: the
+    /// farewell is a bulletin, and whether a left peer is routed is read only for a send
+    /// that is not.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_leg_to_a_left_peer_is_tried_over_the_link_without_a_path_read() {
+        use crate::mesh::MeshSlot;
+        use crate::mesh::node::NodeOptions;
+        use crate::mesh::test_support::{
+            FakeRnsd, PeerStub, TestNode, TransportRelay, wait_for_peer,
+        };
+        use rns_transport::iface::tcp_server::TcpServer;
+
+        let relay = TransportRelay::start().await;
+        let stub =
+            PeerStub::listen("message-farewell-left-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to).unwrap()]).await;
+        let rnsd_dir = TempDir::new("message-farewell-left-rnsd");
+        let node = TestNode::new("message-farewell-left")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        let runtime = node.runtime.clone();
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        stub.announce(None).await;
+        wait_for_peer(&runtime, &to).await;
+        mark_peer_left(&runtime, &to);
+        let farewell = farewell_message().unwrap();
+        let options = PeerSendOptions {
+            store_and_forward: true,
+            ..PeerSendOptions::default()
+        };
+        let reads = rnsd.path_table_reads();
+
+        let sent = runtime.send_peer_inner(&to, &farewell, options, true).await;
+
+        assert_eq!(sent.map(|sent| sent.via), Ok(PeerVia::Direct));
+        assert_eq!(stub.seen().len(), 1);
+        assert_eq!(rnsd.path_table_reads(), reads, "{:?}", rnsd.asked());
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime).unwrap();
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+        relay.stop().await;
+    }
 }

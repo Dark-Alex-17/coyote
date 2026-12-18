@@ -31061,6 +31061,85 @@ mod tests {
                 });
             }
 
+            /// The same peer known only by its key, marked as having said it left: the
+            /// route is waited on as for any other peer, so the user is told the network
+            /// is being asked before that wait.
+            #[test]
+            #[serial]
+            fn request_to_a_left_peer_known_by_its_key_says_the_network_is_asked() {
+                use crate::mesh::PATH_REQUEST_TIMEOUT;
+                use crate::mesh::hex_lower;
+                use crate::mesh::session_destination_name;
+                use crate::mesh::test_support::{FarewellTime, LeftMark, PeerSighting};
+                use crate::mesh::trust::{LiveMesh, TrustOptions};
+                use rns_transport::destination::SingleInputDestination;
+                use rns_transport::identity::PrivateIdentity;
+                use rns_transport::rand_core::OsRng;
+
+                let _guard = TestConfigDirGuard::new("repl-mesh-request-keyed-left");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-request-keyed-left").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                    let now = SystemTime::now();
+                    let name = session_destination_name("probe");
+                    let announced =
+                        SingleInputDestination::new(PrivateIdentity::new_from_rand(OsRng), name);
+                    let trusted = announced.desc.address_hash.to_hex_string();
+                    started.runtime.peers().observe(
+                        PeerSighting {
+                            destination_hash: trusted.clone(),
+                            identity_hash: announced.desc.identity.address_hash.to_hex_string(),
+                            name_hash: hex_lower(name.as_name_hash_slice()),
+                            display_name: Some("Tia".to_string()),
+                            protocol_version: 1,
+                            hops: 1,
+                            public_key: Some(announced.desc.identity.to_hex_string()),
+                        },
+                        now,
+                    );
+                    let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
+                    started
+                        .runtime
+                        .trust()
+                        .trust_destination(slot, &trusted, TrustOptions::default(), now)
+                        .unwrap();
+                    assert_eq!(
+                        started.runtime.peers().mark_left(
+                            &trusted,
+                            FarewellTime::Stamped(now + Duration::from_millis(1))
+                        ),
+                        LeftMark::Marked
+                    );
+
+                    let asked = std::time::Instant::now();
+                    run(
+                        &mut ctx,
+                        &format!(".mesh files request {trusted} docs/a.md --yes"),
+                    )
+                    .await
+                    .unwrap_err();
+                    let waited = asked.elapsed();
+
+                    let out = stdout_lines();
+                    assert_eq!(
+                        out.iter()
+                            .filter(|line| **line == route_request_line(&trusted))
+                            .count(),
+                        1,
+                        "{out:?}"
+                    );
+                    assert!(
+                        waited >= PATH_REQUEST_TIMEOUT,
+                        "the request waited {waited:?} for the path request"
+                    );
+
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                });
+            }
+
             /// `.mesh status <dest>` on a trusted peer that answers `NoAccess` (it has this
             /// node's identity on its list but not this instance) fails with the line that
             /// names which side has not trusted whom and the command the peer's owner runs,
@@ -39713,8 +39792,9 @@ mod tests {
                 });
             }
 
-            /// A trusted peer that said it left is tried over no link and waited on for no
-            /// path, though it would answer: with no propagation node known,
+            /// A trusted peer that said it left, to which no path is held, is tried over no
+            /// link and waited on for no path, though it would answer: with no propagation
+            /// node known,
             /// `.mesh messaging send`, `.mesh files request` and mesh__send, mesh__ask and
             /// mesh__request_access each say at once that it is unreachable and queue
             /// nothing, and `.mesh messaging sent` shows the question still open to it
@@ -39778,7 +39858,11 @@ mod tests {
                         ),
                         crate::mesh::test_support::LeftMark::Marked
                     );
-                    assert!(runtime.path_known(&peer).await);
+                    assert!(
+                        crate::mesh::test_support::expire_path(&runtime, &peer).await,
+                        "the runtime held a path to the peer"
+                    );
+                    assert!(!runtime.path_known(&peer).await);
 
                     let pending = pending_out(&mut ctx, ".").await.unwrap();
                     let row = pending
