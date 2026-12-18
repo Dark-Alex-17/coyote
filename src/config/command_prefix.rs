@@ -49,6 +49,15 @@ impl CommandPrefix {
         }
     }
 
+    /// `line` with a leading `.` or `/` swapped for this prefix's sigil, so a
+    /// command built in either spelling parses and reads as the user types it.
+    pub fn spell(self, line: &str) -> String {
+        match line.strip_prefix(['.', '/']) {
+            Some(rest) => format!("{}{rest}", self.display()),
+            None => line.to_string(),
+        }
+    }
+
     pub fn normalize(self, cmd: &str) -> Option<Cow<'_, str>> {
         let first = cmd.chars().next()?;
         if !self.accepts(first) {
@@ -331,6 +340,17 @@ mod tests {
         assert_eq!(CommandPrefix::Dot.with_dot(), CommandPrefix::Dot);
         assert_eq!(CommandPrefix::Slash.with_dot(), CommandPrefix::Both);
         assert_eq!(CommandPrefix::Both.with_dot(), CommandPrefix::Both);
+    }
+
+    #[test]
+    fn spell_writes_either_sigil_as_the_display_sigil() {
+        assert_eq!(CommandPrefix::Slash.spell(".agent a"), "/agent a");
+        assert_eq!(CommandPrefix::Slash.spell("/agent a"), "/agent a");
+        assert_eq!(CommandPrefix::Dot.spell("/agent a"), ".agent a");
+        assert_eq!(CommandPrefix::Dot.spell(".agent a"), ".agent a");
+        assert_eq!(CommandPrefix::Both.spell("/agent a"), ".agent a");
+        assert_eq!(CommandPrefix::Slash.spell("hello"), "hello");
+        assert_eq!(CommandPrefix::Slash.spell(""), "");
     }
 
     #[test]

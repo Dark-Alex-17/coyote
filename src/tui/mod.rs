@@ -505,6 +505,9 @@ pub(crate) enum Command {
     /// A line to run, with the images pasted into it by path; its
     /// `[Image #N]` names the Nth.
     Submit(String, Vec<String>),
+    /// A pop-up's command line, spelled in the configured prefix; it runs
+    /// as a typed command does, never as a prompt.
+    RunLine(String),
     /// A prompt typed during a turn, with its pasted images as `Submit`
     /// has them; the loop offers it to the running turn's model.
     Queue(String, Vec<String>),
@@ -1480,6 +1483,10 @@ impl App {
                     self.hand_popup_result(opener, String::new(), Some(reason.to_string()));
                     return None;
                 }
+                let job = match job {
+                    PopupJob::Line(line) => PopupJob::Line(self.config.command_prefix.spell(&line)),
+                    job => job,
+                };
                 if let PopupJob::Line(line) = &job {
                     // The line leaves no command cell, so the rewind
                     // picker could never stop at it.
@@ -1503,7 +1510,7 @@ impl App {
                     return None;
                 }
                 self.close_popups();
-                Some(Command::Submit(line, Vec::new()))
+                Some(Command::RunLine(self.config.command_prefix.spell(&line)))
             }
             PopupOutcome::Open { id, filter } => {
                 self.open_popup(id, filter);

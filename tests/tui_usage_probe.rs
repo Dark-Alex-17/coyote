@@ -8444,3 +8444,135 @@ mod runs_screen_beside_the_popups {
         assert_eq!(exit_code(&transcript), 0, "{transcript}");
     }
 }
+
+mod popup_commands_under_slash {
+    //! Under `command_prefix: slash`, a pop-up action that leaves with a
+    //! command line runs it as a command: starting an agent from the
+    //! Agents pop-up and picking a model from the Models pop-up each make
+    //! the setting active, echo the command as the user types it, and
+    //! send nothing to the model.
+    use std::fs;
+    use std::path::Path;
+
+    use super::common::fake_llm::FakeLlm;
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ALT_O: &[u8] = b"\x1bo";
+    const AGENT: &str = "zq-plan";
+    const MODEL: &str = "zeta-model-s4q";
+
+    /// The fake-LLM config under the slash prefix, with a second model
+    /// and an agent that has no variables and no saved sessions.
+    fn boot(scenario: &str, fake: &FakeLlm) -> (Pty, TempDirGuard) {
+        let dir = fresh_config_dir(scenario);
+        let guard = TempDirGuard(dir.clone());
+        write_fake_llm_config_with(&dir, fake, "command_prefix: slash\n");
+        replace_in_config(
+            &dir,
+            "\x20     - name: fake-model\n",
+            &format!(
+                "\x20     - name: {MODEL}\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20     - name: fake-model\n"
+            ),
+        );
+        write_agent(&dir);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(36, 120).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        (pty, guard)
+    }
+
+    fn write_agent(dir: &Path) {
+        let agent_dir = dir.join("agents").join(AGENT);
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {AGENT}\ninstructions: You design.\n"),
+        )
+        .unwrap();
+    }
+
+    fn frame(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, 36, 120, |f| shows(&squeezed(f)));
+        squeezed(&since(pty, at))
+    }
+
+    /// Alt+O a, a filter on the agent and Enter leaves with
+    /// `/agent <name>`: the footer names the agent, the transcript echoes
+    /// the slash command, and the model got no request.
+    #[test]
+    fn starting_an_agent_from_its_popup_runs_the_agent_command() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot("probe-slash-popup-agent", &fake);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"a");
+        frame(&mut pty, |f| f.contains("\u{250c}Agents"));
+        key(&mut pty, b"/");
+        pty.send(AGENT.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        let echoed = wait_for_squeezed_after(
+            &mut pty,
+            &format!("/agent{AGENT}"),
+            at,
+            "the agent command's echo",
+        );
+        let active = format!("{AGENT}.fake:fake-model");
+        let footer = frame(&mut pty, |f| {
+            !f.contains("\u{250c}Agents") && f.contains(&active)
+        });
+        assert!(
+            footer.contains(&active),
+            "the footer does not name the started agent:\n{echoed}\n---\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "starting the agent sent a request to the model"
+        );
+        quit_declining_save(&mut pty);
+    }
+
+    /// Alt+O o, a filter on the second model and Enter leaves with
+    /// `/model <id>`: the footer shows the picked model, and the model got
+    /// no request.
+    #[test]
+    fn picking_a_model_from_its_popup_runs_the_model_command() {
+        let fake = FakeLlm::start(Vec::new());
+        let (mut pty, _guard) = boot("probe-slash-popup-model", &fake);
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"o");
+        frame(&mut pty, |f| f.contains(MODEL));
+        key(&mut pty, b"/");
+        pty.send(MODEL.as_bytes()).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        key(&mut pty, b"\r");
+        let at = pty.raw().len();
+        key(&mut pty, b"\r");
+        wait_for_squeezed_after(
+            &mut pty,
+            &format!("/modelfake:{MODEL}"),
+            at,
+            "the model command's echo",
+        );
+        let active = format!("fake:{MODEL}.nosession");
+        let footer = frame(&mut pty, |f| f.contains(&active));
+        assert!(
+            footer.contains(&active),
+            "the footer does not show the picked model:\n{footer}"
+        );
+        pty.read_for(HOTKEY_GAP);
+        assert_eq!(
+            fake.served(),
+            0,
+            "picking the model sent a request to the model"
+        );
+        quit_and_check(&mut pty);
+    }
+}

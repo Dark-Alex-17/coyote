@@ -481,11 +481,14 @@ fn open_link(_url: &str) {}
 mod tests {
     use super::*;
     use crate::client::oauth::SignInCancelled;
-    use crate::config::{AppConfig, AppState, WorkingMode};
+    use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode};
     use crate::prompt::PromptMemory;
+    use crate::testing::TestConfigDirGuard;
+    use crate::tui::control::spawn_popup_run;
     use crate::tui::events::{Clock, ManualClock, TermInput};
     use crate::tui::keys::OverlayKind;
-    use crate::tui::popups::{Popup, PopupId};
+    use crate::tui::popups::run::PopupJob;
+    use crate::tui::popups::{self, Popup, PopupId};
     use crate::tui::run_loop::close_sign_in;
     use crate::tui::sink::TuiPrompter;
     use crate::tui::{App, Command, FooterInfo, Overlay};
@@ -910,6 +913,86 @@ mod tests {
                 .unwrap_err();
             assert!(err.is::<SignInCancelled>(), "{err:?}");
             assert_eq!(err.to_string(), "Sign-in cancelled. Nothing was saved.");
+        });
+    }
+
+    /// Clients `a` under the slash prefix runs its `.authenticate` line as
+    /// a command, so the sign-in pop-up opens over Clients instead of the
+    /// line going to the model as a prompt.
+    #[test]
+    #[serial]
+    fn clients_sign_in_opens_the_sign_in_under_the_slash_prefix() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        let _config_dir = TestConfigDirGuard::new("clients-sign-in-slash");
+        let (tx, mut rx) = unbounded_channel();
+        let abort = create_abort_signal();
+        let mut ctx = demo_ctx();
+        let config = AppConfig {
+            command_prefix: CommandPrefix::Slash,
+            ..AppConfig::clone(&ctx.app.config)
+        };
+        let mut state = (*ctx.app).clone();
+        state.config = Arc::new(config);
+        ctx.app = Arc::new(state);
+        ctx.prompter = Arc::new(
+            TuiPrompter::new(tx.clone(), Arc::new(AtomicBool::new(false)))
+                .with_abort(abort.clone()),
+        );
+        let mut app = app();
+        app.config = Arc::clone(&ctx.app.config);
+        // The run's blocking thread carries the whole REPL dispatch, which
+        // overflows the default stack in a debug build.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(8 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            app.open_popup(PopupId::Clients, None);
+            let data = popups::load(PopupId::Clients, &ctx).await.unwrap();
+            app.open_popup_mut(PopupId::Clients)
+                .expect("the clients pop-up is open")
+                .set_data(data);
+            screen(&mut app, 120, 36);
+            let Some(Command::RunPopup(run)) =
+                press(&mut app, KeyCode::Char('a'), KeyModifiers::NONE)
+            else {
+                panic!("sign in did not run");
+            };
+            assert!(matches!(&run.job, PopupJob::Line(line) if line == "/authenticate demo"));
+            app.begin_popup_run();
+            let run = spawn_popup_run(ctx, abort.clone(), run, tx);
+            tokio::pin!(run);
+            loop {
+                let msg = tokio::select! {
+                    msg = rx.recv() => msg.expect("the prompter still sends"),
+                    result = &mut run => {
+                        let error = result.map(|(_, outcome)| outcome.error);
+                        panic!("the run ended first: {error:?}")
+                    }
+                };
+                let sign_in = matches!(msg, UiMsg::SignIn(_));
+                app.handle_msg(msg);
+                if sign_in {
+                    break;
+                }
+            }
+            assert!(matches!(app.overlay, Some(Overlay::SignIn(_))));
+            let rows = screen(&mut app, 120, 36);
+            assert!(rows.iter().any(|row| row.contains("Sign in to 'demo'")));
+
+            ctrl_c(&mut app);
+            assert!(!app.popup_open(PopupId::SignIn));
+            let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), run)
+                .await
+                .expect("the cancel must end the run")
+                .unwrap();
+            let error = outcome.error.expect("the cancelled sign-in reports it");
+            assert!(
+                error.contains("Sign-in cancelled. Nothing was saved."),
+                "{error}"
+            );
         });
     }
 }

@@ -1155,8 +1155,31 @@ mod tests {
         terminal.draw(|frame| app.render(frame)).unwrap();
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Enter)),
-            Some(Command::Submit(".rag".to_string(), Vec::new()))
+            Some(Command::RunLine(".rag".to_string()))
         );
+    }
+
+    /// Under the slash prefix Enter runs the RAG's line as a command,
+    /// spelled the way the user types it.
+    #[test]
+    fn enter_runs_the_rag_as_a_slash_command_under_the_slash_prefix() {
+        let mut app = app();
+        app.config = Arc::new(AppConfig {
+            command_prefix: CommandPrefix::Slash,
+            ..AppConfig::clone(&app.config)
+        });
+        app.open_popup(PopupId::Rags, None);
+        match app.open_popup_mut(PopupId::Rags) {
+            Some(Popup::Rags(state)) => state.set_data(data()),
+            _ => panic!("the RAGs pop-up is not open"),
+        }
+        app_screen(&mut app, 120, 36);
+        app.handle_key(KeyEvent::from(KeyCode::Down));
+        assert_eq!(
+            app.handle_key(KeyEvent::from(KeyCode::Enter)),
+            Some(Command::RunLine("/rag project-docs".to_string()))
+        );
+        assert!(app.overlay.is_none());
     }
 
     #[test]

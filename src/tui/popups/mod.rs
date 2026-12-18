@@ -168,7 +168,8 @@ pub(crate) enum PopupOutcome {
     LoadDetail(String),
     /// Run an action and stay open for its result.
     Run(run::PopupJob),
-    /// Close and send this line as a turn.
+    /// Close and run this command line, `.` or `/` alike, as a typed
+    /// command's turn.
     Leave(String),
     /// Close and put this line in the composer.
     ToComposer(String),

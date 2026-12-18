@@ -1150,6 +1150,24 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
     }
 
+    /// Under the slash prefix Enter runs the role's line as a command,
+    /// spelled the way the user types it.
+    #[test]
+    fn enter_runs_the_role_as_a_slash_command_under_the_slash_prefix() {
+        let mut app = app();
+        app.config = Arc::new(AppConfig {
+            command_prefix: CommandPrefix::Slash,
+            ..AppConfig::clone(&app.config)
+        });
+        open(&mut app, data());
+        screen(&mut app, 120, 36);
+        assert_eq!(
+            press(&mut app, KeyCode::Enter),
+            Some(Command::RunLine("/role reviewer".to_string()))
+        );
+        assert!(app.overlay.is_none());
+    }
+
     /// Every key, in the list, the filter and the opened detail, each
     /// pressed on a fresh pop-up so a key that closes or leaves does not
     /// hide the next.

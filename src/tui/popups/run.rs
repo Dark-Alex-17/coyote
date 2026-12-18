@@ -52,7 +52,8 @@ pub(crate) type DetachedJob =
     Box<dyn FnOnce(&AppState, &dyn Prompter) -> anyhow::Result<String> + Send>;
 
 pub(crate) enum PopupJob {
-    /// A REPL line, run exactly as if it had been typed.
+    /// A REPL command line with a `.` or `/` sigil, run exactly as if it
+    /// had been typed in the configured prefix.
     Line(String),
     Call(TypedJob),
     Detached(DetachedJob),

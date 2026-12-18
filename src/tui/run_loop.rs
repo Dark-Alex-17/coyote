@@ -318,22 +318,36 @@ fn is_setting(line: &str, prefix: CommandPrefix) -> bool {
     )
 }
 
+/// What a turn runs.
+enum TurnLine {
+    /// A line as typed, a command when its prefix says so. `images` are
+    /// the paths pasted into it, which the REPL dispatch resolves its
+    /// `[Image #N]` placeholders against.
+    Typed { line: String, images: Vec<String> },
+    /// A pop-up's command line, given a command cell without a guess from
+    /// its text.
+    Command(String),
+}
+
 /// Sends `line` off with the context as a turn, keeping a fork of the
-/// context for the commands that run beside it. `images` are the paths
-/// pasted into the line, which the REPL dispatch resolves its
-/// `[Image #N]` placeholders against.
+/// context for the commands that run beside it.
 fn start_turn(
     app: &mut App,
     mut ctx: RequestContext,
     immediate: &mut ImmediateCommands,
     abort: &AbortSignal,
     tx: &UnboundedSender<UiMsg>,
-    line: String,
-    images: Vec<String>,
+    line: TurnLine,
 ) -> Task {
     abort.reset();
     app.notices.sync_with(&mut ctx);
-    let command = is_command(&line, ctx.app.config.command_prefix);
+    let (line, images, command) = match line {
+        TurnLine::Typed { line, images } => {
+            let command = is_command(&line, ctx.app.config.command_prefix);
+            (line, images, command)
+        }
+        TurnLine::Command(line) => (line, Vec::new(), true),
+    };
     app.begin_turn_with_images(&line, command, images.len());
     ctx.pasted_images = images;
     immediate.turn_started(&ctx);
@@ -1362,8 +1376,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 &mut immediate,
                                 abort,
                                 tx,
-                                line,
-                                images,
+                                TurnLine::Typed { line, images },
                             ));
                         } else {
                             // Submit is not mapped while a task holds the
@@ -1372,6 +1385,23 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             debug_assert!(false, "a submit while the context was away");
                             app.set_composer_text(&line);
                             app.pasted_images = images;
+                        }
+                    }
+                    Some(Command::RunLine(line)) => {
+                        if let Some(ctx) = ctx.take() {
+                            task = Some(start_turn(
+                                app,
+                                ctx,
+                                &mut immediate,
+                                abort,
+                                tx,
+                                TurnLine::Command(line),
+                            ));
+                        } else {
+                            // A pop-up refuses to leave with a command while
+                            // a task runs; the line is kept should it not.
+                            debug_assert!(false, "a pop-up command while the context was away");
+                            app.set_composer_text(&line);
                         }
                     }
                     Some(Command::Queue(text, images)) => {
@@ -1613,8 +1643,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                         &mut immediate,
                                         abort,
                                         tx,
-                                        line,
-                                        images,
+                                        TurnLine::Typed { line, images },
                                     ));
                                 }
                             }
@@ -1684,8 +1713,10 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 &mut immediate,
                 abort,
                 tx,
-                line,
-                Vec::new(),
+                TurnLine::Typed {
+                    line,
+                    images: Vec::new(),
+                },
             ));
         }
         // A detached action may be writing the vault or a config file,

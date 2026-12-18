@@ -757,7 +757,7 @@ mod tests {
         assert!(press(&mut app, KeyCode::Enter).is_none());
         assert!(matches!(
             press(&mut app, KeyCode::Enter),
-            Some(Command::Submit(line, files)) if line == format!(".model {top}") && files.is_empty()
+            Some(Command::RunLine(line)) if line == format!(".model {top}")
         ));
     }
 
