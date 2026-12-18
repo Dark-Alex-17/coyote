@@ -50,12 +50,18 @@ impl CommandPrefix {
     }
 
     /// `line` with a leading `.` or `/` swapped for this prefix's sigil, so a
-    /// command built in either spelling parses and reads as the user types it.
+    /// command reads as the user types it.
     pub fn spell(self, line: &str) -> String {
         match line.strip_prefix(['.', '/']) {
             Some(rest) => format!("{}{rest}", self.display()),
             None => line.to_string(),
         }
+    }
+
+    /// `line` with a leading `/` swapped for `.`, the form the dispatcher
+    /// parses under [`CommandPrefix::Dot`] whatever prefix the user set.
+    pub fn canonical(line: &str) -> String {
+        Self::Dot.spell(line)
     }
 
     pub fn normalize(self, cmd: &str) -> Option<Cow<'_, str>> {
@@ -351,6 +357,13 @@ mod tests {
         assert_eq!(CommandPrefix::Both.spell("/agent a"), ".agent a");
         assert_eq!(CommandPrefix::Slash.spell("hello"), "hello");
         assert_eq!(CommandPrefix::Slash.spell(""), "");
+    }
+
+    #[test]
+    fn canonical_writes_either_sigil_as_a_dot() {
+        assert_eq!(CommandPrefix::canonical("/agent a"), ".agent a");
+        assert_eq!(CommandPrefix::canonical(".agent a"), ".agent a");
+        assert_eq!(CommandPrefix::canonical("hello"), "hello");
     }
 
     #[test]

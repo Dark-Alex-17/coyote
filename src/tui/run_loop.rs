@@ -319,19 +319,20 @@ fn is_setting(line: &str, prefix: CommandPrefix) -> bool {
 }
 
 /// What a turn runs.
-enum TurnLine {
+pub(super) enum TurnLine {
     /// A line as typed, a command when its prefix says so. `images` are
     /// the paths pasted into it, which the REPL dispatch resolves its
     /// `[Image #N]` placeholders against.
     Typed { line: String, images: Vec<String> },
-    /// A pop-up's command line, given a command cell without a guess from
-    /// its text.
+    /// A pop-up's command line in `.` form, given a command cell without a
+    /// guess from its text. It runs under the dot prefix and its cell shows
+    /// it in the user's, which is the form `end_turn` reads it in.
     Command(String),
 }
 
 /// Sends `line` off with the context as a turn, keeping a fork of the
 /// context for the commands that run beside it.
-fn start_turn(
+pub(super) fn start_turn(
     app: &mut App,
     mut ctx: RequestContext,
     immediate: &mut ImmediateCommands,
@@ -341,19 +342,22 @@ fn start_turn(
 ) -> Task {
     abort.reset();
     app.notices.sync_with(&mut ctx);
-    let (line, images, command) = match line {
+    let (line, images, command, prefix) = match line {
         TurnLine::Typed { line, images } => {
             let command = is_command(&line, ctx.app.config.command_prefix);
-            (line, images, command)
+            app.begin_turn_with_images(&line, command, images.len());
+            (line, images, command, None)
         }
-        TurnLine::Command(line) => (line, Vec::new(), true),
+        TurnLine::Command(line) => {
+            app.begin_turn_with_images(&ctx.app.config.command_prefix.spell(&line), true, 0);
+            (line, Vec::new(), true, Some(CommandPrefix::Dot))
+        }
     };
-    app.begin_turn_with_images(&line, command, images.len());
     ctx.pasted_images = images;
     immediate.turn_started(&ctx);
     let queue = Arc::clone(&ctx.notification_queue);
     Task::Turn {
-        handle: spawn_turn(ctx, abort.clone(), line, tx.clone()),
+        handle: spawn_turn(ctx, abort.clone(), line, prefix, tx.clone()),
         origin: TurnOrigin::Composer { command },
         queue,
     }
@@ -1401,7 +1405,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             // A pop-up refuses to leave with a command while
                             // a task runs; the line is kept should it not.
                             debug_assert!(false, "a pop-up command while the context was away");
-                            app.set_composer_text(&line);
+                            app.set_composer_text(&app.config.command_prefix.spell(&line));
                         }
                     }
                     Some(Command::Queue(text, images)) => {

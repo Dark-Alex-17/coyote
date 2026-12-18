@@ -857,50 +857,49 @@ const LEAVE_LINES: [(&str, &str); 9] = [
     (".edit mcp-config", "edit mcp-config"),
 ];
 
-/// Whatever sigil a producer used, a Leave line runs as a command spelled
-/// in the user's prefix, which the dispatcher then parses as a command.
+/// Whatever sigil a producer used, a Leave line runs as a `.` command
+/// under every prefix, which the dispatcher parses under the dot prefix.
 #[test]
-fn a_leave_line_runs_as_a_command_spelled_in_every_prefix() {
-    for (prefix, sigil) in [
-        (CommandPrefix::Dot, '.'),
-        (CommandPrefix::Slash, '/'),
-        (CommandPrefix::Both, '.'),
+fn a_leave_line_runs_as_a_dot_command_under_every_prefix() {
+    for prefix in [
+        CommandPrefix::Dot,
+        CommandPrefix::Slash,
+        CommandPrefix::Both,
     ] {
         for (left, command) in LEAVE_LINES {
             let mut app = app_under(prefix);
             app.open_popup(PopupId::Agents, None);
-            let expected = format!("{sigil}{command}");
+            let expected = format!(".{command}");
             assert_eq!(
                 app.apply_popup_outcome(PopupOutcome::Leave(left.to_string())),
                 Some(Command::RunLine(expected.clone())),
                 "{prefix}: {left}"
             );
             assert!(
-                parse_command(&expected, prefix).is_some(),
+                parse_command(&expected, CommandPrefix::Dot).is_some(),
                 "{prefix}: {expected}"
             );
         }
     }
 }
 
-/// A pop-up's line run is spelled in the user's prefix too, so a
-/// dot-built line such as `.authenticate` reaches the dispatcher as a
-/// command under the slash prefix.
+/// A pop-up's line run is put in `.` form too, whatever sigil its
+/// producer used, so it parses under the dot prefix it runs under.
 #[test]
-fn a_line_run_is_spelled_in_the_slash_prefix() {
+fn a_line_run_is_put_in_dot_form_under_the_slash_prefix() {
     let mut app = app_under(CommandPrefix::Slash);
     app.open_popup(PopupId::Clients, None);
     let Some(Command::RunPopup(PopupRun {
         job: PopupJob::Line(line),
         ..
     })) = app.apply_popup_outcome(PopupOutcome::Run(PopupJob::Line(
-        ".authenticate openai".to_string(),
+        "/authenticate openai".to_string(),
     )))
     else {
         panic!("the line did not run");
     };
-    assert_eq!(line, "/authenticate openai");
-    assert!(parse_command(&line, CommandPrefix::Slash).is_some());
+    assert_eq!(line, ".authenticate openai");
+    assert!(parse_command(&line, CommandPrefix::Dot).is_some());
 }
 
 /// While a reply runs the context is away, so actions are refused with

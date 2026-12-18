@@ -960,7 +960,7 @@ mod tests {
             else {
                 panic!("sign in did not run");
             };
-            assert!(matches!(&run.job, PopupJob::Line(line) if line == "/authenticate demo"));
+            assert!(matches!(&run.job, PopupJob::Line(line) if line == ".authenticate demo"));
             app.begin_popup_run();
             let run = spawn_popup_run(ctx, abort.clone(), run, tx);
             tokio::pin!(run);

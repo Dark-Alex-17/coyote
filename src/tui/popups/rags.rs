@@ -1159,10 +1159,10 @@ mod tests {
         );
     }
 
-    /// Under the slash prefix Enter runs the RAG's line as a command,
-    /// spelled the way the user types it.
+    /// Under the slash prefix Enter still runs the RAG's line as a `.`
+    /// command.
     #[test]
-    fn enter_runs_the_rag_as_a_slash_command_under_the_slash_prefix() {
+    fn enter_runs_the_rag_as_a_dot_command_under_the_slash_prefix() {
         let mut app = app();
         app.config = Arc::new(AppConfig {
             command_prefix: CommandPrefix::Slash,
@@ -1177,7 +1177,7 @@ mod tests {
         app.handle_key(KeyEvent::from(KeyCode::Down));
         assert_eq!(
             app.handle_key(KeyEvent::from(KeyCode::Enter)),
-            Some(Command::RunLine("/rag project-docs".to_string()))
+            Some(Command::RunLine(".rag project-docs".to_string()))
         );
         assert!(app.overlay.is_none());
     }

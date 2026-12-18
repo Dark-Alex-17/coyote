@@ -1150,10 +1150,10 @@ mod tests {
         assert_eq!(state.pane(), PopupPane::List);
     }
 
-    /// Under the slash prefix Enter runs the role's line as a command,
-    /// spelled the way the user types it.
+    /// Under the slash prefix Enter still runs the role's line as a `.`
+    /// command.
     #[test]
-    fn enter_runs_the_role_as_a_slash_command_under_the_slash_prefix() {
+    fn enter_runs_the_role_as_a_dot_command_under_the_slash_prefix() {
         let mut app = app();
         app.config = Arc::new(AppConfig {
             command_prefix: CommandPrefix::Slash,
@@ -1163,7 +1163,7 @@ mod tests {
         screen(&mut app, 120, 36);
         assert_eq!(
             press(&mut app, KeyCode::Enter),
-            Some(Command::RunLine("/role reviewer".to_string()))
+            Some(Command::RunLine(".role reviewer".to_string()))
         );
         assert!(app.overlay.is_none());
     }
