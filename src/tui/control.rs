@@ -159,14 +159,11 @@ pub(crate) fn spawn_popup_run(
             PopupJob::Detached(job) => {
                 job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
             }
-            PopupJob::Line(line) => Box::pin(run_repl_command_with_prefix(
-                &mut seated,
-                abort,
-                &line,
-                CommandPrefix::Dot,
-            ))
-            .await
-            .map(|exit| (exit, String::new())),
+            PopupJob::Line(line) => {
+                let run =
+                    run_repl_command_with_prefix(&mut seated, abort, &line, CommandPrefix::Dot);
+                Box::pin(run).await.map(|exit| (exit, String::new()))
+            }
             PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
         };
         publish_mesh_snapshot(&seated, TurnState::idle_now());
