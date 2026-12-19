@@ -3621,20 +3621,17 @@ struct AnnounceFiler<'a> {
 }
 
 impl AnnounceFiler<'_> {
-    /// Files a heard announce by what its stamp says, and notes its emission against the
-    /// row. An announce of either kind made no later than the row's farewell, which a
-    /// relay may forward after it, follows the route and leaves the mark in place; one
-    /// no later than the newest emission this run holds for the row reads `None`, as a
-    /// copy of an announce already heard, so it starts nothing the callers start for a
-    /// filed one, and one for a destination without a row files as a first sighting. A
-    /// announce of either kind emitted before the newest held for the row is a stored copy
-    /// a relay may send long after the instance left: it follows the route and reads
-    /// `None`, as no sighting. Any other plain announce files as `file`, and so does a path
-    /// response for a destination without a row or one emitted after the newest emission
-    /// held for the row. A path response no newer than that emission is a copy of one
-    /// already heard and reads `None` likewise. Any other path response for a known row,
-    /// as after a restart, when no emission is held to compare with, only follows the
-    /// route and is no presence, since a relay may answer from a copy it stored.
+    /// Files a heard announce by its emission against the newest one this run holds for
+    /// the row, and notes it. A copy of one already heard follows the route and reads
+    /// `None`, so the callers start nothing they start for a filed announce: one emitted
+    /// before the newest held, as a relay sends a stored copy long after the instance
+    /// left, a path response no newer than it, or, on a row marked left, any announce no
+    /// newer than it. Any other announce made no later than the row's farewell, which a
+    /// relay may forward after it, follows the route and keeps the mark. Otherwise a plain
+    /// announce files as `file`, and so does a path response for a destination without a
+    /// row or one newer than the newest held. A path response for a known row with no
+    /// emission held, as after a restart, only follows the route and is no presence,
+    /// since a relay may answer from a copy it stored.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
