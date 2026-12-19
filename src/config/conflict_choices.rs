@@ -21,6 +21,15 @@ pub(crate) enum ObsoleteChoice {
     Delete,
 }
 
+impl ObsoleteChoice {
+    pub(crate) fn past_tense(self) -> &'static str {
+        match self {
+            Self::Keep => "kept",
+            Self::Delete => "deleted",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Remembered<A> {
     pub(crate) choice: A,
@@ -86,12 +95,10 @@ impl ConflictChoiceStore {
         self.conflicts.insert(key.to_string(), remembered);
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // TASK-1234: obsolete-file memory
     pub(crate) fn obsolete(&self, key: &str) -> Option<&Remembered<ObsoleteChoice>> {
         self.obsolete.get(key)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // TASK-1234: obsolete-file memory
     pub(crate) fn set_obsolete(&mut self, key: &str, remembered: Remembered<ObsoleteChoice>) {
         self.obsolete.insert(key.to_string(), remembered);
     }
