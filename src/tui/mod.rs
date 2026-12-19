@@ -819,10 +819,7 @@ impl App {
             renderer.no_color,
             config.light_theme(),
         );
-        renderer.faded = theme.faded;
-        renderer.user_prompt_bar = theme.user_prompt_bar;
-        renderer.image_placeholder = theme.image_placeholder;
-        renderer.accent = theme.accent;
+        renderer.adopt_theme(&theme);
         let mut composer = Composer::new(config.command_prefix);
         composer.set_placeholder_style(theme.faded);
         composer.set_selection_style(theme.selection);
@@ -941,11 +938,7 @@ impl App {
     /// block, painted in the old theme's colours, is drawn again, as is
     /// every laid-out line.
     fn set_theme(&mut self, theme: Theme) {
-        self.renderer.faded = theme.faded;
-        self.renderer.user_prompt_bar = theme.user_prompt_bar;
-        self.renderer.image_placeholder = theme.image_placeholder;
-        self.renderer.accent = theme.accent;
-        self.renderer.forget_rich_blocks();
+        self.renderer.adopt_theme(&theme);
         self.composer.set_placeholder_style(theme.faded);
         self.composer.set_selection_style(theme.selection);
         self.theme = theme;
