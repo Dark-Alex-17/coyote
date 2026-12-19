@@ -755,6 +755,9 @@ fn get_and_remove_complete_workspace_servers_too() {
             "{words:?}"
         );
     }
+    for words in [&["mcp", "auth", ""][..], &["--auth-mcp", ""]] {
+        assert!(sandbox.complete(words).is_empty(), "{words:?}");
+    }
 }
 
 #[test]

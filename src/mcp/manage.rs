@@ -111,15 +111,28 @@ fn handle_get(name: &str, scope: Option<McpScopeArg>) -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 enum ChangeOutcome {
     Done,
-    Aborted,
+    RemoveAborted,
+    AddAborted,
+}
+
+impl ChangeOutcome {
+    fn abort_line(&self) -> Option<&'static str> {
+        match self {
+            Self::Done => None,
+            Self::RemoveAborted => Some("Aborted."),
+            Self::AddAborted => Some(
+                "Aborted. Use --mcp-force (--force with `coyote mcp`) to overwrite without prompting.",
+            ),
+        }
+    }
 }
 
 fn handle_remove(name: &str, scope: Option<McpScopeArg>, force: bool) -> Result<()> {
-    if remove_with(name, scope, force, &terminal_prompter())? == ChangeOutcome::Aborted {
-        println!("Aborted.");
+    if let Some(line) = remove_with(name, scope, force, &terminal_prompter())?.abort_line() {
+        println!("{line}");
     }
     Ok(())
 }
@@ -139,7 +152,7 @@ fn remove_with(
             " or pass --mcp-force (--force with `coyote mcp`).",
         )?
     {
-        return Ok(ChangeOutcome::Aborted);
+        return Ok(ChangeOutcome::RemoveAborted);
     }
 
     cfg.mcp_servers.shift_remove(name);
@@ -150,10 +163,8 @@ fn remove_with(
 }
 
 fn handle_add(cli: &Cli, name: &str, vault: &Vault) -> Result<()> {
-    if add_with(cli, name, vault, &terminal_prompter())? == ChangeOutcome::Aborted {
-        println!(
-            "Aborted. Use --mcp-force (--force with `coyote mcp`) to overwrite without prompting."
-        );
+    if let Some(line) = add_with(cli, name, vault, &terminal_prompter())?.abort_line() {
+        println!("{line}");
     }
     Ok(())
 }
@@ -184,7 +195,7 @@ fn add_with(
             " or pass --mcp-force (--force with `coyote mcp`).",
         )?
     {
-        return Ok(ChangeOutcome::Aborted);
+        return Ok(ChangeOutcome::AddAborted);
     }
 
     provision_secrets(cli, name, vault)?;
@@ -658,7 +669,7 @@ mod tests {
 
         let outcome = remove_with("github", Some(McpScopeArg::User), false, &declining).unwrap();
 
-        assert_eq!(outcome, ChangeOutcome::Aborted);
+        assert_eq!(outcome.abort_line(), Some("Aborted."));
         assert_eq!(declining.requests().len(), 1);
         assert_eq!(mcp_json(&dir), before);
         let cfg = load_config_raw(&dir.path.join("mcp.json")).unwrap();
@@ -685,7 +696,12 @@ mod tests {
 
         let outcome = add_with(&cli, "github", &vault, &declining).unwrap();
 
-        assert_eq!(outcome, ChangeOutcome::Aborted);
+        assert_eq!(
+            outcome.abort_line(),
+            Some(
+                "Aborted. Use --mcp-force (--force with `coyote mcp`) to overwrite without prompting."
+            )
+        );
         assert_eq!(declining.requests().len(), 1);
         assert_eq!(mcp_json(&dir), before);
     }
