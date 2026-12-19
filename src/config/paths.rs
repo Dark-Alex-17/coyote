@@ -183,6 +183,10 @@ pub fn installed_bundles_file() -> PathBuf {
     local_dir(INSTALLED_BUNDLES_FILE_NAME)
 }
 
+pub fn conflict_choices_file() -> PathBuf {
+    local_dir("conflict-choices.yaml")
+}
+
 pub fn roles_dir() -> PathBuf {
     match env::var(get_env_name("roles_dir")) {
         Ok(value) => PathBuf::from(value),
