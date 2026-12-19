@@ -17,15 +17,25 @@ the failure detail alone.
 
 import json
 import os
+import sys
+
+# State, diffs and reports carry emoji and non-ASCII paths; never decode them
+# with the platform default (cp1252 on Windows).
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    if hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(encoding="utf-8", errors="replace")
 
 MAX_DETAIL_CHARS = 500
 
-FAULT_PREFIX = "> ⚠️ PIPELINE-FAULT: domain review lane failed after retries — "
+# verdict.py counts a domain report as a faulted lane only when it starts
+# with this marker.
+FAULT_MARKER = "> ⚠️ PIPELINE-FAULT: "
+FAULT_PREFIX = FAULT_MARKER + "domain review lane failed after retries \u2014 "
 
 
 def load_state():
     if path := os.environ.get("GRAPH_STATE_FILE"):
-        with open(path) as f:
+        with open(path, encoding="utf-8") as f:
             return json.load(f)
     return json.loads(os.environ.get("GRAPH_STATE", "{}"))
 
@@ -46,14 +56,8 @@ def main():
     print(json.dumps({"domain_report": f"{FAULT_PREFIX}{slice_desc}{detail}"}))
 
 
-try:
-    main()
-except Exception as e:  # noqa: BLE001 — the fault marker itself must never crash
-    print(
-        json.dumps(
-            {
-                "domain_report": "> ⚠️ PIPELINE-FAULT: domain review lane failed "
-                f"after retries — fault-marker script error: {e}"
-            }
-        )
-    )
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # noqa: BLE001 - the fault marker itself must never crash
+        print(json.dumps({"domain_report": f"{FAULT_PREFIX}fault-marker script error: {e}"}))

@@ -29,6 +29,8 @@ plan: PLAN-<slug>.md
 blocked_by: []         # TASK ids that must be complete first
 created: YYYY-MM-DD
 surfaces: []           # this task's surfaces; omitted = inherit the plan's list
+batch: <slug>          # micro-grain plans only: the breakdown table's Batch value
+protected: true        # micro-grain plans only: set when the Protected column is set; omitted otherwise
 ---
 
 ## What
@@ -44,9 +46,17 @@ One paragraph: what this task produces, named concretely (files, symbols, behavi
 
 - [ ] Observable behavior, measurable ("returns 429 after 3 failed attempts")
 - [ ] ...
+
+## Advised design
+
+Always present in a task materialized from a plan that has an `## Advised design` section.
+Only the patterns and boundaries this task touches, each with its file:line citation;
+`nothing to advise -- <reason>` is a valid body.
 ```
 
 Status lives in frontmatter — there are no lifecycle directories. `status: complete` plus all boxes checked IS done.
+
+`## Advised design` is guidance the implementer follows unless the code forces a deviation; a deviation is recorded with its reason as a `deviated from advised design -- <what> -- <reason>` line under the implementer's `Design:` heading, which the orchestrator logs as a `design-decision` entry.
 
 `surfaces` come from the plan's `## Quality bar`; rigor is run-level only — there is no per-task rigor.
 
@@ -54,7 +64,9 @@ Status lives in frontmatter — there are no lifecycle directories. `status: com
 
 Append-only. Each entry is an H2: `## YYYY-MM-DD — <short label>` (`created`, `started`, `implemented`, `diverged`, `completed`, ...). Body is 1-3 sentences of prose; structured data lives in markdown links (branch URLs, commit SHAs, PR links). Never rewrite an old entry — add a new one.
 
-Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`.
+`diverged` means the task diverged from its plan steps; a deviation from the advised design is a `design-decision` entry instead.
+
+Further labels the orchestrators write: `decision` and `design-decision` (see `## Where decisions go`), `debt-assigned` (see `## Debt with an owner`), `debris-exempt`, `rejected-finding`, `retro-declined` and `retro-ran` (the design retrospective's declines and its once-per-run record), and `advised-design` (Sisyphus's record of whether its advised-design step ran, was skipped as small, or used the brief's block).
 
 ## Numbering
 
@@ -82,7 +94,7 @@ The single-writer rule covers these cross-task edits. Opt-in or env-gated tests 
 
 ## Where decisions go
 
-Decisions and their reasons go in the plan file or the task's `log.md` -- never in CONTRIBUTING, README or code comments. Two labels: a `decision` entry for a decision the run made (what was chosen, what was checked, why), and a `design-decision` entry for a pattern new to this repo that a coder introduced inside the new code (the pattern, the files it lives in, the call sites it touched), which the architect's closing pass rolls into the PR body's `## Design decisions`. A code comment explains the code on its own terms; the record of why a fork was taken is run state, and run state lives in task files.
+Decisions and their reasons go in the plan file or the task's `log.md` -- never in CONTRIBUTING, README or code comments. Two labels: a `decision` entry for a decision the run made (what was chosen, what was checked, why), and a `design-decision` entry for a pattern new to this repo that a coder introduced inside the new code (the pattern, the files it lives in, the call sites it touched) or for a `deviated from advised design -- <what> -- <reason>` line, copied verbatim, which the architect's closing pass rolls into the PR body's `## Design decisions`. A code comment explains the code on its own terms; the record of why a fork was taken is run state, and run state lives in task files.
 
 ## Follow-up tasks
 

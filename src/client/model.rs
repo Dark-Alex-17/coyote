@@ -226,20 +226,31 @@ impl Model {
         self.data.max_output_tokens
     }
 
-    pub fn input_price(&self) -> Option<f64> {
-        self.data.input_price
-    }
-
-    pub fn output_price(&self) -> Option<f64> {
-        self.data.output_price
-    }
-
-    pub fn cache_read_price(&self) -> Option<f64> {
-        self.data.cache_read_price
-    }
-
-    pub fn cache_write_price(&self) -> Option<f64> {
-        self.data.cache_write_price
+    /// The prices a request with `prompt_tokens` prompt-side tokens is billed
+    /// at: the highest tier whose threshold it exceeds moves the whole request
+    /// to that tier, and a price the tier leaves `None` inherits the base price.
+    pub fn prices_for(&self, prompt_tokens: u64) -> ModelPrices {
+        let base = ModelPrices {
+            input: self.data.input_price,
+            output: self.data.output_price,
+            cache_read: self.data.cache_read_price,
+            cache_write: self.data.cache_write_price,
+        };
+        let Some(tier) = self
+            .data
+            .price_tiers
+            .iter()
+            .filter(|tier| prompt_tokens > tier.above_input_tokens)
+            .max_by_key(|tier| tier.above_input_tokens)
+        else {
+            return base;
+        };
+        ModelPrices {
+            input: tier.input_price.or(base.input),
+            output: tier.output_price.or(base.output),
+            cache_read: tier.cache_read_price.or(base.cache_read),
+            cache_write: tier.cache_write_price.or(base.cache_write),
+        }
     }
 
     pub fn supports_function_calling(&self) -> bool {
@@ -408,6 +419,8 @@ pub struct ModelData {
     pub cache_read_price: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub price_tiers: Vec<PriceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<Value>,
 
@@ -455,6 +468,31 @@ impl ModelData {
             ..Default::default()
         }
     }
+}
+
+/// Long-context pricing: a request whose prompt-side tokens exceed
+/// `above_input_tokens` is billed entirely at this tier's prices. A price left
+/// `None` inherits the model's base price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceTier {
+    pub above_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_price: Option<f64>,
+}
+
+/// USD per 1M tokens for each bucket, as resolved by [`Model::prices_for`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPrices {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

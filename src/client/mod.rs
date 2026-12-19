@@ -1,5 +1,6 @@
 mod access_token;
 pub mod catalog;
+mod claude_context;
 mod claude_oauth;
 mod common;
 mod gemini_oauth;
@@ -40,6 +41,9 @@ register_client!(
     (vertexai, "vertexai", VertexAIConfig, VertexAIClient),
     (bedrock, "bedrock", BedrockConfig, BedrockClient),
 );
+
+#[cfg(test)]
+pub(crate) use self::claude::claude_build_chat_completions_body;
 
 pub fn client_type_supports_oauth(type_str: &str) -> bool {
     matches!(

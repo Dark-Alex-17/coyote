@@ -31,24 +31,87 @@ variables:
       Absolute path to the project directory. Defaults to "." which is the
       directory you invoked `coyote` from. Override at runtime with
       `coyote -a coder --agent-variable project_dir /abs/path "..."`.
+      Left at the default, the verify gates run in the git work tree that
+      holds every absolute planned file when that tree does not contain the
+      invocation directory (a spawned coder editing another checkout).
     default: '.'
+  - name: test_command
+    description: |
+      Test command the verify_tests gate runs instead of the detected one,
+      e.g. `cargo test --test my_suite` when the full suite does not fit the
+      gate's deadline. Takes precedence over the TEST_CMD environment
+      variable. Empty (the default) uses TEST_CMD, then detection.
+    default: ''
+  - name: build_timeout
+    description: |
+      Whole seconds verify_build may run before the gate kills the build
+      and ends the run with a TIMED OUT verdict, distinct from a red build.
+      0 disables the deadline. Keep it below the node's 1800 s timeout.
+    default: '900'
+  - name: test_timeout
+    description: |
+      Whole seconds verify_tests may run before the gate kills the suite
+      and ends the run with a TIMED OUT verdict, distinct from a red run
+      (a cold worktree's first full suite can need far more than a warm
+      one). 0 disables the deadline. Keep it below the node's 3600 s timeout.
+    default: '1800'
   - name: build_lock
     description: |
       Command prefix for every gate (build and tests), e.g. `flock /path/to/lock`
       so parallel agents sharing one target directory serialise their gate
       runs (the coder's own ad-hoc cargo calls are not covered). The whole
       gate command runs under the prefix as one unit. Waiting on the lock
-      counts toward the gate node's timeout (300 s build, 600 s tests), so
-      prefer `flock -w <secs>` or raise those timeouts when runs are long.
-      A gate killed by its timeout while still waiting leaves the lock
-      request queued; `-w` below the node timeout makes it give up instead
+      counts toward the gate's deadline (build_timeout / test_timeout, capped
+      by the nodes' 1800 s build, 3600 s tests timeouts), so prefer
+      `flock -w <secs>` or raise those deadlines when runs are long.
+      A gate killed while still waiting can leave the lock request queued;
+      `-w` below the deadline makes it give up instead
       of running later unobserved.
       The prefix is a shell fragment and is re-parsed: quote paths containing
       spaces (`flock '/tmp/my lock'`); `$VAR` inside it expands when the gate runs.
       `flock` is util-linux (not shipped on macOS); any wrapper that
       serialises its argument command works. Empty (the default) runs the
-      gate command bare.
+      gate command bare. The base suite runs under the prefix too, in its own
+      checkout, which must not share a build output dir with the worktree
+      (see base_env).
     default: ''
+  - name: base_env
+    description: |
+      Shell fragment run under the build_lock prefix just before every base
+      suite command (the background or lazy base suite in its detached
+      worktree), never before the worktree's own gates, e.g.
+      `export OUT_DIR="$PWD/out"`. The base checkout must not share a build
+      output dir with the worktree: the worktree would reuse artifacts whose
+      baked-in paths point into the base checkout, which is removed after
+      the run. Use it when the environment or build_lock points the build
+      output at a shared dir. Empty (the default) adds nothing.
+    default: ''
+  - name: baseline_floor
+    description: |
+      Commit the calling run started from, when that run may already have
+      committed on top of it (a multi-round orchestrator). With no stored
+      baseline for HEAD on a clean tree, baseline_tests reuses the nearest
+      record on HEAD's first-parent chain (at most 50 commits back) when the
+      floor is an ancestor of that record's commit and every commit since is
+      a non-merge commit made after the record. Empty (the default), or a
+      floor naming HEAD itself, is implicit: the nearest record is reused
+      under the same merge and date rules, with no ancestor bound, so a
+      resumed run that already committed is not baselined on its own edits.
+      The round tier picks its base commit the same way. The baseline note
+      says when the implicit rule chose the base.
+    default: ''
+  - name: verify_tier
+    description: |
+      How much verification each fix-loop lap runs. `full` (the default)
+      takes the baseline synchronously on the untouched tree and runs the
+      whole test command every lap. `round` starts the base suite in the
+      background in a detached worktree of the base commit, has
+      select_checks pick the tests this lap's change can break, runs only
+      those, and leaves the full suite and lint to the finalize gate
+      (.shared/finalize_gate.sh); each lap writes a round verification
+      record keyed by the worktree tree. Any other value runs the full tier
+      and says so on the `Tier:` line.
+    default: full
 
 settings:
   max_loop_iterations: 20
@@ -58,7 +121,10 @@ settings:
 
 initial_state:
   project_dir: ''
+  project_dir_defaulted: false
   fix_attempts: 0
+  # verify_build can run twice per lap (one gate retry), so keep
+  # 2 * (1 + max_fix_attempts + max_review_attempts) below max_loop_iterations.
   max_fix_attempts: 5
   fix_instructions: ''
   build_output: ''
@@ -78,6 +144,28 @@ initial_state:
   review_notes: ''
   design_notes: ''
   design_trail: ''
+  baseline_status: none
+  baseline_exit_code: 0
+  baseline_failures: []
+  baseline_failure_hash: ''
+  baseline_reused_from: ''
+  baseline_note: No baseline was recorded.
+  baseline_report: ''
+  baseline_mode: ''
+  baseline_key: ''
+  baseline_base: ''
+  impact_facts: ''
+  targeted: []
+  impacted: []
+  reason: ''
+  red_carry: []
+  selection_fault: ''
+  selection_output: ''
+  build_verdict: not run
+  tests_verdict: not run
+  tests_tier: full
+  review_verdict: not run
+  approval_reask: ''
 
 start: resolve_paths
 
@@ -97,6 +185,8 @@ nodes:
     instructions: |
       You are a senior engineer's planning assistant. Read the orchestrator's
       request and emit a structured plan. You only plan. You never edit files.
+      Read the repository as needed to name the files the request touches,
+      and stop reading once you can name them.
 
       Score complexity from 1 to 10:
         1-3: trivial - single file, <=20 lines changed, obvious approach
@@ -119,7 +209,16 @@ nodes:
       (a Strategy, a table dispatch, a factory, ...), end `plan_summary` with
       a `Design:` clause naming the pattern, the files it lives in and the
       call sites it touches. That clause is what the approval gate and the
-      orchestrator see. Omit it when the approach only follows precedent.
+      orchestrator see. A pattern new to this repo is named there even when
+      the advised design proposes it: the advised design excuses nothing
+      from disclosure. When the brief carries an advised design and the
+      approach will depart from it, the `Design:` clause also names each
+      planned deviation inline, in the form
+      `deviated from advised design -- <what> -- <reason>`, with `; `
+      between entries, so `plan_summary` stays one line. The implementer
+      still re-states each deviation on its own line under its summary's
+      `Design:` heading. Omit the clause only when the approach introduces
+      no pattern new to this repo and departs from no advised design.
 
       Project directory: {{project_dir}}
     prompt: |
@@ -128,14 +227,17 @@ nodes:
 
       ## New request from the orchestrator
       {{initial_prompt}}
-    tools: []
-    timeout: 300
+    tools: [ast_grep, fs_cat, fs_ls, fs_grep, fs_glob]
+    can_spawn_agents: false
+    max_iterations: 60
+    timeout: 1800
+    max_attempts: 2
     output_schema:
       type: object
       properties:
         plan_summary:
           type: string
-          description: "1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo"
+          description: "1-3 sentences summarizing what will be done, ending with a `Design:` clause when the approach introduces a pattern new to this repo or departs from an advised design"
         files_to_modify:
           type: array
           items: { type: string }
@@ -159,8 +261,16 @@ nodes:
         ]
     state_updates:
       last_node_output: '{{output}}'
-    fallback: end_failure
+    fallback: analyze_fault
     next: route_complexity
+
+  analyze_fault:
+    id: analyze_fault
+    type: script
+    description: "Reached when analyze_request dies (iteration cap, API failure). Writes an empty plan whose plan_summary quotes the error, adds a risk naming the fault, scores it 7 and routes to gate_approval (baseline_tests under CODER_AUTOAPPROVE=1), so implement plans from the request itself and the fault shows on the Plan: line. With project_dir left unset, the empty plan names no files, so baseline_tests ends the run (end_failure) rather than guess the engine's directory. A crash of this script fails the run closed."
+    script: scripts/analyze_fault.sh
+    timeout: 5
+    fallback: end_failure
 
   route_complexity:
     id: route_complexity
@@ -190,17 +300,38 @@ nodes:
       Complexity: {{complexity_score}}/10
 
       Approve this plan?
+      {{approval_reask}}
     options:
       - 'yes'
       - 'no'
     routes:
-      'yes': implement
+      'yes': baseline_tests
       'no': end_rejected
-    on_other: end_rejected
+    on_other: parse_approval
+    state_updates:
+      approval_answer: '{{choice}}'
+
+  parse_approval:
+    id: parse_approval
+    type: script
+    description: Reads an approval answer that is not exactly yes or no. A reworded yes goes on to baseline_tests, a reworded no to end_rejected, and anything unclear asks again with approval_reask set. A crash fails the run closed (never a rejection); a static edge back to gate_approval would be a cycle the validator refuses.
+    script: scripts/parse_approval.sh
+    timeout: 5
+    fallback: end_failure
+
+  baseline_tests:
+    id: baseline_tests
+    type: script
+    description: Run the test command once on the untouched tree, killed at test_timeout, and record which tests already fail (baseline_failures, baseline_failure_hash, baseline_exit_code) so verify_tests can tell pre-existing failures from new ones. Runs once per run, never after edits; routes to implement, and a crash means no baseline. In the round tier it returns at once instead, with the base suite started in the background in a detached worktree of the base commit (deferred until verify_tests under build_lock) and baseline_mode, baseline_key and baseline_base set. When project_dir was left unset and the planned files do not lie in exactly one git work tree, it ends the run (end_failure) with a gate_error saying why.
+    script: scripts/baseline_tests.sh
+    timeout: 3600
+    fallback: implement
 
   implement:
     id: implement
     type: llm
+    prompt_cache_ttl: 1h
+    prompt_cache_history_ttl: 5m
     description: Write code via fs tools. Bounded tool-call loop.
     skills_enabled: true
     enabled_skills:
@@ -259,7 +390,7 @@ nodes:
          `comment-discipline` (self-documenting / api-documented /
          comment-heavy) and write comments to match. When the signal is
          weak, write NO comment. Every comment must EARN ITS KEEP — if
-         the code already tells the reader, don't add it.
+         the code already tells the reader, don't add it (rule 7 below).
       4. If the change touches boundaries, error paths, jobs, or state
          transitions, also note the logging register per
          `logging-discipline` (logger, message style, payload vs IDs,
@@ -292,8 +423,13 @@ nodes:
          always beats a success-shaped one; a false "passed" poisons every
          downstream consumer of your report.
       7. Comments say what the code cannot: intent, an invariant, a
-         non-obvious consequence, an external constraint. Never paraphrase
-         the code or narrate the plan. Human register: plain sentences,
+         non-obvious consequence, an external constraint, a
+         behaviour that lives elsewhere in the codebase, or the reason for
+         a choice (why this approach over the obvious one, in a sentence).
+         A comment that restates easily read code is not written: code
+         strives to be self-documenting, and the repo's own commenting
+         standards come first (`comment-discipline`). Never narrate the
+         plan. Human register: plain sentences,
          ASCII punctuation only (banned: em/en dashes, ellipsis characters,
          arrows, section signs, multiplication and comparison symbols,
          curly quotes, and the rarer look-alikes: horizontal bar,
@@ -331,7 +467,9 @@ nodes:
          change or not written.
       9. Decisions have a home: records of what was decided or checked go
          in the plan file or the task log, never in CONTRIBUTING, README or
-         code comments. A CONTRIBUTING change must be contributor guidance.
+         code comments. A one-sentence why beside the code it explains is a
+         comment (rule 7), not a record. A CONTRIBUTING change must be
+         contributor guidance.
       10. Names a stranger can read: do not carry a plan's coinage or
           acronym into a module, type or function name. If the plan's name
           only makes sense with the plan open, pick a descriptive one and
@@ -368,9 +506,24 @@ nodes:
           `Design: ASK` line) on every pass: a fix-loop re-entry writes a
           fresh summary, and the self-review reads the latest one first and
           the earlier passes after it.
+          An `## ADVISED DESIGN` or `## Advised design` block in the brief
+          is guidance: follow it, and the repo patterns it cites count as
+          tier-1 precedent. When the code forces a deviation (a cited
+          pattern does not fit, a boundary is wrong), deviate and record one
+          line under your summary's `Design:` heading:
+          `deviated from advised design -- <what> -- <reason>`. Write that
+          line for EVERY deviation, planned or forced, so one the plan
+          summary already named is re-stated under your `Design:` heading
+          too. An advised pattern does not widen the scope: one whose
+          adoption would restructure code outside the task still goes
+          through tier 3.
+      12. Tests listed under "Tests that already failed before this run"
+          were red before you started: do not "fix" them unless the request
+          asks you to, and never write a new test that encodes the
+          behaviour a known-failing test rejects.
 
       Project directory: {{project_dir}}
-    prompt: |
+    prompt_prefix: |
       ## Plan summary
       {{plan_summary}}
 
@@ -384,6 +537,9 @@ nodes:
       ## Original request from the orchestrator
       {{initial_prompt}}
 
+      ## Tests that already failed before this run
+      {{baseline_note}}
+    prompt: |
       ## Fix loop status
       {{fix_instructions}}
     tools:
@@ -393,34 +549,111 @@ nodes:
       - fs_patch
       - execute_command
       - user__select
+    can_spawn_agents: false
     max_iterations: 200
     timeout: 1800
     state_updates:
       last_node_output: '{{output}}'
       design_trail: "{{design_trail}}\n{{output}}"
-    fallback: end_failure
+    fallback: implement_fault
     next: verify_build
+
+  implement_fault:
+    id: implement_fault
+    type: script
+    description: "Reached when implement dies (iteration cap, API failure). Under the fix budget it spends one fix attempt and loops back to implement with fix_instructions quoting the error, pointing at the edits already on disk and keeping the fix_instructions the dead pass was working on; at the budget it sets gate_error and ends the run. Never routes to verify_build, so a pass that wrote nothing cannot end as CODER_COMPLETE. A crash of this script fails the run closed."
+    script: scripts/implement_fault.sh
+    timeout: 5
+    fallback: end_failure
 
   verify_build:
     id: verify_build
     type: script
-    description: Run the project's check/build command. Routes to verify_tests on success, fix_loop_gate on failure.
+    description: Run the project's check/build command in project_dir, killed at build_timeout. Routes to verify_tests on success (impact_facts in the round tier), fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry), and end_failure with a gate_error when project_dir was left unset and the planned files do not lie in exactly one git work tree.
     script: scripts/verify_build.sh
-    timeout: 300
+    timeout: 1800
     fallback: fix_loop_gate
+
+  impact_facts:
+    id: impact_facts
+    type: script
+    description: Round tier only. Gathers the facts select_checks chooses from (changed paths and which are tests, test files mentioning a changed file's stem, test files beside each changed file, the full test command and the base suite's duration, the previous lap's selection and result) into impact_facts. The per-file sections stop at a time budget or a character cap, with a note counting the ones left out. A crash goes to select_fault, which runs the full test command. When project_dir was left unset and the planned files do not lie in exactly one git work tree, it ends the run (end_failure) with a gate_error saying why.
+    script: scripts/impact_facts.py
+    timeout: 120
+    fallback: select_fault
+    next: select_checks
+
+  select_checks:
+    id: select_checks
+    type: llm
+    description: Round tier only. Chooses the test commands this lap runs, targeted then impacted. A failure goes to select_fault.
+    instructions: |
+      You choose which tests verify a change before it goes to review. The
+      goal is the smallest set of test commands that would fail if this
+      change broke something. The full test suite and lint run later at the
+      finalize gate, so pick for signal, not completeness.
+
+      `targeted` holds commands that exercise the changed code itself;
+      `impacted` holds commands for code that depends on it. Each entry is
+      one shell command, run from the directory the facts name under
+      `runs in`; it may be the full test command when nothing narrower
+      covers the change. Targeted commands
+      run first and a failing one stops the run. When nothing testable
+      changed, return empty lists. `reason` says in one sentence why these
+      commands and not others.
+
+      Read the repository as needed to confirm a command selects what you
+      think it does. Never edit files.
+
+      Project directory: {{project_dir}}
+    prompt: |
+      ## What the change was supposed to do
+      {{plan_summary}}
+
+      ## Facts about the change
+      {{impact_facts}}
+    tools: [fs_cat, fs_ls, fs_grep, fs_glob, ast_grep]
+    can_spawn_agents: false
+    max_iterations: 30
+    timeout: 600
+    max_attempts: 2
+    output_schema:
+      type: object
+      properties:
+        targeted:
+          type: array
+          items: { type: string }
+        impacted:
+          type: array
+          items: { type: string }
+        reason:
+          type: string
+      required: [targeted, impacted, reason]
+    state_updates:
+      selection_output: '{{output}}'
+    fallback: select_fault
+    next: verify_tests
+
+  select_fault:
+    id: select_fault
+    type: script
+    description: "Reached when impact_facts or select_checks dies, or when verify_tests finds a selected command that ran no test. Selects the full test command as the only targeted command, with a reason quoting the error, and routes to verify_tests, which names a faulting selected command and its exit code (selection_fault) in that lap's verdict and report. When project_dir was left unset and the planned files do not lie in exactly one git work tree, it ends the run (end_failure) with a gate_error saying why. A crash of this script fails the run closed."
+    script: scripts/select_fault.sh
+    timeout: 30
+    fallback: end_failure
 
   verify_tests:
     id: verify_tests
     type: script
-    description: Run the project's test command. Routes to self_review on pass, fix_loop_gate on failure.
+    description: Run test_command (or the detected test command) in project_dir, killed at test_timeout. Routes to self_review on pass, fix_loop_gate on failure, verify_build once on a timeout (gate_retries), end_failure on a second timeout or an infra failure (exit 75 or 255 with an infra-failure line from the build_lock wrapper, still so after one retry), and end_failure with a gate_error when project_dir was left unset and the planned files do not lie in exactly one git work tree. Against a red baseline a nonzero run passes when its exit code matches the baseline's and its failing tests are a subset of baseline_failures (or, when no test could be identified in either run, its failure output hashes alike); unidentified failures against an identified baseline fail. In the round tier it runs the selected targeted then impacted commands under one deadline, stops at the first red that is not pre-existing (judged against the base suite record, awaited or re-run at the base on demand), writes a round verification record for the worktree tree, and sets tests_tier and red_carry (this lap's red commands, which the next lap runs first whatever it selects; a lap that times out, hits an infra failure or a selection fault adds to the previous carry instead of replacing it); an empty selection is NOT RUN. A selected command other than the full test command that fails with no sign of a test having run routes to select_fault with the finding in last_script_error and the command and exit code in selection_fault, counting no red lap; the next lap that judges its commands names it in tests_verdict, baseline_report and tests_output, then clears it.
     script: scripts/verify_tests.sh
-    timeout: 600
+    timeout: 3600
     fallback: fix_loop_gate
 
   fix_loop_gate:
     id: fix_loop_gate
     type: script
-    description: Budget gate. Loops back to implement with fix_instructions populated, or terminates as end_failure. Reached via a verify_* fallback edge (engine-recorded `last_script_error`, or both gates still green) — re-runs verification once per cycle (from verify_build), then end_failure.
+    description: Budget gate. Loops back to implement with fix_instructions populated, or terminates as end_failure. Reached via a verify_* fallback edge (engine-recorded `last_script_error`, or both gates still green); re-runs verification once per cycle (from verify_build), then end_failure. A verify_* gate the engine killed at its node timeout gets the same single re-run, then ends the run with a TIMED OUT gate_error.
     script: scripts/fix_loop_gate.sh
     timeout: 5
     fallback: end_failure
@@ -428,6 +661,8 @@ nodes:
   self_review:
     id: self_review
     type: llm
+    prompt_cache_ttl: 1h
+    prompt_cache_history_ttl: 5m
     description: Skill-driven self-review of the diff. Catches AI slop, dishonest naming, suppressed errors. Bounded to max_review_attempts.
     skills_enabled: true
     enabled_skills:
@@ -472,6 +707,14 @@ nodes:
       `Design: DO/DEFER/DON'T/n/a` verdict line goes in review_notes or
       your own note, never in design_notes. When there is nothing to
       disclose, `design_notes` is an empty string, never null.
+      When the brief carries an `## ADVISED DESIGN` or `## Advised design`
+      block, carry every `deviated from advised design -- <what> -- <reason>`
+      text (what follows `Design: `) from the implementer's summaries into
+      `design_notes` verbatim, one line each, so the rendered line is exactly
+      `Design: deviated from advised design -- <what> -- <reason>`, and add
+      any deviation from that block the diff shows that the implementer did
+      not declare, in the same form; when it carries none, there are no
+      deviation lines.
 
       Do NOT flag:
         - Style preferences if the pattern matches existing code in the repo
@@ -484,6 +727,13 @@ nodes:
       Be terse. The orchestrator wants signal, not noise. If you find nothing
       blocking, set review_clean=true and leave review_notes empty.
 
+      When the tests passed only because their failures match the pre-run
+      baseline, accepting those failures is a scope judgement nobody else
+      reviews: if any accepted failure is within what the request asked for,
+      set review_clean=false and name it in review_notes. A build or test
+      result reported as NOT RUN was not verified, so never describe it as
+      verified or skip a check on the strength of it.
+
       Project directory: {{project_dir}}
     prompt: |
       ## Files to review
@@ -492,6 +742,18 @@ nodes:
 
       ## What the implementation was supposed to do
       {{plan_summary}}
+
+      ## The orchestrator's request
+      {{initial_prompt}}
+
+      ## Build result
+      {{build_verdict}}
+
+      ## Test result
+      {{tests_verdict}}{{baseline_report}}
+
+      ## Test output
+      {{tests_output}}
 
       ## Implementer's summary
       {{last_node_output}}
@@ -504,8 +766,9 @@ nodes:
       - fs_cat
       - fs_ls
       - execute_command
-    max_iterations: 15
-    timeout: 600
+    can_spawn_agents: false
+    max_iterations: 40
+    timeout: 1200
     output_schema:
       type: object
       properties:
@@ -517,7 +780,7 @@ nodes:
           description: Concrete issues found, one per line as file:line - description. Empty when review_clean is true.
         design_notes:
           type: string
-          description: "Patterns the diff introduces that the repo did not already use, one per line: pattern, files, call sites touched, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null."
+          description: "One per line: each pattern the diff introduces that the repo did not already use (pattern, files, call sites touched), the `ASK -- <question>` line, and each `deviated from advised design -- <what> -- <reason>` line, reconciled against the implementer's `Design:` heading. Empty when none: an empty string, never null."
       required: [review_clean, review_notes, design_notes]
     state_updates:
       last_node_output: '{{output}}'
@@ -527,7 +790,7 @@ nodes:
   self_review_fault:
     id: self_review_fault
     type: script
-    description: "Reached when self_review dies (iteration cap, API failure). Carries the implementer's `Design: ASK -- <question>` lines from design_trail into design_notes so end_success still relays the open question. A crash of this script fails the run closed."
+    description: "Reached when self_review dies (iteration cap, API failure). Carries the implementer's `Design: ASK -- <question>` and `deviated from advised design -- <what> -- <reason>` lines from design_trail into design_notes so end_success still relays the open question and the recorded deviations. A crash of this script fails the run closed."
     script: scripts/self_review_fault.sh
     timeout: 5
     fallback: end_failure
@@ -535,7 +798,7 @@ nodes:
   route_review_result:
     id: route_review_result
     type: script
-    description: Routes based on review_clean and review_attempts budget. End on clean or budget exhausted; loop to implement otherwise. A crash of this gate fails the run closed.
+    description: Routes based on review_clean and review_attempts budget. End on clean or budget exhausted; loop to implement otherwise. A review_clean that is not a boolean ends at end_success with a NOT RUN review_verdict. A crash of this gate fails the run closed.
     script: scripts/route_review_result.sh
     timeout: 5
     fallback: end_failure
@@ -548,8 +811,10 @@ nodes:
       Plan: {{plan_summary}}
       Files modified: {{files_to_modify}}
       Files created: {{files_to_create}}
-      Build: passed
-      Tests: passed
+      Build: {{build_verdict}}
+      Tests: {{tests_verdict}}{{baseline_report}}
+      Tier: {{tests_tier}}
+      Review: {{review_verdict}}
       Design: {{design_notes}}
 
   end_rejected:

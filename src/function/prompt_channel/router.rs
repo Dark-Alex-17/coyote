@@ -136,6 +136,10 @@ impl Attachment {
         }
     }
 
+    pub(crate) fn has_reply_channel(&self) -> bool {
+        self.server.is_some()
+    }
+
     pub(crate) fn spawned(&mut self) {
         if let Some(server) = self.server.as_mut() {
             server.spawned();

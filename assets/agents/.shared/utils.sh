@@ -6,15 +6,26 @@ set -euo pipefail
 ## PROJECT DETECTION ##
 #######################
 
-# Cache file name for detected project info
-_COYOTE_PROJECT_CACHE=".coyote-project.json"
+# Detection results are cached in the user cache dir, never in the project:
+# .shared/cache_root.py names the file (project-cache). A .coyote-project.json
+# that older runs left in a project is neither read nor removed. Without
+# python3 nothing is cached and detection simply runs every time.
+_COYOTE_CACHE_ROOT_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)/cache_root.py" || true
+
+# Prints the detection cache file for a directory, its directory created.
+# Usage: _project_cache_file "/path/to/project"
+_project_cache_file() {
+  local file
+  file=$(python3 -B "${_COYOTE_CACHE_ROOT_PY}" project-cache "$1" 2>/dev/null) && [[ -n "${file}" ]] || return 1
+  printf '%s' "${file%$'\r'}"
+}
 
 # Read cached project detection if valid
 # Usage: _read_project_cache "/path/to/project"
 # Returns: cached JSON on stdout (exit 0) or nothing (exit 1)
 _read_project_cache() {
-  local dir="$1"
-  local cache_file="${dir}/${_COYOTE_PROJECT_CACHE}"
+  local cache_file
+  cache_file=$(_project_cache_file "$1") || return 1
 
   if [[ -f "${cache_file}" ]]; then
     local cached
@@ -30,11 +41,23 @@ _read_project_cache() {
 # Write project detection result to cache
 # Usage: _write_project_cache "/path/to/project" '{"type":"rust",...}'
 _write_project_cache() {
-  local dir="$1"
   local json="$2"
-  local cache_file="${dir}/${_COYOTE_PROJECT_CACHE}"
+  local cache_file
+  cache_file=$(_project_cache_file "$1") || return 0
 
   echo "${json}" > "${cache_file}" 2>/dev/null || true
+}
+
+# _plain_listing runs a command that lists runner targets and prints its
+# output as plain text. A shell forcing color (FORCE_COLOR, CLICOLOR_FORCE)
+# makes runners wrap every target name in escape codes the target parsers
+# never match, so the command runs without those and with NO_COLOR=1, and
+# any escape sequence it prints regardless is stripped.
+_plain_listing() {
+  local esc
+  esc=$(printf '\033')
+  (unset FORCE_COLOR CLICOLOR_FORCE; NO_COLOR=1 "$@") 2>/dev/null |
+    LC_ALL=C sed -E "s/${esc}\[[0-9;?]*[A-Za-z]//g; s/${esc}[()][A-Za-z0-9]//g"
 }
 
 _detect_heuristic() {
@@ -43,17 +66,17 @@ _detect_heuristic() {
   local runner="" runner_type="" runner_targets=""
   if [[ -f "${dir}/Taskfile.yml" || -f "${dir}/Taskfile.yaml" || -f "${dir}/taskfile.yml" || -f "${dir}/taskfile.yaml" ]]; then
     runner="task" runner_type="taskfile"
-    runner_targets=$( (cd "${dir}" && task --list-all 2>/dev/null | sed -n 's/^\* \([^:[:space:]]*\):.*/\1/p') || true)
+    runner_targets=$( (cd "${dir}" && _plain_listing task --list-all | sed -n 's/^\* \([^:[:space:]]*\):.*/\1/p') || true)
   elif [[ -f "${dir}/justfile" || -f "${dir}/Justfile" ]]; then
     runner="just" runner_type="just"
-    runner_targets=$( (cd "${dir}" && just --summary 2>/dev/null | tr ' ' '\n') || true)
+    runner_targets=$( (cd "${dir}" && _plain_listing just --summary | tr ' ' '\n') || true)
   elif [[ -f "${dir}/Makefile" || -f "${dir}/makefile" || -f "${dir}/GNUmakefile" ]]; then
     runner="make" runner_type="make"
     local mk mkfiles=()
     for mk in Makefile makefile GNUmakefile; do
       [[ -f "${dir}/${mk}" ]] && mkfiles+=("${dir}/${mk}")
     done
-    runner_targets=$(sed -n 's/^\([A-Za-z0-9_][A-Za-z0-9_.-]*\):\([^=].*\|\)$/\1/p' "${mkfiles[@]}" 2>/dev/null | sort -u || true)
+    runner_targets=$(_plain_listing sed -n -E 's/^([A-Za-z0-9_][A-Za-z0-9_.-]*):([^=].*)?$/\1/p' "${mkfiles[@]}" | sort -u || true)
   fi
   if [[ -n "${runner}" && -n "${runner_targets}" ]]; then
     _pick_target() {
@@ -84,13 +107,25 @@ _detect_heuristic() {
     return 0
   fi
 
+  # Default formatters get the tree's tracked and unignored files, never `.`:
+  # a walk of `.` descends into nested work trees such as .worktrees/* and
+  # rewrites other sessions' files, while git lists none of their files.
+  # A tracked file deleted from the work tree is still listed, so the loop
+  # drops every path that is gone before the formatter would fail on it; it
+  # is plain bash because the gate runs the command in a fresh `bash -c`.
+  # xargs -r keeps GNU xargs from running the formatter with no file (on
+  # stdin) when the list is empty; BSD xargs accepts -r and never does.
+  local scoped_files="git ls-files -z -c -o --exclude-standard --"
+  local existing_only="while IFS= read -r -d '' f; do if test -e \"\$f\"; then printf '%s\\0' \"\$f\"; fi; done"
+
   # Go
   if [[ -f "${dir}/go.mod" ]]; then
     local go_lint=""
     if compgen -G "${dir}/.golangci.*" &>/dev/null && command -v golangci-lint &>/dev/null; then
       go_lint="golangci-lint run"
     fi
-    echo "{\"type\":\"go\",\"build\":\"go build ./...\",\"test\":\"go test ./...\",\"check\":\"go vet ./...\",\"lint\":\"${go_lint}\",\"fmt\":\"gofmt -w .\"}"
+    DETECT_LINT=${go_lint} DETECT_FMT="${scoped_files} '*.go' | ${existing_only} | xargs -0 -r gofmt -w --" \
+      jq -nc '{type: "go", build: "go build ./...", test: "go test ./...", check: "go vet ./...", lint: env.DETECT_LINT, fmt: env.DETECT_FMT}'
     return 0
   fi
 
@@ -142,7 +177,8 @@ _detect_heuristic() {
       check_cmd="uv run ruff check ."
     fi
 
-    echo "{\"type\":\"python\",\"build\":\"\",\"test\":\"${test_cmd}\",\"check\":\"${check_cmd}\",\"lint\":\"${check_cmd}\",\"fmt\":\"ruff format .\"}"
+    DETECT_TEST=${test_cmd} DETECT_CHECK=${check_cmd} DETECT_FMT="${scoped_files} '*.py' '*.pyi' | ${existing_only} | xargs -0 -r ruff format --force-exclude --" \
+      jq -nc '{type: "python", build: "", test: env.DETECT_TEST, check: env.DETECT_CHECK, lint: env.DETECT_CHECK, fmt: env.DETECT_FMT}'
     return 0
   fi
 
@@ -371,13 +407,38 @@ gate_prefix() {
   printf '%s' "${LLM_AGENT_VAR_BUILD_LOCK:-}"
 }
 
+# gate_strip_prefix prints `cmd` without its leading copies of gate_prefix,
+# each followed by whitespace. A command copied from an earlier `Ran:` line
+# already holds the prefix, and a lock wrapper nested in itself waits on its
+# own lock forever.
+gate_strip_prefix() {
+  local cmd=$1 prefix
+  prefix=$(gate_prefix)
+  if [[ -n "$prefix" ]]; then
+    while [[ "$cmd" == "$prefix"[[:space:]]* ]]; do
+      cmd=${cmd#"$prefix"}
+      cmd=${cmd#"${cmd%%[![:space:]]*}"}
+    done
+  fi
+  printf '%s' "$cmd"
+}
+
 # gate_ran prints the command run_gate effectively ran for `cmd`: the prefix
 # and the command, or just the command when no prefix is set. Gate scripts
 # use it for their `Ran:` lines.
 gate_ran() {
   local ran
-  ran="$(gate_prefix) $1"
+  ran="$(gate_prefix) $(gate_strip_prefix "$1")"
   printf '%s' "${ran# }"
+}
+
+# gate_unexport_agent_vars drops the export of every LLM_AGENT_VAR_* variable
+# of the current shell, keeping its value.
+gate_unexport_agent_vars() {
+  local name
+  for name in $(compgen -e LLM_AGENT_VAR_); do
+    export -n "$name"
+  done
 }
 
 # run_gate evals a gate command string, under gate_prefix when one is set.
@@ -389,16 +450,47 @@ gate_ran() {
 # `pipefail` options the gate scripts run under, so a piped or unbound-variable
 # gate command fails the same way with or without a prefix. The inner shell
 # sees only exported variables; a gate command must not depend on the gate
-# script's own locals.
+# script's own locals. The command runs in a subshell where the agent's
+# LLM_AGENT_VAR_* variables keep their values (the prefix still resolves) but
+# are not exported, so nothing the command starts sees them.
 # Usage: output=$(cd "$dir" && run_gate "$cmd" 2>&1) || rc=$?
 run_gate() {
-  local cmd=$1 prefix
+  local cmd prefix
+  cmd=$(gate_strip_prefix "$1")
   prefix=$(gate_prefix)
-  if [[ -n "$prefix" ]]; then
-    GATE_CMD=$cmd eval "$prefix bash -c 'set -uo pipefail; eval \"\$GATE_CMD\"'"
+  (
+    gate_unexport_agent_vars
+    if [[ -n "$prefix" ]]; then
+      GATE_CMD=$cmd eval "$prefix bash -c 'set -uo pipefail; eval \"\$GATE_CMD\"'"
+    else
+      eval "$cmd"
+    fi
+  )
+}
+
+# gate_infra_failure_line prints the line a build_lock wrapper writes when it
+# could not run the gate at all, such as `<wrapper>: infra-failure <why>`: a
+# line matching `^[a-z0-9_-]+: infra-failure ` (the space is required) in gate
+# output `file` (stdin when omitted), taken only when exit code `rc` is 75 (no
+# capacity within the wrapper's wait) or 255 (a remote run lost after it
+# started). It fails when the run is not such an infra failure, which then
+# never produced a verdict and must not be judged red.
+# Usage: line=$(gate_infra_failure_line "$rc" "$out_file") || line=''
+gate_infra_failure_line() {
+  local rc=$1 line pattern='^[a-z0-9_-]+: infra-failure '
+  [[ "$rc" == 75 || "$rc" == 255 ]] || return 1
+  if (( $# > 1 )); then
+    line=$(grep -E -m 1 "$pattern" "$2" 2>/dev/null) || return 1
   else
-    eval "$cmd"
+    line=$(grep -E -m 1 "$pattern" 2>/dev/null) || return 1
   fi
+  printf '%s' "${line%$'\r'}"
+}
+
+# gate_infra_failure succeeds when gate_infra_failure_line finds a line.
+# Usage: if gate_infra_failure "$rc" "$out_file"; then ...
+gate_infra_failure() {
+  gate_infra_failure_line "$@" >/dev/null
 }
 
 # trim_output bounds a command transcript before it is embedded in graph
@@ -427,6 +519,66 @@ trim_output() {
   printf '\n\n[... %d bytes trimmed: output exceeded %d bytes; showing the first %d and last %d ...]\n\n' \
     "$(( bytes - head_bytes - tail_bytes ))" "${max}" "${head_bytes}" "${tail_bytes}"
   printf '%s' "${text:bytes-tail_bytes}"
+}
+
+##########################
+## GIT DIFF UTILITIES   ##
+##########################
+
+# Bare refs are diffed from their merge-base with HEAD (three-dot semantics) so
+# commits that landed on the base after branching never surface as changes.
+# Explicit `..` ranges pass through, and so does a checkpoint commit on top of
+# HEAD that no ref holds, whose merge-base would be HEAD. Prints the base to
+# diff from: an endpoint for `git diff <base>`, not always the start of a
+# `<base>..HEAD` range, since a checkpoint is ahead of HEAD and a base with no
+# merge-base shares no history with it. Returns 1 when there is no merge-base
+# (printing the base as given) and 2, printing nothing, for an option-shaped
+# base that git would read as a flag.
+# Usage: resolve_diff_base <project_dir> <base>
+resolve_diff_base() {
+  local project_dir="$1" base="$2" mb head commit held
+  case "${base}" in
+    -*) echo "error: --base '${base}' starts with '-'; pass a ref, a commit SHA or an a..b range" >&2; return 2 ;;
+    *..*) printf '%s' "${base}"; return ;;
+  esac
+  if mb=$(cd "${project_dir}" && git merge-base "${base}" HEAD 2>/dev/null) && [[ -n "${mb}" ]]; then
+    head=$(cd "${project_dir}" && git rev-parse HEAD 2>/dev/null) || head=""
+    commit=$(cd "${project_dir}" && git rev-parse --verify --quiet "${base}^{commit}" 2>/dev/null) || commit=""
+    if [[ -n "${head}" && -n "${commit}" && "${mb}" == "${head}" && "${commit}" != "${head}" ]]; then
+      # a commit some ref holds is a real base ahead of HEAD, never a checkpoint
+      if held=$(cd "${project_dir}" && git for-each-ref --count=1 --contains "${commit}" 2>/dev/null) && [[ -z "${held}" ]]; then
+        printf '%s' "${base}"
+        return
+      fi
+    fi
+    printf '%s' "${mb}"
+  else
+    printf '%s' "${base}"
+    return 1
+  fi
+}
+
+# Prints the output of git run in <project_dir>. When git fails it prints
+# `error: git <subcommand> failed: <output>` instead and returns 1, so the
+# caller can tell a refused revision from an empty change. Git's stderr only
+# ever appears in that message, so a warning never reads as output.
+# For commands whose nonzero status means failure, not --exit-code or --quiet.
+# Usage: _git <project_dir> <subcommand> [args...]
+_git() {
+  local project_dir="$1" output err_file err rc=0
+  shift
+  if ! err_file=$(mktemp); then
+    printf 'error: git %s failed: could not create a temporary file' "${1:-}"
+    return 1
+  fi
+  output=$(cd "${project_dir}" && git "$@" 2>"${err_file}") || rc=$?
+  err=$(cat "${err_file}")
+  rm -f "${err_file}"
+  if ((rc)); then
+    printf 'error: git %s failed: %s' "${1:-}" "${err:-${output}}"
+    return 1
+  fi
+  printf '%s' "${output}"
 }
 
 ###########################
