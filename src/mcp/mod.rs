@@ -422,13 +422,7 @@ impl McpRegistry {
         let service = match spawn_mcp_server(spec, self.log_path.as_deref(), auth).await {
             Ok(s) => s,
             Err(e) if is_auth_required_error(&e) => {
-                warn!(
-                    "{}",
-                    McpAuthRequired {
-                        server: id,
-                        reason: auth_reason,
-                    }
-                );
+                warn!("{}", McpAuthRequired::new(&id, auth_reason));
                 return Ok(None);
             }
             Err(e) => return Err(e),
@@ -731,11 +725,43 @@ impl McpAuthReason {
 pub(crate) struct McpAuthRequired {
     pub server: String,
     pub reason: McpAuthReason,
+    /// Inside a sandbox the token comes from the host, so every hint points
+    /// at signing in there instead of `.mcp auth`.
+    pub sandbox: bool,
+}
+
+impl McpAuthRequired {
+    pub(crate) fn new(server: &str, reason: McpAuthReason) -> Self {
+        Self {
+            server: server.to_string(),
+            reason,
+            sandbox: env::var_os(SANDBOX_ENV_FLAG).is_some(),
+        }
+    }
 }
 
 impl Display for McpAuthRequired {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let server = &self.server;
+        if self.sandbox {
+            return match self.reason {
+                McpAuthReason::NotAuthenticated => {
+                    f.write_str(&oauth::sandbox_not_signed_in_hint(server))
+                }
+                McpAuthReason::RefreshFailed => write!(
+                    f,
+                    "MCP server '{server}' was not started: the OAuth token could not be \
+                     refreshed. {}",
+                    oauth::host_sign_in_hint(server)
+                ),
+                McpAuthReason::TokenRejected => write!(
+                    f,
+                    "MCP server '{server}' was not started: the server rejected the OAuth \
+                     token. {}",
+                    oauth::host_sign_in_hint(server)
+                ),
+            };
+        }
         match self.reason {
             McpAuthReason::NotAuthenticated => write!(
                 f,
@@ -1803,10 +1829,8 @@ mod tests {
 
     #[test]
     fn mcp_auth_required_context_downcasts_with_reason() {
-        let e = anyhow!("Auth required, when send initialize request").context(McpAuthRequired {
-            server: "github".into(),
-            reason: McpAuthReason::RefreshFailed,
-        });
+        let e = anyhow!("Auth required, when send initialize request")
+            .context(McpAuthRequired::new("github", McpAuthReason::RefreshFailed));
 
         assert!(is_auth_required_error(&e));
         let ctx = e.downcast_ref::<McpAuthRequired>().unwrap();
@@ -1815,18 +1839,42 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn mcp_auth_required_display_is_reason_specific() {
-        let msg = |reason| {
-            McpAuthRequired {
-                server: "github".into(),
-                reason,
-            }
-            .to_string()
-        };
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let msg = |reason| McpAuthRequired::new("github", reason).to_string();
 
         assert!(msg(McpAuthReason::NotAuthenticated).contains("no stored credentials"));
         assert!(msg(McpAuthReason::RefreshFailed).contains("expired and automatic refresh failed"));
         assert!(msg(McpAuthReason::TokenRejected).contains("rejected the stored OAuth token"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn mcp_auth_required_display_inside_a_sandbox_points_at_the_host() {
+        let _sandbox = crate::testing::EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let msg = |reason| McpAuthRequired::new("github", reason).to_string();
+
+        assert_eq!(
+            msg(McpAuthReason::NotAuthenticated),
+            oauth::sandbox_not_signed_in_hint("github")
+        );
+        for (reason, clause) in [
+            (McpAuthReason::RefreshFailed, "could not be refreshed"),
+            (McpAuthReason::TokenRejected, "rejected the OAuth token"),
+        ] {
+            let message = msg(reason);
+            assert!(
+                message.starts_with("MCP server 'github' was not started: "),
+                "{message}"
+            );
+            assert!(message.contains(clause), "{message}");
+            assert!(
+                message.contains(&oauth::host_sign_in_hint("github")),
+                "{message}"
+            );
+            assert!(!message.contains(".mcp auth"), "{message}");
+        }
     }
 
     #[cfg(unix)]

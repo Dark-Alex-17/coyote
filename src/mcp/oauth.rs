@@ -9,6 +9,7 @@ use crate::prompt::{
     require_human,
 };
 use crate::sandbox::SANDBOX_ENV_FLAG;
+use crate::sandbox::mcp_credentials::mcp_oauth_env_var;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use log::{debug, warn};
@@ -146,6 +147,12 @@ impl OAuthProvider for McpOAuthProvider {
 pub(crate) fn host_sign_in_hint(server: &str) -> String {
     format!(
         "Run `coyote --auth-mcp {server}` on your host; running sandboxes pick up the new token automatically."
+    )
+}
+
+pub(crate) fn sandbox_not_signed_in_hint(server: &str) -> String {
+    format!(
+        "No OAuth token for MCP server '{server}' in this sandbox. Sign in on your host with `coyote --auth-mcp {server}`, then re-create this sandbox (`sbx rm <name>` and relaunch)."
     )
 }
 
@@ -354,6 +361,9 @@ async fn load_or_refresh_inner(
     rejected_token: Option<&str>,
     min_validity_secs: i64,
 ) -> McpTokenStatus {
+    if env::var_os(SANDBOX_ENV_FLAG).is_some() {
+        return sandbox_mcp_token(server_name, rejected_token);
+    }
     let key = mcp_token_key(server_name);
     let Some(tokens) = load_oauth_tokens(&key) else {
         return McpTokenStatus::NotAuthenticated;
@@ -401,6 +411,18 @@ async fn load_or_refresh_inner(
             );
             McpTokenStatus::RefreshFailed
         }
+    }
+}
+
+/// In-box tokens arrive through the environment and are refreshed on the
+/// host, so a rejected token cannot be replaced from here.
+fn sandbox_mcp_token(server: &str, rejected: Option<&str>) -> McpTokenStatus {
+    if rejected.is_some() {
+        return McpTokenStatus::RefreshFailed;
+    }
+    match env::var(mcp_oauth_env_var(server)) {
+        Ok(token) if !token.is_empty() => McpTokenStatus::Token(token),
+        _ => McpTokenStatus::NotAuthenticated,
     }
 }
 
@@ -1049,6 +1071,7 @@ mod tests {
     #[test]
     #[serial]
     fn valid_for_returns_a_token_with_enough_time_left_without_refreshing() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_expiring_in("valid-for-ample", 3600);
 
@@ -1071,6 +1094,7 @@ mod tests {
     #[test]
     #[serial]
     fn valid_for_refreshes_a_token_expiring_inside_the_window() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_expiring_in("valid-for-short", 300);
 
@@ -1444,6 +1468,7 @@ mod tests {
     #[test]
     #[serial]
     fn expired_token_with_old_format_registration_reports_refresh_failed() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             let dir = paths::oauth_tokens_dir();
             fs::create_dir_all(&dir).unwrap();
@@ -1471,6 +1496,7 @@ mod tests {
     #[test]
     #[serial]
     fn missing_token_file_reports_not_authenticated() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1485,6 +1511,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_returns_concurrently_refreshed_token() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
             fs::write(
@@ -1506,6 +1533,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_unexpired_rejected_token_attempts_real_refresh() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
             fs::write(
@@ -1527,6 +1555,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_missing_token_file_returns_none() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1544,6 +1573,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_failed_refresh_returns_none() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
             fs::write(
@@ -1565,6 +1595,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_concurrent_callers_complete_without_deadlock() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
             fs::write(
@@ -1592,6 +1623,7 @@ mod tests {
     #[test]
     #[serial]
     fn force_refresh_respects_failure_backoff() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
             fs::write(
@@ -1609,6 +1641,83 @@ mod tests {
 
             assert_eq!(token, None);
         });
+    }
+
+    fn sandbox_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_load_returns_the_env_token_over_the_token_on_disk() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::set(mcp_oauth_env_var("sbx-load"), "sentinel");
+        with_temp_cache(|| {
+            write_token_expiring_in("sbx-load", 3600);
+
+            let status = sandbox_runtime().block_on(load_or_refresh_mcp_token("sbx-load"));
+
+            assert_eq!(status, McpTokenStatus::Token("sentinel".to_string()));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_force_refresh_returns_none_and_leaves_the_token_file_alone() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::set(mcp_oauth_env_var("sbx-force"), "sentinel");
+        with_temp_cache(|| {
+            fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
+            let path = paths::token_file(&mcp_token_key("sbx-force"));
+            let contents = r#"{"access_token":"on-disk","refresh_token":"r","expires_at":0}"#;
+            fs::write(&path, contents).unwrap();
+            let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+            let token =
+                sandbox_runtime().block_on(force_refresh_mcp_token("sbx-force", "sentinel"));
+
+            assert_eq!(token, None);
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+            assert_eq!(fs::read_to_string(&path).unwrap(), contents);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_load_without_the_env_token_reports_not_authenticated() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::unset(mcp_oauth_env_var("sbx-missing"));
+        with_temp_cache(|| {
+            write_token_expiring_in("sbx-missing", 3600);
+
+            let status = sandbox_runtime().block_on(load_or_refresh_mcp_token("sbx-missing"));
+
+            assert_eq!(status, McpTokenStatus::NotAuthenticated);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_load_with_an_empty_env_token_reports_not_authenticated() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::set(mcp_oauth_env_var("sbx-empty"), "");
+        with_temp_cache(|| {
+            let status = sandbox_runtime().block_on(load_or_refresh_mcp_token("sbx-empty"));
+
+            assert_eq!(status, McpTokenStatus::NotAuthenticated);
+        });
+    }
+
+    #[test]
+    fn sandbox_not_signed_in_hint_names_the_host_sign_in_and_the_re_create_step() {
+        let hint = sandbox_not_signed_in_hint("srv-x");
+
+        assert!(hint.contains("in this sandbox"), "{hint}");
+        assert!(hint.contains("`coyote --auth-mcp srv-x`"), "{hint}");
+        assert!(hint.contains("sbx rm"), "{hint}");
     }
 
     #[test]
