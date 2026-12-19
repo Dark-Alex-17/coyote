@@ -366,7 +366,11 @@ mod vault_popup {
             after.contains("1secret"),
             "saving over 'OVR_K9' did not keep a single entry:\n{after}"
         );
-        pty.read_for(std::time::Duration::from_secs(2));
+        let reported = frame(&mut pty, |f| f.contains("updatedinthevault"));
+        assert!(
+            reported.contains("updatedinthevault"),
+            "saving over 'OVR_K9' showed no update banner:\n{reported}"
+        );
         key(&mut pty, b"r");
         let shown = frame(&mut pty, |f| {
             f.contains("secondV4lk9") || f.contains("firstV4lk9")
