@@ -266,6 +266,49 @@ obsolete:
     }
 
     #[test]
+    fn backup_conflict_choice_is_an_error() {
+        let dir = TempChoicesDir::new("choices-conflict-backup");
+        fs::write(
+            dir.store_path(),
+            "version: 1\nconflicts:\n  hooks/x.sh:\n    choice: backup\n    sha256: aa\n",
+        )
+        .unwrap();
+
+        let result = ConflictChoiceStore::load_from(dir.store_path());
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("refusing to treat it as empty"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn version_only_file_loads_as_empty_store() {
+        let dir = TempChoicesDir::new("choices-version-only");
+        fs::write(dir.store_path(), "version: 1\n").unwrap();
+
+        let store = ConflictChoiceStore::load_from(dir.store_path()).unwrap();
+
+        assert!(store.conflicts.is_empty());
+        assert!(store.obsolete.is_empty());
+    }
+
+    #[test]
+    fn newer_version_is_refused_before_the_body_is_parsed() {
+        let dir = TempChoicesDir::new("choices-newer-shape");
+        fs::write(dir.store_path(), "version: 2\nconflicts: 7\n").unwrap();
+
+        let result = ConflictChoiceStore::load_from(dir.store_path());
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("has store version 2, but this coyote build supports up to 1"),
+            "{message}"
+        );
+    }
+
+    #[test]
     #[serial]
     fn default_store_path_follows_the_config_dir() {
         let guard = crate::testing::TestConfigDirGuard::new("choices-env");

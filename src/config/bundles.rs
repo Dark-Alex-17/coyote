@@ -105,16 +105,25 @@ const STORE_VERSION: u32 = 1;
 
 /// The on-disk envelope shared by the versioned YAML stores: `version` is
 /// written first, followed by the store's own top-level keys.
-#[derive(Deserialize, Serialize)]
+///
+/// Serialize-only: loading through `flatten` buffers the body untyped, so
+/// unquoted scalars like `1234567` would fail to load into `String` fields.
+#[derive(Serialize)]
 struct Versioned<T> {
-    #[serde(default)]
     version: u32,
     #[serde(flatten)]
     body: T,
 }
 
+#[derive(Deserialize)]
+struct VersionProbe {
+    #[serde(default)]
+    version: u32,
+}
+
 /// A missing file loads as `T::default()`. A corrupt file is an error, never
 /// an empty store; `consequence` tells the user what deleting it would cost.
+/// The body type must tolerate the top-level `version` key.
 pub(super) fn load_versioned_yaml<T: DeserializeOwned + Default>(
     path: &Path,
     supported: u32,
@@ -126,24 +135,25 @@ pub(super) fn load_versioned_yaml<T: DeserializeOwned + Default>(
 
     let content =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
-    let contents: Versioned<T> = serde_yaml::from_str(&content).with_context(|| {
+    let corrupt = || {
         format!(
             "failed to parse {}; refusing to treat it as empty. \
              Restore or repair the file to continue; {consequence}",
             path.display()
         )
-    })?;
+    };
+    let probe: VersionProbe = serde_yaml::from_str(&content).with_context(corrupt)?;
 
-    if contents.version > supported {
+    if probe.version > supported {
         bail!(
             "{} has store version {}, but this coyote build supports up to \
              {supported}; update coyote or restore a matching store",
             path.display(),
-            contents.version
+            probe.version
         );
     }
 
-    Ok(contents.body)
+    serde_yaml::from_str(&content).with_context(corrupt)
 }
 
 pub(super) fn save_versioned_yaml<T: Serialize>(
@@ -865,6 +875,56 @@ bundles:
             message.contains("has store version 2, but this coyote build supports up to 1"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn newer_store_version_is_refused_before_the_body_is_parsed() {
+        let dir = TempStoreDir::new("bundles-newer-shape");
+        fs::write(dir.store_path(), "version: 2\nbundles: [not, a, map]\n").unwrap();
+
+        let result = BundleStore::load_from(dir.store_path());
+
+        let message = format!("{:#}", result.unwrap_err());
+        assert!(
+            message.contains("has store version 2, but this coyote build supports up to 1"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn unquoted_numeric_scalars_load_as_strings_and_survive_a_resave() {
+        let dir = TempStoreDir::new("bundles-numeric");
+        fs::write(
+            dir.store_path(),
+            "\
+version: 1
+bundles:
+  omc:
+    source: https://github.com/x/omc
+    commit: 1234567
+    version: 1.0
+    installed_at: 2024-01-01T00:00:00Z
+    files:
+    - path: macros/a.yaml
+      category: macros
+      sha256: 123456
+      action: new
+    mcp_servers: []
+",
+        )
+        .unwrap();
+        let assert_values = |store: &BundleStore| {
+            let record = store.get("omc").unwrap();
+            assert_eq!(record.commit, "1234567");
+            assert_eq!(record.version.as_deref(), Some("1.0"));
+            assert_eq!(record.files[0].sha256, "123456");
+        };
+
+        let store = dir.store();
+        assert_values(&store);
+        store.save().unwrap();
+
+        assert_values(&dir.store());
     }
 
     #[test]
