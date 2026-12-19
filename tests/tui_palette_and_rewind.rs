@@ -538,14 +538,21 @@ mod palette_and_rewind {
 
     /// Cold start under `sigil`: every candidate the REPL completer offers
     /// is a palette row when its name is typed, every row the palette paints
-    /// (bare or while a name is typed) is a completer candidate, and the
-    /// bare-sigil band's total (rows shown plus the `+N more` tail) equals
-    /// the completer's count.
+    /// (bare or while a name is typed) is a completer candidate or one of
+    /// the TUI's own palette commands, and the bare-sigil band's total (rows
+    /// shown plus the `+N more` tail) equals the completer's count plus
+    /// those.
     fn assert_palette_matches_completer(prefix_yaml: &str, sigil: char, scenario: &str) {
         let repl_dir = fresh_config_dir(&format!("{scenario}-repl"));
         let _repl_guard = TempDirGuard(repl_dir.clone());
         write_dry_run_config_with(&repl_dir, prefix_yaml);
         let listed = repl_completer_candidates(&repl_dir, sigil);
+        // The TUI-only palette commands, as `UI_PALETTE_COMMANDS` in
+        // src/tui/mod.rs lists them.
+        let tui_only = [Candidate {
+            name: "notifications".to_string(),
+            description: "Open the notifications list".to_string(),
+        }];
 
         let dir = fresh_config_dir(&format!("{scenario}-tui"));
         let _guard = TempDirGuard(dir.clone());
@@ -568,7 +575,7 @@ mod palette_and_rewind {
             .unwrap_or(0);
 
         let mut missing = Vec::new();
-        for c in &listed {
+        for c in listed.iter().chain(&tui_only) {
             let frame = palette_frame_for(&mut pty, sigil, &c.name, &mut toggle);
             painted.extend(palette_rows(&frame, sigil, &c.name));
             if !offers(&frame, sigil, c) {
@@ -581,9 +588,9 @@ mod palette_and_rewind {
         assert!(
             missing.is_empty(),
             "under `{sigil}` the palette does not offer {} of the {} commands the REPL \
-         completer offers cold: {missing:?}",
+         completer offers cold and the TUI adds: {missing:?}",
             missing.len(),
-            listed.len()
+            listed.len() + tui_only.len()
         );
         let completer_names: BTreeSet<&str> = listed.iter().map(|c| c.name.as_str()).collect();
         let strangers: BTreeSet<&str> = painted
@@ -591,16 +598,16 @@ mod palette_and_rewind {
             .map(|row| row.name.as_str())
             .filter(|name| !completer_names.contains(name))
             .collect();
-        assert!(
-            strangers.is_empty(),
-            "under `{sigil}` the palette paints rows the REPL completer does not offer: \
-         {strangers:?}"
+        let tui_only_names: BTreeSet<&str> = tui_only.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            strangers, tui_only_names,
+            "under `{sigil}` the palette paints rows beyond the REPL completer's and the TUI's own"
         );
         assert_eq!(
             shown + more,
-            listed.len(),
+            listed.len() + tui_only.len(),
             "under `{sigil}` the bare palette band paints {shown} rows + {more} more, the REPL \
-         completer offers {} commands: {completer_names:?}\n{bare}",
+         completer offers {} commands and the TUI {tui_only_names:?}: {completer_names:?}\n{bare}",
             listed.len()
         );
     }
@@ -1227,8 +1234,7 @@ mod rewind_macros_and_queue_drain {
             pty.wait_for("no session", PTY_DEADLINE).unwrap();
             pty.resize(60, 100).unwrap();
             pty.read_for(Duration::from_millis(400));
-            pty.send(b".session\r").unwrap();
-            pty.wait_for("temp", PTY_DEADLINE).unwrap();
+            start_temporary_session(&mut pty, ".session");
             pty.read_for(Duration::from_millis(500));
 
             let at = pty.raw().len();
@@ -1749,11 +1755,13 @@ mod hidden_verbs_history_and_barriers {
         assert_formerly_hidden_verbs_are_listed("", '.', "listed-warm-dot");
     }
 
-    /// A formerly hidden verb typed in full still runs: `.rag`, `.vault` and
+    /// A formerly hidden verb typed in full still runs: `.rag` (opened in
+    /// the RAGs pop-up, then Enter on its temporary RAG row) and
     /// `.uninstall` under the TUI end in the command's own error or usage
     /// (`.rag` with no embedding model configured fails before it has
-    /// anything to ask), never a hang or a crash, and the composer takes
-    /// keys afterwards. (`.install`/`.update` reach the network.)
+    /// anything to ask), and `.vault` opens the vault pop-up, which Esc
+    /// closes. None of them hangs or crashes, and the composer takes keys
+    /// afterwards. (`.install`/`.update` reach the network.)
     #[test]
     fn a_formerly_hidden_verb_typed_in_full_still_runs_and_the_ui_survives() {
         let dir = fresh_config_dir("listed-typed");
@@ -1764,13 +1772,21 @@ mod hidden_verbs_history_and_barriers {
         pty.resize(60, 140).unwrap();
         pty.read_for(Duration::from_millis(500));
 
-        for (verb, outcome) in [
-            ("rag", "No available embedding model"),
-            ("vault", "Usage: .vault"),
-            ("uninstall", "Usage: .uninstall"),
+        for (verb, popup_row, outcome) in [
+            (
+                "rag",
+                Some("+ Start a temp"),
+                "No available embedding model",
+            ),
+            ("uninstall", None, "Usage: .uninstall"),
         ] {
             let at = pty.raw().len();
             pty.send(format!(".{verb}\r").as_bytes()).unwrap();
+            if let Some(row) = popup_row {
+                wait_for_painted_after(&mut pty, row, at, &format!("`.{verb}` typed in full"));
+                pty.read_for(HOTKEY_GAP);
+                pty.send(b"\r").unwrap();
+            }
             let started = Instant::now();
             // The outcome is a command cell; wait for the command header to
             // be committed, then for the composer to take keys again.
@@ -1790,6 +1806,13 @@ mod hidden_verbs_history_and_barriers {
                 since(&pty, at)
             );
         }
+
+        let at = pty.raw().len();
+        pty.send(b".vault\r").unwrap();
+        wait_for_painted_after(&mut pty, "/vault · Alt+O v", at, "`.vault` typed in full");
+        pty.read_for(HOTKEY_GAP);
+        pty.send(b"\x1b").unwrap();
+        assert_composer_takes_keys(&mut pty, at, "Esc on the vault pop-up");
         quit_and_check(&mut pty);
     }
 
@@ -2576,9 +2599,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let (rows, cols) = pty.size().unwrap();
 
         // A session left behind: the view starts afresh below its divider.
-        let at = pty.raw().len();
-        pty.send(b"/session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the first session");
+        start_temporary_session(&mut pty, "/session");
         let at = pty.raw().len();
         pty.send(b"before-s4u\r").unwrap();
         wait_for_squeezed_after(&mut pty, "before-reply-s4u", at, "the first reply");
@@ -2586,9 +2607,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         let at = pty.raw().len();
         pty.send(b"/exit session\r").unwrap();
         wait_for_squeezed_after(&mut pty, "left session temp", at, "the leave divider");
-        let at = pty.raw().len();
-        pty.send(b"/session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the second session");
+        start_temporary_session(&mut pty, "/session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-s4u\r").unwrap();
@@ -2691,9 +2710,7 @@ mod mid_turn_barriers_typeahead_and_queue_swap {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         pty.resize(40, 100).unwrap();
         pty.read_for(Duration::from_millis(400));
-        let at = pty.raw().len();
-        pty.send(b".session\r").unwrap();
-        wait_for_squeezed_after(&mut pty, "entered session temp", at, "the session");
+        start_temporary_session(&mut pty, ".session");
 
         let turn_at = pty.raw().len();
         pty.send(b"opener-u6n\r").unwrap();

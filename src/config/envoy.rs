@@ -1400,14 +1400,15 @@ mod tests {
         );
         assert_eq!(
             main.matches("exit_process(").count(),
-            2,
-            "the run() error exit and the shell-execute exit must go through exit_process"
+            3,
+            "the run() error exit, the shell-execute exit and the runs command exit must go \
+             through exit_process"
         );
         assert_eq!(
             main.matches("process::exit(").count(),
-            1,
-            "the only bare process::exit allowed in main is the sandbox exit, which runs \
-             before the envoy can be materialized"
+            2,
+            "the only bare process::exit calls allowed in main are the runs-exec and sandbox \
+             exits, which run before the envoy can be materialized"
         );
     }
 

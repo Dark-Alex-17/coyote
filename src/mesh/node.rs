@@ -6749,15 +6749,23 @@ impl MeshSlot {
         let half = PEER_LINE_MAX_CHARS / 2;
         let asked_words = original.capped_words(half);
         let replied_words = reply.capped_words(half);
+        let line = |asked_words: String, replied_words: String| {
+            NoticeText::default()
+                .peer(who.as_str())
+                .frame(format!(" {asked}: "))
+                .peer(asked_words)
+                .frame("; envoy replied: ")
+                .peer(replied_words)
+        };
         let cut = asked_words.cut || replied_words.cut;
-        let mut text = NoticeText::default()
-            .peer(who)
-            .frame(format!(" {asked}: "))
-            .peer(asked_words.text)
-            .frame("; envoy replied: ")
-            .peer(replied_words.text);
+        let mut text = line(asked_words.text, replied_words.text);
         if cut {
-            text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
+            text = text
+                .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
+                .with_full(line(
+                    original.capped_words(usize::MAX).text,
+                    reply.capped_words(usize::MAX).text,
+                ));
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
@@ -7090,14 +7098,19 @@ impl MeshSlot {
                 "the human declined via `.mesh envoy dismiss`; nothing to do",
             ),
             HumanReply::Answered => {
+                let line = |words: String| {
+                    NoticeText::default()
+                        .frame("you answered ")
+                        .peer(who.as_str())
+                        .frame(format!("{hash}: "))
+                        .peer(words)
+                };
                 let words = reply.capped_words(PEER_LINE_MAX_CHARS);
-                let mut text = NoticeText::default()
-                    .frame("you answered ")
-                    .peer(who.as_str())
-                    .frame(format!("{hash}: "))
-                    .peer(words.text);
+                let mut text = line(words.text);
                 if words.cut {
-                    text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
+                    text = text
+                        .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
+                        .with_full(line(reply.capped_words(usize::MAX).text));
                 }
                 (
                     text,
@@ -9003,6 +9016,39 @@ mod tests {
             EnvelopePayload::Peer(message) => message,
             other => panic!("not a peer envelope: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_long_message_keeps_its_cut_line_and_pointer_everywhere_but_the_full_lines() {
+        let slot = MeshSlot::default();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let mut message = peer_message(PeerKind::Message, "m-1", None);
+        message.content = format!("{}tail-word", "word ".repeat(60));
+
+        slot.deliver_peer(message.clone());
+
+        let notes = slot.take_model_notes();
+        assert_eq!(notes.len(), 1);
+        assert!(!format!("{notes:?}").contains("tail-word"), "{notes:?}");
+        let pushed = idle.notes();
+        let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+        let line = pushed[0].text.plain();
+        assert!(
+            line.starts_with(&format!("cdcdcdcd / {dest8} says: word word"))
+                && line.ends_with("... (full text: .mesh messaging inbox)"),
+            "{line}"
+        );
+        assert!(!line.contains("tail-word"), "{line}");
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!(
+                "[mesh:message] cdcdcdcd / {dest8} says: {}",
+                message.content
+            )]
+        );
     }
 
     #[test]
@@ -11133,6 +11179,18 @@ mod tests {
                 .count(),
             1
         );
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!(
+                "[mesh:message] {} / {} said: {}; envoy replied: {}",
+                &hex_lower(&PEER_IDENTITY)[..8],
+                &hex_lower(&PEER_INSTANCE)[..8],
+                words('q', 30),
+                words('r', 30)
+            )]
+        );
     }
 
     #[test]
@@ -13055,6 +13113,12 @@ mod tests {
             pushed[0].text.plain(),
             format!("you answered {who}: {kept}... (full text: .mesh messaging inbox)")
         );
+        assert_eq!(
+            Notification::new(Source::Message, pushed[0].text.clone())
+                .render()
+                .render_full_lines(CommandPrefix::Dot),
+            [format!("[mesh:message] you answered {who}: {answer}")]
+        );
     }
 
     #[test]
@@ -13968,6 +14032,15 @@ mod tests {
                 tokio::time::Instant::now() < deadline,
                 "timed out waiting for {what}"
             );
+            sleep(POLL).await;
+        }
+    }
+
+    /// `wait_until` with no deadline of its own, for waits that an outer `timeout`
+    /// ends so the caller can report what it saw.
+    #[cfg(unix)]
+    async fn poll_until(mut condition: impl FnMut() -> bool) {
+        while !condition() {
             sleep(POLL).await;
         }
     }
@@ -20213,6 +20286,7 @@ mod tests {
     struct RelayNode {
         runtime: Arc<MeshRuntime>,
         slot: Arc<MeshSlot>,
+        notifier: Arc<RecordingSink>,
         hash: String,
         _tmp: TempDir,
     }
@@ -20246,17 +20320,253 @@ mod tests {
                 .await;
             let runtime = result.unwrap();
             let hash = runtime.destination_hash().await;
-            let (slot, _) = notified_slot();
+            let (slot, notifier) = notified_slot();
             if watched {
                 slot.install(runtime.clone()).unwrap();
             }
             Self {
                 runtime,
                 slot,
+                notifier,
                 hash,
                 _tmp: tmp,
             }
         }
+
+        /// The moment the floor counts from: the last announce that set it.
+        async fn floor_reference(&self) -> Instant {
+            self.runtime
+                .destination
+                .lock()
+                .await
+                .last_announce
+                .expect("the start announce sets the floor")
+        }
+    }
+
+    /// How long the shared-instance client waits, past its reconnect wait, before it
+    /// re-announces every destination over a restored connection. Private to
+    /// `src/transport/links_parts/transport_sections/shared_instance_reconnect.rs` in
+    /// coyote-rns-transport 0.19.1.
+    #[cfg(unix)]
+    const REAPPEARED_ANNOUNCE_GRACE: Duration = Duration::from_secs(2);
+
+    /// How soon after a restarted rnsd listens again two nodes attached to it must reach
+    /// each other: two reconnect waits of each node's shared-instance client (the redial
+    /// refused while rnsd was down, then the one that connects), the client's re-announce
+    /// after it reconnects (one more reconnect wait plus its grace), and one link timeout
+    /// for the background card fetch that trusting the peer starts. rnsd hands each
+    /// re-announce on to its other clients at once, so it adds no wait of its own.
+    /// 2 + 2 + 2 + 2 + 10 = 18 s. Once the card fetch has settled, the resolves and
+    /// status requests run over a fresh link and take well under a second each, so they
+    /// sit inside the budget's slack.
+    #[cfg(unix)]
+    const RNSD_RESTART_REACH: Duration = LOCAL_RECONNECT_WAIT
+        .saturating_mul(3)
+        .saturating_add(REAPPEARED_ANNOUNCE_GRACE)
+        .saturating_add(DEFAULT_LINK_TIMEOUT);
+
+    // Waits that start inside the timed block keep their own asserts only when those
+    // cannot fire before `RNSD_RESTART_REACH` ends the block with its report.
+    #[cfg(unix)]
+    const _: () = assert!(
+        crate::mesh::test_support::PEER_FILING_TIMEOUT.as_millis() > RNSD_RESTART_REACH.as_millis()
+    );
+
+    /// Two nodes that trust each other on one rnsd, which restarts seconds after they
+    /// joined, inside the floor of their start announces. Each node's shared-instance
+    /// client redials the restarted rnsd and re-announces over the new connection, which
+    /// the node's floor does not gate: rnsd hears both destinations, each node hears the
+    /// other's greeting, and a status request each way goes through within seconds. A
+    /// greeting counts whether it lands as a sighting or as presence from a path
+    /// response: the test asserts reachability within seconds, not a sighting.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_rnsd_restart_inside_the_floor_leaves_both_nodes_reachable_within_seconds() {
+        use crate::mesh::test_support::wait_for_peer;
+
+        install_log_collector();
+        let rnsd = TransportRelay::start().await;
+        rnsd.serve_as_shared_instance().await;
+        let port = rnsd.port;
+        let back_line = format!(
+            "[mesh:relay] Back on the local rnsd ({});",
+            local_endpoint(port)
+        );
+        let mut announces = rnsd.announces().await;
+        let a = RelayNode::start_with("node-rnsd-restart-reach-a", port, short_connect()).await;
+        let b = RelayNode::start_with("node-rnsd-restart-reach-b", port, short_connect()).await;
+        TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
+        wait_for_peer(&a.runtime, &b.hash).await;
+        wait_for_peer(&b.runtime, &a.hash).await;
+        for (truster, trusted) in [(&a, &b), (&b, &a)] {
+            truster
+                .runtime
+                .trust()
+                .trust_destination(
+                    truster.slot.as_ref(),
+                    &trusted.hash,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .expect("each node trusts the other");
+        }
+        // Stay connected past the client's stability window, so the stop counts as a drop
+        // of a working connection rather than as a failed connect attempt.
+        sleep(Duration::from_secs(2)).await;
+        let floor_a = a.floor_reference().await;
+        let floor_b = b.floor_reference().await;
+        assert!(
+            floor_a.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS)
+                && floor_b.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS),
+            "rnsd restarts inside the floor the start announces set"
+        );
+
+        rnsd.stop().await;
+        let restarted_at = SystemTime::now();
+        let (rnsd, mut announces) = TransportRelay::start_on_subscribed(port).await;
+        rnsd.serve_as_shared_instance().await;
+        let listening_at = Instant::now();
+        let mut stages: Vec<(&'static str, Duration)> = Vec::new();
+        let reached = timeout(RNSD_RESTART_REACH, async {
+            let mut finished = |stage| stages.push((stage, listening_at.elapsed()));
+            let back = |node: &RelayNode| {
+                node.notifier
+                    .received()
+                    .iter()
+                    .flat_map(|rendered| rendered.lines())
+                    .any(|line| line.starts_with(&back_line))
+            };
+            poll_until(|| back(&a)).await;
+            finished("a back on rnsd");
+            poll_until(|| back(&b)).await;
+            finished("b back on rnsd");
+            let mut unheard = [&a.hash, &b.hash]
+                .map(|hash| AddressHash::new_from_hex_string(hash).unwrap())
+                .to_vec();
+            while !unheard.is_empty() {
+                match announces.recv().await {
+                    Ok(event) => {
+                        let heard = event.destination.lock().await.desc.address_hash;
+                        unheard.retain(|hash| *hash != heard);
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
+                }
+            }
+            finished("rnsd heard both");
+            for (hearer, heard, stages_by_evidence) in [
+                (
+                    &a,
+                    &b,
+                    [
+                        "a heard b's greeting (sighting)",
+                        "a heard b's greeting (presence)",
+                    ],
+                ),
+                (
+                    &b,
+                    &a,
+                    [
+                        "b heard a's greeting (sighting)",
+                        "b heard a's greeting (presence)",
+                    ],
+                ),
+            ] {
+                let mut evidence = None;
+                poll_until(|| {
+                    let peers = hearer.runtime.peers();
+                    evidence = [
+                        peers.get(&heard.hash).map(|peer| peer.last_seen),
+                        peers.presence_at(&heard.hash),
+                    ]
+                    .iter()
+                    .position(|at| at.is_some_and(|at| at >= restarted_at));
+                    evidence.is_some()
+                })
+                .await;
+                finished(
+                    stages_by_evidence
+                        [evidence.expect("poll_until returns once evidence is found")],
+                );
+            }
+            // A request made while the card fetch runs would ride that fetch's pending
+            // link, so each direction waits for its fetch to settle first.
+            for (asker, answerer, pair, settled, resolved, answered) in [
+                (
+                    &a,
+                    &b,
+                    "a->b",
+                    "card fetch settled a->b",
+                    "resolved a->b",
+                    "request_status a->b",
+                ),
+                (
+                    &b,
+                    &a,
+                    "b->a",
+                    "card fetch settled b->a",
+                    "resolved b->a",
+                    "request_status b->a",
+                ),
+            ] {
+                wait_for_peer(&asker.runtime, &answerer.hash).await;
+                finished(settled);
+                let Some(desc) = asker.runtime.resolve_destination(&answerer.hash).await else {
+                    return Err(format!("resolve {pair} failed: no destination known"));
+                };
+                finished(resolved);
+                if let Err(err) = asker.runtime.request_status(Route::unasked(desc)).await {
+                    return Err(format!("request_status {pair} failed: {err:?}"));
+                }
+                finished(answered);
+            }
+            Ok(())
+        })
+        .await;
+        let cause = match reached {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(format!("timed out after {RNSD_RESTART_REACH:?}")),
+        };
+        if let Some(cause) = cause {
+            let last = stages.last().map_or("none", |(stage, _)| *stage);
+            let logs = debug_snapshot();
+            let tail = logs[logs.len().saturating_sub(40)..].join("\n");
+            let mut pairs = Vec::new();
+            for (hearer, heard, pair) in [(&a, &b, "a->b"), (&b, &a, "b->a")] {
+                let peers = hearer.runtime.peers();
+                let last_seen = peers.get(&heard.hash).map(|peer| peer.last_seen);
+                let presence = peers.presence_at(&heard.hash);
+                let hash = AddressHash::new_from_hex_string(&heard.hash).unwrap();
+                let has_path = match hearer.runtime.transport_handle().await {
+                    Some(transport) => Some(transport.has_path(&hash).await),
+                    None => None,
+                };
+                pairs.push(format!(
+                    "{pair}: last_seen {last_seen:?} vs restarted_at {restarted_at:?}, \
+                     presence {presence:?}, has_path {has_path:?}, path marked suspect {}",
+                    hearer.runtime.route_book().is_marked(&heard.hash)
+                ));
+            }
+            panic!(
+                "the nodes did not reach each other after the restarted rnsd listened\n\
+                 cause: {cause}\nlast stage reached: {last}\nstages: {stages:?}\n\
+                 a's interfaces: {:?}\nb's interfaces: {:?}\n\
+                 card fetch running a->b: {}, b->a: {}\n{}\nlast debug lines:\n{tail}",
+                states_of(&a.runtime),
+                states_of(&b.runtime),
+                a.runtime.card_cadence().fetch_running(&b.hash),
+                b.runtime.card_cadence().fetch_running(&a.hash),
+                pairs.join("\n"),
+            );
+        }
+        assert_eq!(a.floor_reference().await, floor_a);
+        assert_eq!(b.floor_reference().await, floor_b);
+
+        assert!(a.slot.stop().await.unwrap());
+        assert!(b.slot.stop().await.unwrap());
+        rnsd.stop().await;
     }
 
     /// The host changes network and no interface reconnects: every path A holds may rest

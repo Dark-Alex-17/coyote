@@ -803,7 +803,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
             return Ok(json!({
                 "status": "user_message",
                 "id": id,
-                "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Job '{id}' is still running in the background: after your reply, call job__collect on it again in the same response."),
+                "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Job '{id}' is still running in the background: after your reply, call job__collect on it again."),
             }));
         }
 
@@ -1089,7 +1089,7 @@ async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": format!("job__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched jobs are still running in the background: after your reply, wait again in the same response."),
+                "message": format!("job__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched jobs are still running in the background: after your reply, wait again."),
             });
         }
 

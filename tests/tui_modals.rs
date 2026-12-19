@@ -678,8 +678,7 @@ mod binary_menus {
         let mut pty = spawn_tui(&dir, &[("NO_COLOR", "1")]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         wait_for_squeezed(&mut pty, "partial before esc n3p", "the first delta");
@@ -2985,10 +2984,10 @@ mod binary_menus {
     /// `--mcp-remove <name>` and `--mcp-add <name>` for a server that is
     /// already configured are confirms; with no terminal they are refused in
     /// the shared shape (`remove MCP server '<name>'` / `overwrite MCP server
-    /// '<name>'`, remedy ` or pass --mcp-force.`), exit non-zero and leave
-    /// mcp.json byte-for-byte as it was. A terminal on stdout with stdin from
-    /// /dev/null asks instead, and Enter takes the `No` default with mcp.json
-    /// untouched.
+    /// '<name>'`, remedy ``" or pass --mcp-force (--force with `coyote mcp`)."``),
+    /// exit non-zero and leave mcp.json byte-for-byte as it was. A terminal on
+    /// stdout with stdin from /dev/null asks instead, and Enter takes the `No`
+    /// default with mcp.json untouched.
     #[test]
     fn tty_less_mcp_remove_and_re_add_of_an_existing_server_are_refused_and_leave_mcp_json_alone() {
         let dir = fresh_config_dir("ttyless-mcp-remove-overwrite");
@@ -3017,7 +3016,10 @@ mod binary_menus {
         let (action, remedy) = refusal_shape(&out)
             .unwrap_or_else(|| panic!("`--mcp-remove` is not refused in the shared shape:\n{out}"));
         assert_eq!(action, "remove MCP server 'probe-srv-r7m'", "{out}");
-        assert_eq!(remedy, " or pass --mcp-force.", "{out}");
+        assert_eq!(
+            remedy, " or pass --mcp-force (--force with `coyote mcp`).",
+            "{out}"
+        );
         assert!(
             !out.contains("Remove MCP server"),
             "the tty-less `--mcp-remove` asked anyway:\n{out}"
@@ -3041,7 +3043,10 @@ mod binary_menus {
             panic!("`--mcp-add` of an existing server is not refused in the shared shape:\n{out}")
         });
         assert_eq!(action, "overwrite MCP server 'probe-srv-r7m'", "{out}");
-        assert_eq!(remedy, " or pass --mcp-force.", "{out}");
+        assert_eq!(
+            remedy, " or pass --mcp-force (--force with `coyote mcp`).",
+            "{out}"
+        );
         assert_eq!(
             fs::read(&mcp_json).unwrap(),
             before,
@@ -4953,9 +4958,10 @@ mod binary_wizards {
         answer_and_expect_session(pty, b"n", name, true);
     }
 
-    /// `.rag` with no name recreates the temporary rag by asking which
-    /// embedding model and documents to use, and removes the previous one
-    /// only once the wizard has answered; under the UI the embedding model is
+    /// `.rag` with no name opens the RAGs pop-up on its temporary RAG row,
+    /// and Enter there recreates the temporary rag by asking which
+    /// embedding model and documents to use, removing the previous one only
+    /// once the wizard has answered; under the UI the embedding model is
     /// asked in the Select modal while the seeded temp rag stays on disk
     /// untouched. Esc cancels it with the old temp rag still in place and
     /// byte-identical, the terminal is never released, and the UI keeps
@@ -4973,8 +4979,17 @@ mod binary_wizards {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        let before = pty.raw().len();
+        let opened_at = pty.raw().len();
         pty.send(b".rag\r").unwrap();
+        wait_for_painted_after(
+            &mut pty,
+            "+ Start a temp",
+            opened_at,
+            "the bare `.rag` did not open the RAGs pop-up",
+        );
+        pty.read_for(HOTKEY_GAP);
+        let before = pty.raw().len();
+        pty.send(b"\r").unwrap();
         let modal = wait_for_the_modal(
             &mut pty,
             before,

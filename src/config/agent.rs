@@ -646,51 +646,54 @@ impl Agent {
         interactive: bool,
         prompter: &dyn Prompter,
     ) -> Result<AgentVariables> {
-        let mut output = IndexMap::new();
-        if agent_variables.is_empty() {
-            return Ok(output);
-        }
-        let mut printed = false;
-        let mut unset_variables = vec![];
-        for agent_variable in agent_variables {
-            let key = agent_variable.name.clone();
-            if let Some(value) = pre_set_variables.and_then(|v| v.get(&key)) {
-                output.insert(key, value.clone());
-                continue;
+        let unset_variables = Self::required_unset(agent_variables, pre_set_variables);
+        let mut asked = HashMap::new();
+        if !no_interaction && !unset_variables.is_empty() {
+            if !may_ask_human(interactive, prompter) {
+                bail!(
+                    "The following agent variables are required:\n{}",
+                    unset_variables
+                        .iter()
+                        .map(|v| format!("  - {}: {}", v.name, v.description))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                )
             }
-            if let Some(value) = agent_variable.default.clone() {
-                output.insert(key, value);
-                continue;
-            }
-            if no_interaction {
-                continue;
-            }
-            if may_ask_human(interactive, prompter) {
-                if !printed {
-                    println!("⚙ Init agent variables...");
-                    printed = true;
-                }
+            println!("⚙ Init agent variables...");
+            for agent_variable in unset_variables {
                 let value = ask_required_variable(
                     prompter,
                     &agent_variable.name,
                     &agent_variable.description,
                 )?;
-                output.insert(key, value);
-            } else {
-                unset_variables.push(agent_variable)
+                asked.insert(agent_variable.name.as_str(), value);
             }
         }
-        if !unset_variables.is_empty() {
-            bail!(
-                "The following agent variables are required:\n{}",
-                unset_variables
-                    .iter()
-                    .map(|v| format!("  - {}: {}", v.name, v.description))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        }
-        Ok(output)
+        Ok(agent_variables
+            .iter()
+            .filter_map(|agent_variable| {
+                let key = agent_variable.name.as_str();
+                let value = pre_set_variables
+                    .and_then(|v| v.get(key))
+                    .or(agent_variable.default.as_ref())
+                    .or(asked.get(key))?;
+                Some((key.to_string(), value.clone()))
+            })
+            .collect())
+    }
+
+    /// The variables `.agent` needs a value for: those `provided` leaves
+    /// out that have no default either.
+    pub(crate) fn required_unset<'a>(
+        vars: &'a [AgentVariable],
+        provided: Option<&AgentVariables>,
+    ) -> Vec<&'a AgentVariable> {
+        vars.iter()
+            .filter(|var| {
+                var.default.is_none()
+                    && !provided.is_some_and(|values| values.contains_key(&var.name))
+            })
+            .collect()
     }
 
     pub fn export(&self) -> Result<String> {
@@ -2076,6 +2079,36 @@ mod tests {
         .unwrap();
 
         assert_eq!(seeded.get("region").map(String::as_str), Some("preset-3k"));
+    }
+
+    /// Only a variable with neither a default nor a provided value is
+    /// unset; a provided empty value counts as given.
+    #[test]
+    fn required_unset_leaves_out_defaulted_and_provided_variables() {
+        let variable = |name: &str, default: Option<&str>| AgentVariable {
+            name: name.to_string(),
+            description: String::new(),
+            default: default.map(str::to_string),
+            value: String::new(),
+        };
+        let variables = vec![
+            variable("region", None),
+            variable("tone", Some("dry")),
+            variable("audience", None),
+            variable("notes", None),
+        ];
+        let provided = IndexMap::from([("notes".to_string(), String::new())]);
+        let names = |unset: Vec<&AgentVariable>| -> Vec<String> {
+            unset.into_iter().map(|v| v.name.clone()).collect()
+        };
+        assert_eq!(
+            names(Agent::required_unset(&variables, Some(&provided))),
+            ["region", "audience"]
+        );
+        assert_eq!(
+            names(Agent::required_unset(&variables, None)),
+            ["region", "audience", "notes"]
+        );
     }
 
     /// A headless run has nobody to ask, so a required variable fails closed

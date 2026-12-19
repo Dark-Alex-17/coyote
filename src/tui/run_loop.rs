@@ -1,22 +1,32 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
-use super::control::{TurnOutcome, spawn_control_request, spawn_exit, spawn_run_now, spawn_turn};
+use super::control::{
+    TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
+    spawn_run_now, spawn_turn,
+};
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
+use super::popups::Popup;
+use super::popups::run::{PopupJob, PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
-use super::sink::{LendJob, TuiPrompter, TuiSink, UiMsg, unattended_answer};
+use super::runs::{RunsFeed, RunsMsg};
+use super::sink::{LendJob, SignInMsg, TuiPrompter, TuiSink, UiMsg, unattended_answer};
 use super::terminal::Screen;
-use super::{App, CONTROL_TASK_WAIT, Command, FooterInfo, events, queued, redirect, render};
+use super::{
+    App, CONTROL_TASK_WAIT, Command, FooterInfo, Overlay, events, queued, redirect, render,
+};
 use crate::client::Model;
-use crate::config::{CommandPrefix, ExitedSession, RequestContext};
+use crate::config::{AppState, CommandPrefix, ExitedSession, RequestContext};
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
+use crate::prompt::Prompter;
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, PreparedPaste, is_command, prepare_clipboard_paste,
 };
+use crate::runs::paths::RunsPaths;
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 use crate::utils::{AbortSignal, ClipboardContent, create_abort_signal};
 use anyhow::{Result, bail};
@@ -79,10 +89,20 @@ impl Drop for BusSubscription {
     }
 }
 
+/// Who sent the line or the action a turn runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TurnOrigin {
+    /// A line from the composer or the queue; `command` when it is a
+    /// command rather than a prompt.
+    Composer { command: bool },
+    /// A pop-up's action, which leaves no cell and reports to the pop-up.
+    Popup(RunId),
+}
+
 pub(super) enum Task {
     Turn {
         handle: JoinHandle<(RequestContext, TurnOutcome)>,
-        command: bool,
+        origin: TurnOrigin,
         /// The context's notification queue, kept while the context is
         /// away: how a line typed mid-turn reaches the model.
         queue: Arc<NotificationQueue>,
@@ -100,6 +120,40 @@ async fn join(task: &mut Option<Task>) -> Done {
         Task::Turn { handle, .. } => Done::Turn(handle.await),
         Task::Exit(handle) => Done::Exit(handle.await),
     }
+}
+
+/// What a detached pop-up action runs on, taken from the context while it
+/// is in hand, so the action can start while a turn has it. It is taken
+/// again only when the context comes back: a config reloaded inside a
+/// running turn reaches an action started during that turn as the
+/// earlier app state.
+struct DetachedDeps {
+    app: Arc<AppState>,
+    prompter: Arc<dyn Prompter>,
+}
+
+impl DetachedDeps {
+    fn of(ctx: &RequestContext) -> Self {
+        Self {
+            app: Arc::clone(&ctx.app),
+            prompter: Arc::clone(&ctx.prompter),
+        }
+    }
+}
+
+/// A pop-up action running without the context, beside any turn.
+struct DetachedRun {
+    id: RunId,
+    handle: JoinHandle<TurnOutcome>,
+}
+
+async fn join_detached(
+    detached: &mut Option<DetachedRun>,
+) -> (RunId, Result<TurnOutcome, tokio::task::JoinError>) {
+    let run = detached
+        .as_mut()
+        .expect("polled only while a detached action runs");
+    (run.id, (&mut run.handle).await)
 }
 
 /// The snapshot back from a command, with what it left to show or its error.
@@ -264,29 +318,70 @@ fn is_setting(line: &str, prefix: CommandPrefix) -> bool {
     )
 }
 
+/// What a turn runs.
+pub(super) enum TurnLine {
+    /// A line as typed, a command when its prefix says so. `images` are
+    /// the paths pasted into it, which the REPL dispatch resolves its
+    /// `[Image #N]` placeholders against.
+    Typed { line: String, images: Vec<String> },
+    /// A pop-up's command line in `.` form, given a command cell without a
+    /// guess from its text. It runs under the dot prefix and its cell shows
+    /// it in the user's, which is the form `end_turn` reads it in.
+    Command(String),
+}
+
 /// Sends `line` off with the context as a turn, keeping a fork of the
-/// context for the commands that run beside it. `images` are the paths
-/// pasted into the line, which the REPL dispatch resolves its
-/// `[Image #N]` placeholders against.
-fn start_turn(
+/// context for the commands that run beside it.
+pub(super) fn start_turn(
     app: &mut App,
     mut ctx: RequestContext,
     immediate: &mut ImmediateCommands,
     abort: &AbortSignal,
     tx: &UnboundedSender<UiMsg>,
-    line: String,
-    images: Vec<String>,
+    line: TurnLine,
 ) -> Task {
     abort.reset();
     app.notices.sync_with(&mut ctx);
-    let command = is_command(&line, ctx.app.config.command_prefix);
-    app.begin_turn_with_images(&line, command, images.len());
+    let (line, images, command, prefix) = match line {
+        TurnLine::Typed { line, images } => {
+            let command = is_command(&line, ctx.app.config.command_prefix);
+            app.begin_turn_with_images(&line, command, images.len());
+            (line, images, command, None)
+        }
+        TurnLine::Command(line) => {
+            app.begin_turn_with_images(&ctx.app.config.command_prefix.spell(&line), true, 0);
+            (line, Vec::new(), true, Some(CommandPrefix::Dot))
+        }
+    };
     ctx.pasted_images = images;
     immediate.turn_started(&ctx);
     let queue = Arc::clone(&ctx.notification_queue);
     Task::Turn {
-        handle: spawn_turn(ctx, abort.clone(), line, tx.clone()),
-        command,
+        handle: spawn_turn(ctx, abort.clone(), line, prefix, tx.clone()),
+        origin: TurnOrigin::Composer { command },
+        queue,
+    }
+}
+
+/// Sends a pop-up's action off with the context the way `start_turn`
+/// sends a line, keeping the fork for the commands typed meanwhile.
+fn start_popup_run(
+    app: &mut App,
+    mut ctx: RequestContext,
+    immediate: &mut ImmediateCommands,
+    abort: &AbortSignal,
+    tx: &UnboundedSender<UiMsg>,
+    run: PopupRun,
+) -> Task {
+    abort.reset();
+    app.notices.sync_with(&mut ctx);
+    app.begin_popup_run();
+    immediate.turn_started(&ctx);
+    let queue = Arc::clone(&ctx.notification_queue);
+    let origin = TurnOrigin::Popup(run.id);
+    Task::Turn {
+        handle: spawn_popup_run(ctx, abort.clone(), run, tx.clone()),
+        origin,
         queue,
     }
 }
@@ -336,13 +431,17 @@ pub(super) async fn finish_turn(
     app: &mut App,
     immediate: &mut ImmediateCommands,
     mut returned: RequestContext,
-    command: bool,
+    origin: TurnOrigin,
     outcome: &TurnOutcome,
     queue: &NotificationQueue,
     quit_requested: bool,
 ) -> AfterTurn {
     immediate.turn_ended();
-    app.end_turn(command, outcome);
+    close_sign_in(app);
+    match origin {
+        TurnOrigin::Composer { command } => app.end_turn(command, outcome),
+        TurnOrigin::Popup(run) => app.end_popup_run(run, outcome),
+    }
     app.sync_from_ctx(&mut returned);
     app.refresh_palette(Some(&returned));
     if !quit_requested {
@@ -364,6 +463,24 @@ pub(super) async fn finish_turn(
     let next = app.queued.remove(0);
     carry_over(&returned.notification_queue, &app.queued);
     AfterTurn::Next(returned, next.text, next.images)
+}
+
+/// Takes down the sign-in pop-up a finished turn leaves open, disarmed
+/// first so closing it cancels nothing. A pop-up run's result reaches its
+/// opener only while that is open, so this goes before the result does.
+pub(super) fn close_sign_in(app: &mut App) {
+    for overlay in app.overlay.iter_mut().chain(app.overlay_stack.iter_mut()) {
+        if let Overlay::SignIn(popup) = overlay
+            && let Popup::SignIn(state) = &mut **popup
+        {
+            state.finish();
+        }
+    }
+    if matches!(app.overlay, Some(Overlay::SignIn(_))) {
+        app.pop_overlay();
+    }
+    app.overlay_stack
+        .retain(|overlay| !matches!(overlay, Overlay::SignIn(_)));
 }
 
 #[cfg(unix)]
@@ -431,6 +548,8 @@ enum Step {
     /// A command that ran beside the turn finished; boxed for the same
     /// reason.
     Ran(Box<RanCommand>),
+    /// A pop-up action that ran without the context finished.
+    Detached(RunId, Result<TurnOutcome, tokio::task::JoinError>),
     Signal,
 }
 
@@ -499,7 +618,7 @@ struct Shell<'a> {
 /// UI would have drawn is dropped, there being no screen for it.
 fn answer_unattended(msg: UiMsg, late: &mut Vec<String>) {
     match msg {
-        UiMsg::Prompt { req, reply } => {
+        UiMsg::Prompt { req, reply } | UiMsg::PopupPrompt { req, reply, .. } => {
             let _ = reply.send(unattended_answer(&req));
         }
         UiMsg::Notice { text, .. } => late.push(text),
@@ -735,10 +854,11 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     let auto_cancel = Arc::new(AtomicBool::new(false));
     let sink = Arc::new(TuiSink::new(tx.clone()));
     ctx.ui = Arc::clone(&sink) as Arc<dyn crate::turn::UiSink>;
-    ctx.prompter = Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)));
+    let abort = create_abort_signal();
+    ctx.prompter =
+        Arc::new(TuiPrompter::new(tx.clone(), Arc::clone(&auto_cancel)).with_abort(abort.clone()));
     let _subscription = BusSubscription::new(sink as Arc<dyn EventSink>);
     let _mesh_notices = super::mesh_log::MeshNoticeLog::install(&ctx.app.mesh, tx.clone());
-    let abort = create_abort_signal();
     let mut app = App::new(
         Arc::new(SystemClock),
         Arc::clone(&ctx.app.config),
@@ -749,6 +869,8 @@ pub async fn run(mut ctx: RequestContext) -> Result<()> {
     // does: the palette's command set in particular, which is otherwise
     // the bare one until the first command hands the context back.
     app.sync_from_ctx(&mut ctx);
+    app.runs
+        .attach(RunsFeed::start(RunsPaths::resolve(), tx.clone()));
     // A session resumed at launch shows its history, as the REPL prints it.
     if let Some(session) = &ctx.session {
         let (compressed, active) = crate::repl::replay::snapshot(session);
@@ -1159,8 +1281,10 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
         auto_cancel,
         mesh,
     } = shell;
+    let mut detached_deps = DetachedDeps::of(&ctx);
     let mut ctx = Some(ctx);
     let mut task: Option<Task> = None;
+    let mut detached: Option<DetachedRun> = None;
     let mut immediate = ImmediateCommands::default();
     let mut quit_requested = false;
     let mut frame_failing = false;
@@ -1180,6 +1304,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             // starts with the setting, as its notice said.
             done = join(&mut task), if task.is_some() && !immediate.setting_pending() => Step::Work(Box::new(done)),
             ran = immediate.join(), if immediate.is_running() => Step::Ran(Box::new(ran)),
+            (id, joined) = join_detached(&mut detached), if detached.is_some() => Step::Detached(id, joined),
             _ = termination.recv() => Step::Signal,
         };
         match step {
@@ -1190,12 +1315,29 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 auto_cancel.store(true, Ordering::SeqCst);
                 app.begin_exit();
                 app.abandon_prompts();
+                app.abandon_popup_question();
                 immediate.clear();
                 purge_turn_queue(&task);
+                if matches!(task, Some(Task::Turn { .. })) {
+                    abort.set_ctrlc();
+                }
+                // A detached action may be writing the vault or a config
+                // file; it gets a short wait of its own to finish, before
+                // the stopping turn gets its wait.
+                let mut waited = Vec::new();
+                if let Some(run) = detached.take() {
+                    let (joined, late) = join_unattended(run.handle, rx, EXIT_CANCEL_WAIT).await;
+                    waited = late;
+                    match joined {
+                        Join::Finished(_) => {}
+                        Join::Panicked(err) => warn!("A pop-up action failed at exit: {err}"),
+                        Join::TimedOut => warn!("A pop-up action was still running at exit"),
+                    }
+                }
                 return match task.take() {
                     Some(Task::Turn { handle, .. }) => {
-                        abort.set_ctrlc();
                         let (joined, late) = join_unattended(handle, rx, EXIT_CANCEL_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, _)) => {
                                 mesh.after_line(&returned, true);
@@ -1209,6 +1351,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     }
                     Some(Task::Exit(handle)) => {
                         let (joined, late) = join_unattended(handle, rx, EXIT_TEARDOWN_WAIT).await;
+                        let late = with_late(waited, late);
                         match joined {
                             Join::Finished((returned, result, captured)) => {
                                 Leave::Finished(result, captured, returned.exited_session)
@@ -1236,8 +1379,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 &mut immediate,
                                 abort,
                                 tx,
-                                line,
-                                images,
+                                TurnLine::Typed { line, images },
                             ));
                         } else {
                             // Submit is not mapped while a task holds the
@@ -1246,6 +1388,23 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             debug_assert!(false, "a submit while the context was away");
                             app.set_composer_text(&line);
                             app.pasted_images = images;
+                        }
+                    }
+                    Some(Command::RunLine(line)) => {
+                        if let Some(ctx) = ctx.take() {
+                            task = Some(start_turn(
+                                app,
+                                ctx,
+                                &mut immediate,
+                                abort,
+                                tx,
+                                TurnLine::Command(line),
+                            ));
+                        } else {
+                            // A pop-up refuses to leave with a command while
+                            // a task runs; the line is kept should it not.
+                            debug_assert!(false, "a pop-up command while the context was away");
+                            app.set_composer_text(&app.config.command_prefix.spell(&line));
                         }
                     }
                     Some(Command::Queue(text, images)) => {
@@ -1314,8 +1473,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             app.schedule_frame();
                         }
                     }
-                    Some(Command::OpenEditor) => {
-                        let text = app.composer_text();
+                    Some(command @ (Command::OpenEditor | Command::EditNewRun(_))) => {
+                        let (text, for_new_run) = match command {
+                            Command::EditNewRun(text) => (text, true),
+                            _ => (app.composer_text(), false),
+                        };
                         let tty = TtyHandles { _private: () };
                         match app.config.editor() {
                             Ok(_) if !editor_can_open(task.is_some(), tty.has_terminal()) => {
@@ -1328,6 +1490,9 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                     })
                                     .await;
                                 match edited {
+                                    Ok(Ok(edited)) if for_new_run => {
+                                        app.handle_msg(UiMsg::Runs(RunsMsg::Edited(edited)))
+                                    }
                                     Ok(Ok(edited)) => app.set_composer_text(&edited),
                                     Ok(Err(err)) => app.handle_msg(UiMsg::Notice {
                                         kind: NoticeKind::ToolWarning,
@@ -1370,6 +1535,30 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             mesh.after_line(ctx, false);
                         }
                     }
+                    Some(Command::RunPopup(PopupRun {
+                        id,
+                        job: PopupJob::Detached(job),
+                    })) => {
+                        if !app.detached_run_refused(id, quit_requested) {
+                            if let Some(ctx) = &ctx {
+                                detached_deps = DetachedDeps::of(ctx);
+                            }
+                            let handle = spawn_detached_run(
+                                Arc::clone(&detached_deps.app),
+                                Arc::clone(&detached_deps.prompter),
+                                id,
+                                job,
+                                tx.clone(),
+                            );
+                            detached = Some(DetachedRun { id, handle });
+                        }
+                    }
+                    Some(Command::RunPopup(run)) => match ctx.take() {
+                        Some(idle) => {
+                            task = Some(start_popup_run(app, idle, &mut immediate, abort, tx, run));
+                        }
+                        None => app.popup_run_not_started(run.id),
+                    },
                     None => {}
                 }
                 // After the dispatch, not before: an editor's result or a
@@ -1377,10 +1566,21 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 // must not keep a token range from the line it had.
                 app.refresh_palette(ctx.as_ref());
             }
+            Step::Msg(Some(UiMsg::SignIn(SignInMsg::Copy(url)))) => {
+                copy_and_report(app, screen, &url, "the sign-in link", 0);
+            }
             Step::Msg(Some(msg)) => app.handle_msg(msg),
             Step::Msg(None) => {}
             Step::Ran(ran) => {
                 app.handle_msg(immediate.finish(*ran));
+            }
+            Step::Detached(id, joined) => {
+                detached = None;
+                let outcome = joined.unwrap_or_else(|err| TurnOutcome {
+                    error: Some(format!("The action did not finish: {err}")),
+                    ..TurnOutcome::default()
+                });
+                app.finish_popup_run(id, &outcome);
             }
             Step::Frame => {
                 // One line per streak of failed frames, not one per frame:
@@ -1398,7 +1598,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             }
             Step::Work(done) => match *done {
                 Done::Turn(joined) => {
-                    let Some(Task::Turn { command, queue, .. }) = task.take() else {
+                    let Some(Task::Turn { origin, queue, .. }) = task.take() else {
                         continue;
                     };
                     stopping = false;
@@ -1417,7 +1617,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 app,
                                 &mut immediate,
                                 returned,
-                                command,
+                                origin,
                                 &outcome,
                                 &queue,
                                 quit_requested,
@@ -1425,6 +1625,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             .await;
                             let (AfterTurn::Idle(line_ctx) | AfterTurn::Next(line_ctx, ..)) =
                                 &after;
+                            detached_deps = DetachedDeps::of(line_ctx);
                             mesh.after_line(line_ctx, quit_requested);
                             if !quit_requested && let Some(note) = mesh.take_session_note(line_ctx)
                             {
@@ -1445,8 +1646,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                         &mut immediate,
                                         abort,
                                         tx,
-                                        line,
-                                        images,
+                                        TurnLine::Typed { line, images },
                                     ));
                                 }
                             }
@@ -1454,6 +1654,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         Err(err) => {
                             let late = app.turn_late_output();
                             app.abandon_prompts();
+                            app.abandon_popup_question();
                             immediate.clear();
                             return Leave::Lost(err, late);
                         }
@@ -1515,12 +1716,17 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                 &mut immediate,
                 abort,
                 tx,
-                line,
-                Vec::new(),
+                TurnLine::Typed {
+                    line,
+                    images: Vec::new(),
+                },
             ));
         }
+        // A detached action may be writing the vault or a config file,
+        // which the exit must not cut short.
         if quit_requested
             && task.is_none()
+            && detached.is_none()
             && let Some(mut ctx) = ctx.take()
         {
             app.begin_exit();

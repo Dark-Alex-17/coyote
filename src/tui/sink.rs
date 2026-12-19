@@ -4,25 +4,32 @@
 //! the asking thread on a std channel until the modal answers.
 
 use super::pager::ChildEntry;
+use super::popups::run::RunId;
+use super::popups::{PopupData, PopupDetail, PopupId};
 use super::run_now::CommandOutput;
+use super::runs::RunsMsg;
 use crate::client::SseEvent;
-use crate::config::AppConfig;
+use crate::client::oauth::{SignInEvent, SignInUi};
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::NoticeSource;
 use crate::config::todo::TodoItem;
+use crate::config::{AppConfig, RequestContext};
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
+use crate::hooks::HookEvent;
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter, Reach};
+use crate::runs::model::RunRecord;
 use crate::turn::UiSink;
 use crate::utils::AbortSignal;
 use anyhow::Result;
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 /// Everything the UI loop reacts to besides terminal input.
 #[derive(Debug)]
@@ -135,6 +142,13 @@ pub(crate) enum UiMsg {
         req: Box<PromptRequest>,
         reply: std::sync::mpsc::Sender<PromptAnswer>,
     },
+    /// A question a pop-up's action `run` asked; the pop-up that ran it
+    /// shows it, or the modal once that pop-up has closed.
+    PopupPrompt {
+        run: RunId,
+        req: Box<PromptRequest>,
+        reply: std::sync::mpsc::Sender<PromptAnswer>,
+    },
     /// Work that needs the terminal in its normal modes (a shell
     /// passthrough, an editor on a file): the loop releases the screen,
     /// runs it, and takes the screen back.
@@ -142,6 +156,8 @@ pub(crate) enum UiMsg {
     /// Text `.copy` puts on the clipboard. Fd 1 is a turn's capture pipe,
     /// so the loop copies it over the screen's descriptor as Alt+C does.
     Copy(String),
+    /// An OAuth sign-in's step for its pop-up, or the link it asks to copy.
+    SignIn(SignInMsg),
     /// What the paste key read off the clipboard, read and saved on a
     /// worker thread; its images are numbered when it lands.
     ClipboardPasted(crate::repl::PreparedPaste),
@@ -160,6 +176,20 @@ pub(crate) enum UiMsg {
         /// Which read this is; only the newest one asked for is shown.
         generation: u64,
         result: Result<Vec<super::pager::ChildEntry>, String>,
+    },
+    /// What loading pop-up `id`'s data gave.
+    PopupLoaded {
+        id: PopupId,
+        /// Which load this is; only the newest one asked for is shown.
+        generation: u64,
+        result: Result<PopupData, String>,
+    },
+    /// What loading the detail of the row with `key` in pop-up `id` gave.
+    PopupDetailLoaded {
+        id: PopupId,
+        key: String,
+        generation: u64,
+        result: Result<PopupDetail, String>,
     },
     /// What cancelling a task from the roster gave: the cancel tool's own
     /// result, or the error that kept it from running.
@@ -184,6 +214,14 @@ pub(crate) enum UiMsg {
         /// prefix is applied when it is handed to the composer.
         next_step: Option<String>,
     },
+    /// What the runs feed or a runs action reports, for the runs screen.
+    Runs(RunsMsg),
+    /// A step a background run took that may file a notice: the runs feed
+    /// sends a queued step only for a run this process submitted.
+    RunNotice {
+        hook: HookEvent,
+        run: Box<RunRecord>,
+    },
 }
 
 /// The job behind [`UiMsg::LendTerminal`]; its result travels back to
@@ -193,6 +231,32 @@ pub(crate) struct LendJob(pub(crate) Box<dyn FnOnce(&super::TtyHandles) + Send>)
 impl fmt::Debug for LendJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("LendJob")
+    }
+}
+
+/// Between an OAuth sign-in and the pop-up that draws it.
+#[derive(Debug)]
+pub(crate) enum SignInMsg {
+    /// A step of the sign-in; an `Opened` step brings the way back to it.
+    Show(SignInEvent, Option<SignInLink>),
+    /// The sign-in link to put on the clipboard, copied over the screen's
+    /// descriptor as `Copy` is.
+    Copy(String),
+}
+
+/// How the sign-in pop-up reaches the flow it draws: where a submitted
+/// paste goes, the abort that cancels the flow, and the loop's inbox.
+pub(crate) struct SignInLink {
+    pub(crate) pastes: UnboundedSender<String>,
+    pub(crate) abort: Option<AbortSignal>,
+    pub(crate) tx: UnboundedSender<UiMsg>,
+}
+
+impl fmt::Debug for SignInLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInLink")
+            .field("cancellable", &self.abort.is_some())
+            .finish_non_exhaustive()
     }
 }
 
@@ -562,11 +626,26 @@ pub(crate) struct TuiPrompter {
     /// Set once the UI is going away without a human to ask: every prompt
     /// gets its [`unattended_answer`] at once.
     auto_cancel: Arc<AtomicBool>,
+    /// What a sign-in's cancel trips: the abort the loop's turns and
+    /// pop-up runs share.
+    abort: Option<AbortSignal>,
+    /// The pastes of the sign-in shown last, until its flow takes them.
+    pastes: Mutex<Option<UnboundedReceiver<String>>>,
 }
 
 impl TuiPrompter {
     pub(crate) fn new(tx: UnboundedSender<UiMsg>, auto_cancel: Arc<AtomicBool>) -> Self {
-        Self { tx, auto_cancel }
+        Self {
+            tx,
+            auto_cancel,
+            abort: None,
+            pastes: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn with_abort(mut self, abort: AbortSignal) -> Self {
+        self.abort = Some(abort);
+        self
     }
 }
 
@@ -595,9 +674,130 @@ impl Prompter for TuiPrompter {
         Ok(reply_rx.recv().unwrap_or(unattended))
     }
 
+    fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+        Some(self)
+    }
+
     #[cfg(test)]
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+impl SignInUi for TuiPrompter {
+    fn show(&self, event: SignInEvent) {
+        let link = matches!(event, SignInEvent::Opened { .. }).then(|| {
+            let (pastes, received) = unbounded_channel();
+            *self.pastes.lock().unwrap_or_else(PoisonError::into_inner) = Some(received);
+            SignInLink {
+                pastes,
+                abort: self.abort.clone(),
+                tx: self.tx.clone(),
+            }
+        });
+        // The loop has gone away only during teardown, when nothing is
+        // left to draw the sign-in.
+        let _ = self.tx.send(UiMsg::SignIn(SignInMsg::Show(event, link)));
+    }
+
+    fn pastes(&self) -> UnboundedReceiver<String> {
+        self.pastes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+            .unwrap_or_else(|| unbounded_channel().1)
+    }
+}
+
+/// Asks a pop-up action's questions in the pop-up that ran it, which
+/// the modal would close. Everything else is the seated prompter's.
+pub(crate) struct PopupPrompter {
+    run: RunId,
+    tx: UnboundedSender<UiMsg>,
+    seated: Arc<dyn Prompter>,
+}
+
+impl PopupPrompter {
+    /// A pop-up prompter for `run` that hands everything but its
+    /// questions to `seated`.
+    pub(crate) fn new(run: RunId, tx: UnboundedSender<UiMsg>, seated: Arc<dyn Prompter>) -> Self {
+        Self { run, tx, seated }
+    }
+
+    /// Seats a pop-up prompter for `run` on `ctx` until the guard drops,
+    /// which puts back the prompter it wrapped.
+    pub(crate) fn seat(
+        ctx: &mut RequestContext,
+        run: RunId,
+        tx: UnboundedSender<UiMsg>,
+    ) -> SeatedPopupPrompter<'_> {
+        let seated = Arc::clone(&ctx.prompter);
+        ctx.prompter = Arc::new(Self::new(run, tx, Arc::clone(&seated)));
+        SeatedPopupPrompter { ctx, seated }
+    }
+}
+
+impl fmt::Debug for PopupPrompter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PopupPrompter")
+            .field("run", &self.run)
+            .field("seated", &self.seated)
+            .finish()
+    }
+}
+
+impl Prompter for PopupPrompter {
+    fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+        let unattended = unattended_answer(&req);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let msg = UiMsg::PopupPrompt {
+            run: self.run,
+            req: Box::new(req),
+            reply: reply_tx,
+        };
+        if self.tx.send(msg).is_err() {
+            return Ok(unattended);
+        }
+        Ok(reply_rx.recv().unwrap_or(unattended))
+    }
+
+    fn reach(&self) -> Reach {
+        self.seated.reach()
+    }
+
+    fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+        self.seated.sign_in_ui()
+    }
+
+    #[cfg(test)]
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The context with a [`PopupPrompter`] seated on it.
+pub(crate) struct SeatedPopupPrompter<'a> {
+    ctx: &'a mut RequestContext,
+    seated: Arc<dyn Prompter>,
+}
+
+impl Deref for SeatedPopupPrompter<'_> {
+    type Target = RequestContext;
+
+    fn deref(&self) -> &RequestContext {
+        self.ctx
+    }
+}
+
+impl DerefMut for SeatedPopupPrompter<'_> {
+    fn deref_mut(&mut self) -> &mut RequestContext {
+        self.ctx
+    }
+}
+
+impl Drop for SeatedPopupPrompter<'_> {
+    fn drop(&mut self) {
+        self.ctx.prompter = Arc::clone(&self.seated);
     }
 }
 
@@ -1056,5 +1256,101 @@ mod tests {
             matches!(rx.try_recv(), Ok(UiMsg::QueuedInputSent(text, images)) if text == "later" && images == ["/tmp/a.png"])
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    fn popup_ctx() -> RequestContext {
+        RequestContext::new(
+            Arc::new(crate::config::AppState::test_default()),
+            crate::config::WorkingMode::Repl,
+        )
+    }
+
+    fn popup_confirm() -> PromptRequest {
+        PromptRequest::new(PromptAction::Confirm, "Remove 'docs'?", Origin::detached())
+    }
+
+    /// While seated, a question goes to the loop as the run's own
+    /// question and gets the answer the pop-up sends back; dropping the
+    /// guard puts the wrapped prompter back.
+    #[test]
+    fn a_seated_popup_prompter_asks_for_its_run_and_restores_the_prompter() {
+        let mut ctx = popup_ctx();
+        let (seated_tx, _seated_rx) = unbounded_channel();
+        let original: Arc<dyn Prompter> = Arc::new(TuiPrompter::new(
+            seated_tx,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        ctx.prompter = Arc::clone(&original);
+        let (tx, mut rx) = unbounded_channel();
+        {
+            let seated = PopupPrompter::seat(&mut ctx, RunId(7), tx);
+            assert!(seated.prompter.as_any().is::<PopupPrompter>());
+            let prompter = Arc::clone(&seated.prompter);
+            let asker = std::thread::spawn(move || prompter.prompt(popup_confirm()));
+            let Some(UiMsg::PopupPrompt { run, req, reply }) = rx.blocking_recv() else {
+                panic!("the question did not reach the loop as the run's own");
+            };
+            assert_eq!(run, RunId(7));
+            assert_eq!(req.question, "Remove 'docs'?");
+            reply.send(PromptAnswer::Confirmed(true)).unwrap();
+            assert_eq!(
+                asker.join().unwrap().unwrap(),
+                PromptAnswer::Confirmed(true)
+            );
+        }
+        assert!(Arc::ptr_eq(&ctx.prompter, &original));
+    }
+
+    /// With the loop gone, a question gets its unattended answer at once.
+    #[test]
+    fn a_popup_prompter_with_no_loop_answers_unattended() {
+        let mut ctx = popup_ctx();
+        let (tx, rx) = unbounded_channel();
+        drop(rx);
+        let seated = PopupPrompter::seat(&mut ctx, RunId(1), tx);
+        assert_eq!(
+            seated.prompter.prompt(popup_confirm()).unwrap(),
+            PromptAnswer::Confirmed(false)
+        );
+    }
+
+    #[derive(Debug)]
+    struct HeadlessSignIn;
+
+    impl SignInUi for HeadlessSignIn {
+        fn show(&self, _event: crate::client::oauth::SignInEvent) {}
+
+        fn pastes(&self) -> UnboundedReceiver<String> {
+            unbounded_channel().1
+        }
+    }
+
+    impl Prompter for HeadlessSignIn {
+        fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+            Ok(unattended_answer(&req))
+        }
+
+        fn reach(&self) -> Reach {
+            Reach::Headless
+        }
+
+        fn sign_in_ui(&self) -> Option<&dyn SignInUi> {
+            Some(self)
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    /// Reach and the sign-in front end are the wrapped prompter's.
+    #[test]
+    fn a_popup_prompter_passes_reach_and_sign_in_through() {
+        let mut ctx = popup_ctx();
+        ctx.prompter = Arc::new(HeadlessSignIn);
+        let (tx, _rx) = unbounded_channel();
+        let seated = PopupPrompter::seat(&mut ctx, RunId(2), tx);
+        assert_eq!(seated.prompter.reach(), Reach::Headless);
+        assert!(seated.prompter.sign_in_ui().is_some());
     }
 }

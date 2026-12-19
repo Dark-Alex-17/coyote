@@ -434,6 +434,15 @@ impl TransportRelay {
         Self::start_on_with_retries(port, 4).await
     }
 
+    /// `start_on` with a subscription to the relay's announces taken before it
+    /// listens: a node whose client is redialing the port announces as soon as the
+    /// bind answers, which can be before `start_on` has returned.
+    pub(crate) async fn start_on_subscribed(
+        port: u16,
+    ) -> (Self, broadcast::Receiver<AnnounceEvent>) {
+        Self::start_on_with_retries_subscribed(port, 4).await
+    }
+
     /// How many times the first bind is retried while the port reads as in use.
     const BIND_RETRIES: usize = 10;
     /// The pause between two of those attempts.
@@ -511,6 +520,20 @@ impl TransportRelay {
         self.transport.recv_announces().await
     }
 
+    /// Serves the relay's clients as rnsd serves its shared-instance clients: every
+    /// announce it accepts, a path response included, goes on at once to each other
+    /// client as a plain copy, as Python Reticulum's fan-out to local clients does.
+    pub(crate) async fn serve_as_shared_instance(&self) {
+        assert!(
+            self.transport
+                .iface_manager()
+                .lock()
+                .await
+                .set_shared_instance(self.iface, true),
+            "the relay's listener is registered"
+        );
+    }
+
     /// Dials the server listening on loopback `port` from the relay, so a node joined
     /// to the relay reaches whatever listens there through it.
     pub(crate) async fn dial(&self, port: u16) {
@@ -581,7 +604,7 @@ impl TransportRelay {
 
 /// How long two nodes on a `TransportRelay` get to file each other.
 #[cfg(unix)]
-const PEER_FILING_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PEER_FILING_TIMEOUT: Duration = Duration::from_secs(30);
 /// How often the asker re-requests the answerer's path while waiting to file it.
 #[cfg(unix)]
 const PATH_REQUEST_INTERVAL: Duration = Duration::from_secs(5);

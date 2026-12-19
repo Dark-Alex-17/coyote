@@ -418,6 +418,13 @@ impl PeerTable {
             .map(|clock| clock.latest_emitted)
     }
 
+    /// The latest presence held for `destination_hash`, from a path response or a live
+    /// link, if any.
+    #[cfg(all(test, unix))]
+    pub(crate) fn presence_at(&self, destination_hash: &str) -> Option<SystemTime> {
+        self.presence.lock().get(destination_hash).copied()
+    }
+
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
     /// rows as "served the previous run". A node started for a fork claims the fork's id;
     /// what it already held as the previous run stays. Other nodes' marks are left alone.

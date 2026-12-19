@@ -2435,7 +2435,7 @@ def run(out: str) -> str:
         );
         assert!(
             squeezed(&welcome).contains(&squeezed(
-                "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo"
+                "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage"
             )),
             "the status row does not name the help key and the panel chords:\n{welcome}"
         );
@@ -2465,8 +2465,9 @@ def run(out: str) -> str:
         );
         let typed = repainted_frame_showing(&mut pty, "why? h7k", "the draft is not on screen");
         assert!(
-            squeezed(&typed).contains(&squeezed("Alt+T = tasks  Alt+S = threads  Ctrl+X = todo"))
-                && !squeezed(&typed).contains(&squeezed("? = keys")),
+            squeezed(&typed).contains(&squeezed(
+                "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage"
+            )) && !squeezed(&typed).contains(&squeezed("? = keys")),
             "the status row still offers ? over a draft:\n{typed}"
         );
         pty.send(b"\x03").unwrap();
@@ -4306,8 +4307,7 @@ mod binary {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
         // The partial-text path needs a session; without one the streaming
         // call fails the turn with "Aborted." (the REPL does the same).
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         wait_for_squeezed(&mut pty, "partial text before esc e5p", "the first delta");

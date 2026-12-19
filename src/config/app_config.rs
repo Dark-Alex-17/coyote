@@ -3,7 +3,7 @@ use crate::hooks::HooksMap;
 use crate::render::{MarkdownRender, RenderOptions};
 use crate::utils::{IS_STDOUT_TERMINAL, NO_COLOR, decode_bin, drain_stale_tty_input, get_env_name};
 
-use super::{CommandPrefix, MeshConfig, RoundChains, UiMode, paths};
+use super::{CommandPrefix, MeshConfig, RoundChains, RunsConfig, UiMode, paths};
 use anyhow::{Context, Result, anyhow, bail};
 use gman::providers::SupportedProvider;
 use indexmap::IndexMap;
@@ -61,6 +61,9 @@ pub struct AppConfig {
 
     #[serde(default)]
     pub mesh: MeshConfig,
+
+    #[serde(default)]
+    pub runs: RunsConfig,
 
     pub auto_continue: bool,
     pub max_auto_continues: usize,
@@ -120,6 +123,7 @@ pub struct AppConfig {
     pub theme: Option<String>,
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
+    pub tui_command_hints: bool,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -186,6 +190,8 @@ impl Default for AppConfig {
 
             mesh: Default::default(),
 
+            runs: Default::default(),
+
             auto_continue: false,
             max_auto_continues: 10,
             inject_todo_instructions: true,
@@ -243,6 +249,7 @@ impl Default for AppConfig {
             theme: None,
             tui_chart_height: 12,
             tui_chart_hint: false,
+            tui_command_hints: true,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -312,6 +319,8 @@ impl AppConfig {
 
             mesh: config.mesh,
 
+            runs: config.runs,
+
             auto_continue: config.auto_continue,
             max_auto_continues: config.max_auto_continues,
             inject_todo_instructions: config.inject_todo_instructions,
@@ -367,6 +376,7 @@ impl AppConfig {
             theme: config.theme,
             tui_chart_height: config.tui_chart_height,
             tui_chart_hint: config.tui_chart_hint,
+            tui_command_hints: config.tui_command_hints,
             tui_composer_markdown: config.tui_composer_markdown,
             auto_expand_thinking: config.auto_expand_thinking,
             left_prompt: config.left_prompt,
@@ -786,6 +796,9 @@ impl AppConfig {
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_chart_hint")) {
             self.tui_chart_hint = v;
         }
+        if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_command_hints")) {
+            self.tui_command_hints = v;
+        }
         if let Some(Some(v)) = super::read_env_bool(&get_env_name("tui_composer_markdown")) {
             self.tui_composer_markdown = v;
         }
@@ -870,7 +883,7 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Config, UiKind};
+    use crate::config::{Config, RunNotifications, UiKind};
 
     fn cached_editor() -> Option<String> {
         super::super::EDITOR.get().cloned().flatten()
@@ -1298,6 +1311,23 @@ mod tests {
     }
 
     #[test]
+    fn from_config_copies_runs() {
+        let cfg = Config {
+            model_id: "test-model".to_string(),
+            runs: RunsConfig {
+                notifications: RunNotifications::Failures,
+                ..RunsConfig::default()
+            },
+            clients: vec![ClientConfig::default()],
+            ..Config::default()
+        };
+
+        let app = AppConfig::from_config(cfg).unwrap();
+
+        assert_eq!(app.runs.notifications, RunNotifications::Failures);
+    }
+
+    #[test]
     #[serial_test::serial]
     fn load_envs_overrides_command_prefix() {
         let env_name = get_env_name("command_prefix");
@@ -1490,6 +1520,29 @@ mod tests {
         app.tui_chart_hint = true;
         app.load_envs();
         assert!(app.tui_chart_hint);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_envs_overrides_tui_command_hints() {
+        let env_name = get_env_name("tui_command_hints");
+        assert_eq!(env_name, "COYOTE_TUI_COMMAND_HINTS");
+        let mut app = AppConfig::default();
+
+        let off = crate::testing::EnvVarGuard::set(&env_name, "false");
+        app.load_envs();
+        assert!(!app.tui_command_hints);
+        drop(off);
+
+        let on = crate::testing::EnvVarGuard::set(&env_name, "true");
+        app.load_envs();
+        assert!(app.tui_command_hints);
+        drop(on);
+
+        let _unset = crate::testing::EnvVarGuard::unset(&env_name);
+        app.tui_command_hints = false;
+        app.load_envs();
+        assert!(!app.tui_command_hints);
     }
 
     #[test]

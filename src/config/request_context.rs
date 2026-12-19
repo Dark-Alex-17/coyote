@@ -54,8 +54,8 @@ use crate::function::{
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType,
-    is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
+    McpMissingSecrets, McpServersConfig, is_auth_required_error, is_mcp_meta_function,
+    mcp_meta_function_names,
 };
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
@@ -104,7 +104,7 @@ use crate::hooks::{self, HookEvent};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use colored::Colorize;
 use gman::providers::SupportedProvider;
-use hooks::{McpServerHooks, RagSyncHooks};
+use hooks::{McpServerHooks, RagSyncHooks, SessionDeletedHooks};
 use indexmap::IndexMap;
 use indoc::formatdoc;
 use log::warn;
@@ -121,6 +121,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 use std::{env, fs, slice};
 use uuid::Uuid;
+
+mod overview_agents;
+mod overview_mcp;
+mod overview_models;
+mod overview_rags;
+mod overview_roles;
+mod overview_sessions;
+mod overview_skills;
+mod overview_tools;
+
+#[cfg(test)]
+pub(crate) use overview_mcp::McpToolDetail;
+pub(crate) use overview_mcp::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
+pub(crate) use overview_tools::{ToolRow, ToolSource};
 
 /// How often `cancel_background_tasks_and_wait` re-checks the supervisor
 /// for agents still running after the cancel.
@@ -1273,7 +1287,7 @@ fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<
 /// Where a `.mesh envoy answer <TAB>` row cuts the question it describes.
 const ANSWER_COMPLETION_QUESTION_CHARS: usize = 60;
 
-const SET_COMPLETION_KEYS: [&str; 29] = [
+const SET_COMPLETION_KEYS: [&str; 30] = [
     "auto_continue",
     "command_prefix",
     "continuation_prompt",
@@ -1303,6 +1317,7 @@ const SET_COMPLETION_KEYS: [&str; 29] = [
     "save",
     "highlight",
     "raw_markdown",
+    "tui_command_hints",
 ];
 
 fn toggled_enabled_macros(
@@ -2463,8 +2478,7 @@ impl RequestContext {
                 )
             );
         }
-        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
-        match self.select_functions(&role) {
+        match self.next_request_tools()? {
             None => Ok("No tools enabled for the next request.\n".to_string()),
             Some(functions) => {
                 let mut names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
@@ -2485,72 +2499,39 @@ impl RequestContext {
         }
     }
 
-    pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
-        if let Some(secrets) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.blocked.get(name))
-        {
-            bail!("{}", self.mcp_missing_secrets_message(name, secrets));
-        }
-        let Some(spec) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.mcp_servers.get(name))
-        else {
-            bail!(
-                "MCP server '{name}' is not configured. Run `{}` to see what's available",
-                self.render_hints(".list mcp-servers")
-            );
-        };
-        let Some(handle) = self.tool_scope.mcp_runtime.servers.get(name).cloned() else {
-            bail!(
-                "MCP server '{name}' is not running. Enable it with `{} {name}`.",
-                self.render_hints(".mcp enable")
-            );
-        };
+    /// The tools the next request declares, as `.info tools` lists them.
+    fn next_request_tools(&self) -> Result<Option<Vec<FunctionDeclaration>>> {
+        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
+        Ok(self.select_functions(&role))
+    }
 
-        let transport = match spec.transport_type {
-            McpTransportType::Stdio => "stdio",
-            McpTransportType::Http => "http",
-            McpTransportType::Sse => "sse",
-        };
-        let info = handle.peer_info();
-        let features =
-            McpServerFeatures::from_capabilities(name, info.as_ref().map(|i| &i.capabilities));
+    pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
+        let detail = self.mcp_server_detail(name).await?;
         let mut capabilities: Vec<String> = vec![];
-        if features.tools {
+        if detail.serves_tools {
             capabilities.push("tools".to_string());
         }
-        if features.resources {
-            let resources = handle.list_all_resources().await;
-            let templates = handle.list_all_resource_templates().await;
-            let any_failed = resources.is_err() || templates.is_err();
-            let count = resources.map(|r| r.len()).unwrap_or_default()
-                + templates.map(|t| t.len()).unwrap_or_default();
+        if detail.resources != McpListing::NotDeclared {
+            let count = detail.resources.count() + detail.resource_templates.count();
+            let any_failed =
+                [detail.resources, detail.resource_templates].contains(&McpListing::Failed);
             if count > 0 {
                 capabilities.push(format!("resources ({count})"));
             } else if any_failed {
                 capabilities.push("resources (declared, list failed)".to_string());
             }
         }
-        if features.prompts {
-            match handle.list_all_prompts().await {
-                Ok(prompts) if prompts.is_empty() => {}
-                Ok(prompts) => capabilities.push(format!("prompts ({})", prompts.len())),
-                Err(_) => {
-                    capabilities.push("prompts (declared, list failed)".to_string());
-                }
-            }
+        match detail.prompts {
+            McpListing::NotDeclared | McpListing::Listed(0) => {}
+            McpListing::Listed(count) => capabilities.push(format!("prompts ({count})")),
+            McpListing::Failed => capabilities.push("prompts (declared, list failed)".to_string()),
         }
 
         const INFO_LABEL_WIDTH: usize = 15;
         let mut out = String::new();
         out.push_str(&format!(
-            "{:<INFO_LABEL_WIDTH$}{name} ({transport}, connected)\n",
-            "server"
+            "{:<INFO_LABEL_WIDTH$}{name} ({}, connected)\n",
+            "server", detail.transport
         ));
         out.push_str(&format!(
             "{:<INFO_LABEL_WIDTH$}{}\n",
@@ -2558,14 +2539,11 @@ impl RequestContext {
             capabilities.join(", ")
         ));
 
-        let filter = self.tool_scope.mcp_runtime.tool_filters.get(name);
-        let layers: Vec<(String, String)> = filter
-            .map(|f| {
-                f.layers()
-                    .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let layers: Vec<(String, String)> = detail
+            .filter_layers
+            .iter()
+            .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
+            .collect();
         if layers.is_empty() {
             out.push_str(&format!(
                 "{:<INFO_LABEL_WIDTH$}(none, all tools allowed)\n",
@@ -2588,58 +2566,48 @@ impl RequestContext {
             }
         }
 
-        let tools = handle
-            .list_all_tools()
-            .await
-            .with_context(|| format!("Failed to list tools on MCP server '{name}'"))?;
-        let mut names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        names.sort_unstable();
-        let allowed = names
+        let allowed = detail
+            .tools
             .iter()
-            .filter(|tool| filter.is_none_or(|f| f.allows(tool)))
+            .filter(|tool| matches!(tool.access, McpToolAccess::Allowed(_)))
             .count();
         out.push_str(&format!(
             "\ntools ({allowed} allowed / {} total)\n",
-            names.len()
+            detail.tools.len()
         ));
-        let name_width = names
+        let name_width = detail
+            .tools
             .iter()
-            .map(|tool| tool.chars().count())
+            .map(|tool| tool.name.chars().count())
             .max()
             .unwrap_or_default();
         let allowed_marker = "✓".green().bold().to_string();
         let hidden_marker = "✗".red().bold().to_string();
-        for tool in &names {
-            let explained = filter.map(|f| f.allows_explain(tool));
-            match explained {
-                None => out.push_str(&format!("  {allowed_marker} {tool}\n")),
-                Some(Ok(matches)) => {
+        for tool in &detail.tools {
+            let name = &tool.name;
+            match &tool.access {
+                McpToolAccess::Allowed(matches) if matches.is_empty() => {
+                    out.push_str(&format!("  {allowed_marker} {name}\n"));
+                }
+                McpToolAccess::Allowed(matches) => {
                     let chain: Vec<String> = matches
                         .iter()
-                        .map(|(source, pattern)| format!("{pattern} ({})", source.short_label()))
+                        .map(|(pattern, layer)| format!("{pattern} ({layer})"))
                         .collect();
-                    if chain.is_empty() {
-                        out.push_str(&format!("  {allowed_marker} {tool}\n"));
-                    } else {
-                        out.push_str(&format!(
-                            "  {allowed_marker} {tool:<name_width$}  {}\n",
-                            chain.join(" ∧ ")
-                        ));
-                    }
+                    out.push_str(&format!(
+                        "  {allowed_marker} {name:<name_width$}  {}\n",
+                        chain.join(" ∧ ")
+                    ));
                 }
-                Some(Err(source)) => out.push_str(&format!(
-                    "  {hidden_marker} {tool:<name_width$}  hidden by {} layer\n",
-                    source.short_label()
+                McpToolAccess::Hidden(layer) => out.push_str(&format!(
+                    "  {hidden_marker} {name:<name_width$}  hidden by {layer} layer\n"
                 )),
             }
         }
-        if let Some(f) = filter {
-            for (source, pattern) in f.dead_context_patterns(&names) {
-                out.push_str(&format!(
-                    "⚠ {} pattern '{pattern}' matches no allowed tools\n",
-                    source.short_label()
-                ));
-            }
+        for (layer, pattern) in &detail.dead_patterns {
+            out.push_str(&format!(
+                "⚠ {layer} pattern '{pattern}' matches no allowed tools\n"
+            ));
         }
 
         Ok(out)
@@ -4071,7 +4039,41 @@ impl RequestContext {
         }
     }
 
+    /// The enabled-tools list of the layer `.tool` writes to.
+    fn layer_enabled_tools(&self) -> Option<Vec<String>> {
+        if let Some(session) = &self.session {
+            session.enabled_tools()
+        } else if let Some(agent) = &self.agent {
+            agent.enabled_tools()
+        } else if let Some(role) = &self.role {
+            role.enabled_tools()
+        } else {
+            self.app.config.enabled_tools.clone()
+        }
+    }
+
+    /// Why `.tool disable` refuses `name`: `list` turns it on only through
+    /// an alias in `mapping_tools`.
+    fn tool_alias_refusal(&self, list: &[String], name: &str) -> Option<String> {
+        let named = list
+            .iter()
+            .any(|s| matches!(s.trim(), "all") || s.trim() == name);
+        (!named && self.tool_list_covers(list, name)).then(|| {
+            format!(
+                "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
+                 Disable the alias instead, or set the list explicitly with `{}`.",
+                self.render_hints(".set enabled_tools")
+            )
+        })
+    }
+
     pub fn toggle_tool(&mut self, action: &str, name: &str) -> Result<()> {
+        println!("{}", self.toggle_tool_message(action, name)?);
+        Ok(())
+    }
+
+    /// Runs `.tool <action> <name>` and gives back what it reports.
+    pub(crate) fn toggle_tool_message(&mut self, action: &str, name: &str) -> Result<String> {
         let name = name.trim();
         let enable = match action {
             "enable" => true,
@@ -4107,26 +4109,17 @@ impl RequestContext {
             );
         }
 
-        let current: Option<Vec<String>> = if let Some(session) = &self.session {
-            session.enabled_tools()
-        } else if let Some(agent) = &self.agent {
-            agent.enabled_tools()
-        } else if let Some(role) = &self.role {
-            role.enabled_tools()
-        } else {
-            self.app.config.enabled_tools.clone()
-        };
+        let current = self.layer_enabled_tools();
         let layer = self.write_layer_label();
 
+        let mut note = None;
         let new_list: Vec<String> = if enable {
             match current {
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
-                    println!("Tool '{name}' is already enabled ('all' is set).");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled ('all' is set)."));
                 }
                 Some(list) if self.tool_list_covers(&list, name) => {
-                    println!("Tool '{name}' is already enabled.");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled."));
                 }
                 Some(mut list) => {
                     list.push(name.to_string());
@@ -4134,10 +4127,9 @@ impl RequestContext {
                 }
                 None => {
                     if self.agent.is_some() {
-                        println!(
+                        return Ok(format!(
                             "Tool '{name}' is already enabled (no filter is set; the agent's full tool pool is active)."
-                        );
-                        return Ok(());
+                        ));
                     }
                     vec![name.to_string()]
                 }
@@ -4148,28 +4140,30 @@ impl RequestContext {
                     if self.agent.is_some() {
                         let mut materialized = pool;
                         materialized.retain(|v| v != name);
-                        println!(
+                        note = Some(format!(
                             "Note: no filter was set; materialized the agent's pool into {} concrete tools.",
                             materialized.len()
-                        );
+                        ));
 
                         materialized
                     } else {
-                        println!("No tools are enabled in this context; nothing to disable.");
-                        return Ok(());
+                        return Ok(
+                            "No tools are enabled in this context; nothing to disable.".to_string()
+                        );
                     }
                 }
                 Some(list) if list.is_empty() => {
-                    println!("No tools are enabled in this context; nothing to disable.");
-                    return Ok(());
+                    return Ok(
+                        "No tools are enabled in this context; nothing to disable.".to_string()
+                    );
                 }
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
                     let mut materialized = pool;
                     materialized.retain(|v| v != name);
-                    println!(
+                    note = Some(format!(
                         "Note: expanded 'all' into {} concrete tools.",
                         materialized.len()
-                    );
+                    ));
 
                     materialized
                 }
@@ -4177,15 +4171,10 @@ impl RequestContext {
                     if list.iter().any(|s| s.trim() == name) {
                         list.retain(|s| s.trim() != name);
                         list
-                    } else if self.tool_list_covers(&list, name) {
-                        bail!(
-                            "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
-                             Disable the alias instead, or set the list explicitly with `{}`.",
-                            self.render_hints(".set enabled_tools")
-                        );
+                    } else if let Some(refusal) = self.tool_alias_refusal(&list, name) {
+                        bail!("{refusal}");
                     } else {
-                        println!("Tool '{name}' is not enabled; nothing to do.");
-                        return Ok(());
+                        return Ok(format!("Tool '{name}' is not enabled; nothing to do."));
                     }
                 }
             }
@@ -4198,9 +4187,11 @@ impl RequestContext {
         }
 
         let verb = if enable { "Enabled" } else { "Disabled" };
-        println!("✓ {verb} tool '{name}' ({layer}).");
-
-        Ok(())
+        let done = format!("✓ {verb} tool '{name}' ({layer})."); // debris-exempt: the command's own output glyph
+        Ok(match note {
+            Some(note) => format!("{note}\n{done}"),
+            None => done,
+        })
     }
 
     pub async fn toggle_mcp_server(
@@ -4209,7 +4200,7 @@ impl RequestContext {
         name: &str,
         abort_signal: AbortSignal,
     ) -> Result<()> {
-        let name = name.trim();
+        let name = crate::repl::unquote_word(name.trim());
         let enable = match action {
             "enable" => true,
             "disable" => false,
@@ -4937,6 +4928,7 @@ impl RequestContext {
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
+            ("tui_command_hints", app.tui_command_hints.to_string()),
             (
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
@@ -6620,37 +6612,8 @@ impl RequestContext {
         if kind == "session" {
             return self.delete_sessions();
         }
-        let (dir, file_ext) = match kind {
-            "role" => (paths::roles_dir(), Some(".md")),
-            "rag" => (paths::rags_dir(), Some(".yaml")),
-            "macro" => (paths::macros_dir(), Some(".yaml")),
-            "skill" => (paths::skills_dir(), None),
-            "agent-data" => (paths::agents_data_dir(), None),
-            _ => bail!("Unknown kind '{kind}'"),
-        };
-        let names = match read_dir(&dir) {
-            Ok(rd) => {
-                let mut names = vec![];
-                for entry in rd.flatten() {
-                    let name = entry.file_name();
-                    match file_ext {
-                        Some(file_ext) => {
-                            if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
-                                names.push(name.to_string());
-                            }
-                        }
-                        None => {
-                            if entry.path().is_dir() {
-                                names.push(name.to_string_lossy().to_string());
-                            }
-                        }
-                    }
-                }
-                names.sort_unstable();
-                names
-            }
-            Err(_) => vec![],
-        };
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        let names = Self::deletable_names(&dir, file_ext);
         let names = if kind == "agent-data" {
             let candidates = self.agent_data_delete_candidates(&dir, names);
             if candidates.offered.is_empty()
@@ -6690,31 +6653,85 @@ impl RequestContext {
             self.delete_agent_data_selection(&dir, &select_names)?;
         } else {
             for name in select_names {
-                match file_ext {
-                    Some(ext) => {
-                        let path = dir.join(format!("{name}{ext}"));
-                        // Sidecars FIRST. If this fails, the .yaml is still on disk, the
-                        // RAG is still listed, and the user can retry. Unlinking the .yaml
-                        // first would make the deletion unretryable while leaving an
-                        // orphaned kit that whitelists a host once a sandbox picks it up.
-                        if kind == "rag" {
-                            paths::remove_rag_sidecars(&dir, &name)?;
-                        }
-                        remove_file(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                    None => {
-                        let path = dir.join(name);
-                        remove_dir_all(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                }
+                Self::delete_one(kind, &name)?;
             }
         }
         println!("✓ Successfully deleted {kind}.");
         Ok(())
+    }
+
+    /// Removes the one `kind` named `name` that `.delete <kind>` would
+    /// offer. Agent data is refused, because what of it is in use depends
+    /// on the context. Takes no context, so a pop-up job can run it while a
+    /// turn holds the context.
+    pub(crate) fn delete_one(kind: &str, name: &str) -> Result<()> {
+        if kind == "agent-data" {
+            bail!("Unknown kind '{kind}'");
+        }
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        if !Self::deletable_names(&dir, file_ext)
+            .iter()
+            .any(|offered| offered == name)
+        {
+            bail!("Unknown {kind} '{name}'");
+        }
+        match file_ext {
+            Some(ext) => {
+                let path = dir.join(format!("{name}{ext}"));
+                // Sidecars FIRST. If this fails, the .yaml is still on disk, the
+                // RAG is still listed, and the user can retry. Unlinking the .yaml
+                // first would make the deletion unretryable while leaving an
+                // orphaned kit that whitelists a host once a sandbox picks it up.
+                if kind == "rag" {
+                    paths::remove_rag_sidecars(&dir, name)?;
+                }
+                remove_file(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+            None => {
+                let path = dir.join(name);
+                remove_dir_all(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dir `.delete <kind>` lists, and the extension of its files; a
+    /// kind kept as one dir per item has none.
+    fn deletable_dir(kind: &str) -> Result<(PathBuf, Option<&'static str>)> {
+        Ok(match kind {
+            "role" => (paths::roles_dir(), Some(".md")),
+            "rag" => (paths::rags_dir(), Some(".yaml")),
+            "macro" => (paths::macros_dir(), Some(".yaml")),
+            "skill" => (paths::skills_dir(), None),
+            "agent-data" => (paths::agents_data_dir(), None),
+            _ => bail!("Unknown kind '{kind}'"),
+        })
+    }
+
+    fn deletable_names(dir: &Path, file_ext: Option<&str>) -> Vec<String> {
+        let Ok(rd) = read_dir(dir) else {
+            return vec![];
+        };
+        let mut names = vec![];
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            match file_ext {
+                Some(file_ext) => {
+                    if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
+                        names.push(name.to_string());
+                    }
+                }
+                None => {
+                    if entry.path().is_dir() {
+                        names.push(name.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        names.sort_unstable();
+        names
     }
 
     fn attached_session_file(&self) -> Option<PathBuf> {
@@ -6977,22 +6994,34 @@ impl RequestContext {
     }
 
     fn delete_session_at(&self, name: &str, scope: SessionScope) -> Result<()> {
-        let path = self.session_file_for(name, scope);
-        let shown = sanitize_display_text(name);
         if self.is_attached_session(name, scope) {
             bail!("{}", self.session_in_use_message(name, scope));
         }
-        child_sessions::unlink_parent_yaml(&path).with_context(|| {
+        let path = self.session_file_for(name, scope);
+        let deleted =
+            Self::delete_session_file(&path, name, scope, &SessionDeletedHooks::resolve(self))?;
+        println!("{deleted}");
+        Ok(())
+    }
+
+    /// Removes a session file and the child sessions only it kept, fires
+    /// `session.deleted`, and returns the line that reports it. Takes no
+    /// context so a pop-up job can run it while a turn holds the context.
+    pub(crate) fn delete_session_file(
+        path: &Path,
+        name: &str,
+        scope: SessionScope,
+        hooks: &SessionDeletedHooks,
+    ) -> Result<String> {
+        let shown = sanitize_display_text(name);
+        child_sessions::unlink_parent_yaml(path).with_context(|| {
             format!(
                 "Failed to delete {scope} session '{shown}' at '{}'",
                 path.display()
             )
         })?;
-        let mut extras = hooks::role_extras(self);
-        extras.push(("COYOTE_SESSION_PATH", path.display().to_string()));
-        hooks::fire(HookEvent::SessionDeleted, self, &extras, None);
-        println!("Deleted {scope} session '{shown}'");
-        Ok(())
+        hooks.fire(path);
+        Ok(format!("Deleted {scope} session '{shown}'"))
     }
 
     pub fn rag_sources(&self) -> Result<String> {
@@ -7393,6 +7422,10 @@ impl RequestContext {
                 let value = value.parse().with_context(|| "Invalid value")?;
                 self.update_app_config(|app| app.raw_markdown = value);
             }
+            "tui_command_hints" => {
+                let value = value.parse().with_context(|| "Invalid value")?;
+                self.update_app_config(|app| app.tui_command_hints = value);
+            }
             "command_prefix" => {
                 let value = value.parse()?;
                 self.update_app_config(|app| app.command_prefix = value);
@@ -7697,6 +7730,7 @@ impl RequestContext {
                     "tools",
                     "mcp-servers",
                     "bundles",
+                    "runs",
                 ]),
                 ".vault" => {
                     let mut values = vec!["add", "get", "update", "delete", "list"];
@@ -7707,6 +7741,7 @@ impl RequestContext {
                         .collect()
                 }
                 ".client" => super::map_completion_values(vec!["add"]),
+                ".runs" => crate::repl::runs::completions(args),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -7722,6 +7757,10 @@ impl RequestContext {
             }
         } else if cmd == ".mesh" && args.len() >= 2 {
             values = self.mesh_completion(args);
+        } else if cmd == ".runs" && args.len() >= 2 {
+            values = crate::repl::runs::completions(args);
+        } else if cmd == ".list" && args.first() == Some(&"runs") && args.len() == 2 {
+            values = super::map_completion_values(crate::runs::completion::group_names());
         } else if cmd == ".info" && args.first() == Some(&"mcp-server") && args.len() == 2 {
             let mut names: Vec<String> = self
                 .tool_scope
@@ -8015,6 +8054,7 @@ impl RequestContext {
                     .collect(),
                 "highlight" => super::complete_bool(app.highlight),
                 "raw_markdown" => super::complete_bool(app.raw_markdown),
+                "tui_command_hints" => super::complete_bool(app.tui_command_hints),
                 "auto_continue" => {
                     let config = self.auto_continue_config();
                     super::complete_bool(config.enabled)
@@ -11424,6 +11464,8 @@ struct SummaryToolResult<'a> {
     thinking: Vec<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a str>,
 }
 
 impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
@@ -11437,6 +11479,8 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             user_messages: _,
             user_images: _,
             user_message_images: _,
+            forced_reply,
+            unanswered_user_messages: _,
         } = result;
         let thinking = thinking
             .iter()
@@ -11454,6 +11498,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             text: text.as_deref(),
             thinking,
             images: attachments.iter().map(|a| a.source.as_str()).collect(),
+            reply: forced_reply.as_deref(),
         }
     }
 }
@@ -13873,6 +13918,28 @@ mod tests {
         assert!(rendered.contains("TOOL: "));
         assert!(rendered.contains("fs_cat"));
         assert!(rendered.contains("the file contents"));
+    }
+
+    #[test]
+    fn render_summarization_chunk_keeps_a_forced_reply() {
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_cat".to_string(), json!({}), Some("call-1".to_string())),
+            json!("the file contents"),
+        );
+        result.user_messages = vec!["status?".into()];
+        result.forced_reply = Some("Halfway through the file.".into());
+        let messages = [Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        )];
+        let units: Vec<SummaryUnit<'_>> = messages.iter().map(SummaryUnit::Message).collect();
+
+        let rendered = render_summarization_chunk(&units);
+
+        assert!(
+            rendered.contains("\"reply\":\"Halfway through the file.\""),
+            "{rendered}"
+        );
     }
 
     /// A tool message carrying reasoning payloads, as a long Claude session
@@ -19573,6 +19640,86 @@ mod tests {
         assert!(role_path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn delete_role_prints_one_success_line_for_every_pick() {
+        let _guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        for name in ["first-role-8p", "second-role-8p"] {
+            fs::write(roles_dir.join(format!("{name}.md")), "---\n---\nPrompt").unwrap();
+        }
+        let mut ctx = create_test_ctx();
+        ctx.prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "first-role-8p".to_string(),
+            "second-role-8p".to_string(),
+        ])]));
+
+        let (saved, mut reader) = crate::testing::capture_stdout();
+        let result = ctx.delete("role");
+        drop(saved);
+        let out = crate::testing::read_all(&mut reader);
+
+        result.unwrap();
+        assert_eq!(out, "✓ Successfully deleted role.\n");
+        assert!(paths::list_roles(false).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_skill_removes_only_the_picked_skill_dir() {
+        let guard = HelperConfigDirGuard::new();
+        let _skills = EnvVarGuard::set(get_env_name("skills_dir"), guard.path.join("skills"));
+        for name in ["doomed-skill-3k", "kept-skill-3k"] {
+            let file = paths::skill_file(name);
+            create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "---\ndescription: d\n---\nBody.\n").unwrap();
+        }
+        fs::write(paths::skills_dir().join("stray.md"), "not a skill").unwrap();
+        let mut ctx = create_test_ctx();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "doomed-skill-3k".to_string(),
+        ])]));
+        ctx.prompter = prompter.clone();
+
+        ctx.delete("skill").unwrap();
+
+        let requests = prompter.requests();
+        assert_eq!(requests[0].question, "Select skill to delete:");
+        assert_eq!(
+            requests[0].options,
+            vec!["doomed-skill-3k".to_string(), "kept-skill-3k".to_string()]
+        );
+        assert!(!paths::skill_dir("doomed-skill-3k").exists());
+        assert!(paths::skill_file("kept-skill-3k").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_one_removes_the_named_role_and_refuses_one_delete_would_not_offer() {
+        let guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        let doomed = roles_dir.join("doomed-role-5t.md");
+        let kept = roles_dir.join("kept-role-5t.md");
+        for path in [&doomed, &kept] {
+            fs::write(path, "---\n---\nPrompt").unwrap();
+        }
+        let outside = guard.path.join("outside.md");
+        fs::write(&outside, "Prompt").unwrap();
+
+        RequestContext::delete_one("role", "doomed-role-5t").unwrap();
+
+        assert!(!doomed.exists());
+        assert!(kept.exists());
+        let err = RequestContext::delete_one("role", "../outside").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown role '../outside'");
+        assert!(outside.exists());
+        let err = RequestContext::delete_one("agent-data", "kept-role-5t").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown kind 'agent-data'");
+    }
+
     #[test]
     #[serial]
     fn delete_sessions_removes_only_the_picked_session() {
@@ -21611,6 +21758,29 @@ mod tests {
         assert_eq!(
             todo_lines, sorted,
             "expected todo__ entries to be alphabetically sorted, got: {todo_lines:?}"
+        );
+    }
+
+    #[test]
+    fn tools_info_lists_exactly_the_role_selection() {
+        let mut ctx = create_test_ctx();
+        for name in ["web_search", "fs_read", "execute_command"] {
+            ctx.tool_scope
+                .functions
+                .append_declaration(FunctionDeclaration {
+                    name: name.to_string(),
+                    description: String::new(),
+                    parameters: Default::default(),
+                    agent: false,
+                });
+        }
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["web_search".to_string(), "fs_read".to_string()]));
+        ctx.role = Some(role);
+
+        assert_eq!(
+            ctx.tools_info().unwrap(),
+            "Tools enabled for the next request: 2\n\n  fs_read\n  web_search\n"
         );
     }
 
@@ -27571,14 +27741,15 @@ mod tests {
         let heads = [
             "\n    pub fn empty_session(",
             "\n    fn delete_agent_data_selection(",
-            "\n    fn delete_session_at(",
         ];
-        for head in heads {
+        let body_of = |head: &str| {
             let start = production.find(head).unwrap();
             let body = &production[start..];
-            let body = &body[..body.find("\n    }\n").unwrap()];
+            &body[..body.find("\n    }\n").unwrap()]
+        };
+        for head in heads {
             assert_eq!(
-                body.matches("HookEvent::SessionDeleted").count(),
+                body_of(head).matches("HookEvent::SessionDeleted").count(),
                 1,
                 "{head}"
             );
@@ -27587,6 +27758,13 @@ mod tests {
             production.matches("HookEvent::SessionDeleted").count(),
             heads.len()
         );
+        assert_eq!(
+            body_of("\n    pub(crate) fn delete_session_file(")
+                .matches("hooks.fire(")
+                .count(),
+            1
+        );
+        assert!(body_of("\n    fn delete_session_at(").contains("Self::delete_session_file("));
     }
 
     #[test]
@@ -44570,6 +44748,48 @@ mod tests {
         assert_eq!(
             kept(DestinationFilter::Denied),
             [f, f, f, f, t, f, f, f, t, f, f]
+        );
+    }
+
+    #[test]
+    fn repl_complete_runs_offers_the_verbs_and_narrows_to_the_typed_one() {
+        let ctx = create_test_ctx();
+        let sorted = |args: &[&str]| {
+            let mut rows = crate::testing::completion_pairs(ctx.repl_complete(".runs", args, ""));
+            rows.sort();
+            let mut expected = crate::repl::runs::completions(args);
+            expected.sort();
+            (rows, expected)
+        };
+
+        for args in [&[""][..], &["group", ""], &["kill", "--"]] {
+            let (rows, expected) = sorted(args);
+            assert!(!rows.is_empty(), "{args:?}");
+            assert_eq!(rows, expected, "{args:?}");
+        }
+        let typed = crate::testing::completion_pairs(ctx.repl_complete(".runs", &["ki"], ""));
+        assert_eq!(typed[0].0, "kill ");
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_list_offers_runs_and_then_the_run_groups() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("runs".to_string(), None)), "{lists:?}");
+
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        crate::runs::completion::cache_snapshot(crate::runs::model::RunsSnapshot {
+            groups: vec![crate::runs::model::RunGroup {
+                name: "reviews".to_string(),
+                status: crate::runs::model::GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: Vec::new(),
+        });
+        assert_eq!(
+            crate::testing::completion_pairs(ctx.repl_complete(".list", &["runs", ""], "")),
+            [("reviews".to_string(), None)]
         );
     }
 

@@ -443,6 +443,7 @@ fn build_chat_completions_body(
         structured_output,
         cache_leading_user_block,
         history_uses_default_ttl,
+        forbid_tool_calls: _,
     } = data;
 
     let system_message = extract_system_message(&mut messages);
@@ -735,7 +736,7 @@ fn build_chat_completions_body(
 /// (e.g. openai.gpt-*), and text blocks mixed with toolResult blocks for
 /// non-Claude models, so both cache points and the user's mid-turn text are
 /// only sent to Anthropic models.
-fn is_anthropic_model(model: &Model) -> bool {
+pub(super) fn is_anthropic_model(model: &Model) -> bool {
     let name = model.real_name();
     name.contains("anthropic.") || name.contains("claude")
 }
@@ -1216,6 +1217,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -1229,6 +1232,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -1274,6 +1279,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         build_chat_completions_body(data, model, prompt_cache)
             .unwrap()
@@ -1282,6 +1288,25 @@ mod tests {
     fn tool_result_content_block(output: Value) -> Value {
         let body = build_body(vec![tool_result(output)]);
         body["messages"][2]["content"][0]["toolResult"]["content"][0].clone()
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_converse_body_unchanged() {
+        let model = Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0");
+        let body = |forbid| {
+            build_chat_completions_body(
+                ChatCompletionsData {
+                    forbid_tool_calls: forbid,
+                    ..cache_fixture(None)
+                },
+                &model,
+                false,
+            )
+            .unwrap()
+        };
+
+        assert_eq!(body(true), body(false));
+        assert!(body(true)["toolConfig"]["tools"].is_array());
     }
 
     fn image_attachment(mime_type: &str, data: &str) -> ImageAttachment {
@@ -1349,6 +1374,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         }
     }
 
@@ -1961,6 +1987,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -2007,6 +2035,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         };
 
         for sequence in [false, true] {

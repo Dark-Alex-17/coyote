@@ -34,10 +34,10 @@ use crate::mcp::{
 use crate::parsers::{bash, python, typescript};
 use crate::prompt::{PromptMemory, Prompter};
 use crate::supervisor::notification::{
-    Channel, SystemNotification, TASK_NOTIFICATION_INSTRUCTION, USER_MESSAGE_EVENT,
-    USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
+    Channel, SystemNotification, TASK_NOTIFICATION_INSTRUCTION, UNANSWERED_USER_TURN_HEADER,
+    USER_MESSAGE_EVENT, USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
     USER_MESSAGE_WITH_IMAGES_INSTRUCTION, USER_TURN_HEADER, USER_TURN_RECORD_HEADER,
-    user_turn_header_plural, user_turn_record_header_plural,
+    unanswered_user_turn_header_plural, user_turn_header_plural, user_turn_record_header_plural,
 };
 use crate::turn::UiSink;
 use crate::utils::fs::TempFileGuard;
@@ -937,18 +937,7 @@ fn merge_system_channel(
         (true, false) | (false, false) => task_instruction,
     };
 
-    let map = match &mut last.output {
-        Value::Object(map) => map,
-        other => {
-            let mut map = serde_json::Map::new();
-            map.insert("output".into(), other.take());
-            *other = Value::Object(map);
-            match other {
-                Value::Object(map) => map,
-                _ => unreachable!(),
-            }
-        }
-    };
+    let map = output_object(&mut last.output);
 
     if !escalations.is_empty() {
         map.insert("pending_escalations".into(), json!(escalations));
@@ -970,6 +959,40 @@ fn merge_system_channel(
             "notification_instruction".into(),
             json!(notification_instruction),
         );
+    }
+}
+
+/// `value` as an object, first moving a non-object under an `output` key.
+fn output_object(value: &mut Value) -> &mut serde_json::Map<String, Value> {
+    if !value.is_object() {
+        let mut map = serde_json::Map::new();
+        map.insert("output".into(), value.take());
+        *value = Value::Object(map);
+    }
+    match value {
+        Value::Object(map) => map,
+        _ => unreachable!(),
+    }
+}
+
+/// `messages` under `one`'s header, or numbered under `several(count)`'s.
+fn messages_under(
+    messages: &[String],
+    one: &'static str,
+    several: impl FnOnce(usize) -> String,
+) -> Option<String> {
+    match messages {
+        [] => None,
+        [message] => Some(format!("{one}\n{message}")),
+        messages => {
+            let body = messages
+                .iter()
+                .enumerate()
+                .map(|(i, message)| format!("Message {}:\n{message}", i + 1))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Some(format!("{}\n{body}", several(messages.len())))
+        }
     }
 }
 
@@ -1040,6 +1063,15 @@ pub struct ToolResult {
     /// to the composer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_message_images: Vec<Vec<String>>,
+    /// The model's visible reply to this result's `user_messages`, from a
+    /// response that was not allowed to call tools. `expand_forced_replies`
+    /// sends it after this round, followed by a transient resume prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forced_reply: Option<String>,
+    /// Messages delivered in an earlier round that the model has not answered
+    /// in visible text; `user_turn_text` repeats them under a reminder header.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unanswered_user_messages: Vec<String>,
 }
 
 impl ToolResult {
@@ -1053,6 +1085,8 @@ impl ToolResult {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -1104,34 +1138,50 @@ impl ToolResult {
 
     /// The user's mid-turn messages as a user turn to send after this
     /// round's tool results, so the model answers them as the user's words
-    /// rather than reading them as tool output.
+    /// rather than reading them as tool output, followed by any earlier
+    /// messages still unanswered.
     pub fn user_turn_text(&self) -> Option<String> {
-        self.user_messages_under(USER_TURN_HEADER, user_turn_header_plural)
+        let sent = messages_under(
+            &self.user_messages,
+            USER_TURN_HEADER,
+            user_turn_header_plural,
+        );
+        let unanswered = messages_under(
+            &self.unanswered_user_messages,
+            UNANSWERED_USER_TURN_HEADER,
+            unanswered_user_turn_header_plural,
+        );
+        match (sent, unanswered) {
+            (Some(sent), Some(unanswered)) => Some(format!("{sent}\n\n{unanswered}")),
+            (sent, unanswered) => sent.or(unanswered),
+        }
     }
 
     /// `user_turn_text` without the reply instruction, for an earlier
     /// round's messages carried in a later round's user turn.
     pub fn user_turn_record(&self) -> Option<String> {
-        self.user_messages_under(USER_TURN_RECORD_HEADER, user_turn_record_header_plural)
+        messages_under(
+            &self.user_messages,
+            USER_TURN_RECORD_HEADER,
+            user_turn_record_header_plural,
+        )
     }
 
-    fn user_messages_under(
-        &self,
-        one: &'static str,
-        several: impl FnOnce(usize) -> String,
-    ) -> Option<String> {
-        match self.user_messages.as_slice() {
-            [] => None,
-            [message] => Some(format!("{one}\n{message}")),
-            messages => {
-                let body = messages
-                    .iter()
-                    .enumerate()
-                    .map(|(i, message)| format!("Message {}:\n{message}", i + 1))
-                    .collect::<Vec<_>>()
-                    .join("\n\n");
-                Some(format!("{}\n{body}", several(messages.len())))
-            }
+    /// Asks the model again for a reply to `messages`, delivered earlier this
+    /// turn and not yet answered in visible text. A model that takes no user
+    /// content after tool results gets them in the output instead.
+    pub(crate) fn remind_unanswered(&mut self, messages: &[String], accepts_user_after_tool: bool) {
+        self.unanswered_user_messages.extend_from_slice(messages);
+        if !accepts_user_after_tool {
+            let map = output_object(&mut self.output);
+            map.insert(
+                "unanswered_user_messages".into(),
+                json!(self.unanswered_user_messages),
+            );
+            map.insert(
+                "unanswered_instruction".into(),
+                json!(UNANSWERED_USER_TURN_HEADER),
+            );
         }
     }
 
@@ -2506,10 +2556,11 @@ impl ToolCall {
 
     fn narrate(&self, ctx: &RequestContext, name: &str, cmd_args: &[String], json_data: &Value) {
         let call_id = self.id.clone().unwrap_or_default();
-        if (*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS)
-            && ctx.current_depth == 0
-            && !HEADLESS.load(Ordering::SeqCst)
-        {
+        // A run's log is the only record of what its tools did, so the run
+        // child narrates without a terminal and under --headless.
+        let shown = crate::runs::exec::is_run_child()
+            || ((*IS_STDOUT_TERMINAL || *SHOW_TOOL_CALLS) && !HEADLESS.load(Ordering::SeqCst));
+        if shown && ctx.current_depth == 0 {
             ctx.ui.tool_narration(&call_id, name, cmd_args, json_data);
         }
         events::bus().publish(Event::ToolNarration {
@@ -2522,6 +2573,7 @@ impl ToolCall {
     }
 
     fn start_call(&self, ctx: &RequestContext, args_json: &str) -> Instant {
+        ctx.run_stats.record_tool_call();
         hooks::emit(
             ctx,
             Event::ToolStarted {
@@ -10218,8 +10270,9 @@ mod tests {
             "[The user sent you this message while you were working. Reply to it in text now, \
              before any other tool call. Write the reply as its own text block before the next \
              tool call; your thinking is not shown to the user, so a reply written in thinking \
-             never reaches them. Replying does not end your turn: write the reply, then keep \
-             working in the same response.]\nsee [Image #1]\nand stop"
+             never reaches them. Replying does not end your turn: after the reply, carry on \
+             with the work. If your next response cannot call tools, use it for the reply \
+             only; the work resumes after it.]\nsee [Image #1]\nand stop"
         );
     }
 
@@ -10234,7 +10287,8 @@ mod tests {
              Reply to them in text now, before any other tool call. Write the reply as \
              its own text block before the next tool call; your thinking is not shown to the \
              user, so a reply written in thinking never reaches them. Replying does not end \
-             your turn: write the reply, then keep working in the same response.]\n\
+             your turn: after the reply, carry on with the work. If your next response cannot \
+             call tools, use it for the reply only; the work resumes after it.]\n\
              Message 1:\nfirst\n\nMessage 2:\nsecond [Image #2]"
         );
     }
@@ -10256,6 +10310,87 @@ mod tests {
             "[Earlier in this turn the user sent these 2 messages while you were working, \
              oldest first.]\nMessage 1:\nfirst\n\nMessage 2:\nsecond"
         );
+    }
+
+    #[test]
+    fn user_turn_text_repeats_unanswered_messages_under_their_own_header() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        result.unanswered_user_messages = vec!["status?".into()];
+        assert_eq!(
+            result.user_turn_text().unwrap(),
+            format!("{UNANSWERED_USER_TURN_HEADER}\nstatus?")
+        );
+
+        result.unanswered_user_messages.push("hello?".into());
+        assert_eq!(
+            result.user_turn_text().unwrap(),
+            format!(
+                "{}\nMessage 1:\nstatus?\n\nMessage 2:\nhello?",
+                unanswered_user_turn_header_plural(2)
+            )
+        );
+    }
+
+    #[test]
+    fn user_turn_text_puts_new_messages_before_unanswered_ones() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        result.user_messages = vec!["new".into()];
+        result.unanswered_user_messages = vec!["old".into()];
+
+        assert_eq!(
+            result.user_turn_text().unwrap(),
+            format!("{USER_TURN_HEADER}\nnew\n\n{UNANSWERED_USER_TURN_HEADER}\nold")
+        );
+        assert_eq!(
+            result.user_turn_record().unwrap(),
+            "[Earlier in this turn the user sent this message while you were working.]\nnew"
+        );
+    }
+
+    #[test]
+    fn remind_unanswered_copies_into_the_output_only_for_a_model_refusing_a_user_turn() {
+        let mut accepting = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        accepting.remind_unanswered(&["status?".into()], true);
+        assert_eq!(
+            accepting.unanswered_user_messages,
+            vec!["status?".to_string()]
+        );
+        assert_eq!(accepting.output, json!("DONE"));
+
+        let mut refusing = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        refusing.remind_unanswered(&["status?".into()], false);
+        assert_eq!(
+            refusing.output,
+            json!({
+                "output": "DONE",
+                "unanswered_user_messages": ["status?"],
+                "unanswered_instruction": UNANSWERED_USER_TURN_HEADER,
+            })
+        );
+    }
+
+    #[test]
+    fn a_forced_reply_and_unanswered_messages_survive_a_yaml_round_trip() {
+        let mut result = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        result.user_messages = vec!["status?".into()];
+        result.forced_reply = Some("Working on it.".into());
+        result.unanswered_user_messages = vec!["earlier".into()];
+
+        let yaml = serde_yaml::to_string(&result).unwrap();
+        let loaded: ToolResult = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(loaded.forced_reply.as_deref(), Some("Working on it."));
+        assert_eq!(loaded.unanswered_user_messages, vec!["earlier".to_string()]);
+        let plain =
+            serde_json::to_value(ToolResult::new(call("t", Some("id-1")), json!("DONE"))).unwrap();
+        for field in ["forced_reply", "unanswered_user_messages"] {
+            assert!(plain.get(field).is_none(), "{plain}");
+        }
+        let old: ToolResult =
+            serde_yaml::from_str("call:\n  name: t\n  arguments: {}\n  id: id-1\noutput: ok\n")
+                .unwrap();
+        assert!(old.forced_reply.is_none());
+        assert!(old.unanswered_user_messages.is_empty());
     }
 
     #[test]

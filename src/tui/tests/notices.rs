@@ -5,12 +5,16 @@ use crate::config::mesh_envoy::{answer_command, escalation_line};
 use crate::config::notices::{
     BODY_MAX_BYTES, ELLIPSIS, NOTICES_MAX, Notice, NoticeChange, NoticeStore,
 };
+use crate::config::{RunNotifications, RunsConfig};
+use crate::hooks::HookEvent;
 use crate::mesh::MeshSlot;
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::notify::{
     NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
 };
+use crate::runs::model::test_support::record;
+use crate::runs::model::{RunRecord, RunStatus};
 use crate::tui::mesh_log::MeshNoticeLog;
 use crate::tui::notices::{
     TOAST_FADE, TOAST_MIN_COLUMNS, TOAST_QUEUE_MAX, TOAST_SHOW, TOAST_TEXT_LINES, TOAST_WIDTH,
@@ -71,29 +75,30 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
         },
         answer_command("q-1"),
     );
-    slot.record_envoy_escalated(
-        PeerMessage {
-            source_identity: "ab".repeat(16),
-            source_destination: "cd".repeat(16),
-            destination: "01".repeat(16),
-            title: None,
-            content: question.to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "q-1".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Ask,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        },
-        "q-1",
-    );
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question), "q-1");
     while let Ok(msg) = rx.try_recv() {
         harness.app.handle_msg(msg);
+    }
+}
+
+fn peer_message(kind: PeerKind, content: &str) -> PeerMessage {
+    PeerMessage {
+        source_identity: "ab".repeat(16),
+        source_destination: "cd".repeat(16),
+        destination: "01".repeat(16),
+        title: None,
+        content: content.to_string(),
+        fields: None,
+        timestamp: 1_700_000_000.0,
+        message_id: "q-1".to_string(),
+        in_reply_to: None,
+        kind,
+        via: PeerVia::Direct,
+        thread: None,
+        disposition: None,
+        retry_after: None,
+        parts: Vec::new(),
+        dropped_parts: 0,
     }
 }
 
@@ -216,6 +221,93 @@ fn alt_a_at_the_composer_opens_the_list_and_reads_it() {
     assert!(after.contains("Jo: knocks"), "{after}");
     assert_eq!(harness.app.notices.store().unread(), 0);
     assert!(!after.contains("(muted)"), "{after}");
+}
+
+/// `.notifications` opens the list and reads it as Alt+A does, under the
+/// active prefix, between turns and during one, and is never handed on
+/// as a line to run or hold.
+#[test]
+fn the_notifications_command_opens_the_list_instead_of_reaching_the_repl() {
+    for (prefix, line) in [
+        (CommandPrefix::Dot, ".notifications"),
+        (CommandPrefix::Slash, "/notifications"),
+    ] {
+        let config = Arc::new(AppConfig {
+            command_prefix: prefix,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        file(&mut harness, NoticeSource::Knock, "Jo", "knocks");
+        harness.type_text(line);
+        assert_eq!(harness.press(KeyCode::Enter), None, "{line}");
+        assert_eq!(harness.app.composer_text(), "");
+        assert_eq!(
+            harness.app.layer(),
+            Layer::Overlay(OverlayKind::Notices),
+            "{line}"
+        );
+        assert!(harness.draw().contains("Jo: knocks"), "{line}");
+        assert_eq!(harness.app.notices.store().unread(), 0, "{line}");
+        harness.press(KeyCode::Esc);
+        assert!(harness.app.overlay.is_none(), "{line}");
+
+        harness.app.begin_turn("work", false);
+        file(&mut harness, NoticeSource::Knock, "Sam", "knocks too");
+        harness.type_text(line);
+        assert_eq!(harness.press(KeyCode::Enter), None, "{line}");
+        assert!(harness.app.queued.is_empty(), "{line}");
+        assert_eq!(
+            harness.app.layer(),
+            Layer::Overlay(OverlayKind::Notices),
+            "{line}"
+        );
+        assert_eq!(harness.app.notices.store().unread(), 0, "{line}");
+    }
+}
+
+/// A macro named `notifications` shadows the command: the line goes to
+/// the REPL as typed, sent between turns and held during one, no list
+/// opens, and the macro's cell gets no tip.
+#[test]
+fn a_notifications_macro_takes_the_notifications_command() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.macros = vec![(
+        NOTIFICATIONS_COMMAND.to_string(),
+        "my notifications".to_string(),
+    )];
+    harness.type_text(".notifications");
+    assert_eq!(
+        harness.press(KeyCode::Enter),
+        Some(Command::Submit(".notifications".to_string(), Vec::new()))
+    );
+    assert!(harness.app.overlay.is_none());
+
+    harness.app.begin_turn(".notifications", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: "the macro ran\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert!(matches!(
+        harness.app.transcript.cells().last(),
+        Some(Cell::Command { hint: None, .. })
+    ));
+
+    harness.app.begin_turn("work", false);
+    harness.type_text(".notifications");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert!(harness.app.overlay.is_none());
+    assert_eq!(
+        harness
+            .app
+            .queued
+            .iter()
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>(),
+        [".notifications"]
+    );
 }
 
 #[test]
@@ -1018,30 +1110,30 @@ fn the_idle_hint_names_the_notices_chord_only_while_one_is_unread() {
             .map(|line| line.to_string())
             .unwrap_or_default()
     };
-    let with_notices =
-        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo";
-    let mut harness = Harness::standalone(80, 24);
-    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+    let with_notices = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Alt+X = todo";
+    let mut harness = Harness::standalone(100, 24);
+    assert_eq!(status(&harness, 100), IDLE_STATUS_WITH_HELP);
 
     file(&mut harness, NoticeSource::Job, "job_1", "done");
-    assert_eq!(status(&harness, 80), with_notices);
+    assert_eq!(status(&harness, 100), with_notices);
     assert!(harness.draw().contains(with_notices));
-    let without_todo = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications";
+    let without_todo =
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs";
     assert_eq!(status(&harness, without_todo.len() as u16), without_todo);
     assert_eq!(
         status(&harness, without_todo.len() as u16 - 1),
-        "? = keys  Alt+T = tasks  Alt+S = threads"
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+A = notifications"
     );
     harness.type_text("draft");
     assert_eq!(
-        status(&harness, 80),
-        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Ctrl+X = todo"
+        status(&harness, 100),
+        "Alt+T = tasks  Alt+S = threads  Alt+A = notifications  Alt+R = runs  Alt+X = todo  Alt+O = manage"
     );
     press_ctrl(&mut harness, 'c');
 
     open_the_list(&mut harness);
     harness.press(KeyCode::Esc);
-    assert_eq!(status(&harness, 80), IDLE_STATUS_WITH_HELP);
+    assert_eq!(status(&harness, 100), IDLE_STATUS_WITH_HELP);
     assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
 }
 
@@ -1447,6 +1539,156 @@ fn a_peer_message_at_the_content_maximum_opens_whole() {
     assert!(
         frame.contains("also viewable with .mesh messaging inbox"),
         "{frame}"
+    );
+}
+
+fn file_from_the_slot(harness: &mut Harness, send: impl FnOnce(&MeshSlot)) {
+    let slot = Arc::new(MeshSlot::default());
+    let (tx, mut rx) = unbounded_channel();
+    let _log = MeshNoticeLog::install(&slot, tx);
+    send(&slot);
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+}
+
+/// Words past the one-line budget, ending on a word no cut line keeps.
+fn long_words(letter: char) -> String {
+    let words: Vec<String> = (0..40).map(|i| format!("{letter}{i:03}")).collect();
+    format!("{} {letter}-last-word", words.join(" "))
+}
+
+/// A peer message past the one-line budget lists cut, with the pointer to
+/// the inbox, and opens whole, with no pointer since nothing is missing.
+#[test]
+fn an_opened_long_message_shows_every_word_and_no_pointer() {
+    let mut harness = Harness::standalone(80, 24);
+    let content = long_words('m');
+    file_from_the_slot(&mut harness, |slot| {
+        slot.deliver_peer(peer_message(PeerKind::Message, &content));
+    });
+    let notice = harness.app.notices.store().newest_first()[0].clone();
+    assert!(
+        notice
+            .summary()
+            .ends_with("... (full text: .mesh messaging inbox)"),
+        "{}",
+        notice.summary()
+    );
+    assert!(!notice.summary().contains("m-last-word"));
+    assert!(notice.body().ends_with(&content), "{}", notice.body());
+    assert!(!notice.body().contains("(full text:"), "{}", notice.body());
+
+    let frame = harness.draw();
+    let last_text_row = 1 + u16::try_from(TOAST_TEXT_LINES).unwrap();
+    assert_eq!(
+        harness.terminal.backend().buffer()[(TOAST_X, last_text_row + 1)].symbol(),
+        "└", // debris-exempt: the toast border's corner glyph
+        "{frame}"
+    );
+    assert!(!frame.contains("m-last-word"), "{frame}");
+
+    open_the_list(&mut harness);
+    open_the_selected(&mut harness);
+    let frame = scroll_to_the_bottom(&mut harness);
+    assert!(frame.contains("m-last-word"), "{frame}");
+    assert!(!frame.contains("(full text:"), "{frame}");
+}
+
+/// An escalated question opens whole and keeps the command that answers it,
+/// with no pointer to the pending list.
+#[test]
+fn an_opened_long_escalation_shows_the_whole_question_and_its_answer_command() {
+    let mut harness = Harness::standalone(80, 24);
+    let question = long_words('q');
+    escalate_through_the_slot(&mut harness, "Bea", &question);
+    let notice = harness
+        .app
+        .notices
+        .store()
+        .newest_first()
+        .into_iter()
+        .find(|notice| notice.source() == NoticeSource::Escalation)
+        .expect("the escalation was filed")
+        .clone();
+    assert!(
+        notice
+            .summary()
+            .contains("... (full text: .mesh envoy questions); answer with"),
+        "{}",
+        notice.summary()
+    );
+    assert!(
+        notice.body().ends_with(&format!(
+            "{question}; answer with `.mesh envoy answer q-1 \"<text>\"`"
+        )),
+        "{}",
+        notice.body()
+    );
+    assert!(!notice.body().contains("(full text:"), "{}", notice.body());
+}
+
+/// The envoy's exchange names both sides, so at the peer content maximum on
+/// each side it is the longest body the mesh files; it still fits the store.
+#[test]
+fn an_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let asked = format!("{}ask-end!", "ask ".repeat(998));
+    let replied = format!("{}rep-end!", "rep ".repeat(998));
+    assert_eq!(asked.len(), PEER_CONTENT_MAX_CHARS);
+    assert_eq!(replied.len(), PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+    });
+    let notice = harness.app.notices.store().newest_first()[0].clone();
+    assert!(
+        notice.summary().contains("(full text:"),
+        "{}",
+        notice.summary()
+    );
+    let body = notice.body();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() < BODY_MAX_BYTES, "{}", body.len());
+    assert!(
+        body.ends_with(&format!("{asked}; envoy replied: {replied}")),
+        "{body}"
+    );
+}
+
+/// The content maximum counts chars, so four-byte text at that maximum is
+/// the most bytes a peer can send; it still opens whole.
+#[test]
+fn a_four_byte_peer_message_at_the_content_maximum_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let content = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.deliver_peer(peer_message(PeerKind::Message, &content));
+    });
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() <= BODY_MAX_BYTES, "{}", body.len());
+    assert!(body.ends_with(&content), "{}", body.len());
+}
+
+#[test]
+fn a_four_byte_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole() {
+    let mut harness = Harness::standalone(80, 24);
+    let asked = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    let replied = "\u{10001}".repeat(PEER_CONTENT_MAX_CHARS);
+    file_from_the_slot(&mut harness, |slot| {
+        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+    });
+    let body = harness.app.notices.store().newest_first()[0]
+        .body()
+        .to_string();
+    assert!(!body.contains(ELLIPSIS));
+    assert!(body.len() <= BODY_MAX_BYTES, "{}", body.len());
+    assert!(
+        body.ends_with(&format!("{asked}; envoy replied: {replied}")),
+        "{}",
+        body.len()
     );
 }
 
@@ -2472,4 +2714,166 @@ fn c_spells_the_command_in_the_slash_prefix() {
     open_the_selected(&mut harness);
     harness.press(KeyCode::Char('c'));
     assert_eq!(harness.app.composer_text(), "/mesh envoy answer q-1 \"\"");
+}
+
+fn run_notices(notifications: RunNotifications) -> Harness {
+    let config = Arc::new(AppConfig {
+        runs: RunsConfig {
+            notifications,
+            ..RunsConfig::default()
+        },
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    Harness::new(80, 24, config, footer)
+}
+
+/// Files a notice for one step of run `id`, sent as `UiMsg::RunNotice` as
+/// the feed would.
+fn file_run(harness: &mut Harness, hook: HookEvent, id: u64, status: RunStatus) {
+    harness.app.handle_msg(UiMsg::RunNotice {
+        hook,
+        run: Box::new(record(id, "default", status)),
+    });
+}
+
+/// Every run step that may notify, in the order the feed would send them.
+fn file_every_run_step(harness: &mut Harness) {
+    file_run(harness, HookEvent::RunQueued, 1, RunStatus::Queued);
+    file_run(harness, HookEvent::RunCompleted, 2, RunStatus::Success);
+    file_run(harness, HookEvent::RunFailed, 3, RunStatus::Failed);
+    file_run(harness, HookEvent::RunInterrupted, 4, RunStatus::Killed);
+}
+
+fn filed(harness: &Harness) -> Vec<(NoticeSource, String, bool)> {
+    let mut notices: Vec<(NoticeSource, String, bool)> = harness
+        .app
+        .notices
+        .store()
+        .newest_first()
+        .into_iter()
+        .map(|notice| (notice.source(), notice.summary().to_string(), notice.read()))
+        .collect();
+    notices.reverse();
+    notices
+}
+
+#[test]
+fn every_run_step_files_its_notice_when_all_are_asked_for() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_every_run_step(&mut harness);
+    assert_eq!(
+        filed(&harness),
+        [
+            (NoticeSource::Run, "Run 1 queued".to_string(), true),
+            (NoticeSource::Run, "Run 2 finished".to_string(), false),
+            (NoticeSource::RunFailed, "Run 3 failed".to_string(), false),
+            (
+                NoticeSource::RunFailed,
+                "Run 4 was killed".to_string(),
+                false
+            ),
+        ]
+    );
+    assert_eq!(harness.app.notices.store().unread(), 3);
+}
+
+#[test]
+fn failures_files_only_failed_and_killed_runs() {
+    let mut harness = run_notices(RunNotifications::Failures);
+    file_every_run_step(&mut harness);
+    assert_eq!(
+        filed(&harness),
+        [
+            (NoticeSource::RunFailed, "Run 3 failed".to_string(), false),
+            (
+                NoticeSource::RunFailed,
+                "Run 4 was killed".to_string(),
+                false
+            ),
+        ]
+    );
+}
+
+#[test]
+fn off_files_no_run_notice() {
+    let mut harness = run_notices(RunNotifications::Off);
+    file_every_run_step(&mut harness);
+    let frame = harness.draw();
+    assert!(harness.app.notices.store().is_empty());
+    assert!(!toast_shown(&harness), "{frame}");
+}
+
+#[test]
+fn the_other_run_steps_file_nothing() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunStarted, 1, RunStatus::Running);
+    file_run(&mut harness, HookEvent::RunPaused, 1, RunStatus::Paused);
+    file_run(&mut harness, HookEvent::RunResumed, 1, RunStatus::Running);
+    file_run(&mut harness, HookEvent::RunStashed, 2, RunStatus::Stashed);
+    file_run(&mut harness, HookEvent::RunRemoved, 2, RunStatus::Stashed);
+    assert!(harness.app.notices.store().is_empty());
+}
+
+#[test]
+fn a_run_this_ui_queued_toasts_but_is_never_unread() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunQueued, 7, RunStatus::Queued);
+    let frame = harness.draw();
+    assert!(toast_shown(&harness), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 7 queued"), "{frame}");
+    assert_eq!(harness.app.notices.store().unread(), 0);
+    assert!(!frame.contains("notifications ●"), "{frame}");
+}
+
+#[test]
+fn a_muted_run_notice_draws_no_toast_but_still_counts() {
+    let mut harness = run_notices(RunNotifications::All);
+    harness.press_event(alt(KeyCode::Char('z')));
+    file_run(&mut harness, HookEvent::RunCompleted, 2, RunStatus::Success);
+    let frame = harness.draw();
+    assert!(!toast_shown(&harness), "{frame}");
+    assert_eq!(harness.app.notices.store().unread(), 1);
+    assert!(frame.contains("● 1 (muted)"), "{frame}");
+}
+
+#[test]
+fn a_finished_run_toasts_in_the_completed_colour() {
+    let mut harness = run_notices(RunNotifications::All);
+    harness.app.handle_msg(UiMsg::RunNotice {
+        hook: HookEvent::RunCompleted,
+        run: Box::new(RunRecord {
+            label: Some("nightly-tests".to_string()),
+            ..record(12, "default", RunStatus::Success)
+        }),
+    });
+    let frame = harness.draw();
+    assert_welcome_snapshot("run_finished_toast_80x24", &frame);
+    assert!(row_text(&harness, 0).contains("✓ Run"), "{frame}");
+    assert!(row_text(&harness, 1).contains("nightly-tests"), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 12 finished"), "{frame}");
+
+    harness.app.set_no_color(false);
+    harness.render();
+    let glyph = cell_at(&harness, 0, "✓ Run");
+    assert_eq!(glyph.fg, harness.app.theme.notice_event.fg.unwrap());
+}
+
+#[test]
+fn a_failed_run_toasts_in_the_failed_colour() {
+    let mut harness = run_notices(RunNotifications::All);
+    file_run(&mut harness, HookEvent::RunFailed, 13, RunStatus::Failed);
+    let frame = harness.draw();
+    assert_welcome_snapshot("run_failed_toast_80x24", &frame);
+    assert!(row_text(&harness, 0).contains("✗ Run failed"), "{frame}");
+    assert!(row_text(&harness, 1).contains("default"), "{frame}");
+    assert!(row_text(&harness, 2).contains("Run 13 failed"), "{frame}");
+
+    harness.app.set_no_color(false);
+    harness.render();
+    let glyph = cell_at(&harness, 0, "✗ Run failed");
+    assert_eq!(glyph.fg, harness.app.theme.notice_failed.fg.unwrap());
 }

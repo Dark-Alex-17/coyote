@@ -5,6 +5,8 @@ use crate::config::{
     AppConfig, Config, labeled_session_names, list_agents_for_humans, sanitize_display_text,
     session_scope_dirs,
 };
+use crate::runs::completion;
+use crate::runs::model::RunRecord;
 use crate::vault::Vault;
 use clap_complete::{CompletionCandidate, Shell, generate};
 use clap_complete_nushell::Nushell;
@@ -158,6 +160,36 @@ fn session_candidates(cur: &str, agent: Option<&str>) -> Vec<CompletionCandidate
             CompletionCandidate::new(sanitize_display_text(&name))
                 .help(Some(scope.to_string().into()))
         })
+        .collect()
+}
+
+pub(super) fn run_group_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    completion::group_names()
+        .into_iter()
+        .filter(|name| name.starts_with(&*cur))
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+pub(super) fn run_id_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    run_id_candidates(current, |_| true)
+}
+
+pub(super) fn unfinished_run_id_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    run_id_candidates(current, |run| !run.status.is_finished())
+}
+
+fn run_id_candidates(
+    current: &OsStr,
+    filter: impl Fn(&RunRecord) -> bool,
+) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    completion::run_ids(filter)
+        .into_iter()
+        .map(|(id, task)| (id.to_string(), task))
+        .filter(|(id, _)| id.starts_with(&*cur))
+        .map(|(id, task)| CompletionCandidate::new(id).help(Some(task.into())))
         .collect()
 }
 
@@ -483,5 +515,93 @@ mod tests {
             assert!(default_sessions_dir().starts_with(&guard.path));
         }
         assert_eq!(default_sessions_dir(), junk);
+    }
+
+    #[test]
+    #[serial]
+    fn runs_submit_offers_what_the_shell_completers_offer() {
+        let _guard = TestConfigDirGuard::new("completer-runs-submit");
+        fs::create_dir_all(paths::roles_dir()).unwrap();
+        fs::write(paths::role_file("reviewer"), "Review.\n").unwrap();
+        seed(&paths::macros_dir(), "nightly");
+        seed(&paths::rags_dir(), "docs");
+        seed(&default_sessions_dir(), "standup");
+
+        type Completer = fn(&OsStr) -> Vec<CompletionCandidate>;
+        let completers: [(&str, Completer); 9] = [
+            ("-m", model_completer),
+            ("--model", model_completer),
+            ("-a", agent_completer),
+            ("-r", role_completer),
+            ("--role", role_completer),
+            ("--rag", rag_completer),
+            ("--macro", macro_completer),
+            ("-s", session_completer),
+            ("--session", session_completer),
+        ];
+        for (flag, completer) in completers {
+            let shell = labeled(completer(OsStr::new("")));
+            // The model list is cached for the whole process, so what it
+            // holds depends on which test loaded it first.
+            if !matches!(flag, "-m" | "--model") {
+                assert!(!shell.is_empty(), "{flag}");
+            }
+            assert_eq!(
+                crate::repl::runs::completions(&["submit", flag, ""]),
+                shell,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn run_completers_offer_nothing_and_start_nothing_without_a_daemon() {
+        let _guard = TestConfigDirGuard::new("completer-runs-none");
+        let runs_dir = crate::runs::paths::RunsPaths::resolve().dir().to_path_buf();
+
+        assert!(run_group_completer(OsStr::new("")).is_empty());
+        assert!(run_id_completer(OsStr::new("")).is_empty());
+        assert!(unfinished_run_id_completer(OsStr::new("")).is_empty());
+
+        assert!(!runs_dir.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn run_completers_read_the_tui_snapshot_and_filter_by_prefix() {
+        use crate::runs::model::test_support::record;
+        use crate::runs::model::{GroupStatus, RunGroup, RunStatus, RunsSnapshot};
+        let _guard = TestConfigDirGuard::new("completer-runs-tui");
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        completion::cache_snapshot(RunsSnapshot {
+            groups: vec![RunGroup {
+                name: "reviews".to_string(),
+                status: GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: vec![
+                RunRecord {
+                    prompt: Some("Review the pull request\nin detail".to_string()),
+                    ..record(7, "reviews", RunStatus::Running)
+                },
+                record(12, "reviews", RunStatus::Failed),
+            ],
+        });
+
+        assert_eq!(
+            candidate_names(&run_group_completer(OsStr::new("rev"))),
+            ["reviews"]
+        );
+        assert!(run_group_completer(OsStr::new("x")).is_empty());
+        assert_eq!(
+            labeled(unfinished_run_id_completer(OsStr::new(""))),
+            [("7".to_string(), Some("Review the pull request".to_string()))]
+        );
+        assert_eq!(
+            candidate_names(&run_id_completer(OsStr::new(""))),
+            ["7", "12"]
+        );
+        assert_eq!(candidate_names(&run_id_completer(OsStr::new("1"))), ["12"]);
     }
 }

@@ -1129,6 +1129,159 @@ mod queue_vi_and_headless {
         );
     }
 
+    /// The start of the prompt coyote sends after a forced reply; it lives
+    /// only in requests.
+    const RESUME_MARK: &str = "Automatic message from coyote, not from the user";
+
+    /// On Claude, a line sent during a tool round makes the next request
+    /// forbid tool calls; its text reply is shown as assistant text, and the
+    /// request after it allows tools again and ends with the resume prompt.
+    /// The saved session keeps the reply and never the resume prompt, and a
+    /// resumed session shows the reply.
+    #[test]
+    fn a_line_sent_mid_turn_gets_a_visible_reply() {
+        let dir = fresh_config_dir("forced-reply-claude");
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("noted, still on it f7r".to_string()),
+            Reply::Text("all done f7r".to_string()),
+        ]);
+        write_fake_claude_config(&dir, &fake);
+        replace_in_config(&dir, "save_session: false", "save_session: true");
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("forced-f7r", PTY_DEADLINE).unwrap();
+
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work f7r\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
+        );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going f7r\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done f7r", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+        repainted_frame_showing(&mut pty, "noted, still on it f7r", "the forced reply");
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 3, "{}", bodies.join("\n---\n"));
+        let forced: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(
+            bodies[1].contains("how is it going f7r"),
+            "the line did not ride the tool round:\n{}",
+            bodies[1]
+        );
+        assert_eq!(
+            forced["tool_choice"],
+            serde_json::json!({"type": "none"}),
+            "{}",
+            bodies[1]
+        );
+        assert!(
+            forced["tools"].is_array(),
+            "the tools were not declared:\n{}",
+            bodies[1]
+        );
+        assert!(
+            !forced["messages"].to_string().contains("cache_control"),
+            "the forced request marked a message for caching:\n{}",
+            bodies[1]
+        );
+        let last_tool_cached = forced["tools"]
+            .as_array()
+            .and_then(|tools| tools.last())
+            .is_some_and(|tool| tool["cache_control"].is_object());
+        let last_system_cached = forced["system"]
+            .as_array()
+            .and_then(|blocks| blocks.last())
+            .is_some_and(|block| block["cache_control"].is_object());
+        assert!(
+            last_tool_cached || last_system_cached,
+            "the forced request dropped the tools and system cache marks:\n{}",
+            bodies[1]
+        );
+        let resumed: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+        assert!(resumed.get("tool_choice").is_none(), "{}", bodies[2]);
+        let sent = messages(&bodies[2]);
+        let (role, text, _, _) = sent.last().unwrap();
+        assert!(
+            role == "user" && text.contains(RESUME_MARK),
+            "the request after the reply does not end with the resume prompt:\n{}",
+            bodies[2]
+        );
+        assert!(
+            bodies[2].contains("noted, still on it f7r"),
+            "the reply was not sent back:\n{}",
+            bodies[2]
+        );
+        quit_and_check(&mut pty);
+        let stored: Vec<PathBuf> = files_containing(&dir, RESUME_MARK)
+            .into_iter()
+            .filter(|path| path.extension().is_none_or(|ext| ext != "log"))
+            .collect();
+        assert_eq!(
+            stored,
+            Vec::<PathBuf>::new(),
+            "the resume prompt was stored"
+        );
+
+        let mut pty = spawn_tui_with_args(&dir, &[], &["-s", "forced-f7r"]);
+        pty.wait_for("previous conversation", PTY_DEADLINE)
+            .expect("the resumed history never showed its divider");
+        let frame = repainted_frame_showing(&mut pty, "all done f7r", "the resumed history");
+        assert!(
+            squeezed(&frame).contains(&squeezed("noted, still on it f7r")),
+            "the resumed history does not show the forced reply:\n{frame}"
+        );
+        assert!(!frame.contains("Automatic message"), "{frame}");
+        quit_and_check(&mut pty);
+    }
+
+    /// Only Claude through Anthropic's API is forced: on an
+    /// OpenAI-compatible model the request carrying a line sent mid-turn
+    /// leaves tool_choice unset and no text-only request follows it.
+    #[test]
+    fn a_line_sent_mid_turn_is_not_forced_on_an_openai_compatible_model() {
+        let dir = fresh_config_dir("unforced-openai");
+        let _guard = TempDirGuard(dir.clone());
+        let tool_a = dir.join("tool-a");
+        let fake = FakeLlm::start(vec![
+            sleep_call(&tool_a),
+            Reply::Text("all done u5n".to_string()),
+        ]);
+        write_fake_llm_config(&dir, &fake);
+        write_tool(&dir, "fixture_sleep.sh", SLEEP_TOOL);
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+
+        let turn_at = pty.raw().len();
+        pty.send(b"start the work u5n\r").unwrap();
+        wait_for_file(
+            &mut pty,
+            &dir.join("tool-a-started"),
+            "the sleep tool's start marker",
+        );
+        pty.read_for(Duration::from_millis(300));
+        pty.send(b"how is it going u5n\r").unwrap();
+        pty.read_for(Duration::from_millis(800));
+        fs::write(dir.join("tool-a-release"), b"").unwrap();
+        wait_for_squeezed_after(&mut pty, "all done u5n", turn_at, "the turn's last reply");
+        wait_until_no_pending(&mut pty);
+
+        let bodies = fake.bodies();
+        assert_eq!(bodies.len(), 2, "{}", bodies.join("\n---\n"));
+        assert!(bodies[1].contains("how is it going u5n"), "{}", bodies[1]);
+        let after: serde_json::Value = serde_json::from_str(&bodies[1]).unwrap();
+        assert!(after.get("tool_choice").is_none(), "{}", bodies[1]);
+        quit_and_check(&mut pty);
+    }
+
     /// A root agent that may spawn agents on the `fake` client, and the
     /// `kid` it spawns on the `kidfake` client. Only `fake` follows
     /// `write_config`: under `write_fake_claude_config` the boss speaks the
@@ -2042,8 +2195,10 @@ mod key_help_discovery {
     const HELP_MARK: &str = "Suspend to the shell";
     /// The roster's legend.
     const ROSTER_MARK: &str = TASKS_HINT;
-    const IDLE_HINT: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
-    const TEXT_HINT: &str = "Alt+T = tasks  Alt+S = threads  Ctrl+X = todo";
+    const IDLE_HINT: &str =
+        "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+    const TEXT_HINT: &str =
+        "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
 
     fn boot(scenario: &str, extra: &str) -> (TempDirGuard, Pty) {
         let dir = fresh_config_dir(scenario);
@@ -2165,7 +2320,8 @@ mod editor_status_history_reset_and_bare_agent {
     //! clearing the composer, accepting a Ctrl+R
     //! match, prefilling from the rewind picker or taking a queued line back
     //! each end the history walk so the next Up starts from the newest
-    //! entry; a bare `.agent` (usage only) is not a rewind barrier; the
+    //! entry; a bare `.agent` opens the Agents pop-up and is not a rewind
+    //! barrier, and the pop-up lists agents from disk and starts them; the
     //! headless creation gate for `.role <new>` / `.macro <new>` speaks one
     //! sentence skeleton shared with the headless prompter's refusal. The
     //! built binary on a pseudo-terminal, a scripted fake model where a tool
@@ -2429,6 +2585,58 @@ mod editor_status_history_reset_and_bare_agent {
             walk,
             [both, both, "old-m3l", both, both, ""],
             "Up x3, Down x3"
+        );
+    }
+
+    /// The same two entries walked with Ctrl+P and Ctrl+N: they climb and
+    /// descend inside the recalled two-line entry and leave it from its
+    /// edge lines, as Up and Down do.
+    #[test]
+    fn ctrl_p_and_ctrl_n_walk_through_a_recalled_multi_line_entry() {
+        const CTRL_J: &[u8] = b"\n";
+        const CTRL_P: &[u8] = b"\x10";
+        const CTRL_N: &[u8] = b"\x0e";
+        let dir = fresh_config_dir("history-multi-line-ctrl-p-n");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(40, 100).unwrap();
+        pty.read_for(Duration::from_millis(400));
+        dry_run_exchange(&mut pty, "old-c4m");
+        key(&mut pty, b"top-c4m");
+        key(&mut pty, CTRL_J);
+        key(&mut pty, b"bottom-c4m");
+        let at = pty.raw().len();
+        pty.send(b"\r").unwrap();
+        let cell = squeezed("\u{258E} top-c4m");
+        assert!(
+            pty.read_until(at, PTY_DEADLINE, |raw| squeezed(&stripped(raw))
+                .contains(&cell)),
+            "the two-line prompt was not sent:\n{}",
+            squeezed(&since(&pty, at))
+        );
+        wait_until_no_turn_runs(&mut pty, "the two-line exchange");
+        let footer = "dryrun:dry-model";
+        let mut toggle = false;
+        let mut walk = Vec::new();
+        for chord in [CTRL_P, CTRL_P, CTRL_P, CTRL_N, CTRL_N, CTRL_N] {
+            key(&mut pty, chord);
+            let frame = next_frame(&mut pty, &mut toggle);
+            let draft = if shows_placeholder(&squeezed(&frame)) {
+                String::new()
+            } else {
+                composer_row_with_footer(&frame, footer)
+            };
+            walk.push(draft);
+        }
+        clear_any_draft(&mut pty);
+        quit_clearing_any_draft(&mut pty);
+        let both = "top-c4m bottom-c4m";
+        assert_eq!(
+            walk,
+            [both, both, "old-c4m", both, both, ""],
+            "Ctrl+P x3, Ctrl+N x3"
         );
     }
 
@@ -2732,15 +2940,189 @@ mod editor_status_history_reset_and_bare_agent {
     }
 
     // ---------------------------------------------------------------------
-    // A bare `.agent` is not a rewind barrier.
+    // A bare `.agent` opens the Agents pop-up and is not a rewind barrier.
     // ---------------------------------------------------------------------
 
-    /// `before`, a bare `.agent` (prints its usage, engages nothing),
-    /// `after`. The picker offers BOTH prompts with no stop notice; choosing
-    /// `before` pops both exchanges and prefills `before`; the composer then
-    /// runs another exchange.
+    /// Writes `agents/<name>/config.yaml` under `dir` with `extra` YAML
+    /// appended, and one saved session per `(name, messages, age_secs)`.
+    fn seed_agent(dir: &Path, name: &str, extra: &str, sessions: &[(&str, usize, u64)]) {
+        let agent_dir = dir.join("agents").join(name);
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {name}\ninstructions: be brief\n{extra}"),
+        )
+        .unwrap();
+        for (session, messages, age_secs) in sessions {
+            let body: String = (0..*messages)
+                .map(|i| format!("  - role: user\n    content: m{i}\n"))
+                .collect();
+            let path = agent_dir.join("sessions").join(format!("{session}.yaml"));
+            fs::write(&path, format!("model: dryrun:dry-model\nmessages:\n{body}")).unwrap();
+            let when = std::time::SystemTime::now() - Duration::from_secs(*age_secs);
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+    }
+
+    /// Agents read from disk: rows carry the description and saved-session
+    /// count (`-` for none); the pane lists variables (no default =
+    /// required) and starters; Enter on an agent with variables opens the
+    /// start chooser with saved sessions newest first; Esc backs out of the
+    /// chooser, then closes the pop-up; Enter on an agent with no variables
+    /// and no sessions starts it directly.
     #[test]
-    fn a_bare_dot_agent_usage_print_is_not_a_rewind_barrier() {
+    fn the_agents_popup_lists_agents_from_disk_and_starts_them() {
+        const ROWS: u16 = 40;
+        const COLS: u16 = 130;
+        let dir = fresh_config_dir("agents-popup-disk");
+        let _guard = TempDirGuard(dir.clone());
+        write_dry_run_config_with(&dir, "");
+        seed_agent(&dir, "alpha", "description: Plain helper q7a\n", &[]);
+        seed_agent(
+            &dir,
+            "writer",
+            "description: Drafts posts q7w\n\
+             variables:\n\
+             \x20 - name: audience\n\
+             \x20   description: who reads it\n\
+             \x20 - name: tone\n\
+             \x20   description: voice\n\
+             \x20   default: friendly\n\
+             conversation_starters:\n\
+             \x20 - Draft a post q7s\n",
+            &[("old-draft", 1, 20 * 86_400), ("new-draft", 3, 3 * 86_400)],
+        );
+        let mut pty = spawn_tui(&dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(ROWS, COLS).unwrap();
+        pty.read_for(Duration::from_millis(400));
+
+        let mut misses: Vec<String> = Vec::new();
+        pty.send(b".agent\r").unwrap();
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            let f = squeezed(f);
+            f.contains("\u{250c}Agents") && f.contains("q7w")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        // Built-in agents are listed too, so rows are found by their seeded
+        // description markers rather than by position.
+        let row = |grid: &[String], marker: &str| grid.iter().position(|r| r.contains(marker));
+        let text = |at: Option<usize>| at.map(|i| grid[i].clone()).unwrap_or_default();
+        let alpha = squeezed(&text(row(&grid, "q7a")));
+        if !(alpha.contains("alphaPlainhelperq7a-")) {
+            misses.push(format!(
+                "the alpha row lacks its description and `-`:\n{frame}"
+            ));
+        }
+        let writer = squeezed(&text(row(&grid, "q7w")));
+        if !(writer.contains("writerDraftspostsq7w2")) {
+            misses.push(format!(
+                "the writer row lacks its description and 2 sessions:\n{frame}"
+            ));
+        }
+
+        let walk_to = |pty: &mut Pty, grid: &[String], marker: &str| {
+            let target = row(grid, marker).expect("seeded row is listed");
+            let cursor = row(grid, "\u{25b8} ").expect("a row is highlighted");
+            let step = if target > cursor { DOWN } else { UP };
+            for _ in 0..target.abs_diff(cursor) {
+                key(pty, step);
+            }
+        };
+        walk_to(&mut pty, &grid, "q7w");
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| squeezed(f).contains("q7s"));
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        for want in [
+            "Variables",
+            "audience*required",
+            "tonedefaultfriendly",
+            "Starters",
+            "1.Draftapostq7s",
+            "onlywhile'writer'isrunning",
+        ] {
+            if !flat.contains(want) {
+                misses.push(format!("the writer pane lacks `{want}`:\n{frame}"));
+            }
+        }
+
+        key(&mut pty, b"\r");
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            squeezed(f).contains("Resumeasavedsession")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if !flat.contains("Startwriter") || !flat.contains("Newsession") {
+            misses.push(format!("Enter on writer opened no start chooser:\n{frame}"));
+        }
+        match (flat.find("new-draft"), flat.find("old-draft")) {
+            (Some(new), Some(old)) if new < old => {}
+            _ => misses.push(format!(
+                "saved sessions are not listed newest first:\n{frame}"
+            )),
+        }
+        let notes = ["3d·3messages", "20d·1message"]; // debris-exempt: the dot is the note's separator
+        if !notes.iter().all(|note| flat.contains(note)) {
+            misses.push(format!("session ages/message counts are off:\n{frame}"));
+        }
+
+        key(&mut pty, ESC);
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            !squeezed(f).contains("Resumeasavedsession")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if flat.contains("Resumeasavedsession") || !flat.contains("\u{250c}Agents") {
+            misses.push(format!(
+                "Esc in the chooser did not return to the list:\n{frame}"
+            ));
+        }
+
+        // alpha (no variables, no sessions): Enter starts it directly.
+        walk_to(&mut pty, &grid, "q7a");
+        key(&mut pty, b"\r");
+        pty.read_for(Duration::from_millis(1500));
+        let at = repaint_until(&mut pty, ROWS, COLS, |f| {
+            !squeezed(f).contains("\u{250c}Agents")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let frame = grid.join("\n");
+        let flat = squeezed(&frame);
+        if flat.contains("\u{250c}Agents") || flat.contains("Startalpha") {
+            misses.push(format!("Enter on alpha did not close the pop-up:\n{frame}"));
+        }
+        if !grid
+            .iter()
+            .any(|r| r.starts_with("alpha . dryrun:dry-model"))
+        {
+            misses.push(format!(
+                "the status line does not show 'alpha' started:\n{frame}"
+            ));
+        }
+        quit_clearing_any_draft(&mut pty);
+        assert!(
+            misses.is_empty(),
+            "{} agents pop-up expectation(s) missed:\n\n{}",
+            misses.len(),
+            misses.join("\n\n")
+        );
+    }
+
+    /// `before`, a bare `.agent` (opens the Agents pop-up, which Esc
+    /// closes, and engages nothing), `after`. The picker offers BOTH
+    /// prompts with no stop notice; choosing `before` pops both exchanges
+    /// and prefills `before`; the composer then runs another exchange.
+    #[test]
+    fn a_bare_dot_agent_opens_its_popup_and_is_not_a_rewind_barrier() {
         let dir = fresh_config_dir("bare-agent");
         let _guard = TempDirGuard(dir.clone());
         write_dry_run_config_with(&dir, "");
@@ -2750,18 +3132,28 @@ mod editor_status_history_reset_and_bare_agent {
         pty.read_for(Duration::from_millis(400));
 
         dry_run_exchange(&mut pty, "before-w4a");
-        let agent_at = pty.raw().len();
         pty.send(b".agent\r").unwrap();
-        pty.read_for(Duration::from_millis(2000));
-        let printed = since(&pty, agent_at);
-        let flat = squeezed(&printed);
+        let open_at = repaint_until(&mut pty, 60, 100, |f| {
+            squeezed(f).contains("\u{250c}Agents")
+        });
+        let open = since(&pty, open_at);
+        let flat = squeezed(&open);
         assert!(
-            flat.contains(".agent"),
-            "the bare `.agent` command left no cell:\n{printed}"
+            flat.contains("\u{250c}Agents"),
+            "the bare `.agent` command opened no Agents pop-up:\n{open}"
         );
         assert!(
-            !flat.contains("Rewindto"),
-            "a bare `.agent` opened the rewind picker?\n{printed}"
+            !flat.contains("Usage:") && !flat.contains("Rewindto"),
+            "a bare `.agent` reached the REPL or opened the rewind picker:\n{open}"
+        );
+        key(&mut pty, ESC);
+        let closed_at = repaint_until(&mut pty, 60, 100, |f| {
+            !squeezed(f).contains("\u{250c}Agents")
+        });
+        let closed = since(&pty, closed_at);
+        assert!(
+            !squeezed(&closed).contains("\u{250c}Agents"),
+            "Esc did not close the Agents pop-up:\n{closed}"
         );
         dry_run_exchange(&mut pty, "after-w4a");
 
@@ -2774,14 +3166,14 @@ mod editor_status_history_reset_and_bare_agent {
         }
         if !band_flat.contains("before-w4a") {
             misses.push(format!(
-                "a bare `.agent` (usage only) cut the rewind rows: `before-w4a` is not offered:\n\
+                "a bare `.agent` (pop-up only) cut the rewind rows: `before-w4a` is not offered:\n\
              {picker}"
             ));
         }
         if squeezed(&since(&pty, picker_at)).contains(&squeezed(STOP_NOTICE)) {
             misses.push(format!(
-                "the picker says it stops at a session command though `.agent` only printed its \
-             usage:\n{}",
+                "the picker says it stops at a session command though `.agent` only opened its \
+             pop-up:\n{}",
                 since(&pty, picker_at)
             ));
         }

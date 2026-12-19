@@ -8,6 +8,7 @@ mod placeholder_edit;
 mod printer;
 mod prompt;
 pub(crate) mod replay;
+pub(crate) mod runs;
 
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
@@ -26,7 +27,7 @@ use self::prompt::ReplPrompt;
 
 use crate::client::native_format::with_native_format_fallback;
 use crate::client::{
-    Client, Message, MessageRole, Model, ProviderRefusal, call_chat_completions,
+    Client, Message, MessageRole, Model, ModelType, ProviderRefusal, call_chat_completions,
     call_chat_completions_streaming, call_chat_completions_streaming_quiet, init_client, oauth,
     refusal_category_label,
 };
@@ -35,6 +36,7 @@ use crate::config::add_client::{
     added_client_message,
 };
 use crate::config::mesh_digest::MeshDigestHook;
+use crate::config::remove_client::remove_client;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
     MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
@@ -74,10 +76,10 @@ use log::warn;
 use parking_lot::RwLock;
 use reedline::CursorConfig;
 use reedline::{
-    ColumnarMenu, EditCommand, EditMode, Emacs, FileBackedHistory, KeyCode, KeyModifiers,
-    Keybindings, Reedline, ReedlineEvent, ReedlineMenu, ValidationResult, Validator, Vi,
-    default_emacs_keybindings, default_vi_insert_keybindings, default_vi_normal_keybindings,
-    default_vi_visual_keybindings,
+    ColumnarMenu, EditCommand, EditMode, Emacs, FileBackedHistory, History, HistoryItem,
+    HistoryItemId, HistorySessionId, KeyCode, KeyModifiers, Keybindings, Reedline, ReedlineEvent,
+    ReedlineMenu, SearchQuery, ValidationResult, Validator, Vi, default_emacs_keybindings,
+    default_vi_insert_keybindings, default_vi_normal_keybindings, default_vi_visual_keybindings,
 };
 use reedline::{MenuBuilder, Signal};
 use sha2::{Digest, Sha256};
@@ -128,6 +130,37 @@ pub(crate) const SET_USAGE: &str = "Usage: .set <key> <value>...";
 pub(crate) const TUI_REDRAW_SESSION_NOTE: &str = "The transcript already shows this session's history: scroll up, or press Ctrl+T for the transcript view.";
 pub(crate) const REASONING_USAGE: &str = "Usage: .reasoning <level>";
 const AUTHENTICATE_USAGE: &str = "Usage: .authenticate [<client>]";
+const MODEL_USAGE: &str = "Usage: .model <name> (add a provider with .client add)";
+const MCP_USAGE: &str = r#"Usage:
+    .mcp add <name> -- <cmd> [args] # Add a stdio MCP server to mcp.json
+    .mcp add <name> --url <url>     # Add an http MCP server to mcp.json
+    .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
+    .mcp enable <server_name>       # Enable a single MCP server in the current context
+    .mcp disable <server_name>      # Disable a single MCP server in the current context"#;
+const TOOL_USAGE: &str = r#"Usage:
+    .tool enable <name>             # Enable a single tool in the current context
+    .tool disable <name>            # Disable a single tool in the current context"#;
+const ROLE_USAGE: &str = r#"Usage:
+    .role <name>                    # If the role exists, switch to it; otherwise, create a new role
+    .role <name> [text]...          # Temporarily switch to the role, send the text, and switch back"#;
+const SKILL_USAGE: &str = r#"Usage:
+    .skill loaded                   # List currently-loaded skills
+    .skill load <name>              # Load a skill into the current context
+    .skill unload <name>            # Unload a loaded skill
+    .skill <name>                   # Open the skill in $EDITOR; create with a scaffold if missing
+                                    # (Use `.edit skill <name>` to edit an existing skill without the create-if-missing behavior.)"#;
+const SESSION_USAGE: &str = r#"Usage:
+    .session                        # Start a temporary session
+    .session <name>                 # If the session exists, open it; otherwise, create a new session"#;
+const RAG_USAGE: &str = r#"Usage:
+    .rag                            # Start a temporary RAG
+    .rag <name>                     # If the RAG exists, use it; otherwise, create a new RAG
+    .rag attach <name>              # Attach to a pre-existing external RAG"#;
+const AGENT_USAGE: &str = "Usage: .agent <agent-name> [session-name] [key=value]...";
+const VAULT_USAGE: &str = "Usage: .vault <add|get|update|delete|list> [name]";
+const CLIENT_USAGE: &str = r#"Usage:
+    .client add                     # Add a model provider client to the config
+    .client remove <name>           # Remove a client from the config"#;
 
 /// Brackets one user-visible turn at an outer boundary (`ask`,
 /// `start_directive`, `shell_execute`): `enter` fires `turn.started`, and
@@ -199,7 +232,7 @@ pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     5. Otherwise, continue with the next pending item now. Call tools immediately."
 };
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -221,6 +254,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
         ReplCommand::new(
             ".authenticate",
             "Authenticate a client via OAuth: the current model's, or the one named",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mcp add",
+            "Add an MCP server to the MCP config",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -299,6 +337,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
             AssertState::pass(),
         ),
         ReplCommand::new(
+            ".runs",
+            "List the runs commands: show, follow and control the queued runs",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
             ".tool enable",
             "Enable a single tool in the current context",
             AssertState::True(StateFlags::FUNCTION_CALLING),
@@ -322,6 +365,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 81]> = LazyLock::new(|| {
         ReplCommand::new(
             ".client",
             "Manage model provider clients",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".client remove",
+            "Remove a model provider client from the config",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -911,7 +959,7 @@ impl Repl {
             let ctx = ctx.read();
             let history_path = paths::repl_history_file(&ctx.session);
             if let Ok(history) = FileBackedHistory::with_file(1000, history_path) {
-                editor = editor.with_history(Box::new(history));
+                editor = editor.with_history(Box::new(SecretFilteringHistory(history)));
             }
         }
 
@@ -1049,6 +1097,60 @@ impl Validator for ReplValidator {
     }
 }
 
+/// Keeps `.mcp add` lines that hold a literal secret out of the history.
+struct SecretFilteringHistory(FileBackedHistory);
+
+impl History for SecretFilteringHistory {
+    /// A skipped line comes back without an id, as `FileBackedHistory` returns
+    /// an immediate repeat, so reedline never updates or loads it by id.
+    fn save(&mut self, item: HistoryItem) -> reedline::Result<HistoryItem> {
+        if mcp::manage::line_holds_literal_secret(&item.command_line) {
+            return Ok(HistoryItem { id: None, ..item });
+        }
+        self.0.save(item)
+    }
+
+    fn load(&self, id: HistoryItemId) -> reedline::Result<HistoryItem> {
+        self.0.load(id)
+    }
+
+    fn count(&self, query: SearchQuery) -> reedline::Result<i64> {
+        self.0.count(query)
+    }
+
+    fn count_all(&self) -> reedline::Result<i64> {
+        self.0.count_all()
+    }
+
+    fn search(&self, query: SearchQuery) -> reedline::Result<Vec<HistoryItem>> {
+        self.0.search(query)
+    }
+
+    fn update(
+        &mut self,
+        id: HistoryItemId,
+        updater: &dyn Fn(HistoryItem) -> HistoryItem,
+    ) -> reedline::Result<()> {
+        self.0.update(id, updater)
+    }
+
+    fn clear(&mut self) -> reedline::Result<()> {
+        self.0.clear()
+    }
+
+    fn delete(&mut self, id: HistoryItemId) -> reedline::Result<()> {
+        self.0.delete(id)
+    }
+
+    fn sync(&mut self) -> io::Result<()> {
+        self.0.sync()
+    }
+
+    fn session(&self) -> Option<HistorySessionId> {
+        self.0.session()
+    }
+}
+
 pub async fn run_repl_command(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
@@ -1094,6 +1196,11 @@ async fn dispatch_repl_line(
     }
     match parse_command(line, prefix) {
         Some((cmd, args)) => match cmd.as_ref() {
+            name if let Some(usage) = help_usage(ctx, name, args) => {
+                // `io::stdout()` instead of `println!`: libtest diverts only the
+                // print macros, so a test capturing fd 1 sees this line.
+                writeln!(io::stdout(), "{}", ctx.render_hints(usage))?;
+            }
             ".help" => {
                 dump_repl_help(ctx.command_prefix());
             }
@@ -1107,10 +1214,7 @@ async fn dispatch_repl_line(
                     let app = Arc::clone(&ctx.app.config);
                     ctx.set_model_on_role_like(app.as_ref(), name)?;
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints("Usage: .model <name> (add a provider with .client add)")
-                ),
+                None => println!("{}", ctx.render_hints(MODEL_USAGE)),
             },
             ".authenticate" => {
                 let mut words = args.unwrap_or_default().split_whitespace();
@@ -1120,7 +1224,9 @@ async fn dispatch_repl_line(
                 }
                 let clients = ctx.app.config.clients.clone();
                 let (client_name, provider) = match named {
-                    Some(name) => resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?,
+                    Some(name) => {
+                        resolve_oauth_client(Some(name), &clients, ctx.prompter.as_ref())?
+                    }
                     None => {
                         let current_model = ctx.current_model().clone();
                         let app = Arc::clone(&ctx.app.config);
@@ -1139,6 +1245,7 @@ async fn dispatch_repl_line(
                     &client_name,
                     ctx.prompter.as_ref(),
                     &Origin::from(&*ctx),
+                    &abort_signal,
                 )
                 .await?;
             }
@@ -1148,11 +1255,43 @@ async fn dispatch_repl_line(
                     let sub = parts.next().unwrap_or("").trim();
                     let rest = parts.next().map(str::trim).unwrap_or("");
                     match sub {
+                        "add" => {
+                            let usage = crate::cli::McpAddLine::usage();
+                            let (words, command) = split_args_text(rest, cfg!(windows));
+                            if rest.is_empty() || words.iter().any(|w| w == "-h" || w == "--help") {
+                                println!("{}", ctx.render_hints(&usage));
+                            } else {
+                                let line = match crate::cli::McpAddLine::parse_words(&words) {
+                                    Ok(line) => line,
+                                    Err(reason) => {
+                                        bail!("{reason}\n{}", ctx.render_hints(&usage))
+                                    }
+                                };
+                                let (mut command, mut tail) =
+                                    split_args_text(command, cfg!(windows));
+                                while !tail.is_empty() {
+                                    let (words, next) = split_args_text(tail, cfg!(windows));
+                                    command.push("--".to_string());
+                                    command.extend(words);
+                                    tail = next;
+                                }
+                                let spec = mcp::manage::McpAddSpec::from_line(line, command);
+                                let outcome = mcp::manage::add_server(
+                                    &spec,
+                                    &ctx.app.vault,
+                                    ctx.prompter.as_ref(),
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!("{}", ctx.render_hints(&format!("{e:#}")))
+                                })?;
+                                println!("{}", mcp_add_outcome_message(&spec.name, &outcome));
+                            }
+                        }
                         "auth" => {
                             if rest.is_empty() {
                                 println!("{}", ctx.render_hints("Usage: .mcp auth <server_name>"));
                             } else {
-                                let server_name = rest;
+                                let server_name = unquote_word(rest);
                                 let spec = mcp_auth_server_spec(ctx, server_name)?;
                                 if !spec.is_remote() {
                                     bail!(
@@ -1161,24 +1300,15 @@ async fn dispatch_repl_line(
                                         server_name
                                     );
                                 }
-                                let url = spec
-                                    .url
-                                    .as_deref()
-                                    .expect("validated: remote spec has url");
-                                let client_id =
-                                    spec.oauth.as_ref().and_then(|o| o.client_id.as_deref());
-                                let callback_port =
-                                    spec.oauth.as_ref().and_then(|o| o.callback_port);
-                                let redirect_host =
-                                    spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref());
+                                let url =
+                                    spec.url.as_deref().expect("validated: remote spec has url");
                                 mcp::oauth::run_mcp_oauth_flow(
                                     server_name,
                                     url,
-                                    client_id,
-                                    callback_port,
-                                    redirect_host,
+                                    spec.oauth.as_ref(),
                                     ctx.prompter.as_ref(),
                                     &Origin::from(&*ctx),
+                                    &abort_signal,
                                 )
                                 .await?;
                                 println!("Authentication saved.");
@@ -1202,10 +1332,7 @@ async fn dispatch_repl_line(
                         }
                         "enable" | "disable" => {
                             if rest.is_empty() {
-                                println!(
-                                    "Usage: {} {sub} <server_name>",
-                                    ctx.render_hints(".mcp")
-                                );
+                                println!("Usage: {} {sub} <server_name>", ctx.render_hints(".mcp"));
                             } else {
                                 ctx.toggle_mcp_server(sub, rest, abort_signal.clone())
                                     .await?;
@@ -1214,15 +1341,7 @@ async fn dispatch_repl_line(
                         _ => unknown_command(ctx)?,
                     }
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .mcp auth <server_name>         # Authenticate with an MCP server via OAuth
-    .mcp enable <server_name>       # Enable a single MCP server in the current context
-    .mcp disable <server_name>      # Disable a single MCP server in the current context"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(MCP_USAGE)),
             },
             ".tool" => match args {
                 Some(args) => {
@@ -1240,14 +1359,7 @@ async fn dispatch_repl_line(
                         _ => unknown_command(ctx)?,
                     }
                 }
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .tool enable <name>             # Enable a single tool in the current context
-    .tool disable <name>            # Disable a single tool in the current context"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(TOOL_USAGE)),
             },
             ".prompt" => {
                 let (words, _) = split_args_text(args.unwrap_or_default(), cfg!(windows));
@@ -1306,14 +1418,7 @@ async fn dispatch_repl_line(
                             .await?;
                     }
                 },
-                None => println!(
-                    "{}",
-                    ctx.render_hints(
-                        r#"Usage:
-    .role <name>                    # If the role exists, switch to it; otherwise, create a new role
-    .role <name> [text]...          # Temporarily switch to the role, send the text, and switch back"#
-                    )
-                ),
+                None => println!("{}", ctx.render_hints(ROLE_USAGE)),
             },
             ".skill" => {
                 let trimmed = args.map(str::trim).unwrap_or("");
@@ -1321,17 +1426,7 @@ async fn dispatch_repl_line(
                 let first = parts.next().unwrap_or("");
                 let rest = parts.next().map(str::trim).unwrap_or("");
                 match first {
-                    "" => println!(
-                        "{}",
-                        ctx.render_hints(
-                            r#"Usage:
-    .skill loaded                   # List currently-loaded skills
-    .skill load <name>              # Load a skill into the current context
-    .skill unload <name>            # Unload a loaded skill
-    .skill <name>                   # Open the skill in $EDITOR; create with a scaffold if missing
-                                    # (Use `.edit skill <name>` to edit an existing skill without the create-if-missing behavior.)"#
-                        )
-                    ),
+                    "" => println!("{}", ctx.render_hints(SKILL_USAGE)),
                     "loaded" => print!("{}", ctx.loaded_skills_listing()),
                     "load" => {
                         if rest.is_empty() {
@@ -1477,12 +1572,7 @@ async fn dispatch_repl_line(
                     }
                 }
                 None => {
-                    println!(
-                        "{}",
-                        ctx.render_hints(
-                            "Usage: .agent <agent-name> [session-name] [key=value]..."
-                        )
-                    )
+                    println!("{}", ctx.render_hints(AGENT_USAGE))
                 }
             },
             ".starter" => match args {
@@ -1794,14 +1884,8 @@ async fn dispatch_repl_line(
                         reset_continuation(ctx);
                         ctx.resume_auto_continue();
                         let input = Input::from_str(ctx, prompt, None)?;
-                        ask_with_branch(
-                            ctx,
-                            abort_signal.clone(),
-                            input,
-                            true,
-                            Some(Branch::Run),
-                        )
-                        .await?;
+                        ask_with_branch(ctx, abort_signal.clone(), input, true, Some(Branch::Run))
+                            .await?;
                     }
                     None => {
                         println!("{}", ctx.render_hints("Usage: .run <prompt>"))
@@ -1832,7 +1916,9 @@ async fn dispatch_repl_line(
                 _ => {
                     println!(
                         "{}",
-                        ctx.render_hints("Usage: .delete <role|session|rag|macro|skill|agent-data>")
+                        ctx.render_hints(
+                            "Usage: .delete <role|session|rag|macro|skill|agent-data>"
+                        )
                     )
                 }
             },
@@ -2043,10 +2129,7 @@ async fn dispatch_repl_line(
                     ctx.app.vault.list_secrets(true)?;
                 }
                 None | Some(_) => {
-                    println!(
-                        "{}",
-                        ctx.render_hints("Usage: .vault <add|get|update|delete|list> [name]")
-                    )
+                    println!("{}", ctx.render_hints(VAULT_USAGE))
                 }
             },
             ".mesh" => {
@@ -2057,9 +2140,20 @@ async fn dispatch_repl_line(
                     .await
                     .map_err(MeshVerbError::wrap)?;
             }
+            ".runs" => {
+                if ctx.macro_flag {
+                    bail!("Cannot perform this operation because you are in a macro")
+                }
+                runs::run(args).await;
+            }
             ".client" => match split_first_arg(args) {
                 Some(("add", None)) => add_client(ctx, &mut |line| println!("{line}")).await?,
-                _ => println!("{}", ctx.render_hints("Usage: .client add")),
+                Some(("remove", Some(name))) if !name.contains(char::is_whitespace) => {
+                    let message =
+                        remove_client(&paths::config_file(), name, Some(ctx.prompter.as_ref()))?;
+                    println!("{}", ctx.render_hints(&message));
+                }
+                _ => println!("{}", ctx.render_hints(CLIENT_USAGE)),
             },
             _ => {
                 let name = cmd.strip_prefix('.').unwrap_or(&cmd);
@@ -2102,6 +2196,18 @@ async fn dispatch_repl_line(
     }
 
     Ok(false)
+}
+
+fn mcp_add_outcome_message(name: &str, outcome: &mcp::manage::AddOutcome) -> String {
+    match outcome {
+        mcp::manage::AddOutcome::Added(path) => format!(
+            "✓ Added MCP server '{name}' to {}\nRestart coyote to load it.",
+            path.display()
+        ),
+        mcp::manage::AddOutcome::Declined => {
+            "Aborted. Use --force to overwrite without prompting.".to_string()
+        }
+    }
 }
 
 fn mcp_auth_server_spec(ctx: &RequestContext, server_name: &str) -> Result<mcp::McpServer> {
@@ -2400,11 +2506,15 @@ pub(crate) async fn info_output(ctx: &RequestContext, args: Option<&str>) -> Res
 pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Result<String> {
     match args.map(str::trim) {
         Some("prompts") => Ok(ctx.mcp_prompts_listing().await),
+        Some("runs") => runs::list_output(None).await,
+        Some(kind) if kind.starts_with("runs ") => {
+            runs::list_output(Some(kind["runs ".len()..].trim())).await
+        }
         Some(kind) => ctx.assets_listing(kind),
         None => Ok(format!(
             "{}\n",
             ctx.render_hints(
-                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles>"
+                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|runs [GROUP]>"
             )
         )),
     }
@@ -2597,6 +2707,15 @@ pub(crate) fn repl_command_names() -> impl Iterator<Item = &'static str> {
     REPL_COMMANDS.iter().map(ReplCommand::name)
 }
 
+/// Whether the command named exactly `name` in the help table may run under
+/// `flags`; `false` for a name the table does not list.
+pub(crate) fn command_allowed(name: &str, flags: StateFlags) -> bool {
+    REPL_COMMANDS
+        .iter()
+        .find(|cmd| cmd.name == name)
+        .is_some_and(|cmd| cmd.is_valid(flags))
+}
+
 fn dump_repl_help(prefix: CommandPrefix) {
     println!("{}", repl_help_text(prefix));
 }
@@ -2742,6 +2861,45 @@ fn split_first_arg(args: Option<&str>) -> Option<(&str, Option<&str>)> {
     })
 }
 
+/// The usage `.<cmd> help` prints. A role, session, RAG, agent, model or
+/// skill named 'help' that the command's own lookup would find wins, so the
+/// line runs the command on it instead.
+fn help_usage(ctx: &RequestContext, cmd: &str, args: Option<&str>) -> Option<&'static str> {
+    const HELP: &str = "help";
+    if args != Some(HELP) || has_named_entity(ctx, cmd, HELP) {
+        return None;
+    }
+    match cmd {
+        ".mcp" => Some(MCP_USAGE),
+        ".tool" => Some(TOOL_USAGE),
+        ".vault" => Some(VAULT_USAGE),
+        ".client" => Some(CLIENT_USAGE),
+        ".role" => Some(ROLE_USAGE),
+        ".skill" => Some(SKILL_USAGE),
+        ".session" => Some(SESSION_USAGE),
+        ".rag" => Some(RAG_USAGE),
+        ".agent" => Some(AGENT_USAGE),
+        ".model" => Some(MODEL_USAGE),
+        _ => None,
+    }
+}
+
+/// Whether `cmd`, given `name`, would find an existing entity by the same
+/// lookup its dispatch arm uses rather than create one or fail.
+fn has_named_entity(ctx: &RequestContext, cmd: &str, name: &str) -> bool {
+    match cmd {
+        ".role" => paths::has_role(name),
+        ".skill" => paths::has_skill(name),
+        ".session" => ctx.resolve_session_file(name).0.exists(),
+        ".rag" => ctx.rag_file(name).exists(),
+        ".agent" => config::list_agents_with_descriptions()
+            .iter()
+            .any(|(agent, _)| agent == name),
+        ".model" => Model::retrieve_model(&ctx.app.config, name, ModelType::Chat).is_ok(),
+        _ => false,
+    }
+}
+
 fn parse_prompt_call_args(words: &[String]) -> Result<HashMap<String, String>> {
     let mut args = HashMap::new();
     for word in words {
@@ -2798,22 +2956,24 @@ fn prompt_missing_args(
         .collect()
 }
 
+/// `word` without one pair of single or double quotes around it.
+pub(crate) fn unquote_word(word: &str) -> &str {
+    if ((word.starts_with('"') && word.ends_with('"'))
+        || (word.starts_with('\'') && word.ends_with('\'')))
+        && word.len() >= 2
+    {
+        &word[1..word.len() - 1]
+    } else {
+        word
+    }
+}
+
 pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut unbalance: Option<char> = None;
     let mut prev_char: Option<char> = None;
     let mut text_starts_at = None;
-    let unquote_word = |word: &str| {
-        if ((word.starts_with('"') && word.ends_with('"'))
-            || (word.starts_with('\'') && word.ends_with('\'')))
-            && word.len() >= 2
-        {
-            word[1..word.len() - 1].to_string()
-        } else {
-            word.to_string()
-        }
-    };
     let chars: Vec<(usize, char)> = line.char_indices().collect();
 
     for (i, &(offset, char)) in chars.iter().enumerate() {
@@ -2838,7 +2998,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
                             text_starts_at = Some(offset + 1);
                             break;
                         }
-                        words.push(unquote_word(&word));
+                        words.push(unquote_word(&word).to_string());
                         word.clear();
                     }
                 }
@@ -2860,7 +3020,7 @@ pub fn split_args_text(line: &str, is_win: bool) -> (Vec<String>, &str) {
     }
 
     if !word.is_empty() && word != "--" {
-        words.push(unquote_word(&word));
+        words.push(unquote_word(&word).to_string());
     }
     let text = match text_starts_at {
         Some(start) => &line[start..],
@@ -4621,6 +4781,71 @@ local_hello() {\n\
     }
 
     #[tokio::test]
+    async fn mcp_auth_takes_a_quoted_name_like_an_unquoted_one() {
+        let secrets = vec!["GITHUB_TOKEN".to_string()];
+        let stdio = mcp::McpServer {
+            transport_type: mcp::McpTransportType::Stdio,
+            command: Some("echo".to_string()),
+            args: None,
+            env: None,
+            cwd: None,
+            url: None,
+            headers: None,
+            oauth: None,
+            allowed_tools: None,
+            initialize_timeout: None,
+        };
+        let mut app = AppState::test_default();
+        app.mcp_config = Some(mcp::McpServersConfig {
+            mcp_servers: [
+                ("local".to_string(), stdio.clone()),
+                ("it's local".to_string(), stdio),
+            ]
+            .into_iter()
+            .collect(),
+            blocked: [
+                ("github".to_string(), secrets.clone()),
+                ("it's db".to_string(), secrets.clone()),
+            ]
+            .into(),
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+
+        for name in ["github", "local", "ghost"] {
+            let unquoted = repl_command(&mut ctx, &format!(".mcp auth {name}"))
+                .await
+                .unwrap_err()
+                .to_string();
+            for quoted in [format!("'{name}'"), format!("\"{name}\"")] {
+                let err = repl_command(&mut ctx, &format!(".mcp auth {quoted}"))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(err, unquoted, "{quoted}");
+            }
+        }
+
+        let err = repl_command(&mut ctx, ".mcp auth \"it's db\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, ctx.mcp_missing_secrets_message("it's db", &secrets));
+        let err = repl_command(&mut ctx, ".mcp auth \"it's local\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.starts_with("MCP server 'it's local' uses stdio transport;"),
+            "{err}"
+        );
+        let err = repl_command(&mut ctx, ".mcp auth \"it's gone\"")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert_eq!(err, "MCP server 'it's gone' not found in mcp.json.");
+    }
+
+    #[tokio::test]
     async fn mcp_auth_missing_secrets_hint_follows_command_prefix() {
         let secrets = vec!["GITHUB_TOKEN".to_string()];
         let mut app = AppState::test_default();
@@ -4640,6 +4865,210 @@ local_hello() {\n\
 
         assert!(err.contains("`/vault add GITHUB_TOKEN`"), "got: {err}");
         assert!(!err.contains(".vault add"), "got: {err}");
+    }
+
+    fn user_mcp_servers() -> mcp::McpServersConfig {
+        let raw = std::fs::read_to_string(paths::mcp_config_file()).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_a_stdio_server_to_the_user_mcp_json() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Stdio);
+            assert_eq!(server.command.as_deref(), Some("python3"));
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_an_inner_double_dash_in_the_command() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- npx server -- --flag")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("npx"));
+            assert_eq!(
+                server.args,
+                Some(vec![
+                    "server".to_string(),
+                    "--".to_string(),
+                    "--flag".to_string()
+                ])
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_writes_an_http_server_with_its_header() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(
+                &mut ctx,
+                r#".mcp add docs --url https://docs.example.test/mcp --header "X-Team: docs""#,
+            )
+            .await
+            .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["docs"];
+            assert_eq!(server.transport_type, mcp::McpTransportType::Http);
+            assert_eq!(server.url.as_deref(), Some("https://docs.example.test/mcp"));
+            assert_eq!(server.headers.as_ref().unwrap()["X-Team"], "docs");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_of_an_existing_name_asks_and_force_overwrites() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = crate::config::conflict::prompt_script::install(&[]);
+        run_async(async {
+            let mut ctx = repl_ctx();
+            repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap();
+            let declining = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]));
+            ctx.prompter = declining.clone();
+
+            repl_command(&mut ctx, ".mcp add notes -- python3 y.py")
+                .await
+                .unwrap();
+
+            assert_eq!(declining.requests().len(), 1);
+            assert_eq!(declining.requests()[0].action, PromptAction::Confirm);
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["x.py".to_string()]));
+
+            ctx.prompter = Arc::new(ScriptedPrompter::refusing());
+            repl_command(&mut ctx, ".mcp add notes --force -- python3 y.py")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["notes"];
+            assert_eq!(server.args, Some(vec!["y.py".to_string()]));
+        });
+    }
+
+    #[tokio::test]
+    async fn mcp_add_with_an_unknown_flag_names_it_and_shows_the_usage() {
+        let mut ctx = repl_ctx();
+
+        let err = repl_command(&mut ctx, ".mcp add notes --mcp-force")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        let (reason, usage) = err.split_once('\n').unwrap();
+        assert_eq!(reason, "unexpected argument '--mcp-force' found");
+        assert!(usage.starts_with("Usage: .mcp add <name> "), "{usage}");
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_help_flags_show_the_usage_and_write_nothing() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            for line in [
+                ".mcp add --help",
+                ".mcp add -h",
+                ".mcp add notes --help -- python3 x.py",
+            ] {
+                repl_command(&mut ctx, line)
+                    .await
+                    .unwrap_or_else(|e| panic!("{line}: {e}"));
+            }
+
+            assert!(!paths::mcp_config_file().exists());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_keeps_a_help_flag_after_the_double_dash_for_the_server() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            repl_command(&mut ctx, ".mcp add srv -- tool --help")
+                .await
+                .unwrap();
+
+            let server = &user_mcp_servers().mcp_servers["srv"];
+            assert_eq!(server.command.as_deref(), Some("tool"));
+            assert_eq!(server.args, Some(vec!["--help".to_string()]));
+        });
+    }
+
+    #[tokio::test]
+    async fn mcp_add_hints_follow_command_prefix() {
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| {
+            config.command_prefix = CommandPrefix::Slash
+        });
+
+        let err = repl_command(&mut ctx, "/mcp add srv --transport stdio")
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("`/mcp add NAME -- "), "got: {err}");
+        assert!(!err.contains(".mcp add"), "got: {err}");
+    }
+
+    #[test]
+    fn mcp_add_outcome_message_names_the_file_or_the_force_flag() {
+        let added =
+            mcp::manage::AddOutcome::Added(PathBuf::from("/home/me/.config/coyote/mcp.json"));
+        assert_eq!(
+            mcp_add_outcome_message("notes", &added),
+            "✓ Added MCP server 'notes' to /home/me/.config/coyote/mcp.json\n\
+             Restart coyote to load it."
+        );
+        assert_eq!(
+            mcp_add_outcome_message("notes", &mcp::manage::AddOutcome::Declined),
+            "Aborted. Use --force to overwrite without prompting."
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_add_errors_keep_their_cause() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-mcp-add");
+        let path = paths::mcp_config_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "{ not json").unwrap();
+        run_async(async {
+            let mut ctx = repl_ctx();
+
+            let err = repl_command(&mut ctx, ".mcp add notes -- python3 x.py")
+                .await
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("failed to parse MCP config at"), "got: {err}");
+            assert!(err.contains("line 1 column"), "got: {err}");
+        });
     }
 
     fn write_config_agent(name: &str) {
@@ -9776,6 +10205,16 @@ local_hello() {\n\
     }
 
     #[test]
+    fn unquote_word_strips_only_a_matched_pair_of_quotes() {
+        assert_eq!(unquote_word("'my db'"), "my db");
+        assert_eq!(unquote_word("\"it's db\""), "it's db");
+        assert_eq!(unquote_word("'my db\""), "'my db\"");
+        assert_eq!(unquote_word("'"), "'");
+        assert_eq!(unquote_word("\""), "\"");
+        assert_eq!(unquote_word(""), "");
+    }
+
+    #[test]
     fn test_split_args_text() {
         assert_eq!(split_args_text("", false), (vec![], ""));
         assert_eq!(
@@ -9842,8 +10281,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_81_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 81);
+    fn repl_commands_has_84_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 84);
     }
 
     #[test]
@@ -10442,6 +10881,55 @@ local_hello() {\n\
     }
 
     #[test]
+    fn runs_inside_a_macro_bails_like_mesh() {
+        run_async(async {
+            let mut ctx = ctx_with_hooks(&[], "runs-macro");
+            ctx.macro_flag = true;
+            for line in [".runs show 1", ".mesh status"] {
+                let result =
+                    Box::pin(run_repl_command(&mut ctx, create_abort_signal(), line)).await;
+                let err = result.expect_err("a macro cannot run it");
+                assert!(
+                    err.to_string().contains("you are in a macro"),
+                    "{line}: {err}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn list_usage_names_runs() {
+        run_async(async {
+            let ctx = ctx_with_hooks(&[], "list-usage");
+            let usage = list_output(&ctx, None).await.unwrap();
+            assert!(usage.contains("|runs [GROUP]>"), "{usage}");
+        });
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn list_runs_and_list_runs_group_print_the_runs_list() {
+        let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
+        daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;
+        let paths = daemon.paths();
+        let cache_dir = paths.dir().parent().unwrap().to_path_buf();
+        let _cache = EnvVarGuard::set(get_env_name("cache_dir"), &cache_dir);
+        let ctx = ctx_with_hooks(&[], "list-runs");
+
+        for (args, group) in [
+            ("runs", None),
+            ("runs default", Some("default")),
+            ("runs  reviews ", Some("reviews")),
+        ] {
+            assert_eq!(
+                list_output(&ctx, Some(args)).await.unwrap(),
+                runs::list_text(paths, group).await.unwrap(),
+                "{args}"
+            );
+        }
+    }
+
+    #[test]
     fn redraw_session_with_an_empty_session_succeeds() {
         run_async(async {
             let mut ctx = ctx_with_hooks(&[], "redraw");
@@ -10830,9 +11318,79 @@ local_hello() {\n\
         let prompter = Arc::new(ScriptedPrompter::refusing());
         let mut ctx = client_add_ctx(&store.vault, prompter.clone());
 
-        for line in [".client", ".client foo", ".client add extra"] {
+        for line in [
+            ".client",
+            ".client foo",
+            ".client add extra",
+            ".client remove",
+            ".client remove openai extra",
+        ] {
             repl_command(&mut ctx, line).await.unwrap();
         }
+        assert!(prompter.requests().is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_remove_asks_then_removes_the_named_client() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-remove");
+        let store = crate::testing::TempLocalVault::new("repl-client-remove");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n- type: claude\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]));
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        repl_command(&mut ctx, ".client remove claude")
+            .await
+            .unwrap();
+
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(
+            questions,
+            [format!("Remove client 'claude' from '{}'?", path.display())]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "clients:\n- type: openai\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guard.path.join("config.yaml.bak")).unwrap(),
+            original
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn client_remove_of_an_unknown_client_fails_without_asking() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = crate::testing::TestConfigDirGuard::new("repl-client-remove-unknown");
+        let store = crate::testing::TempLocalVault::new("repl-client-remove-unknown");
+        let path = guard.path.join("config.yaml");
+        let original = "clients:\n- type: openai\n";
+        std::fs::write(&path, original).unwrap();
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        let mut ctx = client_add_ctx(&store.vault, prompter.clone());
+
+        let err = repl_command(&mut ctx, ".client remove groq")
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "There is no client 'groq' in '{}'; its clients are 'openai'",
+                path.display()
+            )
+        );
         assert!(prompter.requests().is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -11211,6 +11769,246 @@ local_hello() {\n\
         assert!(cmd.is_valid(StateFlags::empty()));
         assert!(!cmd.is_valid(StateFlags::SESSION));
         assert!(!cmd.is_valid(StateFlags::AGENT));
+    }
+
+    #[test]
+    fn command_allowed_follows_the_command_table() {
+        assert!(command_allowed(".role", StateFlags::empty()));
+        assert!(!command_allowed(".role", StateFlags::SESSION));
+        assert!(command_allowed(".rag attach", StateFlags::empty()));
+        assert!(!command_allowed(".rag attach", StateFlags::AGENT));
+    }
+
+    #[test]
+    fn command_allowed_refuses_a_name_the_table_does_not_list() {
+        assert!(!command_allowed(".nosuch", StateFlags::empty()));
+        assert!(!command_allowed(".rag atta", StateFlags::empty()));
+    }
+
+    /// `help_usage` for `.<cmd> help` with nothing named 'help' on disk.
+    fn fresh_help_usage(cmd: &str) -> Option<&'static str> {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        help_usage(&repl_ctx(), cmd, Some("help"))
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_help_selects_the_mcp_usage() {
+        assert_eq!(fresh_help_usage(".mcp"), Some(MCP_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn tool_help_selects_the_tool_usage() {
+        assert_eq!(fresh_help_usage(".tool"), Some(TOOL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn skill_help_selects_the_skill_usage() {
+        assert_eq!(fresh_help_usage(".skill"), Some(SKILL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn vault_help_selects_the_vault_usage() {
+        assert_eq!(fresh_help_usage(".vault"), Some(VAULT_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn client_help_selects_the_client_usage() {
+        assert_eq!(fresh_help_usage(".client"), Some(CLIENT_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn model_help_selects_the_model_usage() {
+        assert_eq!(fresh_help_usage(".model"), Some(MODEL_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn role_help_selects_the_role_usage() {
+        assert_eq!(fresh_help_usage(".role"), Some(ROLE_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn rag_help_selects_the_rag_usage() {
+        assert_eq!(fresh_help_usage(".rag"), Some(RAG_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn session_help_selects_the_session_usage() {
+        assert_eq!(fresh_help_usage(".session"), Some(SESSION_USAGE));
+    }
+
+    #[test]
+    #[serial]
+    fn agent_help_selects_the_agent_usage() {
+        assert_eq!(fresh_help_usage(".agent"), Some(AGENT_USAGE));
+    }
+
+    /// Dispatches `line` with fd 1 captured. The capture holds the
+    /// `io::stdout()` lock, so it has to live on the thread that runs the
+    /// command; `run_async` cannot host it. Text sent through `println!`
+    /// lands in libtest's buffer instead.
+    #[cfg(unix)]
+    fn repl_command_capturing_stdout(
+        ctx: &mut RequestContext,
+        line: &str,
+    ) -> (Result<bool>, String) {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    let (saved, mut reader) = crate::testing::capture_stdout();
+                    let result = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(repl_command(ctx, line));
+                    drop(saved);
+                    (result, crate::testing::read_all(&mut reader))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn help_through_dispatch_prints_the_usage_and_creates_nothing() {
+        let commands = [
+            ("mcp", MCP_USAGE),
+            ("tool", TOOL_USAGE),
+            ("skill", SKILL_USAGE),
+            ("vault", VAULT_USAGE),
+            ("client", CLIENT_USAGE),
+            ("model", MODEL_USAGE),
+            ("role", ROLE_USAGE),
+            ("rag", RAG_USAGE),
+            ("session", SESSION_USAGE),
+            ("agent", AGENT_USAGE),
+        ];
+        for (prefix, mark) in [(CommandPrefix::Dot, '.'), (CommandPrefix::Slash, '/')] {
+            for (name, usage) in commands {
+                let _guard = crate::testing::TestConfigDirGuard::new("repl");
+                let mut ctx = repl_ctx();
+                with_app_config(&mut ctx, |config| config.command_prefix = prefix);
+                let model_id = ctx.current_model().id();
+                let line = format!("{mark}{name} help");
+
+                let (result, out) = repl_command_capturing_stdout(&mut ctx, &line);
+
+                assert!(result.is_ok(), "{line}: {result:?}");
+                let rendered = ctx.render_hints(usage);
+                assert!(out.contains(rendered.as_ref()), "{line}: {out:?}");
+                if mark == '/' {
+                    assert!(!out.contains(&format!(".{name}")), "{line}: {out:?}");
+                }
+                assert!(!paths::has_role("help"), "{line}");
+                assert!(!ctx.resolve_session_file("help").0.exists(), "{line}");
+                assert!(!ctx.rag_file("help").exists(), "{line}");
+                assert!(ctx.role.is_none(), "{line}");
+                assert!(ctx.session.is_none(), "{line}");
+                assert!(ctx.rag.is_none(), "{line}");
+                assert!(ctx.agent.is_none(), "{line}");
+                assert_eq!(ctx.current_model().id(), model_id, "{line}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn help_usage_ignores_other_arguments_and_commands() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+
+        assert_eq!(help_usage(&ctx, ".role", None), None);
+        assert_eq!(help_usage(&ctx, ".role", Some("help me write")), None);
+        assert_eq!(help_usage(&ctx, ".mcp", Some("helper")), None);
+        assert_eq!(help_usage(&ctx, ".info", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn role_help_uses_a_role_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let role_path = paths::role_file("help");
+        std::fs::create_dir_all(role_path.parent().unwrap()).unwrap();
+        std::fs::write(&role_path, "You answer questions about help.").unwrap();
+        run_async(async {
+            let mut ctx = repl_ctx();
+            assert_eq!(help_usage(&ctx, ".role", Some("help")), None);
+
+            repl_command(&mut ctx, ".role help").await.unwrap();
+
+            assert_eq!(ctx.role.as_ref().map(|role| role.name()), Some("help"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn skill_help_uses_a_skill_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let skill_path = paths::skill_file("help");
+        std::fs::create_dir_all(skill_path.parent().unwrap()).unwrap();
+        std::fs::write(&skill_path, "---\nname: help\ndescription: d\n---\nbody\n").unwrap();
+
+        assert_eq!(help_usage(&repl_ctx(), ".skill", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn session_help_uses_a_session_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+        let (session_path, _) = ctx.resolve_session_file("help");
+        std::fs::create_dir_all(session_path.parent().unwrap()).unwrap();
+        std::fs::write(&session_path, "messages: []\n").unwrap();
+
+        assert_eq!(help_usage(&ctx, ".session", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn rag_help_uses_a_rag_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let ctx = repl_ctx();
+        let rag_path = ctx.rag_file("help");
+        std::fs::create_dir_all(rag_path.parent().unwrap()).unwrap();
+        std::fs::write(&rag_path, "").unwrap();
+
+        assert_eq!(help_usage(&ctx, ".rag", Some("help")), None);
+    }
+
+    #[test]
+    #[serial]
+    fn agent_help_uses_an_agent_named_help() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        write_config_agent("help");
+
+        assert_eq!(help_usage(&repl_ctx(), ".agent", Some("help")), None);
+    }
+
+    /// The model registry is fixed for the whole test process, so a model
+    /// literally named 'help' cannot be planted; this pins that the gate
+    /// resolves model ids the way `.model` does.
+    #[test]
+    fn model_help_defers_to_a_model_the_model_command_resolves() {
+        let mut ctx = repl_ctx();
+        let id = "test-seeded:chat";
+        assert!(has_named_entity(&ctx, ".model", id));
+        assert!(!has_named_entity(&ctx, ".model", "help"));
+
+        run_async(repl_command(&mut ctx, &format!(".model {id}"))).unwrap();
+
+        assert_eq!(ctx.current_model().id(), id);
     }
 
     #[test]
@@ -15266,5 +16064,33 @@ local_hello() {\n\
 
             assert_eq!(format!("{err:#}"), "Aborted.");
         });
+    }
+
+    #[test]
+    fn mcp_add_lines_with_literal_secrets_stay_out_of_the_history_file() {
+        let dir = crate::testing::ScratchDirGuard::new("repl-history-secrets");
+        let path = dir.path.join("history");
+        let excluded = ".mcp add x --header 'Authorization: Bearer sk-1' --url https://h";
+        let fenced = "::: /mcp add y --client-secret sk-1 :::";
+        let kept = ".mcp add x --header 'Authorization: Bearer {{TOKEN}}' --url https://h";
+        let mut history =
+            SecretFilteringHistory(FileBackedHistory::with_file(1000, path.clone()).unwrap());
+
+        for line in [excluded, fenced] {
+            let skipped = history.save(HistoryItem::from_command_line(line)).unwrap();
+            assert!(skipped.id.is_none(), "the secret line was given an id");
+        }
+        assert!(
+            history
+                .save(HistoryItem::from_command_line(kept))
+                .unwrap()
+                .id
+                .is_some()
+        );
+        history.sync().unwrap();
+
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("sk-1"), "the secret line was saved");
+        assert!(text.contains(kept), "the kept line is missing");
     }
 }

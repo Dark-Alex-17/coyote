@@ -30,6 +30,7 @@ pub(crate) mod notices;
 pub(crate) mod paths;
 pub(crate) mod prompts;
 mod rag_cache;
+pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
 mod role;
@@ -86,6 +87,8 @@ pub(crate) use self::mesh_digest::MeshDigestDriver;
 pub(crate) use self::mesh_envoy::EnvoyRunner;
 pub(crate) use self::mesh_hooks::MeshHookBridge;
 pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
+#[cfg(test)]
+pub(crate) use self::request_context::McpToolDetail;
 pub(crate) use self::request_context::asset_table;
 #[allow(unused_imports)]
 pub use self::request_context::{
@@ -93,6 +96,8 @@ pub use self::request_context::{
     effective_max_concurrent_jobs, jobs_enabled, mesh_tools_available,
     should_inject_skill_instructions,
 };
+pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
+pub(crate) use self::request_context::{ToolRow, ToolSource};
 pub use self::reserved_agents::{
     BuiltinAgentSource, BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason,
     builtin_agent_description, builtin_agent_dir, builtin_agent_tool_runtime,
@@ -335,6 +340,9 @@ pub struct Config {
     #[serde(default)]
     pub mesh: MeshConfig,
 
+    #[serde(default)]
+    pub runs: RunsConfig,
+
     pub auto_continue: bool,
     pub max_auto_continues: usize,
     pub inject_todo_instructions: bool,
@@ -393,6 +401,7 @@ pub struct Config {
     pub theme: Option<String>,
     pub tui_chart_height: u16,
     pub tui_chart_hint: bool,
+    pub tui_command_hints: bool,
     pub tui_composer_markdown: bool,
     pub auto_expand_thinking: bool,
     pub left_prompt: Option<String>,
@@ -444,6 +453,8 @@ impl Default for Config {
             hooks: Default::default(),
 
             mesh: Default::default(),
+
+            runs: RunsConfig::default(),
 
             auto_continue: false,
             max_auto_continues: 10,
@@ -500,6 +511,7 @@ impl Default for Config {
             theme: None,
             tui_chart_height: 12,
             tui_chart_hint: false,
+            tui_command_hints: true,
             tui_composer_markdown: true,
             auto_expand_thinking: false,
             left_prompt: None,
@@ -512,6 +524,50 @@ impl Default for Config {
             sync_models_ttl_hours: 24,
 
             clients: vec![],
+        }
+    }
+}
+
+/// The `runs:` block of config.yaml.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RunsConfig {
+    pub env: RunsEnvConfig,
+    pub notifications: RunNotifications,
+}
+
+/// Which background runs file a notice in the full-screen UI.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RunNotifications {
+    /// Finished, failed and killed runs, and runs this UI queued.
+    #[default]
+    All,
+    /// Failed and killed runs only.
+    Failures,
+    Off,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default)]
+pub struct RunsEnvConfig {
+    /// Globs of variable names a run does not keep from its submitter.
+    pub exclude: Vec<String>,
+}
+
+impl Default for RunsEnvConfig {
+    fn default() -> Self {
+        Self {
+            exclude: [
+                "*_TOKEN",
+                "*_SECRET",
+                "*_KEY",
+                "*_API_KEY",
+                "*PASSWORD*",
+                "*_CREDENTIALS",
+            ]
+            .map(String::from)
+            .to_vec(),
         }
     }
 }
@@ -2034,6 +2090,21 @@ clients:
     }
 
     #[test]
+    fn config_template_documents_tui_command_hints() {
+        let example = include_str!("../../config.example.yaml");
+        for text in [CONFIG_TEMPLATE, example] {
+            assert!(text.contains("\ntui_command_hints: true "));
+            assert!(text.contains("The model never sees the tip"));
+        }
+        assert!(Config::default().tui_command_hints);
+        let cfg = Config::load_from_str(example).unwrap();
+        assert!(cfg.tui_command_hints);
+        let cfg = Config::load_from_str("tui_command_hints: false\n").unwrap();
+        let app = AppConfig::from_config_lenient(cfg).unwrap();
+        assert!(!app.tui_command_hints);
+    }
+
+    #[test]
     fn config_template_documents_tui_composer_markdown() {
         let example = include_str!("../../config.example.yaml");
         for text in [CONFIG_TEMPLATE, example] {
@@ -2169,6 +2240,74 @@ clients:
         assert!(!CONFIG_TEMPLATE.contains("own children out"));
         assert!(CONFIG_TEMPLATE.contains("not settable with .set"));
         assert!(!CONFIG_TEMPLATE.contains(".set child_sessions"));
+    }
+
+    #[test]
+    fn config_template_and_example_document_runs_and_the_example_still_parses() {
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        for text in [CONFIG_TEMPLATE, example.as_str()] {
+            assert!(text.contains("# ---- Runs ----"));
+            assert!(text.contains(
+                "\nruns:\n  env:\n    exclude: ['*_TOKEN', '*_SECRET', '*_KEY', '*_API_KEY', '*PASSWORD*', '*_CREDENTIALS']"
+            ));
+        }
+        let cfg = Config::load_from_str(&example).unwrap();
+        assert_eq!(cfg.runs, RunsConfig::default());
+    }
+
+    #[test]
+    fn runs_env_exclude_defaults_when_unset_and_an_empty_list_keeps_everything() {
+        let defaulted = RunsEnvConfig::default().exclude;
+        assert_eq!(
+            defaulted,
+            [
+                "*_TOKEN",
+                "*_SECRET",
+                "*_KEY",
+                "*_API_KEY",
+                "*PASSWORD*",
+                "*_CREDENTIALS"
+            ]
+        );
+        assert_eq!(
+            Config::load_from_str("{}").unwrap().runs.env.exclude,
+            defaulted
+        );
+        assert_eq!(
+            Config::load_from_str("runs: {}").unwrap().runs.env.exclude,
+            defaulted
+        );
+        let kept = Config::load_from_str("runs:\n  env:\n    exclude: []\n").unwrap();
+        assert!(kept.runs.env.exclude.is_empty());
+    }
+
+    #[test]
+    fn runs_notifications_default_to_all_and_read_each_value() {
+        assert_eq!(RunNotifications::default(), RunNotifications::All);
+        assert_eq!(
+            Config::load_from_str("{}").unwrap().runs.notifications,
+            RunNotifications::All
+        );
+        for (value, wanted) in [
+            ("all", RunNotifications::All),
+            ("failures", RunNotifications::Failures),
+            ("off", RunNotifications::Off),
+        ] {
+            let cfg = Config::load_from_str(&format!("runs:\n  notifications: {value}\n")).unwrap();
+            assert_eq!(cfg.runs.notifications, wanted, "{value}");
+        }
+        assert!(Config::load_from_str("runs:\n  notifications: some\n").is_err());
+    }
+
+    #[test]
+    fn config_template_and_example_document_runs_notifications() {
+        let example = include_str!("../../config.example.yaml").replace("\r\n", "\n");
+        for text in [CONFIG_TEMPLATE, example.as_str()] {
+            assert!(
+                text.contains("\n  notifications: all # "),
+                "runs.notifications is not documented"
+            );
+        }
     }
 
     #[test]

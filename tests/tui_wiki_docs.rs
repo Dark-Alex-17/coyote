@@ -465,6 +465,7 @@ fn config_rows_match_the_template() {
         "ui",
         "tui_chart_height",
         "tui_chart_hint",
+        "tui_command_hints",
         "tui_composer_markdown",
     ] {
         let row = table_row(PAGE, &tui, &format!("`{key}`"));
@@ -887,7 +888,7 @@ fn tui_page_quotes_the_code() {
         .to_string();
     let footer_text = fn_body(
         tui,
-        "fn parts(&self, (agents, jobs): (usize, usize)) -> Vec<String> {",
+        "fn parts(&self, (agents, jobs): (usize, usize), runs: Option<String>) -> Vec<String> {",
     ) + &fn_body(tui, "fn footer_right(usage: &str) -> Line<'static> {");
     let mut footer: Vec<String> = string_literals(&footer_text)
         .iter()

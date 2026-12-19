@@ -51,6 +51,14 @@ test-group = "loopback-4242"
 [profile.ci]
 fail-fast = false
 
+# A runs test that hangs, such as a client held open by a daemon it started,
+# is killed after three minutes instead of stalling the lane until the job
+# times out. The longest wait inside a runs test, the client's autostart lock,
+# gives up after a minute.
+[[profile.ci.overrides]]
+filter = "binary(/^runs_/)"
+slow-timeout = { period = "60s", terminate-after = 3 }
+
 # Runs only the pty group, so this cap is the pty cap on CI.
 [profile.ci-pty]
 fail-fast = false

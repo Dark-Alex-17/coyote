@@ -567,6 +567,7 @@ pub fn openai_build_chat_completions_body(data: ChatCompletionsData, model: &Mod
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
+        forbid_tool_calls: _,
     } = data;
 
     let messages_len = messages.len();
@@ -909,6 +910,7 @@ pub fn openai_build_responses_body(data: ChatCompletionsData, model: &Model) -> 
         structured_output,
         cache_leading_user_block: _,
         history_uses_default_ttl: _,
+        forbid_tool_calls: _,
     } = data;
 
     let messages_len = messages.len();
@@ -1355,6 +1357,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         openai_build_chat_completions_body(data, &Model::new("openai", "gpt-test"))
     }
@@ -1420,6 +1423,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         openai_build_chat_completions_body(data, model)
     }
@@ -1770,6 +1774,8 @@ mod tests {
             user_messages: vec![],
             user_images: vec![],
             user_message_images: vec![],
+            forced_reply: None,
+            unanswered_user_messages: vec![],
         }
     }
 
@@ -1778,6 +1784,60 @@ mod tests {
         functions: Option<Vec<FunctionDeclaration>>,
     ) -> Value {
         build_responses_body_for(&Model::new("openai", "gpt-test"), tool_results, functions)
+    }
+
+    #[test]
+    fn an_expanded_forced_reply_follows_its_tool_messages_in_chat() {
+        let mut asked = responses_tool_result("call_A", None, vec![]);
+        asked.user_messages = vec!["status?".into()];
+        asked.forced_reply = Some("Working on it.".into());
+        let mut messages = vec![
+            Message::new(MessageRole::User, MessageContent::Text("hello".into())),
+            Message::new(
+                MessageRole::Assistant,
+                MessageContent::ToolCalls(MessageContentToolCalls {
+                    tool_results: vec![asked, responses_tool_result("call_B", None, vec![])],
+                    text: String::new(),
+                    sequence: true,
+                    round_starts: vec![1],
+                }),
+            ),
+        ];
+        crate::client::expand_forced_replies(&mut messages);
+        let data = ChatCompletionsData {
+            messages,
+            ..tools_data(false)
+        };
+
+        let body = openai_build_chat_completions_body(data, &Model::new("openai", "gpt-test"));
+
+        let shape: Vec<_> = body["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| {
+                let role = m["role"].as_str().unwrap().to_string();
+                let tag = match role.as_str() {
+                    "tool" => m["tool_call_id"].as_str().unwrap().to_string(),
+                    "assistant" if m.get("tool_calls").is_some() => {
+                        m["tool_calls"][0]["id"].as_str().unwrap().to_string()
+                    }
+                    _ => m["content"].to_string(),
+                };
+                (role, tag)
+            })
+            .collect();
+        let roles: Vec<_> = shape.iter().map(|(role, _)| role.as_str()).collect();
+        assert_eq!(
+            roles,
+            vec!["user", "assistant", "tool", "user", "assistant", "user", "assistant", "tool"],
+            "body: {body}"
+        );
+        assert_eq!(shape[2].1, "call_A");
+        assert!(shape[3].1.contains("status?"), "body: {body}");
+        assert!(shape[4].1.contains("Working on it."), "body: {body}");
+        assert!(shape[5].1.contains("Continue the task"), "body: {body}");
+        assert_eq!(shape[7].1, "call_B");
     }
 
     fn build_responses_body_for(
@@ -1807,6 +1867,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
         openai_build_responses_body(data, model)
     }
@@ -2011,6 +2072,7 @@ mod tests {
             structured_output: None,
             cache_leading_user_block: false,
             history_uses_default_ttl: false,
+            forbid_tool_calls: false,
         };
 
         let body = openai_build_responses_body(data, &Model::new("openai", "gpt-test"));
@@ -2785,32 +2847,42 @@ mod tests {
     }
 
     #[test]
-    fn shipped_catalog_o_series_selects_responses_sub_patches() {
-        let bundled: Vec<ProviderModels> = serde_yaml::from_str(MODELS_YAML).unwrap();
-        let openai = bundled
-            .iter()
-            .find(|p| p.provider == "openai")
-            .expect("bundled models.yaml must carry an openai provider");
+    fn shipped_quirks_o_series_select_responses_sub_patches() {
+        let quirks = crate::client::catalog::quirks_for(&crate::client::catalog::ALL_QUIRKS, "openai")
+            .expect("quirks.yaml must carry an openai provider");
 
         let is_o_series = |name: &str| {
             let mut chars = name.chars();
             chars.next() == Some('o') && chars.next().is_some_and(|c| c.is_ascii_digit())
         };
-        let patched_o_series: Vec<_> = openai
-            .models
+        // Base o-series models come from models.dev at generation time, so the
+        // generated catalog may not list them; build them from the rules instead.
+        let from_rules = quirks
+            .rules
             .iter()
+            .filter(|rule| is_o_series(&rule.r#match) && !rule.r#match.contains('*'))
+            .map(|rule| {
+                let mut data = ModelData {
+                    name: rule.r#match.clone(),
+                    ..Default::default()
+                };
+                crate::client::catalog::apply_rules(quirks, &mut data);
+                data
+            });
+        let patched_o_series: Vec<ModelData> = from_rules
+            .chain(quirks.models.iter().cloned())
             .filter(|m| m.patch.is_some() && is_o_series(&m.name))
             .collect();
         assert!(
             patched_o_series.iter().any(|m| !m.name.ends_with("-high")),
-            "bundled models.yaml must carry a patched o-series base model"
+            "quirks.yaml must patch an o-series base model"
         );
         assert!(
             patched_o_series.iter().any(|m| m.name.ends_with("-high")),
-            "bundled models.yaml must carry a patched o-series -high alias"
+            "quirks.yaml must carry a patched o-series -high alias"
         );
 
-        for data in patched_o_series {
+        for data in &patched_o_series {
             let name = data.name.as_str();
             let effort = name.ends_with("-high").then_some("high");
             let config = api_key_config("openai", None);
@@ -3863,6 +3935,28 @@ mod tests {
             body.to_string(),
             r#"{"model":"gpt-test","input":[{"role":"user","content":"hello"}],"store":false,"include":["reasoning.encrypted_content"]}"#
         );
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_chat_body_unchanged() {
+        let model = Model::new("openai", "gpt-test");
+        let body = |forbid| openai_build_chat_completions_body(tools_data(forbid), &model);
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
+    }
+
+    #[test]
+    fn forbid_tool_calls_leaves_the_responses_body_unchanged() {
+        let model = Model::new("openai", "gpt-test");
+        let body = |forbid| openai_build_responses_body(tools_data(forbid), &model);
+
+        let forced = body(true);
+        assert_eq!(forced, body(false));
+        assert!(forced.get("tool_choice").is_none(), "{forced}");
+        assert!(forced["tools"].is_array(), "{forced}");
     }
 }
 

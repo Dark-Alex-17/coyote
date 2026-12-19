@@ -66,7 +66,7 @@ Coming from [AIChat](https://github.com/sigoden/aichat)? Follow the [migration g
 * [Agents](https://github.com/Dark-Alex-17/coyote/wiki/Agents): Leverage AI agents to perform complex tasks and workflows, including sub-agent spawning, teammate messaging, and user interaction tools.
     * [Graph Agents](https://github.com/Dark-Alex-17/coyote/wiki/Graph-Agents): Define an agent as a declarative, YAML-driven workflow. A directed graph of typed nodes (LLM calls, scripts, approvals, user input, RAG retrieval, sub-agent spawns).
 * [Background Jobs](https://github.com/Dark-Alex-17/coyote/wiki/Background-Jobs): Run long tool calls (builds, test suites, slow MCP calls) in the background with the `job__*` tools while the model keeps working, and completion arrives as a push notification.
-* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (47 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
+* [Hooks](https://github.com/Dark-Alex-17/coyote/wiki/Hooks): Run your own fire-and-forget commands when lifecycle events fire. Turns, tools, LLM requests, agents, sub-agent escalations, mesh peers, and more (56 events). Perfect for desktop notifications, activity logging, and downstream automation; hooks never block Coyote or change its behavior.
 * [Todo System](https://github.com/Dark-Alex-17/coyote/wiki/TODO-System): Built-in task tracking for improved LLM reliability with smaller models.
 * [Environment Variables](https://github.com/Dark-Alex-17/coyote/wiki/Environment-Variables): Override and customize your Coyote configuration at runtime with environment variables.
 * [Client Configurations](https://github.com/Dark-Alex-17/coyote/wiki/Clients): Configuration instructions for various LLM providers.
@@ -251,8 +251,28 @@ Then, you need to set up the Coyote vault by creating a vault password file. Coy
 guide you through the process when you first attempt to access the vault. So, to get started, you can run:
 
 ```sh
-coyote --list-secrets
+coyote vault list
 ```
+
+### Management commands
+Coyote groups its management tasks into three commands. Run `coyote <command> --help` for the verbs and examples of
+each.
+
+* `coyote vault` manages the secrets in the [vault](https://github.com/Dark-Alex-17/coyote/wiki/Vault):
+  ```sh
+  coyote vault add OPENAI_API_KEY
+  ```
+* `coyote mcp` manages the configured [MCP servers](https://github.com/Dark-Alex-17/coyote/wiki/MCP-Servers):
+  ```sh
+  coyote mcp add fs -- npx <your-mcp-server>
+  ```
+* `coyote runs` queues, inspects and controls background [runs](https://github.com/Dark-Alex-17/coyote/wiki/Runs):
+  ```sh
+  coyote runs submit --label x -- -a reviewer "p"
+  ```
+
+Flat flags such as `--add-secret`, `--mcp-add` and `--run` are also available. A prompt that starts
+with `vault`, `mcp` or `runs` must be quoted, e.g. `coyote "runs are fast?"`.
 
 ### Authentication
 Each client in your configuration needs authentication (with a few exceptions; e.g. ollama). Most clients use an API key

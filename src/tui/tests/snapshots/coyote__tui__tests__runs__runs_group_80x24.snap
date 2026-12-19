@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/runs.rs
+expression: harness.draw()
+---
+"                                                                                "
+" ┌Runs────────────────────────────────────── 3 running · 1 paused · 3 waiting ┐ "
+" │  GROUPS   RUNS   LOG                                                       │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+" │ GROUPS                                                                     │ "
+" │  all                                                                   4 ⠋ │ "
+" │  default 1∥                                                       ⏸ paused │ "
+" │▸ reviews 3∥                                                          2/3 ⠋ │ "
+" │  triage 5∥                                                           2/5 ⠋ │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" └j/k move  Space actions  n new  / filter  ? keys  q/Esc close───────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0 . runs ⠋3 ⏸1 ◦2              "

@@ -36,7 +36,10 @@ impl Channel {
 
 macro_rules! replying_keeps_the_turn {
     () => {
-        "Replying does not end your turn: write the reply, then keep working in the same response."
+        concat!(
+            "Replying does not end your turn: after the reply, carry on with the work. If your ",
+            "next response cannot call tools, use it for the reply only; the work resumes after it."
+        )
     };
 }
 
@@ -92,6 +95,24 @@ pub(crate) fn user_turn_record_header_plural(count: usize) -> String {
          oldest first.]"
     )
 }
+/// Heads a later round's user turn that repeats a mid-turn message the model
+/// has not answered in visible text.
+pub(crate) const UNANSWERED_USER_TURN_HEADER: &str = concat!(
+    "[You have not yet replied to this message the user sent while you were working. ",
+    mid_turn_reply_rule!(),
+    "]"
+);
+/// `UNANSWERED_USER_TURN_HEADER` for `count` messages, numbered below it.
+pub(crate) fn unanswered_user_turn_header_plural(count: usize) -> String {
+    format!(
+        "[You have not yet replied to these {count} messages the user sent while you were \
+         working, oldest first. {MID_TURN_REPLY_RULE_PLURAL}]"
+    )
+}
+/// Sent after a forced reply, only in requests; never stored.
+pub(crate) const FORCED_REPLY_RESUME_TEXT: &str = "[Automatic message from coyote, not from the \
+     user: your reply above was shown to the user. Tools are available again. Continue the task \
+     where you left off, taking the user's message into account. Do not repeat the reply.]";
 
 /// What a tool result's notifications tell the model when the user typed a
 /// message mid-turn.
@@ -616,7 +637,8 @@ mod tests {
             "Reply to it in text now, before any other tool call. Write the reply as its own \
              text block before the next tool call; your thinking is not shown to the user, so \
              a reply written in thinking never reaches them. Replying does not end your turn: \
-             write the reply, then keep working in the same response."
+             after the reply, carry on with the work. If your next response cannot call tools, \
+             use it for the reply only; the work resumes after it."
         );
         assert!(MID_TURN_REPLY_RULE.contains("your thinking is not shown to the user"));
         assert!(MID_TURN_REPLY_RULE_PLURAL.contains("your thinking is not shown to the user"));
@@ -640,12 +662,41 @@ mod tests {
              to them in text now, before any other tool call. Write the reply as its own text \
              block before the next tool call; your thinking is not shown to the user, so a \
              reply written in thinking never reaches them. Replying does not end your turn: \
-             write the reply, then keep working in the same response.]"
+             after the reply, carry on with the work. If your next response cannot call tools, \
+             use it for the reply only; the work resumes after it.]"
         );
         assert_eq!(
             user_turn_record_header_plural(3),
             "[Earlier in this turn the user sent these 3 messages while you were working, \
              oldest first.]"
+        );
+        assert_eq!(
+            unanswered_user_turn_header_plural(2),
+            format!(
+                "[You have not yet replied to these 2 messages the user sent while you were \
+                 working, oldest first. {MID_TURN_REPLY_RULE_PLURAL}]"
+            )
+        );
+    }
+
+    #[test]
+    fn the_unanswered_header_repeats_the_reply_rule() {
+        assert_eq!(
+            UNANSWERED_USER_TURN_HEADER,
+            format!(
+                "[You have not yet replied to this message the user sent while you were \
+                 working. {MID_TURN_REPLY_RULE}]"
+            )
+        );
+    }
+
+    #[test]
+    fn the_forced_reply_resume_text_is_pinned() {
+        assert_eq!(
+            FORCED_REPLY_RESUME_TEXT,
+            "[Automatic message from coyote, not from the user: your reply above was shown to \
+             the user. Tools are available again. Continue the task where you left off, taking \
+             the user's message into account. Do not repeat the reply.]"
         );
     }
 
