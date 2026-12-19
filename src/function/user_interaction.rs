@@ -1029,6 +1029,130 @@ mod tests {
         assert!(take_captured_headless_lines().is_empty());
     }
 
+    fn attach_escalation_queue(ctx: &mut RequestContext, depth: usize) -> Arc<EscalationQueue> {
+        let queue = Arc::new(EscalationQueue::new());
+        ctx.current_depth = depth;
+        ctx.escalation_queue = Some(Arc::clone(&queue));
+        queue
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_prefers_acp_over_headless_and_the_parent() {
+        let _mode = HeadlessModeGuard::set(true, true);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let mut ctx = cmd_ctx();
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch acp-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            headless_json("select", "dispatch acp-r4m", json!(["a", "b"]))
+        );
+        assert_eq!(
+            drain_acp_permissions(),
+            vec![
+                json!({ "action": "select", "question": "dispatch acp-r4m", "options": ["a", "b"] })
+            ]
+        );
+        assert!(take_captured_headless_lines().is_empty());
+        assert!(queue.pending_summary().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_without_acp_answers_headless_with_a_default_line() {
+        let _mode = HeadlessModeGuard::set(true, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let mut ctx = cmd_ctx();
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch hl-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            headless_json("select", "dispatch hl-r4m", json!(["a", "b"]))
+        );
+        assert_eq!(
+            take_captured_headless_lines(),
+            vec!["[headless-default] node=- type=user__select answer=null"]
+        );
+        assert!(drain_acp_permissions().is_empty());
+        assert!(queue.pending_summary().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_at_depth_zero_asks_the_prompter_not_the_queue() {
+        let _mode = HeadlessModeGuard::set(false, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let (mut ctx, prompter) = scripted_ctx(vec![PromptAnswer::Selected("b".to_string())]);
+        let queue = attach_escalation_queue(&mut ctx, 0);
+        let args = json!({ "question": "dispatch root-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({ "answer": "b" }));
+        let [req] = prompter.requests().try_into().unwrap();
+        assert_eq!(req.question, "dispatch root-r4m");
+        assert!(queue.pending_summary().is_empty());
+        assert!(drain_acp_permissions().is_empty());
+        assert!(take_captured_headless_lines().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_below_the_root_escalates_to_the_queue_not_the_prompter() {
+        let _mode = HeadlessModeGuard::set(false, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let (mut ctx, prompter) = scripted_ctx(vec![]);
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch sub-r4m", "options": ["a", "b"] });
+
+        let raise = handle_user_tool(&mut ctx, "user__select", &args);
+        let reply = async {
+            let mut request = None;
+            for _ in 0..1000 {
+                if let Some(entry) = queue.pending_summary().first() {
+                    let id = entry["escalation_id"].as_str().unwrap().to_string();
+                    request = queue.take(&id);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let request = request.expect("escalation must reach the queue");
+            let asked = (request.question.clone(), request.options.clone());
+            request.reply_tx.send("a".to_string()).unwrap();
+            asked
+        };
+        let (result, asked) = tokio::join!(raise, reply);
+
+        assert_eq!(result.unwrap(), json!({ "answer": "a" }));
+        assert_eq!(
+            asked,
+            (
+                "[select] dispatch sub-r4m".to_string(),
+                Some(vec!["a".to_string(), "b".to_string()])
+            )
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(drain_acp_permissions().is_empty());
+        assert!(take_captured_headless_lines().is_empty());
+    }
+
     #[test]
     fn escalation_timeout_defaults_to_unlimited() {
         assert_eq!(DEFAULT_ESCALATION_TIMEOUT_SECS, 0);

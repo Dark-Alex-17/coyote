@@ -3824,6 +3824,25 @@ mod tests {
         assert_eq!(routes(&ctx, "user__select"), every("acp"));
     }
 
+    #[test]
+    #[serial]
+    fn session_deleted_hooks_carry_the_depth_of_the_resolving_context() {
+        let _guard = test_sink::install();
+        let marker = "deleted-depth-q8r";
+        let mut ctx = ctx_with_global_hooks(hooks_map("session.deleted", &[(marker, "true")]));
+        ctx.current_depth = 2;
+
+        SessionDeletedHooks::resolve(&ctx).fire(Path::new("/tmp/sessions/depth-q8r.yaml"));
+
+        let captures: Vec<_> = test_sink::drain()
+            .into_iter()
+            .filter(|capture| capture.hook_name == marker)
+            .collect();
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        assert_eq!(captures[0].envs["COYOTE_AGENT_DEPTH"], "2");
+        assert_eq!(captures[0].envs["COYOTE_IS_SUBAGENT"], "true");
+    }
+
     #[tokio::test]
     #[serial]
     async fn drain_pending_returns_immediately_when_idle() {
