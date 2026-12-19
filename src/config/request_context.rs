@@ -37262,6 +37262,7 @@ git -C "$fixture" -c user.name=t -c user.email=t@t commit -q -m seed
 git -C "$fixture" remote add origin "https://github.com/$OWNER/fixture"
 git init -q "$other"
 git -C "$other" remote add origin "https://github.com/$OWNER/elsewhere"
+{
 printf 'seeded %s\n' "$(git -C "$fixture" rev-parse HEAD)"
 echo '== clone'
 argc_repo="$OWNER/fixture" oss_clone
@@ -37275,6 +37276,7 @@ echo '== log'
 argc_repo="$OWNER/fixture" oss_log
 echo '== other'
 if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refused; fi
+} >> "$LLM_OUTPUT"
 "#;
         let owner = format!(
             "coyote-test-{}-{}",
@@ -37287,29 +37289,32 @@ if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refu
         let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("assets/agents/librarian/tools.sh");
         let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        let output_file = crate::utils::temp_file("librarian-tools-out", ".txt");
         let out = Command::new(&bash)
             .arg("-c")
             .arg(SCRIPT)
             .arg(&tools_path)
             .env("OWNER", &owner)
-            .env("LLM_OUTPUT", "/dev/stdout")
+            .env("LLM_OUTPUT", &output_file)
             .output()
             .expect("bash runs tools.sh");
-        let stdout = String::from_utf8_lossy(&out.stdout);
+        let output = fs::read_to_string(&output_file).unwrap_or_default();
+        let _ = fs::remove_file(&output_file);
         assert!(
             out.status.success(),
-            "tools.sh script failed\nstdout:\n{stdout}\nstderr:\n{}",
+            "tools.sh script failed\noutput:\n{output}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         let section = |name: &str| -> Vec<&str> {
-            stdout
+            output
                 .lines()
                 .skip_while(|l| *l != format!("== {name}"))
                 .skip(1)
                 .take_while(|l| !l.starts_with("== "))
                 .collect()
         };
-        let seeded = stdout
+        let seeded = output
             .lines()
             .find_map(|l| l.strip_prefix("seeded "))
             .expect("script prints the seeded HEAD");
