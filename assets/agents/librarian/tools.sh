@@ -117,10 +117,12 @@ oss_grep() {
     _validate_repo "$repo"
     local dir
     dir="$(_require_clone "$repo")"
-    local matches status=0
-    matches="$(_git -C "$dir" grep -n -I -e "$pattern")" || status=$?
+    _git -C "$dir" grep -n -I -e "$pattern" | head -n "$GREP_MAX_LINES" >> "$LLM_OUTPUT"
+    local status="${PIPESTATUS[0]}"
+    # 141 is git grep killed by SIGPIPE once head has its lines, so the
+    # output is already written; status 1 means git grep printed nothing.
     case "$status" in
-        0) printf '%s\n' "$matches" | head -n "$GREP_MAX_LINES" >> "$LLM_OUTPUT" ;;
+        0 | 141) ;;
         1) printf 'No matches for %s in %s\n' "$pattern" "$repo" >> "$LLM_OUTPUT" ;;
         *) _fail "git grep failed in $repo with status $status" ;;
     esac

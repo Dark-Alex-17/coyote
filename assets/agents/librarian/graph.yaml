@@ -239,7 +239,7 @@ nodes:
            /tmp/coyote-librarian/<owner>-<name> and reuses an earlier
            clone of the same repo.
         5. Find the file that demonstrates the pattern with `oss_grep`,
-           which runs `git -C <clone> grep -n -e <pattern>`, and the commit
+           which runs `git -C <clone> grep -n -I -e <pattern>`, and the commit
            to cite it at with `oss_log`, which runs
            `git -C <clone> log -n 5 --format=%H`.
         6. Output 2-3 OSS source blocks.

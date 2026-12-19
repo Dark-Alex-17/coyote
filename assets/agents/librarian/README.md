@@ -31,13 +31,14 @@ out to `search` (authoritative docs via `ddg-search`) and `search_oss`
 (production OSS examples found by web search and read with the librarian's own
 read-only git tools in `tools.sh`: `oss_repo_exists`, `oss_clone`, `oss_grep`,
 `oss_log`) in parallel. Those tools take only an `owner/name` and a grep
-pattern, never a git command line, and clone only into
-`/tmp/coyote-librarian`. Both feed into `synthesize`, which fetches each URL and produces a
+pattern, never a git command line, and clone only into `/tmp/coyote-librarian`.
+Both feed into `synthesize`, which fetches each URL and produces a
 citation-backed findings block. If `synthesize` fails (its retries exhausted,
-including on an empty model reply), the graph routes to `end_failure` with the reason in the
-partial findings. `final_format` (script) trims any LLM preamble and routes to
-`end_success`; findings that are empty after trimming route to `end_failure`
-instead, so a blank report is never emitted under `LIBRARIAN_COMPLETE`.
+including on an empty model reply), the graph routes to `end_failure` with the
+reason in the partial findings. `final_format` (script) trims any LLM preamble
+and routes to `end_success`; findings that are empty after trimming route to
+`end_failure` instead, so a blank report is never emitted under
+`LIBRARIAN_COMPLETE`.
 
 Iteration 1 (this) is the happy-path MVP: single search pass, single synthesis
 pass, no quality-check loop. Future iterations may add:

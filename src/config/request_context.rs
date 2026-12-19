@@ -37146,7 +37146,18 @@ mod tests {
         assert!(!tools.iter().any(|t| t == "git_command"), "{tools:?}");
         assert!(!tools.iter().any(|t| t.contains(server)), "{tools:?}");
         let instructions = search_oss.instructions.as_deref().unwrap_or_default();
-        for step in ["git clone", "git -C"] {
+        for step in [
+            "git clone",
+            "git -C",
+            "git ls-remote https://github.com/<owner>/<name> HEAD",
+            "site:github.com",
+            "git clone --depth 1 --single-branch",
+            "/tmp/coyote-librarian/<owner>-<name>",
+            "log -n 5 --format=%H",
+            "grep -n -I -e <pattern>",
+            "stars: unknown",
+            "NO_OSS_EXAMPLES_FOUND",
+        ] {
             assert!(
                 instructions.contains(step),
                 "search_oss instructions must name the {step:?} step"
@@ -37226,6 +37237,107 @@ mod tests {
                 "README prose must describe the {needle} route"
             );
         }
+    }
+
+    /// Drives `oss_clone`, `oss_grep` and `oss_log` from the librarian's
+    /// `tools.sh` against a repo seeded at the real clone root, so no network
+    /// is needed: a clone whose origin matches is reused, grep output keeps
+    /// git's `path:line:` form and stops at 200 lines, a pattern with no hit
+    /// still succeeds, the log lists the seeded commit, and a directory whose
+    /// origin names another repo is refused.
+    #[test]
+    fn librarian_tools_sh_reuses_a_seeded_clone_and_greps_and_logs_it() {
+        const SCRIPT: &str = r#"
+source "$0"
+fixture="$CLONE_ROOT/$OWNER-fixture"
+other="$CLONE_ROOT/$OWNER-other"
+trap 'rm -rf "$fixture" "$other"' EXIT
+_prepare_clone_root
+git init -q "$fixture"
+mkdir "$fixture/src"
+printf 'fn needle() {}\n' > "$fixture/src/lib.rs"
+for i in $(seq 1 1000); do printf 'hit %s\n' "$i"; done > "$fixture/src/many.txt"
+git -C "$fixture" add src
+git -C "$fixture" -c user.name=t -c user.email=t@t commit -q -m seed
+git -C "$fixture" remote add origin "https://github.com/$OWNER/fixture"
+git init -q "$other"
+git -C "$other" remote add origin "https://github.com/$OWNER/elsewhere"
+printf 'seeded %s\n' "$(git -C "$fixture" rev-parse HEAD)"
+echo '== clone'
+argc_repo="$OWNER/fixture" oss_clone
+echo '== grep'
+argc_repo="$OWNER/fixture" argc_pattern=needle oss_grep
+echo '== miss'
+argc_repo="$OWNER/fixture" argc_pattern=absent_pattern oss_grep
+echo '== cap'
+argc_repo="$OWNER/fixture" argc_pattern='^hit' oss_grep
+echo '== log'
+argc_repo="$OWNER/fixture" oss_log
+echo '== other'
+if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refused; fi
+"#;
+        let owner = format!(
+            "coyote-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        let out = Command::new(&bash)
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(&tools_path)
+            .env("OWNER", &owner)
+            .env("LLM_OUTPUT", "/dev/stdout")
+            .output()
+            .expect("bash runs tools.sh");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "tools.sh script failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let section = |name: &str| -> Vec<&str> {
+            stdout
+                .lines()
+                .skip_while(|l| *l != format!("== {name}"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("== "))
+                .collect()
+        };
+        let seeded = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("seeded "))
+            .expect("script prints the seeded HEAD");
+        assert!(
+            seeded.len() == 40 && seeded.chars().all(|c| c.is_ascii_hexdigit()),
+            "{seeded:?}"
+        );
+        assert_eq!(
+            section("clone"),
+            [format!(
+                "Reusing clone of {owner}/fixture at /tmp/coyote-librarian/{owner}-fixture"
+            )]
+        );
+        assert_eq!(section("grep"), ["src/lib.rs:1:fn needle() {}"]);
+        assert_eq!(
+            section("miss"),
+            [format!("No matches for absent_pattern in {owner}/fixture")]
+        );
+        let cap = section("cap");
+        assert_eq!(cap.len(), 200, "{cap:?}");
+        assert_eq!(cap[0], "src/many.txt:1:hit 1");
+        assert_eq!(section("log"), [seeded]);
+        let other = section("other");
+        assert_eq!(other.last(), Some(&"refused"), "{other:?}");
+        assert!(
+            other.iter().any(|l| l.contains("refusing to use it")),
+            "{other:?}"
+        );
     }
 
     // ---- review-gauntlet suite-script regression tests ----
