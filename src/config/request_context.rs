@@ -511,8 +511,8 @@ struct DestinationCandidate {
     identity: String,
     /// The record's label, else the announced name, cut to the display cap.
     name: Option<String>,
-    /// Hops and the age of the sighting; `None` for a record no cache has heard from.
-    heard: Option<(u8, String)>,
+    /// The age of the sighting; `None` for a record no cache has heard from.
+    heard: Option<String>,
     /// A knocker's intro, cut to the display cap; a peer-table row carries none even
     /// when the destination also knocked.
     extra: Option<String>,
@@ -642,10 +642,10 @@ impl DestinationFilter {
     }
 }
 
-/// `{user} / {session} . {dest8} . {trust} . {hops} hops . heard {age}`, a knocker's row
-/// ending ` . {intro}`; a record no cache has heard from has no hops and reads `heard
-/// never`. A row without a name falls back to the short hash of its identity, else of its
-/// destination. A row with a name to type offers that name as its value.
+/// `{user} / {session} . {dest8} . {trust} . heard {age}`, a knocker's row ending
+/// ` . {intro}`; a record no cache has heard from reads `heard never`. A row without a
+/// name falls back to the short hash of its identity, else of its destination. A row with
+/// a name to type offers that name as its value.
 fn destination_row(candidate: &DestinationCandidate) -> (String, Option<String>) {
     let who = candidate.name.clone().unwrap_or_else(|| {
         let hash = if candidate.identity.is_empty() {
@@ -656,7 +656,7 @@ fn destination_row(candidate: &DestinationCandidate) -> (String, Option<String>)
         short(hash).to_string()
     });
     let heard = match &candidate.heard {
-        Some((hops, age)) => format!("{hops} hops . heard {age}"),
+        Some(age) => format!("heard {age}"),
         None => "heard never".to_string(),
     };
     let mut description = format!(
@@ -797,20 +797,19 @@ impl Sighting<'_> {
             Self::Peer(peer) => (
                 DestinationSource::Peer,
                 label.or_else(|| cut(peer.display_name.as_deref())),
-                Some((peer.hops, age_text(now, peer.last_seen))),
+                Some(age_text(now, peer.last_seen)),
                 None,
             ),
             Self::Knock(knock) => (
                 DestinationSource::Knock,
                 label.or_else(|| cut(knock.display_name.as_deref())),
-                Some((
-                    knock.hops,
+                Some(
                     knock
                         .received_at
                         .time()
                         .map(|then| age_text(now, then))
                         .unwrap_or_else(|| "unknown".to_string()),
-                )),
+                ),
                 cut(knock.intro.as_deref()),
             ),
             Self::Record(_) => (DestinationSource::Record, label, None, None),
@@ -29318,7 +29317,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Bea".into()),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -44170,7 +44168,7 @@ mod tests {
             destination: destination.clone(),
             identity: identity.clone(),
             name: Some("Bea Lab".to_string()),
-            heard: Some((2, "3m ago".to_string())),
+            heard: Some("3m ago".to_string()),
             extra: None,
             provable: true,
             trusted_record: true,
@@ -44198,7 +44196,7 @@ mod tests {
         let knocker = DestinationCandidate {
             source: DestinationSource::Knock,
             name: Some("Kim".to_string()),
-            heard: Some((1, "5m ago".to_string())),
+            heard: Some("5m ago".to_string()),
             extra: Some("let me in".to_string()),
             trusted_record: false,
             verdict: Verdict {
@@ -44313,7 +44311,7 @@ mod tests {
                 destination: destination.to_string(),
                 identity: me(),
                 name: name.map(str::to_string),
-                heard: Some((1, "3m ago".to_string())),
+                heard: Some("3m ago".to_string()),
                 extra: None,
                 provable: true,
                 trusted_record: true,
@@ -44351,12 +44349,12 @@ mod tests {
             assert_eq!(
                 described,
                 [
-                    "temp | you / temp . 11111111 . trusted . 1 hops . heard 3m ago".to_string(),
-                    "maki-laptop | maki / maki-laptop . 22222222 . trusted . 1 hops . heard 3m ago"
+                    "temp | you / temp . 11111111 . trusted . heard 3m ago".to_string(),
+                    "maki-laptop | maki / maki-laptop . 22222222 . trusted . heard 3m ago"
                         .to_string(),
-                    format!("{bea} | Bea / 33333333 . 33333333 . trusted . 1 hops . heard 3m ago"),
-                    format!("{bare} | a1a1a1a1 . 44444444 . trusted . 1 hops . heard 3m ago"),
-                    format!("{bea} | {unnamed_bea} . 33333333 . trusted . 1 hops . heard 3m ago"),
+                    format!("{bea} | Bea / 33333333 . 33333333 . trusted . heard 3m ago"),
+                    format!("{bare} | a1a1a1a1 . 44444444 . trusted . heard 3m ago"),
+                    format!("{bea} | {unnamed_bea} . 33333333 . trusted . heard 3m ago"),
                 ]
             );
         }
@@ -45134,7 +45132,6 @@ mod tests {
                 public_key: None,
                 display_name: Some(long_name.clone()),
                 protocol_version: 1,
-                hops: 3,
             },
             now - Duration::from_secs(10 * 60),
         );
@@ -45146,7 +45143,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 2,
             },
             now - Duration::from_secs(2 * 60),
         );
@@ -45164,7 +45160,7 @@ mod tests {
             )
             .unwrap();
         let peer_description = format!(
-            "{} / {1} . {1} . untrusted . 2 hops . heard 2m ago",
+            "{} / {1} . {1} . untrusted . heard 2m ago",
             short(&named_identity),
             short(&named)
         );
@@ -45179,7 +45175,7 @@ mod tests {
                 (
                     trusted.clone(),
                     Some(format!(
-                        "{} / {} . {} . trusted . 1 hops . heard 1m ago",
+                        "{} / {} . {} . trusted . heard 1m ago",
                         short(&tam_identity),
                         &long_label[..DISPLAY_NAME_MAX_CHARS],
                         short(&trusted)
@@ -45189,13 +45185,13 @@ mod tests {
                 (
                     named_peer.clone(),
                     Some(format!(
-                        "{} / {1} . {1} . untrusted . 3 hops . heard 10m ago",
+                        "{} / {1} . {1} . untrusted . heard 10m ago",
                         short(&named_peer_identity),
                         short(&named_peer)
                     ))
                 ),
             ],
-            "peer rows read `{{user}} / {{session}} . {{dest8}} . {{trust}} . N hops . heard {{age}}`, the named most recently seen first, then the nameless, a name cut to the display cap; an announced name is not a name"
+            "peer rows read `{{user}} / {{session}} . {{dest8}} . {{trust}} . heard {{age}}`, the named most recently seen first, then the nameless, a name cut to the display cap; an announced name is not a name"
         );
         let knock = crate::testing::completion_pairs(ctx.repl_complete(
             ".mesh",
@@ -45292,7 +45288,7 @@ mod tests {
         let kim_row = (
             kim.clone(),
             Some(format!(
-                "{} / {1} . {1} . untrusted . 1 hops . heard 5m ago . {2}",
+                "{} / {1} . {1} . untrusted . heard 5m ago . {2}",
                 short(&hex_lower(&[0xde; 16])),
                 short(&kim),
                 &long_intro[..DISPLAY_NAME_MAX_CHARS]
@@ -45301,7 +45297,7 @@ mod tests {
         let bare_row = (
             bare.clone(),
             Some(format!(
-                "{} / {} . {} . untrusted . 1 hops . heard 5m ago . let me in",
+                "{} / {} . {} . untrusted . heard 5m ago . let me in",
                 short(&bare_identity),
                 short(&bare),
                 short(&bare)
@@ -45637,7 +45633,7 @@ mod tests {
         assert_eq!(
             completion_description(&trust, &fixture.trusted_destination),
             format!(
-                "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . trusted . heard 1m ago",
                 short(&fixture.trusted_peer_identity),
                 short(&fixture.trusted_destination)
             ),
@@ -45646,7 +45642,7 @@ mod tests {
         assert_eq!(
             completion_description(&trust, &fixture.heard_destination),
             format!(
-                "{} / {1} . {1} . untrusted . 1 hops . heard 2m ago",
+                "{} / {1} . {1} . untrusted . heard 2m ago",
                 short(&fixture.heard_identity),
                 short(&fixture.heard_destination)
             )
@@ -45654,7 +45650,7 @@ mod tests {
         assert_eq!(
             completion_description(&trust, &fixture.refused_destination),
             format!(
-                "{} / {1} . {1} . blocked (session) . 1 hops . heard 4m ago",
+                "{} / {1} . {1} . blocked (session) . heard 4m ago",
                 short(&fixture.refused_peer_identity),
                 short(&fixture.refused_destination)
             ),
@@ -45663,7 +45659,7 @@ mod tests {
         assert_eq!(
             completion_description(&trust, &fixture.provable_knock.destination_hash),
             format!(
-                "{} / {1} . {1} . untrusted . 1 hops . heard 5m ago . let me in",
+                "{} / {1} . {1} . untrusted . heard 5m ago . let me in",
                 short(&fixture.provable_knock.identity_hash),
                 short(&fixture.provable_knock.destination_hash)
             ),
@@ -45682,7 +45678,7 @@ mod tests {
             assert_eq!(
                 completion_description(&fixture.complete(path), &unproven_destination),
                 format!(
-                    "{} / {1} . {1} . untrusted . 1 hops . heard 6m ago",
+                    "{} / {1} . {1} . untrusted . heard 6m ago",
                     short(
                         &fixture
                             .started
@@ -45735,7 +45731,7 @@ mod tests {
                 &fixture.blocked_knock.destination_hash
             ),
             format!(
-                "{} / {1} . {1} . blocked (user) . 1 hops . heard 3m ago",
+                "{} / {1} . {1} . blocked (user) . heard 3m ago",
                 short(&fixture.blocked_knock.identity_hash),
                 short(&fixture.blocked_knock.destination_hash)
             )
@@ -45802,7 +45798,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Hal".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             heard_at,
         );
@@ -45971,7 +45966,7 @@ mod tests {
         assert_eq!(
             completion_description(&info, &known),
             format!(
-                "{} / {1} . {1} . known . 1 hops . heard 7m ago",
+                "{} / {1} . {1} . known . heard 7m ago",
                 short(&fixture.trusted_peer_identity),
                 short(&known)
             ),
@@ -46198,7 +46193,7 @@ mod tests {
         assert_eq!(
             description,
             format!(
-                "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . trusted . heard 1m ago",
                 short(&fixture.trusted_peer_identity),
                 short(&fixture.trusted_destination)
             ),
@@ -46250,7 +46245,7 @@ mod tests {
                 short(&fixture.trusted_peer_identity),
                 short(&fixture.trusted_destination)
             ),
-            "no hops and `heard never` for a record no cache has heard from"
+            "`heard never` for a record no cache has heard from"
         );
 
         fixture.stop().await;
@@ -46405,7 +46400,7 @@ mod tests {
         assert_eq!(
             completion_description(&destinations, &fixture.legacy_knock.destination_hash),
             format!(
-                "{} / {} . {} . untrusted . 1 hops . heard 4m ago",
+                "{} / {} . {} . untrusted . heard 4m ago",
                 short(&fixture.legacy_knock.identity_hash),
                 short(&fixture.legacy_knock.destination_hash),
                 short(&fixture.legacy_knock.destination_hash)
@@ -46504,7 +46499,7 @@ mod tests {
         assert_eq!(
             completion_description(&destinations, &fixture.refused_destination),
             format!(
-                "{} / {1} . {1} . blocked (session) . 1 hops . heard 4m ago",
+                "{} / {1} . {1} . blocked (session) . heard 4m ago",
                 short(&fixture.refused_peer_identity),
                 short(&fixture.refused_destination)
             )
@@ -46602,7 +46597,7 @@ mod tests {
         assert_eq!(
             completion_description(&unblock_rows, &dest),
             format!(
-                "{} / Bea Lab . {} . blocked (session) . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . blocked (session) . heard 1m ago",
                 short(&identity),
                 short(&dest)
             ),
@@ -46641,7 +46636,7 @@ mod tests {
                 &dest
             ),
             format!(
-                "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . trusted . heard 1m ago",
                 short(&identity),
                 short(&dest)
             ),
@@ -46659,7 +46654,7 @@ mod tests {
     }
 
     /// Every destination row a verb offers splits on ` . ` into
-    /// `[who, dest8, trust, "<n> hops", "heard <age>"]`, a knocker's intro trailing, or
+    /// `[who, dest8, trust, "heard <age>"]`, a knocker's intro trailing, or
     /// `[who, dest8, trust, "heard never"]`; the verbs differ only in which of the
     /// fixture's destinations they keep. `allow --peer` and `shares --peer` follow their
     /// destination records with identity records, which have their own shape and are
@@ -46745,12 +46740,7 @@ mod tests {
                 );
                 match &parts[3..] {
                     ["heard never"] => {}
-                    [hops, heard] | [hops, heard, _] => {
-                        assert!(
-                            hops.strip_suffix(" hops")
-                                .is_some_and(|n| n.parse::<u8>().is_ok()),
-                            "`{verb}` row {description:?} has no `<n> hops` slot"
-                        );
+                    [heard] | [heard, _] => {
                         assert!(
                             heard.starts_with("heard ") && *heard != "heard never",
                             "`{verb}` row {description:?} has no `heard <age>` slot"
@@ -46802,7 +46792,7 @@ mod tests {
         }
 
         let row = format!(
-            "{} / {1} . {1} . untrusted . 2 hops . heard 10m ago . newest",
+            "{} / {1} . {1} . untrusted . heard 10m ago . newest",
             short(&identity),
             short(&destination)
         );
@@ -46894,7 +46884,7 @@ mod tests {
             assert_eq!(
                 completion_description(&rows, &destination),
                 format!(
-                    "{} / {1} . {1} . untrusted . 2 hops . heard 10m ago",
+                    "{} / {1} . {1} . untrusted . heard 10m ago",
                     short(&identity),
                     short(&destination)
                 ),
@@ -46999,7 +46989,7 @@ mod tests {
         assert_eq!(
             completion_description(&block, &fixture.heard_destination),
             format!(
-                "{} / {1} . {1} . trusted . 1 hops . heard 2m ago",
+                "{} / {1} . {1} . trusted . heard 2m ago",
                 short(&fixture.heard_identity),
                 short(&fixture.heard_destination)
             ),
@@ -47060,7 +47050,7 @@ mod tests {
                 &fixture.trusted_destination
             ),
             format!(
-                "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . trusted . heard 1m ago",
                 short(&fixture.trusted_peer_identity),
                 short(&fixture.trusted_destination)
             ),
@@ -47196,7 +47186,6 @@ mod tests {
         let now = SystemTime::now();
 
         let ann = PeerSighting {
-            hops: 3,
             ..derived_sighting("rc-mesh-complete-2-ann", Some("Ann"))
         };
         let heard = ann.destination_hash.clone();
@@ -47239,7 +47228,7 @@ mod tests {
             let description = peer.1.as_deref().unwrap();
             assert!(
                 description.starts_with(&format!(
-                    "{} / {1} . {1} . trusted . 3 hops . heard ",
+                    "{} / {1} . {1} . trusted . heard ",
                     short(&ann_identity),
                     short(&heard)
                 )),
@@ -47909,7 +47898,7 @@ mod tests {
         assert_eq!(
             completion_description(&rows, &fixture.trusted_destination),
             format!(
-                "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+                "{} / Bea Lab . {} . trusted . heard 1m ago",
                 short(&fixture.trusted_peer_identity),
                 short(&fixture.trusted_destination)
             ),
@@ -49147,7 +49136,6 @@ mod tests {
                 public_key: None,
                 display_name: bea.display_name.clone(),
                 protocol_version: bea.protocol_version,
-                hops: bea.hops,
             },
             SystemTime::now(),
         );
@@ -49262,7 +49250,7 @@ mod tests {
             build_card(None, None, None, None, None, &caps, SystemTime::now())
         };
         let untagged = format!(
-            "{} / Bea Lab . {} . trusted . 1 hops . heard 1m ago",
+            "{} / Bea Lab . {} . trusted . heard 1m ago",
             short(&fixture.trusted_peer_identity),
             short(&trusted)
         );
@@ -49276,7 +49264,7 @@ mod tests {
             )
             .unwrap();
         let second_untagged = format!(
-            "{} / {1} . {1} . trusted . 1 hops . heard 2m ago",
+            "{} / {1} . {1} . trusted . heard 2m ago",
             short(&fixture.heard_identity),
             short(&second)
         );

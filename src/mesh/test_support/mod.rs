@@ -1678,7 +1678,6 @@ pub(crate) fn derived_sighting(aspect: &str, display_name: Option<&str>) -> Peer
         public_key: None,
         display_name: display_name.map(str::to_string),
         protocol_version: 1,
-        hops: 1,
     }
 }
 

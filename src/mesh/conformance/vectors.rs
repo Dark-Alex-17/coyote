@@ -1062,7 +1062,6 @@ fn sighting(peer: &Announced) -> PeerSighting {
         public_key: None,
         display_name: Some("Bob".to_string()),
         protocol_version: MESH_PROTOCOL_VERSION,
-        hops: 2,
     }
 }
 
@@ -1902,7 +1901,6 @@ fn announce_vectors() -> Vec<Vector> {
                     PeerSighting {
                         display_name: decoded.display_name.clone(),
                         protocol_version: decoded.version,
-                        hops: 3,
                         ..sighting(&peer)
                     },
                     t(1_000),
@@ -1917,7 +1915,6 @@ fn announce_vectors() -> Vec<Vector> {
                 same("name hash", &record.name_hash, &peer.name_hash)?;
                 same("display name", record.display_name.as_deref(), Some("Alex"))?;
                 same("version", record.protocol_version, 1)?;
-                same("hops", record.hops, 3)?;
                 same("last seen", record.last_seen, t(1_000))
             }),
         ),
@@ -4220,7 +4217,7 @@ fn code_vectors() -> Vec<Vector> {
                         display_name: None,
                         protocol_version: 1,
                         compatibility: Compatibility::Compatible,
-                        hops: 1,
+                        retired_hops: None,
                         first_seen: UNIX_EPOCH,
                         last_seen: UNIX_EPOCH,
                         left_at: None,
@@ -4405,7 +4402,6 @@ fn time_vectors() -> Vec<Vector> {
                             public_key: None,
                             display_name: None,
                             protocol_version: 1,
-                            hops: 1,
                         },
                         t(1_000 + index as u64),
                     );
@@ -4419,7 +4415,6 @@ fn time_vectors() -> Vec<Vector> {
                         public_key: None,
                         display_name: None,
                         protocol_version: 1,
-                        hops: 1,
                     },
                     t(9_000),
                 );

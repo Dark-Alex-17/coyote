@@ -1205,7 +1205,7 @@ async fn handle_peers(runtime: &MeshRuntime, args: &Value) -> Result<Value> {
             "compatibility": peer.compatibility.status_word(),
             "last_seen_secs_ago": now.duration_since(peer.last_seen).unwrap_or_default().as_secs(),
             "first_seen": rfc3339_utc(peer.first_seen),
-            "hops": peer.hops,
+            "hops": facts.hops,
             "reachable": facts.reachable,
         });
         if let Some(note) = peer.compatibility_line() {
@@ -8995,7 +8995,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -9234,7 +9233,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: version,
-                hops: 1,
             };
             let peers = started.runtime.peers();
             peers.observe(sighting(&supported, 0x12, 1), now);
@@ -9421,7 +9419,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: held.protocol_version,
-                    hops: 7,
                 },
                 SystemTime::now(),
             );
@@ -9527,7 +9524,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: 1,
                 };
                 a.peers()
                     .observe(sighting(&temp_dest, a.fingerprint().to_string()), now);
@@ -9601,7 +9597,6 @@ mod tests {
                             public_key: None,
                             display_name: None,
                             protocol_version: 1,
-                            hops: 1,
                         },
                         SystemTime::now(),
                     );
@@ -12277,7 +12272,6 @@ mod tests {
                     public_key: None,
                     display_name: Some("Stub\u{1b}[31m\nEvil\u{7} owner".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -12754,7 +12748,6 @@ mod tests {
                     public_key: None,
                     display_name: row.display_name.clone(),
                     protocol_version: row.protocol_version,
-                    hops: row.hops,
                 },
                 SystemTime::now(),
             );

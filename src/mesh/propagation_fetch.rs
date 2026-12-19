@@ -4352,10 +4352,7 @@ mod tests {
         assert_eq!(non_ascii.len(), 32);
         assert_eq!(canonical_hash(&non_ascii), None);
         let unknown_but_valid = identity.as_identity().address_hash.to_hex_string();
-        for (i, destination_hash) in [non_ascii, "zz".repeat(16), unknown_but_valid.clone()]
-            .into_iter()
-            .enumerate()
-        {
+        for destination_hash in [non_ascii, "zz".repeat(16), unknown_but_valid.clone()] {
             peers.observe(
                 PeerSighting {
                     destination_hash,
@@ -4364,7 +4361,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: i as u8,
                 },
                 SystemTime::now(),
             );
@@ -5762,7 +5758,6 @@ mod tests {
                     public_key: None,
                     display_name: Some("Sender".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -5820,7 +5815,6 @@ mod tests {
                     public_key: None,
                     display_name: Some("Sender".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );

@@ -644,7 +644,7 @@ impl KnockGate {
             debug!("Mesh knock from {id8} for destination {dest8} dropped: rate limited");
             return Admission::RateLimited;
         }
-        let (display_name, hops) = self.knocker_name_and_hops(&knock);
+        let display_name = self.knocker_name(&knock);
         let record = KnockRecord {
             version: KNOCK_RECORD_VERSION,
             received_at: Rfc3339::at(received_at),
@@ -653,7 +653,7 @@ impl KnockGate {
             name_hash: knock.name_hash.clone(),
             display_name: display_name.clone(),
             intro: knock.intro.clone(),
-            hops,
+            hops: 0,
         };
         let cached = match self.cache.append(record, received_at) {
             Ok(()) => true,
@@ -734,36 +734,30 @@ impl KnockGate {
         }
     }
 
-    /// The knocking instance's own peer record names it and says how far it is; when only
-    /// another instance of the identity has announced, that record lends its name and the
-    /// distance is unknown. The name is cleaned and cut to the announce byte cap so the
-    /// cache can never refuse it.
-    fn knocker_name_and_hops(&self, knock: &InboundKnock) -> (Option<String>, u8) {
+    /// The knocking instance's own peer record names it; when only another instance of
+    /// the identity has announced, that record lends its name. The name is cleaned and
+    /// cut to the announce byte cap so the cache can never refuse it.
+    fn knocker_name(&self, knock: &InboundKnock) -> Option<String> {
         let peers = self.peers.snapshot();
-        let (name, hops) = match peers
+        let name = match peers
             .iter()
             .find(|peer| peer.destination_hash == knock.destination_hash)
         {
-            Some(peer) => (peer.display_name.as_deref(), peer.hops),
-            None => (
-                peers
-                    .iter()
-                    .filter(|peer| peer.identity_hash == knock.identity_hash)
-                    .max_by_key(|peer| peer.last_seen)
-                    .and_then(|peer| peer.display_name.as_deref()),
-                0,
-            ),
+            Some(peer) => peer.display_name.as_deref(),
+            None => peers
+                .iter()
+                .filter(|peer| peer.identity_hash == knock.identity_hash)
+                .max_by_key(|peer| peer.last_seen)
+                .and_then(|peer| peer.display_name.as_deref()),
         };
-        let name = name
-            .and_then(|name| display_text(name, MAX_DISPLAY_NAME_BYTES))
+        name.and_then(|name| display_text(name, MAX_DISPLAY_NAME_BYTES))
             .map(|name| {
                 let mut cut = MAX_DISPLAY_NAME_BYTES.min(name.len());
                 while !name.is_char_boundary(cut) {
                     cut -= 1;
                 }
                 name[..cut].trim_end().to_string()
-            });
-        (name, hops)
+            })
     }
 
     /// Drops what the gate and its cache hold of `identity`, so its next knock is judged
@@ -1628,7 +1622,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Bea\u{200B}trice".to_string()),
                 protocol_version: 1,
-                hops: 4,
             },
             SystemTime::now(),
         );
@@ -1707,7 +1700,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("n".repeat(MAX_DISPLAY_NAME_BYTES)),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -2409,7 +2401,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -2524,7 +2515,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: 1,
                 },
                 holder_seen,
             );
@@ -2763,7 +2753,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -3036,7 +3025,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Al\u{1b}[2Jex\u{202E}".to_string()),
                 protocol_version: 1,
-                hops: 2,
             },
             SystemTime::now(),
         );
@@ -3071,7 +3059,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Al\" asks you to trust them: \"".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -3223,7 +3210,7 @@ mod tests {
             TrustList::default().identity(&identity, false),
         );
         let base = SystemTime::now();
-        for (n, (destination, name, hops)) in [("inst-old", "Older", 5), ("inst-new", "Newer", 2)]
+        for (n, (destination, name)) in [("inst-old", "Older"), ("inst-new", "Newer")]
             .into_iter()
             .enumerate()
         {
@@ -3235,7 +3222,6 @@ mod tests {
                     public_key: None,
                     display_name: Some(name.to_string()),
                     protocol_version: 1,
-                    hops,
                 },
                 base + Duration::from_secs(n as u64),
             );
@@ -3297,7 +3283,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("\u{e9}".repeat(MAX_DISPLAY_NAME_BYTES)),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
