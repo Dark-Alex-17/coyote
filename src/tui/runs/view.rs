@@ -41,7 +41,7 @@ const SIDE_BY_SIDE_MIN_COLUMNS: u16 = 100;
 /// The lower pane is left out when it would show fewer lines than this.
 const LOWER_MIN_ROWS: u16 = 3;
 const TASK_MIN_COLUMNS: usize = 12;
-const NO_RUNS: &str = "No runs yet. Start one with: coyote --run -a <agent> \"<prompt>\"";
+const NO_RUNS: &str = "No runs yet. Start one with: coyote runs submit -a <agent> \"<prompt>\"";
 const NO_GROUP_RUNS: &str = "No runs in this group";
 const NO_MATCHES: &str = "No runs match the filter";
 const NO_LOG: &str = "No log yet";

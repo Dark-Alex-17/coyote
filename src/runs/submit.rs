@@ -139,15 +139,6 @@ impl SubmitRequest {
         Self::from_desugared(&cli, None)
     }
 
-    /// The submit `args` ask for, as typed after `coyote --run`.
-    pub(crate) fn from_args(args: &[String]) -> Result<Self> {
-        let mut full = vec!["coyote".to_string(), "--run".to_string()];
-        full.extend_from_slice(args);
-        let cli = Cli::try_parse_from(&full)?;
-        let cwd = std::env::current_dir().context("Failed to read the current directory")?;
-        Self::new(&cli, &full[1..], None, &cwd, Local::now())
-    }
-
     /// A fresh submit of a stored run, with no delay; `--run-env` values
     /// given as is were never stored.
     pub(crate) fn from_meta(meta: &RunMeta, stdin: Option<Vec<u8>>) -> Self {
@@ -1072,10 +1063,15 @@ mod tests {
     }
 
     #[test]
-    fn from_args_reads_the_flags_after_run() {
-        let request =
-            SubmitRequest::from_args(&strings(&["--run-group", "reviews", "-a", "probe", "go"]))
-                .unwrap();
+    fn from_submit_args_reads_the_flat_run_group_flag() {
+        let request = SubmitRequest::from_submit_args(&strings(&[
+            "--run-group",
+            "reviews",
+            "-a",
+            "probe",
+            "go",
+        ]))
+        .unwrap();
 
         assert_eq!(request.group, "reviews");
         assert_eq!(request.argv, strings(&["-a", "probe", "go"]));
@@ -1090,7 +1086,7 @@ mod tests {
     }
 
     #[test]
-    fn from_desugared_reads_what_from_args_reads() {
+    fn from_desugared_reads_what_from_submit_args_reads() {
         let cli = Cli::try_parse_from([
             "coyote", "runs", "submit", "--group", "reviews", "--", "-a", "probe", "go",
         ])
@@ -1099,16 +1095,16 @@ mod tests {
         .unwrap();
 
         let desugared = SubmitRequest::from_desugared(&cli, Some(b"piped".to_vec())).unwrap();
-        let flag_form =
-            SubmitRequest::from_args(&strings(&["--run-group", "reviews", "-a", "probe", "go"]))
+        let typed =
+            SubmitRequest::from_submit_args(&strings(&["--group", "reviews", "-a", "probe", "go"]))
                 .unwrap();
 
         assert_eq!(desugared.argv, strings(&["-a", "probe", "go"]));
-        assert_eq!(desugared.argv, flag_form.argv);
-        assert_eq!(desugared.group, flag_form.group);
-        assert_eq!(desugared.prompt, flag_form.prompt);
-        assert_eq!(desugared.agent, flag_form.agent);
-        assert_eq!(desugared.cwd, flag_form.cwd);
+        assert_eq!(desugared.argv, typed.argv);
+        assert_eq!(desugared.group, typed.group);
+        assert_eq!(desugared.prompt, typed.prompt);
+        assert_eq!(desugared.agent, typed.agent);
+        assert_eq!(desugared.cwd, typed.cwd);
         assert_eq!(desugared.stdin.as_deref(), Some(&b"piped"[..]));
     }
 
@@ -1171,6 +1167,16 @@ mod tests {
                 .contains("a queued run cannot launch a sandbox"),
             "{sandboxed:#}"
         );
+    }
+
+    #[test]
+    fn a_submit_option_after_the_invocation_is_prompt_text() {
+        let args = strings(&["-m", "x", "--group", "g", "hi"]);
+        let request = SubmitRequest::from_submit_args(&args).unwrap();
+
+        assert_eq!(request.group, "default");
+        assert_eq!(request.prompt.as_deref(), Some("--group g hi"));
+        assert_eq!(request.argv, args);
     }
 
     /// The request `from_cli` builds for `coyote <args>`, short of reading
