@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rust_embed::RustEmbed;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -24,10 +25,12 @@ use crate::config::AppConfig;
 use crate::config::Config;
 use crate::config::VAULT_DATA_FILE_NAME;
 use crate::config::paths;
+use crate::mcp::McpServer;
+use crate::mcp::oauth;
 use crate::rag::RagData;
 use crate::sandbox::mcp_credentials::{CredentialSource, MCP_MIXIN_NAME};
 use crate::sandbox::mixins::DiscoveredKit;
-use crate::utils::run_command_with_output;
+use crate::utils::{get_env_name, run_command_with_output};
 use crate::vault::SECRET_RE;
 use crate::vault::Vault;
 
@@ -483,7 +486,7 @@ fn inject_llm_secret(
             .get_secret(&secret_name, false)
             .with_context(|| format!("Failed to decrypt LLM api_key secret '{secret_name}'"))?;
 
-        sbx_secret_set(&service, &secret_value)?;
+        sbx_secret_set(&service, &SbxSecretValue::Stdin(&secret_value))?;
     }
 
     Ok(())
@@ -503,8 +506,9 @@ struct McpMixinPlan {
 /// Reads the MCP config and renders the `coyote-mcp` mixin kit document
 /// (network egress for every remote MCP server + credential declarations),
 /// or `None` when the config references no remote servers and no secrets.
-/// Touches neither the vault nor sbx: the composition is preflighted on the
-/// plan first and `provision_mcp_secrets` registers the credentials after.
+/// Reads which remote servers have a stored OAuth token file but touches
+/// neither the vault nor sbx: the composition is preflighted on the plan
+/// first and `provision_mcp_secrets` registers the credentials after.
 fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
     let mcp_path = paths::mcp_config_file();
     if !mcp_path.exists() {
@@ -520,7 +524,7 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
         return Ok(None);
     };
 
-    let credentials = mcp_credentials::collect_credentials(servers, &BTreeSet::new())?;
+    let credentials = mcp_credentials::collect_credentials(servers, &mcp_oauth_servers(servers))?;
     let allow_entries = mcp_credentials::collect_server_allow_entries(servers);
     if credentials.is_empty() && allow_entries.is_empty() {
         return Ok(None);
@@ -544,6 +548,61 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
     }))
 }
 
+/// Remote MCP servers with a stored host OAuth token. An entry that does not
+/// parse is skipped: the in-box client rejects it too, and an unrelated
+/// config problem must not fail the launch.
+fn mcp_oauth_servers(servers: &serde_json::Map<String, Value>) -> BTreeSet<String> {
+    servers
+        .iter()
+        .filter(
+            |(name, raw)| match serde_json::from_value::<McpServer>((*raw).clone()) {
+                Ok(server) => server.is_remote() && oauth::has_stored_mcp_token(name),
+                Err(e) => {
+                    debug!("Not provisioning an OAuth token for MCP server '{name}': {e}");
+                    false
+                }
+            },
+        )
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The host command sbx runs to fetch an MCP server's OAuth token. The cache
+/// dir is pinned so the command reads the token store this launch saw.
+fn mcp_oauth_token_command(server: &str) -> Result<String> {
+    let exe = env::current_exe().context("Failed to locate the coyote executable")?;
+    token_command_line(&paths::cache_dir(), &exe, server)
+}
+
+fn token_command_line(cache_dir: &Path, exe: &Path, server: &str) -> Result<String> {
+    let cache_dir = cache_dir
+        .to_str()
+        .ok_or_else(|| anyhow!("Cache dir is not valid UTF-8: {}", cache_dir.display()))?;
+    let exe = exe
+        .to_str()
+        .ok_or_else(|| anyhow!("Executable path is not valid UTF-8: {}", exe.display()))?;
+    let cache_env = format!("{}={cache_dir}", get_env_name("cache_dir"));
+    Ok(format!(
+        "env {} {} {} {}",
+        shell_words::quote(&cache_env),
+        shell_words::quote(exe),
+        oauth::MCP_OAUTH_TOKEN_FLAG,
+        shell_words::quote(server)
+    ))
+}
+
+/// Decides whether an existing proxy-managed registration is kept. Vault
+/// secrets are write-once, so theirs is kept. A proxy-managed OAuth token
+/// command is re-registered on every launch, which also heals a
+/// registration that points at a moved executable.
+fn keeps_existing_registration(
+    source: &CredentialSource,
+    service_id: &str,
+    registered: &SbxSecrets,
+) -> bool {
+    matches!(source, CredentialSource::VaultSecret(_)) && registered.services.contains(service_id)
+}
+
 /// Registers one sbx secret per planned MCP credential. Proxy-managed
 /// credentials go through `sbx secret set` and are declared in the mixin.
 /// The rest (slot-conflicted or non-header secrets) go through
@@ -557,37 +616,53 @@ fn provision_mcp_secrets(
     custom_plans: &mut BTreeMap<String, CustomSecretPlan>,
 ) -> Result<()> {
     for credential in credentials {
-        let CredentialSource::VaultSecret(secret_name) = &credential.source else {
-            continue;
-        };
-        if credential.proxy_managed {
-            if registered.services.contains(credential.service_id.as_str()) {
-                eprintln!(
-                    "Secret for '{}' already registered with sbx. \
-                     To update it, run: sbx secret set --force {}",
-                    credential.service_id, credential.service_id
-                );
-                continue;
-            }
-
-            let secret_value = vault
-                .get_secret(secret_name, false)
-                .with_context(|| mcp_secret_missing_hint(secret_name, &credential.servers))?;
-
-            sbx_secret_set(&credential.service_id, &secret_value)?;
+        if !credential.proxy_managed {
+            let value = match &credential.source {
+                CredentialSource::VaultSecret(secret_name) => CustomSecretValue::Vault {
+                    secret_name: secret_name.clone(),
+                    strict: true,
+                },
+                CredentialSource::McpOAuth { server } => {
+                    CustomSecretValue::Command(mcp_oauth_token_command(server)?)
+                }
+            };
+            add_custom_secret_plan(
+                custom_plans,
+                &credential.env_var,
+                value,
+                credential.custom_hosts.iter().cloned(),
+                format!(
+                    "MCP server(s) {}",
+                    mcp_credentials::quoted_list(&credential.servers)
+                ),
+            )?;
             continue;
         }
 
-        add_custom_secret_plan(
-            custom_plans,
-            secret_name,
-            credential.custom_hosts.iter().cloned(),
-            format!(
-                "MCP server(s) {}",
-                mcp_credentials::quoted_list(&credential.servers)
-            ),
-            true,
-        );
+        if keeps_existing_registration(&credential.source, &credential.service_id, registered) {
+            eprintln!(
+                "Secret for '{}' already registered with sbx. \
+                 To update it, run: sbx secret set --force {}",
+                credential.service_id, credential.service_id
+            );
+            continue;
+        }
+
+        match &credential.source {
+            CredentialSource::VaultSecret(secret_name) => {
+                let secret_value = vault
+                    .get_secret(secret_name, false)
+                    .with_context(|| mcp_secret_missing_hint(secret_name, &credential.servers))?;
+                sbx_secret_set(
+                    &credential.service_id,
+                    &SbxSecretValue::Stdin(&secret_value),
+                )?;
+            }
+            CredentialSource::McpOAuth { server } => {
+                let command = mcp_oauth_token_command(server)?;
+                sbx_secret_set(&credential.service_id, &SbxSecretValue::Command(&command))?;
+            }
+        }
     }
 
     Ok(())
@@ -626,49 +701,116 @@ fn mcp_secret_missing_hint(secret_name: &str, servers: &[String]) -> String {
 /// with the union of their target hosts.
 #[derive(Debug, PartialEq, Eq)]
 struct CustomSecretPlan {
-    secret_name: String,
+    value: CustomSecretValue,
     hosts: BTreeSet<String>,
     /// Human labels ("RAG 'docs'", "MCP server(s) 'kong'") for notices.
     sources: BTreeSet<String>,
-    /// When false a missing vault secret only warns (RAG behavior); any
-    /// strict source (MCP) upgrades the whole plan to a hard error.
-    strict: bool,
+}
+
+impl CustomSecretPlan {
+    fn sources_text(&self) -> String {
+        self.sources.iter().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CustomSecretValue {
+    Vault {
+        secret_name: String,
+        /// When false a missing vault secret only warns (RAG behavior); any
+        /// strict source (MCP) upgrades the whole plan to a hard error.
+        strict: bool,
+    },
+    /// A host command sbx runs for the value: an MCP server's OAuth token.
+    Command(String),
+}
+
+impl CustomSecretValue {
+    /// Subject of the notices printed while provisioning the secret.
+    fn label(&self) -> String {
+        match self {
+            Self::Vault { secret_name, .. } => format!("Secret '{secret_name}'"),
+            Self::Command(_) => "The OAuth token".to_string(),
+        }
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Vault { secret_name: a, .. }, Self::Vault { secret_name: b, .. }) => a == b,
+            (Self::Command(a), Self::Command(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 fn add_custom_secret_plan(
     plans: &mut BTreeMap<String, CustomSecretPlan>,
-    secret_name: &str,
+    env_var: &str,
+    value: CustomSecretValue,
     hosts: impl IntoIterator<Item = String>,
     source: String,
-    strict: bool,
-) {
-    let plan = plans
-        .entry(sandbox_secret_env_var(secret_name))
-        .or_insert_with(|| CustomSecretPlan {
-            secret_name: secret_name.to_string(),
+) -> Result<()> {
+    let plan = match plans.entry(env_var.to_string()) {
+        Entry::Vacant(entry) => entry.insert(CustomSecretPlan {
+            value,
             hosts: BTreeSet::new(),
             sources: BTreeSet::new(),
-            strict: false,
-        });
+        }),
+        Entry::Occupied(entry) => {
+            let plan = entry.into_mut();
+            if !plan.value.same_source(&value) {
+                bail!(
+                    "Sandbox env var {env_var} would carry two different values: {} \
+                     (used by {}) and {} (used by {source})",
+                    plan.value.label(),
+                    plan.sources_text(),
+                    value.label()
+                );
+            }
+            if let (
+                CustomSecretValue::Vault { strict, .. },
+                CustomSecretValue::Vault {
+                    strict: incoming, ..
+                },
+            ) = (&mut plan.value, &value)
+            {
+                *strict |= *incoming;
+            }
+            plan
+        }
+    };
     plan.hosts.extend(hosts);
     plan.sources.insert(source);
-    plan.strict |= strict;
+    Ok(())
 }
 
-/// Target hosts for a custom secret; falls back to the `'**'` wildcard (match
-/// any host) when none could be derived, so the secret is still provisioned.
-fn custom_secret_targets(plan: &CustomSecretPlan) -> Vec<String> {
-    if plan.hosts.is_empty() {
-        eprintln!(
-            "Warning: no target host could be derived for secret '{}'; \
-             registering its sandbox custom secret with the wildcard target '**', \
-             so the proxy replaces its placeholder in headers sent to ANY host.",
-            plan.secret_name
-        );
-        return vec!["**".to_string()];
+/// Target hosts for a custom secret. A vault secret falls back to the `'**'`
+/// wildcard (match any host) when none could be derived, so it is still
+/// provisioned; an OAuth token never does and is skipped (`None`) instead.
+fn custom_secret_targets(plan: &CustomSecretPlan) -> Option<Vec<String>> {
+    if !plan.hosts.is_empty() {
+        return Some(plan.hosts.iter().cloned().collect());
     }
 
-    plan.hosts.iter().cloned().collect()
+    match &plan.value {
+        CustomSecretValue::Vault { secret_name, .. } => {
+            eprintln!(
+                "Warning: no target host could be derived for secret '{secret_name}'; \
+                 registering its sandbox custom secret with the wildcard target '**', \
+                 so the proxy replaces its placeholder in headers sent to ANY host."
+            );
+            Some(vec!["**".to_string()])
+        }
+        CustomSecretValue::Command(_) => {
+            eprintln!(
+                "Warning: no target host could be derived for the OAuth token used by {}; \
+                 it is not provisioned, because the wildcard target '**' would let the \
+                 proxy send it to ANY host.",
+                plan.sources_text()
+            );
+            None
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -720,8 +862,10 @@ fn plan_custom_secret_action(
 }
 
 /// Registers every accumulated custom secret with sbx and returns the env
-/// vars that were newly (re-)registered. Never re-registers on a value
-/// change (values are write-once here) only on target drift.
+/// vars that were newly (re-)registered. An already-covered registration is
+/// kept for vault values and token commands alike, because re-registering
+/// would change the placeholder that running sandboxes hold. Re-registration
+/// happens only on target drift.
 fn provision_custom_secrets(
     vault: &Vault,
     registered: &SbxSecrets,
@@ -729,13 +873,15 @@ fn provision_custom_secrets(
 ) -> Result<Vec<String>> {
     let mut new_envs = Vec::new();
     for (env_var, plan) in plans {
-        let targets = custom_secret_targets(&plan);
-        let sources = plan.sources.iter().cloned().collect::<Vec<_>>().join(", ");
+        let Some(targets) = custom_secret_targets(&plan) else {
+            continue;
+        };
+        let sources = plan.sources_text();
         eprintln!(
-            "Secret '{}' (used by {sources}) resolves to a proxy placeholder inside \
+            "{} (used by {sources}) resolves to a proxy placeholder inside \
              the sandbox (env var {env_var}); the real value is only injected into \
              HTTP(S) request headers sent to: {}.",
-            plan.secret_name,
+            plan.value.label(),
             targets.join(", ")
         );
 
@@ -757,26 +903,34 @@ fn provision_custom_secrets(
 
         // Resolve the value BEFORE any removal so a missing vault secret
         // never destroys an existing registration.
-        let secret_value = match vault.get_secret(&plan.secret_name, false) {
-            Ok(value) => value,
-            Err(e) if !plan.strict => {
-                eprintln!(
-                    "Warning: could not load secret '{}' (used by {sources}): {e}. \
-                     Requests that need it will fail inside the sandbox. \
-                     Run `coyote --add-secret {}` to fix.",
-                    plan.secret_name, plan.secret_name
-                );
-                continue;
+        let secret_value;
+        let value = match &plan.value {
+            CustomSecretValue::Vault {
+                secret_name,
+                strict,
+            } => {
+                secret_value = match vault.get_secret(secret_name, false) {
+                    Ok(value) => value,
+                    Err(e) if !strict => {
+                        eprintln!(
+                            "Warning: could not load secret '{secret_name}' (used by {sources}): {e}. \
+                             Requests that need it will fail inside the sandbox. \
+                             Run `coyote --add-secret {secret_name}` to fix."
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        return Err(e).with_context(|| {
+                            format!(
+                                "Secret '{secret_name}' (used by {sources}) not found in vault. \
+                                 Add it with: coyote --add-secret {secret_name}"
+                            )
+                        });
+                    }
+                };
+                SbxSecretValue::Stdin(&secret_value)
             }
-            Err(e) => {
-                return Err(e).with_context(|| {
-                    format!(
-                        "Secret '{}' (used by {sources}) not found in vault. \
-                         Add it with: coyote --add-secret {}",
-                        plan.secret_name, plan.secret_name
-                    )
-                });
-            }
+            CustomSecretValue::Command(command) => SbxSecretValue::Command(command),
         };
 
         let (targets, replaced) = match action {
@@ -800,13 +954,17 @@ fn provision_custom_secrets(
             CustomSecretAction::Covered => unreachable!("handled above"),
         };
 
-        if sbx_secret_set_custom(&env_var, &targets, &secret_value)? {
+        if sbx_secret_set_custom(&env_var, &targets, &value)? {
             new_envs.push(env_var);
         } else if replaced {
+            let source = match plan.value {
+                CustomSecretValue::Vault { .. } => " from the vault",
+                CustomSecretValue::Command(_) => "",
+            };
             eprintln!(
                 "Warning: the old registration for '{env_var}' was removed but \
-                 re-registering it failed; it will be re-registered from the vault \
-                 on the next launch."
+                 re-registering it failed; it will be re-registered{source} on the \
+                 next launch."
             );
         }
     }
@@ -854,11 +1012,14 @@ fn collect_rag_custom_secrets(custom_plans: &mut BTreeMap<String, CustomSecretPl
         for secret_name in &secret_names {
             add_custom_secret_plan(
                 custom_plans,
-                secret_name,
+                &sandbox_secret_env_var(secret_name),
+                CustomSecretValue::Vault {
+                    secret_name: secret_name.clone(),
+                    strict: false,
+                },
                 hosts.iter().cloned(),
                 format!("RAG '{stem}'"),
-                false,
-            );
+            )?;
         }
     }
 
@@ -1045,70 +1206,145 @@ fn split_columns(line: &str) -> Vec<&str> {
     out
 }
 
-fn sbx_secret_set(service: &str, secret_value: &str) -> Result<()> {
-    let mut child = setup_command(["secret", "set", service])
+enum SbxSecretValue<'a> {
+    /// Written to sbx's stdin, so it never appears on argv.
+    Stdin(&'a str),
+    /// A host shell command sbx re-runs whenever its cached output is older
+    /// than the refresh interval.
+    Command(&'a str),
+}
+
+/// A `Command` registration replaces any existing one (`--force`); a stdin
+/// value is written once and an existing registration is kept by the caller.
+fn secret_set_args(service: &str, value: &SbxSecretValue) -> Vec<String> {
+    let mut args = vec!["secret".to_string(), "set".to_string(), service.to_string()];
+    if let SbxSecretValue::Command(command) = value {
+        args.extend([
+            "--force".to_string(),
+            "--refresh".to_string(),
+            oauth::sbx_mcp_oauth_refresh_arg(),
+            "--command".to_string(),
+            command.to_string(),
+        ]);
+    }
+
+    args
+}
+
+fn secret_set_custom_args(
+    env_var: &str,
+    targets: &[String],
+    value: &SbxSecretValue,
+) -> Vec<String> {
+    let mut args = vec![
+        "secret".to_string(),
+        "set-custom".to_string(),
+        "--env".to_string(),
+        env_var.to_string(),
+    ];
+    for target in targets {
+        args.push("--host".to_string());
+        args.push(target.clone());
+    }
+    if let SbxSecretValue::Command(command) = value {
+        args.extend([
+            "--command".to_string(),
+            command.to_string(),
+            "--refresh".to_string(),
+            oauth::sbx_mcp_oauth_refresh_arg(),
+        ]);
+    }
+
+    args
+}
+
+fn secret_set_hint(service: &str, value: &SbxSecretValue) -> String {
+    match value {
+        SbxSecretValue::Stdin(_) => {
+            format!("sbx secret set {service} (the value is read from the prompt)")
+        }
+        SbxSecretValue::Command(_) => {
+            format!("sbx {}", shell_words::join(secret_set_args(service, value)))
+        }
+    }
+}
+
+fn secret_set_custom_hint(env_var: &str, targets: &[String], value: &SbxSecretValue) -> String {
+    match value {
+        SbxSecretValue::Stdin(_) => {
+            let host_flags: String = targets.iter().map(|t| format!(" --host '{t}'")).collect();
+            format!(
+                "sbx secret set-custom --env {env_var}{host_flags} \
+                 (the value is read from the prompt)"
+            )
+        }
+        SbxSecretValue::Command(_) => format!(
+            "sbx {}",
+            shell_words::join(secret_set_custom_args(env_var, targets, value))
+        ),
+    }
+}
+
+/// Runs an `sbx secret` registration. A `Stdin` value is piped in; a
+/// `Command` registration needs no input.
+fn run_sbx_secret_set(args: &[String], value: &SbxSecretValue) -> Result<ExitStatus> {
+    let subcommand = format!("sbx {} {}", args[0], args[1]);
+    let SbxSecretValue::Stdin(secret_value) = value else {
+        return setup_command(args)
+            .stdin(Stdio::null())
+            .status()
+            .with_context(|| format!("Failed to spawn `{subcommand}`"));
+    };
+
+    let mut child = setup_command(args)
         .stdin(Stdio::piped())
         .spawn()
-        .context("Failed to spawn `sbx secret set`")?;
+        .with_context(|| format!("Failed to spawn `{subcommand}`"))?;
 
     if let Some(mut stdin_handle) = child.stdin.take()
         && let Err(e) = stdin_handle.write_all(secret_value.as_bytes())
         && e.kind() != io::ErrorKind::BrokenPipe
     {
-        return Err(anyhow!(e).context("Failed to write secret to `sbx secret set` stdin"));
+        return Err(anyhow!(e).context(format!("Failed to write secret to `{subcommand}` stdin")));
     }
 
-    let status = child
+    child
         .wait()
-        .context("Failed to wait for `sbx secret set`")?;
+        .with_context(|| format!("Failed to wait for `{subcommand}`"))
+}
+
+fn sbx_secret_set(service: &str, value: &SbxSecretValue) -> Result<()> {
+    let status = run_sbx_secret_set(&secret_set_args(service, value), value)?;
 
     if !status.success() {
         eprintln!(
             "Warning: failed to register sbx secret '{service}' \
              (`sbx secret set {service}` exited with {status}). \
-             Set it manually with: sbx secret set {service} \
-             (the value is read from the prompt)"
+             Set it manually with: {}",
+            secret_set_hint(service, value)
         );
     }
 
     Ok(())
 }
 
-fn sbx_secret_set_custom(env_var: &str, targets: &[String], secret_value: &str) -> Result<bool> {
-    let mut args: Vec<&str> = vec!["secret", "set-custom", "--env", env_var];
-    for target in targets {
-        args.push("--host");
-        args.push(target);
-    }
-
+fn sbx_secret_set_custom(
+    env_var: &str,
+    targets: &[String],
+    value: &SbxSecretValue,
+) -> Result<bool> {
     debug!(
         "sbx secret set-custom --env {env_var} (targets: {})",
         targets.join(", ")
     );
 
-    let mut child = setup_command(&args)
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("Failed to spawn `sbx secret set-custom`")?;
-
-    if let Some(mut stdin_handle) = child.stdin.take()
-        && let Err(e) = stdin_handle.write_all(secret_value.as_bytes())
-        && e.kind() != io::ErrorKind::BrokenPipe
-    {
-        return Err(anyhow!(e).context("Failed to write secret to `sbx secret set-custom` stdin"));
-    }
-
-    let status = child
-        .wait()
-        .context("Failed to wait for `sbx secret set-custom`")?;
+    let status = run_sbx_secret_set(&secret_set_custom_args(env_var, targets, value), value)?;
 
     if !status.success() {
-        let host_flags: String = targets.iter().map(|t| format!(" --host '{t}'")).collect();
         eprintln!(
             "Warning: failed to register sbx custom secret '{env_var}' \
-             (`sbx secret set-custom` exited with {status}). Set it manually with: \
-             sbx secret set-custom --env {env_var}{host_flags} \
-             (the value is read from the prompt)"
+             (`sbx secret set-custom` exited with {status}). Set it manually with: {}",
+            secret_set_custom_hint(env_var, targets, value)
         );
     }
 
@@ -1242,6 +1478,9 @@ fn copy_host_files(name: &str) -> Result<()> {
         {
             let entry = entry?;
             let path = entry.path();
+            if !is_copied_oauth_file(&path) {
+                continue;
+            }
             sbx_cp(&path.display().to_string(), &dest)?;
         }
         chown_agent_recursive(name, sandbox_cache_dir)?;
@@ -1253,6 +1492,15 @@ fn copy_host_files(name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// MCP OAuth files stay on the host: the sandbox gets those tokens only
+/// through the sbx credential proxy. Provider token files are still copied.
+fn is_copied_oauth_file(path: &Path) -> bool {
+    !path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .is_some_and(oauth::is_mcp_oauth_file)
 }
 
 fn ensure_sandbox_dir(sandbox: &str, dir: &str) -> Result<()> {
@@ -1513,7 +1761,9 @@ fn chown_agent_recursive(sandbox: &str, path: &str) -> Result<()> {
 mod tests {
     use super::*;
     use crate::sandbox::kit::KitSummary;
-    use crate::testing::{CacheDirGuard, TestConfigDirGuard, install_log_collector, warn_snapshot};
+    use crate::testing::{
+        CacheDirGuard, TempLocalVault, TestConfigDirGuard, install_log_collector, warn_snapshot,
+    };
     use serial_test::serial;
 
     fn rag_with(driver_config: &[(&str, &str)]) -> RagData {
@@ -1673,10 +1923,12 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
 
     fn plan_for(secret_name: &str, hosts: &[&str]) -> CustomSecretPlan {
         CustomSecretPlan {
-            secret_name: secret_name.to_string(),
+            value: CustomSecretValue::Vault {
+                secret_name: secret_name.to_string(),
+                strict: true,
+            },
             hosts: hosts.iter().map(|h| h.to_string()).collect(),
             sources: BTreeSet::from(["test".to_string()]),
-            strict: true,
         }
     }
 
@@ -1688,12 +1940,23 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
     fn custom_secret_targets_falls_back_to_wildcard() {
         assert_eq!(
             custom_secret_targets(&plan_for("KEY", &[])),
-            vec!["**".to_string()]
+            Some(vec!["**".to_string()])
         );
         assert_eq!(
             custom_secret_targets(&plan_for("KEY", &["api.example.com"])),
-            vec!["api.example.com".to_string()]
+            Some(vec!["api.example.com".to_string()])
         );
+    }
+
+    #[test]
+    fn custom_secret_targets_skip_an_oauth_token_without_hosts_instead_of_the_wildcard() {
+        let plan = CustomSecretPlan {
+            value: CustomSecretValue::Command("token-command".to_string()),
+            hosts: BTreeSet::new(),
+            sources: BTreeSet::from(["MCP server(s) 'notion'".to_string()]),
+        };
+
+        assert_eq!(custom_secret_targets(&plan), None);
     }
 
     #[test]
@@ -1758,21 +2021,27 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
     #[test]
     fn shared_rag_and_mcp_secret_accumulates_one_plan_with_unioned_hosts() {
         let mut plans: BTreeMap<String, CustomSecretPlan> = BTreeMap::new();
+        let vault_value = |strict| CustomSecretValue::Vault {
+            secret_name: "OPENAI_KEY".to_string(),
+            strict,
+        };
 
         add_custom_secret_plan(
             &mut plans,
-            "OPENAI_KEY",
+            "COYOTE_SECRET_OPENAI_KEY",
+            vault_value(false),
             strs(&["qdrant.example.com"]),
             "RAG 'docs'".to_string(),
-            false,
-        );
+        )
+        .unwrap();
         add_custom_secret_plan(
             &mut plans,
-            "OPENAI_KEY",
+            "COYOTE_SECRET_OPENAI_KEY",
+            vault_value(true),
             strs(&["api.openai.com"]),
             "MCP server(s) 'assistant'".to_string(),
-            true,
-        );
+        )
+        .unwrap();
 
         assert_eq!(plans.len(), 1, "one env var must yield one registration");
         let plan = &plans["COYOTE_SECRET_OPENAI_KEY"];
@@ -1791,10 +2060,360 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
                 "RAG 'docs'".to_string()
             ])
         );
-        assert!(
-            plan.strict,
+        assert_eq!(
+            plan.value,
+            vault_value(true),
             "any strict source upgrades the whole plan to a hard error on a missing secret"
         );
+    }
+
+    #[test]
+    fn one_env_var_with_two_different_value_sources_is_an_error() {
+        let mut plans: BTreeMap<String, CustomSecretPlan> = BTreeMap::new();
+        add_custom_secret_plan(
+            &mut plans,
+            "COYOTE_MCP_OAUTH_A_B",
+            CustomSecretValue::Command("token-command a-b".to_string()),
+            strs(&["a.example.com"]),
+            "MCP server(s) 'a-b'".to_string(),
+        )
+        .unwrap();
+
+        for value in [
+            CustomSecretValue::Command("token-command a_b".to_string()),
+            CustomSecretValue::Vault {
+                secret_name: "a_b".to_string(),
+                strict: true,
+            },
+        ] {
+            let err = add_custom_secret_plan(
+                &mut plans,
+                "COYOTE_MCP_OAUTH_A_B",
+                value,
+                strs(&["b.example.com"]),
+                "MCP server(s) 'a_b'".to_string(),
+            )
+            .unwrap_err()
+            .to_string();
+
+            assert!(err.contains("COYOTE_MCP_OAUTH_A_B"), "{err}");
+            assert!(err.contains("two different values"), "{err}");
+        }
+        assert_eq!(
+            plans["COYOTE_MCP_OAUTH_A_B"].hosts,
+            BTreeSet::from(["a.example.com".to_string()]),
+            "a refused source leaves the plan untouched"
+        );
+    }
+
+    #[test]
+    fn secret_set_args_register_a_command_with_force_and_the_refresh_interval() {
+        let refresh = oauth::sbx_mcp_oauth_refresh_arg();
+
+        assert_eq!(
+            secret_set_args(
+                "coyote-mcp-oauth-notion",
+                &SbxSecretValue::Command("token-cmd")
+            ),
+            strs(&[
+                "secret",
+                "set",
+                "coyote-mcp-oauth-notion",
+                "--force",
+                "--refresh",
+                &refresh,
+                "--command",
+                "token-cmd",
+            ])
+        );
+    }
+
+    #[test]
+    fn secret_set_args_keep_a_stdin_value_off_argv() {
+        assert_eq!(
+            secret_set_args("github", &SbxSecretValue::Stdin("s3cret-value")),
+            strs(&["secret", "set", "github"])
+        );
+    }
+
+    #[test]
+    fn secret_set_custom_args_register_a_command_on_every_target_host() {
+        let refresh = oauth::sbx_mcp_oauth_refresh_arg();
+        let targets = strs(&["a.example.com", "b.example.com"]);
+
+        assert_eq!(
+            secret_set_custom_args(
+                "COYOTE_MCP_OAUTH_NOTION",
+                &targets,
+                &SbxSecretValue::Command("token-cmd")
+            ),
+            strs(&[
+                "secret",
+                "set-custom",
+                "--env",
+                "COYOTE_MCP_OAUTH_NOTION",
+                "--host",
+                "a.example.com",
+                "--host",
+                "b.example.com",
+                "--command",
+                "token-cmd",
+                "--refresh",
+                &refresh,
+            ])
+        );
+    }
+
+    #[test]
+    fn secret_set_custom_args_keep_a_stdin_value_off_argv() {
+        let args = secret_set_custom_args(
+            "COYOTE_SECRET_KEY",
+            &strs(&["api.example.com"]),
+            &SbxSecretValue::Stdin("s3cret-value"),
+        );
+
+        assert_eq!(
+            args,
+            strs(&[
+                "secret",
+                "set-custom",
+                "--env",
+                "COYOTE_SECRET_KEY",
+                "--host",
+                "api.example.com",
+            ])
+        );
+    }
+
+    #[test]
+    fn failure_hints_for_a_command_print_the_command_and_refresh_form() {
+        let refresh = oauth::sbx_mcp_oauth_refresh_arg();
+        let value = SbxSecretValue::Command("env A=b /bin/coyote --mcp-oauth-token notion");
+        let quoted = "'env A=b /bin/coyote --mcp-oauth-token notion'";
+
+        let hint = secret_set_hint("coyote-mcp-oauth-notion", &value);
+        assert_eq!(
+            hint,
+            format!(
+                "sbx secret set coyote-mcp-oauth-notion --force --refresh {refresh} \
+                 --command {quoted}"
+            )
+        );
+
+        let hint = secret_set_custom_hint(
+            "COYOTE_MCP_OAUTH_NOTION",
+            &strs(&["mcp.notion.com"]),
+            &value,
+        );
+        assert_eq!(
+            hint,
+            format!(
+                "sbx secret set-custom --env COYOTE_MCP_OAUTH_NOTION --host mcp.notion.com \
+                 --command {quoted} --refresh {refresh}"
+            )
+        );
+    }
+
+    #[test]
+    fn failure_hints_for_a_stdin_value_point_at_the_prompt_without_the_value() {
+        let value = SbxSecretValue::Stdin("s3cret-value");
+
+        assert_eq!(
+            secret_set_hint("github", &value),
+            "sbx secret set github (the value is read from the prompt)"
+        );
+        assert_eq!(
+            secret_set_custom_hint("COYOTE_SECRET_KEY", &strs(&["api.example.com"]), &value),
+            "sbx secret set-custom --env COYOTE_SECRET_KEY --host 'api.example.com' \
+             (the value is read from the prompt)"
+        );
+    }
+
+    #[test]
+    fn token_command_line_quotes_every_piece_for_the_shell() {
+        let cache = Path::new("/tmp/coyote cache");
+        let exe = Path::new("/Applications/My Tools/coyote");
+
+        for server in ["my server", "it's"] {
+            let line = token_command_line(cache, exe, server).unwrap();
+
+            assert_eq!(
+                shell_words::split(&line).unwrap(),
+                vec![
+                    "env".to_string(),
+                    format!("{}=/tmp/coyote cache", get_env_name("cache_dir")),
+                    "/Applications/My Tools/coyote".to_string(),
+                    oauth::MCP_OAUTH_TOKEN_FLAG.to_string(),
+                    server.to_string(),
+                ],
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_command_pins_the_host_cache_dir_and_current_exe() {
+        let cache = CacheDirGuard::new("token-command");
+
+        let line = mcp_oauth_token_command("notion").unwrap();
+
+        let exe = env::current_exe().unwrap();
+        assert_eq!(
+            shell_words::split(&line).unwrap(),
+            vec![
+                "env".to_string(),
+                format!("{}={}", get_env_name("cache_dir"), cache.root.display()),
+                exe.display().to_string(),
+                oauth::MCP_OAUTH_TOKEN_FLAG.to_string(),
+                "notion".to_string(),
+            ]
+        );
+    }
+
+    fn write_mcp_oauth_token(server: &str) {
+        fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
+        fs::write(
+            paths::token_file(&format!("mcp_{server}")),
+            r#"{"access_token":"tok","expires_at":0}"#,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_servers_are_the_remote_servers_with_a_stored_token() {
+        let _cache = CacheDirGuard::new("oauth-servers");
+        for server in ["notion", "local", "broken"] {
+            write_mcp_oauth_token(server);
+        }
+        let config = serde_json::json!({
+            "notion": { "type": "http", "url": "https://mcp.notion.com/mcp" },
+            "linear": { "type": "sse", "url": "https://mcp.linear.app/sse" },
+            "local": { "type": "stdio", "command": "local-mcp" },
+            "broken": { "type": "http", "url": "https://x.example", "unknown": true }
+        });
+
+        let servers = mcp_oauth_servers(config.as_object().unwrap());
+
+        assert_eq!(servers, BTreeSet::from(["notion".to_string()]));
+    }
+
+    #[test]
+    #[serial]
+    fn plan_mcp_mixin_provisions_a_signed_in_remote_server_without_a_vault_secret_name() {
+        let _config = TestConfigDirGuard::new("mcp-plan-oauth");
+        write_mcp_oauth_token("notion");
+        fs::write(
+            paths::mcp_config_file(),
+            r#"{"mcpServers": {"notion": {"type": "http", "url": "https://mcp.notion.com/mcp"}}}"#,
+        )
+        .unwrap();
+
+        let plan = plan_mcp_mixin().unwrap().unwrap();
+
+        assert_eq!(plan.credentials.len(), 1);
+        assert_eq!(
+            plan.credentials[0].source,
+            CredentialSource::McpOAuth {
+                server: "notion".to_string()
+            }
+        );
+        assert!(plan.credentials[0].proxy_managed);
+        assert!(plan.secret_names.is_empty());
+    }
+
+    #[test]
+    fn only_vault_secrets_keep_an_existing_proxy_registration() {
+        let registered = parse_sbx_secret_ls(
+            "\
+SCOPE      TYPE      NAME                      SECRET
+(global)   service   my-token                  (stored)
+(global)   service   coyote-mcp-oauth-notion   (stored)
+",
+        );
+        let oauth_source = CredentialSource::McpOAuth {
+            server: "notion".to_string(),
+        };
+        let vault_source = CredentialSource::VaultSecret("my_token".to_string());
+
+        assert!(!keeps_existing_registration(
+            &oauth_source,
+            "coyote-mcp-oauth-notion",
+            &registered
+        ));
+        assert!(keeps_existing_registration(
+            &vault_source,
+            "my-token",
+            &registered
+        ));
+        assert!(!keeps_existing_registration(
+            &vault_source,
+            "other-token",
+            &registered
+        ));
+    }
+
+    #[test]
+    #[serial]
+    fn a_demoted_oauth_credential_becomes_a_command_plan_scoped_to_its_host() {
+        let store = TempLocalVault::new("demoted-oauth");
+        let config = serde_json::json!({
+            "kong-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" },
+            "kong-staging": { "type": "http", "url": "https://us.mcp.konghq.com/" }
+        });
+        let oauth_servers = BTreeSet::from(["kong-prod".to_string(), "kong-staging".to_string()]);
+        let credentials =
+            mcp_credentials::collect_credentials(config.as_object().unwrap(), &oauth_servers)
+                .unwrap();
+        let mut plans = BTreeMap::new();
+
+        provision_mcp_secrets(
+            &store.vault,
+            &SbxSecrets::default(),
+            &credentials,
+            &mut plans,
+        )
+        .unwrap();
+
+        assert_eq!(
+            plans.keys().cloned().collect::<Vec<_>>(),
+            strs(&[
+                "COYOTE_MCP_OAUTH_KONG_PROD",
+                "COYOTE_MCP_OAUTH_KONG_STAGING"
+            ])
+        );
+        for (env_var, server) in [
+            ("COYOTE_MCP_OAUTH_KONG_PROD", "kong-prod"),
+            ("COYOTE_MCP_OAUTH_KONG_STAGING", "kong-staging"),
+        ] {
+            let plan = &plans[env_var];
+            assert_eq!(
+                plan.value,
+                CustomSecretValue::Command(mcp_oauth_token_command(server).unwrap())
+            );
+            assert_eq!(
+                custom_secret_targets(plan),
+                Some(strs(&["us.mcp.konghq.com"]))
+            );
+        }
+        assert!(!store.has_secrets_file(), "the vault is never touched");
+    }
+
+    #[test]
+    fn mcp_oauth_files_are_not_copied_but_provider_token_files_are() {
+        let dir = Path::new("/home/me/.cache/coyote/oauth");
+
+        assert!(is_copied_oauth_file(&dir.join("claude_oauth_tokens.json")));
+        assert!(is_copied_oauth_file(
+            &dir.join("my-openai_oauth_tokens.json")
+        ));
+        assert!(!is_copied_oauth_file(
+            &dir.join("mcp_notion_oauth_tokens.json")
+        ));
+        assert!(!is_copied_oauth_file(
+            &dir.join("mcp_notion_registration.json")
+        ));
     }
 
     #[test]

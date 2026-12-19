@@ -1017,6 +1017,11 @@ async fn resolve_mcp_oauth_token(server: &str) -> Result<String> {
         );
     }
 
+    // The name becomes part of a token file path.
+    if server.contains(['/', '\\']) || server.contains("..") {
+        bail!("Invalid MCP server name '{server}': it must not contain '/', '\\' or '..'");
+    }
+
     match load_or_refresh_mcp_token_valid_for(server, MCP_OAUTH_MIN_VALIDITY).await {
         McpTokenStatus::Token(token) => Ok(token),
         McpTokenStatus::NotAuthenticated => bail!(
@@ -1469,6 +1474,24 @@ mod tests {
 
             assert!(err.contains("host only"), "{err}");
             assert!(!err.contains("tok-print-sandboxed"), "{err}");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_rejects_a_server_name_that_could_leave_the_token_dir() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("dots..name", 3600);
+
+            for server in ["../oauth/mcp_x", "a/b", "a\\b", "dots..name"] {
+                let err = resolve_mcp_oauth_token_blocking(server)
+                    .unwrap_err()
+                    .to_string();
+
+                assert!(err.contains("Invalid MCP server name"), "{err}");
+                assert!(!err.contains("tok-dots..name"), "{err}");
+            }
         });
     }
 }

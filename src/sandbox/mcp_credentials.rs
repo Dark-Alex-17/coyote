@@ -1958,7 +1958,7 @@ mod tests {
 
     #[test]
     fn demoted_oauth_credential_never_targets_the_wildcard_host() {
-        use crate::sandbox::{CustomSecretPlan, custom_secret_targets};
+        use crate::sandbox::{CustomSecretPlan, CustomSecretValue, custom_secret_targets};
 
         let servers = servers(json!({
             "kong-konnect-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" },
@@ -1974,16 +1974,14 @@ mod tests {
             assert!(!cred.proxy_managed, "precondition");
             assert!(!cred.custom_hosts.contains(&"**".to_string()));
             let plan = CustomSecretPlan {
-                secret_name: cred.env_var.clone(),
+                value: CustomSecretValue::Command("coyote-token-command".to_string()),
                 hosts: cred.custom_hosts.iter().cloned().collect(),
                 sources: BTreeSet::new(),
-                strict: true,
             };
 
             let targets = custom_secret_targets(&plan);
 
-            assert_ne!(targets, vec!["**"]);
-            assert_eq!(targets, vec!["us.mcp.konghq.com"]);
+            assert_eq!(targets, Some(vec!["us.mcp.konghq.com".to_string()]));
         }
     }
 

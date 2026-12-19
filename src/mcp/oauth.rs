@@ -29,9 +29,9 @@ use url::Url;
 const REFRESH_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 
-/// The CLI flag sbx's credential command invokes on the host. The clap field
-/// and the sandbox command builder both spell it through this constant.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1240
+/// The CLI flag sbx's credential command invokes on the host, as spelled in
+/// the sandbox token command. It must match the clap field's flag name; the
+/// cli parse test pins the two together.
 pub(crate) const MCP_OAUTH_TOKEN_FLAG: &str = "--mcp-oauth-token";
 
 /// How long the host token command keeps a token valid beyond the moment it
@@ -43,7 +43,6 @@ pub(crate) const MCP_OAUTH_MIN_VALIDITY: Duration = Duration::from_secs(600);
 pub(crate) const SBX_MCP_OAUTH_REFRESH: Duration = Duration::from_secs(300);
 
 /// `SBX_MCP_OAUTH_REFRESH` in sbx's duration syntax, for argv and hints.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1240
 pub(crate) fn sbx_mcp_oauth_refresh_arg() -> String {
     let secs = SBX_MCP_OAUTH_REFRESH.as_secs();
     if secs.is_multiple_of(60) {
@@ -506,14 +505,12 @@ fn mcp_registration_file(server_name: &str) -> PathBuf {
 /// True for every file this module writes into `paths::oauth_tokens_dir()`:
 /// the token file (`paths::token_file` of `mcp_token_key`) and the
 /// registration file.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1240
 pub(crate) fn is_mcp_oauth_file(file_name: &str) -> bool {
     file_name.starts_with("mcp_")
         && (file_name.ends_with("_oauth_tokens.json") || file_name.ends_with("_registration.json"))
 }
 
 /// True when a parseable token file exists for `server_name`, whatever its expiry.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1240
 pub(crate) fn has_stored_mcp_token(server_name: &str) -> bool {
     load_oauth_tokens(&mcp_token_key(server_name)).is_some()
 }
