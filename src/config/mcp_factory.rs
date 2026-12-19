@@ -133,10 +133,7 @@ async fn spawn_server(
     let (auth, auth_reason) = resolve_http_auth(name, spec).await;
     spawn_transport(spec, log_path, auth).await.map_err(|e| {
         if is_auth_required_error(&e) {
-            e.context(McpAuthRequired {
-                server: name.to_string(),
-                reason: auth_reason,
-            })
+            e.context(McpAuthRequired::new(name, auth_reason))
         } else {
             e
         }

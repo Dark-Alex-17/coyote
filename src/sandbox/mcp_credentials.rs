@@ -55,7 +55,6 @@ pub(crate) fn sandbox_secret_env_var(name: &str) -> String {
 }
 
 /// In-box env var carrying an MCP server's OAuth sentinel or placeholder.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1238, TASK-1239
 pub(crate) fn mcp_oauth_env_var(server: &str) -> String {
     prefixed_env_var(MCP_OAUTH_ENV_PREFIX, server)
 }
