@@ -416,9 +416,12 @@ struct SessionSummaryFile {
     agent_variables: AgentVariables,
 }
 
-/// The summary of the session file at `path`, `None` when it can't be read
-/// or parsed.
+/// The summary of the session file at `path`, `None` when it is not a
+/// regular file or can't be read or parsed.
 pub fn read_session_summary(path: &Path) -> Option<SessionSummary> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
     let contents = read_to_string(path).ok()?;
     let file: SessionSummaryFile = serde_yaml::from_str(&contents).ok()?;
     Some(SessionSummary {
@@ -6699,5 +6702,28 @@ last_run:
         std::fs::write(&path, "messages: [unclosed\n").unwrap();
         assert!(read_session_summary(&path).is_none());
         assert!(read_session_summary(&guard.path.join("missing.yaml")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn read_session_summary_skips_a_named_pipe() {
+        let guard = crate::testing::TestConfigDirGuard::new("session-summary-pipe");
+        let pipe = guard.path.join("pipe.yaml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_session_summary(&pipe).is_none());
+        });
+
+        let skipped = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading the pipe's summary did not finish within 10 s");
+        assert!(skipped);
     }
 }

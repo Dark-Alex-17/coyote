@@ -1803,4 +1803,29 @@ pub(super) mod tests {
             [("torn", "2d".to_string()), ("locked", "3d".to_string())]
         );
     }
+
+    /// A named pipe among an agent's sessions counts no messages and keeps
+    /// no other session from being counted.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn load_detail_counts_around_a_named_pipe() {
+        let _guard = TestConfigDirGuard::new("agents-popup-detail-pipe");
+        agents_on_disk();
+        mkfifo(&paths::agent_sessions_dir("writer").join("pipe.yaml"));
+
+        let detail =
+            load_within_timeout(|ctx| async move { load_detail(&ctx, "writer").await }).await;
+
+        assert_eq!(
+            detail.messages,
+            HashMap::from([
+                ("new".to_string(), 2),
+                ("old".to_string(), 1),
+                ("broken".to_string(), 0),
+                ("garbled".to_string(), 0),
+                ("pipe".to_string(), 0),
+            ])
+        );
+    }
 }
