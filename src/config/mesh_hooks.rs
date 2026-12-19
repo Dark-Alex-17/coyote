@@ -6,6 +6,7 @@
 //! carries.
 
 use super::AppState;
+use crate::events::Origin;
 use crate::hooks::{self, HookEvent};
 use crate::mesh::events::MeshHookSink;
 
@@ -41,7 +42,7 @@ impl MeshHookSink for MeshHookBridge {
         hooks::fire_resolved(
             event,
             resolved,
-            hooks::base_envs_parts(event, None, None),
+            hooks::base_envs_parts(event, None, None, &Origin::detached()),
             &extras,
             payload,
         );
@@ -109,6 +110,8 @@ mod tests {
         assert_eq!(envs["COYOTE_MESH_INSTANCE_ID"], "inst-1");
         assert_eq!(envs["COYOTE_MESH_INTERFACES"], "lan");
         assert_eq!(envs["COYOTE_CONFIG_DIR"], guard.path.display().to_string());
+        assert_eq!(envs["COYOTE_AGENT_DEPTH"], "0");
+        assert_eq!(envs["COYOTE_IS_SUBAGENT"], "false");
         assert!(!envs.contains_key("COYOTE_AGENT_NAME"));
         assert!(!envs.contains_key("COYOTE_SESSION_ID"));
         assert!(!envs.contains_key("COYOTE_ROLE"));

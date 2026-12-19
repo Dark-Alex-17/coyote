@@ -4864,7 +4864,8 @@ mod tests {
 
     #[test]
     fn agent_event_base_envs_carry_optional_names_only_when_present() {
-        let envs = hooks::base_envs_parts(HookEvent::AgentCompleted, None, None);
+        let envs =
+            hooks::base_envs_parts(HookEvent::AgentCompleted, None, None, &Origin::detached());
         let keys: Vec<&str> = envs.iter().map(|(key, _)| key.as_str()).collect();
         assert!(keys.contains(&"COYOTE_EVENT"));
         assert!(keys.contains(&"COYOTE_CONFIG_DIR"));
@@ -4876,7 +4877,12 @@ mod tests {
                 .any(|(key, value)| key == "COYOTE_EVENT" && value == "agent.completed")
         );
 
-        let envs = hooks::base_envs_parts(HookEvent::AgentFailed, Some("sess"), Some("bot"));
+        let envs = hooks::base_envs_parts(
+            HookEvent::AgentFailed,
+            Some("sess"),
+            Some("bot"),
+            &Origin::detached(),
+        );
         assert!(
             envs.iter()
                 .any(|(key, value)| key == "COYOTE_SESSION_ID" && value == "sess")
