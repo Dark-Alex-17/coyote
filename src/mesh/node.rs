@@ -3631,9 +3631,10 @@ impl AnnounceFiler<'_> {
     /// a relay may send long after the instance left: it follows the route and reads
     /// `None`, as no sighting. Any other plain announce files as `file`, and so does a path
     /// response for a destination without a row or one emitted after the newest emission
-    /// held for the row. Any other path response for a known row only follows the route
-    /// and is no presence, since a relay may answer from a copy it stored and a restart
-    /// holds no emission to compare with.
+    /// held for the row. A path response no newer than that emission is a copy of one
+    /// already heard and reads `None` likewise. Any other path response for a known row,
+    /// as after a restart, when no emission is held to compare with, only follows the
+    /// route and is no presence, since a relay may answer from a copy it stored.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -3661,7 +3662,7 @@ impl AnnounceFiler<'_> {
             || latest.is_some_and(|latest| stamp.emitted > latest)
         {
             self.file(announced, app_data, hops, now)
-        } else if latest.is_some_and(|latest| stamp.emitted < latest) {
+        } else if latest.is_some() {
             self.follow_stored_copy(&announced, app_data, hops);
             return None;
         } else {
@@ -14877,8 +14878,8 @@ mod tests {
     }
 
     /// A path response no newer than the latest announce this run holds, as a hub answers
-    /// from its store, is no sighting: the left mark, `last_seen` and the trust list's
-    /// sighting stay, while the route follows it.
+    /// from its store, is no sighting and reads `None`: the left mark, `last_seen` and the
+    /// trust list's sighting stay, while the route follows it.
     #[test]
     fn a_path_response_no_newer_than_the_latest_announce_is_no_sighting() {
         let row = LeftRow::new("node-path-response-hub-replay");
@@ -14888,10 +14889,7 @@ mod tests {
             Some(LeftRow::at(LeftRow::LEFT_SECS))
         );
         assert!(row.peers.clear_left(&row.destination));
-        assert_eq!(
-            row.file_stamped(5, true, 2_000, 2_100),
-            Some(PeerChange::Refreshed)
-        );
+        assert_eq!(row.file_stamped(5, true, 2_000, 2_100), None);
         let record = row.peers.get(&row.destination).unwrap();
         assert_eq!(record.last_seen, LeftRow::at(2_000));
         assert_eq!(row.trust_seen(), LeftRow::at(2_000));
@@ -15015,10 +15013,7 @@ mod tests {
     fn a_path_response_no_newer_than_the_latest_announce_is_no_presence_however_recent() {
         let row = LeftRow::new("node-recent-path-response");
         assert!(row.peers.clear_left(&row.destination));
-        assert_eq!(
-            row.file_stamped(4, true, 2_000, 2_005),
-            Some(PeerChange::Refreshed)
-        );
+        assert_eq!(row.file_stamped(4, true, 2_000, 2_005), None);
         assert_eq!(
             row.peers.get(&row.destination).unwrap().last_seen,
             LeftRow::at(2_000)
@@ -15064,13 +15059,15 @@ mod tests {
         assert_eq!(row.trust_seen(), LeftRow::at(2_000));
     }
 
-    /// A path response emitted before the newest emission this run holds is a stored copy
-    /// too: it reads `None`, so the callers start nothing they start for a filed announce.
+    /// A path response emitted no later than the newest emission this run holds is a copy
+    /// of one already heard: it reads `None`, so the callers start nothing they start for a
+    /// filed announce.
     #[test]
-    fn a_path_response_older_than_the_latest_reads_none() {
+    fn a_path_response_no_newer_than_the_latest_reads_none() {
         let row = LeftRow::new("node-older-path");
         assert!(row.peers.clear_left(&row.destination));
         assert_eq!(row.file_stamped(4, true, 1_990, 2_100), None);
+        assert_eq!(row.file_stamped(4, true, 2_000, 2_100), None);
         assert_eq!(
             row.peers.get(&row.destination).unwrap().last_seen,
             LeftRow::at(2_000)
