@@ -330,7 +330,27 @@ fn clap_usage(row: &'static VerbRow, err: &clap::Error) -> Parsed {
             | ErrorKind::DisplayVersion
             | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
     );
-    Parsed::Usage(row, (!displays).then(|| clap_message(err)))
+    Parsed::Usage(row, (!displays).then(|| clap_reason(err)))
+}
+
+/// Like [`clap_message`], but a missing-argument error keeps the argument
+/// names clap prints indented on the lines after its message line.
+fn clap_reason(err: &clap::Error) -> String {
+    let message = clap_message(err);
+    if err.kind() != ErrorKind::MissingRequiredArgument {
+        return message;
+    }
+    let rendered = err.to_string();
+    let missing: Vec<&str> = rendered
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .map(str::trim)
+        .collect();
+    if missing.is_empty() {
+        return message;
+    }
+    format!("{message} {}", missing.join(", "))
 }
 
 /// The message line of a clap error, without the usage and help lines that
@@ -1562,7 +1582,7 @@ mod tests {
             ),
             (
                 "show",
-                "the following required arguments were not provided:",
+                "the following required arguments were not provided: <ID>",
                 show,
             ),
             ("kill --bogus", "unexpected argument '--bogus' found", kill),
@@ -1943,8 +1963,7 @@ mod tests {
     #[serial]
     fn an_attached_run_flag_value_completes_as_the_spaced_one_does() {
         // The process-wide model list is seeded with no chat model before
-        // these tests run, so a role stands in for a model here; the pty test
-        // completes an attached `--model=`.
+        // these tests run, so a role stands in for a model here.
         let _guard = crate::testing::TestConfigDirGuard::new("repl-runs-attached");
         std::fs::create_dir_all(crate::config::paths::roles_dir()).unwrap();
         std::fs::write(crate::config::paths::role_file("reviewer"), "Review.\n").unwrap();

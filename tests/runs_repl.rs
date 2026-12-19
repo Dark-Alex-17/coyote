@@ -333,9 +333,14 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     repl.send(".runs show\r").unwrap();
     wait_for(
         &mut repl,
-        r"the following required arguments were not provided",
+        r"the following required arguments were not provided: <ID>",
     );
     wait_for(&mut repl, r"Usage: \.runs show");
+    wait_for(&mut repl, PROMPT);
+
+    repl.send(".runs list --bogus\r").unwrap();
+    wait_for(&mut repl, r"unexpected argument '--bogus'");
+    wait_for(&mut repl, r"Usage: \.runs list");
     wait_for(&mut repl, PROMPT);
 
     // `--help` on submit gives its help, usage line included.
