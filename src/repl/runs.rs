@@ -246,8 +246,9 @@ enum Parsed {
     Help,
     VerbHelp(&'static VerbRow),
     Unknown(String),
-    /// Arguments the verb does not take; its usage line says what it does.
-    Usage(&'static VerbRow),
+    /// Arguments the verb does not take; its usage line says what it does,
+    /// after clap's reason for rejecting them where clap gave one.
+    Usage(&'static VerbRow, Option<String>),
     Failed(anyhow::Error),
     Action(RunsAction),
 }
@@ -269,7 +270,7 @@ fn parse(args: &str) -> Parsed {
     match row.verb {
         Verb::Help if rest.is_empty() => Parsed::Help,
         // Intercepted before clap, whose own `runs help` prints clap's help.
-        Verb::Help => Parsed::Usage(row),
+        Verb::Help => Parsed::Usage(row, None),
         _ => runs_action(row, &tokens),
     }
 }
@@ -294,14 +295,14 @@ fn runs_action(row: &'static VerbRow, tokens: &[String]) -> Parsed {
         {
             return action_or_usage(row, submit(SubmitRequest::from_submit_args(&[])));
         }
-        Err(_) => return Parsed::Usage(row),
+        Err(err) => return clap_usage(row, &err),
     };
     let cli = match cli.desugar_command() {
         Ok(cli) => cli,
         Err(err) if err.kind() == ErrorKind::ArgumentConflict => {
             return Parsed::Failed(anyhow!(clap_message(&err)));
         }
-        Err(_) => return Parsed::Usage(row),
+        Err(err) => return clap_usage(row, &err),
     };
     if row.verb != Verb::Submit {
         return action_or_usage(row, RunsAction::from_cli(&cli));
@@ -312,10 +313,44 @@ fn runs_action(row: &'static VerbRow, tokens: &[String]) -> Parsed {
 fn action_or_usage(row: &'static VerbRow, action: Result<Option<RunsAction>>) -> Parsed {
     match action {
         Ok(Some(action)) => Parsed::Action(action),
-        Ok(None) => Parsed::Usage(row),
-        Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
-        Err(err) => Parsed::Failed(err),
+        Ok(None) => Parsed::Usage(row, None),
+        Err(err) => match err.downcast_ref::<clap::Error>() {
+            Some(err) => clap_usage(row, err),
+            None => Parsed::Failed(err),
+        },
     }
+}
+
+/// The usage error for `err`, with clap's reason unless `err` is clap
+/// displaying help or the version rather than rejecting the arguments.
+fn clap_usage(row: &'static VerbRow, err: &clap::Error) -> Parsed {
+    let displays = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    Parsed::Usage(row, (!displays).then(|| clap_reason(err)))
+}
+
+/// Like [`clap_message`], but a missing-argument error keeps the argument
+/// names clap prints indented on the lines after its message line.
+fn clap_reason(err: &clap::Error) -> String {
+    let message = clap_message(err);
+    if err.kind() != ErrorKind::MissingRequiredArgument {
+        return message;
+    }
+    let rendered = err.to_string();
+    let missing: Vec<&str> = rendered
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .map(str::trim)
+        .collect();
+    if missing.is_empty() {
+        return message;
+    }
+    format!("{message} {}", missing.join(", "))
 }
 
 /// The message line of a clap error, without the usage and help lines that
@@ -414,7 +449,9 @@ fn submit_completions(
             Some(previous) if find_arg(command, previous).is_some_and(takes_values) => {
                 flag_values(command, previous, typed)
             }
-            _ if typed.starts_with('-') => flags(command, &names),
+            _ if typed.starts_with('-') => {
+                attached_values(command, typed).unwrap_or_else(|| flags(command, &names))
+            }
             _ => Vec::new(),
         };
     }
@@ -422,8 +459,18 @@ fn submit_completions(
         .last()
         .and_then(|word| find_arg(submit, word))
         .is_some_and(takes_values);
+    // Submit's own options complete their attached values through clap.
+    let own_option = typed
+        .split_once('=')
+        .is_some_and(|(flag, _)| names.iter().any(|name| name == flag));
+    if !value_pending
+        && !own_option
+        && let Some(rows) = attached_values(command, typed)
+    {
+        return rows;
+    }
     let mut rows = clap_completions(runs, row, &options, typed);
-    if typed.starts_with('-') && !value_pending {
+    if typed.starts_with('-') && !value_pending && !own_option {
         rows.extend(
             flags(command, &[])
                 .into_iter()
@@ -462,6 +509,21 @@ fn split_invocation<'a>(
         options.push(token);
     }
     (options, None)
+}
+
+/// The values of the flag `typed` names in the attached `--<long>=<partial>`
+/// form, spelled the same way; `None` when `typed` is not that form of one of
+/// `command`'s flags that takes values.
+fn attached_values(command: &Command, typed: &str) -> Option<Vec<(String, Option<String>)>> {
+    let (flag, partial) = typed.split_once('=')?;
+    if !flag.starts_with("--") || !find_arg(command, flag).is_some_and(takes_values) {
+        return None;
+    }
+    let rows = flag_values(command, flag, partial)
+        .into_iter()
+        .map(|(value, help)| (format!("{flag}={value}"), help))
+        .collect();
+    Some(rows)
 }
 
 /// What clap completes for `typed` after `.runs <row> <rest>`, with options
@@ -725,7 +787,12 @@ async fn run_with(paths: &RunsPaths, tui: bool, args: &str) {
             err_text(&format!("error: unknown .runs command '{typed}'"));
             err_text(&commands_usage());
         }
-        Parsed::Usage(row) => err_text(&usage_line(row)),
+        Parsed::Usage(row, reason) => {
+            if let Some(reason) = reason {
+                err_text(&reason);
+            }
+            err_text(&usage_line(row));
+        }
         Parsed::Failed(err) => err_path_text(&format!("error: {err:#}")),
         Parsed::Action(action) => perform(paths, tui, action).await,
     }
@@ -838,7 +905,7 @@ mod tests {
 
     fn usage_of(args: &str) -> Verb {
         match parse(args) {
-            Parsed::Usage(row) => row.verb,
+            Parsed::Usage(row, _) => row.verb,
             _ => panic!("`.runs {args}` is not a usage error"),
         }
     }
@@ -1504,18 +1571,52 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_clap_error_becomes_the_verbs_usage_line() {
-        assert_eq!(
-            printed(&no_daemon(), false, "show abc").await,
-            [err("Usage: .runs show [OPTIONS] <ID>")]
-        );
-        for line in ["kill --bogus", "kill abc"] {
+    async fn a_clap_error_becomes_its_reason_and_the_verbs_usage_line() {
+        let show = "Usage: .runs show [OPTIONS] <ID>";
+        let kill = "Usage: .runs kill [OPTIONS] [ID]...";
+        for (line, reason, usage) in [
+            (
+                "show abc",
+                "invalid value 'abc' for '<ID>': invalid digit found in string",
+                show,
+            ),
+            (
+                "show",
+                "the following required arguments were not provided: <ID>",
+                show,
+            ),
+            ("kill --bogus", "unexpected argument '--bogus' found", kill),
+            (
+                "kill abc",
+                "invalid value 'abc' for '[ID]...': invalid digit found in string",
+                kill,
+            ),
+            (
+                "list --bogus",
+                "unexpected argument '--bogus' found",
+                "Usage: .runs list [OPTIONS]",
+            ),
+            (
+                "group add x --parallel abc",
+                "invalid value 'abc' for '--parallel <N>': invalid digit found in string",
+                "Usage: .runs group add [OPTIONS] <NAME>",
+            ),
+        ] {
             assert_eq!(
                 printed(&no_daemon(), false, line).await,
-                [err("Usage: .runs kill [OPTIONS] [ID]...")],
+                [err(reason), err(usage)],
                 "{line}"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn help_asked_for_after_arguments_prints_the_usage_line_alone() {
+        assert_eq!(
+            printed(&no_daemon(), false, "kill 3 --help").await,
+            [err("Usage: .runs kill [OPTIONS] [ID]...")]
+        );
     }
 
     #[tokio::test]
@@ -1860,6 +1961,26 @@ mod tests {
 
     #[test]
     #[serial]
+    fn an_attached_run_flag_value_completes_as_the_spaced_one_does() {
+        // The process-wide model list is seeded with no chat model before
+        // these tests run, so a role stands in for a model here.
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-runs-attached");
+        std::fs::create_dir_all(crate::config::paths::roles_dir()).unwrap();
+        std::fs::write(crate::config::paths::role_file("reviewer"), "Review.\n").unwrap();
+
+        let spaced = completions(&["submit", "p", "--role", "rev"]);
+        assert!(!spaced.is_empty());
+        assert_eq!(completions(&["submit", "--role", "rev"]), spaced);
+        let attached: Vec<(String, Option<String>)> = spaced
+            .into_iter()
+            .map(|(value, help)| (format!("--role={value}"), help))
+            .collect();
+        assert_eq!(completions(&["submit", "--role=rev"]), attached);
+        assert_eq!(completions(&["submit", "p", "--role=rev"]), attached);
+    }
+
+    #[test]
+    #[serial]
     fn ids_complete_by_verb_with_what_each_run_is_about() {
         let _tui = tui_with_runs();
         let unfinished = [row("1", "nightly review")];
@@ -1920,6 +2041,12 @@ mod tests {
             values(completions(&["kill", "--run-group=rev"])),
             ["--run-group=reviews"]
         );
+        for flag in ["--group", "--run-group"] {
+            assert_eq!(
+                values(completions(&["submit", &format!("{flag}=rev")])),
+                [format!("{flag}=reviews")]
+            );
+        }
     }
 
     #[test]
