@@ -554,8 +554,8 @@ impl PeerTable {
     /// (its last announce or request over a live link) is refused, since the instance has
     /// been heard since, and so is one for a destination the table does not know, and a
     /// repeat for a row already marked, which keeps the time of the first. A stamped
-    /// farewell for a row with an announce time held this run is weighed against that
-    /// announce's `emitted` alone, both on the sender's clock; neither `last_seen` nor a
+    /// farewell for a row with an emission held this run is weighed against that
+    /// emission alone, both on the sender's clock; neither `last_seen` nor a
     /// request over a live link, both on this node's clock, plays a part.
     pub(crate) fn mark_left(&self, destination_hash: &str, time: FarewellTime) -> LeftMark {
         let mut peers = self.inner.lock();
@@ -1464,7 +1464,7 @@ mod tests {
     /// none held, and an older one keeps only the newest. A destination the table does
     /// not know holds none.
     #[test]
-    fn announce_times_are_swept_with_their_rows() {
+    fn newest_emission_is_swept_with_its_row() {
         let (table, _tmp) = table("peers-emitted-swept");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.note_emitted("aa", stamp(t0));

@@ -3643,11 +3643,14 @@ impl AnnounceFiler<'_> {
     ) -> Option<PeerChange> {
         let destination_hash = announced.destination_hash.clone();
         let latest = self.peers.latest_emitted(&destination_hash);
-        let change = if self.peers.emitted_before_left(&destination_hash, &stamp) {
-            if latest.is_some_and(|latest| stamp.emitted <= latest) {
-                self.follow_stored_copy(&announced, app_data, hops);
-                return None;
-            }
+        let left = self
+            .peers
+            .get(&destination_hash)
+            .is_some_and(|row| row.left_at.is_some());
+        let change = if left && latest.is_some_and(|latest| stamp.emitted <= latest) {
+            self.follow_stored_copy(&announced, app_data, hops);
+            return None;
+        } else if self.peers.emitted_before_left(&destination_hash, &stamp) {
             self.follow_or_file(announced, app_data, hops, now)
         } else if !path_response {
             if latest.is_some_and(|latest| stamp.emitted < latest) {
