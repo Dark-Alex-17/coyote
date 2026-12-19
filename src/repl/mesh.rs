@@ -26042,6 +26042,59 @@ mod tests {
                     });
                 }
 
+                /// `.mesh people list` and `.mesh people info` read the hop count off
+                /// rnsd's path table, whatever the row last announced, and show `-` for a
+                /// row rnsd holds no path to.
+                #[test]
+                #[serial]
+                fn people_list_and_info_read_hops_from_rnsds_path_table() {
+                    use crate::mesh::test_support::RnsdHeldListing;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-rnsd-hops");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let listing = RnsdHeldListing::start("repl-mesh-peers-rnsd-hops").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        let runtime = listing.node.runtime.clone();
+                        ctx.app.mesh.install(runtime.clone()).unwrap();
+                        let held = runtime.peers().get(&listing.held).unwrap();
+                        runtime.peers().observe(
+                            PeerSighting {
+                                destination_hash: held.destination_hash,
+                                identity_hash: held.identity_hash,
+                                name_hash: held.name_hash,
+                                public_key: None,
+                                display_name: None,
+                                protocol_version: held.protocol_version,
+                                hops: 7,
+                            },
+                            SystemTime::now(),
+                        );
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+                        let rows = table_rows(&out);
+                        let hops = |destination: &str| {
+                            rows.iter()
+                                .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
+                                .unwrap_or_else(|| panic!("no row for {destination} in {out}"))[3]
+                                .clone()
+                        };
+                        assert_eq!(hops(&listing.held), "1", "{out}");
+                        assert_eq!(hops(&listing.unheld), "-", "{out}");
+
+                        for (destination, line) in
+                            [(&listing.held, "hops: 1"), (&listing.unheld, "hops: -")]
+                        {
+                            let out = out_of(&mut ctx, &format!(".mesh people info {destination}"))
+                                .await
+                                .unwrap();
+                            assert!(out.lines().any(|row| row == line), "{out}");
+                        }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                    });
+                }
+
                 /// A peer that said it was leaving reads `left <age>`, not `no route`,
                 /// whether rnsd still holds a path to it or holds none.
                 #[test]

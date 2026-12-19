@@ -15058,6 +15058,117 @@ mod tests {
         assert_eq!(record.last_seen, LeftRow::at(2_011));
     }
 
+    /// `row` written out and loaded again, as a restart leaves it: the rows and their
+    /// marks are back, nothing this run heard of their announces is.
+    fn restarted(row: LeftRow, now_secs: u64) -> LeftRow {
+        row.peers.persist_if_dirty().unwrap();
+        let path = row._dirs.0.path.join("peers.json");
+        LeftRow {
+            peers: PeerTable::load(path, LeftRow::at(now_secs)).unwrap(),
+            ..row
+        }
+    }
+
+    /// After a restart a path response follows the route only, and the plain copy of the
+    /// same announce that arrives after it is a sighting: it moves `last_seen` and lifts
+    /// the left mark.
+    #[test]
+    fn after_a_restart_the_plain_copy_of_a_followed_path_response_is_a_sighting() {
+        let row = restarted(LeftRow::new("node-restart-plain-copy"), 2_100);
+        assert_eq!(
+            row.file_stamped(4, true, 2_100, 2, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+
+        assert_eq!(
+            row.file_stamped(4, false, 2_100, 2, 2_101),
+            Some(PeerChange::Refreshed),
+            "the plain copy is a sighting"
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None, "the plain copy lifts the mark");
+        assert_eq!(record.last_seen, LeftRow::at(2_101));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_101));
+    }
+
+    /// A path response no newer than the latest announce is no presence, however close to
+    /// now its emission reads: a farewell that arrives after the row's `last_seen` marks
+    /// the row though the response came later.
+    #[test]
+    fn a_path_response_no_newer_than_the_latest_announce_is_no_presence_however_recent() {
+        let row = LeftRow::new("node-recent-path-response");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(4, true, 2_000, 2, 2_005),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_000)
+        );
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Arrived(LeftRow::at(2_003))),
+            LeftMark::Marked
+        );
+    }
+
+    /// A stamped farewell held this run against an announce time is ordered against that
+    /// emission alone: sent after it, it marks the row though a request over a live link
+    /// was heard later.
+    #[test]
+    fn a_stamped_farewell_sent_after_the_latest_emission_marks_the_row_despite_a_later_request() {
+        let row = LeftRow::new("node-stamped-after-latest");
+        assert!(row.peers.clear_left(&row.destination));
+        row.peers
+            .note_presence(&row.destination, LeftRow::at(2_100));
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_050))),
+            LeftMark::Marked
+        );
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().left_at,
+            Some(LeftRow::at(2_050))
+        );
+    }
+
+    /// A plain announce emitted before the newest one this run holds is a stored copy:
+    /// it moves neither `last_seen` nor the trust list's sighting, and is no sighting.
+    #[test]
+    fn a_plain_announce_older_than_the_latest_is_no_sighting() {
+        let row = LeftRow::new("node-older-plain");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(row.file_stamped(4, false, 1_990, 2, 2_100), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_000)
+        );
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// An announce is weighed against the farewell as both stand: one emitted no later
+    /// than `left_at` keeps the mark, however far behind the instance's clock its earlier
+    /// announces read.
+    #[test]
+    fn an_announce_emitted_by_the_farewell_keeps_the_mark_whatever_the_clocks_differ_by() {
+        let row = restarted(LeftRow::new("node-left-no-offset"), 2_040);
+        assert_eq!(
+            row.file_stamped(4, false, 2_008, 2, 2_040),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.file_stamped(5, false, 2_009, 3, 2_041),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+    }
+
     #[cfg(unix)]
     #[derive(Default)]
     struct ReturnCounter(AtomicUsize);

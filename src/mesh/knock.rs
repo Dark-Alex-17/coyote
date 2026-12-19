@@ -1685,7 +1685,10 @@ mod tests {
         assert_eq!(cached[1].destination_hash, hash_of("inst-a1"));
         assert_eq!(cached[1].intro.as_deref(), Some("hello"));
         assert_eq!(cached[1].display_name.as_deref(), Some("Beatrice"));
-        assert_eq!(cached[1].hops, 4);
+        assert_eq!(
+            cached[1].hops, 0,
+            "the knock does not say how far the knocker is"
+        );
         assert_eq!(cached[1].version, KNOCK_RECORD_VERSION);
     }
 
@@ -3268,7 +3271,10 @@ mod tests {
             .find(|record| record.destination_hash == hash_of("inst-old"))
             .unwrap();
         assert_eq!(old.display_name.as_deref(), Some("Older"));
-        assert_eq!(old.hops, 5);
+        assert_eq!(
+            old.hops, 0,
+            "the knocker's own row does not say how far it is"
+        );
         assert!(rig.surface.texts()[0].starts_with(&format!(
             "{} / {} (\"Older\") asks you to trust them",
             &identity[..8],

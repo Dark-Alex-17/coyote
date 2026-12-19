@@ -9400,6 +9400,55 @@ mod tests {
             assert!(ctx.app.mesh.stop().await.unwrap());
         }
 
+        /// `mesh__peers` reads each row's hop count off rnsd's path table, whatever the
+        /// row last announced, and lists `null` for a row rnsd holds no path to.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn the_peers_tool_reads_hops_from_rnsds_path_table() {
+            use crate::mesh::test_support::RnsdHeldListing;
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-peers-rnsd-hops");
+            let listing = RnsdHeldListing::start("mesh-tool-peers-rnsd-hops").await;
+            let runtime = listing.node.runtime.clone();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(runtime.clone()).unwrap();
+            let held = runtime.peers().get(&listing.held).unwrap();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: held.destination_hash,
+                    identity_hash: held.identity_hash,
+                    name_hash: held.name_hash,
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: held.protocol_version,
+                    hops: 7,
+                },
+                SystemTime::now(),
+            );
+
+            let result = handle_mesh_tool(
+                &mut ctx,
+                &format!("{MESH_FUNCTION_PREFIX}peers"),
+                &json!({}),
+            )
+            .await
+            .unwrap();
+
+            let hops = |destination: &str| {
+                result["peers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["destination"] == destination)
+                    .unwrap_or_else(|| panic!("{destination} missing from {result}"))["hops"]
+                    .clone()
+            };
+            assert_eq!(hops(&listing.held), json!(1), "{result}");
+            assert_eq!(hops(&listing.unheld), Value::Null, "{result}");
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+        }
+
         /// `mesh__peers` with `with_status: true` reads the card of a trusted peer whose
         /// path only rnsd holds and whose key only the peer table kept.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

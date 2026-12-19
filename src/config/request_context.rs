@@ -44160,7 +44160,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_row_reads_name_dest8_trust_hops_and_heard_age_in_that_order() {
+    fn destination_row_reads_name_dest8_trust_and_heard_age_in_that_order() {
         use crate::mesh::hex_lower;
 
         let destination = hex_lower(&[0xd1; 16]);
@@ -44189,7 +44189,7 @@ mod tests {
             (
                 destination.clone(),
                 Some(format!(
-                    "Bea Lab . {} . trusted . 2 hops . heard 3m ago",
+                    "Bea Lab . {} . trusted . heard 3m ago",
                     short(&destination)
                 ))
             )
@@ -44211,7 +44211,7 @@ mod tests {
         assert_eq!(
             destination_row(&knocker).1.unwrap(),
             format!(
-                "Kim . {} . untrusted . 1 hops . heard 5m ago . let me in",
+                "Kim . {} . untrusted . heard 5m ago . let me in",
                 short(&destination)
             ),
             "a knocker's intro trails the row"
@@ -44229,7 +44229,7 @@ mod tests {
         assert_eq!(
             destination_row(&unnamed).1.unwrap(),
             format!(
-                "{} . {} . untrusted . 2 hops . heard 3m ago",
+                "{} . {} . untrusted . heard 3m ago",
                 short(&identity),
                 short(&destination)
             ),
@@ -44244,7 +44244,7 @@ mod tests {
         assert_eq!(
             destination_row(&never_heard).1.unwrap(),
             format!("Bea Lab . {} . trusted . heard never", short(&destination)),
-            "a record no cache has heard from has no hops slot and reads `heard never`"
+            "a record no cache has heard from reads `heard never`"
         );
 
         let record_less_deny = DestinationCandidate {

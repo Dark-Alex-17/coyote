@@ -2038,6 +2038,29 @@ mod tests {
         assert_eq!(peers[0].name_hash, "");
     }
 
+    /// A table an older build wrote still carries each row's hop count: it loads, and the
+    /// next write leaves the count out.
+    #[test]
+    fn a_table_written_with_hop_counts_loads_and_is_written_back_without_them() {
+        let tmp = TempDir::new("peers-retired-hops");
+        let path = tmp.path.join("peers.json");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut old = file_of(vec![record("aa", 1, t0)]);
+        old["peers"][0]["hops"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let table = PeerTable::load(path.clone(), t0).unwrap();
+        assert_eq!(hashes(&table), ["aa"]);
+        assert!(!tmp.path.join("peers.json.corrupt").exists());
+        table.persist().unwrap();
+
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            written["peers"][0].get("hops").is_none(),
+            "the hop count is not written back: {written}"
+        );
+    }
+
     #[test]
     fn observe_marks_an_unsupported_announce_version_incompatible() {
         let (table, _tmp) = table("peers-incompatible");
