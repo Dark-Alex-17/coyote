@@ -994,6 +994,115 @@ mod tests {
         ));
     }
 
+    fn auto_continue_ctx(max: usize) -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.update_app_config(|app| {
+            app.function_calling_support = true;
+            app.auto_continue = true;
+            app.max_auto_continues = max;
+            app.dry_run = true;
+        });
+        ctx.init_todo_list("Ship feature");
+        ctx.add_todo("Write code");
+        ctx.add_todo("Write tests");
+        ctx
+    }
+
+    fn auto_continue_notices(sink: &RecordingSink) -> Vec<String> {
+        sink.drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Notice {
+                    kind: NoticeKind::AutoContinue,
+                    text,
+                    ..
+                } if text.contains("Auto-continuing") => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn incomplete_todos_continue_the_turn_until_the_max() {
+        let mut ctx = auto_continue_ctx(2);
+        let expected = format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        );
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&inputs);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(input.text());
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(
+            *inputs.lock(),
+            vec!["hi".to_string(), expected.clone(), expected]
+        );
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1].contains("Auto-continuing (2/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert_eq!(ctx.todo().continues(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_compression_at_turn_end_buys_exactly_one_more_continue() {
+        let mut ctx = auto_continue_ctx(1);
+        ctx.update_app_config(|app| {
+            app.compression_threshold = 1000;
+            app.compression_keep_last = 1;
+        });
+        let mut session = Session::default();
+        session.set_model(Model::new("openai", "test-compress-model"));
+        ctx.session = Some(session);
+        ctx.test_summary_fetch = Some(Arc::new(|_: &str| "summary".to_string()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        // The history only outgrows the threshold during the final request,
+        // so the loop-top compression cannot fold it before the turn ends.
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                let bulk = Input::from_str(ctx, &"word ".repeat(5000), None).unwrap();
+                let session = ctx.session.as_mut().unwrap();
+                session.add_message(&bulk, "ok").unwrap();
+                session.update_tokens();
+            }
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1]
+                .contains("Auto-continuing after compression (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn headless_turn_publishes_the_printed_reply_as_assistant_text() {

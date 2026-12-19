@@ -5285,6 +5285,43 @@ local_hello() {\n\
         });
     }
 
+    /// Leaves an auto-continue that only a user turn can restart: paused,
+    /// with the count at the max. Returns the continuation text the turn
+    /// sends once both are cleared.
+    fn exhaust_and_pause_auto_continue(ctx: &mut RequestContext) -> String {
+        with_app_config(ctx, |config| {
+            config.function_calling_support = true;
+            config.auto_continue = true;
+            config.max_auto_continues = 1;
+        });
+        ctx.init_todo_list("Ship feature");
+        ctx.add_todo("Write code");
+        ctx.edit_todos(|t| t.set_continues(1));
+        ctx.pause_auto_continue("Which database?");
+        format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn a_plain_line_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+
+            repl_command(&mut ctx, "hello").await.unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            let sent = &ctx.last_message.as_ref().unwrap().input;
+            assert_eq!(sent.text(), continuation);
+        });
+    }
+
     /// A `.mesh` line typed under a graph agent with a session block is a
     /// command: it is parsed off the line before the prompt path, so it never
     /// reaches the run|chat classifier and records no run.
@@ -14986,6 +15023,27 @@ local_hello() {\n\
             assert_eq!(input.text(), format!("{line} {IMAGE_SLOT}"));
             assert_eq!(input.medias().len(), 1);
             assert!(input.medias()[0].starts_with("data:image/png"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn a_line_with_an_image_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let dir = ImageDir::new();
+        let shot = dir.png("shot.png");
+        let line = format!("what is in {shot}");
+        run_async(async {
+            let mut ctx = image_ctx(true);
+            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+
+            repl_line(&mut ctx, &line, CommandPrefix::Dot)
+                .await
+                .unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            assert_eq!(sent_input(&ctx).text(), continuation);
         });
     }
 
