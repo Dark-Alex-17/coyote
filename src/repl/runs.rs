@@ -9,15 +9,24 @@ use crate::runs::paths::RunsPaths;
 use crate::runs::submit::SubmitRequest;
 use crate::utils::NO_COLOR;
 use anyhow::{Context, Result, anyhow};
+use clap::builder::StyledStr;
 use clap::error::ErrorKind;
 use clap::{Arg, Command, CommandFactory, Parser};
 use clap_complete::{ArgValueCompleter, CompletionCandidate};
 use is_terminal::IsTerminal;
 use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
 use tokio::runtime::Handle;
 
 /// The last line of every `.runs` command's output in the TUI.
 const TUI_HINT: &str = "Alt+R opens the runs screen.";
+
+/// What the `help` row says of itself. Clap's `runs help` names `coyote runs
+/// help <verb>`, which `.runs` does not take.
+const HELP_ABOUT: &str = "List the .runs commands";
+
+/// The width `.runs` help and usage wrap at, whatever the terminal's.
+const HELP_WIDTH: usize = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Verb {
@@ -44,101 +53,70 @@ pub(crate) enum Verb {
     Submit,
 }
 
-/// One `.runs` command: the words naming it after `.runs` and the arguments
-/// its usage line shows.
+/// One `.runs` command: the words naming it after `.runs`, which are the
+/// words of its `coyote runs` verb.
 pub(crate) struct VerbRow {
     pub(crate) verb: Verb,
     pub(crate) words: &'static str,
-    pub(crate) args: &'static str,
-    pub(crate) summary: &'static str,
 }
 
-/// In `.runs help` order. Dispatch, the help, each verb's `--help` and
-/// every usage line read this table.
+/// In `.runs help` order. Dispatch, the help and completion read this table.
 pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::Help,
         words: "help",
-        args: "",
-        summary: "List the runs commands",
     },
     VerbRow {
         verb: Verb::List,
         words: "list",
-        args: "[--group NAME] [--all]",
-        summary: "List the runs by group",
     },
     VerbRow {
         verb: Verb::Show,
         words: "show",
-        args: "<id>",
-        summary: "Show everything about one run",
     },
     VerbRow {
         verb: Verb::Log,
         words: "log",
-        args: "<id> [--lines N]",
-        summary: "Print a run's log, or only its last N lines",
     },
     VerbRow {
         verb: Verb::Follow,
         words: "follow",
-        args: "<id>",
-        summary: "Stream a run's log until it ends; Ctrl+C detaches and never kills",
     },
     VerbRow {
         verb: Verb::Wait,
         words: "wait",
-        args: "[ids] [--group NAME]",
-        summary: "Wait until these runs, or the whole group, finish",
     },
     VerbRow {
         verb: Verb::Start,
         words: "start",
-        args: "<ids> [--group NAME]",
-        summary: "Resume paused runs and start queued ones; with --group, resume the group",
     },
     VerbRow {
         verb: Verb::Pause,
         words: "pause",
-        args: "<ids> [--group NAME]",
-        summary: "Freeze runs; with --group, stop the group starting new runs",
     },
     VerbRow {
         verb: Verb::Kill,
         words: "kill",
-        args: "<ids> [--group NAME]",
-        summary: "Stop runs, or every run of the group",
     },
     VerbRow {
         verb: Verb::Rerun,
         words: "rerun",
-        args: "<ids>",
-        summary: "Queue a fresh copy of each run",
     },
     VerbRow {
         verb: Verb::Remove,
         words: "remove",
-        args: "<ids>",
-        summary: "Delete runs that are not running, with their logs",
     },
     VerbRow {
         verb: Verb::Stash,
         words: "stash",
-        args: "<ids>",
-        summary: "Hold queued runs",
     },
     VerbRow {
         verb: Verb::Enqueue,
         words: "enqueue",
-        args: "<ids>",
-        summary: "Release held or delayed runs",
     },
     VerbRow {
         verb: Verb::Clean,
         words: "clean",
-        args: "[--group NAME]",
-        summary: "Remove finished runs, of one group only when given",
     },
     VerbRow {
         verb: Verb::InstallDaemon,
@@ -155,32 +133,22 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::Groups,
         words: "groups",
-        args: "",
-        summary: "List the run groups with their limits and run counts",
     },
     VerbRow {
         verb: Verb::GroupAdd,
         words: "group add",
-        args: "NAME [--parallel N]",
-        summary: "Create a run group; its parallel limit is 1 unless given",
     },
     VerbRow {
         verb: Verb::GroupRemove,
         words: "group remove",
-        args: "NAME",
-        summary: "Delete an empty run group",
     },
     VerbRow {
         verb: Verb::GroupParallel,
         words: "group parallel",
-        args: "NAME N",
-        summary: "Set how many runs of a group start at once",
     },
     VerbRow {
         verb: Verb::Submit,
         words: "submit",
-        args: "<the flags and prompt coyote takes>",
-        summary: "Queue a run, read as the command line `coyote --run` takes",
     },
 ];
 
@@ -201,8 +169,53 @@ pub(crate) fn command_line(verb: Verb, target: &str) -> String {
     line.trim_end().to_string()
 }
 
+/// The `coyote` command, built once: building is what lets each verb's usage
+/// name it `coyote runs <words>` (an unbuilt verb knows only its own name)
+/// and what hands the root's settings down to the subcommands.
+fn root_command() -> &'static Command {
+    static ROOT: OnceLock<Command> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let mut command = Cli::command();
+        command.build();
+        command
+    })
+}
+
+fn runs_command() -> &'static Command {
+    root_command()
+        .find_subcommand("runs")
+        .expect("coyote has a runs command")
+}
+
+/// What `render` writes for the `coyote runs` verb of `row`, spelled as the
+/// `.runs` command. Every `.runs` help and usage text comes from here.
+fn verb_text(
+    runs: &Command,
+    row: &VerbRow,
+    render: impl FnOnce(&mut Command) -> StyledStr,
+) -> String {
+    let mut verb = verb_command(runs, row).clone().term_width(HELP_WIDTH);
+    render(&mut verb)
+        .to_string()
+        .replace("coyote runs ", ".runs ")
+}
+
+/// The first line of what the verb of `row` does.
+fn verb_about(runs: &Command, row: &VerbRow) -> String {
+    if row.verb == Verb::Help {
+        return HELP_ABOUT.to_string();
+    }
+    let about = verb_text(runs, row, |verb| {
+        verb.get_about().cloned().unwrap_or_default()
+    });
+    about.lines().next().unwrap_or_default().to_string()
+}
+
 fn usage_line(row: &VerbRow) -> String {
-    format!("Usage: {}", command_line(row.verb, row.args))
+    if row.verb == Verb::Help {
+        return format!("Usage: {}", command_line(Verb::Help, ""));
+    }
+    verb_text(runs_command(), row, Command::render_usage)
 }
 
 /// `Usage: .runs <help|show|...>`, each first word once.
@@ -218,22 +231,28 @@ fn commands_usage() -> String {
 }
 
 fn help_text() -> String {
-    let rows: Vec<(String, &str)> = VERBS
+    let runs = runs_command();
+    let rows: Vec<(String, String)> = VERBS
         .iter()
-        .map(|row| (command_line(row.verb, row.args), row.summary))
+        .map(|row| (command_line(row.verb, ""), verb_about(runs, row)))
         .collect();
-    let width = rows.iter().map(|(usage, _)| usage.len()).max().unwrap_or(0);
+    let width = rows.iter().map(|(line, _)| line.len()).max().unwrap_or(0);
     let mut text =
         "Runs commands; `--help` after a command shows its usage. Typed commands act at once."
             .to_string();
-    for (usage, summary) in rows {
-        text.push_str(&format!("\n  {usage:width$}  {summary}"));
+    for (line, about) in rows {
+        text.push_str(&format!("\n  {line:width$}  {about}"));
     }
     text
 }
 
 fn verb_help(row: &VerbRow) -> String {
-    format!("{}\n  {}", usage_line(row), row.summary)
+    if row.verb == Verb::Help {
+        return format!("{}\n  {HELP_ABOUT}", usage_line(row));
+    }
+    verb_text(runs_command(), row, Command::render_help)
+        .trim_end()
+        .to_string()
 }
 
 /// What a `.runs` line asks for.
@@ -241,8 +260,9 @@ enum Parsed {
     Help,
     VerbHelp(&'static VerbRow),
     Unknown(String),
-    /// Arguments the verb does not take; its usage line says what it does.
-    Usage(&'static VerbRow),
+    /// Arguments the verb does not take; its usage line says what it does,
+    /// after clap's reason for rejecting them where clap gave one.
+    Usage(&'static VerbRow, Option<String>),
     Failed(anyhow::Error),
     Action(RunsAction),
 }
@@ -264,7 +284,7 @@ fn parse(args: &str) -> Parsed {
     match row.verb {
         Verb::Help if rest.is_empty() => Parsed::Help,
         // Intercepted before clap, whose own `runs help` prints clap's help.
-        Verb::Help => Parsed::Usage(row),
+        Verb::Help => Parsed::Usage(row, None),
         _ => runs_action(row, &tokens),
     }
 }
@@ -273,9 +293,8 @@ fn parse(args: &str) -> Parsed {
 /// the flat arguments it stands for alone, never from this process's
 /// arguments or the input piped to it.
 fn runs_action(row: &'static VerbRow, tokens: &[String]) -> Parsed {
-    let submit = |args: &[String]| -> Result<Option<RunsAction>> {
-        let request = SubmitRequest::from_args(args)?;
-        Ok(Some(RunsAction::Submit(Box::new(request))))
+    let submit = |request: Result<SubmitRequest>| -> Result<Option<RunsAction>> {
+        Ok(Some(RunsAction::Submit(Box::new(request?))))
     };
     let argv = ["coyote", "runs"]
         .into_iter()
@@ -288,31 +307,64 @@ fn runs_action(row: &'static VerbRow, tokens: &[String]) -> Parsed {
         Err(err)
             if row.verb == Verb::Submit && err.kind() == ErrorKind::MissingRequiredArgument =>
         {
-            return action_or_usage(row, submit(&[]));
+            return action_or_usage(row, submit(SubmitRequest::from_submit_args(&[])));
         }
-        Err(_) => return Parsed::Usage(row),
+        Err(err) => return clap_usage(row, &err),
     };
     let cli = match cli.desugar_command() {
         Ok(cli) => cli,
         Err(err) if err.kind() == ErrorKind::ArgumentConflict => {
             return Parsed::Failed(anyhow!(clap_message(&err)));
         }
-        Err(_) => return Parsed::Usage(row),
+        Err(err) => return clap_usage(row, &err),
     };
     if row.verb != Verb::Submit {
         return action_or_usage(row, RunsAction::from_cli(&cli));
     }
-    let flat = cli.desugared_args.as_deref().unwrap_or_default();
-    action_or_usage(row, submit(flat.get(1..).unwrap_or_default()))
+    action_or_usage(row, submit(SubmitRequest::from_desugared(&cli, None)))
 }
 
 fn action_or_usage(row: &'static VerbRow, action: Result<Option<RunsAction>>) -> Parsed {
     match action {
         Ok(Some(action)) => Parsed::Action(action),
-        Ok(None) => Parsed::Usage(row),
-        Err(err) if err.is::<clap::Error>() => Parsed::Usage(row),
-        Err(err) => Parsed::Failed(err),
+        Ok(None) => Parsed::Usage(row, None),
+        Err(err) => match err.downcast_ref::<clap::Error>() {
+            Some(err) => clap_usage(row, err),
+            None => Parsed::Failed(err),
+        },
     }
+}
+
+/// The usage error for `err`, with clap's reason unless `err` is clap
+/// displaying help or the version rather than rejecting the arguments.
+fn clap_usage(row: &'static VerbRow, err: &clap::Error) -> Parsed {
+    let displays = matches!(
+        err.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    );
+    Parsed::Usage(row, (!displays).then(|| clap_reason(err)))
+}
+
+/// Like [`clap_message`], but a missing-argument error keeps the argument
+/// names clap prints indented on the lines after its message line.
+fn clap_reason(err: &clap::Error) -> String {
+    let message = clap_message(err);
+    if err.kind() != ErrorKind::MissingRequiredArgument {
+        return message;
+    }
+    let rendered = err.to_string();
+    let missing: Vec<&str> = rendered
+        .lines()
+        .skip(1)
+        .take_while(|line| line.starts_with("  "))
+        .map(str::trim)
+        .collect();
+    if missing.is_empty() {
+        return message;
+    }
+    format!("{message} {}", missing.join(", "))
 }
 
 /// The message line of a clap error, without the usage and help lines that
@@ -372,13 +424,10 @@ pub(crate) fn completions(args: &[&str]) -> Vec<(String, Option<String>)> {
         return Vec::new();
     }
     // Built from the root, whose settings the subcommands take on, such as
-    // having no help subcommand beside the `help` verb.
-    let mut command = Cli::command();
-    command.build();
-    let mut runs = command
-        .find_subcommand("runs")
-        .cloned()
-        .expect("coyote has a runs command");
+    // having no help subcommand beside the `help` verb. Completing needs
+    // mutable commands, hence the clones.
+    let mut command = root_command().clone();
+    let mut runs = runs_command().clone();
     if row.verb == Verb::Submit {
         return submit_completions(&mut command, &mut runs, row, rest, typed);
     }
@@ -414,7 +463,9 @@ fn submit_completions(
             Some(previous) if find_arg(command, previous).is_some_and(takes_values) => {
                 flag_values(command, previous, typed)
             }
-            _ if typed.starts_with('-') => flags(command, &names),
+            _ if typed.starts_with('-') => {
+                attached_values(command, typed).unwrap_or_else(|| flags(command, &names))
+            }
             _ => Vec::new(),
         };
     }
@@ -422,8 +473,18 @@ fn submit_completions(
         .last()
         .and_then(|word| find_arg(submit, word))
         .is_some_and(takes_values);
+    // Submit's own options complete their attached values through clap.
+    let own_option = typed
+        .split_once('=')
+        .is_some_and(|(flag, _)| names.iter().any(|name| name == flag));
+    if !value_pending
+        && !own_option
+        && let Some(rows) = attached_values(command, typed)
+    {
+        return rows;
+    }
     let mut rows = clap_completions(runs, row, &options, typed);
-    if typed.starts_with('-') && !value_pending {
+    if typed.starts_with('-') && !value_pending && !own_option {
         rows.extend(
             flags(command, &[])
                 .into_iter()
@@ -462,6 +523,21 @@ fn split_invocation<'a>(
         options.push(token);
     }
     (options, None)
+}
+
+/// The values of the flag `typed` names in the attached `--<long>=<partial>`
+/// form, spelled the same way; `None` when `typed` is not that form of one of
+/// `command`'s flags that takes values.
+fn attached_values(command: &Command, typed: &str) -> Option<Vec<(String, Option<String>)>> {
+    let (flag, partial) = typed.split_once('=')?;
+    if !flag.starts_with("--") || !find_arg(command, flag).is_some_and(takes_values) {
+        return None;
+    }
+    let rows = flag_values(command, flag, partial)
+        .into_iter()
+        .map(|(value, help)| (format!("{flag}={value}"), help))
+        .collect();
+    Some(rows)
 }
 
 /// What clap completes for `typed` after `.runs <row> <rest>`, with options
@@ -546,9 +622,10 @@ fn spelled_as_typed(value: String, word: &str, typed: &str) -> String {
 }
 
 /// The next word of each verb whose words start with `typed`, once each: a
-/// verb's last word with its summary, and a word that only starts longer
+/// verb's last word with what it does, and a word that only starts longer
 /// verbs with the words that may follow it.
 fn verb_words(typed: &[String]) -> Vec<(String, Option<String>)> {
+    let runs = runs_command();
     let mut rows: Vec<(String, Option<String>)> = Vec::new();
     for row in VERBS {
         let words: Vec<&str> = row.words.split(' ').collect();
@@ -563,7 +640,7 @@ fn verb_words(typed: &[String]) -> Vec<(String, Option<String>)> {
             continue;
         }
         let description = if words.len() == typed.len() + 1 {
-            row.summary.to_string()
+            verb_about(runs, row)
         } else {
             let prefix = &words[..=typed.len()];
             let followers: Vec<&str> = VERBS
@@ -724,7 +801,12 @@ async fn run_with(paths: &RunsPaths, tui: bool, args: &str) {
             err_text(&format!("error: unknown .runs command '{typed}'"));
             err_text(&commands_usage());
         }
-        Parsed::Usage(row) => err_text(&usage_line(row)),
+        Parsed::Usage(row, reason) => {
+            if let Some(reason) = reason {
+                err_text(&reason);
+            }
+            err_text(&usage_line(row));
+        }
         Parsed::Failed(err) => err_path_text(&format!("error: {err:#}")),
         Parsed::Action(action) => perform(paths, tui, action).await,
     }
@@ -837,7 +919,7 @@ mod tests {
 
     fn usage_of(args: &str) -> Verb {
         match parse(args) {
-            Parsed::Usage(row) => row.verb,
+            Parsed::Usage(row, _) => row.verb,
             _ => panic!("`.runs {args}` is not a usage error"),
         }
     }
@@ -1152,7 +1234,7 @@ mod tests {
     }
 
     /// The submit `.runs <args>` asks for, then the one `coyote runs <args>`
-    /// asks for, read from the flat arguments it desugars to.
+    /// asks for.
     fn repl_and_cli_submits(args: &str) -> [SubmitRequest; 2] {
         let Parsed::Action(RunsAction::Submit(repl)) = parse(args) else {
             panic!("`.runs {args}` did not parse as a submit");
@@ -1163,8 +1245,7 @@ mod tests {
             .unwrap()
             .desugar_command()
             .unwrap();
-        let flat = cli.desugared_args.unwrap();
-        let cli = SubmitRequest::from_args(&flat[1..]).unwrap();
+        let cli = SubmitRequest::from_desugared(&cli, None).unwrap();
         [*repl, cli]
     }
 
@@ -1272,44 +1353,73 @@ mod tests {
     }
 
     #[test]
-    fn usage_lines_name_the_short_options_coyote_runs_takes() {
-        for row in VERBS {
-            let usage = usage_line(row);
-            assert!(!usage.contains("--run-"), "{usage}");
-            assert!(usage.starts_with("Usage: .runs "), "{usage}");
-        }
+    fn usage_lines_are_the_coyote_runs_usage_spelled_as_runs() {
         assert_eq!(
             usage_line(Verb::Kill.row()),
-            "Usage: .runs kill <ids> [--group NAME]"
+            "Usage: .runs kill [OPTIONS] [ID]..."
         );
+        assert_eq!(
+            usage_line(Verb::GroupAdd.row()),
+            "Usage: .runs group add [OPTIONS] <NAME>"
+        );
+        assert_eq!(usage_line(Verb::Help.row()), "Usage: .runs help");
+        for row in VERBS {
+            let usage = usage_line(row);
+            assert!(
+                usage.starts_with(&format!("Usage: .runs {}", row.words)),
+                "{usage}"
+            );
+            assert!(!usage.contains("coyote"), "{usage}");
+        }
+    }
+
+    /// What clap prints for `coyote runs <words> --help` at the `.runs`
+    /// width, with `.runs` for `coyote runs`.
+    fn clap_help(words: &str) -> String {
+        let mut root = Cli::command();
+        root.build();
+        let runs = root.find_subcommand("runs").unwrap();
+        let verb = words.split(' ').fold(runs, |command, word| {
+            command
+                .find_subcommand(word)
+                .unwrap_or_else(|| panic!("coyote runs has no command `{words}`"))
+        });
+        verb.clone()
+            .term_width(100)
+            .render_help()
+            .to_string()
+            .replace("coyote runs ", ".runs ")
     }
 
     #[test]
-    fn every_verb_names_a_coyote_runs_command_and_its_options() {
-        let mut command = Cli::command();
-        command.build();
-        let runs = command
-            .find_subcommand("runs")
-            .expect("coyote has a runs command");
-        for row in VERBS {
-            let verb = row.words.split(' ').fold(runs, |command, word| {
-                command
-                    .find_subcommand(word)
-                    .unwrap_or_else(|| panic!("coyote runs has no command `{}`", row.words))
-            });
-            let options = row
-                .args
-                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
-                .filter_map(|word| word.strip_prefix("--"));
-            for option in options {
-                assert!(
-                    verb.get_arguments()
-                        .any(|arg| arg.get_long() == Some(option)),
-                    "coyote runs {} takes no --{option}",
-                    row.words
-                );
-            }
+    fn a_verbs_help_is_the_coyote_runs_help_spelled_as_runs() {
+        for row in VERBS.iter().filter(|row| row.verb != Verb::Help) {
+            let args = format!("{} --help", row.words);
+            let Parsed::VerbHelp(parsed) = parse(&args) else {
+                panic!("`.runs {args}` is not a verb's help");
+            };
+            assert_eq!(parsed.verb, row.verb, "{args}");
+            let help = verb_help(parsed);
+            assert_eq!(help, clap_help(row.words).trim_end(), "{args}");
+            let words: Vec<&str> = help.split_whitespace().collect();
+            assert!(!words.join(" ").contains("coyote runs"), "{help}");
         }
+        let start = verb_help(Verb::Start.row());
+        assert!(
+            start.contains("Usage: .runs start [OPTIONS] [ID]..."),
+            "{start}"
+        );
+        let log = verb_help(Verb::Log.row());
+        assert!(log.contains("-f, --follow"), "{log}");
+        let submit = verb_help(Verb::Submit.row());
+        assert!(
+            submit.contains(".runs submit --label x -- -a reviewer"),
+            "{submit}"
+        );
+        assert_eq!(
+            verb_help(Verb::Help.row()),
+            "Usage: .runs help\n  List the .runs commands"
+        );
     }
 
     #[test]
@@ -1401,21 +1511,54 @@ mod tests {
         assert_eq!(bare, [out(&help_text())]);
         assert_eq!(printed(&paths, false, "help").await, bare);
         assert_eq!(printed(&paths, false, "--help").await, bare);
-        for row in VERBS {
-            let usage = command_line(row.verb, row.args);
-            assert!(help_text().contains(&usage), "{usage}");
-            assert!(help_text().contains(row.summary), "{}", row.summary);
+        let help = help_text();
+        let lines: Vec<&str> = help.lines().skip(1).collect();
+        let expected = [
+            "help",
+            "list",
+            "show",
+            "log",
+            "follow",
+            "wait",
+            "start",
+            "pause",
+            "kill",
+            "rerun",
+            "remove",
+            "stash",
+            "enqueue",
+            "clean",
+            "groups",
+            "group add",
+            "group remove",
+            "group parallel",
+            "submit",
+        ];
+        assert_eq!(lines.len(), expected.len(), "{help}");
+        for (line, words) in lines.iter().zip(expected) {
+            assert!(line.starts_with(&format!("  .runs {words} ")), "{line}");
+        }
+        for (at, about) in [
+            (0, "List the .runs commands"),
+            (1, "List the runs by group"),
+            (3, "Print a run's log"),
+            (
+                8,
+                "Stop runs, or every run of --group, with SIGTERM and then SIGKILL after a grace period",
+            ),
+        ] {
+            assert!(lines[at].ends_with(&format!("  {about}")), "{help}");
         }
     }
 
     #[tokio::test]
     #[serial]
-    async fn a_verbs_help_flag_prints_its_usage() {
-        assert_eq!(
-            printed(&no_daemon(), false, "kill --help").await,
-            [out(
-                "Usage: .runs kill <ids> [--group NAME]\n  Stop runs, or every run of the group"
-            )]
+    async fn a_verbs_help_flag_prints_its_help() {
+        let kill = printed(&no_daemon(), false, "kill --help").await;
+        assert_eq!(kill, [out(&verb_help(Verb::Kill.row()))]);
+        assert!(
+            kill[0].1.contains("Usage: .runs kill [OPTIONS] [ID]..."),
+            "{kill:?}"
         );
         assert_eq!(
             printed(&no_daemon(), false, "group add --help").await,
@@ -1450,10 +1593,51 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_clap_error_becomes_the_verbs_usage_line() {
+    async fn a_clap_error_becomes_its_reason_and_the_verbs_usage_line() {
+        let show = "Usage: .runs show [OPTIONS] <ID>";
+        let kill = "Usage: .runs kill [OPTIONS] [ID]...";
+        for (line, reason, usage) in [
+            (
+                "show abc",
+                "invalid value 'abc' for '<ID>': invalid digit found in string",
+                show,
+            ),
+            (
+                "show",
+                "the following required arguments were not provided: <ID>",
+                show,
+            ),
+            ("kill --bogus", "unexpected argument '--bogus' found", kill),
+            (
+                "kill abc",
+                "invalid value 'abc' for '[ID]...': invalid digit found in string",
+                kill,
+            ),
+            (
+                "list --bogus",
+                "unexpected argument '--bogus' found",
+                "Usage: .runs list [OPTIONS]",
+            ),
+            (
+                "group add x --parallel abc",
+                "invalid value 'abc' for '--parallel <N>': invalid digit found in string",
+                "Usage: .runs group add [OPTIONS] <NAME>",
+            ),
+        ] {
+            assert_eq!(
+                printed(&no_daemon(), false, line).await,
+                [err(reason), err(usage)],
+                "{line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn help_asked_for_after_arguments_prints_the_usage_line_alone() {
         assert_eq!(
-            printed(&no_daemon(), false, "show abc").await,
-            [err("Usage: .runs show <id>")]
+            printed(&no_daemon(), false, "kill 3 --help").await,
+            [err("Usage: .runs kill [OPTIONS] [ID]...")]
         );
     }
 
@@ -1613,10 +1797,11 @@ mod tests {
     fn the_first_word_offers_every_verb_once_and_group_once() {
         let offered = completions(&[""]);
 
+        let runs = runs_command();
         let mut expected: Vec<(String, Option<String>)> = VERBS
             .iter()
             .filter(|row| !row.words.contains(' '))
-            .map(|verb| row(&format!("{} ", verb.words), verb.summary))
+            .map(|verb| row(&format!("{} ", verb.words), &verb_about(runs, verb)))
             .collect();
         let group_at = VERBS
             .iter()
@@ -1624,8 +1809,11 @@ mod tests {
             .unwrap();
         expected.insert(group_at, row("group ", "group <add|remove|parallel>"));
         assert_eq!(offered, expected);
-        assert!(offered.contains(&row("help ", "List the runs commands")));
-        assert!(offered.contains(&row("kill ", Verb::Kill.row().summary)));
+        assert!(offered.contains(&row("help ", "List the .runs commands")));
+        assert!(offered.contains(&row(
+            "kill ",
+            "Stop runs, or every run of --group, with SIGTERM and then SIGKILL after a grace period"
+        )));
     }
 
     #[test]
@@ -1633,9 +1821,9 @@ mod tests {
         assert_eq!(
             completions(&["group", ""]),
             [
-                row("add ", Verb::GroupAdd.row().summary),
-                row("remove ", Verb::GroupRemove.row().summary),
-                row("parallel ", Verb::GroupParallel.row().summary),
+                row("add ", "Create a run group"),
+                row("remove ", "Delete an empty run group"),
+                row("parallel ", "Set how many runs of a group start at once"),
             ]
         );
         assert!(completions(&["frobnicate", ""]).is_empty());
@@ -1795,6 +1983,26 @@ mod tests {
 
     #[test]
     #[serial]
+    fn an_attached_run_flag_value_completes_as_the_spaced_one_does() {
+        // The process-wide model list is seeded with no chat model before
+        // these tests run, so a role stands in for a model here.
+        let _guard = crate::testing::TestConfigDirGuard::new("repl-runs-attached");
+        std::fs::create_dir_all(crate::config::paths::roles_dir()).unwrap();
+        std::fs::write(crate::config::paths::role_file("reviewer"), "Review.\n").unwrap();
+
+        let spaced = completions(&["submit", "p", "--role", "rev"]);
+        assert!(!spaced.is_empty());
+        assert_eq!(completions(&["submit", "--role", "rev"]), spaced);
+        let attached: Vec<(String, Option<String>)> = spaced
+            .into_iter()
+            .map(|(value, help)| (format!("--role={value}"), help))
+            .collect();
+        assert_eq!(completions(&["submit", "--role=rev"]), attached);
+        assert_eq!(completions(&["submit", "p", "--role=rev"]), attached);
+    }
+
+    #[test]
+    #[serial]
     fn ids_complete_by_verb_with_what_each_run_is_about() {
         let _tui = tui_with_runs();
         let unfinished = [row("1", "nightly review")];
@@ -1855,6 +2063,12 @@ mod tests {
             values(completions(&["kill", "--run-group=rev"])),
             ["--run-group=reviews"]
         );
+        for flag in ["--group", "--run-group"] {
+            assert_eq!(
+                values(completions(&["submit", &format!("{flag}=rev")])),
+                [format!("{flag}=reviews")]
+            );
+        }
     }
 
     #[test]

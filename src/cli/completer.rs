@@ -10,8 +10,10 @@ use crate::runs::model::RunRecord;
 use crate::vault::Vault;
 use clap_complete::{CompletionCandidate, Shell, generate};
 use clap_complete_nushell::Nushell;
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::{env, fs};
 
 const COYOTE_CLI_NAME: &str = "coyote";
@@ -195,21 +197,8 @@ fn run_id_candidates(
 
 pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> {
     let cur = current.to_string_lossy();
-    let content = match fs::read_to_string(paths::mcp_config_file()) {
-        Ok(c) => c,
-        Err(_) => return vec![],
-    };
-    let json: serde_json::Value = match serde_json::from_str(&content) {
-        Ok(v) => v,
-        Err(_) => return vec![],
-    };
-    let servers = match json.get("mcpServers").and_then(|v| v.as_object()) {
-        Some(s) => s,
-        None => return vec![],
-    };
-
-    servers
-        .iter()
+    mcp_servers_in(&paths::mcp_config_file())
+        .into_iter()
         .filter(|(_, v)| {
             v.get("type")
                 .and_then(|t| t.as_str())
@@ -219,6 +208,29 @@ pub(super) fn mcp_server_completer(current: &OsStr) -> Vec<CompletionCandidate> 
         .filter(|(k, _)| k.starts_with(&*cur))
         .map(|(k, _)| CompletionCandidate::new(k))
         .collect()
+}
+
+pub(super) fn mcp_any_server_completer(current: &OsStr) -> Vec<CompletionCandidate> {
+    let cur = current.to_string_lossy();
+    let files = std::iter::once(paths::mcp_config_file()).chain(paths::workspace_mcp_config_file());
+    files
+        .flat_map(|file| mcp_servers_in(&file).into_iter().map(|(name, _)| name))
+        .filter(|name| name.starts_with(&*cur))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(CompletionCandidate::new)
+        .collect()
+}
+
+fn mcp_servers_in(file: &Path) -> serde_json::Map<String, serde_json::Value> {
+    fs::read_to_string(file)
+        .ok()
+        .and_then(|content| serde_json::from_str::<serde_json::Value>(&content).ok())
+        .and_then(|mut json| match json.get_mut("mcpServers")?.take() {
+            serde_json::Value::Object(servers) => Some(servers),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 pub(super) fn oauth_client_completer(current: &OsStr) -> Vec<CompletionCandidate> {
