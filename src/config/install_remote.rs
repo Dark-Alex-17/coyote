@@ -5648,6 +5648,91 @@ mod tests {
         let _ = fs::remove_dir_all(&src_root);
     }
 
+    /// Only a human's keep/delete answer is remembered: an update that
+    /// deletes an unmodified obsolete file on its own records nothing.
+    #[test]
+    #[serial]
+    fn an_unmodified_obsolete_delete_is_not_remembered() {
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-del-mem");
+        let src_root = fresh_temp_dir("upd-obsolete-del-mem-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-del-mem\n");
+        write_src(&repo, "macros/keep.yaml", "k\n");
+        write_src(&repo, "macros/gone.yaml", "g\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        fs::remove_file(repo.join("macros/gone.yaml")).unwrap();
+        commit_file(&repo, "macros/keep.yaml", "k2\n");
+
+        update_bundle("obs-del-mem", false, &conflict::prompt_script::Scripted).unwrap();
+
+        assert!(!paths::macros_dir().join("gone.yaml").exists());
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            ConflictChoiceStore::load()
+                .unwrap()
+                .obsolete("macros/gone.yaml"),
+            None
+        );
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    /// A modified agent definition whose counterpart the update ships is
+    /// moved aside without a question, so there is no answer to remember.
+    #[test]
+    #[serial]
+    fn a_backed_up_agent_definition_is_not_remembered() {
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-bak-mem");
+        let src_root = fresh_temp_dir("upd-obsolete-bak-mem-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-bak-mem\n");
+        write_src(
+            &repo,
+            "agents/foo/config.yaml",
+            "name: foo\ninstructions: hi\n",
+        );
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        let config = paths::agents_data_dir().join("foo").join("config.yaml");
+        fs::write(&config, "name: foo\ninstructions: local\n").unwrap();
+        fs::remove_file(repo.join("agents/foo/config.yaml")).unwrap();
+        commit_file(&repo, "agents/foo/graph.yaml", "name: foo\n");
+
+        update_bundle("obs-bak-mem", false, &conflict::prompt_script::Scripted).unwrap();
+
+        assert!(!config.exists());
+        assert_eq!(
+            fs::read_to_string(config.with_extension("yaml.bak")).unwrap(),
+            "name: foo\ninstructions: local\n"
+        );
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            ConflictChoiceStore::load()
+                .unwrap()
+                .obsolete("agents/foo/config.yaml"),
+            None
+        );
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
     #[test]
     #[serial]
     fn update_keeps_modified_obsolete_files_non_interactively() {
