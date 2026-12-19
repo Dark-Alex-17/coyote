@@ -5478,6 +5478,40 @@ mod tests {
 
     #[test]
     #[serial]
+    fn a_forced_install_replaces_over_a_remembered_keep_and_leaves_it_stored() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-force-keep");
+        let (src_root, repo) = local_conflict_bundle("mem-force-keep-src-", "mem-force-keep");
+        let kept = Remembered {
+            choice: ConflictAction::Keep,
+            sha256: hash_bytes(b"local\n"),
+        };
+        let mut store = ConflictChoiceStore::load().unwrap();
+        store.set_conflict("macros/user.yaml", kept.clone());
+        store.save().unwrap();
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            true,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "upstream v1\n"
+        );
+        assert_eq!(remembered_conflict("macros/user.yaml"), Some(kept));
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
     fn an_aborted_install_saves_none_of_its_answers() {
         let _script = conflict::prompt_script::install(&["keep", "abort"]);
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
