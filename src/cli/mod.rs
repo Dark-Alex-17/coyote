@@ -550,6 +550,9 @@ pub struct Cli {
     /// List all secrets stored in the Coyote vault
     #[arg(long, exclusive = true, help_heading = "Vault & Secrets")]
     pub list_secrets: bool,
+    /// Print a stored MCP OAuth access token, refreshing it first if needed
+    #[arg(long, hide = true, exclusive = true, value_name = "SERVER_NAME")]
+    pub mcp_oauth_token: Option<String>,
 
     /// Authenticate with an LLM provider using OAuth (e.g., --authenticate client_name)
     #[arg(
@@ -1038,6 +1041,40 @@ mod tests {
     #[test]
     fn yes_is_rejected_next_to_install() {
         assert!(Cli::try_parse_from(["coyote", "--install", "x", "--yes"]).is_err());
+    }
+
+    #[test]
+    fn parse_mcp_oauth_token_flag_takes_a_server_name() {
+        let cli = parse(&[crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG, "x"]);
+        assert_eq!(cli.mcp_oauth_token, Some("x".to_string()));
+    }
+
+    #[test]
+    fn mcp_oauth_token_is_rejected_next_to_another_flag() {
+        let err = Cli::try_parse_from([
+            "coyote",
+            crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG,
+            "x",
+            "--model",
+            "m",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(
+            Cli::try_parse_from([
+                "coyote",
+                crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG,
+                "x",
+                "--list-secrets"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mcp_oauth_token_is_hidden_from_help() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("mcp-oauth-token"), "{help}");
     }
 
     #[test]
