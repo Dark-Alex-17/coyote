@@ -25,7 +25,7 @@ use crate::config::Config;
 use crate::config::VAULT_DATA_FILE_NAME;
 use crate::config::paths;
 use crate::rag::RagData;
-use crate::sandbox::mcp_credentials::MCP_MIXIN_NAME;
+use crate::sandbox::mcp_credentials::{CredentialSource, MCP_MIXIN_NAME};
 use crate::sandbox::mixins::DiscoveredKit;
 use crate::utils::run_command_with_output;
 use crate::vault::SECRET_RE;
@@ -520,7 +520,7 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
         return Ok(None);
     };
 
-    let credentials = mcp_credentials::collect_credentials(servers)?;
+    let credentials = mcp_credentials::collect_credentials(servers, &BTreeSet::new())?;
     let allow_entries = mcp_credentials::collect_server_allow_entries(servers);
     if credentials.is_empty() && allow_entries.is_empty() {
         return Ok(None);
@@ -530,7 +530,12 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
     let secret_names = credentials
         .iter()
         .filter(|c| c.proxy_managed)
-        .map(|c| (c.service_id.clone(), c.secret_name.clone()))
+        .filter_map(|c| match &c.source {
+            CredentialSource::VaultSecret(secret_name) => {
+                Some((c.service_id.clone(), secret_name.clone()))
+            }
+            CredentialSource::McpOAuth { .. } => None,
+        })
         .collect();
     Ok(Some(McpMixinPlan {
         credentials,
@@ -552,6 +557,9 @@ fn provision_mcp_secrets(
     custom_plans: &mut BTreeMap<String, CustomSecretPlan>,
 ) -> Result<()> {
     for credential in credentials {
+        let CredentialSource::VaultSecret(secret_name) = &credential.source else {
+            continue;
+        };
         if credential.proxy_managed {
             if registered.services.contains(credential.service_id.as_str()) {
                 eprintln!(
@@ -563,8 +571,8 @@ fn provision_mcp_secrets(
             }
 
             let secret_value = vault
-                .get_secret(&credential.secret_name, false)
-                .with_context(|| mcp_secret_missing_hint(credential))?;
+                .get_secret(secret_name, false)
+                .with_context(|| mcp_secret_missing_hint(secret_name, &credential.servers))?;
 
             sbx_secret_set(&credential.service_id, &secret_value)?;
             continue;
@@ -572,7 +580,7 @@ fn provision_mcp_secrets(
 
         add_custom_secret_plan(
             custom_plans,
-            &credential.secret_name,
+            secret_name,
             credential.custom_hosts.iter().cloned(),
             format!(
                 "MCP server(s) {}",
@@ -603,13 +611,12 @@ fn check_composition(
     Ok((discovered, generated))
 }
 
-fn mcp_secret_missing_hint(credential: &mcp_credentials::CredentialSpec) -> String {
+fn mcp_secret_missing_hint(secret_name: &str, servers: &[String]) -> String {
     format!(
-        "Secret '{}' referenced by MCP server(s) {} not found \
+        "Secret '{secret_name}' referenced by MCP server(s) {} not found \
          in vault. Add it with: coyote --add-secret {}",
-        credential.secret_name,
-        mcp_credentials::quoted_list(&credential.servers),
-        credential.secret_name
+        mcp_credentials::quoted_list(servers),
+        secret_name
     )
 }
 

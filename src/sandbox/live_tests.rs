@@ -16,7 +16,7 @@ use anyhow::{Context, Result, bail};
 
 use super::kit::{self, KitSummary};
 use super::mcp_credentials::{
-    self, ApiKey, CredentialEntry, CredentialSpec, InjectRule, MCP_MIXIN_NAME,
+    self, ApiKey, CredentialEntry, CredentialSource, CredentialSpec, InjectRule, MCP_MIXIN_NAME,
 };
 use super::mixins::DiscoveredKit;
 
@@ -240,7 +240,7 @@ fn render_mcp_kit(root: &Path) -> Result<(PathBuf, String)> {
     let secret_name = MCP_SECRET_NAME;
     let service_id = mcp_credentials::secret_service_id(secret_name);
     let spec = CredentialSpec {
-        secret_name: secret_name.to_string(),
+        source: CredentialSource::VaultSecret(secret_name.to_string()),
         service_id: service_id.clone(),
         env_var: mcp_credentials::sandbox_secret_env_var(secret_name),
         proxy_managed: true,
