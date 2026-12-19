@@ -446,7 +446,13 @@ mod tests {
 
             let result = post(&client, None);
 
-            assert!(matches!(result, Err(StreamableHttpError::AuthRequired(_))));
+            let Err(StreamableHttpError::AuthRequired(err)) = result else {
+                panic!("expected AuthRequired, got {result:?}");
+            };
+            assert_eq!(
+                err.www_authenticate_header,
+                "no valid OAuth token for MCP server 'wrapper-no-token'; run `.mcp auth wrapper-no-token` to re-authenticate"
+            );
             assert!(inner.calls.lock().is_empty());
         });
     }

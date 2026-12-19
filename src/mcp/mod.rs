@@ -1844,9 +1844,18 @@ mod tests {
         let _sandbox = crate::testing::EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         let msg = |reason| McpAuthRequired::new("github", reason).to_string();
 
-        assert!(msg(McpAuthReason::NotAuthenticated).contains("no stored credentials"));
-        assert!(msg(McpAuthReason::RefreshFailed).contains("expired and automatic refresh failed"));
-        assert!(msg(McpAuthReason::TokenRejected).contains("rejected the stored OAuth token"));
+        assert_eq!(
+            msg(McpAuthReason::NotAuthenticated),
+            "MCP server 'github' requires OAuth authentication and was not started (no stored credentials). Run `.mcp auth github` (or `coyote --auth-mcp github`) to authenticate and attach it."
+        );
+        assert_eq!(
+            msg(McpAuthReason::RefreshFailed),
+            "MCP server 'github' was not started: stored OAuth token has expired and automatic refresh failed. Run `.mcp auth github` (or `coyote --auth-mcp github`) to re-authenticate and attach it."
+        );
+        assert_eq!(
+            msg(McpAuthReason::TokenRejected),
+            "MCP server 'github' was not started: the server rejected the stored OAuth token. Run `.mcp auth github` (or `coyote --auth-mcp github`) to re-authenticate and attach it."
+        );
     }
 
     #[test]
