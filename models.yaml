@@ -663,13 +663,28 @@
     default_reasoning_effort: medium
 - provider: gemini
   models:
+  - name: gemini-helium
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 1.5
+    output_price: 7.5
+    cache_read_price: 0.075
+    max_output_tokens: 65536
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - minimal
+    - low
+    - medium
+    - high
+    - xhigh
   - name: gemini-4-neon
     type: chat
     max_input_tokens: 1048576
     input_price: 3.0
     output_price: 15.0
     cache_read_price: 0.15
-    cache_write_price: 0.0833
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -685,7 +700,6 @@
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -701,7 +715,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -716,7 +729,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -916,7 +928,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0092
+    cache_read_price: 0.0281
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -1509,7 +1521,7 @@
     input_price: 0.21
     output_price: 0.6
     cache_read_price: 0.025
-    max_output_tokens: 262144
+    max_output_tokens: 256000
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -1523,7 +1535,7 @@
     input_price: 0.105
     output_price: 0.3
     cache_read_price: 0.0125
-    max_output_tokens: 262144
+    max_output_tokens: 256000
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -2314,7 +2326,6 @@
     input_price: 3.0
     output_price: 15.0
     cache_read_price: 0.15
-    cache_write_price: 0.0833
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -2330,7 +2341,6 @@
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -2346,7 +2356,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -2383,13 +2392,16 @@
     max_output_tokens: 384000
     supports_vision: true
     supports_function_calling: true
+    reasoning_levels:
+    - low
+    - high
+    - max
   - name: gemini-4-argon
     type: chat
     max_input_tokens: 1048576
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -2489,6 +2501,10 @@
     max_output_tokens: 384000
     supports_vision: true
     supports_function_calling: true
+    reasoning_levels:
+    - low
+    - high
+    - max
   - name: gemini-3.8-flash
     type: chat
     max_input_tokens: 1048576
@@ -2951,17 +2967,6 @@
     max_output_tokens: 32768
     supports_vision: true
     supports_structured_output: true
-  - name: claude-opus-4-1@20250805
-    type: chat
-    max_input_tokens: 200000
-    input_price: 15.0
-    output_price: 75.0
-    cache_read_price: 1.5
-    cache_write_price: 18.75
-    max_output_tokens: 32000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
   - name: openai/gpt-oss-120b-maas
     type: chat
     max_input_tokens: 131072
@@ -2982,28 +2987,6 @@
     max_output_tokens: 8192
     supports_function_calling: true
     supports_structured_output: true
-  - name: claude-opus-4@20250514
-    type: chat
-    max_input_tokens: 200000
-    input_price: 15.0
-    output_price: 75.0
-    cache_read_price: 1.5
-    cache_write_price: 18.75
-    max_output_tokens: 32000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
-  - name: claude-sonnet-4@20250514
-    type: chat
-    max_input_tokens: 200000
-    input_price: 3.0
-    output_price: 15.0
-    cache_read_price: 0.3
-    cache_write_price: 3.75
-    max_output_tokens: 64000
-    require_max_tokens: true
-    supports_vision: true
-    supports_function_calling: true
   - name: mistral-medium-3
     type: chat
     max_input_tokens: 131072
@@ -3293,12 +3276,6 @@
     max_output_tokens: 131072
     supports_function_calling: true
     supports_structured_output: true
-    reasoning_levels:
-    - low
-    - medium
-    - high
-    - xhigh
-    - max
   - name: us.amazon.ergo-1.0
     type: chat
     max_input_tokens: 1048576
@@ -3309,12 +3286,6 @@
     max_output_tokens: 131072
     supports_function_calling: true
     supports_structured_output: true
-    reasoning_levels:
-    - low
-    - medium
-    - high
-    - xhigh
-    - max
   - name: global.zai.glm-5.4
     type: chat
     max_input_tokens: 1000000
@@ -6999,7 +6970,7 @@
     max_input_tokens: 262144
     input_price: 0.375
     output_price: 2.25
-    cache_read_price: 0.108
+    cache_read_price: 0.105
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -8004,6 +7975,13 @@
     max_output_tokens: 131072
     supports_function_calling: true
     supports_structured_output: true
+  - name: amazon/ergo-1.0:batch
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.5
+    output_price: 1.5
+    cache_read_price: 0.015
+    max_output_tokens: 131072
   - name: amazon/ergo-1.0:tee
     type: chat
     max_input_tokens: 1048576
@@ -8709,7 +8687,7 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.8882
+    input_price: 0.8812
     output_price: 1.5082
     cache_read_price: 0.2
     max_output_tokens: 393216
@@ -8762,9 +8740,9 @@
     type: chat
     max_input_tokens: 1048576
     input_price: 0.034
-    output_price: 0.55
-    cache_read_price: 0.0135
-    max_output_tokens: 393216
+    output_price: 0.6
+    cache_read_price: 0.0165
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash-1214:batch
@@ -8778,10 +8756,10 @@
   - name: deepseek/deepseek-v4.1-flash-1214:tee
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.6
-    output_price: 1.45
-    cache_read_price: 0.01
-    max_output_tokens: 943718
+    input_price: 0.55
+    output_price: 1.4
+    cache_read_price: 0.077
+    max_output_tokens: 393216
     supports_vision: true
     supports_function_calling: true
   - name: deepseek/deepseek-v4.1-flash:batch
@@ -9118,7 +9096,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9129,7 +9106,6 @@
     input_price: 2.0
     output_price: 10.0
     cache_read_price: 0.1
-    cache_write_price: 0.375
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -9140,7 +9116,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9151,7 +9126,6 @@
     input_price: 2.0
     output_price: 10.0
     cache_read_price: 0.1
-    cache_write_price: 0.375
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9162,7 +9136,6 @@
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9173,7 +9146,6 @@
     input_price: 0.75
     output_price: 3.75
     cache_read_price: 0.0375
-    cache_write_price: 0.0833
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9184,7 +9156,6 @@
     input_price: 3.0
     output_price: 15.0
     cache_read_price: 0.15
-    cache_write_price: 0.0833
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -9195,8 +9166,27 @@
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
     max_output_tokens: 943718
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: google/gemini-helium
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 1.5
+    output_price: 7.5
+    cache_read_price: 0.075
+    max_output_tokens: 65536
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: google/gemini-helium:batch
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.75
+    output_price: 3.75
+    cache_read_price: 0.0375
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9262,8 +9252,9 @@
     type: chat
     max_input_tokens: 131072
     input_price: 0.08
-    output_price: 0.16
-    max_output_tokens: 16384
+    output_price: 0.45
+    cache_read_price: 0.04
+    max_output_tokens: 117964
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9278,9 +9269,9 @@
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0329
-    output_price: 0.1206
-    cache_read_price: 0.0092
+    input_price: 0.0563
+    output_price: 0.1688
+    cache_read_price: 0.0281
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9296,10 +9287,10 @@
   - name: google/gemma-4-26b-a4b-it:tee
     type: chat
     max_input_tokens: 262144
-    input_price: 0.04
-    output_price: 0.146
-    cache_read_price: 0.0108
-    max_output_tokens: 65536
+    input_price: 0.032
+    output_price: 0.117
+    cache_read_price: 0.0086
+    max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9322,11 +9313,11 @@
     supports_function_calling: true
   - name: google/gemma-4-31b-it:tee
     type: chat
-    max_input_tokens: 131072
-    input_price: 0.12
-    output_price: 0.37
-    cache_read_price: 0.0708
-    max_output_tokens: 65536
+    max_input_tokens: 262144
+    input_price: 0.096
+    output_price: 0.296
+    cache_read_price: 0.0566
+    max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9552,10 +9543,10 @@
   - name: meta/muse-glimmer-30b
     type: chat
     max_input_tokens: 131072
-    input_price: 0.13
-    output_price: 0.9
-    cache_read_price: 0.02
-    max_output_tokens: 117964
+    input_price: 0.3
+    output_price: 1.2
+    cache_read_price: 0.04
+    max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9655,9 +9646,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9919,10 +9910,10 @@
   - name: moonshotai/kimi-k3.1-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.207
-    output_price: 8.1
-    cache_read_price: 0.155
-    max_output_tokens: 693000
+    input_price: 1.35
+    output_price: 6.75
+    cache_read_price: 0.135
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9943,6 +9934,16 @@
     output_price: 11.4
     cache_read_price: 0.228
     max_output_tokens: 16384
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: moonshotai/kimi-k3:tee
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 1.85
+    output_price: 9.5
+    cache_read_price: 0.14
+    max_output_tokens: 65535
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9974,6 +9975,16 @@
     output_price: 1.2
     cache_read_price: 0.06
     max_output_tokens: 235929
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: nex-agi/nex-ic
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.6
+    output_price: 2.4
+    cache_read_price: 0.012
+    max_output_tokens: 235929
+    supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
   - name: nousresearch/hermes-4-405b
@@ -10027,11 +10038,11 @@
     supports_function_calling: true
   - name: nvidia/nemotron-3.5-lightning
     type: chat
-    max_input_tokens: 1048576
-    input_price: 0.03
-    output_price: 0.15
-    cache_read_price: 0.006
-    max_output_tokens: 943718
+    max_input_tokens: 262144
+    input_price: 0.02
+    output_price: 0.096
+    cache_read_price: 0.01
+    max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
   - name: nvidia/nemotron-3.5-lightning:free
@@ -11171,21 +11182,21 @@
   - name: openrouter/auto
     type: chat
     max_input_tokens: 2000000
-    max_output_tokens: 128000
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
   - name: openrouter/auto-beta
     type: chat
     max_input_tokens: 2000000
-    max_output_tokens: 128000
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
   - name: openrouter/auto-code
     type: chat
     max_input_tokens: 2000000
-    max_output_tokens: 128000
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -11552,9 +11563,9 @@
   - name: qwen/qwen3.6-35b-a3b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.12
-    output_price: 0.9
-    cache_read_price: 0.108
+    input_price: 0.117
+    output_price: 0.878
+    cache_read_price: 0.105
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -11631,10 +11642,10 @@
   - name: qwen/qwen3.8-27b
     type: chat
     max_input_tokens: 1024000
-    input_price: 0.04
-    output_price: 1.35
-    cache_read_price: 0.018
-    max_output_tokens: 65536
+    input_price: 0.06
+    output_price: 1.96
+    cache_read_price: 0.059
+    max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -11712,9 +11723,8 @@
   - name: qwen/qwen4-35b-a3b
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.06
-    output_price: 0.36
-    cache_read_price: 0.003
+    input_price: 0.02
+    output_price: 0.15
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -11722,10 +11732,10 @@
   - name: qwen/qwen4-35b-a3b:tee
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.036
-    output_price: 0.22
-    cache_read_price: 0.0018
-    max_output_tokens: 65536
+    input_price: 0.029
+    output_price: 0.175
+    cache_read_price: 0.0014
+    max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -12028,7 +12038,7 @@
   - name: typesafe/jev-router
     type: chat
     max_input_tokens: 1000000
-    max_output_tokens: 128000
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -12449,18 +12459,18 @@
     type: chat
     max_input_tokens: 1048576
     input_price: 0.034
-    output_price: 0.55
-    cache_read_price: 0.0135
-    max_output_tokens: 393216
+    output_price: 0.6
+    cache_read_price: 0.0165
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
   - name: ~deepseek/deepseek-flash-latest:tee
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.6
-    output_price: 1.45
-    cache_read_price: 0.01
-    max_output_tokens: 943718
+    input_price: 0.55
+    output_price: 1.4
+    cache_read_price: 0.077
+    max_output_tokens: 393216
     supports_vision: true
     supports_function_calling: true
   - name: ~deepseek/deepseek-pro-latest
@@ -12485,7 +12495,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -12496,19 +12505,17 @@
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
-    max_output_tokens: 943718
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: ~google/gemini-hydrogen-latest
+  - name: ~google/gemini-helium-latest
     type: chat
     max_input_tokens: 1048576
     input_price: 1.5
     output_price: 7.5
     cache_read_price: 0.075
-    cache_write_price: 0.0833
-    max_output_tokens: 943718
+    max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -12518,7 +12525,6 @@
     input_price: 3.0
     output_price: 15.0
     cache_read_price: 0.15
-    cache_write_price: 0.0833
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -12529,7 +12535,6 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.375
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
@@ -12544,13 +12549,23 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
+  - name: ~moonshotai/kimi-latest:tee
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 1.85
+    output_price: 9.5
+    cache_read_price: 0.14
+    max_output_tokens: 65535
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
   - name: ~moonshotai/kimi-pro-latest
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.207
-    output_price: 8.1
-    cache_read_price: 0.155
-    max_output_tokens: 693000
+    input_price: 1.35
+    output_price: 6.75
+    cache_read_price: 0.135
+    max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
