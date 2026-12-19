@@ -14,6 +14,8 @@ pub(crate) const MCP_MIXIN_NAME: &str = "coyote-mcp";
 
 const ENV_VAR_PREFIX: &str = "COYOTE_SECRET_";
 const SERVICE_ID_MAX_LEN: usize = 63;
+const MCP_OAUTH_SERVICE_PREFIX: &str = "coyote-mcp-oauth-";
+const MCP_OAUTH_ENV_PREFIX: &str = "COYOTE_MCP_OAUTH_";
 
 pub(crate) fn secret_service_id(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -41,8 +43,25 @@ pub(crate) fn secret_service_id(name: &str) -> String {
     id
 }
 
+/// sbx service id for an MCP server's OAuth token. The prefix keeps it from
+/// ever colliding with a bare built-in sbx service such as `github`.
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1239
+pub(crate) fn mcp_oauth_service_id(server: &str) -> String {
+    secret_service_id(&format!("{MCP_OAUTH_SERVICE_PREFIX}{server}"))
+}
+
 pub(crate) fn sandbox_secret_env_var(name: &str) -> String {
-    let mut out = String::from(ENV_VAR_PREFIX);
+    prefixed_env_var(ENV_VAR_PREFIX, name)
+}
+
+/// In-box env var carrying an MCP server's OAuth sentinel or placeholder.
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1238, TASK-1239
+pub(crate) fn mcp_oauth_env_var(server: &str) -> String {
+    prefixed_env_var(MCP_OAUTH_ENV_PREFIX, server)
+}
+
+fn prefixed_env_var(prefix: &str, name: &str) -> String {
+    let mut out = String::from(prefix);
     for ch in name.chars() {
         let upper = ch.to_ascii_uppercase();
         if upper.is_ascii_uppercase() || upper.is_ascii_digit() {
@@ -721,6 +740,32 @@ mod tests {
             sandbox_secret_env_var("notion-token"),
             "COYOTE_SECRET_NOTION_TOKEN"
         );
+    }
+
+    #[test]
+    fn mcp_oauth_service_id_prefixes_and_normalises_the_server_name() {
+        assert_eq!(mcp_oauth_service_id("github"), "coyote-mcp-oauth-github");
+        assert_eq!(
+            mcp_oauth_service_id("My.Server"),
+            "coyote-mcp-oauth-my-server"
+        );
+    }
+
+    #[test]
+    fn mcp_oauth_service_id_truncates_long_server_names_without_trailing_dash() {
+        let server = format!("{}-{}", "a".repeat(45), "b".repeat(24));
+        assert_eq!(server.len(), 70, "precondition");
+
+        let id = mcp_oauth_service_id(&server);
+
+        assert!(id.len() <= 63, "{id} is {} chars", id.len());
+        assert!(!id.ends_with('-'));
+        assert!(id.starts_with("coyote-mcp-oauth-"));
+    }
+
+    #[test]
+    fn mcp_oauth_env_var_uppercases_and_underscores_the_server_name() {
+        assert_eq!(mcp_oauth_env_var("my-server"), "COYOTE_MCP_OAUTH_MY_SERVER");
     }
 
     #[test]
