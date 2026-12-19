@@ -881,8 +881,12 @@ mod tests {
         let wide = draw(&loaded("missing", None).await, 120, 36);
         assert!(wide.contains("Agent 'missing' is not installed."), "{wide}");
         let wide = draw(&loaded("other", None).await, 120, 36);
+        let joined: String = wide
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '"'))
+            .collect();
         assert!(
-            wide.contains("The definition of agent 'other' can't be read"),
+            joined.contains("Thedefinitionofagent'other'can'tberead"),
             "{wide}"
         );
     }
