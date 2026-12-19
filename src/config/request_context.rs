@@ -37102,51 +37102,64 @@ mod tests {
         }
     }
 
-    /// The dead personal GitHub MCP server is gone from the librarian:
-    /// the graph binds `github` (server list, the OSS node's `tools:`
-    /// entry, and the discovery tool names in its prose) and neither the
-    /// graph nor the README mention the old name. The README's routing
-    /// prose and mermaid describe the fail-closed paths.
+    /// The librarian's OSS branch finds repos with web search and reads
+    /// them with `git_command`: only ddg-search is bound as an MCP server,
+    /// `search_oss` carries the search and git tools and names the clone
+    /// and `git -C` steps, and `auto_confirm` defaults on so the git tool
+    /// never blocks on a confirmation. No GitHub MCP name survives in the
+    /// graph or the README, whose routing prose and mermaid describe the
+    /// fail-closed paths.
     #[test]
-    fn usage_probe_librarian_assets_bind_the_github_mcp_server_and_document_fail_closed_routing() {
+    fn usage_probe_librarian_search_oss_uses_web_search_and_git_command_and_fail_closed_routing() {
         use crate::graph::NodeType;
 
         const GRAPH_YAML: &str = include_str!("../../assets/agents/librarian/graph.yaml");
         const README: &str = include_str!("../../assets/agents/librarian/README.md");
 
         let graph = load_bundled_graph("librarian");
-        assert_eq!(graph.mcp_servers, ["ddg-search", "github"]);
+        assert_eq!(graph.mcp_servers, ["ddg-search"]);
         let NodeType::Llm(search_oss) = &graph.nodes["search_oss"].node_type else {
             panic!("search_oss must be an llm node");
         };
         // Assembled at run time so this file itself never carries the old
-        // server name: the acceptance check is a repo-wide grep for it.
-        let old_name = format!("personal-{}", "github");
+        // server names: the acceptance check is a repo-wide grep for them.
+        let server = "github";
+        let old_name = format!("personal-{server}");
         let tools = search_oss.tools.clone().unwrap_or_default();
-        assert!(tools.iter().any(|t| t == "mcp:github"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.contains(&old_name)), "{tools:?}");
+        for tool in ["git_command", "web_search_coyote"] {
+            assert!(tools.iter().any(|t| t == tool), "{tools:?}");
+        }
+        assert!(!tools.iter().any(|t| t.contains(server)), "{tools:?}");
         let instructions = search_oss.instructions.as_deref().unwrap_or_default();
-        for tool in [
-            "mcp_search_github",
-            "mcp_describe_github",
-            "mcp_invoke_github",
-        ] {
+        for step in ["git clone", "git -C"] {
             assert!(
-                instructions.contains(tool),
-                "search_oss instructions must name the {tool} discovery tool"
+                instructions.contains(step),
+                "search_oss instructions must name the {step:?} step"
             );
         }
+        let auto_confirm = graph
+            .variables
+            .iter()
+            .find(|v| v.name == "auto_confirm")
+            .expect("librarian must declare auto_confirm");
+        assert_eq!(auto_confirm.default.as_deref(), Some("1"));
 
+        let mcp_needles = ["search", "describe", "invoke"]
+            .map(|verb| format!("mcp_{verb}_{server}"))
+            .into_iter()
+            .chain([format!("mcp:{server}"), format!("{server} MCP"), old_name]);
         for (label, text) in [("graph.yaml", GRAPH_YAML), ("README.md", README)] {
-            assert!(
-                !text.contains(&old_name),
-                "librarian {label} still mentions {old_name}"
-            );
+            for needle in mcp_needles.clone() {
+                assert!(
+                    !text.contains(&needle),
+                    "librarian {label} still mentions {needle}"
+                );
+            }
         }
         for needle in [
             "synthesize -.->|\"fallback\"| end_failure",
             "final_format -->|\"empty\"| end_failure",
-            "github MCP",
+            "git_command",
         ] {
             assert!(
                 README.contains(needle),
@@ -43339,7 +43352,7 @@ mod tests {
             "install_mcp_config must preserve user-added MCP servers"
         );
         assert!(
-            result.contains("github"),
+            result.contains("ddg-search"),
             "install_mcp_config must add new bundled servers"
         );
     }
