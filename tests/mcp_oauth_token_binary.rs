@@ -199,6 +199,14 @@ fn refuses_inside_a_sandbox_without_leaking_the_token() {
 fn open_stdin_pipe_does_not_block_the_command() {
     let env = Env::new("stdin");
     env.store_token("demo", "tok-abc", Some("r"), 3600);
+    // A closed-stdin run of the same command sets the baseline, so host load
+    // does not count against the bound.
+    let reference_start = Instant::now();
+    let reference = env.run(&[FLAG, "demo"], &[]);
+    let bound = reference_start.elapsed() + Duration::from_secs(2);
+    assert!(reference.status.success());
+
+    let start = Instant::now();
     let mut child = env
         .command(&[FLAG, "demo"], &[])
         .stdin(Stdio::piped())
@@ -208,12 +216,11 @@ fn open_stdin_pipe_does_not_block_the_command() {
         .expect("spawn coyote");
     // Dropping the write end would send EOF and let a stdin-reading build pass.
     let _stdin = child.stdin.take();
-    let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().unwrap() {
             break status;
         }
-        if start.elapsed() > Duration::from_secs(2) {
+        if start.elapsed() > bound {
             let _ = child.kill();
             let _ = child.wait();
             panic!("command blocked on an open stdin pipe");
