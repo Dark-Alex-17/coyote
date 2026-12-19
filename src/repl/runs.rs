@@ -121,14 +121,10 @@ pub(crate) const VERBS: &[VerbRow] = &[
     VerbRow {
         verb: Verb::InstallDaemon,
         words: "install-daemon",
-        args: "",
-        summary: "Start the runs daemon at login, so queued runs resume after a reboot",
     },
     VerbRow {
         verb: Verb::UninstallDaemon,
         words: "uninstall-daemon",
-        args: "",
-        summary: "Stop starting the runs daemon at login; one with active runs keeps serving",
     },
     VerbRow {
         verb: Verb::Groups,
@@ -1528,6 +1524,8 @@ mod tests {
             "stash",
             "enqueue",
             "clean",
+            "install-daemon",
+            "uninstall-daemon",
             "groups",
             "group add",
             "group remove",
