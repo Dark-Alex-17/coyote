@@ -9,7 +9,8 @@ use super::bundles::{hash_bytes, hash_file};
 use super::conflict_choices::{ConflictChoiceStore, ObsoleteChoice, Remembered};
 use super::install_remote::config_relative_key;
 use crate::prompt::{
-    NeedsHuman, Prompter, can_ask, require_human, select_closed, select_closed_or_cancel,
+    NeedsHuman, PromptCancelled, Prompter, can_ask, require_human, select_closed,
+    select_closed_or_cancel,
 };
 
 use anyhow::{Context, Result, bail};
@@ -237,7 +238,14 @@ impl<'p> ConflictRun<'p> {
             .as_ref()
             .and_then(|memory| memory.obsolete(&key))
             .cloned();
-        if let Some(choice) = self.reusable_answer(remembered, &key, dst)? {
+        let reused = match self.reusable_answer(remembered, &key, dst) {
+            Ok(reused) => reused,
+            Err(err) => match no_answer(&err) {
+                Some(why) => return Ok(self.keep_obsolete_files(why, note)),
+                None => return Err(err),
+            },
+        };
+        if let Some(choice) = reused {
             writeln!(
                 io::stdout(),
                 "{} {key} (remembered choice)",
@@ -259,17 +267,20 @@ impl<'p> ConflictRun<'p> {
             .with_context(|| "failed to read obsolete-file choice")?;
         let (choice, all) = match answer {
             Ok(answer) => keep_or_delete_answer(&answer),
-            Err(why) => {
-                note(&format!("Kept the obsolete files: {}.", why.reason()));
-                self.obsolete_all = Blanket::Imposed(ObsoleteChoice::Keep);
-                return Ok(ObsoleteChoice::Keep);
-            }
+            Err(why) => return Ok(self.keep_obsolete_files(why, note)),
         };
         if all {
             self.obsolete_all = Blanket::Chosen(choice);
         }
         self.record_obsolete(&key, dst, choice)?;
         Ok(choice)
+    }
+
+    /// Keeps this obsolete file and every later one, recording nothing.
+    fn keep_obsolete_files(&mut self, why: NoAnswer, note: &mut dyn FnMut(&str)) -> ObsoleteChoice {
+        note(&format!("Kept the obsolete files: {}.", why.reason()));
+        self.obsolete_all = Blanket::Imposed(ObsoleteChoice::Keep);
+        ObsoleteChoice::Keep
     }
 
     /// Saves the choices file when this run recorded an answer.
@@ -428,6 +439,18 @@ impl NoAnswer {
     }
 }
 
+/// Why the question behind `err` got no answer, when it was closed with
+/// Esc or nobody could be asked. A Ctrl-C is not one of them.
+fn no_answer(err: &anyhow::Error) -> Option<NoAnswer> {
+    if NeedsHuman::caused(err) {
+        Some(NoAnswer::NobodyToAsk)
+    } else if PromptCancelled::caused(err) && !PromptCancelled::interrupted(err) {
+        Some(NoAnswer::Cancelled)
+    } else {
+        None
+    }
+}
+
 /// Every keep/delete answer in the order offered, with the choice it makes
 /// and whether it also settles every later file in the run.
 fn keep_or_delete_menu() -> [(&'static str, ObsoleteChoice, bool); 4] {
@@ -465,8 +488,7 @@ pub(crate) fn select_keep_or_delete(
     match select_closed_or_cancel(prompter, prompt, keep_or_delete_options()) {
         Ok(Some(answer)) => Ok(Ok(answer)),
         Ok(None) => Ok(Err(NoAnswer::Cancelled)),
-        Err(err) if NeedsHuman::caused(&err) => Ok(Err(NoAnswer::NobodyToAsk)),
-        Err(err) => Err(err),
+        Err(err) => no_answer(&err).map(Err).ok_or(err),
     }
 }
 
@@ -1437,5 +1459,91 @@ mod tests {
         );
         assert_eq!(prompter.requests().len(), 1);
         assert!(!dir.store_path().exists());
+    }
+
+    /// Two obsolete files with valid remembered deletes, resolved through a
+    /// run whose remembered-choices question gets `prompter`'s reply.
+    fn obsolete_after_the_reuse_question(
+        label: &str,
+        prompter: &dyn Prompter,
+    ) -> (Result<Vec<ObsoleteChoice>>, Vec<String>, bool) {
+        let dir = MemoryDir::new(label);
+        let first = dir.file("first.md", "first local");
+        let later = dir.file("later.md", "later local");
+        dir.remember_obsolete(&first, ObsoleteChoice::Delete, &sha("first local"));
+        dir.remember_obsolete(&later, ObsoleteChoice::Delete, &sha("later local"));
+        let saved_store = fs::read_to_string(dir.store_path()).unwrap();
+        let mut notes = Vec::new();
+        let mut note = |note: &str| notes.push(note.to_string());
+
+        let mut run = dir.run(BAIL, prompter);
+        let choices = [&first, &later]
+            .into_iter()
+            .map(|path| run.resolve_obsolete(path, "Obsolete file", &mut note))
+            .collect::<Result<Vec<_>>>()
+            .and_then(|choices| run.finish().map(|()| choices));
+
+        let untouched = fs::read_to_string(dir.store_path()).unwrap() == saved_store;
+        (choices, notes, untouched)
+    }
+
+    /// The update is already written when obsolete files are reached, so
+    /// closing the remembered-choices question there keeps the files
+    /// rather than failing the update.
+    #[test]
+    #[serial]
+    fn a_cancelled_remembered_choices_question_keeps_the_obsolete_files() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+
+        let (choices, notes, untouched) =
+            obsolete_after_the_reuse_question("conflict-obsolete-reuse-cancel-", &prompter);
+
+        assert_eq!(
+            choices.unwrap(),
+            [ObsoleteChoice::Keep, ObsoleteChoice::Keep]
+        );
+        assert_eq!(
+            notes,
+            ["Kept the obsolete files: the question was cancelled."]
+        );
+        assert_eq!(prompter.requests().len(), 1);
+        assert!(untouched);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_headless_remembered_choices_question_keeps_the_obsolete_files() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+
+        let (choices, notes, untouched) = obsolete_after_the_reuse_question(
+            "conflict-obsolete-reuse-headless-",
+            &HeadlessPrompter,
+        );
+
+        assert_eq!(
+            choices.unwrap(),
+            [ObsoleteChoice::Keep, ObsoleteChoice::Keep]
+        );
+        assert_eq!(notes, ["Kept the obsolete files: nobody could be asked."]);
+        assert!(untouched);
+    }
+
+    #[test]
+    #[serial]
+    fn an_interrupted_remembered_choices_question_stops_the_obsolete_files() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _script = prompt_script::install(&[]);
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
+
+        let (choices, notes, untouched) =
+            obsolete_after_the_reuse_question("conflict-obsolete-reuse-interrupt-", &prompter);
+
+        let err = choices.unwrap_err();
+        assert!(PromptCancelled::interrupted(&err), "{err:#}");
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(untouched);
     }
 }
