@@ -812,7 +812,12 @@ impl Display for McpMissingSecrets {
         } else {
             ("secrets", "them")
         };
-        let names = english_list(&self.secrets);
+        let quoted: Vec<String> = self
+            .secrets
+            .iter()
+            .map(|name| format!("'{name}'"))
+            .collect();
+        let names = english_list(&quoted);
         let commands = |prefix: &str| {
             let commands: Vec<String> = self
                 .secrets
@@ -832,7 +837,8 @@ impl Display for McpMissingSecrets {
             write!(
                 f,
                 "MCP server '{server}' was not started: the vault has no {secret_noun} named \
-                 {names}. Add {pronoun} with {} (or {}) and restart coyote.",
+                 {names}. Add {pronoun} to the vault with {} (or {}); the server starts the \
+                 next time coyote does.",
                 commands(".vault add"),
                 commands("coyote --add-secret")
             )
@@ -2012,7 +2018,7 @@ mod tests {
         );
         assert!(
             crate::testing::warn_snapshot().iter().any(|w| w.contains(
-                "MCP server 'needs-key' was not started: the vault has no secret named MISSING_STRING_KEY"
+                "MCP server 'needs-key' was not started: the vault has no secret named 'MISSING_STRING_KEY'"
             )),
             "{:?}",
             crate::testing::warn_snapshot()
@@ -2290,9 +2296,9 @@ mod tests {
 
         assert_eq!(
             message.to_string(),
-            "MCP server 'github' was not started: the vault has no secret named GITHUB_TOKEN. \
-             Add it with `.vault add GITHUB_TOKEN` (or `coyote --add-secret GITHUB_TOKEN`) and \
-             restart coyote."
+            "MCP server 'github' was not started: the vault has no secret named 'GITHUB_TOKEN'. \
+             Add it to the vault with `.vault add GITHUB_TOKEN` (or `coyote --add-secret \
+             GITHUB_TOKEN`); the server starts the next time coyote does."
         );
     }
 
@@ -2306,10 +2312,10 @@ mod tests {
 
         assert_eq!(
             message.to_string(),
-            "MCP server 'api' was not started: the vault has no secrets named A, B and C. \
-             Add them with `.vault add A`, `.vault add B` and `.vault add C` (or \
-             `coyote --add-secret A`, `coyote --add-secret B` and `coyote --add-secret C`) \
-             and restart coyote."
+            "MCP server 'api' was not started: the vault has no secrets named 'A', 'B' and 'C'. \
+             Add them to the vault with `.vault add A`, `.vault add B` and `.vault add C` (or \
+             `coyote --add-secret A`, `coyote --add-secret B` and `coyote --add-secret \
+             C`); the server starts the next time coyote does."
         );
     }
 
@@ -2323,7 +2329,7 @@ mod tests {
 
         assert_eq!(
             message.to_string(),
-            "MCP server 'github' was not started: the sandbox has no secret named GITHUB_TOKEN. \
+            "MCP server 'github' was not started: the sandbox has no secret named 'GITHUB_TOKEN'. \
              Add it on the host with `coyote --add-secret GITHUB_TOKEN` and re-create the \
              sandbox."
         );

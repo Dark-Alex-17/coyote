@@ -723,7 +723,7 @@ impl RunsScreen {
         }
     }
 
-    /// `runs 3 ⠋ 1 ⏸` for the footer while any run is running, paused or
+    /// `runs ⠋3 ⏸1` for the footer while any run is running, paused or
     /// queued; None otherwise.
     pub(super) fn footer_field(&self, theme: &Theme) -> Option<String> {
         let parts: Vec<String> = [RunStatus::Running, RunStatus::Paused, RunStatus::Queued]
@@ -735,7 +735,7 @@ impl RunsScreen {
                     .iter()
                     .filter(|run| run.status == status)
                     .count();
-                (count > 0).then(|| format!("{count} {}", view::status_look(status, theme).0))
+                (count > 0).then(|| format!("{}{count}", view::status_look(status, theme).0))
             })
             .collect();
         (!parts.is_empty()).then(|| format!("runs {}", parts.join(" ")))

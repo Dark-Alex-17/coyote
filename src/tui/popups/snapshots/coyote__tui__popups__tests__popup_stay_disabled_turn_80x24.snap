@@ -1,0 +1,7 @@
+---
+source: src/tui/popups/tests.rs
+expression: "rows.join(\"\\n\")"
+---
+────────────────────────────────────────────────────────────────────────────────
+i        show info: Wait for the reply to finish                                
+Esc      close

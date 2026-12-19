@@ -295,16 +295,20 @@ fn binary_command_under(
 
 /// `extra_env` may add to the shared environment but never move the
 /// binary out of the test's own dir: a test that overrode one of these
-/// would run against the developer's real config, cache, sessions or
-/// home.
+/// would run against the developer's real config, cache, sessions,
+/// home or vault.
 fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
     assert!(
         !extra_env.iter().any(|(k, _)| matches!(
             *k,
-            "COYOTE_CONFIG_DIR" | "COYOTE_CACHE_DIR" | "COYOTE_SESSIONS_DIR" | "HOME"
+            "COYOTE_CONFIG_DIR"
+                | "COYOTE_CACHE_DIR"
+                | "COYOTE_SESSIONS_DIR"
+                | "HOME"
+                | "XDG_CONFIG_HOME"
         )),
-        "extra_env must not override COYOTE_CONFIG_DIR, COYOTE_CACHE_DIR, COYOTE_SESSIONS_DIR \
-         or HOME: {extra_env:?}"
+        "extra_env must not override COYOTE_CONFIG_DIR, COYOTE_CACHE_DIR, COYOTE_SESSIONS_DIR, \
+         HOME or XDG_CONFIG_HOME: {extra_env:?}"
     );
 }
 
@@ -315,9 +319,10 @@ fn assert_env_stays_under_dir(extra_env: &[(&str, &str)]) {
 pub const THEME_ENV: (&str, &str) = ("COYOTE_THEME", "dark");
 
 /// The environment every spawn of the binary shares: working dir, config
-/// and cache dirs and `HOME` all under `dir`, the fixture bin first on
-/// `PATH`, the hotkey gate shortened, the theme pinned by [`THEME_ENV`],
-/// and no other inherited `COYOTE_*` or color variables.
+/// and cache dirs, `HOME` and `XDG_CONFIG_HOME` all under `dir`, the
+/// fixture bin first on `PATH`, the hotkey gate shortened, the theme
+/// pinned by [`THEME_ENV`], and no other inherited `COYOTE_*` or color
+/// variables.
 pub fn base_env(cmd: &mut Command, dir: &Path) {
     let fixture_bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bin");
     let path = env::join_paths(
@@ -333,6 +338,10 @@ pub fn base_env(cmd: &mut Command, dir: &Path) {
         .env("COYOTE_CONFIG_DIR", dir)
         .env("COYOTE_CACHE_DIR", dir.join("cache"))
         .env("HOME", dir.join("home"))
+        // The local vault lives under XDG_CONFIG_HOME when it is set, and
+        // Linux CI runners export it, so an inherited value would share one
+        // vault file across every test.
+        .env("XDG_CONFIG_HOME", dir.join("home").join(".config"))
         .env(HOTKEY_IDLE_ENV, TEST_HOTKEY_IDLE_MS)
         .env(THEME_ENV.0, THEME_ENV.1)
         .env("TERM", "xterm-256color")
@@ -847,10 +856,31 @@ pub fn walk(dir: &Path) -> Vec<PathBuf> {
 /// Dirties a temp session the way the save-modal cases do: a dry-run turn
 /// records nothing, so a session setting is what flips the dirty bit.
 pub fn open_and_dirty_a_session(pty: &mut Pty) {
-    pty.send(b".session\r").unwrap();
-    pty.wait_for("temp", PTY_DEADLINE).unwrap();
+    start_temporary_session(pty, ".session");
     pty.send(b".set skills_enabled false\r").unwrap();
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(800));
+}
+
+/// The first row of the Sessions pop-up, short enough to survive the
+/// list column's truncation at 100 columns.
+const TEMP_SESSION_ROW: &str = "+ Start a temporary";
+
+/// Submits the bare `command` (`.session`, or `/session`), which opens the
+/// Sessions pop-up, and picks its first row with Enter once the row is
+/// drawn: the pop-up loads its list in the background.
+pub fn pick_temporary_session(pty: &mut Pty, command: &str) {
+    let at = pty.raw().len();
+    pty.send(format!("{command}\r").as_bytes()).unwrap();
+    wait_for_squeezed_after(pty, TEMP_SESSION_ROW, at, "the Sessions pop-up");
+    key(pty, b"\r");
+}
+
+/// [`pick_temporary_session`], then waits for the transcript to say the
+/// temporary session was entered.
+pub fn start_temporary_session(pty: &mut Pty, command: &str) {
+    let at = pty.raw().len();
+    pick_temporary_session(pty, command);
+    wait_for_squeezed_after(pty, "entered session temp", at, "the temporary session");
 }
 
 /// The dry-run config with its only client pointed at `fake` instead, so a
@@ -1225,7 +1255,11 @@ pub fn open_session_after_a_turn_with(
     wait_for_squeezed(&mut pty, "fixture first reply xk3", "the first reply");
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_millis(500));
     let asked_at = pty.raw().len();
-    pty.send(format!("{command}\r").as_bytes()).unwrap();
+    if matches!(command, ".session" | "/session") {
+        pick_temporary_session(&mut pty, command);
+    } else {
+        pty.send(format!("{command}\r").as_bytes()).unwrap();
+    }
     let asked = pty.read_until(asked_at, PTY_DEADLINE, |raw| {
         squeezed(&stripped(raw)).contains("incorporatesthelastquestionandanswer")
     });

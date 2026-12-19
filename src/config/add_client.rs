@@ -119,6 +119,19 @@ pub(crate) async fn add_client_interactive(
     loaded: &[ClientConfig],
     notice: &mut (dyn FnMut(&str) + Send),
 ) -> Result<AddedClient> {
+    add_client_with_provider(config_path, vault, prompter, loaded, notice, None).await
+}
+
+/// [`add_client_interactive`] with the provider already chosen when
+/// `provider` is given, so only the questions after it are asked.
+pub(crate) async fn add_client_with_provider(
+    config_path: &Path,
+    vault: &Vault,
+    prompter: &dyn Prompter,
+    loaded: &[ClientConfig],
+    notice: &mut (dyn FnMut(&str) + Send),
+    provider: Option<String>,
+) -> Result<AddedClient> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         bail!(SANDBOX_REFUSAL);
     }
@@ -139,14 +152,20 @@ pub(crate) async fn add_client_interactive(
         }
     };
 
-    let providers = list_client_types()
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let Some(provider) =
-        prompt::select_closed_or_cancel(prompter, "API Provider (required):", providers)?
-    else {
-        bail!("No client added; {} was not changed", config_path.display());
+    let provider = match provider {
+        Some(provider) => provider,
+        None => {
+            let providers = list_client_types()
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            let Some(provider) =
+                prompt::select_closed_or_cancel(prompter, "API Provider (required):", providers)?
+            else {
+                bail!("No client added; {} was not changed", config_path.display());
+            };
+            provider
+        }
     };
 
     // The generic provider asks for its own name; this vets it there.
@@ -508,6 +527,50 @@ mod tests {
         );
         let config = Config::load_from_str(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(config.model_id, "openai:gpt-4o");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_given_provider_is_not_asked_for() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
+        let guard = TestConfigDirGuard::new("add-client-given-provider");
+        let store = TempLocalVault::new("add-client-given-provider");
+        let path = write_config(&guard, &rendered_template());
+        let prompter = ScriptedPrompter::new(vec![
+            text("lab box"),
+            text(OFFLINE_API_BASE),
+            text("sk-lab"),
+            text("llama3.3"),
+            PromptAnswer::Confirmed(false),
+        ]);
+
+        let added = add_client_with_provider(
+            &path,
+            &store.vault,
+            &prompter,
+            &[],
+            &mut no_notice,
+            Some("openai-compatible".to_string()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(added.name, "lab-box");
+        assert_eq!(added.default_model_id, None);
+        assert!(
+            prompter
+                .requests()
+                .iter()
+                .all(|req| req.action != PromptAction::Select),
+            "{:?}",
+            questions(&prompter)
+        );
+        assert!(!questions(&prompter).contains(&"API Provider (required):".to_string()));
+        assert_eq!(
+            config_edit::client_names_from_str(&fs::read_to_string(&path).unwrap()).unwrap(),
+            ["openai", "lab-box"]
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

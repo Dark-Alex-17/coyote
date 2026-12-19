@@ -37,4 +37,4 @@ expression: harness.draw()
 "                                                                                                                        "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-"pr-reviewer . claude:claude-sonnet-5-5 . no session . agents 0 . jobs 0 . runs 3 ⠋ 1 ⏸ 2 ◦                              "
+"pr-reviewer . claude:claude-sonnet-5-5 . no session . agents 0 . jobs 0 . runs ⠋3 ⏸1 ◦2                                 "
