@@ -12,13 +12,16 @@ use std::process::{Command, Output, Stdio};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-#[cfg(unix)]
-use common::runs::AutostartSandbox;
-use common::runs::{RunsSandbox, TestRunsDaemon};
+use common::runs::{
+    AutostartSandbox, BINARY, CLIENT_TIMEOUT, RunsSandbox, TestRunsDaemon, daemon_info_pid,
+    output_within, pid_alive,
+};
 
 const TOOLS_DIR_ENV: &str = "COYOTE_RUNS_LOGIN_TOOLS_DIR";
 const PLATFORM_ENV: &str = "COYOTE_RUNS_LOGIN_PLATFORM";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+const CONSOLE_FLASH: &str =
+    "A console window may flash briefly at logon; it closes once the daemon starts";
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -56,7 +59,10 @@ impl Login {
     }
 
     fn command(&self, sandbox: &RunsSandbox, platform: &str) -> Command {
-        let mut command = sandbox.command();
+        self.with_seams(sandbox.command(), platform)
+    }
+
+    fn with_seams(&self, mut command: Command, platform: &str) -> Command {
         command
             .env(TOOLS_DIR_ENV, &self.tools)
             .env(PLATFORM_ENV, platform)
@@ -294,7 +300,12 @@ fn a_windows_install_twice_keeps_the_serving_daemon_and_writes_the_run_value() {
         let output = login.run(&sandbox, "windows", &["--install-daemon"]);
 
         assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
-        let exe = exe_in(&text(&output.stdout));
+        let stdout = text(&output.stdout);
+        let exe = exe_in(&stdout);
+        assert!(
+            stdout.lines().any(|line| line.ends_with(CONSOLE_FLASH)),
+            "{stdout}"
+        );
         assert_eq!(
             login.take_calls(),
             [
@@ -316,6 +327,39 @@ fn a_windows_install_twice_keeps_the_serving_daemon_and_writes_the_run_value() {
         ]
     );
     assert!(daemon.is_running());
+}
+
+#[test]
+fn a_windows_install_with_no_daemon_serving_starts_one() {
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    let login = Login::new(sandbox);
+    login.answer("reg-query", 1, "");
+    assert_eq!(daemon_info_pid(&sandbox.runs_dir()), None);
+
+    let mut child = login
+        .command(sandbox, "windows")
+        .arg("--install-daemon")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = output_within(&mut child, CLIENT_TIMEOUT);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("Started the runs daemon"),
+        "{}",
+        describe(&output)
+    );
+    let pid = daemon_info_pid(&sandbox.runs_dir()).expect("the install started a daemon");
+    assert!(pid_alive(pid), "{}", describe(&output));
+    assert!(
+        login
+            .take_calls()
+            .iter()
+            .any(|call| call.starts_with(&format!("reg add {RUN_KEY} /v CoyoteRuns "))),
+    );
 }
 
 /// `command` without `COYOTE_CACHE_DIR`, so the cache falls back to the
@@ -379,21 +423,11 @@ fn the_linux_unit_quotes_and_escapes_the_exe_and_omits_the_env_without_a_cache_d
     } else {
         "coyote"
     });
-    fs::copy(env!("CARGO_BIN_EXE_coyote"), &exe).unwrap();
+    fs::copy(BINARY, &exe).unwrap();
 
-    // The sandbox's command, but running the copy, with no `coyote` on PATH.
-    let template = without_cache_dir(login.command(&sandbox, "linux"));
-    let mut command = Command::new(&exe);
-    for (key, value) in template.get_envs() {
-        match value {
-            Some(value) => command.env(key, value),
-            None => command.env_remove(key),
-        };
-    }
-    let output = command
+    let output = without_cache_dir(login.with_seams(sandbox.command_running(&exe), "linux"))
         .env("PATH", "")
         .arg("--install-daemon")
-        .stdin(Stdio::null())
         .output()
         .unwrap();
 
@@ -401,13 +435,9 @@ fn the_linux_unit_quotes_and_escapes_the_exe_and_omits_the_env_without_a_cache_d
     let stdout = text(&output.stdout);
     assert!(stdout.contains(&exe.display().to_string()), "{stdout}");
     let content = fs::read_to_string(unit_path(&login.home)).unwrap();
-    let escaped = exe
-        .display()
-        .to_string()
-        .replace('%', "%%")
-        .replace('$', "$$");
+    let exec = systemd_quoted(&exe.display().to_string(), true);
     assert!(
-        content.contains(&format!("ExecStart=\"{escaped}\" --runs-daemon\n")),
+        content.contains(&format!("ExecStart={exec} --runs-daemon\n")),
         "{content}"
     );
     assert!(content.contains("WantedBy=default.target"), "{content}");
@@ -423,11 +453,27 @@ fn the_linux_unit_carries_the_cache_dir_set_at_install() {
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     let content = fs::read_to_string(unit_path(&login.home)).unwrap();
-    let cache = sandbox.cache_dir().display().to_string().replace('%', "%%");
+    let environment = systemd_quoted(
+        &format!("COYOTE_CACHE_DIR={}", sandbox.cache_dir().display()),
+        false,
+    );
     assert!(
-        content.contains(&format!("Environment=\"COYOTE_CACHE_DIR={cache}\"\n")),
+        content.contains(&format!("Environment={environment}\n")),
         "{content}"
     );
+}
+
+/// `value` quoted as a unit file quotes it: `\` and `"` escaped, `%`
+/// doubled, and `$` doubled where the key expands variables (ExecStart).
+fn systemd_quoted(value: &str, dollar: bool) -> String {
+    let mut escaped = value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('%', "%%");
+    if dollar {
+        escaped = escaped.replace('$', "$$");
+    }
+    format!("\"{escaped}\"")
 }
 
 #[cfg(unix)]
@@ -444,7 +490,7 @@ fn the_item_runs_the_first_coyote_on_path_that_is_this_binary() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(other.join("coyote"), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_coyote"), linked.join("coyote")).unwrap();
+    std::os::unix::fs::symlink(BINARY, linked.join("coyote")).unwrap();
     login.answer("id", 0, "501\n");
     login.answer("launchctl-print", 113, "");
 

@@ -14,6 +14,10 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 const APPROVED_KEY: &str =
     r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 const VALUE: &str = "CoyoteRuns";
+/// The binary is a console program, so Windows opens a console for it at
+/// logon until the daemon detaches from it.
+const CONSOLE_FLASH: &str =
+    "A console window may flash briefly at logon; it closes once the daemon starts";
 
 /// The Run value does not start anything until the next logon, so the
 /// caller starts a daemon when none serves.
@@ -31,9 +35,12 @@ pub(super) fn install(
             "add", RUN_KEY, "/v", VALUE, "/t", "REG_SZ", "/d", &data, "/f",
         ],
     )?;
-    let mut lines = vec![format!(
-        "Installed the login item {RUN_KEY}\\{VALUE}, which starts the runs daemon at login: {data}"
-    )];
+    let mut lines = vec![
+        format!(
+            "Installed the login item {RUN_KEY}\\{VALUE}, which starts the runs daemon at login: {data}"
+        ),
+        CONSOLE_FLASH.to_string(),
+    ];
     if disabled {
         lines.push(format!(
             "Task Manager has {VALUE} disabled; enable it under Startup apps for it to start at login"
@@ -136,12 +143,13 @@ mod tests {
             ]
         );
         assert!(installed.start_daemon);
-        assert_eq!(installed.lines.len(), 1, "{:?}", installed.lines);
+        assert_eq!(installed.lines.len(), 2, "{:?}", installed.lines);
         assert!(
             installed.lines[0].contains(r#""C:\Program Files\Coyote\coyote.exe" --runs-daemon"#),
             "{:?}",
             installed.lines
         );
+        assert_eq!(installed.lines[1], CONSOLE_FLASH);
     }
 
     #[test]
@@ -173,9 +181,9 @@ mod tests {
 
         let installed = install(&mut runner, &item, DaemonState::Stopped).unwrap();
 
-        assert_eq!(installed.lines.len(), 2, "{:?}", installed.lines);
+        assert_eq!(installed.lines.len(), 3, "{:?}", installed.lines);
         assert!(
-            installed.lines[1].contains("cannot carry COYOTE_CACHE_DIR"),
+            installed.lines[2].contains("cannot carry COYOTE_CACHE_DIR"),
             "{:?}",
             installed.lines
         );
@@ -197,7 +205,7 @@ mod tests {
         let installed = install(&mut runner, &item(), DaemonState::Idle).unwrap();
 
         assert!(
-            installed.lines[1].contains("Task Manager has CoyoteRuns disabled"),
+            installed.lines[2].contains("Task Manager has CoyoteRuns disabled"),
             "{:?}",
             installed.lines
         );
