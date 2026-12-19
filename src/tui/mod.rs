@@ -23,6 +23,7 @@ mod context;
 mod control;
 mod debug_timing;
 mod events;
+mod fold;
 mod help;
 mod history;
 mod keys;
