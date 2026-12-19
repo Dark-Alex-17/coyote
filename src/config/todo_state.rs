@@ -5,6 +5,25 @@
 
 use super::todo::TodoList;
 
+/// What the context's config says about auto-continue, resolved once.
+pub struct ContinuePolicy {
+    /// Function calling is supported and auto_continue is enabled.
+    pub enabled: bool,
+    pub max: usize,
+    /// The configured continuation prompt, or DEFAULT_CONTINUATION_PROMPT.
+    pub prompt: String,
+}
+
+/// The next automatic continue: the text to send and the counts to report
+/// (the maximum is `policy.max`, already in the caller's scope).
+pub struct Continuation {
+    pub text: String,
+    /// After the increment.
+    pub count: usize,
+    /// Incomplete todos.
+    pub remaining: usize,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TodoState {
     list: TodoList,
@@ -31,6 +50,7 @@ impl TodoState {
         self.paused.as_deref()
     }
 
+    #[cfg(test)]
     pub fn continues(&self) -> usize {
         self.continues
     }
@@ -107,8 +127,30 @@ impl TodoState {
         self.continues = 0;
     }
 
-    pub(crate) fn note_continue(&mut self) {
+    /// A message the user sent: the count starts over and a pause ends.
+    pub fn user_turn(&mut self) {
+        self.continues = 0;
+        self.resume();
+    }
+
+    pub fn would_continue(&self, policy: &ContinuePolicy) -> bool {
+        policy.enabled
+            && self.continues < policy.max
+            && self.list.has_incomplete()
+            && self.paused.is_none()
+    }
+
+    /// Re-checks would_continue; on Some, the count has gone up by one.
+    pub fn next_continuation(&mut self, policy: &ContinuePolicy) -> Option<Continuation> {
+        if !self.would_continue(policy) {
+            return None;
+        }
         self.continues += 1;
+        Some(Continuation {
+            text: format!("{}\n\n{}", policy.prompt, self.list.render_for_model()),
+            count: self.continues,
+            remaining: self.list.incomplete_count(),
+        })
     }
 
     pub(crate) fn list_rev(&self) -> u64 {
@@ -211,6 +253,98 @@ mod tests {
     }
 
     #[test]
+    fn user_turn_zeroes_the_count_and_clears_the_pause() {
+        let mut state = populated();
+        let before = state.list().clone();
+
+        state.user_turn();
+
+        assert_eq!(*state.list(), before);
+        assert_eq!(state.paused(), None);
+        assert_eq!(state.continues(), 0);
+    }
+
+    #[test]
+    fn next_continuation_fires_only_when_the_policy_and_state_allow_it() {
+        fn policy(enabled: bool) -> ContinuePolicy {
+            ContinuePolicy {
+                enabled,
+                max: 3,
+                prompt: "Keep going".to_string(),
+            }
+        }
+        fn active() -> TodoState {
+            let mut state = populated();
+            state.resume();
+            state.set_continues(1);
+            state
+        }
+        type Setup = fn() -> TodoState;
+        let cases: &[(&str, bool, Setup, bool)] = &[
+            ("function calling off", false, active, false),
+            ("auto_continue disabled", false, active, false),
+            (
+                "at max",
+                true,
+                || {
+                    let mut state = active();
+                    state.set_continues(3);
+                    state
+                },
+                false,
+            ),
+            (
+                "no incomplete items",
+                true,
+                || {
+                    let mut state = active();
+                    assert!(state.mark_done(1));
+                    state
+                },
+                false,
+            ),
+            (
+                "paused",
+                true,
+                || {
+                    let mut state = active();
+                    state.pause("why");
+                    state
+                },
+                false,
+            ),
+            ("continues", true, active, true),
+        ];
+        for (name, enabled, setup, fires) in cases {
+            let policy = policy(*enabled);
+            let mut state = setup();
+            let before = state.continues();
+            let would = state.would_continue(&policy);
+
+            let next = state.next_continuation(&policy);
+
+            assert_eq!(would, *fires, "{name}");
+            match next {
+                None => {
+                    assert!(!fires, "{name}");
+                    assert_eq!(state.continues(), before, "{name}");
+                }
+                Some(next) => {
+                    assert!(fires, "{name}");
+                    assert_eq!(next.count, before + 1, "{name}");
+                    assert_eq!(state.continues(), before + 1, "{name}");
+                    assert_eq!(next.remaining, state.list().incomplete_count(), "{name}");
+                    assert_eq!(
+                        next.text,
+                        format!("Keep going\n\n{}", state.list().render_for_model()),
+                        "{name}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn list_rev_moves_only_on_list_changes() {
         type Command = fn(&mut TodoState);
         let cases: &[(&str, Command, bool)] = &[
@@ -242,7 +376,20 @@ mod tests {
             ("pause", |t| t.pause("why"), false),
             ("resume", TodoState::resume, false),
             ("end_turn", TodoState::end_turn, false),
-            ("note_continue", TodoState::note_continue, false),
+            ("user_turn", TodoState::user_turn, false),
+            (
+                "next_continuation",
+                |t| {
+                    t.resume();
+                    let policy = ContinuePolicy {
+                        enabled: true,
+                        max: 5,
+                        prompt: "go".to_string(),
+                    };
+                    assert!(t.next_continuation(&policy).is_some());
+                },
+                false,
+            ),
             ("set_continues", |t| t.set_continues(3), false),
         ];
         for (name, command, moves) in cases {

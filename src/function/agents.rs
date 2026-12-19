@@ -29,7 +29,6 @@ use crate::utils::{
 };
 
 use crate::graph;
-use crate::repl::DEFAULT_CONTINUATION_PROMPT;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use hooks::McpServerHooks;
@@ -1118,33 +1117,13 @@ async fn compress_child_session(child_ctx: &mut RequestContext) -> Result<()> {
 }
 
 fn todo_continuation_prompt(ctx: &mut RequestContext) -> Option<String> {
-    let config = ctx.auto_continue_config();
-    if !ctx.app.config.function_calling_support
-        || !config.enabled
-        || ctx.todo().continues() >= config.max_continues
-        || !ctx.todo().list().has_incomplete()
-        || ctx.todo().paused().is_some()
-    {
-        return None;
-    }
-
-    ctx.increment_auto_continue_count();
+    let policy = ctx.continue_policy();
+    let next = ctx.edit_todos(|t| t.next_continuation(&policy))?;
     debug!(
         "Auto-continuing child agent ({}/{}): {} incomplete todo(s) remain",
-        ctx.todo().continues(),
-        config.max_continues,
-        ctx.todo().list().incomplete_count()
+        next.count, policy.max, next.remaining
     );
-
-    let prompt = config
-        .continuation_prompt
-        .as_deref()
-        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
-    Some(format!(
-        "{prompt}\n\n{}",
-        ctx.todo().list().render_for_model()
-    ))
+    Some(next.text)
 }
 
 fn render_teammate_roster(self_id: &str, registry: &PeerRegistry) -> String {

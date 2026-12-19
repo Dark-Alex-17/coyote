@@ -1,4 +1,5 @@
 use super::{emit_assistant_text, emit_notice};
+use crate::config::todo_state::TodoState;
 use crate::config::{AppConfig, Input, RequestContext, RoleLike, Session, TURN_INTERRUPTED_TEXT};
 use crate::events::{NoticeKind, Origin};
 use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail, pending_tasks};
@@ -7,9 +8,7 @@ use crate::graph::dispatch::{GraphTurn, run_graph_turn};
 use crate::graph::llm::CompletionRunner;
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
-use crate::repl::{
-    DEFAULT_CONTINUATION_PROMPT, EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal,
-};
+use crate::repl::{EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal};
 use crate::supervisor::TaskKind;
 use crate::utils::{
     AbortSignal, TaskCancelGuard, json_output, strip_think_tag, wait_user_interrupt,
@@ -336,37 +335,26 @@ impl TurnDriver<'_> {
                     GuardrailAction::NoAction => {}
                 }
             }
-            let do_continue = should_continue(ctx) && !abort_signal.aborted_ctrlc();
-
-            if do_continue {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo().list().render_for_model();
-                    let remaining = ctx.todo().list().incomplete_count();
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.todo().continues();
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
-                    emit_notice(
-                        ui.as_ref(),
-                        NoticeKind::AutoContinue,
-                        format!(
-                            "\n📋 {}",
-                            dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing ({count}/{max}): {remaining} incomplete todo(s) remain"
-                            ))
-                        ),
-                        Origin::from(&*ctx),
-                    );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
+            let policy = ctx.continue_policy();
+            let next = if abort_signal.aborted_ctrlc() {
+                None
+            } else {
+                ctx.edit_todos(|t| t.next_continuation(&policy))
+            };
+            if let Some(next) = next {
+                emit_notice(
+                    ui.as_ref(),
+                    NoticeKind::AutoContinue,
+                    format!(
+                        "\n📋 {}",
+                        dim_notice_color(app.as_ref()).italic().paint(format!(
+                            "Auto-continuing ({}/{}): {} incomplete todo(s) remain",
+                            next.count, policy.max, next.remaining
+                        ))
+                    ),
+                    Origin::from(&*ctx),
+                );
+                input = Input::from_str(ctx, &next.text, None)?;
                 retried_after_compress = false;
                 continue;
             }
@@ -374,7 +362,7 @@ impl TurnDriver<'_> {
             settle_turn(ctx, app.as_ref()).await;
 
             let agent_can_continue_after_compress =
-                should_continue(ctx) && !abort_signal.aborted_ctrlc();
+                ctx.todo().would_continue(&ctx.continue_policy()) && !abort_signal.aborted_ctrlc();
 
             // Auto-continue keys off the compression CONDITION, not the outcome:
             // a transiently failed compression retries at the next turn end, and
@@ -382,36 +370,24 @@ impl TurnDriver<'_> {
             // banner with incomplete todos.
             let compression = maybe_auto_compress(ctx, app.as_ref()).await;
             if compression.fired && agent_can_continue_after_compress {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo().list().render_for_model();
-                    let remaining = ctx.todo().list().incomplete_count();
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.todo().continues();
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
+                let policy = ctx.continue_policy();
+                if let Some(next) = ctx.edit_todos(|t| t.next_continuation(&policy)) {
                     emit_notice(
                         ui.as_ref(),
                         NoticeKind::AutoContinue,
                         format!(
                             "\n📋 {}",
                             dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing after compression ({count}/{max}): {remaining} incomplete todo(s) remain"
+                                "Auto-continuing after compression ({}/{}): {} incomplete todo(s) remain",
+                                next.count, policy.max, next.remaining
                             ))
                         ),
                         Origin::from(&*ctx),
                     );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
-                retried_after_compress = false;
-                continue;
+                    input = Input::from_str(ctx, &next.text, None)?;
+                    retried_after_compress = false;
+                    continue;
+                }
             }
 
             ui.turn_divider();
@@ -505,7 +481,7 @@ fn has_visible_text(output: &str) -> bool {
 /// chat: the continuation counter resets, the pause banner is emitted and a
 /// temp session gets its autoname.
 async fn settle_turn(ctx: &mut RequestContext, app: &AppConfig) {
-    reset_continuation(ctx);
+    ctx.edit_todos(TodoState::end_turn);
     emit_pause_banner(ctx);
     autoname_with_notice(ctx, app).await;
 }
@@ -658,19 +634,6 @@ pub(crate) fn dim_notice_color(app: &AppConfig) -> nu_ansi_term::Color {
     } else {
         nu_ansi_term::Color::DarkGray
     }
-}
-
-fn should_continue(ctx: &RequestContext) -> bool {
-    let config = ctx.auto_continue_config();
-    ctx.app.config.function_calling_support
-        && config.enabled
-        && ctx.todo().continues() < config.max_continues
-        && ctx.todo().list().has_incomplete()
-        && ctx.todo().paused().is_none()
-}
-
-pub(crate) fn reset_continuation(ctx: &mut RequestContext) {
-    ctx.reset_continuation_count();
 }
 
 pub(crate) fn spawn_turn_interrupt_bridge(abort_signal: &AbortSignal) -> TaskCancelGuard {
@@ -1029,6 +992,115 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn auto_continue_ctx(max: usize) -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.update_app_config(|app| {
+            app.function_calling_support = true;
+            app.auto_continue = true;
+            app.max_auto_continues = max;
+            app.dry_run = true;
+        });
+        ctx.init_todo_list("Ship feature");
+        ctx.add_todo("Write code");
+        ctx.add_todo("Write tests");
+        ctx
+    }
+
+    fn auto_continue_notices(sink: &RecordingSink) -> Vec<String> {
+        sink.drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Notice {
+                    kind: NoticeKind::AutoContinue,
+                    text,
+                    ..
+                } if text.contains("Auto-continuing") => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn incomplete_todos_continue_the_turn_until_the_max() {
+        let mut ctx = auto_continue_ctx(2);
+        let expected = format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        );
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&inputs);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(input.text());
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(
+            *inputs.lock(),
+            vec!["hi".to_string(), expected.clone(), expected]
+        );
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1].contains("Auto-continuing (2/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert_eq!(ctx.todo().continues(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_compression_at_turn_end_buys_exactly_one_more_continue() {
+        let mut ctx = auto_continue_ctx(1);
+        ctx.update_app_config(|app| {
+            app.compression_threshold = 1000;
+            app.compression_keep_last = 1;
+        });
+        let mut session = Session::default();
+        session.set_model(Model::new("openai", "test-compress-model"));
+        ctx.session = Some(session);
+        ctx.test_summary_fetch = Some(Arc::new(|_: &str| "summary".to_string()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        // The history only outgrows the threshold during the final request,
+        // so the loop-top compression cannot fold it before the turn ends.
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                let bulk = Input::from_str(ctx, &"word ".repeat(5000), None).unwrap();
+                let session = ctx.session.as_mut().unwrap();
+                session.add_message(&bulk, "ok").unwrap();
+                session.update_tokens();
+            }
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1]
+                .contains("Auto-continuing after compression (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
     }
 
     #[tokio::test]

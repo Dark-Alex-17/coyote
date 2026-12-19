@@ -37,6 +37,7 @@ use crate::config::add_client::{
 };
 use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::remove_client::remove_client;
+use crate::config::todo_state::TodoState;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
     MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
@@ -54,9 +55,7 @@ use crate::mesh::snapshot::TurnState;
 use crate::prompt::PromptAction;
 use crate::render::{MeshVerbError, render_command_error, render_error};
 use crate::supervisor::Supervisor;
-use crate::turn::driver::{
-    PreflightError, autoname_with_notice, emit_pause_banner, reset_continuation,
-};
+use crate::turn::driver::{PreflightError, autoname_with_notice, emit_pause_banner};
 use crate::turn::{TurnDriver, TurnMode};
 use crate::utils::{
     AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, SHELL, UserInterrupt,
@@ -71,7 +70,6 @@ use crate::{config, graph, mcp, resolve_oauth_client};
 use anyhow::{Context, Error, Result, bail};
 use crossterm::cursor::SetCursorStyle;
 use fancy_regex::Regex;
-use indoc::indoc;
 use log::warn;
 use parking_lot::RwLock;
 use reedline::CursorConfig;
@@ -221,16 +219,6 @@ impl TurnBracket {
         result
     }
 }
-
-pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
-    [SYSTEM REMINDER - TODO CONTINUATION]
-    You have incomplete tasks. Rules:
-    1. BEFORE marking a todo done: verify the work compiles/works. No premature completion.
-    2. If a todo is broad (e.g. \"implement X and implement Y\"): break it into specific subtasks FIRST using todo__add, then work on those.\n\
-    3. Each todo should be atomic and be \"single responsibility\" - completable in one focused action.
-    4. If you are blocked on user input or a user-side action: call todo__pause with the reason (if available); otherwise ask the user directly in your reply and end your turn. NEVER mark unfinished todos done just to stop this reminder.
-    5. Otherwise, continue with the next pending item now. Call tools immediately."
-};
 
 static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
     [
@@ -1874,8 +1862,7 @@ async fn dispatch_repl_line(
                 }
                 match args {
                     Some(prompt) => {
-                        reset_continuation(ctx);
-                        ctx.resume_auto_continue();
+                        ctx.edit_todos(TodoState::user_turn);
                         let input = Input::from_str(ctx, prompt, None)?;
                         ask_with_branch(ctx, abort_signal.clone(), input, true, Some(Branch::Run))
                             .await?;
@@ -2176,8 +2163,7 @@ async fn dispatch_repl_line(
             } else if let Some(route) = route_image_line(ctx, line) {
                 handle_image_route(ctx, abort_signal.clone(), route).await?;
             } else {
-                reset_continuation(ctx);
-                ctx.resume_auto_continue();
+                ctx.edit_todos(TodoState::user_turn);
                 let input = Input::from_str(ctx, line, None)?;
                 ask(ctx, abort_signal.clone(), input, true).await?;
             }
@@ -3422,8 +3408,7 @@ async fn handle_image_route(
                 println!("{notice}");
             }
             ctx.pending_images.clear();
-            reset_continuation(ctx);
-            ctx.resume_auto_continue();
+            ctx.edit_todos(TodoState::user_turn);
             ask(ctx, abort_signal, input, true).await?;
         }
     }
@@ -3656,6 +3641,7 @@ fn sweep_pasted_images_older_than(dir: &Path, max_age: Duration) {
 mod tests {
     use super::*;
     use crate::client::{ClientConfig, MessageContent, Model, ModelData, ToolCall};
+    use crate::config::prompts::DEFAULT_CONTINUATION_PROMPT;
     use crate::config::{
         AppState, Role, RoleLike, Session, TEMP_ROLE_NAME, TURN_INTERRUPTED_TEXT, WorkingMode,
     };
@@ -3683,6 +3669,7 @@ mod tests {
     };
     use crate::utils::get_env_name;
     use anyhow::anyhow;
+    use indoc::indoc;
     use serde_json::json;
     use serial_test::serial;
     use std::collections::HashSet;
@@ -5295,6 +5282,43 @@ local_hello() {\n\
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.auto_continue_paused(), None);
             assert_eq!(session.last_run().unwrap().prompt, "hello");
+        });
+    }
+
+    /// Leaves an auto-continue that only a user turn can restart: paused,
+    /// with the count at the max. Returns the continuation text the turn
+    /// sends once both are cleared.
+    fn exhaust_and_pause_auto_continue(ctx: &mut RequestContext) -> String {
+        with_app_config(ctx, |config| {
+            config.function_calling_support = true;
+            config.auto_continue = true;
+            config.max_auto_continues = 1;
+        });
+        ctx.init_todo_list("Ship feature");
+        ctx.add_todo("Write code");
+        ctx.edit_todos(|t| t.set_continues(1));
+        ctx.pause_auto_continue("Which database?");
+        format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn a_plain_line_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+
+            repl_command(&mut ctx, "hello").await.unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            let sent = &ctx.last_message.as_ref().unwrap().input;
+            assert_eq!(sent.text(), continuation);
         });
     }
 
@@ -14999,6 +15023,27 @@ local_hello() {\n\
             assert_eq!(input.text(), format!("{line} {IMAGE_SLOT}"));
             assert_eq!(input.medias().len(), 1);
             assert!(input.medias()[0].starts_with("data:image/png"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn a_line_with_an_image_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let dir = ImageDir::new();
+        let shot = dir.png("shot.png");
+        let line = format!("what is in {shot}");
+        run_async(async {
+            let mut ctx = image_ctx(true);
+            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+
+            repl_line(&mut ctx, &line, CommandPrefix::Dot)
+                .await
+                .unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            assert_eq!(sent_input(&ctx).text(), continuation);
         });
     }
 
