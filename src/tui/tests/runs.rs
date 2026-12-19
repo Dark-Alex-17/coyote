@@ -1120,12 +1120,14 @@ fn the_footer_shows_the_runs_field_only_while_a_run_is_active() {
     let active = footer(vec![
         record(1, "default", Running),
         record(2, "default", Running),
-        record(3, "default", Paused),
-        record(4, "default", Queued),
-        record(5, "default", Success),
+        record(3, "default", Running),
+        record(4, "default", Paused),
+        record(5, "default", Queued),
+        record(6, "default", Queued),
+        record(7, "default", Success),
     ]);
-    assert!(active.contains("runs 2 ⠋ 1 ⏸ 1 ◦"), "{active}");
-    assert!(footer(vec![record(1, "default", Paused)]).contains("runs 1 ⏸"));
+    assert!(active.contains("runs ⠋3 ⏸1 ◦2"), "{active}");
+    assert!(footer(vec![record(1, "default", Paused)]).contains("runs ⏸1"));
     for idle in [
         Vec::new(),
         vec![record(1, "default", Success), record(2, "default", Failed)],
