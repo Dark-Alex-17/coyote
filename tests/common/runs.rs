@@ -14,6 +14,13 @@ use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System};
 
+// Pulled in by path because the runs suites declare `mod common;` but not
+// `mod support;`.
+#[path = "../support/bin.rs"]
+mod bin;
+
+use bin::{Dirs, coyote_command};
+
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer than the client's own minute-long wait for the autostart lock, so
@@ -63,19 +70,14 @@ impl RunsSandbox {
     /// The built binary with every inherited `COYOTE_*` variable dropped
     /// and the config, cache and home dirs pointed into this sandbox.
     pub fn command(&self) -> Command {
-        let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("COYOTE_") {
-                command.env_remove(key);
-            }
-        }
+        let mut command = coyote_command(&Dirs {
+            config: self.config_dir(),
+            cache: self.cache_dir.clone(),
+            home: self.root.join("home"),
+            temp: env::temp_dir(),
+        });
         command
             .current_dir(&self.root)
-            .env("COYOTE_CONFIG_DIR", self.config_dir())
-            .env("COYOTE_CACHE_DIR", &self.cache_dir)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX");
         command

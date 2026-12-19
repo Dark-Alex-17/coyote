@@ -2,11 +2,15 @@
 //! it stands for, a bare or unknown verb is a usage error, and the verbs and
 //! configured server names complete through `COMPLETE=bash`.
 
+mod support;
+
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, process};
+
+use support::bin::{Dirs, coyote_command};
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,19 +86,15 @@ impl McpSandbox {
 
     fn command(&self) -> Command {
         let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("COYOTE_") {
-                command.env_remove(key);
-            }
-        }
+        let mut command = coyote_command(&Dirs {
+            config: self.config_dir(),
+            cache: home.join("cache"),
+            home: home.clone(),
+            temp: env::temp_dir(),
+        });
         command
             .current_dir(&home)
-            .env("COYOTE_CONFIG_DIR", self.config_dir())
-            .env("COYOTE_CACHE_DIR", home.join("cache"))
             .env("XDG_CONFIG_HOME", self.xdg_dir())
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX")
             .stdin(Stdio::null());

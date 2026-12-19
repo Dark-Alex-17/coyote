@@ -2,17 +2,17 @@
 //! it stands for, a bare or unknown verb is a usage error, and the verbs and
 //! stored secret names complete through `COMPLETE=bash`.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::{env, process};
 
-static NEXT: AtomicUsize = AtomicUsize::new(0);
+use support::bin::{Dirs, coyote_command, isolate};
 
-/// The built binary. Every run starts it through `VaultSandbox::command_for`,
-/// which pins the config and cache dirs.
-const BUILT_BINARY: &str = env!("CARGO_BIN_EXE_coyote");
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 const SEEDED_SECRET: &str = "SEEDED_TOKEN_V7Q";
 
@@ -77,29 +77,36 @@ impl VaultSandbox {
         self.root.join("xdg")
     }
 
+    fn dirs(&self) -> Dirs {
+        let home = self.root.join("home");
+        Dirs {
+            config: self.config_dir(),
+            cache: home.join("cache"),
+            home,
+            temp: env::temp_dir(),
+        }
+    }
+
     fn command(&self) -> Command {
-        self.command_for(Path::new(BUILT_BINARY))
+        let mut command = coyote_command(&self.dirs());
+        self.sandboxed(&mut command);
+        command
     }
 
     fn command_for(&self, program: &Path) -> Command {
-        let home = self.root.join("home");
         let mut command = Command::new(program);
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("COYOTE_") {
-                command.env_remove(key);
-            }
-        }
+        isolate(&mut command, &self.dirs());
+        self.sandboxed(&mut command);
         command
-            .current_dir(&home)
-            .env("COYOTE_CONFIG_DIR", self.config_dir())
-            .env("COYOTE_CACHE_DIR", home.join("cache"))
+    }
+
+    fn sandboxed(&self, command: &mut Command) {
+        command
+            .current_dir(self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.xdg_dir())
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX")
             .stdin(Stdio::null());
-        command
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -713,7 +720,8 @@ struct RenamedBinary {
 }
 
 impl RenamedBinary {
-    fn new() -> Self {
+    fn new(sandbox: &VaultSandbox) -> Self {
+        let built = PathBuf::from(coyote_command(&sandbox.dirs()).get_program());
         let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
             "renamed-coyote-{}-{}{}",
             process::id(),
@@ -721,8 +729,8 @@ impl RenamedBinary {
             env::consts::EXE_SUFFIX
         ));
         let _ = fs::remove_file(&path);
-        if fs::hard_link(BUILT_BINARY, &path).is_err() {
-            fs::copy(BUILT_BINARY, &path).unwrap();
+        if fs::hard_link(&built, &path).is_err() {
+            fs::copy(&built, &path).unwrap();
         }
         Self { path }
     }
@@ -740,7 +748,7 @@ impl Drop for RenamedBinary {
 #[test]
 fn desugared_help_and_errors_name_the_binary_as_it_was_invoked() {
     let sandbox = VaultSandbox::new();
-    let renamed = RenamedBinary::new();
+    let renamed = RenamedBinary::new(&sandbox);
     let run = |args: &[&str]| {
         sandbox
             .command_for(&renamed.path)

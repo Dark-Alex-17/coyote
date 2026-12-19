@@ -5,11 +5,15 @@
 //! a run with nowhere to ask refuses a clash or a missing vault secret
 //! naming the REPL spellings and writing nothing.
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
+
+use support::bin::{Dirs, coyote_command};
 
 struct TempDirGuard(PathBuf);
 
@@ -68,24 +72,7 @@ fn run_macro(dir: &Path, name: &str, steps: &[&str]) -> Output {
         format!("isolated: false\nsteps:\n{body}"),
     )
     .unwrap();
-    let home = dir.join("home");
-    Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(["--macro", name])
-        .current_dir(dir)
-        .env("COYOTE_CONFIG_DIR", dir)
-        .env("COYOTE_CACHE_DIR", dir.join("cache"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("NO_COLOR", "1")
-        .env_remove("COYOTE_LOG_PATH")
-        .env_remove("COYOTE_COMMAND_PREFIX")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    command(dir).args(["--macro", name]).output().unwrap()
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -94,24 +81,23 @@ fn text(bytes: &[u8]) -> String {
 
 /// Runs `coyote <args>` (the command-line `--mcp-add` path) with stdin closed.
 fn run_cli(dir: &Path, args: &[&str]) -> Output {
-    let home = dir.join("home");
-    Command::new(env!("CARGO_BIN_EXE_coyote"))
-        .args(args)
+    command(dir).args(args).output().unwrap()
+}
+
+/// The binary run from `dir`, which is also its config dir, with stdin closed.
+fn command(dir: &Path) -> Command {
+    let mut command = coyote_command(&Dirs {
+        config: dir.to_path_buf(),
+        cache: dir.join("cache"),
+        home: dir.join("home"),
+        temp: env::temp_dir(),
+    });
+    command
         .current_dir(dir)
-        .env("COYOTE_CONFIG_DIR", dir)
-        .env("COYOTE_CACHE_DIR", dir.join("cache"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
         .env("NO_COLOR", "1")
-        .env_remove("COYOTE_LOG_PATH")
-        .env_remove("COYOTE_COMMAND_PREFIX")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
         .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+        .stdin(Stdio::null());
+    command
 }
 
 fn servers(path: &Path) -> serde_json::Map<String, serde_json::Value> {
