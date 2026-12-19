@@ -498,6 +498,12 @@ fn mcp_token_key(server_name: &str) -> String {
     format!("mcp_{server_name}")
 }
 
+/// The name becomes part of a token file path, so it must not escape the
+/// token directory.
+pub(crate) fn is_safe_mcp_server_name(name: &str) -> bool {
+    !name.contains(['/', '\\']) && !name.contains("..")
+}
+
 fn mcp_registration_file(server_name: &str) -> PathBuf {
     paths::oauth_tokens_dir().join(format!("mcp_{server_name}_registration.json"))
 }
@@ -1030,6 +1036,16 @@ mod tests {
                 assert!(is_mcp_oauth_file(name), "{name}");
             }
         });
+    }
+
+    #[test]
+    fn mcp_server_names_that_could_escape_the_token_dir_are_unsafe() {
+        for name in ["notion", "kong-prod", "a.b", "srv_1"] {
+            assert!(is_safe_mcp_server_name(name), "{name}");
+        }
+        for name in ["a..b", "..", "x/y", "/abs", "x\\y"] {
+            assert!(!is_safe_mcp_server_name(name), "{name}");
+        }
     }
 
     #[test]

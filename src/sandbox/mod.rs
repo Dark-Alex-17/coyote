@@ -556,6 +556,10 @@ fn mcp_oauth_servers(servers: &serde_json::Map<String, Value>) -> BTreeSet<Strin
         .iter()
         .filter(
             |(name, raw)| match serde_json::from_value::<McpServer>((*raw).clone()) {
+                Ok(_) if !oauth::is_safe_mcp_server_name(name) => {
+                    debug!("Not provisioning an OAuth token for MCP server '{name}': unsafe name");
+                    false
+                }
                 Ok(server) => server.is_remote() && oauth::has_stored_mcp_token(name),
                 Err(e) => {
                     debug!("Not provisioning an OAuth token for MCP server '{name}': {e}");
@@ -603,6 +607,23 @@ fn keeps_existing_registration(
     matches!(source, CredentialSource::VaultSecret(_)) && registered.services.contains(service_id)
 }
 
+/// sbx `set-custom --host` rejects `host:port`, so a demoted OAuth credential
+/// is registered for the bare host and the server's port is dropped.
+fn demoted_oauth_port_warning(credential: &mcp_credentials::CredentialSpec) -> Option<String> {
+    let CredentialSource::McpOAuth { server } = &credential.source else {
+        return None;
+    };
+    if credential.proxy_managed || credential.custom_allow_entries == credential.custom_hosts {
+        return None;
+    }
+    Some(format!(
+        "Warning: the OAuth token for MCP server '{server}' ({}) will be sent to {} on any \
+         port, because sbx custom-secret targets cannot carry a port.",
+        credential.custom_allow_entries.join(", "),
+        credential.custom_hosts.join(", ")
+    ))
+}
+
 /// Registers one sbx secret per planned MCP credential. Proxy-managed
 /// credentials go through `sbx secret set` and are declared in the mixin.
 /// The rest (slot-conflicted or non-header secrets) go through
@@ -623,6 +644,9 @@ fn provision_mcp_secrets(
                     strict: true,
                 },
                 CredentialSource::McpOAuth { server } => {
+                    if let Some(warning) = demoted_oauth_port_warning(credential) {
+                        eprintln!("{warning}");
+                    }
                     CustomSecretValue::Command(mcp_oauth_token_command(server)?)
                 }
             };
@@ -865,7 +889,9 @@ fn plan_custom_secret_action(
 /// vars that were newly (re-)registered. An already-covered registration is
 /// kept for vault values and token commands alike, because re-registering
 /// would change the placeholder that running sandboxes hold. Re-registration
-/// happens only on target drift.
+/// happens only on target drift. A token command registered from a moved
+/// executable therefore stays stale until the user runs
+/// `sbx secret rm --placeholder <placeholder> -f` and relaunches.
 fn provision_custom_secrets(
     vault: &Vault,
     registered: &SbxSecrets,
@@ -2301,6 +2327,25 @@ my-box   api.stripe.com   API_KEY   sbx-cs-abc12   sk-***
 
     #[test]
     #[serial]
+    fn mcp_oauth_servers_skip_a_name_that_could_escape_the_token_dir() {
+        let _cache = CacheDirGuard::new("oauth-unsafe-names");
+        for server in ["notion", "a..b"] {
+            write_mcp_oauth_token(server);
+        }
+        let config = serde_json::json!({
+            "notion": { "type": "http", "url": "https://mcp.notion.com/mcp" },
+            "a..b": { "type": "http", "url": "https://a.example/mcp" },
+            "x/y": { "type": "http", "url": "https://x.example/mcp" }
+        });
+
+        let servers = mcp_oauth_servers(config.as_object().unwrap());
+
+        assert!(oauth::has_stored_mcp_token("a..b"));
+        assert_eq!(servers, BTreeSet::from(["notion".to_string()]));
+    }
+
+    #[test]
+    #[serial]
     fn plan_mcp_mixin_provisions_a_signed_in_remote_server_without_a_vault_secret_name() {
         let _config = TestConfigDirGuard::new("mcp-plan-oauth");
         write_mcp_oauth_token("notion");
@@ -2398,6 +2443,44 @@ SCOPE      TYPE      NAME                      SECRET
             );
         }
         assert!(!store.has_secrets_file(), "the vault is never touched");
+    }
+
+    fn demoted_oauth_credentials(url: &str) -> Vec<mcp_credentials::CredentialSpec> {
+        let config = serde_json::json!({
+            "h-prod": { "type": "http", "url": url },
+            "h-staging": { "type": "http", "url": url }
+        });
+        let oauth_servers = BTreeSet::from(["h-prod".to_string(), "h-staging".to_string()]);
+        let credentials =
+            mcp_credentials::collect_credentials(config.as_object().unwrap(), &oauth_servers)
+                .unwrap();
+        assert!(credentials.iter().all(|c| !c.proxy_managed));
+        credentials
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_a_non_default_port_warns_that_the_port_is_dropped() {
+        let credentials = demoted_oauth_credentials("https://h.example:8443/mcp");
+
+        let warning = demoted_oauth_port_warning(&credentials[0]).unwrap();
+
+        assert!(warning.contains("'h-prod'"), "{warning}");
+        assert!(warning.contains("h.example:8443"), "{warning}");
+        assert!(
+            warning.contains("sent to h.example on any port"),
+            "{warning}"
+        );
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_the_default_port_does_not_warn() {
+        let credentials = demoted_oauth_credentials("https://h.example/mcp");
+
+        assert!(
+            credentials
+                .iter()
+                .all(|c| demoted_oauth_port_warning(c).is_none())
+        );
     }
 
     #[test]

@@ -43,7 +43,7 @@ use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
 use crate::graph::llm::CompletionFuture;
 use crate::mcp::oauth::{
-    MCP_OAUTH_MIN_VALIDITY, McpTokenStatus, SBX_MCP_OAUTH_REFRESH,
+    MCP_OAUTH_MIN_VALIDITY, McpTokenStatus, SBX_MCP_OAUTH_REFRESH, is_safe_mcp_server_name,
     load_or_refresh_mcp_token_valid_for,
 };
 use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
@@ -1017,8 +1017,7 @@ async fn resolve_mcp_oauth_token(server: &str) -> Result<String> {
         );
     }
 
-    // The name becomes part of a token file path.
-    if server.contains(['/', '\\']) || server.contains("..") {
+    if !is_safe_mcp_server_name(server) {
         bail!("Invalid MCP server name '{server}': it must not contain '/', '\\' or '..'");
     }
 
