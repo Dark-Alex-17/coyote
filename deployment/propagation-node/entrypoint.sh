@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-# RNS writes identities with a plain open(path, "wb") (RNS/Identity.py:665); mode 600 comes from here.
+# RNS writes identities with a plain open(path, "wb") (RNS/Identity.py:1026); mode 600 comes from here.
 umask 077
 
 case "${1:-}" in
@@ -25,7 +25,7 @@ if [ ! -f /data/lxmd/allowed ]; then
     : > /data/lxmd/allowed
 fi
 
-# --config bypasses lxmd's default search (/etc/lxmd, ~/.config/lxmd, ~/.lxmd; lxmd.py:307-313)
+# --config bypasses lxmd's default search (/etc/lxmd, ~/.config/lxmd, ~/.lxmd; lxmd.py:333-339)
 # so every piece of state lands on the volume. The node identity is minted at
-# /data/lxmd/identity on first start (lxmd.py:366-371) and reused after.
+# /data/lxmd/identity on first start (lxmd.py:392-397) and reused after.
 exec lxmd --config /data/lxmd --rnsconfig /data/reticulum "$@"

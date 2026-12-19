@@ -187,28 +187,16 @@ mod tests {
     }
 
     fn peer_envelope(from: &str, to: &str, id: &str) -> Envelope {
-        use crate::mesh::message::{PeerKind, PeerVia};
         Envelope {
             from: from.to_string(),
             to: to.to_string(),
-            payload: EnvelopePayload::Peer(Box::new(PeerMessage {
-                source_identity: "cd".repeat(16),
-                source_destination: from.to_string(),
-                destination: to.to_string(),
-                title: None,
-                content: "hi".into(),
-                fields: None,
-                timestamp: 1_700_000_000.0,
-                message_id: id.to_string(),
-                in_reply_to: None,
-                kind: PeerKind::Message,
-                via: PeerVia::Direct,
-                thread: None,
-                disposition: None,
-                retry_after: None,
-                parts: Vec::new(),
-                dropped_parts: 0,
-            })),
+            payload: EnvelopePayload::Peer(Box::new(
+                PeerMessage::fixture()
+                    .with_source_destination(from)
+                    .with_destination(to)
+                    .with_content("hi")
+                    .with_message_id(id),
+            )),
             timestamp: Utc::now(),
         }
     }

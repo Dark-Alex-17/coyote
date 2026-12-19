@@ -51,7 +51,6 @@ impl MeshHookSink for MeshHookBridge {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::hooks::{HookDef, HooksMap, test_sink};
     use crate::mesh::MeshSlot;
     use crate::mesh::test_support::snapshot_fixture;
@@ -69,20 +68,11 @@ mod tests {
     }
 
     fn app_with_hooks(hooks: HooksMap) -> Arc<AppState> {
-        Arc::new(AppState {
-            config: Arc::new(AppConfig {
-                hooks,
-                ..AppConfig::default()
-            }),
-            ..AppState::test_default()
-        })
+        AppState::test_with(|config| config.hooks = hooks)
     }
 
     fn started_extras() -> Vec<(&'static str, String)> {
-        vec![
-            ("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string()),
-            ("COYOTE_MESH_INTERFACES", "lan".to_string()),
-        ]
+        vec![("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string())]
     }
 
     #[test]
@@ -107,7 +97,6 @@ mod tests {
         assert_eq!(envs["COYOTE_EVENT"], "mesh.started");
         assert_eq!(envs["COYOTE_HOOK_NAME"], "t_mesh_hooks_started");
         assert_eq!(envs["COYOTE_MESH_INSTANCE_ID"], "inst-1");
-        assert_eq!(envs["COYOTE_MESH_INTERFACES"], "lan");
         assert_eq!(envs["COYOTE_CONFIG_DIR"], guard.path.display().to_string());
         assert!(!envs.contains_key("COYOTE_AGENT_NAME"));
         assert!(!envs.contains_key("COYOTE_SESSION_ID"));

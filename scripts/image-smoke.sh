@@ -162,7 +162,7 @@ exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$t")"
 ok "docker stop took ${elapsed}s and exited 143"
 
 # 8. INT reaches the main command (tini -g, foreground child with default dispositions)
-#    and not rnsd, which exits on SIGINT (RNS Reticulum.py:375): a command that handles
+#    and not rnsd, which exits on SIGINT (RNS Reticulum.py:418): a command that handles
 #    INT keeps running with its daemon, one that does not dies of it as under plain docker.
 #    `docker logs` is captured before grep: under pipefail a `grep -q` that exits on its
 #    first match would leave `docker logs` dead of SIGPIPE and the pipeline failed.
@@ -294,12 +294,12 @@ done
 ok "propagation node answers on $pn:4242"
 
 docker run -d --name "$c" --label "$label" --network "$net" -e COYOTE_MESH_RELAY="$pn:4242" "$image" sh -c 'sleep infinity' >/dev/null
-# The first alternative is the post-connect line: RNS 1.5.2 TCPInterface.py:233 logs
-# `Establishing TCP connection for ...` before connecting and :247 logs
+# The first alternative is the post-connect line: RNS 1.6.2 TCPInterface.py:248 logs
+# `Establishing TCP connection for ...` before connecting and :269 logs
 # `TCP connection for ... established` after, hence the `] established` suffix anchor;
 # a bare `TCP connection for TCPInterface[Team Relay` would match the pre-connect line
-# and could never fail. The second alternative is the retry path, the gate at :290 and
-# its log at :291, when the first attempt failed and a retry connected. `[^]]` is a
+# and could never fail. The second alternative is the retry path, the gate at :310 and
+# its log at :311, when the first attempt failed and a retry connected. `[^]]` is a
 # POSIX bracket expression matching anything but `]`.
 relay_re='TCP connection for TCPInterface\[Team Relay/[^]]*\] established|Reconnected socket for TCPInterface\[Team Relay/'
 connected=0

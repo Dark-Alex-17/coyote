@@ -28,7 +28,9 @@ pub(crate) const YOU: &str = "you";
 
 /// What follows a session's `<user> / <session>` name wherever a line names it: its short
 /// hash in parentheses, unless the name already ends on it, as a session with no name of
-/// its own does. The one rule every such line follows, so no line spells the hash twice.
+/// its own does. Lines that follow it never spell the hash twice. The trust module's
+/// key-change and presence-collision lines keep their own rule instead (`dest8_after`),
+/// which drops the hash only when the session part alone is the short hash.
 pub(crate) fn hash_after(who: &str, destination: &str) -> String {
     let dest8 = short(destination);
     let ends_on_hash = who

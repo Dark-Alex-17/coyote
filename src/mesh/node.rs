@@ -1,6 +1,5 @@
 use crate::config::mesh_config::{
     DEFAULT_LOCAL_RNSD_INSTANCE, DEFAULT_LOCAL_RNSD_PORT, EnvoyMemoryConfig, MeshConfig,
-    MeshInterface,
 };
 use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::mesh_envoy::{ENVOY_QUEUE_MAX, LEFT_BEFORE_ENVOY_RAN};
@@ -15,9 +14,12 @@ use crate::mesh::card::{CardSource, DISPLAY_NAME_MAX_CHARS, StatusHandler, build
 #[cfg(all(test, unix))]
 use crate::mesh::card_cadence::PendingGrants;
 use crate::mesh::card_cadence::{
-    CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger, drive_card_cadence,
+    BoundRefusals, CadenceTrustObserver, CardCadence, CardStopsOnSiblingTrust, CardTrigger,
+    drive_card_cadence,
 };
+use crate::mesh::card_memory::CardMemory;
 use crate::mesh::card_refusals::card_refusals_path;
+use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::envoy_sessions::{
     EnvoyMemoryError, EnvoyMemorySink, EnvoyRole, EnvoySessions, EnvoyTurn, Forgotten,
@@ -26,32 +28,32 @@ use crate::mesh::envoy_sessions::{
 use crate::mesh::events::{
     BriefUpdateSource, MeshEvent, MeshHookSink, MeshHooks, NodeFacts, Routed, TrustHookObserver,
 };
-use crate::mesh::fetch::{FetchHandler, FetchServing, ListHandler, PeerMemory, ShareSource};
+use crate::mesh::file_share::{FetchHandler, FetchServing, ListHandler, PeerMemory, ShareSource};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::identity::IdentityLock;
-use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+#[cfg(test)]
+use crate::mesh::idle::Origin;
+use crate::mesh::idle::{IdleNotify, IdleSink};
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::instances::{self, InstanceRow, InstanceSession};
 use crate::mesh::knock::{
-    ChannelKnockSink, KNOCK_LINK_TIMEOUT, KNOCK_QUEUE_CAPACITY, KNOCK_REQUEST_TIMEOUT, KnockError,
-    KnockFallback, KnockGate, KnockIntro, KnockOutcome, KnockRouting, KnockSurface, KnockVia,
-    drain_knocks, knock_message,
+    ChannelKnockSink, DroppedKnocks, KNOCK_LINK_TIMEOUT, KNOCK_QUEUE_CAPACITY,
+    KNOCK_REQUEST_TIMEOUT, KnockError, KnockFallback, KnockGate, KnockIntro, KnockOutcome,
+    KnockRouting, KnockSurface, KnockVia, drain_knocks, knock_message,
 };
-use crate::mesh::knocks::KnockCache;
+use crate::mesh::knocks::{KnockCache, KnockRecord};
 use crate::mesh::lan_count::{
-    LanReading, LanReadings, QuickRead, ReadEffort, RnsdLanReader, RnsdLocator, RnsdReading,
-    lan_readings,
+    LanReading, QuickRead, ReadEffort, RnsdLanReader, RnsdLocator, RnsdReading, lan_reading,
 };
 use crate::mesh::limits::{FoldNotice, PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
 use crate::mesh::lock::InstanceLock;
-#[cfg(test)]
-use crate::mesh::message::HeldPathSource;
 use crate::mesh::message::{
-    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, HeldPathWarmUp, INBOX_FULL_TEXT_POINTER,
+    CHECK_INBOX_NEXT_ACTION, Disposition, Farewell, FirstContactMiss, INBOX_FULL_TEXT_POINTER,
     ModelNotes, OutboundPeer, PEER_INBOX_CAPACITY, PEER_LINE_MAX_CHARS, PRESENCE_LEAVING, Part,
     PartLimits, PeerAdmission, PeerInbox, PeerKind, PeerMessage, PeerMessageHandler, PeerRouting,
-    PeerSurface, PeerVia, RawPart, RawPeerMessage, RepliesForOtherSessions, Route, SendError,
-    SendOutcome, collect_next_action, from_request_body, is_farewell, is_wire_id, unix_now,
+    PeerSurface, PeerVia, RawPart, RawPeerMessage, ReceivedBody, RepliesForOtherSessions, Route,
+    SendError, SendOutcome, collect_next_action, from_received_body, is_farewell_as_kept,
+    is_wire_id, unix_now,
 };
 use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
 use crate::mesh::peers::{
@@ -59,18 +61,20 @@ use crate::mesh::peers::{
     PeerChange, PeerRecord, PeerSighting, PeerTable,
 };
 use crate::mesh::pending::{
-    Answered, CorrelationKind, Correlations, InboundKind, InboundRecord, InboundStore,
-    OtherSessionAsk, PendingRecord, PendingStore, access_not_a_question, other_sessions_asked,
+    Answered, CorrelationKind, Correlations, DEFAULT_COLLECT_TIMEOUT, InboundKind, InboundRecord,
+    InboundStore, OtherSessionAsk, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
+    PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
 };
-use crate::mesh::people::{Namer, People, Who, YOU, hash_after};
+use crate::mesh::people::{Namer, Who, hash_after};
+use crate::mesh::periodic::{FirstTick, run_periodic, spawn_periodic};
 use crate::mesh::propagation::{
     self, OutboundMessage, PropagationError, PropagationNode, PropagationNodeError,
     PropagationOptions,
 };
-use crate::mesh::propagation_fetch::{self, FetchError, FetchOptions, FetchReport, InboundSink};
+use crate::mesh::propagation_fetch::{self, FetchOptions, FetchReport, InboundSink, SyncError};
 use crate::mesh::propagation_nodes::{
-    CONFIGURED_NODE_ASK_GAP, ConfiguredPropagationNodes, NodePurpose, PROPAGATION_NODE_TABLE_FILE,
-    PersistTrigger, PropagationNodeTable,
+    CONFIGURED_NODE_ASK_GAP, ConfiguredPropagationNodes, NodePurpose, NodeSelectionError,
+    PROPAGATION_NODE_TABLE_FILE, PersistTrigger, PropagationNodeTable,
 };
 use crate::mesh::protocol::{Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION};
 #[cfg(all(test, unix))]
@@ -78,24 +82,25 @@ use crate::mesh::request::RequestHandler;
 use crate::mesh::request::{
     ACCESS_PATH, AllowObserver, Dispatcher, Envelope, FETCH_PATH, KNOCK_PATH, KNOWN_PATHS,
     LIST_PATH, LibraryHandler, MAX_FETCH_RESPONSE_BYTES, MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH,
-    NoAnswer, OriginName, PathHash, RefusalCode, RemoteRefusal, RequestError, RequestOptions,
-    STATUS_PATH, redact_hashes, request as link_request, short,
+    OriginName, PathHash, RefusalCode, RequestError, RequestOptions, STATUS_PATH, redact_hashes,
+    request as link_request, short,
 };
-use crate::mesh::routes::{Affected, LinkTry, RNSD_LAN, RouteBook, Routes};
+use crate::mesh::routes::{Affected, LinkTry, RouteBook, Routes};
 use crate::mesh::sent_threads::SentThreads;
+use crate::mesh::session_directory::SessionDirectory;
 use crate::mesh::shares::ShareLocations;
 use crate::mesh::snapshot::MeshSnapshot;
 use crate::mesh::trust::{
-    Decision, InstancePresence, KeyChangeOutcome, Tier, TrustStore, decode_name_hash, parse_hash,
-    row_derives,
+    Decision, InstancePresence, Mark, Rule, Tier, TrustStore, Verdict, decode_name_hash,
+    parse_hash, row_derives,
 };
 use crate::mesh::upstream::{
-    GREETING_DEBOUNCE, InterfaceTransitions, LanPresence, MoveGreeting, SETTLE_CAP,
-    TransitionSettle, UpstreamChange, UpstreamPoll, host_addresses,
+    InterfaceTransitions, MoveGreeting, TransitionSettle, UpstreamChange, UpstreamPoll,
+    host_addresses,
 };
 use crate::mesh::{
-    PATH_REQUEST_TIMEOUT, age_text, canonical_hash, display_text, hex_lower, identity,
-    mesh_cache_dir, parse_rfc3339,
+    PATH_REQUEST_TIMEOUT, Rfc3339, age_text, canonical_hash, display_text, hex_lower, identity,
+    mesh_cache_dir,
 };
 use crate::render::{QuotingError, error_notice};
 use crate::supervisor::notification::{SystemNotification, mesh_notification};
@@ -106,32 +111,31 @@ use parking_lot::RwLock;
 use rns_transport::destination::DestinationDesc;
 use rns_transport::destination::request::RequestAllow;
 use rns_transport::destination::{DestinationName, SingleInputDestination};
+use rns_transport::error::RnsError;
 use rns_transport::hash::AddressHash;
 use rns_transport::identity::Identity;
 use rns_transport::identity::PrivateIdentity as TransportIdentity;
 use rns_transport::identity_bridge::{to_core_private_identity, to_transport_private_identity};
-use rns_transport::iface::auto::{AutoInterfaceConfig, AutoInterfaceDeviceFilter};
-use rns_transport::iface::auto_runtime::{
-    AutoDiscoveryRuntime, AutoInterfaceTransportRuntime, AutoRuntimePlan,
-};
 #[cfg(unix)]
 use rns_transport::iface::local::LocalUnixEndpoint;
-use rns_transport::iface::tcp_client::{TcpClient, TcpRuntimeStatusHandle};
-use rns_transport::iface::{IfaceRole, InterfaceMode};
+use rns_transport::iface::tcp_client::TcpClient;
+use rns_transport::stamp::StampPolicy;
 use rns_transport::transport::{
-    AnnounceEvent, DialFailureKind, DisconnectReason, InterfaceEvent, InterfaceEventKind,
-    SharedInstanceEndpoint, SharedInstanceEvent, SharedInstanceOptions, Transport, TransportConfig,
+    AnnounceEvent, DialFailureKind, DisconnectReason, InterfaceEvent, SharedInstanceEndpoint,
+    SharedInstanceEvent, SharedInstanceOptions, Transport, TransportConfig,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{Mutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
-use tokio::time::{interval, sleep, timeout, timeout_at};
+use tokio::time::{sleep, timeout, timeout_at};
 use tokio_util::sync::CancellationToken;
 
 /// Budget for each join and lock wait around the node's lifecycle: `stop` gives the node's
@@ -139,18 +143,23 @@ use tokio_util::sync::CancellationToken;
 /// transport's own stop, the TCP client joins and the request handler drain together,
 /// except that the joins and the drain always keep `POST_STOP_GRACE` after the stop
 /// returns (the library's stop has its own budget of the same length, so it can use the
-/// whole window); `start` gives registering and first announcing the destination one, and
-/// `abandon_start` and the `join_lan` failure cleanup bound their unwinding with it. The
-/// request-layer tests bound their own teardown with it too.
+/// whole window); `start` gives registering the destination one, and `abandon_start`
+/// bounds its unwinding with it. The request-layer tests bound their own teardown with it
+/// too.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
 pub(crate) const POST_STOP_GRACE: Duration = Duration::from_secs(2);
-/// Budget for each step `rekey` and `announce_now` take under the `destination` lock:
-/// registering and releasing a destination, attaching announce data, announcing.
+/// Budget for each step `rekey` takes under the `destination` lock: registering and
+/// releasing a destination, attaching announce data. The fork's announce has
+/// `ANNOUNCE_STAMP_GRACE` instead.
 pub(crate) const REKEY_GRACE: Duration = Duration::from_secs(5);
-/// Poll interval while waiting for a TCP relay to report itself connected.
-const CONNECT_POLL: Duration = Duration::from_millis(50);
+/// Budget for the announce `start`, `announce_now`, `announce_on_connect` and `rekey`
+/// send: a destination's first announce waits on its stamp being ground locally before
+/// it goes out, which a debug build or a busy host can stretch past a few seconds. An
+/// announce that runs out of it is dropped with its stamp half ground; nothing finishes
+/// it later.
+pub(crate) const ANNOUNCE_STAMP_GRACE: Duration = Duration::from_secs(30);
 /// How long a request the user typed waits on the path request sent to a peer that had
 /// gone and left no path, capped by the request's link timeout. A peer that is back
 /// answers within a second or so, and a typed command should not fail for want of a
@@ -168,8 +177,6 @@ const LOCAL_RECONNECT_WAIT: Duration = Duration::from_secs(2);
 /// it or a name that resolves to nobody, on a node that knows no peer and sits on no
 /// relay (`MeshRuntime::silent_lan_note`). It is never printed unasked.
 pub(crate) const LAN_SILENT_NOTE: &str = "No one heard yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a TCP relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
-/// Depth of the host channel a LAN interface feeds the transport through.
-const LAN_CHANNEL_CAPACITY: usize = 128;
 /// How often the peer table is written back if it changed; `stop` writes it regardless.
 const PEER_PERSIST_INTERVAL_SECS: u64 = 30;
 /// How often a node whose config sets `envoy_memory.prune_unused_after_days` sweeps every
@@ -222,6 +229,10 @@ impl MeshPaths {
 /// not exist; `paths::translate_sandboxed_home_dir` by default, a stand-in in tests.
 pub(crate) type InboxDirTranslation = Arc<dyn Fn(&Path) -> Option<PathBuf> + Send + Sync>;
 
+/// Route work `MeshRuntime::spawn_with_routes` runs, boxed because it borrows the runtime
+/// and a transport the task looked up itself, which an opaque future cannot name.
+type RouteWork<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
 pub(crate) struct NodeOptions {
     pub connect_timeout: Duration,
     /// The handle the node fires its `mesh.*` events through; the slot that installs
@@ -235,6 +246,10 @@ pub(crate) struct NodeOptions {
     /// Where the node looks for the local rnsd's config when it reads that rnsd's LAN
     /// host count.
     pub rnsd: RnsdLocator,
+    /// The stamps the node's transport emits and requires. Only tests choose it;
+    /// everything else runs `production_stamp_policy`.
+    #[cfg(test)]
+    pub stamp_policy: StampPolicy,
 }
 
 impl Default for NodeOptions {
@@ -245,7 +260,21 @@ impl Default for NodeOptions {
             translate_inbox_dir: Arc::new(paths::translate_sandboxed_home_dir),
             agent: None,
             rnsd: RnsdLocator::default(),
+            #[cfg(test)]
+            stamp_policy: test_stamp_policy(),
         }
+    }
+}
+
+impl NodeOptions {
+    #[cfg(test)]
+    fn stamp_policy(&self) -> StampPolicy {
+        self.stamp_policy.clone()
+    }
+
+    #[cfg(not(test))]
+    fn stamp_policy(&self) -> StampPolicy {
+        production_stamp_policy()
     }
 }
 
@@ -305,57 +334,13 @@ impl RequestTimeouts {
     }
 }
 
-/// One configured interface, resolved to what the transport will be asked to join.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum InterfacePlan {
-    Lan,
-    Local {
-        endpoint: LocalEndpoint,
-    },
-    Tcp {
-        kind: &'static str,
-        endpoint: String,
-    },
-}
-
-impl InterfacePlan {
-    fn label(&self) -> String {
-        match self {
-            Self::Lan => "lan".to_string(),
-            Self::Local { endpoint } => local_label(endpoint),
-            Self::Tcp { kind, endpoint } => format!("{kind} {endpoint}"),
-        }
-    }
-
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Lan => "lan",
-            Self::Local { .. } => "local",
-            Self::Tcp { kind, .. } => kind,
-        }
-    }
-
-    fn status(&self, state: InterfaceState) -> InterfaceStatus {
-        InterfaceStatus {
-            label: self.label(),
-            kind: self.kind(),
-            endpoint: match self {
-                Self::Lan => None,
-                Self::Local { endpoint } => Some(endpoint.to_string()),
-                Self::Tcp { endpoint, .. } => Some(endpoint.clone()),
-            },
-            state,
-        }
-    }
-}
-
 fn local_label(endpoint: &LocalEndpoint) -> String {
     format!("local rnsd at {endpoint}")
 }
 
-/// Where a `local` entry dials rnsd's shared instance. rnsd binds it to an abstract socket
-/// on Linux and Android, which no other OS has, and to loopback TCP everywhere else. The
-/// config row and the node label both print it through `Display`.
+/// Where the node dials rnsd's shared instance. rnsd binds it to an abstract socket on
+/// Linux and Android, which no other OS has, and to loopback TCP everywhere else; a
+/// configured port always means loopback TCP. The node label prints it through `Display`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LocalEndpoint {
     Tcp(SocketAddr),
@@ -373,16 +358,16 @@ impl LocalEndpoint {
     }
 
     fn on_platform(abstract_sockets: bool, port: Option<u16>, instance: Option<&str>) -> Self {
-        if abstract_sockets {
-            Self::Abstract(format!(
+        match port {
+            Some(port) => Self::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+            None if abstract_sockets => Self::Abstract(format!(
                 "@rns/{}",
                 instance.unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE)
-            ))
-        } else {
-            Self::Tcp(SocketAddr::from((
+            )),
+            None => Self::Tcp(SocketAddr::from((
                 Ipv4Addr::LOCALHOST,
-                port.unwrap_or(DEFAULT_LOCAL_RNSD_PORT),
-            )))
+                DEFAULT_LOCAL_RNSD_PORT,
+            ))),
         }
     }
 }
@@ -396,11 +381,8 @@ impl fmt::Display for LocalEndpoint {
     }
 }
 
-/// What one configured interface is doing. `retrying` means it is tried again without
-/// the user: a TCP client the transport keeps reconnecting.
-/// `Unreachable` without it is a `lan` bind that failed, or a `local` rnsd the node could
-/// not attach to; neither is tried again.
-/// `Connecting` is a `local` rnsd not connected yet: with the client's last dial failure,
+/// What the local rnsd's client is doing.
+/// `Connecting` is an rnsd not connected yet: with the client's last dial failure,
 /// without one while no dial has failed;
 /// `Disconnected` one that dropped the socket after the node attached, which the
 /// transport is redialing. An attached rnsd's row follows the shared-instance client's
@@ -408,7 +390,6 @@ impl fmt::Display for LocalEndpoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum InterfaceState {
     Connected,
-    Unreachable { reason: String, retrying: bool },
     Connecting { dial_failure: Option<DialFailure> },
     Disconnected { reason: String },
 }
@@ -443,21 +424,25 @@ impl DialFailure {
     }
 }
 
+/// The state words `.mesh status` and the `.mesh config show` `rnsd` row both print.
 impl fmt::Display for InterfaceState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Connected => f.write_str("connected"),
-            Self::Unreachable {
-                reason,
-                retrying: true,
-            } => write!(f, "unreachable, retrying: {reason}"),
-            Self::Unreachable {
-                reason,
-                retrying: false,
-            } => write!(f, "unreachable: {reason}"),
             Self::Connecting { dial_failure: None } => f.write_str("connecting"),
             Self::Connecting {
-                dial_failure: Some(DialFailure { reason, .. }),
+                dial_failure:
+                    Some(DialFailure {
+                        reason,
+                        advice: DialAdvice::StartRnsd,
+                    }),
+            } => write!(f, "not running, retrying: {reason}"),
+            Self::Connecting {
+                dial_failure:
+                    Some(DialFailure {
+                        reason,
+                        advice: DialAdvice::Redialing,
+                    }),
             } => write!(f, "connecting, retrying: {reason}"),
             Self::Disconnected { reason } => write!(f, "lost, retrying: {reason}"),
         }
@@ -467,212 +452,32 @@ impl fmt::Display for InterfaceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceStatus {
     pub label: String,
-    pub kind: &'static str,
-    /// `host:port` for a relay, the rnsd endpoint for `local`; `None` for `lan`.
-    pub endpoint: Option<String>,
+    /// The rnsd endpoint the node dials.
+    pub endpoint: String,
     pub state: InterfaceState,
 }
 
-impl InterfaceStatus {
-    /// An endpoint on this host, a loopback relay or rnsd's abstract socket, where nothing
-    /// listening means no local daemon.
-    pub(crate) fn is_loopback(&self) -> bool {
-        self.endpoint.as_deref().is_some_and(loopback_endpoint)
-    }
-}
-
-/// Whether `host`, an address (IPv6 bracketed or not) or a name, is this machine's
-/// loopback.
-pub(crate) fn loopback_host(host: &str) -> bool {
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.parse::<std::net::IpAddr>().map_or_else(
-        |_| host.eq_ignore_ascii_case("localhost"),
-        |ip| ip.is_loopback(),
-    )
-}
-
-/// `loopback_host` for a `host:port` endpoint; an abstract socket (`@...`) never leaves
-/// the host either.
-pub(crate) fn loopback_endpoint(endpoint: &str) -> bool {
-    endpoint.starts_with('@')
-        || endpoint
-            .rsplit_once(':')
-            .is_some_and(|(host, _)| loopback_host(host))
-}
-
-/// Whether `host`, as a `private` interface names it, is this machine: its loopback, or
-/// one of `local_addresses`, the addresses of this host's own interfaces. A name other
-/// than `localhost` is never resolved, so it reads as another host.
-fn targets_this_host(host: &str, local_addresses: &[std::net::IpAddr]) -> bool {
-    if loopback_host(host) {
-        return true;
-    }
-    host.trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| local_addresses.contains(&ip))
-}
-
-/// Whether the node reads the local rnsd's interface stats (the LAN row, the upstream
-/// watch and its greeting, the silent-LAN inputs, the route facts): it is attached to
-/// rnsd's shared instance (`attached`), or a `private` interface dials an rnsd on this
-/// host, whose TCP server that is (see `rnsd_known` for when its readings count). A
-/// `private` interface to another host greets through its own reconnects instead.
-fn reads_local_rnsd(
-    attached: bool,
-    interfaces: &[MeshInterface],
-    local_addresses: &[std::net::IpAddr],
-) -> bool {
-    attached
-        || interfaces.iter().any(|interface| {
-            matches!(interface, MeshInterface::Private { host, .. } if targets_this_host(host, local_addresses))
-        })
-}
-
-/// The addresses of this host's own interfaces, loopback included; empty when they
-/// cannot be read.
-fn own_addresses() -> Vec<std::net::IpAddr> {
-    if_addrs::get_if_addrs()
-        .map(|interfaces| {
-            interfaces
-                .into_iter()
-                .map(|interface| interface.ip())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// Maps the configured list 1:1; nothing is detected, defaulted, or substituted.
-fn plan_interfaces(interfaces: &[MeshInterface]) -> Vec<InterfacePlan> {
-    interfaces
-        .iter()
-        .map(|interface| match interface {
-            MeshInterface::Lan => InterfacePlan::Lan,
-            MeshInterface::Local { port, instance } => InterfacePlan::Local {
-                endpoint: LocalEndpoint::of(*port, instance.as_deref()),
-            },
-            MeshInterface::Private { host, port } => InterfacePlan::Tcp {
-                kind: "private",
-                endpoint: format!("{host}:{port}"),
-            },
-            MeshInterface::Public { host, port } => InterfacePlan::Tcp {
-                kind: "public",
-                endpoint: format!("{host}:{port}"),
-            },
-        })
-        .collect()
-}
-
-/// The shared instance the `local` entry names, which is also where rnsd binds its RPC
-/// listener on Linux and Android.
-fn local_instance(config: &MeshConfig) -> String {
-    config
-        .interfaces()
-        .iter()
-        .find_map(|interface| match interface {
-            MeshInterface::Local { instance, .. } => instance.clone(),
-            _ => None,
-        })
-        .unwrap_or_else(|| DEFAULT_LOCAL_RNSD_INSTANCE.to_string())
-}
-
 enum JoinedInterface {
-    Lan {
-        runtime: AutoDiscoveryRuntime,
-        /// The host channel the discovery feeds the transport through, whose peer
-        /// counter holds the LAN hosts it reaches.
-        host: AddressHash,
-    },
     /// The shared-instance client; the transport holds it and stops it with the rest.
     Local { label: String },
-    Tcp {
-        hash: AddressHash,
-        handle: JoinHandle<()>,
-        label: String,
-        status: TcpRuntimeStatusHandle,
-    },
 }
 
 enum Joined {
-    Connected(JoinedInterface),
-    /// A `local` rnsd the transport attached to and whose client reported its first
-    /// `Connected` within the start wait; `events` is where that client reports its
-    /// connection state from here on.
+    /// The rnsd the transport attached to, whose client reported its first `Connected`
+    /// within the start wait; `events` is where that client reports its connection state
+    /// from here on.
     Attached {
         label: String,
-        endpoint: LocalEndpoint,
         events: mpsc::Receiver<SharedInstanceEvent>,
     },
-    /// `Attached`, but the client had not connected when the start wait ran out: it
-    /// keeps dialing, the row starts at `connecting` with `dial_failure`, the last dial
-    /// that failed (`None` when none had), and the watcher moves it on the client's first
-    /// `Connected`.
-    Dialing {
-        label: String,
-        endpoint: LocalEndpoint,
-        events: mpsc::Receiver<SharedInstanceEvent>,
-        dial_failure: Option<DialFailure>,
-        reason: String,
-        message: String,
-    },
-    /// A TCP client whose first connect failed; it stays attached and keeps reconnecting.
-    Pending {
-        iface: JoinedInterface,
-        reason: String,
-        message: String,
-    },
-    /// A `local` rnsd the transport could not attach to, or whose client stopped
-    /// reporting during the start wait; nothing retries it, so the row is `unreachable`
-    /// with that reason for the node's lifetime.
-    NotReached {
-        reason: String,
-        message: String,
-    },
-    /// Nothing was attached; `lan` only.
-    Failed {
-        reason: String,
-        message: String,
-    },
+    /// The transport could not attach to the rnsd, or its client did not connect within
+    /// the start wait; the start is refused with `message`.
+    NotReached { message: String },
 }
 
-impl Joined {
-    /// The row an interface starts on: only what something keeps retrying reads as
-    /// retrying.
-    fn start_state(&self) -> InterfaceState {
-        match self {
-            Self::Connected(_) | Self::Attached { .. } => InterfaceState::Connected,
-            Self::Dialing { dial_failure, .. } => InterfaceState::Connecting {
-                dial_failure: dial_failure.clone(),
-            },
-            Self::Pending { reason, .. } => InterfaceState::Unreachable {
-                reason: reason.clone(),
-                retrying: true,
-            },
-            Self::NotReached { reason, .. } | Self::Failed { reason, .. } => {
-                InterfaceState::Unreachable {
-                    reason: reason.clone(),
-                    retrying: false,
-                }
-            }
-        }
-    }
-}
-
-/// An interface the watcher follows for the node's lifetime: a TCP client whose events it
-/// reads off the transport's interface events, or the local rnsd whose shared-instance
+/// The local rnsd the watcher follows for the node's lifetime, whose shared-instance
 /// client reports its connection state.
 pub(crate) enum WatchedInterface {
-    Tcp {
-        /// Position in `interface_states`.
-        index: usize,
-        label: String,
-        /// The interface address the client's events carry.
-        hash: AddressHash,
-        status: TcpRuntimeStatusHandle,
-        /// Whether the client was connected when `start` returned; one that was not
-        /// announces without the floor on its first `connected`.
-        connected_at_start: bool,
-    },
     Local {
         /// Position in `interface_states`.
         index: usize,
@@ -684,28 +489,6 @@ pub(crate) enum WatchedInterface {
     },
 }
 
-impl WatchedInterface {
-    /// `None` for a LAN interface, which has no client to follow; a `local` rnsd is
-    /// watched from `Joined::Attached` or `Joined::Dialing`, never from here.
-    fn of(index: usize, iface: &JoinedInterface, connected_at_start: bool) -> Option<Self> {
-        match iface {
-            JoinedInterface::Lan { .. } | JoinedInterface::Local { .. } => None,
-            JoinedInterface::Tcp {
-                hash,
-                label,
-                status,
-                ..
-            } => Some(Self::Tcp {
-                index,
-                label: label.clone(),
-                hash: *hash,
-                status: status.clone(),
-                connected_at_start,
-            }),
-        }
-    }
-}
-
 struct DestinationState {
     dest: Arc<Mutex<SingleInputDestination>>,
     hash: AddressHash,
@@ -715,6 +498,205 @@ struct DestinationState {
     /// `None` only once the runtime has stopped and released it.
     lock: Option<InstanceLock>,
     last_announce: Option<Instant>,
+}
+
+/// The files one mesh instance id owns under the cache dir: its lock, its stores, its
+/// pending questions and its registry row. A key, not an owner: what it opens is handed
+/// back to the caller, which holds it.
+#[derive(Debug, Clone)]
+struct InstanceScope {
+    cache_dir: PathBuf,
+    instance_id: String,
+}
+
+struct InstanceStores {
+    grants: GrantStore,
+    sent_threads: SentThreads,
+    card_cadence: CardCadence,
+    envoy_memory: Option<Arc<EnvoySessions>>,
+}
+
+struct InstanceQuestions {
+    store: PendingStore,
+    inbound: InboundStore,
+    pending: Vec<PendingRecord>,
+}
+
+/// The stores a fork rebind has taken off the runtime so far, in the order taken: a
+/// re-key that fails puts back exactly these.
+struct Rebinding<'a> {
+    scope: &'a InstanceScope,
+    runtime: &'a MeshRuntime,
+    grants: Option<Arc<GrantStore>>,
+    sent_threads: Option<Arc<SentThreads>>,
+    card_cadence: Option<BoundRefusals>,
+    /// The outer `None` means the envoy memory was not rebound; the inner one is the
+    /// runtime's memory while `mesh.envoy_memory` is off.
+    envoy_memory: Option<Option<Arc<EnvoySessions>>>,
+}
+
+impl Rebinding<'_> {
+    /// Serves the runtime's file shares from the scope's grant store, so a fork honours
+    /// its own grants; a store that cannot be opened leaves the current one in place.
+    fn rebind_grants(&mut self, now: SystemTime) -> Result<()> {
+        let grants = GrantStore::open(&self.scope.cache_dir, &self.scope.instance_id, now)
+            .context(
+                "The fork's grant store could not be opened, so the session still serves the original instance",
+            )?;
+        self.grants = Some(self.runtime.serving().swap_grants(Arc::new(grants)));
+        Ok(())
+    }
+
+    /// Records the runtime's threads into the scope's sent-threads list, so a fork
+    /// continues only the threads it sends or receives itself. A list that cannot be
+    /// opened puts back what was taken so far before the error is returned.
+    fn rebind_sent_threads(&mut self) -> Result<()> {
+        match SentThreads::open(&self.scope.cache_dir, &self.scope.instance_id) {
+            Ok(threads) => {
+                self.sent_threads = Some(self.runtime.sent_threads.swap(Arc::new(threads)));
+                Ok(())
+            }
+            Err(err) => {
+                self.restore();
+                Err(err.context(
+                    "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
+                ))
+            }
+        }
+    }
+
+    /// Holds the runtime's background card fetches to the scope's card-refusal list,
+    /// pruned as `start` would, so a fork stops asking only the peers that refused it;
+    /// the rest of the cadence carries on. A list that cannot be opened puts back what
+    /// was taken so far before the error is returned.
+    fn rebind_card_cadence(&mut self) -> Result<()> {
+        let peers = &self.runtime.peers;
+        match self.runtime.card_cadence.rebind_refusals(
+            card_refusals_path(&self.scope.cache_dir, &self.scope.instance_id),
+            |destination| peers.get(destination).is_some(),
+        ) {
+            Ok(original) => {
+                self.card_cadence = Some(original);
+                Ok(())
+            }
+            Err(err) => {
+                self.restore();
+                Err(err.context(
+                    "The fork's card-refusal list could not be opened, so the session still serves the original instance, its grants and its sent threads. Move the fork's card-refusals file named below aside, then fork again.",
+                ))
+            }
+        }
+    }
+
+    /// Remembers the runtime's envoy conversations into the scope's memory, pruned as
+    /// `start` would; the last rebind, which cannot fail. The displaced store's directory
+    /// is left as it is: the fork never reads it. A no-op while `mesh.envoy_memory` is off.
+    fn rebind_envoy_memory(&mut self) {
+        let store = EnvoySessions::open(
+            &self.scope.cache_dir,
+            &self.scope.instance_id,
+            &self.runtime.envoy_memory_config,
+        )
+        .map(Arc::new);
+        if let Some(store) = &store {
+            prune_envoy_memory(store);
+        }
+        self.envoy_memory = Some(self.runtime.envoy_memory.swap(store));
+    }
+
+    /// Puts back what was taken, in the order it was taken, without touching the disk.
+    /// Each store goes back once, so a later call puts back nothing.
+    fn restore(&mut self) {
+        if let Some(grants) = self.grants.take() {
+            self.runtime.serving().swap_grants(grants);
+        }
+        if let Some(threads) = self.sent_threads.take() {
+            self.runtime.sent_threads.store(threads);
+        }
+        if let Some(refusals) = self.card_cadence.take() {
+            self.runtime.card_cadence.restore_refusals(refusals);
+        }
+        if let Some(store) = self.envoy_memory.take() {
+            self.runtime.envoy_memory.store(store);
+        }
+    }
+}
+
+impl InstanceScope {
+    fn new(cache_dir: &Path, instance_id: &str) -> Self {
+        Self {
+            cache_dir: cache_dir.to_path_buf(),
+            instance_id: instance_id.to_string(),
+        }
+    }
+
+    fn acquire_lock(&self) -> Result<InstanceLock> {
+        InstanceLock::acquire(&self.cache_dir, &self.instance_id)
+    }
+
+    /// Opens the stores a start serves from. The order is load-bearing: a store that
+    /// refuses ends the start with every later one unopened, so the disk changes a later
+    /// open makes (the shared sent-threads leftover deleted, the envoy memory pruned)
+    /// never happen. `known_peer` says which card refusals are kept.
+    fn open_stores(
+        &self,
+        config: &MeshConfig,
+        known_peer: impl Fn(&str) -> bool,
+        #[cfg(all(test, unix))] pending_grants: PendingGrants,
+    ) -> Result<InstanceStores> {
+        let grants = GrantStore::open(&self.cache_dir, &self.instance_id, SystemTime::now())?;
+        let sent_threads = SentThreads::open(&self.cache_dir, &self.instance_id)?;
+        let card_cadence =
+            CardCadence::persisted(card_refusals_path(&self.cache_dir, &self.instance_id))?;
+        #[cfg(all(test, unix))]
+        let card_cadence = card_cadence.with_pending_grants(pending_grants);
+        card_cadence.prune_refusals(known_peer);
+        let envoy_memory =
+            EnvoySessions::open(&self.cache_dir, &self.instance_id, &config.envoy_memory)
+                .map(Arc::new);
+        if let Some(store) = &envoy_memory {
+            prune_envoy_memory(store);
+        }
+        Ok(InstanceStores {
+            grants,
+            sent_threads,
+            card_cadence,
+            envoy_memory,
+        })
+    }
+
+    /// The instance's pending and inbound stores, with the questions the pending file
+    /// holds reopened as `reopen_pending` says.
+    fn open_questions(&self) -> InstanceQuestions {
+        let store = PendingStore::new(&self.cache_dir, &self.instance_id);
+        let inbound = InboundStore::new(&self.cache_dir, &self.instance_id);
+        let pending = reopen_pending(&store);
+        InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        }
+    }
+
+    /// Starts moving `runtime`'s stores onto this instance, with nothing taken yet.
+    fn rebinding<'a>(&'a self, runtime: &'a MeshRuntime) -> Rebinding<'a> {
+        Rebinding {
+            scope: self,
+            runtime,
+            grants: None,
+            sent_threads: None,
+            card_cadence: None,
+            envoy_memory: None,
+        }
+    }
+
+    fn register(&self, row: InstanceRow) {
+        instances::register(&self.cache_dir, &self.instance_id, row);
+    }
+
+    fn unregister(&self) {
+        instances::unregister(&self.cache_dir, &self.instance_id);
+    }
 }
 
 /// The instance and destination the node speaks for, readable without waiting on the
@@ -794,6 +776,88 @@ pub(crate) fn peer_session_name<'a>(
     })
 }
 
+/// Who typed the destination a contact is for, which decides whether one the peer table
+/// lacks is asked of the network. The two differ on purpose: a destination whose trust
+/// record is bound to a blocked identity is asked for when the user types it, so the
+/// refusal can name the identity that answers, and never for a model, since no grant
+/// could cover it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskPolicy {
+    /// A model's tool call: the network is asked only when
+    /// `TrustStore::may_be_asked_for` allows it, meaning a grant could cover the
+    /// destination, so a model cannot send path requests at will.
+    ModelCalled,
+    /// A command the user typed: the network is asked unless the trust list denies the
+    /// destination outright, whatever identity answers for it.
+    HumanTyped,
+}
+
+/// Why an `AskPolicy` will not ask the network for a destination the peer table lacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AskRefusal {
+    /// No grant could cover the destination.
+    NoGrant,
+    /// The trust list denies the destination; the verdict says so.
+    Denied(Verdict),
+}
+
+impl AskPolicy {
+    /// `None` when this policy asks the network for `destination`, unheard.
+    pub(crate) fn ask_refusal(self, trust: &TrustStore, destination: &str) -> Option<AskRefusal> {
+        match self {
+            Self::ModelCalled => {
+                (!trust.may_be_asked_for(destination)).then_some(AskRefusal::NoGrant)
+            }
+            Self::HumanTyped => {
+                let verdict = trust.authorize("", destination);
+                (verdict.rule == Rule::DestinationDenied).then_some(AskRefusal::Denied(verdict))
+            }
+        }
+    }
+}
+
+/// Why `MeshRuntime::contact` refused a destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ContactRefusal {
+    /// Not a full session hash, not to be asked for, or not allowed for the identity
+    /// heard at it: one refusal for all, so a caller learns nothing about which.
+    NotTrusted,
+    /// The network was asked for the destination and no row was filed.
+    Unheard {
+        destination: String,
+        miss: FirstContactMiss,
+    },
+    /// The destination is this session's own, `own`.
+    OwnSession { own: String },
+}
+
+/// Why `MeshRuntime::contact_row` hands no row on.
+#[derive(Debug, Clone)]
+pub(crate) enum RowRefusal {
+    /// The destination is this session's own, `own`.
+    OwnSession { own: String },
+    /// The peer table lacks the destination and the policy does not ask for it.
+    Unasked(AskRefusal),
+}
+
+/// A destination `MeshRuntime::trusted_contact` allowed, with the row it was allowed on.
+/// Only that gate makes one, so a request carrying it has been judged.
+#[derive(Debug)]
+pub(crate) struct TrustedContact {
+    destination: String,
+    peer: PeerRecord,
+}
+
+impl TrustedContact {
+    pub(crate) fn destination(&self) -> &str {
+        &self.destination
+    }
+
+    pub(super) fn into_parts(self) -> (String, PeerRecord) {
+        (self.destination, self.peer)
+    }
+}
+
 /// One in-process Reticulum node: a transport over the configured interfaces, one destination
 /// derived from the session's mesh instance id, and the tasks that announce it and track peers.
 pub(crate) struct MeshRuntime {
@@ -817,20 +881,20 @@ pub(crate) struct MeshRuntime {
     cache_dir: PathBuf,
     serving: Arc<FetchServing>,
     /// What the envoy remembers of each peer thread; `None` while `mesh.envoy_memory`
-    /// is off. Bound to the instance the node currently serves: `rebind_envoy_memory`
-    /// re-points it at the fork's store on a re-key.
+    /// is off. Bound to the instance the node currently serves: a re-key's `Rebinding`
+    /// re-points it at the fork's store.
     envoy_memory: ArcSwapOption<EnvoySessions>,
     envoy_memory_config: EnvoyMemoryConfig,
     /// The threads this instance has sent or received, which the tools accept as a
     /// thread to continue. Bound to the instance the node currently serves, like the
-    /// grants: `rebind_sent_threads` re-points it at the fork's file on a re-key.
+    /// grants: a re-key's `Rebinding` re-points it at the fork's file.
     sent_threads: ArcSwap<SentThreads>,
     memory: PeerMemory,
+    card_memory: CardMemory,
     card_cadence: CardCadence,
-    /// Every configured interface with what it is doing, in config order.
+    /// The local rnsd's row with what it is doing.
     interface_states: RwLock<Vec<InterfaceStatus>>,
-    /// Every TCP client and `local` rnsd from the config, connected or not, in config
-    /// order.
+    /// The local rnsd the node attached to.
     watched_interfaces: Vec<WatchedInterface>,
     /// The transport's interface events, subscribed before any interface joined; `None`
     /// once the interface watcher has taken them.
@@ -842,27 +906,13 @@ pub(crate) struct MeshRuntime {
     /// reference: an inbound request still being handled ends with the transport.
     transport: Mutex<Option<Arc<Transport>>>,
     interfaces: Mutex<Vec<JoinedInterface>>,
-    /// The local rnsd's LAN host count; `None` without an attached `local` entry.
+    /// The reader of the local rnsd's interface stats; every started node has one.
     rnsd_lan: Option<RnsdLanReader>,
-    /// The node attaches to rnsd's shared instance, so its reader counts before any read
-    /// reached rnsd; one built for a `private` interface counts only once one has.
-    rnsd_attached: bool,
-    /// Every configured interface reaches the destination through the local rnsd, so this
-    /// node's own path copy is rnsd's path heard again (`Routes::own_via_rnsd`).
-    own_paths_via_rnsd: bool,
     /// The rnsd TCP interfaces that went offline or came back and the host interfaces
     /// whose addresses changed, with when, as the interface watcher saw them.
     interface_transitions: InterfaceTransitions,
     /// This node's own interfaces' state and the paths a network change made suspect.
     route_book: RouteBook,
-    /// The destinations return home already asked a shorter path for in the transition
-    /// being settled, so each is asked once per transition.
-    return_home_asked: parking_lot::Mutex<HashSet<String>>,
-    /// When the return-home transition began, so sightings a read apart share it.
-    return_home_began: parking_lot::Mutex<Option<std::time::Instant>>,
-    held_path_warm_up: Arc<HeldPathWarmUp>,
-    #[cfg(test)]
-    held_path_source: parking_lot::Mutex<Option<Arc<dyn HeldPathSource>>>,
     destination: Mutex<DestinationState>,
     /// Held shared for the node's lifetime so no process rotates the key it announces
     /// under; `None` once `shutdown` has released it. Outside `DestinationState` because a
@@ -933,7 +983,7 @@ impl MeshRuntime {
         let mut enabled_view = config.clone();
         enabled_view.enabled = true;
         enabled_view.validate(function_calling_support)?;
-        let plans = plan_interfaces(config.interfaces());
+        let endpoint = config.rnsd.endpoint();
         let app_data = announce_app_data(config, options.agent.as_deref())?;
         let trust = Arc::new(TrustStore::open(&paths.config_dir)?);
         let (grants, granted) = mpsc::unbounded_channel();
@@ -948,7 +998,8 @@ impl MeshRuntime {
         trust.set_collision_protection(config.collision_protection);
 
         let instance_id = session.ensure_mesh_instance_id().to_string();
-        let lock = InstanceLock::acquire(&paths.cache_dir, &instance_id)?;
+        let scope = InstanceScope::new(&paths.cache_dir, &instance_id);
+        let lock = scope.acquire_lock()?;
         let identity_lock = IdentityLock::share(&paths.identity_path)?;
         let minted = !paths.identity_path.exists();
         let core_identity = identity::load_or_mint_identity(&paths.identity_path)?;
@@ -963,20 +1014,19 @@ impl MeshRuntime {
         let propagation_nodes = Arc::new(PropagationNodeTable::load_pinned(
             mesh_cache_dir(&paths.cache_dir).join(PROPAGATION_NODE_TABLE_FILE),
             SystemTime::now(),
-            &config.propagation_node_hashes(),
+            &config.propagation_node_addresses(),
         )?);
-        let grants = GrantStore::open(&paths.cache_dir, &instance_id, SystemTime::now())?;
-        let sent_threads = SentThreads::open(&paths.cache_dir, &instance_id)?;
-        let card_cadence =
-            CardCadence::persisted(card_refusals_path(&paths.cache_dir, &instance_id))?;
-        #[cfg(all(test, unix))]
-        let card_cadence = card_cadence.with_pending_grants(pending_grants);
-        card_cadence.prune_refusals(|destination| peers.get(destination).is_some());
-        let envoy_memory =
-            EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).map(Arc::new);
-        if let Some(store) = &envoy_memory {
-            prune_envoy_memory(store);
-        }
+        let InstanceStores {
+            grants,
+            sent_threads,
+            card_cadence,
+            envoy_memory,
+        } = scope.open_stores(
+            config,
+            |destination| peers.get(destination).is_some(),
+            #[cfg(all(test, unix))]
+            pending_grants,
+        )?;
         let inbox_dir = config
             .fetch
             .inbox_dir_with(|configured| (options.translate_inbox_dir)(configured));
@@ -999,84 +1049,38 @@ impl MeshRuntime {
             options.hooks.clone(),
         ));
 
-        let transport = Transport::new(TransportConfig::new(
+        let transport = Transport::new(transport_config_with(
             SCOPE_APP_NAME,
             &transport_identity,
             false,
+            options.stamp_policy(),
         ));
         // Every stream is subscribed before an interface is joined so nothing is missed.
         let announces = transport.recv_announces().await;
         let interface_events = transport.interface_events();
-        let mut joined = Vec::with_capacity(plans.len());
-        let mut states = Vec::with_capacity(plans.len());
-        let mut watched = Vec::new();
-        let mut failures = Vec::new();
-        for (index, plan) in plans.iter().enumerate() {
-            let outcome = join_interface(&transport, plan, &options, plans.len() == 1).await;
-            states.push(plan.status(outcome.start_state()));
-            match outcome {
-                Joined::Connected(iface) => {
-                    watched.extend(WatchedInterface::of(index, &iface, true));
-                    joined.push(iface);
-                }
-                Joined::Attached {
-                    label,
-                    endpoint,
-                    events,
-                } => {
-                    info!("Mesh interface {label} connected");
-                    watched.push(WatchedInterface::Local {
-                        index,
-                        label: label.clone(),
-                        endpoint,
-                        events: parking_lot::Mutex::new(Some(events)),
-                    });
-                    joined.push(JoinedInterface::Local { label });
-                }
-                Joined::Dialing {
-                    label,
-                    endpoint,
-                    events,
-                    message,
-                    ..
-                } => {
-                    watched.push(WatchedInterface::Local {
-                        index,
-                        label: label.clone(),
-                        endpoint,
-                        events: parking_lot::Mutex::new(Some(events)),
-                    });
-                    joined.push(JoinedInterface::Local { label });
-                    failures.push(message);
-                }
-                Joined::Pending { iface, message, .. } => {
-                    watched.extend(WatchedInterface::of(index, &iface, false));
-                    joined.push(iface);
-                    failures.push(message);
-                }
-                Joined::NotReached { message, .. } | Joined::Failed { message, .. } => {
-                    failures.push(message);
-                }
-            }
-        }
-        let transport = Arc::new(transport);
-        if !states
-            .iter()
-            .any(|status| status.state == InterfaceState::Connected)
+        let (label, events) = match join_local(&transport, &endpoint, options.connect_timeout).await
         {
-            abandon_start(transport, joined, None).await;
-            // `validate` refused an empty list above, so every plan failed and the first
-            // failure is the first plan.
-            let mut text = failures[0].clone();
-            // A `local` refusal already names its one fix (start rnsd or fix
-            // mesh.interfaces); the relay hint would stack a second next step on it.
-            if states[0].kind != "local" && states.iter().all(InterfaceStatus::is_loopback) {
-                text.push_str(&loopback_hint(
-                    states[0].endpoint.as_deref().unwrap_or_default(),
-                ));
+            Joined::Attached { label, events } => (label, events),
+            Joined::NotReached { message } => {
+                abandon_start(Arc::new(transport), Vec::new(), None).await;
+                bail!(message);
             }
-            bail!(text);
-        }
+        };
+        debug!("Joined mesh interface {label}");
+        info!("Mesh interface {label} connected");
+        let states = vec![InterfaceStatus {
+            label: label.clone(),
+            endpoint: endpoint.to_string(),
+            state: InterfaceState::Connected,
+        }];
+        let watched = vec![WatchedInterface::Local {
+            index: 0,
+            label: label.clone(),
+            endpoint,
+            events: parking_lot::Mutex::new(Some(events)),
+        }];
+        let joined = vec![JoinedInterface::Local { label }];
+        let transport = Arc::new(transport);
         let (knock_sink, knock_rx) = ChannelKnockSink::new(KNOCK_QUEUE_CAPACITY);
         let dispatcher = Arc::new(Dispatcher::new(trust.clone(), knock_sink));
         let request_handler = Arc::new(LibraryHandler::new(dispatcher.clone()));
@@ -1103,8 +1107,8 @@ impl MeshRuntime {
         let mut last_announce = None;
         let last_announce_at = ArcSwapOption::empty();
         if config.announce {
-            match timeout_at(
-                deadline,
+            match timeout(
+                ANNOUNCE_STAMP_GRACE,
                 announce_destination(&transport, &dest, &hash, &app_data, &last_announce_at),
             )
             .await
@@ -1119,7 +1123,7 @@ impl MeshRuntime {
                     bail!(
                         "The mesh session's first announce for destination {} was not sent within {}s",
                         hash.to_hex_string(),
-                        SHUTDOWN_GRACE.as_secs()
+                        ANNOUNCE_STAMP_GRACE.as_secs()
                     );
                 }
             }
@@ -1143,7 +1147,7 @@ impl MeshRuntime {
             session.name().to_string(),
             options.agent.clone(),
         );
-        instances::register(&paths.cache_dir, &instance_id, instance_row.clone());
+        scope.register(instance_row.clone());
 
         // Nothing fallible may follow: a failure once the tasks exist would leak them.
         let knock_gate = Arc::new(KnockGate::new(
@@ -1152,12 +1156,10 @@ impl MeshRuntime {
             KnockCache::new(&paths.cache_dir, config.knock_retention_hours),
             options.hooks.clone(),
         ));
-        let attached = joined
-            .iter()
-            .any(|iface| matches!(iface, JoinedInterface::Local { .. }));
-        let addresses = own_addresses();
-        let rnsd_lan = reads_local_rnsd(attached, config.interfaces(), &addresses)
-            .then(|| RnsdLanReader::new(options.rnsd.clone(), &local_instance(config)));
+        let rnsd_lan = Some(RnsdLanReader::new(
+            options.rnsd.clone(),
+            config.rnsd.instance(),
+        ));
         let runtime = Arc::new(Self {
             fingerprint,
             self_trust_seeded_on_upgrade: self_trust_granted && !minted,
@@ -1178,6 +1180,7 @@ impl MeshRuntime {
             envoy_memory_config: config.envoy_memory.clone(),
             sent_threads: ArcSwap::from_pointee(sent_threads),
             memory: PeerMemory::default(),
+            card_memory: CardMemory::default(),
             card_cadence,
             interface_states: RwLock::new(states),
             watched_interfaces: watched,
@@ -1186,19 +1189,8 @@ impl MeshRuntime {
             transport: Mutex::new(Some(transport.clone())),
             interfaces: Mutex::new(joined),
             rnsd_lan,
-            rnsd_attached: attached,
-            own_paths_via_rnsd: config.interfaces().iter().all(|interface| match interface {
-                MeshInterface::Local { .. } => true,
-                MeshInterface::Private { host, .. } => targets_this_host(host, &addresses),
-                MeshInterface::Lan | MeshInterface::Public { .. } => false,
-            }),
             interface_transitions: InterfaceTransitions::default(),
             route_book: RouteBook::default(),
-            return_home_asked: parking_lot::Mutex::new(HashSet::new()),
-            return_home_began: parking_lot::Mutex::new(None),
-            held_path_warm_up: Arc::default(),
-            #[cfg(test)]
-            held_path_source: parking_lot::Mutex::new(None),
             destination: Mutex::new(DestinationState {
                 dest,
                 hash,
@@ -1216,7 +1208,7 @@ impl MeshRuntime {
             peers,
             propagation_nodes,
             configured_propagation_nodes: Arc::new(ConfiguredPropagationNodes::new(
-                config.propagation_node_hashes(),
+                config.propagation_node_addresses(),
             )),
             trust,
             request_handler,
@@ -1298,7 +1290,7 @@ impl MeshRuntime {
         }
         if config.announce {
             runtime.register_task(tokio::spawn(announce_periodically(
-                runtime.clone(),
+                Arc::downgrade(&runtime),
                 runtime.cancellation_token(),
             )));
         }
@@ -1334,10 +1326,88 @@ impl MeshRuntime {
 
     /// `listed_peers`' row for `destination`: none for this session's own.
     pub(crate) fn listed_peer(&self, destination: &str) -> Option<PeerRecord> {
-        if destination.eq_ignore_ascii_case(&self.current_destination_hash()) {
+        if self.is_own_destination(destination) {
             return None;
         }
         self.peers.get(destination)
+    }
+
+    /// Whether `destination` is this session's own destination hash, in any case.
+    pub(crate) fn is_own_destination(&self, destination: &str) -> bool {
+        destination.eq_ignore_ascii_case(&self.current_destination_hash())
+    }
+
+    /// The one trust gate for contacting `destination`: it must be a full session hash
+    /// other than this session's own, and its peer-table row, or the row `policy` lets
+    /// the network be asked for when the table has none, must belong to an identity the
+    /// trust list allows there. Every miss but this session's own and an unanswered ask
+    /// is the same `NotTrusted`. Returns the canonical hash with the row, and whether
+    /// this call sent the path request that filed it, so the link that follows is a
+    /// first contact. `contact_row`, `peer_asking_if_unheard` and `trusted_contact` are
+    /// its parts, for a caller that has to speak between them.
+    pub(crate) async fn contact(
+        &self,
+        destination: &str,
+        policy: AskPolicy,
+    ) -> Result<(String, PeerRecord, bool), ContactRefusal> {
+        let destination = canonical_hash(destination).ok_or(ContactRefusal::NotTrusted)?;
+        let (record, first_contact) = match self.contact_row(&destination, policy) {
+            Ok(Some(record)) => (record, false),
+            Ok(None) => match self.peer_asking_if_unheard(&destination).await {
+                Ok(found) => found,
+                Err(miss) => return Err(ContactRefusal::Unheard { destination, miss }),
+            },
+            Err(RowRefusal::OwnSession { own }) => return Err(ContactRefusal::OwnSession { own }),
+            Err(RowRefusal::Unasked(_)) => return Err(ContactRefusal::NotTrusted),
+        };
+        let (destination, record) = self
+            .trusted_contact(&destination, &record)
+            .map_err(|_| ContactRefusal::NotTrusted)?
+            .into_parts();
+        Ok((destination, record, first_contact))
+    }
+
+    /// The row a contact with `destination` starts from: this session's own hash is
+    /// refused, a listed row is taken, and a destination the table lacks is `Ok(None)`
+    /// when `policy` asks the network for it. `destination` is canonical. The detailed
+    /// refusal is for a person who typed the destination; a model-facing caller goes
+    /// through `contact`, which collapses it into one refusal.
+    pub(crate) fn contact_row(
+        &self,
+        destination: &str,
+        policy: AskPolicy,
+    ) -> Result<Option<PeerRecord>, RowRefusal> {
+        if self.is_own_destination(destination) {
+            return Err(RowRefusal::OwnSession {
+                own: destination.to_string(),
+            });
+        }
+        if let Some(record) = self.listed_peer(destination) {
+            return Ok(Some(record));
+        }
+        match policy.ask_refusal(&self.trust(), destination) {
+            Some(refusal) => Err(RowRefusal::Unasked(refusal)),
+            None => Ok(None),
+        }
+    }
+
+    /// `contact`'s trust gate: the trust list's one verdict on `peer`'s identity at
+    /// `destination`, which must allow it. The verdict is for a person who typed the
+    /// destination; a model-facing caller goes through `contact`, which collapses it into
+    /// one refusal.
+    pub(crate) fn trusted_contact(
+        &self,
+        destination: &str,
+        peer: &PeerRecord,
+    ) -> Result<TrustedContact, Verdict> {
+        let verdict = self.trust().authorize(&peer.identity_hash, destination);
+        if verdict.decision != Decision::Allow {
+            return Err(verdict);
+        }
+        Ok(TrustedContact {
+            destination: destination.to_string(),
+            peer: peer.clone(),
+        })
     }
 
     /// The sessions of yours running on this cache dir, this one included, by the
@@ -1405,40 +1475,14 @@ impl MeshRuntime {
         }
     }
 
-    /// What every human-facing line names peers from: the people section judged against
-    /// your running sessions' names, your identity and your sessions on this config dir
-    /// (the running ones over the gone ones the registry still keeps).
+    /// What every human-facing line names peers from; see `SessionDirectory::namer`.
     pub(crate) fn namer(&self) -> Namer {
-        self.namer_from(|trust, running| trust.people(running))
+        SessionDirectory::of(self).namer()
     }
 
-    /// `namer` without the names peers advertised: for a sentence that reaches a model
-    /// outside a fence, such as a peer's refusal, which may only name a peer by your own
-    /// aliases or its hashes.
+    /// `namer` without the names peers advertised; see `SessionDirectory::owner_namer`.
     pub(crate) fn owner_namer(&self) -> Namer {
-        self.namer_from(|trust, running| trust.owner_people(running))
-    }
-
-    fn namer_from(&self, people_of: impl FnOnce(&TrustStore, &[&str]) -> People) -> Namer {
-        let sessions = self.registered_sessions();
-        let running: Vec<&str> = sessions
-            .running
-            .values()
-            .map(|row| row.session.as_str())
-            .collect();
-        let people = people_of(&self.trust(), &running);
-        let mut own: HashMap<String, String> = sessions
-            .gone
-            .iter()
-            .map(|(destination, row)| (destination.clone(), row.session.clone()))
-            .collect();
-        own.extend(
-            sessions
-                .running
-                .iter()
-                .map(|(destination, row)| (destination.clone(), row.session.clone())),
-        );
-        Namer::new(people, Some(&self.fingerprint), own)
+        SessionDirectory::of(self).owner_namer()
     }
 
     /// The identity the session at `destination` belongs to, for display: the one the
@@ -1467,160 +1511,38 @@ impl MeshRuntime {
             .who(self.identity_at(destination).as_deref(), destination)
     }
 
-    /// Every session whose user is proven, as (identity, destination): your own sessions
-    /// on this config dir, the peer rows whose destination re-derives from the identity,
-    /// and the destination records the trust list bound to an identity when it trusted
-    /// them. What `<user>/<session>` picks a session from.
+    /// `<user> / <session>` for the session at `destination` of `identity`.
+    pub(crate) fn who(&self, identity: &str, destination: &str) -> Who {
+        self.namer().who(Some(identity), destination)
+    }
+
+    /// Every session whose user is proven; see `SessionDirectory::known_sessions`.
     pub(crate) fn known_sessions(&self) -> Vec<(String, String)> {
-        let mut sessions: Vec<(String, String)> = self
-            .registered_sessions()
-            .running
-            .into_keys()
-            .map(|destination| (self.fingerprint.clone(), destination))
-            .collect();
-        sessions.extend(
-            self.listed_peers()
-                .into_iter()
-                .filter(row_derives)
-                .map(|peer| (peer.identity_hash, peer.destination_hash)),
-        );
-        sessions.extend(self.trust().records().into_iter().filter_map(|record| {
-            (record.tier == Tier::Destination)
-                .then_some(record.identity.map(|identity| (identity, record.hash)))
-                .flatten()
-        }));
-        sessions.sort_unstable();
-        sessions.dedup();
-        sessions
+        SessionDirectory::of(self).known_sessions()
     }
 
-    /// Every name the human verbs resolve: your running sessions in destination order,
-    /// then the ended ones the registry keeps whose name nothing else on this list goes
-    /// by, `you`, then each user's and session's addressable name in hash order, the labels
-    /// you gave your own sessions among them. An unnamed session names nothing. A user's
-    /// sessions are the ones `known_sessions` proves, the same set `<user>/<session>` picks
-    /// from, never a row's identity column on its word.
+    /// Every name the human verbs resolve; see `SessionDirectory::address_names`.
     pub(crate) fn address_names(&self) -> Vec<AddressName> {
-        let mut sessions: Vec<(String, String)> = self
-            .own_sessions()
-            .into_iter()
-            .filter(|(_, session)| !session.trim().is_empty())
-            .collect();
-        sessions.sort_unstable();
-        let mut ended: Vec<(String, String)> = self
-            .registered_sessions()
-            .gone
-            .into_iter()
-            .map(|(destination, row)| (destination, row.session))
-            .filter(|(destination, session)| {
-                !session.trim().is_empty()
-                    && !sessions.iter().any(|(running, _)| running == destination)
-            })
-            .collect();
-        ended.sort_unstable();
-        let known = self.known_sessions();
-        // `you` stands for the same sessions `you/<session>` picks from: the ones running
-        // here and every proven session of this identity heard elsewhere.
-        let mut own_destinations: Vec<String> = self.own_sessions().into_keys().collect();
-        own_destinations.extend(
-            known
-                .iter()
-                .filter(|(identity, _)| identity.eq_ignore_ascii_case(&self.fingerprint))
-                .map(|(_, destination)| destination.clone()),
-        );
-        own_destinations.sort_unstable();
-        own_destinations.dedup();
-        let mut names: Vec<AddressName> = sessions
-            .into_iter()
-            .map(|(destination, session)| AddressName {
-                name: session,
-                target: NameTarget::Session {
-                    destination,
-                    identity: self.fingerprint.clone(),
-                },
-            })
-            .collect();
-        names.push(AddressName {
-            name: YOU.to_string(),
-            target: NameTarget::User {
-                identity: self.fingerprint.clone(),
-                sessions: own_destinations,
-            },
-        });
-        let namer = self.namer();
-        let mut people: Vec<(&str, Option<&str>, &str)> = namer
-            .people()
-            .addressable()
-            .filter(|(identity, destination, _)| destination.is_some() || !namer.is_you(identity))
-            .collect();
-        people.sort_unstable_by_key(|(identity, destination, _)| (*identity, *destination));
-        for (identity, destination, name) in people {
-            let target = match destination {
-                Some(destination) if namer.is_you(identity) => NameTarget::Session {
-                    destination: destination.to_string(),
-                    identity: identity.to_string(),
-                },
-                Some(destination) => NameTarget::UserSession {
-                    destination: destination.to_string(),
-                    identity: identity.to_string(),
-                },
-                None => {
-                    let mut sessions: Vec<String> = known
-                        .iter()
-                        .filter(|(at, _)| at.eq_ignore_ascii_case(identity))
-                        .map(|(_, destination)| destination.clone())
-                        .collect();
-                    sessions.sort_unstable();
-                    sessions.dedup();
-                    NameTarget::User {
-                        identity: identity.to_string(),
-                        sessions,
-                    }
-                }
-            };
-            names.push(AddressName {
-                name: name.to_string(),
-                target,
-            });
+        SessionDirectory::of(self).address_names()
+    }
+
+    /// A peer's `NoAccess`, or its silence after the link came up, as every request path
+    /// reports it: the peer as `<user> / <session>`, this node by its current
+    /// destination. The sentence reaches tools' results unfenced, so the peer is named by
+    /// your aliases or its hashes, never by a name it advertised.
+    pub(crate) fn decline(&self, kind: DeclineKind, destination: &str) -> PeerDecline {
+        let who = self
+            .owner_namer()
+            .who(self.identity_at(destination).as_deref(), destination)
+            .to_string();
+        match kind {
+            DeclineKind::Refused => {
+                PeerDecline::refused(destination, Some(&who), self.current_destination_hash())
+            }
+            DeclineKind::Silent => {
+                PeerDecline::silent(destination, self.current_destination_hash()).named(Some(&who))
+            }
         }
-        // An ended session's name stands for it only while no live name reads the same, so
-        // a tombstone never makes a name ambiguous.
-        let live: HashSet<String> = names.iter().map(|name| name.name.to_lowercase()).collect();
-        names.extend(
-            ended
-                .into_iter()
-                .filter(|(_, session)| !live.contains(&session.to_lowercase()))
-                .map(|(destination, session)| AddressName {
-                    name: session,
-                    target: NameTarget::Session {
-                        destination,
-                        identity: self.fingerprint.clone(),
-                    },
-                }),
-        );
-        names
-    }
-
-    /// A peer's `NoAccess` as every request path reports it: the peer as `<user> /
-    /// <session>`, this node by its current destination. The sentence reaches tools'
-    /// results unfenced, so the peer is named by your aliases or its hashes, never by a
-    /// name it advertised.
-    pub(crate) fn remote_refusal(&self, destination: &str) -> RemoteRefusal {
-        let who = self
-            .owner_namer()
-            .who(self.identity_at(destination).as_deref(), destination)
-            .to_string();
-        RemoteRefusal::new(destination, Some(&who), self.current_destination_hash())
-    }
-
-    /// A peer's silence after the link came up, the peer and this node named as
-    /// `remote_refusal` names them.
-    pub(crate) fn no_answer(&self, destination: &str) -> NoAnswer {
-        let who = self
-            .owner_namer()
-            .who(self.identity_at(destination).as_deref(), destination)
-            .to_string();
-        NoAnswer::new(destination, self.current_destination_hash()).named(Some(&who))
     }
 
     pub(crate) fn cache_dir(&self) -> &Path {
@@ -1634,39 +1556,8 @@ impl MeshRuntime {
         self.envoy_memory.load_full()
     }
 
-    /// Opens the envoy memory of `instance_id`, prunes it as `start` would, and remembers
-    /// into it, handing back the store it displaces so a caller that has to undo the
-    /// switch can put it back without touching the disk. The displaced store's directory
-    /// is left as it is: the fork never reads it. A no-op while `mesh.envoy_memory` is off.
-    pub(crate) fn rebind_envoy_memory(&self, instance_id: &str) -> Option<Arc<EnvoySessions>> {
-        let store = EnvoySessions::open(&self.cache_dir, instance_id, &self.envoy_memory_config)
-            .map(Arc::new);
-        if let Some(store) = &store {
-            prune_envoy_memory(store);
-        }
-        self.envoy_memory.swap(store)
-    }
-
-    /// Remembers into `store` again: the infallible half of `rebind_envoy_memory`.
-    pub(crate) fn restore_envoy_memory(&self, store: Option<Arc<EnvoySessions>>) {
-        self.envoy_memory.store(store);
-    }
-
     pub(crate) fn sent_threads(&self) -> Arc<SentThreads> {
         self.sent_threads.load_full()
-    }
-
-    /// Opens the sent-threads list of `instance_id` and records into it, handing back
-    /// the list it displaces so a re-key that fails can put it back. A fork starts from
-    /// its own file, so it continues only the threads it sends or receives itself.
-    pub(crate) fn rebind_sent_threads(&self, instance_id: &str) -> Result<Arc<SentThreads>> {
-        let threads = SentThreads::open(&self.cache_dir, instance_id)?;
-        Ok(self.sent_threads.swap(Arc::new(threads)))
-    }
-
-    /// Records into `threads` again: the infallible half of `rebind_sent_threads`.
-    pub(crate) fn restore_sent_threads(&self, threads: Arc<SentThreads>) {
-        self.sent_threads.store(threads);
     }
 
     /// The share root's serving state: the local size limit, the grant store and the
@@ -1675,9 +1566,14 @@ impl MeshRuntime {
         &self.serving
     }
 
-    /// What this node last heard from each peer: status cards and listing pages.
+    /// What this node last heard from each peer: listing pages and claims.
     pub(crate) fn memory(&self) -> &PeerMemory {
         &self.memory
+    }
+
+    /// The last status card heard from each peer.
+    pub(crate) fn card_memory(&self) -> &CardMemory {
+        &self.card_memory
     }
 
     /// When the background card fetch last asked each session, and which refused it.
@@ -1717,13 +1613,19 @@ impl MeshRuntime {
         }
     }
 
+    /// Takes `destination` as this session's own hash, so a test can make a row the
+    /// transport holds a path to read as the own row: the transport files no path to a
+    /// destination it serves, whoever announces it.
+    #[cfg(all(test, unix))]
+    pub(crate) fn take_as_own_destination(&self, destination: &str) {
+        self.ids.write().destination_hash = destination.to_string();
+    }
+
     pub(crate) fn self_trust_seeded_on_upgrade(&self) -> bool {
         self.self_trust_seeded_on_upgrade
     }
 
     /// The configured display name, as the status card carries it to trusted peers.
-    /// `display_name_on_public` gates announces only; the card is exempt because it
-    /// reaches trusted destinations and nobody else.
     pub(crate) fn display_name(&self) -> Option<&str> {
         self.display_name.as_deref()
     }
@@ -1859,14 +1761,7 @@ impl MeshRuntime {
             .collect()
     }
 
-    /// The connected interfaces by kind only (`lan`, `local`, `private`, `public`), in
-    /// config order; a later connect updates it the same way as `interfaces`.
-    pub(crate) fn interface_kinds(&self) -> Vec<&'static str> {
-        self.connected_interfaces()
-            .map(|status| status.kind)
-            .collect()
-    }
-
+    #[cfg(all(test, unix))]
     fn connected_interfaces(&self) -> impl Iterator<Item = InterfaceStatus> {
         self.interface_states()
             .into_iter()
@@ -1883,21 +1778,15 @@ impl MeshRuntime {
         &self.interface_transitions
     }
 
-    /// The reader of the local rnsd's interface stats, when the node attaches to it or a
-    /// `private` interface dials it: the upstream watch reads through it.
+    /// The reader of the local rnsd's interface stats: the upstream watch reads through it.
     pub(crate) fn rnsd_reader(&self) -> Option<&RnsdLanReader> {
         self.rnsd_lan.as_ref()
     }
 
     /// The reader as everything that judges by rnsd's state takes it (routes, the LAN row,
-    /// the silent-LAN note, the return-home LAN check): always for a node attached to
-    /// rnsd's shared instance, and for one that reaches it only through a `private`
-    /// interface once a read has reached it, so a `private` target on this host that is
-    /// not an rnsd (a tunnel to a remote relay, a relay of its own) changes nothing.
+    /// the silent-LAN note).
     fn rnsd_known(&self) -> Option<&RnsdLanReader> {
-        self.rnsd_lan
-            .as_ref()
-            .filter(|reader| self.rnsd_attached || reader.reads_answered() > 0)
+        self.rnsd_lan.as_ref()
     }
 
     /// This node's routes over `transport`, for reading and replacing a stale path.
@@ -1907,7 +1796,6 @@ impl MeshRuntime {
             rnsd: self.rnsd_known(),
             transitions: &self.interface_transitions,
             book: &self.route_book,
-            own_via_rnsd: self.own_paths_via_rnsd,
         }
     }
 
@@ -1915,220 +1803,33 @@ impl MeshRuntime {
         &self.route_book
     }
 
-    /// The destinations a returned interface asks a shorter route for: the sessions the
-    /// peer table holds that this node trusts, and the filed propagation nodes.
-    fn return_home_wanted(&self) -> HashSet<String> {
-        let mut wanted: HashSet<String> = self
-            .peers
-            .snapshot()
-            .into_iter()
-            .filter(|peer| {
-                self.trust
-                    .authorize(&peer.identity_hash, &peer.destination_hash)
-                    .decision
-                    == Decision::Allow
-            })
-            .map(|peer| peer.destination_hash)
-            .collect();
-        wanted.extend(
-            self.propagation_nodes
-                .snapshot()
-                .into_iter()
-                .map(|record| record.node.destination.address_hash.to_hex_string()),
-        );
-        wanted
-    }
-
     /// After the watch saw rnsd's upstream come back or the host's network change: every
     /// path over the interface that changed (every path, for a network change) is marked
-    /// suspect, so its next request asks the network first, and the trusted sessions and
-    /// filed nodes routed the long way round are asked for over the one that came back,
-    /// each once per transition: `first_sighting` starts a new transition. Runs off the
-    /// watcher, which it never holds up.
-    fn after_upstream_change(self: &Arc<Self>, change: &UpstreamChange, first_sighting: bool) {
-        if first_sighting {
-            self.begin_return_home_transition();
-        }
+    /// suspect, so its next request asks the network first. Runs off the watcher, which it
+    /// never holds up.
+    fn after_upstream_change(self: &Arc<Self>, change: &UpstreamChange) {
         let reconnected = change.reconnected.clone();
         let moved = !change.network_changed.is_empty();
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            let mut affected: Vec<Affected> = reconnected
-                .iter()
-                .cloned()
-                .map(Affected::Interface)
-                .collect();
-            if moved {
-                affected = vec![Affected::Everything];
-            }
-            for affected in &affected {
-                let marked = routes.destinations_over(affected).await;
-                debug!(
-                    "Mesh marked {} path(s) over {affected:?} suspect",
-                    marked.len()
-                );
-                runtime.route_book.mark(marked);
-            }
-            let wanted = runtime.return_home_wanted();
-            for returned in &reconnected {
-                routes
-                    .return_home_rnsd(returned, &wanted, &runtime.return_home_asked)
-                    .await;
-            }
-        });
-        if !change.reconnected.is_empty() {
-            self.warm_held_paths_in_background(false);
-        }
-    }
-
-    /// Whether held path refreshes ask rnsd at all: it is known, and every interface of
-    /// this node reaches the network through it.
-    fn asks_rnsd_for_held_paths(&self) -> bool {
-        #[cfg(test)]
-        if let Some(source) = self.held_path_source() {
-            return source.rnsd_known() && source.own_via_rnsd();
-        }
-        self.own_paths_via_rnsd && self.rnsd_known().is_some()
-    }
-
-    /// Starts a warm-up pass (`warm_held_paths`) on its own task unless one is running,
-    /// and for the join warm-up (`once`) unless one already warmed the paths, so the join
-    /// warm-up is tried again at each upstream poll only after a read went unanswered.
-    /// Nothing starts before rnsd is known or on a node that reaches the network other
-    /// than through it. Whether a pass started.
-    fn warm_held_paths_in_background(self: &Arc<Self>, once: bool) -> bool {
-        if !self.asks_rnsd_for_held_paths() {
-            return false;
-        }
-        let Some(pass) = self.held_path_warm_up.claim(once) else {
-            return false;
-        };
-        self.spawn_route_work(
-            |runtime| async move { pass.finish(runtime.warm_held_paths().await) },
-        );
-        true
-    }
-
-    /// Replaces where held path refreshes read and ask for paths, and what `path_known`
-    /// reads, so a test can play rnsd without one.
-    #[cfg(all(test, unix))]
-    pub(crate) fn set_held_path_source(&self, source: Arc<dyn HeldPathSource>) {
-        *self.held_path_source.lock() = Some(source);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn held_path_source(&self) -> Option<Arc<dyn HeldPathSource>> {
-        self.held_path_source.lock().clone()
-    }
-
-    /// After rnsd's interfaces `down` went down: what each offered is remembered, so return
-    /// home asks over it only for what it reaches shorter once it is back.
-    fn after_upstream_down(self: &Arc<Self>, down: Vec<String>) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            runtime.routes(&transport).remember_rnsd_offers(&down).await;
-        });
-    }
-
-    /// `after_upstream_down` for this node's own in-process interface `iface`.
-    fn after_interface_down(self: &Arc<Self>, iface: AddressHash) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            runtime.routes(&transport).remember_own_offers(iface).await;
-        });
-    }
-
-    /// `after_upstream_down` for LAN interfaces that went from reaching someone to reaching
-    /// nobody (`lost`, as `lan_presence` names them).
-    fn after_lan_lost(self: &Arc<Self>, lost: Vec<String>) {
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            for lan in &lost {
-                if lan == RNSD_LAN {
-                    routes.remember_rnsd_offers(std::slice::from_ref(lan)).await;
-                } else if let Ok(host) = AddressHash::new_from_hex_string(lan) {
-                    routes.remember_own_offers(host).await;
+        self.spawn_with_routes(move |runtime, routes| {
+            Box::pin(async move {
+                let mut affected: Vec<Affected> = reconnected
+                    .iter()
+                    .cloned()
+                    .map(Affected::Interface)
+                    .collect();
+                if moved {
+                    affected = vec![Affected::Everything];
                 }
-            }
-        });
-    }
-
-    /// After a LAN interface went from reaching nobody to reaching someone (`gained`, as
-    /// `lan_presence` names them): the trusted sessions and filed nodes routed the long
-    /// way round are asked for over it, each once per transition; `first_sighting` starts
-    /// a new one.
-    fn after_lan_gained(self: &Arc<Self>, gained: Vec<String>, first_sighting: bool) {
-        if first_sighting {
-            self.begin_return_home_transition();
-        }
-        self.spawn_route_work(move |runtime| async move {
-            let Some(transport) = runtime.transport_handle().await else {
-                return;
-            };
-            let routes = runtime.routes(&transport);
-            let wanted = runtime.return_home_wanted();
-            for lan in &gained {
-                debug!("Mesh LAN interface {lan} reaches hosts again");
-                if lan == RNSD_LAN {
-                    routes
-                        .return_home_rnsd(lan, &wanted, &runtime.return_home_asked)
-                        .await;
-                } else if let Ok(host) = AddressHash::new_from_hex_string(lan) {
-                    routes
-                        .return_home_in_process(host, &wanted, &runtime.return_home_asked)
-                        .await;
+                for affected in &affected {
+                    let marked = routes.destinations_over(affected).await;
+                    debug!(
+                        "Mesh marked {} path(s) over {affected:?} suspect",
+                        marked.len()
+                    );
+                    runtime.route_book.mark(marked);
                 }
-            }
-        });
-    }
-
-    /// What each LAN interface reaches now, for `LanPresence`: every in-process `lan`
-    /// channel by its hash, and the local rnsd's AutoInterfaces (`RNSD_LAN`) as its latest
-    /// reading had them, with no call. `None` for a count that could not be read.
-    pub(crate) async fn lan_presence(&self) -> Vec<(String, Option<u64>)> {
-        let hosts: Vec<AddressHash> = self
-            .interfaces
-            .lock()
-            .await
-            .iter()
-            .filter_map(|iface| match iface {
-                JoinedInterface::Lan { host, .. } => Some(*host),
-                _ => None,
             })
-            .collect();
-        let mut counts = Vec::new();
-        if let Some(transport) = self.transport_handle().await {
-            for host in hosts {
-                counts.push((
-                    host.to_hex_string(),
-                    transport.interface_peer_count(&host).await,
-                ));
-            }
-        }
-        if let Some(lan) = self
-            .rnsd_known()
-            .and_then(RnsdLanReader::reading_seen)
-            .and_then(|reading| reading.lan)
-        {
-            counts.push((
-                RNSD_LAN.to_string(),
-                match lan {
-                    LanReading::Count(hosts) => Some(hosts),
-                    LanReading::Unknown => None,
-                },
-            ));
-        }
-        counts
+        });
     }
 
     /// Runs route work off the caller as a task the node owns: registered, and ended when
@@ -2148,84 +1849,32 @@ impl MeshRuntime {
         }));
     }
 
-    /// Whether an announce for `destination` is worth weighing against the path held: some
-    /// interface is down (rnsd's upstream or one of this node's own), and the destination
-    /// is a session this node trusts or a filed propagation node, the ones a stale route
-    /// costs. No call is made.
-    fn worth_weighing(&self, destination: &str) -> bool {
-        let something_down = self.route_book.any_down()
-            || self.rnsd_known().is_some_and(|reader| {
-                reader
-                    .tcp_interfaces_seen()
-                    .is_some_and(|interfaces| interfaces.iter().any(|interface| !interface.online))
-            });
-        something_down
-            && (self.propagation_nodes.holds(destination, SystemTime::now())
-                || self.peers.get(destination).is_some_and(|peer| {
-                    self.trust
-                        .authorize(&peer.identity_hash, &peer.destination_hash)
-                        .decision
-                        == Decision::Allow
-                }))
-    }
-
-    /// Starts a new transition for return home: the destinations it asked are forgotten,
-    /// unless the last transition began within `GREETING_DEBOUNCE`, which this sighting
-    /// is then part of (an upstream, a LAN and an in-process interface seen back a read
-    /// apart are one network change).
-    fn begin_return_home_transition(&self) {
-        let now = std::time::Instant::now();
-        let mut began = self.return_home_began.lock();
-        if began.is_none_or(|at| now.saturating_duration_since(at) >= GREETING_DEBOUNCE) {
-            self.return_home_asked.lock().clear();
-            *began = Some(now);
-        }
-    }
-
-    /// `after_upstream_change` for an in-process interface that connected again after a
-    /// disconnect: its return is a transition of its own.
-    fn after_interface_back(self: &Arc<Self>, iface: AddressHash) {
-        self.begin_return_home_transition();
+    /// `spawn_route_work` for work that needs the node's routes: the transport is looked up
+    /// on the spawned task, and the work is skipped when the node has none.
+    fn spawn_with_routes<F>(self: &Arc<Self>, work: F)
+    where
+        F: for<'a> FnOnce(&'a Arc<Self>, Routes<'a>) -> RouteWork<'a> + Send + 'static,
+    {
         self.spawn_route_work(move |runtime| async move {
             let Some(transport) = runtime.transport_handle().await else {
                 return;
             };
-            let routes = runtime.routes(&transport);
-            let marked = routes.own_destinations_over(iface).await;
-            runtime.route_book.mark(marked);
-            let wanted = runtime.return_home_wanted();
-            routes
-                .return_home_in_process(iface, &wanted, &runtime.return_home_asked)
-                .await;
+            work(&runtime, runtime.routes(&transport)).await;
         });
     }
 
-    /// Marks every interface row unreachable and retrying, as the watcher does once a
-    /// relay's redials keep failing, for a test that needs a node on no relay now.
-    #[cfg(all(test, unix))]
-    pub(crate) fn mark_interfaces_unreachable(&self) {
-        for status in self.interface_states.write().iter_mut() {
-            status.state = InterfaceState::Unreachable {
-                reason: "the test stopped the relay".to_string(),
-                retrying: true,
-            };
-        }
-    }
-
-    /// Adds a connected `lan` row, for a test of a node that has a LAN interface without
-    /// opening one on the test host's network.
-    #[cfg(all(test, unix))]
-    pub(crate) fn add_lan_row(&self) {
-        self.interface_states.write().push(InterfaceStatus {
-            label: "lan".to_string(),
-            kind: "lan",
-            endpoint: None,
-            state: InterfaceState::Connected,
+    /// `after_upstream_change` for an in-process interface that connected: every own path
+    /// over it is marked suspect.
+    fn after_interface_back(self: &Arc<Self>, iface: AddressHash) {
+        self.spawn_with_routes(move |runtime, routes| {
+            Box::pin(async move {
+                let marked = routes.own_destinations_over(iface).await;
+                runtime.route_book.mark(marked);
+            })
         });
     }
 
-    /// Every interface the interface watcher follows: each TCP client with its status
-    /// handle, each `local` rnsd with its endpoint.
+    /// The local rnsd the interface watcher follows, with its endpoint.
     pub(crate) fn watched_interfaces(&self) -> &[WatchedInterface] {
         &self.watched_interfaces
     }
@@ -2234,39 +1883,26 @@ impl MeshRuntime {
         self.joined_at
     }
 
-    /// What each LAN interface of this node reads now: the in-process `lan` interface
-    /// and the local rnsd's AutoInterfaces, read one caller at a time; an rnsd that runs
-    /// no AutoInterface adds nothing. With them, whether the local rnsd has a TCP client
-    /// interface online. `effort` says how long the rnsd read may take.
-    pub(crate) async fn lan_readings(&self, effort: ReadEffort) -> LanReadings {
-        let lan_hosts: Vec<AddressHash> = self
-            .interfaces
-            .lock()
-            .await
-            .iter()
-            .filter_map(|iface| match iface {
-                JoinedInterface::Lan { host, .. } => Some(*host),
-                _ => None,
-            })
-            .collect();
-        let transport = self.transport.lock().await.clone();
-        lan_readings(transport.as_deref(), &lan_hosts, self.rnsd_known(), effort).await
+    /// What the local rnsd's AutoInterfaces read now, one caller at a time (no count when
+    /// it runs none), and whether it has a TCP client interface online. `effort` says how
+    /// long the rnsd read may take.
+    pub(crate) async fn lan_reading(&self, effort: ReadEffort) -> RnsdReading {
+        lan_reading(self.rnsd_known(), effort).await
     }
 
     /// `LAN_SILENT_NOTE` for an empty result the user asked for: when the peer table holds
     /// no row within `PEER_TTL` at `now`, the ones loaded from disk included, and the node
-    /// is known to sit on no relay, neither a connected `private` or `public` interface
-    /// nor a TCP client the local rnsd's latest reading had online (no call is made; a
-    /// read at join and every later one keep that reading). The node must also have a LAN
-    /// to be silent: a `lan` interface, or a local rnsd whose latest reading had an
-    /// AutoInterface; a node on relays alone never gets the multicast advice. `None`
+    /// is known to sit on no relay: no TCP client the local rnsd's latest reading had
+    /// online (no call is made; a read at join and every later one keep that reading).
+    /// The node must also have a LAN to be silent: a local rnsd whose latest reading had
+    /// an AutoInterface; a node on relays alone never gets the multicast advice. `None`
     /// otherwise.
     ///
     /// When no read has reached the local rnsd yet (the read at join raced an rnsd still
     /// binding its RPC listener, and the quick read did not reach it either), what rnsd
     /// would say is unknown and reads as no relay and a LAN: the user asked why the
-    /// answer is empty, and the multicast hint is the safer reply. A peer on disk or a
-    /// connected relay of this node's own still takes the note away.
+    /// answer is empty, and the multicast hint is the safer reply. A peer on disk still
+    /// takes the note away.
     pub(crate) fn silent_lan_note(&self, now: SystemTime) -> Option<&'static str> {
         self.silent_lan_note_for(now, "an unresolved name", None)
     }
@@ -2277,15 +1913,12 @@ impl MeshRuntime {
         asked: &str,
         quick: Option<QuickRead>,
     ) -> Option<&'static str> {
-        let interfaces = self.interface_states();
         let reading = self.rnsd_known().map(RnsdLanReader::reading_seen);
-        let (rnsd_relay, rnsd_lan) = reading.map_or((false, false), rnsd_note_inputs);
-        let has_lan = rnsd_lan || interfaces.iter().any(|status| status.kind == "lan");
+        let (relay_online, has_lan) = reading.map_or((false, false), rnsd_note_inputs);
         let known = knows_peers(self.listed_peers().iter().map(|peer| peer.last_seen), now);
-        let relayed = on_relay(&interfaces, rnsd_relay);
-        let note = lan_silent_note(known, relayed, has_lan);
+        let note = lan_silent_note(known, relay_online, has_lan);
         debug!(
-            "Mesh silent-LAN note for {asked}: knows_peers {known}, on_relay {relayed}, has_lan {has_lan}; rnsd {}{}; {}",
+            "Mesh silent-LAN note for {asked}: knows_peers {known}, on_relay {relay_online}, has_lan {has_lan}; rnsd {}{}; {}",
             match reading {
                 None => "not attached".to_string(),
                 Some(None) => "never reached (read as no relay and a LAN)".to_string(),
@@ -2372,8 +2005,24 @@ impl MeshRuntime {
         &self.hooks
     }
 
+    /// The shared peer table itself. Outside the mesh a row is read through
+    /// `listed_peer`, `peer_row` or `contact_row`, each saying which view it takes.
+    #[cfg(not(test))]
+    pub(super) fn peers(&self) -> Arc<PeerTable> {
+        self.peers.clone()
+    }
+
+    /// `peers` for the tests outside the mesh, which seed and read the table directly.
+    #[cfg(test)]
     pub(crate) fn peers(&self) -> Arc<PeerTable> {
         self.peers.clone()
+    }
+
+    /// The shared table's row for `destination` as heard, this session's own included
+    /// when a sibling session filed it, for describing what was heard; a contact starts
+    /// from `contact_row` instead.
+    pub(crate) fn peer_row(&self, destination: &str) -> Option<PeerRecord> {
+        self.peers.get(destination)
     }
 
     /// The LXMF propagation nodes heard so far, as `fetch_propagated` chooses among them.
@@ -2410,7 +2059,7 @@ impl MeshRuntime {
     pub(crate) async fn propagation_node_for(
         &self,
         purpose: NodePurpose,
-    ) -> Result<PropagationNode, FetchError> {
+    ) -> Result<PropagationNode, NodeSelectionError> {
         let selected = match purpose {
             NodePurpose::Posting => self.propagation_nodes.select_for_posting(),
             NodePurpose::Fetching => self.propagation_nodes.select(),
@@ -2446,6 +2095,9 @@ impl MeshRuntime {
         });
     }
 
+    /// Open to the rest of the crate because more than the mesh reads the list: the
+    /// `.mesh access` verbs edit it, the views and completion render it, and the envoy
+    /// asks it whether it knows an identity. A contact is judged by `trusted_contact`.
     pub(crate) fn trust(&self) -> Arc<TrustStore> {
         self.trust.clone()
     }
@@ -2458,8 +2110,42 @@ impl MeshRuntime {
     }
 
     /// Where every knock lands, from a link or from a propagation node.
+    #[cfg(not(test))]
+    pub(super) fn knock_gate(&self) -> Arc<KnockGate> {
+        self.knock_gate.clone()
+    }
+
+    /// `knock_gate` for the tests outside the mesh, which plant knocks and read the gate.
+    #[cfg(test)]
     pub(crate) fn knock_gate(&self) -> Arc<KnockGate> {
         self.knock_gate.clone()
+    }
+
+    /// The cached knocks not yet expired at `now`, newest first.
+    pub(crate) fn pending_knocks(&self, now: SystemTime) -> anyhow::Result<Vec<KnockRecord>> {
+        self.knock_gate.cache().list(now)
+    }
+
+    /// Drops what the knock gate holds of `identity`; see `KnockGate::forget_identity`.
+    pub(crate) fn forget_knocks_from(&self, identity: &str) -> anyhow::Result<usize> {
+        self.knock_gate.forget_identity(identity)
+    }
+
+    /// The identities whose knocks the rate limit dropped; see `KnockGate::dropped_knocks`.
+    pub(crate) fn dropped_knocks(&self, now: Instant) -> Vec<DroppedKnocks> {
+        self.knock_gate.dropped_knocks(now)
+    }
+
+    /// Lets each instance of `identity` surface its knock again; see
+    /// `KnockGate::reset_surfaced`.
+    pub(crate) fn reset_knocks_surfaced(&self, identity: &str) {
+        self.knock_gate.reset_surfaced(identity);
+    }
+
+    /// Sheds the cached knocks past their retention or caps as of `now`, returning how
+    /// many went.
+    pub(crate) fn prune_knocks(&self, now: SystemTime) -> anyhow::Result<usize> {
+        self.knock_gate.cache().prune(now)
     }
 
     /// Where peer messages fetched from a propagation node land. Held weakly: the slot
@@ -2572,6 +2258,7 @@ impl MeshRuntime {
                     path_requested: options.path_requested,
                     asked: options.path_requested,
                     foreground: options.foreground,
+                    recovers: true,
                 },
                 |link| {
                     let options = PropagationOptions {
@@ -2604,7 +2291,7 @@ impl MeshRuntime {
             .configured_propagation_nodes()
             .hashes()
             .iter()
-            .any(|hash| hash.eq_ignore_ascii_case(node_hex));
+            .any(|hash| hash.to_hex_string().eq_ignore_ascii_case(node_hex));
         format!(
             "propagation node {}{}",
             short(node_hex),
@@ -2622,29 +2309,44 @@ impl MeshRuntime {
         options: RequestOptions,
     ) -> Result<rmpv::Value, RequestError> {
         let envelope = self.envelope(data).await;
-        self.request_envelope(destination, path, envelope, options)
+        self.request_envelope(destination, path, envelope, options, true)
+            .await
+    }
+
+    /// `request` whose link is tried once: a link that fails or never comes up is
+    /// reported as it is, with no path dropped, asked for or tried again.
+    pub(crate) async fn request_without_recovery(
+        &self,
+        destination: &DestinationDesc,
+        path: &str,
+        data: rmpv::Value,
+        options: RequestOptions,
+    ) -> Result<rmpv::Value, RequestError> {
+        let envelope = self.envelope(data).await;
+        self.request_envelope(destination, path, envelope, options, false)
             .await
     }
 
     /// `request` with the envelope already built. Every request to a peer passes here: a peer
     /// the table knows speaks another protocol is refused before any link is opened, and a
     /// peer that refuses this node's version over the wire is marked so the next request is
-    /// refused here. A link that could not be opened marks the peer's row `no route` until
-    /// a link comes up or it announces again; while marked, the request still runs when the
-    /// transport holds a path. When none is held a path request is sent. A background
+    /// refused here. A request to a peer that said it left still runs when the transport
+    /// holds a path to it. When none is held a path request is sent. A background
     /// request does not wait on it and fails at once, so a peer that is back is reached on
     /// the next attempt. A foreground request, one the user typed, waits on it for up to
     /// `GONE_PATH_GRACE` (never past its link timeout), fails only if no path arrives in
     /// that time, and otherwise links over the path that came back. A link that then
     /// fails is recovered alike for both kinds, as `Routes::recovering` says, so a
     /// background request too may drop its path, ask once and try again; only the wait
-    /// for a gone peer's path is the foreground's.
+    /// for a gone peer's path is the foreground's. Without `recovers` a failed link is
+    /// not recovered at all.
     async fn request_envelope(
         &self,
         destination: &DestinationDesc,
         path: &str,
         envelope: Envelope,
         options: RequestOptions,
+        recovers: bool,
     ) -> Result<rmpv::Value, RequestError> {
         #[cfg(all(test, unix))]
         self.requests_made.lock().push((path.to_string(), options));
@@ -2669,15 +2371,14 @@ impl MeshRuntime {
             .clone()
             .ok_or(RequestError::NotRunning)?;
         let sent = envelope.version;
-        // A peer whose last link failed, or that said it left, is sent a path request. A
-        // foreground request, one the user typed, waits up to `GONE_PATH_GRACE` for the
-        // path; a background request does not wait and fails at once without one. This
-        // grace is the foreground's alone: the recovery below runs for both.
-        let gone = self.peers.link_failed(&dest_hex)
-            || self
-                .peers
-                .get(&dest_hex)
-                .is_some_and(|row| row.left_at.is_some());
+        // A peer that said it left is sent a path request. A foreground request, one the
+        // user typed, waits up to `GONE_PATH_GRACE` for the path; a background request
+        // does not wait and fails at once without one. This grace is the foreground's
+        // alone: the recovery below runs for both.
+        let gone = self
+            .peers
+            .get(&dest_hex)
+            .is_some_and(|row| row.left_at.is_some());
         // Whether a path request went out just before this request's link: the resolve
         // sent one, the caller asked for the unheard peer (`first_contact`), or the
         // request below does. Only then is a link that does not come up a first contact,
@@ -2695,14 +2396,14 @@ impl MeshRuntime {
                     found = transport.await_path(&destination.address_hash, wait, None) => found,
                 };
                 debug!(
-                    "Mesh asked the network for a path to {}, whose last link failed or which said it left, and {} within {:.1} s",
+                    "Mesh asked the network for a path to {}, which said it left, and {} within {:.1} s",
                     short(&dest_hex),
                     if found { "heard one" } else { "heard none" },
                     wait.as_secs_f64()
                 );
             } else {
                 debug!(
-                    "Mesh asked the network for a path to {} without waiting: its last link failed or it said it left, and it has not linked or announced since",
+                    "Mesh asked the network for a path to {} without waiting: it said it left, and it has not linked or announced since",
                     short(&dest_hex)
                 );
             }
@@ -2720,6 +2421,7 @@ impl MeshRuntime {
                 path_requested: options.path_requested,
                 asked,
                 foreground: options.foreground,
+                recovers,
             },
             |link| {
                 link_request(
@@ -2744,7 +2446,7 @@ impl MeshRuntime {
             outcome = request => outcome,
         };
         note_version_refusal(&self.peers, &dest_hex, path, sent, &outcome);
-        note_link_outcome(&self.peers, &dest_hex, outcome, SystemTime::now())
+        note_recently_seen(&self.peers, &dest_hex, outcome, SystemTime::now())
     }
 
     /// `body` in the envelope naming the instance this node speaks for right now, read per
@@ -2893,7 +2595,7 @@ impl MeshRuntime {
     pub(crate) async fn fetch_propagated(
         &self,
         sink: &dyn InboundSink,
-    ) -> Result<FetchReport, FetchError> {
+    ) -> Result<FetchReport, SyncError> {
         self.fetch_propagated_from(sink, None, false).await
     }
 
@@ -2904,25 +2606,24 @@ impl MeshRuntime {
         sink: &dyn InboundSink,
         node: Option<PropagationNode>,
         foreground: bool,
-    ) -> Result<FetchReport, FetchError> {
+    ) -> Result<FetchReport, SyncError> {
         let Ok(_fetching) = self.fetching.try_lock() else {
-            return Err(FetchError::AlreadyRunning);
+            return Err(SyncError::AlreadyRunning);
         };
-        let store_path = mesh_cache_dir(&self.cache_dir).join("propagation.json");
-        let _lock = propagation_fetch::FetchLock::acquire(&store_path)?;
+        let lock = propagation_fetch::FetchLock::acquire(&self.cache_dir)?;
         let transport = self
             .transport
             .lock()
             .await
             .clone()
-            .ok_or(FetchError::Link(RequestError::NotRunning))?;
+            .ok_or(SyncError::Link(RequestError::NotRunning))?;
         let rotating = node.is_none();
         let node = match node {
             Some(node) => node,
             None => self.propagation_node_for(NodePurpose::Fetching).await?,
         };
         let outcome = self
-            .fetch_from_node(sink, &transport, &node, store_path, foreground)
+            .fetch_from_node(sink, &transport, &node, lock, foreground)
             .await;
         if moves_fetch_turn(rotating, &outcome) {
             self.propagation_nodes.advance_fetch_turn();
@@ -2935,12 +2636,12 @@ impl MeshRuntime {
         sink: &dyn InboundSink,
         transport: &Arc<Transport>,
         node: &PropagationNode,
-        store_path: PathBuf,
+        lock: propagation_fetch::FetchLock,
         foreground: bool,
-    ) -> Result<FetchReport, FetchError> {
-        let store = propagation_fetch::FetchStore::load(store_path, SystemTime::now())?;
+    ) -> Result<FetchReport, SyncError> {
+        let store = propagation_fetch::FetchStore::open_locked(lock, SystemTime::now())?;
         let cancel = self.cancellation_token();
-        let asked = request_path_to_node(transport, node, &cancel, FetchError::Cancelled).await?;
+        let asked = request_path_to_node(transport, node, &cancel, SyncError::Cancelled).await?;
         let peers = PeerRouting {
             trust: &self.trust,
             surface: self.peer_surface.lock().as_ref().and_then(Weak::upgrade),
@@ -2977,6 +2678,7 @@ impl MeshRuntime {
                     path_requested: defaults.path_requested,
                     asked: defaults.path_requested,
                     foreground,
+                    recovers: true,
                 },
                 |link| {
                     let options = FetchOptions {
@@ -3033,13 +2735,13 @@ impl MeshRuntime {
             return Ok(false);
         }
         let transport = self.running_transport().await?;
-        timeout(REKEY_GRACE, self.send_announce(&mut state, &transport))
+        timeout(ANNOUNCE_STAMP_GRACE, self.send_announce(&mut state, &transport))
             .await
             .map_err(|_| {
                 anyhow!(
                     "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                     state.hash.to_hex_string(),
-                    REKEY_GRACE.as_secs()
+                    ANNOUNCE_STAMP_GRACE.as_secs()
                 )
             })??;
         Ok(true)
@@ -3061,7 +2763,7 @@ impl MeshRuntime {
         let state = self.destination.lock().await;
         let transport = self.running_transport().await?;
         timeout(
-            REKEY_GRACE,
+            ANNOUNCE_STAMP_GRACE,
             announce_destination(
                 &transport,
                 &state.dest,
@@ -3075,7 +2777,7 @@ impl MeshRuntime {
             anyhow!(
                 "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                 state.hash.to_hex_string(),
-                REKEY_GRACE.as_secs()
+                ANNOUNCE_STAMP_GRACE.as_secs()
             )
         })??;
         Ok(())
@@ -3187,7 +2889,12 @@ impl MeshRuntime {
         }
         if self.announce {
             // With `last_announce` still `None`, the next heartbeat tick announces the fork.
-            match timeout_at(deadline, self.send_announce(&mut state, &transport)).await {
+            match timeout(
+                ANNOUNCE_STAMP_GRACE,
+                self.send_announce(&mut state, &transport),
+            )
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => warn!(
                     "Failed to announce mesh node {} for fork instance {} after re-keying; the heartbeat will announce it: {}",
@@ -3199,7 +2906,7 @@ impl MeshRuntime {
                     "Mesh node {} did not announce fork instance {} within {}s of re-keying; the heartbeat will announce it",
                     short(&self.fingerprint),
                     state.instance_id,
-                    REKEY_GRACE.as_secs()
+                    ANNOUNCE_STAMP_GRACE.as_secs()
                 ),
             }
         }
@@ -3240,35 +2947,14 @@ impl MeshRuntime {
         let deadline = tokio::time::Instant::now() + SHUTDOWN_GRACE;
         let deadline = stop_transport(transport, interfaces, deadline).await;
         drain_request_handlers(&self.request_handler, deadline).await;
-        instances::unregister(&self.cache_dir, &state.instance_id);
+        InstanceScope::new(&self.cache_dir, &state.instance_id).unregister();
         state.lock = None;
         *self.identity_lock.lock() = None;
         let instance_id = state.instance_id.clone();
         let destination_hex = state.hash.to_hex_string();
-        // The tables' writes may wait on another process's file lock, so they run off
-        // the async workers; nothing past this point needs the destination.
+        // Nothing past this point needs the destination.
         drop(state);
-        let persisted = tokio::task::spawn_blocking({
-            let peers = Arc::clone(&self.peers);
-            let propagation_nodes = Arc::clone(&self.propagation_nodes);
-            move || {
-                let persisted = peers.persist_if_dirty();
-                propagation_nodes.persist_if_dirty_or_warn(PersistTrigger::Stop);
-                persisted
-            }
-        })
-        .await;
-        match persisted {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => warn!(
-                "Failed to persist the mesh peer table on stop: {}",
-                redact_hashes(&format!("{err:#}"))
-            ),
-            Err(err) => warn!(
-                "Mesh peer table write on stop did not finish: {}",
-                redact_hashes(&err.to_string())
-            ),
-        }
+        persist_tables(&self.peers, &self.propagation_nodes, PersistTrigger::Stop).await;
         debug!(
             "Stopped mesh node {} (instance {instance_id}, destination {})",
             short(&self.fingerprint),
@@ -3287,8 +2973,46 @@ pub(crate) fn session_destination_name(instance_id: &str) -> DestinationName {
     DestinationName::new(SCOPE_APP_NAME, &format!("session.{instance_id}"))
 }
 
+/// The stamps a node's transport emits and requires outside tests: Python RNS 1.6.2's, so
+/// announces and link requests are stamped and unstamped ones are refused, as a 1.6.2
+/// peer refuses ours without them.
+pub(crate) fn production_stamp_policy() -> StampPolicy {
+    StampPolicy::python_1_6_2()
+}
+
+/// The stamp policy of transports built in tests. Nothing is stamped or required: an
+/// emitting policy grinds every announce stamp to at least value 25 (the transport clamps a
+/// destination's target value there), which unit tests cannot afford per node. Tests that
+/// talk to the Python reference start their nodes with `production_stamp_policy`.
+#[cfg(test)]
+pub(crate) fn test_stamp_policy() -> StampPolicy {
+    StampPolicy::disabled()
+}
+
+/// Every transport this program builds, stamping as `policy` says.
+pub(crate) fn transport_config_with(
+    name: &str,
+    identity: &TransportIdentity,
+    broadcast: bool,
+    policy: StampPolicy,
+) -> TransportConfig {
+    let mut config = TransportConfig::new(name, identity, broadcast);
+    config.set_stamp_policy(policy);
+    config
+}
+
+/// `transport_config_with` under `test_stamp_policy`.
+#[cfg(test)]
+pub(crate) fn transport_config(
+    name: &str,
+    identity: &TransportIdentity,
+    broadcast: bool,
+) -> TransportConfig {
+    transport_config_with(name, identity, broadcast, test_stamp_policy())
+}
+
 /// Arms a session destination with the responder's caps on what it accepts and what it
-/// sends. With `MAX_REQUEST_PAYLOAD_BYTES`, coyote-rns-transport 0.18.5 refuses an oversize
+/// sends. With `MAX_REQUEST_PAYLOAD_BYTES`, coyote-rns-transport 0.19.1 refuses an oversize
 /// request at the advertisement, before it reaches a handler (a request that travels as a
 /// resource; a packet-form one over the cap is dropped). With `MAX_FETCH_RESPONSE_BYTES`,
 /// the widest bound any requester accepts, a reply no peer could take is refused before it
@@ -3412,15 +3136,31 @@ async fn announce_destination(
             hash.to_hex_string()
         );
     }
-    transport
-        .try_send_announce(dest, Some(app_data))
-        .await
-        .map_err(|err| {
-            anyhow!(
-                "Failed to build the mesh announce for destination {}: {err}",
-                hash.to_hex_string()
-            )
-        })?;
+    #[cfg(all(test, unix))]
+    {
+        let delay = DELAY_NEXT_ANNOUNCE_OF.lock().remove(hash);
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+    match transport.try_send_announce(dest, Some(app_data)).await {
+        Ok(()) => {}
+        // The transport defers an announce made in the same second as the last one and
+        // throttles any other while that one waits; the waiting one carries the same
+        // app data, so this request is met by it rather than failed. It is not stored in
+        // `last_announce_at`, which then still holds the moment the pending one was made.
+        Err(RnsError::AnnounceThrottled) => {
+            debug!(
+                "Mesh announce for destination {} coalesced into the one already pending",
+                short(&hash.to_hex_string())
+            );
+            return Ok(Instant::now());
+        }
+        Err(err) => bail!(
+            "Failed to build the mesh announce for destination {}: {err}",
+            hash.to_hex_string()
+        ),
+    }
     last_announce_at.store(Some(Arc::new(SystemTime::now())));
     debug!(
         "Sent mesh announce for destination {}",
@@ -3441,6 +3181,19 @@ static FAIL_NEXT_ANNOUNCE_OF: std::sync::LazyLock<parking_lot::Mutex<HashSet<Add
 #[cfg(all(test, unix))]
 pub(crate) fn fail_next_announce_of(hash: AddressHash) {
     FAIL_NEXT_ANNOUNCE_OF.lock().insert(hash);
+}
+
+/// How long the next announce of each destination waits before it is built, standing in
+/// for a stamp that takes that long to grind; that announce consumes its own entry.
+#[cfg(all(test, unix))]
+static DELAY_NEXT_ANNOUNCE_OF: std::sync::LazyLock<
+    parking_lot::Mutex<HashMap<AddressHash, Duration>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Makes the next announce of destination `hash` wait `delay` before it is built.
+#[cfg(all(test, unix))]
+pub(crate) fn delay_next_announce_of(hash: AddressHash, delay: Duration) {
+    DELAY_NEXT_ANNOUNCE_OF.lock().insert(hash, delay);
 }
 
 /// How many abandoned starts saw their request handlers drained before the grace window
@@ -3503,169 +3256,54 @@ fn seed_own_grant(trust: &TrustStore, fingerprint: &str, minted: bool) -> bool {
     }
 }
 
-/// `alone` is set when `plan` is the only configured interface, so a failure to join it
-/// refuses the start.
-async fn join_interface(
-    transport: &Transport,
-    plan: &InterfacePlan,
-    options: &NodeOptions,
-    alone: bool,
-) -> Joined {
-    let joined = match plan {
-        InterfacePlan::Lan => join_lan(transport).await,
-        InterfacePlan::Local { endpoint } => {
-            join_local(transport, endpoint, options.connect_timeout, alone).await
-        }
-        InterfacePlan::Tcp { kind, endpoint } => {
-            join_tcp(transport, kind, endpoint, options.connect_timeout).await
-        }
-    };
-    match &joined {
-        Joined::Connected(_) | Joined::Attached { .. } => {
-            debug!("Joined mesh interface {}", plan.label());
-        }
-        Joined::Dialing { reason, .. } => warn!(
-            "Mesh interface {} is attached but not connected yet; its client keeps dialing: {reason}",
-            plan.label()
-        ),
-        Joined::Pending { reason, .. } => warn!(
-            "Mesh interface {} is unreachable and keeps reconnecting: {reason}",
-            plan.label()
-        ),
-        Joined::NotReached { reason, .. } => warn!(
-            "Mesh interface {} could not be attached and is not retried: {reason}",
-            plan.label()
-        ),
-        Joined::Failed { reason, .. } => {
-            warn!("Mesh interface {} was not attached: {reason}", plan.label());
-        }
-    }
-    joined
-}
-
-/// Appended to the refusal when every configured relay is on loopback and none answered.
-fn loopback_hint(endpoint: &str) -> String {
-    format!(
-        " Nothing is listening on {endpoint}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-    )
-}
-
-async fn join_lan(transport: &Transport) -> Joined {
-    let plan = match AutoRuntimePlan::from_system(
-        AutoInterfaceConfig::default(),
-        AutoInterfaceDeviceFilter::default(),
-    ) {
-        Ok(plan) => plan,
-        Err(err) => {
-            return Joined::Failed {
-                reason: err.to_string(),
-                message: format!(
-                    "Failed to enumerate network interfaces for the mesh lan interface: {err}. Remove the lan entry from mesh.interfaces or fix the host's networking."
-                ),
-            };
-        }
-    };
-    let manager = transport.iface_manager();
-    let channel = manager.lock().await.new_channel_with_role_and_mode(
-        LAN_CHANNEL_CAPACITY,
-        IfaceRole::Multicast,
-        InterfaceMode::default(),
-    );
-    let host_iface = channel.address;
-    let bridge = AutoInterfaceTransportRuntime::from_channel(channel, manager);
-    match plan
-        .spawn_discovery_runtime_with_native_scope_ids_and_transport(Some(bridge), None)
-        .await
-    {
-        Ok(runtime) => Joined::Connected(JoinedInterface::Lan {
-            runtime,
-            host: host_iface,
-        }),
-        Err(err) => {
-            detach_interface(
-                transport,
-                host_iface,
-                "lan",
-                tokio::time::Instant::now() + SHUTDOWN_GRACE,
-            )
-            .await;
-            Joined::Failed {
-                reason: err.to_string(),
-                message: lan_bind_failure_message(&err),
-            }
-        }
-    }
-}
-
-fn lan_bind_failure_message(err: &dyn fmt::Display) -> String {
-    format!(
-        "Failed to bind the mesh lan interface: {err}. Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment."
-    )
-}
-
 /// Attaches the transport to rnsd's shared instance at `endpoint` as a shared-instance
 /// client and waits up to `connect_timeout` for that client's first `Connected`. The
 /// attach returns once the client task is spawned, not once it has a stream, so the
-/// client's own event is what decides `Connected` at start; a client still dialing when
-/// the wait runs out stays attached, with its events left on the receiver for the
-/// watcher, and the last dial failure it reported during the wait is the reason the row
-/// and the refusal carry. From there the client's state events drive the row, and the
-/// transport owns redialing and re-announcing. When the rnsd is the only interface
-/// (`alone`), the first dial failure ends the wait: the start is refused on it, as
-/// quickly as the failed dial, rather than after the whole `connect_timeout`.
+/// client's own event is what decides `Connected` at start. From there the client's
+/// state events drive the row, and the transport owns redialing and re-announcing. The
+/// first dial failure ends the wait: the start is refused on it, as quickly as the
+/// failed dial, rather than after the whole `connect_timeout`.
 async fn join_local(
     transport: &Transport,
     endpoint: &LocalEndpoint,
     connect_timeout: Duration,
-    alone: bool,
 ) -> Joined {
-    let not_reachable = |reason: &str| {
-        format!(
-            "Local rnsd at {endpoint} (type: local) is not reachable: {reason}. This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.interfaces."
-        )
-    };
-    let not_reached = |reason: String| Joined::NotReached {
-        message: not_reachable(&reason),
-        reason,
+    let not_reached = |reason: &str| Joined::NotReached {
+        message: format!(
+            "{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}"
+        ),
     };
     let mut events = match attach_local(transport, endpoint).await {
         Ok(events) => events,
-        Err(reason) => return not_reached(reason),
+        Err(reason) => return not_reached(&reason),
     };
     let deadline = tokio::time::Instant::now() + connect_timeout;
-    let dial_failure = match await_local_start(&mut events, deadline, alone, endpoint).await {
-        LocalStart::Connected => {
-            return Joined::Attached {
-                label: local_label(endpoint),
-                endpoint: endpoint.clone(),
-                events,
-            };
-        }
-        LocalStart::NotConnected { dial_failure } => dial_failure,
-        LocalStart::StoppedReporting => {
-            return not_reached("the shared-instance client stopped reporting".to_string());
-        }
-    };
-    let reason = dial_failure
-        .as_ref()
-        .map(|failure| failure.reason.clone())
-        .unwrap_or_else(|| format!("the client did not connect within {connect_timeout:?}"));
-    Joined::Dialing {
-        label: local_label(endpoint),
-        endpoint: endpoint.clone(),
-        events,
-        dial_failure,
-        message: not_reachable(&reason),
-        reason,
+    match await_local_start(&mut events, deadline, endpoint).await {
+        LocalStart::Connected => Joined::Attached {
+            label: local_label(endpoint),
+            events,
+        },
+        LocalStart::NotConnected {
+            dial_failure: Some(failure),
+        } => not_reached(&failure.reason),
+        LocalStart::NotConnected { dial_failure: None } => not_reached(&format!(
+            "the client did not connect within {connect_timeout:?}"
+        )),
+        LocalStart::StoppedReporting => not_reached("the shared-instance client stopped reporting"),
     }
 }
+
+/// The text `join_local` puts around the endpoint and the reason rnsd did not answer.
+pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "Local rnsd at ";
+pub(crate) const LOCAL_JOIN_FAILURE_REASON: &str = " is not reachable: ";
+pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd.";
 
 /// How a `local` client's start wait ended.
 #[derive(Debug, PartialEq, Eq)]
 enum LocalStart {
     Connected,
-    /// The wait ran out, or the first dial failed while the rnsd is the only interface;
-    /// `dial_failure` is the last dial that failed, `None` when none had.
+    /// The wait ran out, or the first dial failed; `dial_failure` is that dial, `None`
+    /// when none had.
     NotConnected {
         dial_failure: Option<DialFailure>,
     },
@@ -3673,28 +3311,24 @@ enum LocalStart {
     StoppedReporting,
 }
 
-/// Reads a `local` client's state events until its first `Connected` or `deadline`.
-/// When the rnsd is the only interface (`alone`) the first dial failure ends the wait,
-/// since the start is refused either way.
+/// Reads a `local` client's state events until its first `Connected`, its first dial
+/// failure or `deadline`.
 async fn await_local_start(
     events: &mut mpsc::Receiver<SharedInstanceEvent>,
     deadline: tokio::time::Instant,
-    alone: bool,
     endpoint: &LocalEndpoint,
 ) -> LocalStart {
-    let mut dial_failure = None;
     loop {
         match timeout_at(deadline, events.recv()).await {
             Ok(Some(SharedInstanceEvent::Connected)) => return LocalStart::Connected,
             Ok(Some(SharedInstanceEvent::DialFailed { reason })) => {
-                dial_failure = Some(DialFailure::of(reason, endpoint));
-                if alone {
-                    return LocalStart::NotConnected { dial_failure };
-                }
+                return LocalStart::NotConnected {
+                    dial_failure: Some(DialFailure::of(reason, endpoint)),
+                };
             }
             Ok(Some(_)) => {}
             Ok(None) => return LocalStart::StoppedReporting,
-            Err(_) => return LocalStart::NotConnected { dial_failure },
+            Err(_) => return LocalStart::NotConnected { dial_failure: None },
         }
     }
 }
@@ -3757,121 +3391,21 @@ fn dial_failure_sentence(kind: DialFailureKind, endpoint: &LocalEndpoint) -> Str
     }
 }
 
-/// Joins a TCP relay. The first connect is what the bounded wait below reads off
-/// `status`; from there the client's events on the transport's interface events drive
-/// the row.
-async fn join_tcp(
-    transport: &Transport,
-    kind: &'static str,
-    endpoint: &str,
-    connect_timeout: Duration,
-) -> Joined {
-    let client = TcpClient::new(endpoint).with_connect_timeout(connect_timeout);
-    let status = client.runtime_status_handle();
-    let context = transport.iface_manager().lock().await.new_context(client);
-    let hash = *context.channel.address();
-    let handle = tokio::spawn(TcpClient::spawn(context));
-    let label = format!("{kind} {endpoint}");
-
-    let deadline = Instant::now() + connect_timeout + Duration::from_secs(1);
-    let reason = loop {
-        let snapshot = status.to_json();
-        match snapshot["stream_state"].as_str() {
-            Some("connected") => {
-                return Joined::Connected(JoinedInterface::Tcp {
-                    hash,
-                    handle,
-                    label,
-                    status,
-                });
-            }
-            // The client's first connect failed; it now retries forever on its own.
-            Some("reconnecting" | "closed") => {
-                break snapshot["last_error"]
-                    .as_str()
-                    .unwrap_or("connection refused")
-                    .to_string();
-            }
-            _ if Instant::now() >= deadline => break "connection timed out".to_string(),
-            _ => sleep(CONNECT_POLL).await,
-        }
-    };
-    let message = format!(
-        "Mesh relay {endpoint} (type: {kind}) is unreachable: {reason}. This session cannot join the mesh until that relay is reachable; fix mesh.interfaces or the relay."
-    );
-    Joined::Pending {
-        iface: JoinedInterface::Tcp {
-            hash,
-            handle,
-            label,
-            status,
-        },
-        reason,
-        message,
-    }
-}
-
-/// Detaches the interface at `iface` from the transport, giving up at `deadline`; `false`
-/// when it did not go.
-async fn detach_interface(
-    transport: &Transport,
-    iface: AddressHash,
-    label: &str,
-    deadline: tokio::time::Instant,
-) -> bool {
-    if timeout_at(deadline, transport.stop_interface(iface))
-        .await
-        .is_err()
-    {
-        warn!(
-            "Mesh interface {label} could not be detached from the transport within {}s",
-            SHUTDOWN_GRACE.as_secs()
-        );
-        return false;
-    }
-    true
-}
-
-/// Stops `transport` with every interface joined to it. The LAN discovery runtime is
-/// Coyote's own and goes first; `Transport::stop` then detaches every interface, which
-/// also cancels the TCP client tasks Coyote spawned, and those are joined under
-/// `deadline` since the transport's own wait does not cover them. `deadline` is taken by
-/// the caller before the transport stops and bounds the transport's stop and the client
-/// joins together, except that the joins keep at least `POST_STOP_GRACE` after the stop
-/// returns; a client still running past that is aborted with a warning. Returns the
-/// deadline the joins used, for whatever the caller still bounds after them.
+/// Stops `transport` with every interface joined to it; `Transport::stop` detaches the
+/// shared-instance client. `deadline` is taken by the caller before the transport stops
+/// and is returned at least `POST_STOP_GRACE` after the stop, for whatever the caller
+/// still bounds after it.
 async fn stop_transport(
     transport: Arc<Transport>,
     interfaces: Vec<JoinedInterface>,
     deadline: tokio::time::Instant,
 ) -> tokio::time::Instant {
-    let mut left = Vec::with_capacity(interfaces.len());
-    let mut clients = Vec::new();
-    for iface in interfaces {
-        match iface {
-            JoinedInterface::Lan { runtime, .. } => {
-                runtime.stop().await;
-                left.push("lan".to_string());
-            }
-            JoinedInterface::Local { label, .. } => left.push(label),
-            JoinedInterface::Tcp { handle, label, .. } => clients.push((handle, label)),
-        }
-    }
     transport.stop().await;
     drop(transport);
-    let deadline = deadline.max(tokio::time::Instant::now() + POST_STOP_GRACE);
-    for label in left {
+    for JoinedInterface::Local { label } in interfaces {
         debug!("Left mesh interface {label}");
     }
-    for (mut handle, label) in clients {
-        if timeout_at(deadline, &mut handle).await.is_err() {
-            handle.abort();
-            warn!("Mesh interface {label} did not stop within the shutdown window; aborted it");
-            continue;
-        }
-        debug!("Left mesh interface {label}");
-    }
-    deadline
+    deadline.max(tokio::time::Instant::now() + POST_STOP_GRACE)
 }
 
 /// What `record_announce` read off a Coyote announce and did with it.
@@ -4080,7 +3614,7 @@ impl DiscoveredThrottle {
 /// Where a heard announce goes: the peer table, the trust list's sightings, and
 /// `mesh.peer.discovered`, trusted or not, compatible or not, as far as the throttle
 /// lets it through. An announce the peer sent as a path response goes to the peer table's
-/// route facts only.
+/// route facts only, unless it is newer than anything the row's instance said this run.
 struct AnnounceFiler<'a> {
     peers: &'a PeerTable,
     trust: &'a TrustStore,
@@ -4089,14 +3623,17 @@ struct AnnounceFiler<'a> {
 }
 
 impl AnnounceFiler<'_> {
-    /// Files a heard announce by what its stamp says. A fresh one files as `file`, or as
-    /// `file_path_response` for a path response, and its stamp is noted against the row.
-    /// A replay, which a relay may send long after the instance left, files route facts
-    /// only and reads `None`: it is no sighting. A plain copy of an announce heard so far
-    /// only as a path response is no replay, so it files as presence once. A path
-    /// response for a known row that the instance did not make about now, by the learnt
-    /// clock offset, refreshes the route without counting as presence: a relay may answer
-    /// from a copy this run never heard, stored before the instance left.
+    /// Files a heard announce by what its stamp says, and notes a fresh stamp against the
+    /// row. A replay, which a relay may send long after the instance left, files route
+    /// facts only and reads `None`: it is no sighting. An announce of either kind made no
+    /// later than the row's farewell, which a relay may forward after it, follows the
+    /// route and leaves the mark in place. Otherwise a plain announce files as `file`, and
+    /// so does a path response for a destination without a row or one emitted after the
+    /// newest announce this run holds for the row. Any other path response for a known
+    /// row is no sighting, since a relay may answer from a copy it stored and a restart
+    /// holds no announce to compare with: it files as `file_path_response` when the
+    /// instance made it about now by the learnt clock offset, and only follows the route
+    /// otherwise.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -4107,24 +3644,24 @@ impl AnnounceFiler<'_> {
         now: SystemTime,
     ) -> Option<PeerChange> {
         let destination_hash = announced.destination_hash.clone();
-        if self
-            .peers
-            .is_replay(&destination_hash, &stamp, !path_response)
-        {
+        if self.peers.is_replay(&destination_hash, &stamp) {
             self.follow_replay(announced, app_data, hops);
             return None;
         }
-        let change = if path_response
-            && self.peers.get(&destination_hash).is_some()
-            && !self
-                .peers
-                .emission_is_current(&destination_hash, &stamp, now)
-        {
+        let change = if self.peers.emitted_before_left(&destination_hash, &stamp) {
             self.follow_path_response(announced, app_data, hops, now)
-        } else if path_response {
+        } else if !path_response
+            || self.peers.get(&destination_hash).is_none()
+            || self.peers.emitted_after_latest(&destination_hash, &stamp)
+        {
+            self.file(announced, app_data, hops, now)
+        } else if self
+            .peers
+            .emission_is_current(&destination_hash, &stamp, now)
+        {
             self.file_path_response(announced, app_data, hops, now)
         } else {
-            self.file(announced, app_data, hops, now)
+            self.follow_path_response(announced, app_data, hops, now)
         }?;
         self.peers
             .note_stamp(&destination_hash, stamp, !path_response, now);
@@ -4132,7 +3669,7 @@ impl AnnounceFiler<'_> {
     }
 
     /// `file_path_response` for a known row without the presence: route facts and the
-    /// key-change check only.
+    /// key-change check only. An announce made before the row's farewell files this way too.
     fn follow_path_response(
         &mut self,
         announced: AnnouncedDestination,
@@ -4153,10 +3690,8 @@ impl AnnounceFiler<'_> {
         if !followed {
             return self.file(announced, app_data, hops, now);
         }
-        self.peers
-            .note_route_alive(&announced.destination_hash, now);
         debug!(
-            "Followed the route to session {} from a path response it may not have made now",
+            "Followed the route to session {} from an announce it may not have made now",
             short(&announced.destination_hash)
         );
         self.note_key_change(&announced.identity_hash, &announced.name_hash, now);
@@ -4258,19 +3793,9 @@ impl AnnounceFiler<'_> {
         else {
             return;
         };
-        // The line the owner gets says how the identity fares when it asks, so it is
-        // judged as its request would be.
-        let outcome = match self
-            .trust
-            .authorize_origin_at(&identity, &name_hash_bytes, now)
-            .verdict
-            .decision
-        {
-            Decision::Allow => KeyChangeOutcome::Served,
-            Decision::Refuse => KeyChangeOutcome::Refused,
-        };
         self.trust
-            .note_key_change(identity_hash, name_hash, outcome, now);
+            .judge_origin(&identity, &name_hash_bytes, now, Mark::Always)
+            .mark(identity_hash, name_hash);
     }
 }
 
@@ -4327,55 +3852,29 @@ fn note_version_refusal(
     );
 }
 
-/// Files what one request learned about the link to `dest_hex`: a link that never came up
-/// marks the row `no route`, and one that came up, whatever the request's own fate, lifts
-/// the mark. A link that did not come up says the peer may have left the mesh when its
-/// row was heard within `PEER_STALE_AFTER` of `now`.
-fn note_link_outcome(
+/// A link to `dest_hex` that did not come up says the peer may have left the mesh when its
+/// row was heard within `PEER_STALE_AFTER` of `now`; every other outcome is returned as it
+/// is.
+fn note_recently_seen(
     peers: &PeerTable,
     dest_hex: &str,
     mut outcome: Result<rmpv::Value, RequestError>,
     now: SystemTime,
 ) -> Result<rmpv::Value, RequestError> {
-    match &mut outcome {
-        // A link tried again over a route just asked for, or right after a path request,
-        // is the far-session case and never reads as the session having left, unless its row
-        // said it left: that keeps today's wording.
-        Err(RequestError::LinkActivationTimeout {
-            recently_seen,
-            retried_to,
-            ..
-        }) => {
-            let row = peers.get(dest_hex);
-            if row.as_ref().is_some_and(|row| row.left_at.is_some()) {
-                *retried_to = None;
-            }
-            *recently_seen = retried_to.is_none() && row.is_some_and(|peer| !peer.is_stale(now));
-            peers.mark_link_failed(dest_hex);
+    // A link tried again over a route just asked for, or right after a path request, is
+    // the far-session case and never reads as the session having left, unless its row
+    // said it left.
+    if let Err(RequestError::LinkActivationTimeout {
+        recently_seen,
+        retried_to,
+        ..
+    }) = &mut outcome
+    {
+        let row = peers.get(dest_hex);
+        if row.as_ref().is_some_and(|row| row.left_at.is_some()) {
+            *retried_to = None;
         }
-        Err(RequestError::LinkNotOpened(_)) => peers.mark_link_failed(dest_hex),
-        Ok(_)
-        | Err(
-            RequestError::Timeout { .. }
-            | RequestError::LateLinkUnanswered { .. }
-            | RequestError::IdentifyTimeout { .. }
-            | RequestError::ResponseIncomplete { .. }
-            | RequestError::RequestIncomplete { .. }
-            | RequestError::LinkFailed(_)
-            | RequestError::LinkDropped
-            | RequestError::LinkClosed
-            | RequestError::ResponseOversize { .. }
-            | RequestError::Decode(_)
-            | RequestError::Refused(_)
-            | RequestError::UnsupportedVersion { .. },
-        ) => peers.clear_link_failed(dest_hex),
-        Err(
-            RequestError::LocalTimeout { .. }
-            | RequestError::Oversize { .. }
-            | RequestError::Send(_)
-            | RequestError::NotRunning
-            | RequestError::Shutdown,
-        ) => {}
+        *recently_seen = retried_to.is_none() && row.is_some_and(|peer| !peer.is_stale(now));
     }
     outcome
 }
@@ -4409,22 +3908,6 @@ async fn receive_announces(
         };
         let desc = event.destination.lock().await.desc;
         let now = SystemTime::now();
-        // A path held over an interface that is down gives way to this one, which arrived
-        // over an interface that is up; weighed off the receiver, which never waits on it.
-        if let Some(runtime) = runtime.upgrade()
-            && runtime.worth_weighing(&desc.address_hash.to_hex_string())
-        {
-            let destination = desc.address_hash;
-            let arrival = AddressHash::new_from_slice(&event.interface);
-            runtime.spawn_route_work(move |runtime| async move {
-                if let Some(transport) = runtime.transport_handle().await {
-                    runtime
-                        .routes(&transport)
-                        .prefer_up(&destination, arrival)
-                        .await;
-                }
-            });
-        }
         if propagation_nodes.observe_announce(
             &desc,
             event.app_data.as_slice(),
@@ -4444,7 +3927,6 @@ async fn receive_announces(
         let destination = announced.destination_hash.clone();
         let known = peers.get(&destination);
         let had_left = known.as_ref().is_some_and(|row| row.left_at.is_some());
-        let unrouted = had_left || peers.link_failed(&destination);
         let stamp = AnnounceStamp {
             emitted: event.emitted,
             blob: event.random_blob,
@@ -4459,7 +3941,10 @@ async fn receive_announces(
                 now,
             )
             .is_some();
-        if had_left && filed && !event.is_path_response {
+        let still_left = peers
+            .get(&destination)
+            .is_some_and(|row| row.left_at.is_some());
+        if had_left && filed && !still_left {
             note_return(&runtime, &destination);
         }
         if filed && let Some(runtime) = runtime.upgrade() {
@@ -4468,7 +3953,7 @@ async fn receive_announces(
             let reheard = known.as_ref().is_some_and(|row| {
                 !row.identity_hash
                     .eq_ignore_ascii_case(runtime.fingerprint())
-            }) && (unrouted || !runtime.card_cadence().heard_in_run(&destination));
+            }) && (had_left || !runtime.card_cadence().heard_in_run(&destination));
             let trigger = if reheard {
                 CardTrigger::Reheard
             } else if event.is_path_response {
@@ -4513,11 +3998,18 @@ struct AllowedRequestHook {
 }
 
 impl AllowObserver for AllowedRequestHook {
-    fn allowed(&self, destination: &AddressHash, path_hash: PathHash, body: &rmpv::Value) {
+    fn allowed(
+        &self,
+        destination: &AddressHash,
+        path_hash: PathHash,
+        body: &rmpv::Value,
+        body_bytes: &[u8],
+    ) {
         let destination = destination.to_hex_string();
         let farewell = path_hash == PathHash::of(MESSAGE_PATH)
-            && from_request_body(body)
-                .is_ok_and(|body| is_farewell(body.kind, body.fields.as_ref()));
+            && from_received_body(&ReceivedBody::received(body, body_bytes)).is_ok_and(
+                |(body, sizes)| is_farewell_as_kept(body.kind, body.fields, sizes.fields),
+            );
         if !farewell {
             self.peers.note_presence(&destination, SystemTime::now());
             if self.peers.clear_left(&destination) {
@@ -4543,18 +4035,17 @@ fn log_aged_out_peers(aged_out: &[String]) {
 }
 
 async fn sweep_peers(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately; the table was already swept on load.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(runtime) = runtime.upgrade() else { break };
-                sweep_peers_once(&runtime.peers, &runtime.card_cadence, SystemTime::now());
-            }
-        }
-    }
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately; the table was already swept on load.
+        FirstTick::Skip,
+        runtime,
+        cancel,
+        |runtime| async move {
+            sweep_peers_once(&runtime.peers, &runtime.card_cadence, SystemTime::now());
+        },
+    )
+    .await;
 }
 
 /// One heartbeat's sweep of the peer table, then of the card-fetch stops of the sessions
@@ -4562,15 +4053,6 @@ async fn sweep_peers(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
 fn sweep_peers_once(peers: &PeerTable, cadence: &CardCadence, now: SystemTime) {
     log_aged_out_peers(&peers.sweep(now));
     cadence.prune_refusals(|destination| peers.get(destination).is_some());
-}
-
-/// An edge of one TCP client the watcher tells the user about.
-#[derive(Debug, PartialEq, Eq)]
-enum Transition {
-    /// A client that was unreachable at start reports `connected` for the first time.
-    FirstConnect,
-    /// A client that had connected before is `connected` again after a drop.
-    Reconnect,
 }
 
 /// The next event on the transport's interface events, or `Err(n)` once the watcher fell
@@ -4595,32 +4077,10 @@ async fn next_shared_instance_event(local: &mut Option<LocalWatch>) -> Option<Sh
     }
 }
 
-/// The watcher's own copy of one TCP client, with what it keeps between events.
-struct TcpWatch {
-    index: usize,
-    label: String,
-    hash: AddressHash,
-    status: TcpRuntimeStatusHandle,
-    /// Whether the client's stream is up, as far as the watcher has heard.
-    connected: bool,
-    /// Whether the client has connected since start, or was connected at start; its
-    /// next connect is then a reconnect rather than its first.
-    has_connected: bool,
-    /// The streams the client had established when the watcher last read its count,
-    /// `status.connected_streams()`. A higher count read while the client is still
-    /// marked connected is a drop and redial whose events the watcher never read. A
-    /// `Connected` that does not raise it belongs to a stream already credited, by the
-    /// seed at start or by a catch-up after a lag, and tells nothing.
-    connect_count: u64,
-    /// The reconnects of the client greeted with an announce in the last hour.
-    greetings: GreetingBudget,
-}
-
-/// The greetings of one kind sent within the last hour: a TCP client's or rnsd's upstream
-/// reconnects, up to `RECONNECT_GREETINGS_PER_HOUR` (the default), or this host's moves,
-/// up to `MOVE_GREETINGS_PER_HOUR` (`GreetingBudget::moves`). A pending interface's first
-/// connect is greeted outside both. Holds at most `cap` instants, read against the `now`
-/// each call is given.
+/// The greetings of one kind sent within the last hour: rnsd's upstream reconnects, up to
+/// `RECONNECT_GREETINGS_PER_HOUR` (the default), or this host's moves, up to
+/// `MOVE_GREETINGS_PER_HOUR` (`GreetingBudget::moves`). Holds at most `cap` instants, read
+/// against the `now` each call is given.
 #[derive(Debug)]
 struct GreetingBudget {
     greeted_at: VecDeque<Instant>,
@@ -4667,65 +4127,15 @@ impl GreetingBudget {
     }
 }
 
-/// What became of the announce over a TCP client that reconnected, as its idle line tells.
+/// What became of the greeting announce for an upstream change, as its idle line tells.
 #[derive(Debug)]
 enum ReconnectGreeting {
     Announced,
     Failed(anyhow::Error),
-    /// The client used up `RECONNECT_GREETINGS_PER_HOUR`; nothing was sent.
+    /// The budget for this kind of change is used up; nothing was sent.
     PastCap,
     /// The node is configured not to announce; nothing was sent.
     NodeDoesNotAnnounce,
-}
-
-impl TcpWatch {
-    fn of(watched: &WatchedInterface) -> Option<Self> {
-        match watched {
-            WatchedInterface::Tcp {
-                index,
-                label,
-                hash,
-                status,
-                connected_at_start,
-            } => Some(Self {
-                index: *index,
-                label: label.clone(),
-                hash: *hash,
-                status: status.clone(),
-                connected: *connected_at_start,
-                has_connected: *connected_at_start,
-                // A client connected at start has a stream up even while its count,
-                // bumped just after the stream is marked up, still reads one behind.
-                connect_count: status
-                    .connected_streams()
-                    .max(u64::from(*connected_at_start)),
-                greetings: GreetingBudget::default(),
-            }),
-            WatchedInterface::Local { .. } => None,
-        }
-    }
-
-    /// Folds a fresh read of the client's stream count into the one kept and returns
-    /// whether it rose.
-    fn recount(&mut self, streams: u64) -> bool {
-        let rose = streams > self.connect_count;
-        self.connect_count = self.connect_count.max(streams);
-        rose
-    }
-
-    /// Records a connect and returns what it is to the user; `None` for a client already
-    /// marked connected, such as one whose connect at start the stream still held.
-    fn connect(&mut self) -> Option<Transition> {
-        if self.connected {
-            return None;
-        }
-        self.connected = true;
-        if std::mem::replace(&mut self.has_connected, true) {
-            Some(Transition::Reconnect)
-        } else {
-            Some(Transition::FirstConnect)
-        }
-    }
 }
 
 /// The watcher's own copy of the attached `local` rnsd. A transport attaches at most one
@@ -4744,17 +4154,14 @@ struct LocalWatch {
 }
 
 impl LocalWatch {
-    /// `None` for a TCP client and once the start receiver has been taken.
+    /// `None` once the start receiver has been taken.
     fn of(watched: &WatchedInterface) -> Option<Self> {
         let WatchedInterface::Local {
             index,
             label,
             endpoint,
             events,
-        } = watched
-        else {
-            return None;
-        };
+        } = watched;
         // The start receiver is taken one-shot, the way `watch_interfaces` takes the
         // interface events: the first watcher is its only reader.
         let events = events.lock().take()?;
@@ -4769,105 +4176,13 @@ impl LocalWatch {
     }
 }
 
-/// Folds one interface event into the TCP client it belongs to and returns the
-/// transition to tell, if any. A `Connected` tells a transition only when it raises the
-/// client's stream count or the client has never connected. The client counts a stream
-/// before it publishes its `Connected`, so a redial the watcher reads always raises the
-/// count, while one whose stream the count already credited tells nothing: that covers
-/// the events still held after a lag, whose streams `reconcile_tcp_after_lag` already
-/// told. An event of any other interface is not the watcher's to read here: the
-/// shared-instance client publishes on the same stream.
-fn follow_tcp_event(
-    watches: &mut [TcpWatch],
-    hash: AddressHash,
-    kind: InterfaceEventKind,
-) -> Option<(AddressHash, Transition)> {
-    let watch = watches.iter_mut().find(|watch| watch.hash == hash)?;
-    match kind {
-        InterfaceEventKind::Connected => {
-            let rose = watch.recount(watch.status.connected_streams());
-            if rose || !watch.has_connected {
-                watch.connect().map(|transition| (hash, transition))
-            } else {
-                watch.connected = true;
-                None
-            }
-        }
-        InterfaceEventKind::Disconnected { reason } => {
-            watch.connected = false;
-            debug!(
-                "Mesh interface {} dropped its connection ({reason:?}); the client is redialing it",
-                watch.label
-            );
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Catches the TCP clients up after the watcher fell `missed` interface events behind,
-/// from each client's status: a client whose stream is up and is not marked connected
-/// gets the transition its missed `Connected` would have brought, one marked connected
-/// whose stream is up and whose stream count rose dropped and redialed inside the gap
-/// and gets a reconnect, and one marked connected whose stream is down is unmarked, so
-/// its next `Connected` counts as a reconnect if it raises the count. A count that did
-/// not move tells nothing: the client bumps it just after marking a stream up, and the
-/// `Connected` that follows the bump is still on its way. The `Connected` events the
-/// receiver still holds after the lag, and one published after this read, find their
-/// streams already counted and tell nothing, so each catch-up is told once.
-fn reconcile_tcp_after_lag(
-    watches: &mut [TcpWatch],
-    missed: u64,
-) -> Vec<(AddressHash, Transition)> {
-    warn!(
-        "Mesh interface watcher fell behind and missed {missed} interface event(s); re-reading every relay's state"
-    );
-    watches
-        .iter_mut()
-        .filter_map(|watch| {
-            // Read before the state: the client marks a stream up before it counts it,
-            // so every stream this count includes was up before the state is read.
-            let streams = watch.status.connected_streams();
-            if watch.status.to_json()["stream_state"].as_str() == Some("connected") {
-                if watch.recount(streams) && watch.connected {
-                    return Some((watch.hash, Transition::Reconnect));
-                }
-                watch.connect().map(|transition| (watch.hash, transition))
-            } else {
-                watch.recount(streams);
-                watch.connected = false;
-                None
-            }
-        })
-        .collect()
-}
-
-/// Follows every TCP client and the `local` rnsd for the node's lifetime through the
-/// events their clients send. The first `Connected` on the transport's interface events
-/// of a TCP client that was unreachable at start is recorded on the node, told to the
-/// user and announced over, so the line never waits on the announce. That announce skips
-/// the floor, as the peers behind that relay have never heard this destination. Each
-/// `Connected` after a drop, for a client that connected at start as for one that
-/// connected later, is greeted with an announce through `announce_on_connect` as well,
-/// whatever the floor says: the relay forgot every path it held through the closed socket
-/// and answers path requests only from its own table, so without it nobody reaches this
-/// node until the heartbeat, up to an hour away. Neither greeting moves the floor's
-/// reference or the heartbeat clock. A client's `GreetingBudget` bounds its reconnect
-/// greetings to `RECONNECT_GREETINGS_PER_HOUR`, so a relay that flaps stops drawing
-/// announces and the heartbeat carries the next one. Every reconnect is told to the user
-/// with what became of its announce: sent, left to the heartbeat past the cap, failed,
-/// or not sent at all by a node that does not announce. A `Connected` whose stream the
-/// client's count already credited, such as the connect at start the stream still held
-/// when the watcher began or an event still held after a lag, tells nothing. A drop is
-/// only logged: the client redials on its own. A watcher that fell behind the stream
-/// reads each client's status instead, see `reconcile_tcp_after_lag`. The `local`
-/// rnsd's shared-instance client's state events drive its row, see
-/// `follow_local_event`. That client re-announces and redials
-/// by itself, so no announce is sent for an rnsd; losing it and having it back are each
-/// told once, and its redials are not told at all. The watcher holds
-/// no peer-controlled state: a fixed list from the node's own config, two flags, a
-/// stream count and a greeting budget per client and one dial failure for the rnsd. Ends
-/// when the node or its slot is gone.
+/// Follows the local rnsd for the node's lifetime. Its shared-instance client's state
+/// events drive its row, see `follow_local_event`. That client re-announces and redials
+/// by itself, so no announce is sent for it; losing it and having it back are each told
+/// once, and its redials are not told at all. The transport's interface events feed the
+/// route book: an interface that connects marks the paths over it. The watcher holds no
+/// peer-controlled state: the rnsd from the node's own config and one dial failure for
+/// it. Ends when the node or its slot is gone.
 ///
 /// Every `UPSTREAM_POLL` the watcher also reads the local rnsd's TCP interfaces and this
 /// host's addresses (`UpstreamPoll`): an rnsd upstream that came back online, or a change
@@ -4877,19 +4192,16 @@ fn reconcile_tcp_after_lag(
 /// once: an upstream reconnect through `greet`, every one sharing one budget of
 /// `RECONNECT_GREETINGS_PER_HOUR`, and a change of the host's addresses outside it
 /// (`greet_upstream_change`). Each sighting marks the paths over what changed and
-/// asks return home's destinations at once, each once per transition, and a LAN that
-/// reaches hosts again asks the same way (`LanPresence`). Each transition is recorded on
-/// the node (`interface_transitions`).
+/// asks for no route itself: which route a destination takes is rnsd's choice. Each
+/// transition is recorded on the node (`interface_transitions`).
 async fn watch_interfaces(
     slot: Weak<MeshSlot>,
     runtime: Weak<MeshRuntime>,
     cancel: CancellationToken,
 ) {
-    let Some((mut watches, mut local, events)) = runtime.upgrade().map(|runtime| {
-        let watched = runtime.watched_interfaces();
+    let Some((mut local, events)) = runtime.upgrade().map(|runtime| {
         (
-            watched.iter().filter_map(TcpWatch::of).collect::<Vec<_>>(),
-            watched.iter().find_map(LocalWatch::of),
+            runtime.watched_interfaces().iter().find_map(LocalWatch::of),
             runtime.interface_events.lock().take(),
         )
     }) else {
@@ -4901,22 +4213,14 @@ async fn watch_interfaces(
     let mut upstream = UpstreamPoll::new(host_addresses());
     let mut upstream_greetings = GreetingBudget::default();
     let mut move_greetings = GreetingBudget::moves();
-    // When the latest reading saw this host's addresses change: a TCP client that
-    // reconnects within `SETTLE_CAP` of it is reconnecting because of the move, and its
-    // greeting is the move's.
-    let mut last_move_at: Option<tokio::time::Instant> = None;
-    // A node with relays that greet by themselves holds a network change back a poll,
-    // so one move greets once (`MoveGreeting`).
-    let defers_moves = !watches.is_empty()
-        || runtime
-            .upgrade()
-            .is_some_and(|runtime| runtime.rnsd_reader().is_some());
+    // A node attached to an rnsd holds a network change back a poll, so one move greets
+    // once (`MoveGreeting`).
+    let defers_moves = runtime
+        .upgrade()
+        .is_some_and(|runtime| runtime.rnsd_reader().is_some());
     let mut move_greeting = MoveGreeting::default();
     let mut settle = TransitionSettle::default();
-    let mut lan_presence = LanPresence::default();
-    let mut client_greeted_at: Option<tokio::time::Instant> = None;
     loop {
-        let mut transitions = Vec::new();
         tokio::select! {
             () = cancel.cancelled() => return,
             () = upstream.tick_for(settle.is_open()) => {
@@ -4931,37 +4235,25 @@ async fn watch_interfaces(
                         runtime.interface_transitions(),
                     ) => change,
                 };
-                runtime.warm_held_paths_in_background(true);
-                // The paths over what changed are marked, and return home asks, at each
-                // sighting, whether or not the greeting waits for the transition to settle.
-                if !change.network_changed.is_empty() {
-                    last_move_at = Some(tokio::time::Instant::now());
-                }
-                let down = upstream.take_went_down();
-                if !down.is_empty() {
-                    runtime.after_upstream_down(down);
-                }
+                // The paths over what changed are marked at each sighting, whether or not
+                // the greeting waits for the transition to settle.
                 let step = settle.observe(&change, tokio::time::Instant::now());
+                if step.opens {
+                    debug!("Mesh saw a network transition begin: {change:?}");
+                }
                 if !change.is_empty() {
-                    runtime.after_upstream_change(&change, step.opens);
-                }
-                let gained = lan_presence.observe(&runtime.lan_presence().await);
-                let lost = lan_presence.take_lost();
-                if !lost.is_empty() {
-                    runtime.after_lan_lost(lost);
-                }
-                if !gained.is_empty() {
-                    runtime.after_lan_gained(gained, !settle.is_open());
+                    runtime.after_upstream_change(&change);
                 }
                 // While a transition settles nothing is greeted; once it has, it is one
                 // greeting, which a network change held back a poll may still join.
                 if settle.is_open() {
                     continue;
                 }
-                let (first, settled) = step
+                let settled = step
                     .settled
-                    .unwrap_or_else(|| (tokio::time::Instant::now(), UpstreamChange::default()));
-                let change = move_greeting.decide(settled, defers_moves, client_greeted_at, first);
+                    .map(|(_, settled)| settled)
+                    .unwrap_or_default();
+                let change = move_greeting.decide(settled, defers_moves);
                 if change.is_empty() {
                     continue;
                 }
@@ -4969,25 +4261,16 @@ async fn watch_interfaces(
                     () = cancel.cancelled() => return,
                     () = greet_upstream_change(&runtime, &slot, &mut upstream_greetings, &mut move_greetings, &change) => {}
                 }
-                continue;
             }
             received = next_interface_event(&mut events) => match received {
                 Ok(event) => {
                     if let Some(runtime) = runtime.upgrade()
-                        && runtime.route_book().note_interface_event(
-                            event.iface(),
-                            event.kind(),
-                            SystemTime::now(),
-                        )
+                        && runtime
+                            .route_book()
+                            .note_interface_event(event.iface(), event.kind())
                     {
                         runtime.after_interface_back(event.iface());
                     }
-                    if let Some(runtime) = runtime.upgrade()
-                        && matches!(event.kind(), InterfaceEventKind::Disconnected { .. })
-                    {
-                        runtime.after_interface_down(event.iface());
-                    }
-                    transitions.extend(follow_tcp_event(&mut watches, event.iface(), event.kind()));
                 }
                 Err(missed) => {
                     // The route book missed the same events: until each interface reports
@@ -4995,7 +4278,9 @@ async fn watch_interfaces(
                     if let Some(runtime) = runtime.upgrade() {
                         runtime.route_book().note_lag();
                     }
-                    transitions = reconcile_tcp_after_lag(&mut watches, missed);
+                    warn!(
+                        "Mesh interface watcher fell behind and missed {missed} interface event(s)"
+                    );
                 }
             },
             // The `local` row reads its client's own state stream, not the interface
@@ -5007,96 +4292,11 @@ async fn watch_interfaces(
                     return;
                 };
                 if let Some(line) = follow_local_event(&runtime, &mut local, event) {
-                    slot.push_idle(IdleNotify {
-                        source: Source::Relay,
-                        text: line.into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
-                }
-            }
-        }
-        if transitions.is_empty() {
-            continue;
-        }
-        let (Some(slot), Some(runtime)) = (slot.upgrade(), runtime.upgrade()) else {
-            return;
-        };
-        // A TCP row only ever moves to `Connected` here; `Disconnected` and `Connecting`
-        // are the local arm's, and the remedies worded for them assume that.
-        for (hash, transition) in transitions {
-            let Some(TcpWatch {
-                index,
-                label,
-                greetings,
-                ..
-            }) = watches.iter_mut().find(|watch| watch.hash == hash)
-            else {
-                continue;
-            };
-            let index = *index;
-            // Awaiting an announce here can hold back another client's line by up to
-            // `REKEY_GRACE`; accepted, as its event waits in the stream.
-            match transition {
-                Transition::FirstConnect => {
-                    let Some(label) = runtime.mark_interface_connected(index) else {
-                        continue;
-                    };
-                    info!("Mesh interface {label} connected");
-                    slot.push_idle(IdleNotify {
-                        source: Source::Mesh,
-                        text: format!("{label} connected").into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
-                    tokio::select! {
-                        () = cancel.cancelled() => return,
-                        outcome = runtime.announce_on_connect() => match outcome {
-                            Ok(()) => client_greeted_at = Some(tokio::time::Instant::now()),
-                            Err(err) => warn!(
-                                "Failed to announce the mesh node over {label}; the heartbeat will announce it: {}",
-                                redact_hashes(&format!("{err:#}"))
-                            ),
-                        }
-                    }
-                }
-                Transition::Reconnect => {
-                    let budget = if part_of_move(last_move_at, tokio::time::Instant::now()) {
-                        &mut move_greetings
-                    } else {
-                        greetings
-                    };
-                    let greeting = tokio::select! {
-                        () = cancel.cancelled() => return,
-                        greeting = greet(&runtime, budget, Instant::now()) => greeting,
-                    };
-                    if matches!(greeting, ReconnectGreeting::Announced) {
-                        client_greeted_at = Some(tokio::time::Instant::now());
-                    }
-                    let line = reconnect_line(label, &greeting);
-                    match &greeting {
-                        ReconnectGreeting::Failed(err) => warn!(
-                            "Mesh interface {line} Cause: {}",
-                            redact_hashes(&format!("{err:#}"))
-                        ),
-                        _ => info!("Mesh interface {line}"),
-                    }
-                    slot.push_idle(IdleNotify {
-                        source: Source::Mesh,
-                        text: line.into(),
-                        origin: Origin::Local,
-                        model_note: None,
-                    });
+                    slot.push_idle(IdleNotify::local(Source::Relay, line.into()));
                 }
             }
         }
     }
-}
-
-/// Whether a TCP client's reconnect at `now` is part of a move this host made at
-/// `last_move`: within `SETTLE_CAP` of it, the time one roam takes to settle.
-fn part_of_move(last_move: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
-    last_move.is_some_and(|at| now.saturating_duration_since(at) <= SETTLE_CAP)
 }
 
 /// Greets after a transition that leaves this session unreachable until it announces:
@@ -5148,12 +4348,7 @@ async fn greet_upstream_change(
         }
         _ => info!("Mesh {line}"),
     }
-    slot.push_idle(IdleNotify {
-        source: Source::Relay,
-        text: line.into(),
-        origin: Origin::Local,
-        model_note: None,
-    });
+    slot.push_idle(IdleNotify::local(Source::Relay, line.into()));
 }
 
 /// The idle line for an upstream reconnect of the local rnsd or a change of this host's
@@ -5162,45 +4357,37 @@ async fn greet_upstream_change(
 fn upstream_line(change: &UpstreamChange, greeting: &ReconnectGreeting) -> Option<String> {
     let (subject, cap) = if change.network_changed.is_empty() {
         (
-            format!("{} reconnected upstream", change.reconnected.join(" and ")),
+            format!(
+                "{}{UPSTREAM_RECONNECTED_TAIL}",
+                change.reconnected.join(" and ")
+            ),
             RECONNECT_GREETINGS_PER_HOUR,
         )
     } else {
         (
-            "This host's network changed".to_string(),
+            UPSTREAM_NETWORK_CHANGED.to_string(),
             MOVE_GREETINGS_PER_HOUR,
         )
     };
     Some(match greeting {
-        ReconnectGreeting::Announced => {
-            format!("{subject}; announced so other sessions can find this one again")
+        ReconnectGreeting::Announced => format!("{subject}{UPSTREAM_ANNOUNCED_TAIL}"),
+        ReconnectGreeting::PastCap => {
+            format!("{subject}{UPSTREAM_PAST_CAP_LEAD}{cap}{UPSTREAM_PAST_CAP_TAIL}")
         }
-        ReconnectGreeting::PastCap => format!(
-            "{subject}; this session already sent its {cap} greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
-        ),
-        ReconnectGreeting::Failed(_) => format!(
-            "{subject}, but announcing failed; the next heartbeat will announce this session (details in the log)."
-        ),
+        ReconnectGreeting::Failed(_) => format!("{subject}{UPSTREAM_FAILED_TAIL}"),
         ReconnectGreeting::NodeDoesNotAnnounce => return None,
     })
 }
 
-/// The idle line for a relay that reconnected, by what became of the announce over it.
-/// A failure is told in plain words only; its cause goes to the log.
-fn reconnect_line(label: &str, greeting: &ReconnectGreeting) -> String {
-    match greeting {
-        ReconnectGreeting::Announced => format!("{label} reconnected; announced"),
-        ReconnectGreeting::PastCap => format!(
-            "{label} reconnected again (more than {RECONNECT_GREETINGS_PER_HOUR} times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
-        ),
-        ReconnectGreeting::Failed(_) => format!(
-            "{label} reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log)."
-        ),
-        ReconnectGreeting::NodeDoesNotAnnounce => format!(
-            "{label} reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote."
-        ),
-    }
-}
+/// What `upstream_line` names the change by, and appends to that name per greeting.
+pub(crate) const UPSTREAM_RECONNECTED_TAIL: &str = " reconnected upstream";
+pub(crate) const UPSTREAM_NETWORK_CHANGED: &str = "This host's network changed";
+pub(crate) const UPSTREAM_ANNOUNCED_TAIL: &str =
+    "; announced so other sessions can find this one again";
+pub(crate) const UPSTREAM_PAST_CAP_LEAD: &str = "; this session already sent its ";
+pub(crate) const UPSTREAM_PAST_CAP_TAIL: &str = " greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
+pub(crate) const UPSTREAM_FAILED_TAIL: &str =
+    ", but announcing failed; the next heartbeat will announce this session (details in the log).";
 
 /// What the local rnsd's latest reading says for the silent-LAN note: whether a relay is
 /// online and whether it has a LAN. `None`, no read having reached rnsd, reads as no relay
@@ -5212,9 +4399,9 @@ fn rnsd_note_inputs(reading: Option<RnsdReading>) -> (bool, bool) {
 }
 
 /// `LAN_SILENT_NOTE`, for an empty result the user asked for, when the node knows no peer
-/// and sits on no relay, and has a LAN interface that could have found one.
-fn lan_silent_note(knows_peers: bool, on_relay: bool, has_lan: bool) -> Option<&'static str> {
-    (!knows_peers && !on_relay && has_lan).then_some(LAN_SILENT_NOTE)
+/// and sits on no relay, and the local rnsd runs an AutoInterface that could have found one.
+fn lan_silent_note(knows_peers: bool, relay_online: bool, has_lan: bool) -> Option<&'static str> {
+    (!knows_peers && !relay_online && has_lan).then_some(LAN_SILENT_NOTE)
 }
 
 /// Whether the peer table holds a row heard within `PEER_TTL` of `now`, from `last_seen`
@@ -5223,16 +4410,6 @@ fn knows_peers(last_seen: impl IntoIterator<Item = SystemTime>, now: SystemTime)
     last_seen
         .into_iter()
         .any(|seen| now.duration_since(seen).map_or(true, |age| age <= PEER_TTL))
-}
-
-/// Whether this node sits on a relay: a `private` or `public` interface of its own is
-/// connected, or `rnsd_relay_online` says the local rnsd has a TCP client online. A relay
-/// configured but not connected does not count.
-fn on_relay(interfaces: &[InterfaceStatus], rnsd_relay_online: bool) -> bool {
-    rnsd_relay_online
-        || interfaces.iter().any(|status| {
-            matches!(status.kind, "private" | "public") && status.state == InterfaceState::Connected
-        })
 }
 
 /// Folds one state event of the attached `local` rnsd's client into its row. `Connected`
@@ -5420,17 +4597,19 @@ async fn sweep_envoy_memory(
     current: impl Fn() -> Option<Arc<EnvoySessions>> + Send + 'static,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately; the store was already pruned at start.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => if let Some(store) = current() {
+    run_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately; the store was already pruned at start.
+        FirstTick::Skip,
+        cancel,
+        || {
+            if let Some(store) = current() {
                 prune_envoy_memory(&store);
-            },
-        }
-    }
+            }
+            std::future::ready(ControlFlow::Continue(()))
+        },
+    )
+    .await;
 }
 
 /// Deletes every instance's envoy memory store left unused for `days` days, once at join
@@ -5447,31 +4626,32 @@ async fn sweep_unused_envoy_stores(
     now: impl Fn() -> SystemTime + Send + 'static,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(ENVOY_STORE_SWEEP_SECS));
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(instance_id) = current() else { break };
+    run_periodic(
+        Duration::from_secs(ENVOY_STORE_SWEEP_SECS),
+        FirstTick::Run,
+        cancel.clone(),
+        move || {
+            let sweep = current().map(|instance_id| {
                 let cache_dir = cache_dir.clone();
                 let config = config.clone();
                 let now = now();
                 let stopping = cancel.clone();
-                let swept = tokio::task::spawn_blocking(move || {
-                    prune_unused_envoy_stores(
-                        &cache_dir,
-                        &config,
-                        days,
-                        now,
-                        instance_id,
-                        &|| stopping.is_cancelled(),
-                    )
+                tokio::task::spawn_blocking(move || {
+                    prune_unused_envoy_stores(&cache_dir, &config, days, now, instance_id, &|| {
+                        stopping.is_cancelled()
+                    })
                 })
-                .await;
-                log_unused_envoy_stores(swept, days);
-            },
-        }
-    }
+            });
+            async move {
+                let Some(sweep) = sweep else {
+                    return ControlFlow::Break(());
+                };
+                log_unused_envoy_stores(sweep.await, days);
+                ControlFlow::Continue(())
+            }
+        },
+    )
+    .await;
 }
 
 struct UnusedStoreSweep {
@@ -5558,19 +4738,16 @@ fn log_unused_envoy_stores(swept: Result<UnusedStoreSweep, tokio::task::JoinErro
 /// answers is reported while the node runs and not only when `.mesh envoy questions` is next
 /// typed. The slot is held weakly, since it owns the node that owns this task.
 async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_SECS));
-    // The first tick of an interval fires immediately, which would put expiry lines in
-    // the middle of `.mesh on`'s output; the first heartbeat or `.mesh envoy questions` sweeps.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                let Some(slot) = slot.upgrade() else { break };
-                slot.sweep_expired_pending(SystemTime::now());
-            }
-        }
-    }
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_SECS),
+        // The first tick of an interval fires immediately, which would put expiry lines in
+        // the middle of `.mesh on`'s output; the first heartbeat or `.mesh envoy questions` sweeps.
+        FirstTick::Skip,
+        slot,
+        cancel,
+        |slot| async move { slot.sweep_expired_pending(SystemTime::now()) },
+    )
+    .await;
 }
 
 /// A node loaded from the persisted table may have no path yet, and a link needs one: this
@@ -5583,7 +4760,7 @@ async fn sweep_pending(slot: Weak<MeshSlot>, cancel: CancellationToken) {
 /// Whether a fetch moves the pinned rotation on: a rotating fetch does unless it left
 /// more to come there, which the drain that follows takes from the same node; a fetch
 /// from a named node, as a typed sync makes, never does.
-fn moves_fetch_turn(rotating: bool, outcome: &Result<FetchReport, FetchError>) -> bool {
+fn moves_fetch_turn(rotating: bool, outcome: &Result<FetchReport, SyncError>) -> bool {
     rotating && !outcome.as_ref().is_ok_and(FetchReport::more_to_come)
 }
 
@@ -5675,7 +4852,7 @@ async fn resolve_configured_nodes(
     table: &PropagationNodeTable,
     cancel: &CancellationToken,
 ) -> bool {
-    let mut pending: HashSet<String> = configured
+    let mut pending: HashSet<AddressHash> = configured
         .missing(table, SystemTime::now())
         .into_iter()
         .collect();
@@ -5686,15 +4863,12 @@ async fn resolve_configured_nodes(
         return false;
     };
     let mut announces = transport.recv_announces().await;
-    for hash in &pending {
-        let Ok(address) = AddressHash::new_from_hex_string(hash) else {
-            continue;
-        };
+    for address in &pending {
         debug!(
             "Mesh asking for a path to configured propagation node {}",
-            short(hash)
+            short(&address.to_hex_string())
         );
-        transport.request_path(&address, None, None).await;
+        transport.request_path(address, None, None).await;
     }
     let mut filed = false;
     let deadline = sleep(PATH_REQUEST_TIMEOUT);
@@ -5710,10 +4884,10 @@ async fn resolve_configured_nodes(
             },
         };
         let desc = event.destination.lock().await.desc;
-        let hash = desc.address_hash.to_hex_string();
-        if !pending.remove(&hash) {
+        if !pending.remove(&desc.address_hash) {
             continue;
         }
+        let hash = desc.address_hash.to_hex_string();
         let now = SystemTime::now();
         match table.file_configured(&desc, event.app_data.as_slice(), event.hops, now) {
             Ok(true) => {
@@ -5751,7 +4925,8 @@ async fn resolve_configured_nodes(
             }
         }
     }
-    for hash in pending {
+    for address in pending {
+        let hash = address.to_hex_string();
         if configured.first_telling(&hash) {
             info!(
                 "Mesh configured propagation node {} did not answer its path request within {} s; it is not filed",
@@ -5763,62 +4938,83 @@ async fn resolve_configured_nodes(
     filed
 }
 
+/// Writes both tables, peers first, on a blocking thread, since a write may wait on
+/// another process's file lock.
+async fn persist_tables(
+    peers: &Arc<PeerTable>,
+    propagation_nodes: &Arc<PropagationNodeTable>,
+    trigger: PersistTrigger,
+) {
+    let persisted = tokio::task::spawn_blocking({
+        let peers = Arc::clone(peers);
+        let propagation_nodes = Arc::clone(propagation_nodes);
+        move || {
+            let persisted = peers.persist_if_dirty();
+            propagation_nodes.persist_if_dirty_or_warn(trigger);
+            persisted
+        }
+    })
+    .await;
+    match (persisted, trigger) {
+        (Ok(Ok(())), _) => {}
+        (Ok(Err(err)), PersistTrigger::Timer) => warn!(
+            "Failed to persist the mesh peer table: {}",
+            redact_hashes(&format!("{err:#}"))
+        ),
+        (Ok(Err(err)), PersistTrigger::Stop) => warn!(
+            "Failed to persist the mesh peer table on stop: {}",
+            redact_hashes(&format!("{err:#}"))
+        ),
+        (Err(err), PersistTrigger::Timer) => warn!(
+            "Mesh peer table write did not finish: {}",
+            redact_hashes(&err.to_string())
+        ),
+        (Err(err), PersistTrigger::Stop) => warn!(
+            "Mesh peer table write on stop did not finish: {}",
+            redact_hashes(&err.to_string())
+        ),
+    }
+}
+
 async fn persist_tables_periodically(
     peers: Arc<PeerTable>,
     propagation_nodes: Arc<PropagationNodeTable>,
     cancel: CancellationToken,
 ) {
-    let mut ticks = interval(Duration::from_secs(PEER_PERSIST_INTERVAL_SECS));
-    // The first tick of an interval fires immediately; nothing has changed since load.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                // The writes wait up to the file lock's bound on another process.
-                let persisted = tokio::task::spawn_blocking({
-                    let peers = Arc::clone(&peers);
-                    let propagation_nodes = Arc::clone(&propagation_nodes);
-                    move || {
-                        let persisted = peers.persist_if_dirty();
-                        propagation_nodes.persist_if_dirty_or_warn(PersistTrigger::Timer);
-                        persisted
-                    }
-                })
-                .await;
-                match persisted {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => warn!(
-                        "Failed to persist the mesh peer table: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    ),
-                    Err(err) => warn!(
-                        "Mesh peer table write did not finish: {}",
-                        redact_hashes(&err.to_string())
-                    ),
-                }
+    run_periodic(
+        Duration::from_secs(PEER_PERSIST_INTERVAL_SECS),
+        // The first tick of an interval fires immediately; nothing has changed since load.
+        FirstTick::Skip,
+        cancel,
+        move || {
+            let peers = Arc::clone(&peers);
+            let propagation_nodes = Arc::clone(&propagation_nodes);
+            async move {
+                persist_tables(&peers, &propagation_nodes, PersistTrigger::Timer).await;
+                ControlFlow::Continue(())
             }
-        }
-    }
+        },
+    )
+    .await;
 }
 
-async fn announce_periodically(runtime: Arc<MeshRuntime>, cancel: CancellationToken) {
-    let mut ticks = interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS));
-    // The first tick fires immediately; `start` already sent that announce.
-    ticks.tick().await;
-    loop {
-        tokio::select! {
-            () = cancel.cancelled() => break,
-            _ = ticks.tick() => {
-                if let Err(err) = runtime.announce_now().await {
-                    warn!(
-                        "Failed to send the mesh heartbeat announce: {}",
-                        redact_hashes(&format!("{err:#}"))
-                    );
-                }
+async fn announce_periodically(runtime: Weak<MeshRuntime>, cancel: CancellationToken) {
+    spawn_periodic(
+        Duration::from_secs(HEARTBEAT_PERIOD_SECS),
+        // The first tick fires immediately; `start` already sent that announce.
+        FirstTick::Skip,
+        runtime,
+        cancel,
+        |runtime| async move {
+            if let Err(err) = runtime.announce_now().await {
+                warn!(
+                    "Failed to send the mesh heartbeat announce: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
             }
-        }
-    }
+        },
+    )
+    .await;
 }
 
 /// The (sending identity, message id) pairs handed to the envoy within
@@ -5934,6 +5130,96 @@ impl OwnEntryMarks {
     }
 }
 
+/// What `MeshSlot::open_correlation` files: the question sent to one peer and when its
+/// reply is due. `question` is the raw text; the opener shortens it for display.
+pub(crate) struct CorrelationOpen<'a> {
+    pub kind: CorrelationKind,
+    pub destination: &'a str,
+    pub identity: &'a str,
+    pub id: &'a str,
+    pub thread: &'a str,
+    pub question: &'a str,
+    pub now: SystemTime,
+    pub timeout: Duration,
+}
+
+/// How `MeshSlot::send_tracked` puts a message on the wire; `Error` is what the send
+/// fails with, for the caller to map into its own refusal.
+pub(crate) trait SendMode {
+    type Error;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome, Self::Error>;
+}
+
+/// `MeshRuntime::send_peer_first_contact`: a send the model asked for. `first_contact`
+/// says the call just asked the mesh for the unheard peer.
+pub(crate) struct Background {
+    pub(crate) first_contact: bool,
+}
+
+impl SendMode for Background {
+    type Error = SendError;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome, SendError> {
+        runtime
+            .send_peer_first_contact(to, out, self.first_contact)
+            .await
+    }
+}
+
+/// `MeshRuntime::send_peer_lending_reference`: a send the user typed, which may lend the
+/// file it carries. `first_contact` says the command just asked the mesh for the unheard
+/// peer.
+pub(crate) struct ForegroundLending {
+    pub(crate) first_contact: bool,
+}
+
+impl SendMode for ForegroundLending {
+    type Error = anyhow::Error;
+
+    async fn send(
+        &self,
+        runtime: &MeshRuntime,
+        to: &str,
+        out: &OutboundPeer,
+    ) -> Result<SendOutcome> {
+        runtime
+            .send_peer_lending_reference(to, out, self.first_contact)
+            .await
+    }
+}
+
+/// The correlation `MeshSlot::send_tracked` opens before the send.
+pub(crate) enum TrackedOpen<'a> {
+    /// `MeshSlot::open_message_correlation`: a store that cannot be written is logged and
+    /// the send goes ahead, so this open never fails the call.
+    Message {
+        destination: &'a str,
+        identity: &'a str,
+    },
+    /// `MeshSlot::open_correlation`: a failed open is returned and nothing is sent.
+    Required(CorrelationOpen<'a>),
+}
+
+/// What `MeshSlot::send_tracked` sends: `out` goes to `to`, and a send that succeeds
+/// remembers `thread`.
+pub(crate) struct TrackedSend<'a> {
+    pub open: Option<TrackedOpen<'a>>,
+    pub to: &'a str,
+    pub out: &'a OutboundPeer,
+    pub thread: Option<&'a str>,
+}
+
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
@@ -5975,10 +5261,13 @@ impl OwnEntryMarks {
 /// back by store-and-forward after a lost link acknowledgement is filed and not run again.
 ///
 /// `held` parks store-and-forward messages the envoy refused only because their sender
-/// already has `peer_max_concurrent` runs in flight, at most `ENVOY_QUEUE_MAX` per sender
-/// in the order they were fetched, so several held messages from one sender that arrive
-/// in one sync run one after another instead of all but the first being throttled.
-/// `held_count` is how many are parked across every sender, and `held_turn` lets one
+/// already has `peer_max_concurrent` runs in flight, in the order they were fetched, so
+/// several held messages from one sender that arrive in one sync run one after another
+/// instead of all but the first being throttled. `held_count` is how many are parked
+/// across every sender; with the jobs waiting in the envoy's queue it may never pass
+/// `ENVOY_QUEUE_MAX` node-wide. `envoy_admission` is taken by every change that could
+/// raise that total, so the check and the change are one step; the lock order is
+/// `held_turn`, then `envoy_admission`, then `held` or the limits. `held_turn` lets one
 /// dispatch or filing of them run at a time. `this` is the slot's own handle, set the
 /// first time it is asked to watch releases: a sender's run giving its place back
 /// schedules the next of its parked messages through it.
@@ -6018,6 +5307,7 @@ pub(crate) struct MeshSlot {
     held: parking_lot::Mutex<HashMap<String, VecDeque<HeldMessage>>>,
     held_count: AtomicUsize,
     held_turn: parking_lot::Mutex<()>,
+    envoy_admission: parking_lot::Mutex<()>,
     this: OnceLock<Weak<MeshSlot>>,
     own_entries: parking_lot::Mutex<OwnEntryMarks>,
     hooks: MeshHooks,
@@ -6107,9 +5397,12 @@ impl MeshSlot {
         if self.get().is_some() {
             bail!(MESH_ALREADY_ON);
         }
-        let store = PendingStore::new(runtime.cache_dir(), &runtime.current_instance_id());
-        let inbound = InboundStore::new(runtime.cache_dir(), &runtime.current_instance_id());
-        let pending = reopen_pending(&store);
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
+            .open_questions();
         // Nothing may `.await` while this guard is held: the status handler reads the same
         // lock for the display name.
         let mut slot = self.inner.write();
@@ -6162,14 +5455,7 @@ impl MeshSlot {
         // Fired outside the lock: the sink is not the slot's to trust with it.
         drop(slot);
         self.hooks.fire(MeshEvent::Started(facts));
-        // A `lan` interface has no client to follow, but the watcher's poll still sees
-        // this host's network change.
-        if !runtime.watched_interfaces().is_empty()
-            || runtime
-                .interface_states()
-                .iter()
-                .any(|status| status.kind == "lan")
-        {
+        if !runtime.watched_interfaces().is_empty() {
             runtime.register_task(tokio::spawn(watch_interfaces(
                 Arc::downgrade(self),
                 Arc::downgrade(&runtime),
@@ -6184,9 +5470,7 @@ impl MeshSlot {
                 };
                 tokio::select! {
                     () = cancel.cancelled() => {}
-                    () = runtime.read_rnsd_once() => {
-                        runtime.warm_held_paths_in_background(true);
-                    }
+                    () = runtime.read_rnsd_once() => {}
                 }
             }));
         }
@@ -6242,10 +5526,11 @@ impl MeshSlot {
     }
 
     /// Re-keys the running node for a forked session and binds the pending questions,
-    /// the grants, the sent-threads list and the envoy's memory to the fork's own files,
-    /// since a fork asks its own questions, answers its own access requests, continues
-    /// its own threads and remembers its own peer threads, and must not collect, hand
-    /// out, continue or read the original's; a no-op while the mesh is off. The fork's
+    /// the grants, the sent-threads list, the card refusals and the envoy's memory to
+    /// the fork's own files, since a fork asks its own questions, answers its own access
+    /// requests, continues its own threads, keeps its own card-fetch stops and remembers
+    /// its own peer threads, and must not collect, hand out, continue or read the
+    /// original's; a no-op while the mesh is off. The fork's
     /// files are adopted before the node re-keys so a reply or fetch the fork's
     /// destination serves at once finds them, and a re-key that fails puts the
     /// original's back, since the original is what stays served.
@@ -6253,8 +5538,8 @@ impl MeshSlot {
     /// so `.mesh envoy answer` still finds them after the switch. A fork pending file this
     /// Coyote cannot read is logged and the fork starts with no questions pending, as
     /// `install` does: the node must not be reported as failed for a cache file. A fork
-    /// grants or sent-threads file that cannot be opened refuses the re-key, as it would
-    /// refuse `start`.
+    /// grants, sent-threads or card-refusals file that cannot be opened refuses the
+    /// re-key, as it would refuse `start`.
     pub(crate) async fn rekey(&self, rekey: ForkRekey) -> Result<()> {
         let Some(runtime) = self.get() else {
             return Ok(());
@@ -6265,13 +5550,14 @@ impl MeshSlot {
         // the carries share one reading of the clock so no row can cross `PENDING_TTL`
         // between them and be neither pruned nor carried.
         self.sweep_expired_pending(now);
-        let fork_store = PendingStore::new(runtime.cache_dir(), &rekey.fork_instance_id);
-        let pending = reopen_pending(&fork_store);
-        self.correlations.adopt(fork_store, pending);
-        let fork_inbound = Arc::new(InboundStore::new(
-            runtime.cache_dir(),
-            &rekey.fork_instance_id,
-        ));
+        let fork = InstanceScope::new(runtime.cache_dir(), &rekey.fork_instance_id);
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = fork.open_questions();
+        self.correlations.adopt(store, pending);
+        let fork_inbound = Arc::new(inbound);
         let current_inbound = self.inbound.lock().clone();
         let carry = || {
             let Some(current) = &current_inbound else {
@@ -6290,55 +5576,42 @@ impl MeshSlot {
         // A record filed into the old store between the first carry and the swap would
         // otherwise be lost; adoption is by id, so repeating it is harmless.
         carry();
-        let grants_rebound = runtime
-            .serving()
-            .rebind_grants(&rekey.fork_instance_id, SystemTime::now())
-            .context(
-                "The fork's grant store could not be opened, so the session still serves the original instance",
-            );
-        let rebound = grants_rebound.and_then(|displaced_grants| {
-            match runtime.rebind_sent_threads(&rekey.fork_instance_id) {
-                Ok(displaced_threads) => Ok((displaced_grants, displaced_threads)),
-                Err(err) => {
-                    runtime.serving().restore_grants(displaced_grants);
-                    Err(err.context(
-                        "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.",
-                    ))
-                }
+        let mut rebinding = fork.rebinding(&runtime);
+        let rekeyed = match rebinding
+            .rebind_grants(SystemTime::now())
+            .and_then(|()| rebinding.rebind_sent_threads())
+            .and_then(|()| rebinding.rebind_card_cadence())
+        {
+            Ok(()) => {
+                rebinding.rebind_envoy_memory();
+                runtime.rekey(rekey).await
             }
-        });
-        let (rekeyed, displaced) = match rebound {
-            Ok((displaced_grants, displaced_threads)) => {
-                let displaced_envoy_memory = runtime.rebind_envoy_memory(&rekey.fork_instance_id);
-                let rekeyed = runtime.rekey(rekey).await;
-                (
-                    rekeyed,
-                    Some((displaced_grants, displaced_threads, displaced_envoy_memory)),
-                )
-            }
-            Err(err) => (Err(err), None),
+            Err(err) => Err(err),
         };
         if rekeyed.is_err() {
-            let instance_id = runtime.current_instance_id();
-            let original = PendingStore::new(runtime.cache_dir(), &instance_id);
-            let pending = reopen_pending(&original);
-            self.correlations.adopt(original, pending);
-            *self.inbound.lock() = Some(Arc::new(InboundStore::new(
-                runtime.cache_dir(),
-                &instance_id,
-            )));
-            // The original's stores were never closed, so putting them back cannot fail.
-            if let Some((original_grants, original_threads, original_envoy_memory)) = displaced {
-                runtime.serving().restore_grants(original_grants);
-                runtime.restore_sent_threads(original_threads);
-                runtime.restore_envoy_memory(original_envoy_memory);
-            }
+            self.roll_back_rekey(&runtime, rebinding);
         } else {
             // Only a re-key that took hands the node to the fork; after a failed one the
             // original still serves and its parked messages run as before.
             self.file_held(HeldEnd::Rekeyed);
         }
         rekeyed
+    }
+
+    /// Puts the slot back on the instance the runtime still serves after a refused
+    /// re-key: its questions re-read from disk first, then the stores the fork rebind
+    /// took.
+    fn roll_back_rekey(&self, runtime: &MeshRuntime, mut rebinding: Rebinding<'_>) {
+        let InstanceQuestions {
+            store,
+            inbound,
+            pending,
+        } = InstanceScope::new(runtime.cache_dir(), &runtime.current_instance_id())
+            .open_questions();
+        self.correlations.adopt(store, pending);
+        *self.inbound.lock() = Some(Arc::new(inbound));
+        // The original's stores were never closed, so putting them back cannot fail.
+        rebinding.restore();
     }
 
     pub(crate) fn publish(&self, snapshot: MeshSnapshot) {
@@ -6750,12 +6023,173 @@ impl MeshSlot {
         self.remember_thread(|store| store.record_sent(thread));
     }
 
+    /// A reply that names no thread inherits the answered message's when this node knows
+    /// it: the filed inbound's thread when `.mesh envoy answer` still has it on record, the open
+    /// question's when the reply answers one of ours. Otherwise the wire carries no thread
+    /// and the receiver inherits from its own correlation, which knows the thread the ask
+    /// was sent in where this node does not. A root message keeps `None` for the receiver
+    /// to read as its id.
+    pub(crate) fn inherit_reply_thread(
+        &self,
+        out: OutboundPeer,
+    ) -> Result<OutboundPeer, SendError> {
+        let Some(id) = out.in_reply_to.as_deref() else {
+            return Ok(out);
+        };
+        if out.thread.is_some() {
+            return Ok(out);
+        }
+        let filed = self.inbound_store().and_then(|store| match store.get(id) {
+            Ok(record) => record.map(|record| record.thread),
+            Err(err) => {
+                debug!(
+                    "Mesh reply to {id} could not read the inbound store for its thread: {}",
+                    redact_hashes(&err.to_string())
+                );
+                None
+            }
+        });
+        match filed.or_else(|| self.correlations().thread_of(id)) {
+            Some(thread) => out.with_thread(Some(thread)),
+            None => Ok(out),
+        }
+    }
+
+    /// A thread the caller names is continued, never authored: it must be one this session
+    /// has sent or received (its own sent-threads list), or one this node has a question in
+    /// flight or a filed inbound in. Another session's threads, even of the same identity,
+    /// are refused: a conversation belongs to the session that had it. A thread
+    /// `inherit_reply_thread` fills in comes from those same records and is not checked.
+    /// Runs before anything reaches the wire, so a refusal sends nothing.
+    pub(crate) fn refuse_unseen_thread(&self, out: &OutboundPeer) -> Result<(), SendError> {
+        let Some(thread) = out.thread.as_deref() else {
+            return Ok(());
+        };
+        let filed = || {
+            self.inbound_store()
+                .is_some_and(|store| match store.list(SystemTime::now()) {
+                    Ok(records) => records.iter().any(|record| record.thread == thread),
+                    Err(err) => {
+                        debug!(
+                            "Mesh thread {thread} could not be looked up in the inbound store ({}), so an escalated question in it does not count as seen; the send goes ahead only if this node sent, received or asked in the thread. `.mesh envoy questions` reads the same store and shows whether it can be read.",
+                            redact_hashes(&err.to_string())
+                        );
+                        false
+                    }
+                })
+        };
+        let seen = self
+            .sent_threads()
+            .is_some_and(|store| store.contains(thread))
+            || self.correlations().knows_thread(thread)
+            || filed();
+        if seen {
+            Ok(())
+        } else {
+            Err(SendError::UnknownThread(thread.to_string()))
+        }
+    }
+
+    /// Files an open correlation so the peer's reply lands as the answer to `open.id`.
+    /// Returns the store's error; each caller decides whether a failed open stops its send.
+    pub(crate) fn open_correlation(&self, open: CorrelationOpen<'_>) -> Result<()> {
+        self.correlations().open(PendingRecord {
+            version: PENDING_RECORD_VERSION,
+            id: open.id.to_string(),
+            peer_destination: open.destination.to_string(),
+            peer_identity: open.identity.to_string(),
+            thread: open.thread.to_string(),
+            question: display_text(open.question, PENDING_QUESTION_MAX_CHARS).unwrap_or_default(),
+            sent_at: Rfc3339::at(open.now),
+            timeout_at: Rfc3339::at(open.now + open.timeout),
+            state: PendingState::Open,
+            reply: None,
+            kind: open.kind,
+        })
+    }
+
+    /// Opens the correlation the reply to a root message answers, under the message's id
+    /// and in its thread, so the reply lands as a reply in that thread rather than as a
+    /// stray message. A message sent into an existing thread without `in_reply_to` is a
+    /// root message too: it opens a correlation under its own id, so its reply lands in that
+    /// thread. Anything else sent opens none: a reply or an interim note answers a
+    /// correlation of the peer's, and a bulletin goes to everyone. A store that cannot be
+    /// written is only logged, since the message is still worth sending; its reply then
+    /// arrives as a message. Opened before the send where the identity is known, so a
+    /// reply that beats the acknowledgement still matches; `send_tracked` abandons it when
+    /// the send fails.
+    pub(crate) fn open_message_correlation(
+        &self,
+        destination: &str,
+        identity: &str,
+        out: &OutboundPeer,
+        now: SystemTime,
+    ) {
+        if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
+            return;
+        }
+        let opened = self.open_correlation(CorrelationOpen {
+            kind: CorrelationKind::Message,
+            destination,
+            identity,
+            id: &out.id,
+            thread: out.thread.as_deref().unwrap_or(&out.id),
+            question: &out.content,
+            now,
+            timeout: DEFAULT_COLLECT_TIMEOUT,
+        });
+        if let Err(err) = opened {
+            warn!(
+                "Mesh message {} was not filed as awaiting a reply, so its reply will arrive as a message: {}",
+                out.id,
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
+    }
+
     /// Records where the message that opened `thread` went, so a follow-up after its
     /// reply goes back to that session.
     pub(crate) fn remember_sent_recipient(&self, thread: &str, destination: &str, identity: &str) {
         if let Some(store) = self.sent_threads() {
             store.record_recipient(thread, destination, identity);
         }
+    }
+
+    /// Opens the correlation, sends, and then keeps the records in step with the send's
+    /// result. `after_send` sees the result before anything is abandoned or remembered,
+    /// and its value comes back with the result. A failed send abandons the correlation
+    /// under `out.id`; one that succeeds remembers the thread and then records the
+    /// recipient `recipient` names as `(thread, destination, identity)`. The outer error
+    /// is only a `TrackedOpen::Required` open that failed, before anything was sent.
+    pub(crate) async fn send_tracked<'a, M: SendMode, H>(
+        &self,
+        runtime: &MeshRuntime,
+        mode: M,
+        send: TrackedSend<'a>,
+        after_send: impl FnOnce(&Result<SendOutcome, M::Error>) -> H,
+        recipient: impl FnOnce(&H) -> Option<(&'a str, &'a str, String)>,
+    ) -> Result<(Result<SendOutcome, M::Error>, H)> {
+        match send.open {
+            Some(TrackedOpen::Message {
+                destination,
+                identity,
+            }) => self.open_message_correlation(destination, identity, send.out, SystemTime::now()),
+            Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,
+            None => {}
+        }
+        let sent = mode.send(runtime, send.to, send.out).await;
+        let after = after_send(&sent);
+        if sent.is_ok() {
+            if let Some(thread) = send.thread {
+                self.remember_sent_thread(thread);
+            }
+            if let Some((thread, destination, identity)) = recipient(&after) {
+                self.remember_sent_recipient(thread, destination, &identity);
+            }
+        } else {
+            self.correlations().abandon(&send.out.id);
+        }
+        Ok((sent, after))
     }
 
     /// Records `thread` as one a peer sent, so the tools accept it as a thread to
@@ -6812,21 +6246,20 @@ impl MeshSlot {
         for record in expired {
             let id8 = short(&record.id);
             let name = self.who(&record.peer_identity, &record.peer_destination);
-            let (what, outcome) = match record.kind {
-                InboundKind::Question => ("question", "expired unanswered"),
-                InboundKind::Access => ("access request", "expired"),
+            let (lead, tail) = match record.kind {
+                InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),
+                InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),
             };
-            self.push_idle(IdleNotify {
-                source: Source::Message,
-                text: NoticeText::default()
-                    .frame(format!("{what} "))
+            self.push_idle(IdleNotify::from_peer(
+                Source::Message,
+                short(&record.peer_identity).to_string(),
+                NoticeText::default()
+                    .frame(lead)
                     .peer(id8)
-                    .frame(" from ")
+                    .frame(EXPIRED_FROM)
                     .peer(name)
-                    .frame(format!(" {outcome}")),
-                origin: Origin::Peer(short(&record.peer_identity).to_string()),
-                model_note: None,
-            });
+                    .frame(tail),
+            ));
         }
     }
 
@@ -6921,12 +6354,12 @@ impl MeshSlot {
     /// `peer_max_concurrent` (any run in flight counts, direct or held) is parked behind
     /// that sender's earlier parked messages instead of being refused, and so is one
     /// arriving while any are parked, so they run in the order they were fetched; past
-    /// `ENVOY_QUEUE_MAX` parked it is refused as before. A message sent directly is
-    /// offered once and refused when there is no room, since its sender is waiting on
-    /// the answer. Parks only once the slot watches releases, since nothing else would
-    /// ever run a parked message. Nothing is offered while `held` is locked: a refused
-    /// offer gives its reservation back, and the release hook that runs then must find
-    /// the slot's locks free.
+    /// `ENVOY_QUEUE_MAX` parked and waiting in the envoy's queue, across every sender,
+    /// it is refused as before. A message sent directly is offered once and refused
+    /// when there is no room, since its sender is waiting on the answer. Parks only once
+    /// the slot watches releases, since nothing else would ever run a parked message.
+    /// Nothing is offered while `held` is locked: a refused offer gives its reservation
+    /// back, and the release hook that runs then must find the slot's locks free.
     fn hand_to_envoy(
         &self,
         sink: &dyn EnvoySink,
@@ -6960,20 +6393,23 @@ impl MeshSlot {
                 Err(refusal) => return HandOff::Refused(Box::new(message), refusal),
             }
         }
-        let mut held = self.held.lock();
-        let queue = held.entry(identity.clone()).or_default();
-        if queue.len() >= ENVOY_QUEUE_MAX {
+        let admission = self.envoy_admission.lock();
+        if self.envoy_bound_full(sink.waiting()) {
             return HandOff::Refused(
                 Box::new(message),
                 PeerRefusal::capacity(RefusalReason::PeerConcurrency),
             );
         }
-        queue.push_back(HeldMessage {
-            message,
-            received: received.clone(),
-        });
+        let mut held = self.held.lock();
+        held.entry(identity.clone())
+            .or_default()
+            .push_back(HeldMessage {
+                message,
+                received: received.clone(),
+            });
         self.held_count.fetch_add(1, Ordering::SeqCst);
         drop(held);
+        drop(admission);
         // A run that ended between the refusal and the count above found nothing parked
         // and scheduled nothing, so the room it left is looked at here.
         if self.limits.concurrency_room(&identity) != Some(false) {
@@ -6982,9 +6418,31 @@ impl MeshSlot {
         HandOff::Parked
     }
 
+    /// Whether the parked messages and the `waiting` jobs in the envoy's queue leave no
+    /// place under the node-wide `ENVOY_QUEUE_MAX`.
+    pub(crate) fn envoy_bound_full(&self, waiting: usize) -> bool {
+        self.held_count.load(Ordering::SeqCst) + waiting >= ENVOY_QUEUE_MAX
+    }
+
+    /// Runs `send`, which must add one job to the envoy's queue, only if the node-wide
+    /// bound has a place for it, judged and taken under `envoy_admission` so no park or
+    /// other admission can claim the same place.
+    pub(crate) fn admit_to_envoy(
+        &self,
+        waiting: impl FnOnce() -> usize,
+        send: impl FnOnce() -> Result<(), PeerRefusal>,
+    ) -> Result<(), PeerRefusal> {
+        let _admission = self.envoy_admission.lock();
+        if self.envoy_bound_full(waiting()) {
+            return Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy));
+        }
+        send()
+    }
+
     /// Lets this slot run parked messages: a sender's run that gives its place back
     /// schedules the next of that sender's parked messages. Once per slot; until then
-    /// nothing is parked.
+    /// nothing is parked. The hook may run while `envoy_admission` is held, when a
+    /// refused job drops its reservation, so it must never take that gate.
     pub(crate) fn watch_releases(self: &Arc<Self>) {
         if self.this.set(Arc::downgrade(self)).is_err() {
             return;
@@ -7019,13 +6477,14 @@ impl MeshSlot {
 
     /// Offers `identity`'s parked messages to the envoy in order until one does not fit
     /// under the sender's cap, which waits for the next release. One the envoy refuses
-    /// for another reason (its shared queue is full, the sender is over a ceiling) takes
-    /// the inbox path with the typed refusal, as it would have on arrival; with no envoy
-    /// attached any more they are filed as the envoy stopping. The received hook of each
-    /// fires as it leaves. One dispatch or filing runs at a time (`held_turn`), and the
-    /// message offered stays at the front of its queue until the offer is decided, so a
-    /// message arriving meanwhile parks behind it; `held` itself is never locked across
-    /// an offer.
+    /// for another reason (it already holds its place under the node-wide bound, so
+    /// the sender is over a ceiling or the envoy is stopping) takes the inbox path with
+    /// the typed refusal, as it would have on arrival; with no envoy attached any more
+    /// they are filed as the envoy stopping. The received hook of each fires as it
+    /// leaves. One dispatch or filing runs at a time (`held_turn`), and the message
+    /// offered stays at the front of its queue until the offer is decided, so a message
+    /// arriving meanwhile parks behind it; `held` itself is never locked across an
+    /// offer.
     fn dispatch_held(&self, identity: &str) {
         let _turn = self.held_turn.lock();
         loop {
@@ -7038,8 +6497,9 @@ impl MeshSlot {
             else {
                 return;
             };
+            let admission = self.envoy_admission.lock();
             let offered = match self.envoy.load_full() {
-                Some(sink) => sink.accept(EnvoyJob {
+                Some(sink) => sink.accept_parked(EnvoyJob {
                     message,
                     reservation: None,
                 }),
@@ -7066,6 +6526,7 @@ impl MeshSlot {
                 return;
             };
             self.held_count.fetch_sub(1, Ordering::SeqCst);
+            drop(admission);
             match offered {
                 Ok(()) => {
                     debug!(
@@ -7261,12 +6722,7 @@ impl MeshSlot {
     fn push_peer_lines(&self, identity: &str, lines: Vec<NoticeText>) {
         let id8 = short(identity).to_string();
         for text in lines {
-            self.push_idle(IdleNotify {
-                source: Source::Message,
-                origin: Origin::Peer(id8.clone()),
-                text,
-                model_note: None,
-            });
+            self.push_idle(IdleNotify::from_peer(Source::Message, id8.clone(), text));
         }
     }
 
@@ -7278,31 +6734,13 @@ impl MeshSlot {
     /// other peer message, and marked as this node's own before it is filed, so
     /// `is_from_self` knows it whatever destination the node has later, or none.
     pub(crate) fn record_envoy_exchange(&self, original: &PeerMessage, reply_text: &str) {
-        let runtime = self.get();
-        let reply = PeerMessage::new(RawPeerMessage {
-            source_identity: runtime
-                .as_ref()
-                .map(|runtime| runtime.fingerprint().to_string())
-                .unwrap_or_default(),
-            source_destination: runtime
-                .as_ref()
-                .map(|runtime| runtime.current_destination_hash())
-                .unwrap_or_default(),
-            destination: original.source_destination.clone(),
-            title: None,
-            content: reply_text.to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: Some(original.message_id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: Some(original.thread().to_string()),
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let reply = self.own_reply(
+            &original.source_destination,
+            reply_text,
+            &original.message_id,
+            original.thread(),
+            None,
+        );
         let who = self.sender(original);
         let asked = match original.kind {
             PeerKind::Ask => "asked",
@@ -7331,22 +6769,15 @@ impl MeshSlot {
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
-        self.own_entries.lock().mark(&reply);
-        self.peer_inbox.deliver(original.clone());
-        self.peer_inbox.deliver(reply);
+        self.file_own_reply(reply, Some(original.clone()));
         self.model_notes.push(mesh_notification(
-            "peer_message",
+            MeshNoteEvent::Message.as_str(),
             &local_id,
             "mesh",
             true,
             CHECK_INBOX_NEXT_ACTION.to_string(),
         ));
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy took `original` but did not answer it (timed out, unavailable or
@@ -7373,12 +6804,7 @@ impl MeshSlot {
         );
         let id8 = short(&original.source_identity).to_string();
         self.file_in_inbox(original, None);
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy asked the human about `original` and the answer will go out through
@@ -7393,26 +6819,25 @@ impl MeshSlot {
         let id8 = short(&original.source_identity).to_string();
         let local_id = format!("peer:{}", short(&original.source_destination));
         let event = match original.kind {
-            PeerKind::Ask => "peer_ask",
-            _ => "peer_message",
+            PeerKind::Ask => MeshNoteEvent::Ask,
+            _ => MeshNoteEvent::Message,
         };
         self.peer_inbox.deliver(original);
         self.model_notes.push(mesh_notification(
-            event,
+            event.as_str(),
             &local_id,
             "mesh",
             true,
             format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
         ));
         // The envoy's own escalation line already asked the human.
-        self.push_idle_log_only(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(id8),
-            text: NoticeText::default()
+        self.push_idle_log_only(IdleNotify::from_peer(
+            Source::Message,
+            id8,
+            NoticeText::default()
                 .frame("envoy escalated to the human; ")
                 .then(summary),
-            model_note: None,
-        });
+        ));
     }
 
     /// A human answer to the escalated inbound question `id`. A live envoy run still
@@ -7655,31 +7080,13 @@ impl MeshSlot {
     /// `.mesh envoy answer`" one and the person at the keyboard gets one line saying what they
     /// did.
     fn record_human_reply(&self, record: &InboundRecord, text: &str, reply_kind: HumanReply) {
-        let runtime = self.get();
-        let reply = PeerMessage::new(RawPeerMessage {
-            source_identity: runtime
-                .as_ref()
-                .map(|runtime| runtime.fingerprint().to_string())
-                .unwrap_or_default(),
-            source_destination: runtime
-                .as_ref()
-                .map(|runtime| runtime.current_destination_hash())
-                .unwrap_or_default(),
-            destination: record.peer_destination.clone(),
-            title: None,
-            content: text.to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: Some(record.id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: Some(record.thread.clone()),
-            disposition: Some(reply_kind.disposition()),
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let reply = self.own_reply(
+            &record.peer_destination,
+            text,
+            &record.id,
+            &record.thread,
+            Some(reply_kind.disposition()),
+        );
         let who = self.who(&record.peer_identity, &record.peer_destination);
         let hash = hash_after(&who, &record.peer_destination);
         let (text, note) = match reply_kind {
@@ -7711,21 +7118,68 @@ impl MeshSlot {
                 )
             }
         };
-        self.own_entries.lock().mark(&reply);
-        self.peer_inbox.deliver(reply);
+        self.file_own_reply(reply, None);
         self.model_notes.push(mesh_notification(
-            "peer_message",
+            MeshNoteEvent::Message.as_str(),
             &format!("peer:{}", short(&record.peer_destination)),
             "mesh",
             true,
             note.to_string(),
         ));
-        self.push_idle(IdleNotify {
-            source: Source::Message,
-            origin: Origin::Peer(short(&record.peer_identity).to_string()),
+        self.push_idle(IdleNotify::from_peer(
+            Source::Message,
+            short(&record.peer_identity).to_string(),
             text,
-            model_note: None,
-        });
+        ));
+    }
+
+    /// A reply from this node to the message `in_reply_to` from `destination`, minted
+    /// through the one sanitiser as a message from this node's destination so it reads
+    /// back like any other peer message.
+    fn own_reply(
+        &self,
+        destination: &str,
+        content: &str,
+        in_reply_to: &str,
+        thread: &str,
+        disposition: Option<Disposition>,
+    ) -> PeerMessage {
+        let runtime = self.get();
+        PeerMessage::new(RawPeerMessage {
+            source_identity: runtime
+                .as_ref()
+                .map(|runtime| runtime.fingerprint().to_string())
+                .unwrap_or_default(),
+            source_destination: runtime
+                .as_ref()
+                .map(|runtime| runtime.current_destination_hash())
+                .unwrap_or_default(),
+            destination: destination.to_string(),
+            title: None,
+            content: content.to_string(),
+            fields: None,
+            timestamp: unix_now(),
+            message_id: uuid::Uuid::new_v4().simple().to_string(),
+            in_reply_to: Some(in_reply_to.to_string()),
+            kind: PeerKind::Reply,
+            via: PeerVia::Direct,
+            thread: Some(thread.to_string()),
+            disposition,
+            retry_after: None,
+            parts: Vec::new(),
+            dropped_parts: 0,
+        })
+    }
+
+    /// Files `reply` from `own_reply`, with the message it `answered` ahead of it. The
+    /// reply is marked as this node's own before either is delivered, so `is_from_self`
+    /// never sees it filed unmarked.
+    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>) {
+        self.own_entries.lock().mark(&reply);
+        if let Some(answered) = answered {
+            self.peer_inbox.deliver(answered);
+        }
+        self.peer_inbox.deliver(reply);
     }
 
     /// Matches a reply to the question or message of ours it answers; the reply takes the
@@ -7862,7 +7316,12 @@ impl MeshSlot {
         if destination.is_empty() {
             return String::new();
         }
-        self.namer().who(Some(identity), destination).to_string()
+        match self.get() {
+            Some(runtime) => runtime.who(identity, destination).to_string(),
+            None => Namer::default()
+                .who(Some(identity), destination)
+                .to_string(),
+        }
     }
 
     /// `who` for a message's sender; empty for a message with no source destination,
@@ -7929,12 +7388,7 @@ impl MeshSlot {
         } else {
             Source::Message
         };
-        self.push_idle(IdleNotify {
-            source,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(source, id8, text));
     }
 
     /// The inbox path without its idle line: the message lands in the inbox and the
@@ -7952,38 +7406,75 @@ impl MeshSlot {
         let local_id = format!("peer:{}", short(&message.source_destination));
         let (event, id, next_action) = match (answered, message.kind) {
             (Some(Answered::Escalated), _) => (
-                "peer_escalated",
+                MeshNoteEvent::Escalated,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
             (Some(Answered::ClosedMessage), _) => (
-                "peer_reply",
+                MeshNoteEvent::Reply,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
             (Some(Answered::Collectable), _) => {
                 let id = message.in_reply_to.clone().unwrap_or_default();
                 let next_action = collect_next_action(&id);
-                ("peer_reply", id, next_action)
+                (MeshNoteEvent::Reply, id, next_action)
             }
-            (None, PeerKind::Bulletin) => (
-                "peer_bulletin",
-                local_id,
-                CHECK_INBOX_NEXT_ACTION.to_string(),
-            ),
-            (None, PeerKind::Ask) => ("peer_ask", local_id, CHECK_INBOX_NEXT_ACTION.to_string()),
-            (None, _) => (
-                "peer_message",
+            (None, kind) => (
+                MeshNoteEvent::for_kind(kind),
                 local_id,
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
         };
         self.peer_inbox.deliver(message);
-        self.model_notes
-            .push(mesh_notification(event, &id, "mesh", true, next_action));
+        self.model_notes.push(mesh_notification(
+            event.as_str(),
+            &id,
+            "mesh",
+            true,
+            next_action,
+        ));
         text
     }
 }
+
+/// The event names of the mesh's notes to the model about what landed in the inbox.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshNoteEvent {
+    Message,
+    Ask,
+    Reply,
+    Bulletin,
+    Escalated,
+}
+
+impl MeshNoteEvent {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Message => "peer_message",
+            Self::Ask => "peer_ask",
+            Self::Reply => "peer_reply",
+            Self::Bulletin => "peer_bulletin",
+            Self::Escalated => "peer_escalated",
+        }
+    }
+
+    /// The event for an inbox entry of `kind` that answers nothing of ours.
+    pub(crate) fn for_kind(kind: PeerKind) -> Self {
+        match kind {
+            PeerKind::Ask => Self::Ask,
+            PeerKind::Bulletin => Self::Bulletin,
+            PeerKind::Message | PeerKind::Reply => Self::Message,
+        }
+    }
+}
+
+/// The text `announce_expired` frames the short id and the peer's name with, per kind.
+pub(crate) const EXPIRED_QUESTION_LEAD: &str = "question ";
+pub(crate) const EXPIRED_QUESTION_TAIL: &str = " expired unanswered";
+pub(crate) const EXPIRED_ACCESS_LEAD: &str = "access request ";
+pub(crate) const EXPIRED_ACCESS_TAIL: &str = " expired";
+pub(crate) const EXPIRED_FROM: &str = " from ";
 
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
@@ -8064,19 +7555,20 @@ fn answer_held_by_envoy(id: &str) -> anyhow::Error {
 /// quoted as they stand, since a peer chose them, and so are the parts `err` quotes.
 fn decline_not_told(name: &str, id: &str, err: &anyhow::Error) -> anyhow::Error {
     QuotingError::wrap(
-        NoticeText::from_template(
-            "Could not tell {name} that you declined (",
-            &[],
-            &[("name", name)],
-        )
-        .then(error_notice(err))
-        .then(NoticeText::from_template(
-            "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.",
-            &[],
-            &[("short", short(id)), ("id", id)],
-        )),
+        NoticeText::from_template(DECLINE_NOT_TOLD_LEAD, &[], &[("name", name)])
+            .then(error_notice(err))
+            .then(NoticeText::from_template(
+                DECLINE_NOT_TOLD_TAIL,
+                &[],
+                &[("short", short(id)), ("id", id)],
+            )),
     )
 }
+
+/// `NoticeText::from_template` templates, not printable text: `decline_not_told` fills
+/// their `{name}`, `{short}` and `{id}` there.
+pub(crate) const DECLINE_NOT_TOLD_LEAD: &str = "Could not tell {name} that you declined (";
+pub(crate) const DECLINE_NOT_TOLD_TAIL: &str = "); {short} stays pending. Retry, or remove it without a message with .mesh envoy dismiss {id} --silent.";
 
 /// A dismiss refused while the envoy holds `id`; the id is quoted as it stands, since a
 /// peer chose it.
@@ -8166,7 +7658,6 @@ fn node_facts(runtime: &MeshRuntime) -> NodeFacts {
         instance_id: runtime.current_instance_id(),
         destination: runtime.current_destination_hash(),
         identity: runtime.fingerprint().to_string(),
-        interfaces: runtime.interface_kinds(),
     }
 }
 
@@ -8387,23 +7878,29 @@ impl KnockSurface for MeshSlot {
 /// oldest was asked.
 /// `None` with nothing open. The name is quoted as it stands, since the peer chose it.
 fn return_line(name: &str, open: &[PendingRecord], now: SystemTime) -> Option<NoticeText> {
-    let oldest = open
-        .iter()
-        .filter_map(|record| parse_rfc3339(&record.sent_at))
-        .min();
+    let oldest = open.iter().filter_map(|record| record.sent_at.time()).min();
     let from = match oldest {
-        Some(sent) => format!("from {}", age_text(now, sent)),
-        None => "from an unknown time".to_string(),
+        Some(sent) => format!("{RETURN_LINE_FROM}{}", age_text(now, sent)),
+        None => format!("{RETURN_LINE_FROM}an unknown time"),
     };
     let tail = match open.len() {
         0 => return None,
-        1 => format!(" is back; your question {from} is still open; .mesh messaging sent lists it"),
+        1 => format!("{RETURN_LINE_LEAD}{RETURN_LINE_ONE}{from}{RETURN_LINE_ONE_TAIL}"),
         n => format!(
-            " is back; your {n} questions, the oldest {from}, are still open; .mesh messaging sent lists them"
+            "{RETURN_LINE_LEAD}{RETURN_LINE_MANY}{n}{RETURN_LINE_MANY_OLDEST}{from}{RETURN_LINE_MANY_TAIL}"
         ),
     };
     Some(NoticeText::default().peer(name).frame(tail))
 }
+
+/// The pieces `return_line` builds a returning peer's open-questions line from.
+pub(crate) const RETURN_LINE_LEAD: &str = " is back; ";
+pub(crate) const RETURN_LINE_ONE: &str = "your question ";
+pub(crate) const RETURN_LINE_ONE_TAIL: &str = " is still open; .mesh messaging sent lists it";
+pub(crate) const RETURN_LINE_MANY: &str = "your ";
+pub(crate) const RETURN_LINE_MANY_OLDEST: &str = " questions, the oldest ";
+pub(crate) const RETURN_LINE_MANY_TAIL: &str = ", are still open; .mesh messaging sent lists them";
+pub(crate) const RETURN_LINE_FROM: &str = "from ";
 
 impl PeerSurface for MeshSlot {
     /// A reply to a question this Coyote asked, or to a message it sent, is admitted
@@ -8569,12 +8066,7 @@ impl PeerSurface for MeshSlot {
             .first()
             .map(|record| short(&record.peer_identity).to_string())
             .unwrap_or_default();
-        self.push_idle(IdleNotify {
-            source: Source::Reply,
-            origin: Origin::Peer(id8),
-            text,
-            model_note: None,
-        });
+        self.push_idle(IdleNotify::from_peer(Source::Reply, id8, text));
     }
 
     fn local_destination(&self) -> Option<String> {
@@ -8807,46 +8299,43 @@ mod no_answer_tests {
 mod tests {
     use super::*;
     use crate::config::CommandPrefix;
-    use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief};
+    use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{AccessOptions, access_message, validate_access};
     #[cfg(unix)]
     use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
-    use crate::mesh::destination_address;
     use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
     use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
     use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
     use crate::mesh::message::{
         PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
-        is_received_reply, peer_lxmf_message, to_request_body,
+        from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
     };
-    use crate::mesh::notify::RenderedNotification;
     use crate::mesh::peers::PEER_TTL;
     #[cfg(unix)]
     use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
-    use crate::mesh::pending::{
-        DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-        PENDING_RECORD_VERSION, PendingState,
-    };
+    use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
     use crate::mesh::propagation_fetch::InboundMessage;
     use crate::mesh::request::{
         AdmittedRequest, DEFAULT_LINK_TIMEOUT, Deadline, Handler, NAME_HASH_LEN, PathHash, Reply,
         RequestId,
     };
-    use crate::mesh::rfc3339_utc;
     #[cfg(unix)]
     use crate::mesh::test_support::{
-        PeerStub, StartedRuntime, TransportRelay, closed_port, held_port, loopback_relay,
-        serve_as_daemon, serve_as_sink, started_runtime, started_runtime_on,
+        PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
+        loopback_relay, serve_as_daemon, started_runtime, started_runtime_on,
         started_runtime_on_with, started_runtime_with, started_runtime_with_options,
         status_round_trip,
     };
     use crate::mesh::test_support::{
-        TempDir, TrustList, mesh_paths, private_config, snapshot_fixture,
+        RecordingIdleSink, RecordingSink, TempDir, TestNode, TestNodeAttempt, TrustList,
+        mesh_paths, notified_slot, peer_message, rnsd_config, snapshot_fixture, t_epoch,
     };
     use crate::mesh::trust::KeyChange;
     #[cfg(unix)]
     use crate::mesh::trust::{KeyChangeOutcome, TrustOptions};
+    use crate::mesh::{destination_address, rfc3339_utc};
+    use crate::source_scan;
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
     #[cfg(unix)]
@@ -8857,8 +8346,6 @@ mod tests {
     use rns_transport::rand_core::OsRng;
     #[cfg(unix)]
     use std::sync::atomic::AtomicBool;
-    #[cfg(unix)]
-    use tokio::net::TcpListener;
 
     #[cfg(unix)]
     const POLL: Duration = Duration::from_millis(100);
@@ -8872,6 +8359,49 @@ mod tests {
     /// it checks that nothing more happened.
     #[cfg(unix)]
     const WATCH_SETTLE: Duration = Duration::from_secs(1);
+
+    /// The event names are what the model reads, so each stays the string it was.
+    #[test]
+    fn mesh_note_events_keep_their_event_names() {
+        let names = [
+            MeshNoteEvent::Message,
+            MeshNoteEvent::Ask,
+            MeshNoteEvent::Reply,
+            MeshNoteEvent::Bulletin,
+            MeshNoteEvent::Escalated,
+        ]
+        .map(MeshNoteEvent::as_str);
+        assert_eq!(
+            names,
+            [
+                "peer_message",
+                "peer_ask",
+                "peer_reply",
+                "peer_bulletin",
+                "peer_escalated"
+            ]
+        );
+    }
+
+    #[test]
+    fn every_peer_kind_maps_to_its_inbox_event() {
+        let events = [
+            PeerKind::Message,
+            PeerKind::Ask,
+            PeerKind::Reply,
+            PeerKind::Bulletin,
+        ]
+        .map(MeshNoteEvent::for_kind);
+        assert_eq!(
+            events,
+            [
+                MeshNoteEvent::Message,
+                MeshNoteEvent::Ask,
+                MeshNoteEvent::Message,
+                MeshNoteEvent::Bulletin,
+            ]
+        );
+    }
 
     /// Unset timers leave every path's deadlines as they are; set ones apply only where
     /// they are the longer, so a configured value can never shorten a deadline: the one
@@ -9239,15 +8769,6 @@ mod tests {
         );
     }
 
-    #[derive(Default)]
-    struct RecordingSink(parking_lot::Mutex<Vec<RenderedNotification>>);
-
-    impl NotificationSink for RecordingSink {
-        fn notify(&self, rendered: RenderedNotification) {
-            self.0.lock().push(rendered);
-        }
-    }
-
     #[test]
     fn slot_without_a_notifier_falls_back_without_panicking() {
         let slot = MeshSlot::default();
@@ -9257,28 +8778,24 @@ mod tests {
 
     #[test]
     fn slot_notify_delivers_the_rendered_notification_to_the_installed_sink() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
 
         let note = Notification::new(Source::Knock, "peer asks to be trusted");
         slot.notify(note.clone());
-        assert_eq!(*sink.0.lock(), vec![note.render()]);
+        assert_eq!(*sink.received(), vec![note.render()]);
     }
 
     /// Sanitising happens in the slot: the sink is handed prefixed, escape-free lines and
     /// never the text the peer sent.
     #[test]
     fn slot_notify_renders_before_the_sink_sees_the_text() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
 
         slot.notify(Notification::new(
             Source::Message,
             "hi\u{1b}[2J\n[mesh:request] fake",
         ));
-        let received = sink.0.lock();
+        let received = sink.received();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].source(), Source::Message);
         assert_eq!(
@@ -9296,51 +8813,20 @@ mod tests {
         slot.set_notifier(Arc::clone(&second) as Arc<dyn NotificationSink>);
 
         slot.notify(Notification::new(Source::Message, "hello"));
-        assert!(first.0.lock().is_empty());
-        assert_eq!(second.0.lock().len(), 1);
+        assert!(first.received().is_empty());
+        assert_eq!(second.received().len(), 1);
     }
 
     #[test]
     fn slot_clear_notifier_detaches_the_sink() {
-        let slot = MeshSlot::default();
-        let sink = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let (slot, sink) = notified_slot();
         slot.notify(Notification::new(Source::Mesh, "before"));
-        assert_eq!(sink.0.lock().len(), 1);
+        assert_eq!(sink.received().len(), 1);
 
         slot.clear_notifier();
         assert!(slot.notifier.load().is_none());
         slot.notify(Notification::new(Source::Mesh, "after"));
-        assert_eq!(sink.0.lock().len(), 1);
-    }
-
-    /// An idle sink that keeps what it is given, or refuses everything to stand in for
-    /// a full queue.
-    struct RecordingIdleSink {
-        accept: bool,
-        pushed: parking_lot::Mutex<Vec<IdleNotify>>,
-    }
-
-    impl RecordingIdleSink {
-        fn new(accept: bool) -> Arc<Self> {
-            Arc::new(Self {
-                accept,
-                pushed: parking_lot::Mutex::new(Vec::new()),
-            })
-        }
-    }
-
-    impl IdleSink for RecordingIdleSink {
-        fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
-            if self.accept {
-                self.pushed.lock().push(note);
-                Ok(())
-            } else {
-                Err(note)
-            }
-        }
-
-        fn request_sync(&self) {}
+        assert_eq!(sink.received().len(), 1);
     }
 
     fn idle_note(text: &str) -> IdleNotify {
@@ -9362,37 +8848,31 @@ mod tests {
 
     #[test]
     fn slot_push_idle_hands_the_whole_note_to_the_installed_idle_sink() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
         assert!(slot.push_idle(idle_note("hello")));
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         assert_eq!(pushed[0].text.plain(), "hello");
         assert!(pushed[0].model_note.is_some());
-        assert!(notifier.0.lock().is_empty());
+        assert!(notifier.received().is_empty());
     }
 
     #[test]
     fn slot_push_idle_without_a_driver_keeps_the_human_line_and_drops_the_model_note() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
 
         assert!(slot.push_idle(idle_note("hello")));
-        let received = notifier.0.lock();
+        let received = notifier.received();
         assert_eq!(received.len(), 1);
         assert_eq!(received[0].lines(), &["[mesh:message] hello"]);
     }
 
     #[test]
     fn slot_push_idle_drops_the_note_when_the_driver_queue_is_full() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(false);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
@@ -9400,49 +8880,34 @@ mod tests {
             !slot.push_idle(idle_note("hello")),
             "the caller must learn the line was dropped"
         );
-        assert!(idle.pushed.lock().is_empty());
+        assert!(idle.notes().is_empty());
         assert!(
-            notifier.0.lock().is_empty(),
+            notifier.received().is_empty(),
             "a full driver queue must not become a path around the rate limiter"
         );
     }
 
     #[test]
     fn slot_clear_idle_routes_later_pushes_to_the_notifier() {
-        let slot = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
         slot.clear_idle();
         slot.push_idle(idle_note("hello"));
-        assert!(idle.pushed.lock().is_empty());
-        assert_eq!(notifier.0.lock().len(), 1);
+        assert!(idle.notes().is_empty());
+        assert_eq!(notifier.received().len(), 1);
     }
 
     const PEER_IDENTITY: [u8; 16] = [0xcd; 16];
     const PEER_INSTANCE: [u8; 16] = [0xab; 16];
 
-    fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
-        PeerMessage {
-            source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: hex_lower(&PEER_INSTANCE),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
-            content: format!("words of {id}"),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: id.to_string(),
-            in_reply_to: in_reply_to.map(str::to_string),
-            kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }
+    #[test]
+    fn the_shared_peer_message_comes_from_the_peer_these_tests_name() {
+        let message = peer_message(PeerKind::Message, "m-1", None);
+        assert_eq!(message.source_identity, hex_lower(&PEER_IDENTITY));
+        assert_eq!(message.source_destination, hex_lower(&PEER_INSTANCE));
+        assert_eq!(message.content, "words of m-1");
     }
 
     fn pending(id: &str) -> PendingRecord {
@@ -9454,8 +8919,8 @@ mod tests {
             peer_identity: hex_lower(&PEER_IDENTITY),
             thread: id.to_string(),
             question: "what now".to_string(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -9468,7 +8933,7 @@ mod tests {
     fn the_is_back_line_counts_the_open_questions_and_dates_the_oldest() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 86_400);
         let asked = |id: &str, secs_ago: u64| PendingRecord {
-            sent_at: rfc3339_utc(now - Duration::from_secs(secs_ago)),
+            sent_at: Rfc3339::at(now - Duration::from_secs(secs_ago)),
             ..pending(id)
         };
         assert_eq!(return_line("bob", &[], now), None);
@@ -9515,11 +8980,11 @@ mod tests {
             .unwrap();
 
         PeerSurface::note_return(&slot, &peer);
-        assert!(idle.pushed.lock().is_empty());
+        assert!(idle.notes().is_empty());
 
         slot.correlations().open(pending("open")).unwrap();
         PeerSurface::note_return(&slot, &peer.to_uppercase());
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let text = pushed[0].text.plain();
         assert!(
@@ -9566,7 +9031,7 @@ mod tests {
         let notes = slot.take_model_notes();
         assert_eq!(notes.len(), 1);
         assert!(!format!("{notes:?}").contains("tail-word"), "{notes:?}");
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let line = pushed[0].text.plain();
         assert!(
@@ -9635,7 +9100,7 @@ mod tests {
         );
         assert!(slot.take_model_notes().is_empty());
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 5);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         for note in pushed.iter() {
@@ -9723,7 +9188,7 @@ mod tests {
         let notes = slot.take_model_notes();
         let events: Vec<&str> = notes.iter().map(|note| note.event()).collect();
         assert_eq!(events, ["peer_bulletin", "peer_reply", "peer_message"]);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 3);
         assert!(
             pushed
@@ -9968,7 +9433,7 @@ mod tests {
         assert_eq!(ids.iter().filter(|id| **id == "m-1").count(), 2);
         assert_eq!(peer_of(&envelopes[2]).via, PeerVia::StoreAndForward);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(
             pushed.len(),
             2,
@@ -10166,65 +9631,85 @@ mod tests {
         );
     }
 
+    /// The production code of this module's files, so a source-shape pin on the node
+    /// runtime keeps reading the code it guards when that code moves into a child file.
+    fn node_module_code() -> Vec<(PathBuf, Vec<String>)> {
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        source_scan::module_code(&mesh, "node")
+    }
+
     /// The window lives in the slot alone: `BodyDedup` derives nothing that could write
-    /// it to disk, and nothing but the delivery path reads or records through it.
+    /// it to disk, in any attribute above it, and nothing but the delivery path reads or
+    /// records through it. The field is private to this module, so the module's
+    /// production code is the whole reach; comments are not read, so the field's rustdoc
+    /// is not counted.
     #[test]
     fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
+        let code = node_module_code();
 
-        let declared = production
-            .find("struct BodyDedup {")
-            .expect("the window is declared");
-        let block_start = production[..declared]
-            .rfind("\n\n")
-            .expect("a blank line precedes the declaration");
-        let block_end = declared
-            + production[declared..]
-                .find("\n}\n")
-                .expect("the declaration closes");
-        let block = &production[block_start..block_end];
-        assert!(
-            block.contains("#[derive("),
-            "the derives sit in the scanned block"
-        );
-        assert!(
-            !block.contains("Serialize") && !block.contains("Deserialize"),
-            "the window is never written to disk:\n{block}"
-        );
-
-        let delivery_start = production
-            .find("fn deliver_peer_at(")
-            .expect("the delivery path is declared");
-        let delivery_end = delivery_start
-            + ["\n    pub(crate) fn ", "\n    fn "]
-                .iter()
-                .filter_map(|opener| production[delivery_start..].find(opener))
-                .min()
-                .expect("another method follows the delivery path");
-        let field = "    envoy_bodies: parking_lot::Mutex<BodyDedup>,";
-        let rustdoc = "/// `envoy_bodies` is the window";
-        let (mut field_lines, mut rustdoc_lines, mut delivery_lines) = (0, 0, 0);
-        let mut strays = Vec::new();
-        let mut offset = 0;
-        for (index, line) in production.lines().enumerate() {
-            let at = offset;
-            offset += line.len() + 1;
-            if !line.contains("envoy_bodies") {
-                continue;
-            }
-            if line == field {
-                field_lines += 1;
-            } else if line.starts_with(rustdoc) {
-                rustdoc_lines += 1;
-            } else if (delivery_start..delivery_end).contains(&at) {
-                delivery_lines += 1;
-            } else {
-                strays.push(format!("{}: {}", index + 1, line.trim()));
+        let mut blocks = Vec::new();
+        for (path, lines) in &code {
+            let shown = source_scan::crate_relative(path);
+            let source = lines.join("\n");
+            let declaration = "struct BodyDedup {";
+            for (declared, _) in source.match_indices(declaration) {
+                let block_start = source_scan::attributes_start(&source, declared);
+                let block_end = declared
+                    + source[declared..]
+                        .find("\n}")
+                        .unwrap_or_else(|| panic!("{shown}: the window's declaration closes"))
+                    + "\n}".len();
+                let block = &source[block_start..block_end];
+                blocks.push((shown.clone(), block.to_string()));
             }
         }
-        assert_eq!((field_lines, rustdoc_lines), (1, 1));
+        assert_eq!(
+            blocks.len(),
+            1,
+            "the window is declared once in the node: {:?}",
+            blocks.iter().map(|(path, _)| path).collect::<Vec<_>>()
+        );
+        let (path, block) = &blocks[0];
+        assert!(
+            block.contains("#[derive("),
+            "{path}: the derives sit in the scanned block"
+        );
+        assert!(
+            ["Serialize", "Deserialize", "serde"]
+                .iter()
+                .all(|word| !block.contains(word)),
+            "{path}: the window is never written to disk:\n{block}"
+        );
+
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let delivery = source_scan::functions_named("deliver_peer_at", &roots)
+            .expect("the delivery path is declared once");
+        let delivery_span = delivery.line..delivery.line + delivery.text.lines().count();
+        let field = "    envoy_bodies: parking_lot::Mutex<BodyDedup>,";
+        let (mut field_lines, mut delivery_lines) = (0, 0);
+        let mut strays = Vec::new();
+        for (path, lines) in &code {
+            for (index, line) in lines.iter().enumerate() {
+                if !line.contains("envoy_bodies") {
+                    continue;
+                }
+                if line == field {
+                    field_lines += 1;
+                } else if *path == delivery.path && delivery_span.contains(&(index + 1)) {
+                    delivery_lines += 1;
+                } else {
+                    strays.push(format!(
+                        "{}:{}: {}",
+                        source_scan::crate_relative(path),
+                        index + 1,
+                        line.trim()
+                    ));
+                }
+            }
+        }
+        assert_eq!(field_lines, 1, "the window is one field of the slot");
         assert_eq!(
             delivery_lines, 2,
             "the delivery path records and forgets, nothing more"
@@ -10253,7 +9738,7 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].event(), "peer_ask");
         assert_eq!(notes[0].next_action(), "mesh__check_inbox");
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 2, "the summary line and one busy line");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
@@ -10295,7 +9780,7 @@ mod tests {
         assert!(envoy.job_ids().is_empty());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(peer_ids(&envelopes), ["a-0", "a-1", "a-2", "a-3", "a-4"]);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let folded: Vec<String> = pushed
             .iter()
             .map(|note| note.text.plain())
@@ -10483,6 +9968,7 @@ mod tests {
 
         let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
         let direct = OutboundPeer::new(PeerKind::Ask, "over the link", None, None, None).unwrap();
+        let body = to_request_body(&direct, 1_700_000_000.0);
         let reply = handler
             .handle(AdmittedRequest {
                 link_id: LinkId::new_from_rand(OsRng),
@@ -10490,7 +9976,8 @@ mod tests {
                 destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
                 request_id: RequestId::from([1u8; 16]),
                 path_hash: PathHash::of(MESSAGE_PATH),
-                body: to_request_body(&direct, 1_700_000_000.0),
+                body_bytes: crate::mesh::test_support::packed(&body),
+                body,
             })
             .await;
         match reply {
@@ -10522,6 +10009,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         });
 
@@ -10552,13 +10040,15 @@ mod tests {
         destination: &str,
         message: &OutboundPeer,
     ) -> AdmittedRequest {
+        let body = to_request_body(message, 1_700_000_000.0);
         AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(message, 1_700_000_000.0),
+            body_bytes: crate::mesh::test_support::packed(&body),
+            body,
         }
     }
 
@@ -10623,7 +10113,7 @@ mod tests {
         assert!(slot.peer_inbox().drain().0.is_empty());
         let a8 = &a.address_hash().to_hex_string()[..8];
         let a_dest8 = short(&a_destination);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         assert_eq!(
             pushed[0].text.plain(),
@@ -10680,6 +10170,7 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: lxmf.fields,
+                    raw_fields: None,
                     stamp_value: None,
                 },
             )
@@ -10704,8 +10195,7 @@ mod tests {
         assert_eq!(peer_ids(&filed), [sent[2].as_str()]);
         assert_eq!(dropped, 0);
         assert_eq!(
-            idle.pushed
-                .lock()
+            idle.notes()
                 .iter()
                 .filter(|note| note.text.plain().contains("over the hourly message limit"))
                 .count(),
@@ -10763,6 +10253,7 @@ mod tests {
             title: message.title.clone(),
             content: Some(message.content.clone()),
             fields: message.fields.clone(),
+            raw_fields: None,
             stamp_value: None,
         };
 
@@ -10916,6 +10407,198 @@ mod tests {
         assert!(slot.held.lock().is_empty());
     }
 
+    /// `held_count` is what the node-wide bound reads for the parked messages, so it
+    /// must equal the parked queues after every park, every hand-over and every filing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
+        struct Reserving(
+            Arc<PeerLimits>,
+            parking_lot::Mutex<Vec<crate::mesh::limits::Reservation>>,
+        );
+
+        impl EnvoySink for Reserving {
+            fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+                let reservation = self
+                    .0
+                    .try_reserve(&job.message.source_identity, Instant::now())?;
+                self.1.lock().push(reservation);
+                Ok(())
+            }
+
+            fn answer(&self, _: &str, _: &str) -> bool {
+                false
+            }
+
+            fn holds(&self, _: &str) -> bool {
+                false
+            }
+
+            fn interrupt(&self) {}
+        }
+
+        fn assert_held_count_exact(slot: &MeshSlot, parked: usize) {
+            let _turn = slot.held_turn.lock();
+            let queued: usize = slot.held.lock().values().map(VecDeque::len).sum();
+            assert_eq!(slot.held_count.load(Ordering::SeqCst), queued);
+            assert_eq!(queued, parked);
+        }
+
+        async fn wait_for_held_count(slot: &MeshSlot, parked: usize) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while slot.held_count.load(Ordering::SeqCst) != parked {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the parked count never reached {parked}"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let sink = Arc::new(Reserving(Arc::clone(slot.limits()), Default::default()));
+        slot.set_envoy(Arc::clone(&sink) as Arc<dyn EnvoySink>);
+        slot.watch_releases();
+        let (a, b) = (hex_lower(&[0x3a; 16]), hex_lower(&[0x3b; 16]));
+        let stored = |identity: &str, id: String| {
+            let mut message = peer_message(PeerKind::Message, &id, None);
+            message.source_identity = identity.to_string();
+            message.via = PeerVia::StoreAndForward;
+            message
+        };
+        let a_in_flight = slot.limits().try_reserve(&a, Instant::now()).unwrap();
+        let b_in_flight = slot.limits().try_reserve(&b, Instant::now()).unwrap();
+
+        for n in 0..3 {
+            slot.deliver_peer(stored(&a, format!("count-a-{n}")));
+            assert_held_count_exact(&slot, n + 1);
+        }
+        for n in 0..2 {
+            slot.deliver_peer(stored(&b, format!("count-b-{n}")));
+            assert_held_count_exact(&slot, 4 + n);
+        }
+
+        drop(a_in_flight);
+        wait_for_held_count(&slot, 4).await;
+        assert_held_count_exact(&slot, 4);
+        drop(b_in_flight);
+        wait_for_held_count(&slot, 3).await;
+        assert_held_count_exact(&slot, 3);
+        assert_eq!(
+            sink.1.lock().len(),
+            2,
+            "one of each sender's was handed over"
+        );
+
+        slot.file_held(HeldEnd::EnvoyStopping);
+        assert_held_count_exact(&slot, 0);
+        assert_eq!(
+            slot.peer_inbox().len(),
+            3,
+            "the three still parked were filed"
+        );
+    }
+
+    /// A parked message moving into the queue keeps its place until it is counted there:
+    /// the dispatch holds `envoy_admission` from the offer until `held_count` drops, so
+    /// an admission arriving mid-move waits for it and then finds the bound full, rather
+    /// than claiming the place the move is still using.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue() {
+        struct BlockingMove {
+            limits: Arc<PeerLimits>,
+            waiting: AtomicUsize,
+            entered: std::sync::mpsc::Sender<()>,
+            release: parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+        }
+
+        impl EnvoySink for BlockingMove {
+            fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+                self.limits
+                    .try_reserve(&job.message.source_identity, Instant::now())
+                    .map(drop)
+            }
+
+            fn accept_parked(&self, _: EnvoyJob) -> Result<(), PeerRefusal> {
+                let _ = self.entered.send(());
+                let _ = self.release.lock().recv_timeout(Duration::from_secs(10));
+                self.waiting.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+
+            fn waiting(&self) -> usize {
+                self.waiting.load(Ordering::SeqCst)
+            }
+
+            fn answer(&self, _: &str, _: &str) -> bool {
+                false
+            }
+
+            fn holds(&self, _: &str) -> bool {
+                false
+            }
+
+            fn interrupt(&self) {}
+        }
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(BlockingMove {
+            limits: Arc::clone(slot.limits()),
+            waiting: AtomicUsize::new(0),
+            entered: entered_tx,
+            release: parking_lot::Mutex::new(release_rx),
+        });
+        slot.set_envoy(Arc::clone(&sink) as Arc<dyn EnvoySink>);
+        slot.watch_releases();
+        let identity = hex_lower(&PEER_IDENTITY);
+        let mut message = peer_message(PeerKind::Message, "gate-held-0", None);
+        message.via = PeerVia::StoreAndForward;
+
+        let in_flight = slot
+            .limits()
+            .try_reserve(&identity, Instant::now())
+            .unwrap();
+        slot.deliver_peer(message);
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 1, "parked");
+        sink.waiting.store(ENVOY_QUEUE_MAX - 1, Ordering::SeqCst);
+        drop(in_flight);
+        entered_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the parked message was never offered to the queue");
+        assert!(
+            slot.envoy_admission.try_lock().is_none(),
+            "the move into the queue runs without the admission gate"
+        );
+
+        let (admitted_tx, admitted_rx) = std::sync::mpsc::channel();
+        std::thread::spawn({
+            let (slot, sink) = (Arc::clone(&slot), Arc::clone(&sink));
+            move || {
+                let admitted = slot.admit_to_envoy(|| sink.waiting(), || Ok(()));
+                let _ = admitted_tx.send(admitted.map_err(|refusal| refusal.reason));
+            }
+        });
+        release_tx.send(()).unwrap();
+        let admitted = admitted_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the admission never returned");
+        assert_eq!(admitted, Err(RefusalReason::EnvoyBusy));
+        assert_eq!(sink.waiting(), ENVOY_QUEUE_MAX);
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
+        assert!(slot.held.lock().is_empty());
+    }
+
     /// The store-and-forward path owes a refused sender one typed reply per identity,
     /// per reason, per hour; the link path owes none, since its code is the refusal.
     /// A refused reply is owed none either, since answering it would answer a reply,
@@ -11018,8 +10701,7 @@ mod tests {
             "{warned:#?}"
         );
         let texts: Vec<String> = idle
-            .pushed
-            .lock()
+            .notes()
             .iter()
             .map(|note| note.text.plain())
             .filter(|text| text.contains("hourly message limit"))
@@ -11434,7 +11116,7 @@ mod tests {
         );
         assert_eq!(notes[0].next_action(), "mesh__check_inbox");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11474,7 +11156,7 @@ mod tests {
 
         slot.record_envoy_exchange(&original, &words('r', 30));
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         // Six words and their spaces are 71 characters; the seventh would run past the
         // half budget, so each side keeps exactly those six and the pointer comes once.
         assert_eq!(
@@ -11520,7 +11202,7 @@ mod tests {
 
         slot.record_envoy_exchange(&original, &"r".repeat(300));
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(
             pushed[0].text.plain(),
             format!(
@@ -11709,24 +11391,13 @@ mod tests {
         assert!(slot.is_from_self(after), "{after:?}");
         assert!(!slot.is_from_self(peer_payload(&envelopes[0])));
 
-        let resumed = PeerMessage::new(RawPeerMessage {
-            source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: old_hash.clone(),
-            destination: new_hash.clone(),
-            title: None,
-            content: "from the original, now a peer".to_string(),
-            fields: None,
-            timestamp: unix_now(),
-            message_id: uuid::Uuid::new_v4().simple().to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        });
+        let resumed = PeerMessage::fixture()
+            .with_source_identity(hex_lower(&PEER_IDENTITY))
+            .with_source_destination(old_hash.clone())
+            .with_destination(new_hash.clone())
+            .with_content("from the original, now a peer")
+            .with_timestamp(unix_now())
+            .with_message_id(uuid::Uuid::new_v4().simple().to_string());
         slot.deliver_peer(resumed.clone());
         let (envelopes, _) = slot.peer_inbox().drain();
         assert_eq!(envelopes.len(), 1, "{envelopes:?}");
@@ -11753,7 +11424,7 @@ mod tests {
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].event(), "peer_message");
         assert_eq!(notes[0].next_action(), "mesh__check_inbox");
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11772,7 +11443,7 @@ mod tests {
 
         slot.record_envoy_fallback(original, "envoy timed out");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{pushed:?}");
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11811,7 +11482,7 @@ mod tests {
             notes[0].next_action()
         );
         assert!(!notes[0].next_action().contains("check_inbox"));
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -11832,7 +11503,7 @@ mod tests {
 
         slot.record_envoy_escalated(original, "a-1");
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
             pushed[0].text.plain(),
@@ -11883,7 +11554,7 @@ mod tests {
             model_note: None,
         });
 
-        let received = sink.0.lock();
+        let received = sink.received();
         assert_eq!(received.len(), 3);
         assert_eq!(received[0].source(), Source::Message);
         assert!(received[0].is_escalation());
@@ -11908,7 +11579,7 @@ mod tests {
             thread: id.to_string(),
             question: format!("words of {id}"),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(SystemTime::now()),
+            received_at: Rfc3339::at(SystemTime::now()),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -12297,12 +11968,7 @@ mod tests {
             notes[0].next_action(),
             "the human declined via `.mesh envoy dismiss`; nothing to do"
         );
-        let idle_lines: Vec<String> = idle
-            .pushed
-            .lock()
-            .iter()
-            .map(|note| note.text.plain())
-            .collect();
+        let idle_lines: Vec<String> = idle.texts();
         assert_eq!(
             idle_lines,
             [format!("you declined the question from {who}")]
@@ -12334,7 +12000,7 @@ mod tests {
             "only the named one goes"
         );
         assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
-        assert!(idle.pushed.lock().is_empty(), "nothing is announced");
+        assert!(idle.notes().is_empty(), "nothing is announced");
         assert!(slot.take_model_notes().is_empty());
 
         let err = slot.dismiss_inbound("a-1", true).await.unwrap_err();
@@ -13307,6 +12973,82 @@ mod tests {
         stub.stop().await;
     }
 
+    /// A store-and-forward sender left without a slot, because every identity the limits
+    /// track has a run in flight, is told `budget_exhausted` for every body it sends, not
+    /// once an hour: nothing can remember it was told.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slotless_store_and_forward_sender_is_told_budget_exhausted_for_every_body() {
+        use crate::mesh::limits::PEER_LIMITS_MAX_IDENTITIES;
+        use crate::mesh::trust::TrustOptions;
+
+        let stub = PeerStub::listen("node-slotless-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-slotless", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        stub.announce(Some("Stub")).await;
+        let to = stub.destination_hex();
+        let peers = runtime.peers();
+        stub.wait_to_be_filed(&peers, &to).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &to,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        stub.wait_until_reachable(&runtime).await;
+        let identity = stub.identity_hex();
+        let _held: Vec<_> = (0..PEER_LIMITS_MAX_IDENTITIES)
+            .map(|n| {
+                slot.limits()
+                    .try_reserve(&format!("busy-{n}"), Instant::now())
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(slot.limits().window_of(&identity, Instant::now()), None);
+        let ids = ["stored-0", "stored-1", "stored-2"];
+
+        // One body at a time: three refusal replies spawned at once race for the same
+        // link and the last can take a link timeout to land.
+        for (n, id) in ids.into_iter().enumerate() {
+            let refusal = PeerSurface::admit_peer_message(
+                slot.as_ref(),
+                &PeerAdmission {
+                    source_identity: &identity,
+                    source_destination: &to,
+                    message_id: id,
+                    kind: PeerKind::Message,
+                    in_reply_to: None,
+                    thread: None,
+                    disposition: None,
+                    via: PeerVia::StoreAndForward,
+                },
+            )
+            .unwrap_err();
+            assert_eq!(refusal.reason, RefusalReason::PeerConcurrency, "{id}");
+            wait_until("the stub to receive the refusal", || stub.seen().len() > n).await;
+        }
+
+        let seen = stub.seen();
+        assert_eq!(seen.len(), ids.len(), "{seen:?}");
+        for (reply, id) in seen.iter().zip(ids) {
+            assert_eq!(reply.kind, PeerKind::Reply, "{id}");
+            assert_eq!(reply.in_reply_to.as_deref(), Some(id));
+            assert_eq!(
+                reply.disposition,
+                Some(Disposition::BudgetExhausted),
+                "{id}"
+            );
+        }
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+    }
+
     #[test]
     fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
         let slot = MeshSlot::default();
@@ -13336,7 +13078,7 @@ mod tests {
             "{}",
             notes[0].next_action()
         );
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed.len(), 1);
         let record = inbound_record("a-1");
         let who = slot.who(&record.peer_identity, &record.peer_destination);
@@ -13359,7 +13101,7 @@ mod tests {
 
         slot.record_human_reply(&inbound_record("a-1"), &answer, HumanReply::Answered);
 
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         let kept = (0..32)
             .map(|i| format!("w{i:03}"))
             .collect::<Vec<_>>()
@@ -13870,6 +13612,7 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: Some(Value::Map(fields)),
+                    raw_fields: None,
                     stamp_value: None,
                 },
             )
@@ -13920,6 +13663,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         });
         assert!(!slot.correlations().is_open("q-stored"));
@@ -13947,7 +13691,7 @@ mod tests {
         assert_eq!(notes[0].event(), "peer_escalated");
         assert_eq!(notes[0].id().unwrap(), "q-1");
         assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
-        let pushed = idle.pushed.lock();
+        let pushed = idle.notes();
         assert_eq!(pushed[0].source, Source::Reply);
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         assert_eq!(
@@ -14026,6 +13770,106 @@ mod tests {
         );
     }
 
+    /// On both routes the wait rides right after the disposition it belongs to, and the
+    /// receiver keeps it.
+    #[test]
+    fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
+        use rmpv::Value;
+
+        let origin = OriginName([7u8; NAME_HASH_LEN]);
+        for (reason, disposition) in [
+            (RefusalReason::RateLimited, Disposition::BudgetExhausted),
+            (RefusalReason::LoopGuard, Disposition::Refused),
+        ] {
+            let name = reason.as_str();
+            let refusal = PeerRefusal {
+                reason,
+                retry_after: Duration::from_secs(90),
+            };
+            let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
+
+            let body = to_request_body(&reply, 1_700_000_000.0);
+            let Value::Map(entries) = &body else {
+                unreachable!()
+            };
+            let keys: Vec<_> = entries.iter().filter_map(|(k, _)| k.as_str()).collect();
+            assert_eq!(
+                keys,
+                [
+                    "v",
+                    "kind",
+                    "id",
+                    "in_reply_to",
+                    "thread",
+                    "content",
+                    "fields",
+                    "disposition",
+                    "retry_after",
+                    "ts",
+                ],
+                "{name}"
+            );
+            let value = |key: &str| entries.iter().find(|(k, _)| k.as_str() == Some(key));
+            assert_eq!(
+                value("disposition").map(|(_, v)| v),
+                Some(&Value::from(disposition.wire_name())),
+                "{name}"
+            );
+            assert_eq!(
+                value("retry_after").map(|(_, v)| v),
+                Some(&Value::from(90u32)),
+                "{name}"
+            );
+            let decoded = from_request_body(&body).unwrap();
+            assert_eq!(decoded.disposition, Some(disposition), "{name}");
+            assert_eq!(decoded.retry_after, Some(90), "{name}");
+
+            let Some(Value::Map(fields)) = peer_lxmf_message(&reply, &origin).fields else {
+                panic!("a peer message carries custom data")
+            };
+            let custom = fields
+                .iter()
+                .find_map(|(key, value)| match value {
+                    Value::Map(custom)
+                        if key.as_u64()
+                            == Some(u64::from(lxmf_core::constants::FIELD_CUSTOM_DATA)) =>
+                    {
+                        Some(custom)
+                    }
+                    _ => None,
+                })
+                .expect("the custom data map");
+            assert_eq!(
+                custom
+                    .iter()
+                    .filter_map(|(k, _)| k.as_str())
+                    .collect::<Vec<_>>(),
+                [
+                    "kind",
+                    "id",
+                    "in_reply_to",
+                    "thread",
+                    "name_hash",
+                    "fields",
+                    "disposition",
+                    "retry_after",
+                ],
+                "{name}"
+            );
+            assert!(
+                custom.contains(&(
+                    Value::from("disposition"),
+                    Value::from(disposition.wire_name())
+                )),
+                "{name}"
+            );
+            assert!(
+                custom.contains(&(Value::from("retry_after"), Value::from(90u32))),
+                "{name}"
+            );
+        }
+    }
+
     /// Every reason a peer can be told goes out `budget_exhausted`, with `retry_after`
     /// the rounded-up window remainder for a window ceiling and the capacity wait for the
     /// rest; `fields` keeps the typed reason and the same wait. The loop guard, which is
@@ -14086,9 +13930,7 @@ mod tests {
         slot_a.correlations().open(pending("q-1")).unwrap();
         drop(slot_a);
 
-        let slot_b = MeshSlot::default();
-        let notifier = Arc::new(RecordingSink::default());
-        slot_b.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot_b, notifier) = notified_slot();
         assert_eq!(
             slot_b
                 .correlations()
@@ -14109,7 +13951,7 @@ mod tests {
         assert_eq!(notes[0].id().unwrap(), "q-1");
         assert_eq!(notes[0].next_action(), "mesh__collect --id q-1");
         assert_eq!(
-            notifier.0.lock().len(),
+            notifier.received().len(),
             1,
             "the person at the keyboard gets one line"
         );
@@ -14132,8 +13974,7 @@ mod tests {
     #[test]
     fn an_uncollected_reply_survives_a_restart() {
         let tmp = TempDir::new("slot-pending-uncollected");
-        let slot_a = MeshSlot::default();
-        slot_a.set_notifier(Arc::new(RecordingSink::default()) as Arc<dyn NotificationSink>);
+        let (slot_a, _) = notified_slot();
         slot_a
             .correlations()
             .attach_store(PendingStore::new(&tmp.path, "inst"), SystemTime::now())
@@ -14305,6 +14146,141 @@ mod tests {
         started.relay_handle.abort();
 
         assert_eq!(*free.lock(), [true]);
+    }
+
+    /// Only weak handles reach the node's background tasks, so dropping the last outside
+    /// Arc frees the runtime with announcing on and no stop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_runtime_arc_frees_the_runtime() {
+        let StartedRuntime {
+            runtime,
+            session,
+            relay_handle,
+            tmp,
+        } = started_runtime("node-drop-frees-runtime").await;
+        assert!(runtime.announce);
+        let freed = Arc::downgrade(&runtime);
+        drop(runtime);
+        wait_until("the runtime to be freed", || freed.strong_count() == 0).await;
+        relay_handle.abort();
+        drop((session, tmp));
+    }
+
+    /// With announcing off the runtime is freed too, which isolates the announce loop as
+    /// the strong holder `dropping_the_last_runtime_arc_frees_the_runtime` guards against.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dropping_the_last_runtime_arc_frees_the_runtime_with_announcing_off() {
+        let StartedRuntime {
+            runtime,
+            session,
+            relay_handle,
+            tmp,
+        } = started_runtime_with("node-drop-frees-runtime-quiet", |c| c.announce = false).await;
+        assert!(!runtime.announce);
+        let freed = Arc::downgrade(&runtime);
+        drop(runtime);
+        wait_until("the runtime to be freed", || freed.strong_count() == 0).await;
+        relay_handle.abort();
+        drop((session, tmp));
+    }
+
+    #[tokio::test]
+    async fn persist_tables_writes_the_peer_table_before_the_propagation_node_table() {
+        for trigger in [PersistTrigger::Stop, PersistTrigger::Timer] {
+            let tmp = TempDir::new("node-persist-order");
+            let now = SystemTime::now();
+            let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), now).unwrap());
+            let propagation_nodes = Arc::new(
+                PropagationNodeTable::load(tmp.path.join(PROPAGATION_NODE_TABLE_FILE), now)
+                    .unwrap(),
+            );
+            let written = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            peers.set_persist_hook({
+                let written = Arc::clone(&written);
+                move || written.lock().push("peers")
+            });
+            propagation_nodes.set_persist_hook({
+                let written = Arc::clone(&written);
+                move || written.lock().push("nodes")
+            });
+            heard_at(&peers, &"a1".repeat(16), now);
+            propagation_nodes.observe(crate::mesh::test_support::node(true), 1, now);
+
+            persist_tables(&peers, &propagation_nodes, trigger).await;
+
+            assert_eq!(*written.lock(), ["peers", "nodes"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn persist_tables_warns_of_a_failed_peer_table_write_in_the_triggers_words() {
+        install_log_collector();
+        for (trigger, prefix) in [
+            (
+                PersistTrigger::Stop,
+                "Failed to persist the mesh peer table on stop: ",
+            ),
+            (
+                PersistTrigger::Timer,
+                "Failed to persist the mesh peer table: ",
+            ),
+        ] {
+            let tmp = TempDir::new("node-persist-refused");
+            let now = SystemTime::now();
+            let path = tmp.path.join("peers.json");
+            let peers = Arc::new(PeerTable::load(path.clone(), now).unwrap());
+            heard_at(&peers, &"a1".repeat(16), now);
+            let newer = crate::mesh::peers::PEER_TABLE_VERSION + 1;
+            std::fs::write(&path, format!("{{\"version\": {newer}, \"peers\": []}}")).unwrap();
+
+            persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
+
+            let expected = format!(
+                "{prefix}Mesh table of heard sessions '{}' is version {newer} ",
+                path.display()
+            );
+            let warned = warn_snapshot();
+            assert!(
+                warned.iter().any(|message| message.starts_with(&expected)),
+                "no warning starts {expected:?}: {warned:#?}"
+            );
+        }
+    }
+
+    /// A write that panics is reported as unfinished rather than taking the caller down.
+    #[tokio::test]
+    async fn persist_tables_warns_of_an_unfinished_peer_table_write_in_the_triggers_words() {
+        install_log_collector();
+        for (trigger, prefix, cause) in [
+            (
+                PersistTrigger::Stop,
+                "Mesh peer table write on stop did not finish: ",
+                "the peer table write broke during a stop",
+            ),
+            (
+                PersistTrigger::Timer,
+                "Mesh peer table write did not finish: ",
+                "the peer table write broke on the timer",
+            ),
+        ] {
+            let tmp = TempDir::new("node-persist-unfinished");
+            let now = SystemTime::now();
+            let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), now).unwrap());
+            peers.set_persist_hook(move || panic!("{cause}"));
+            heard_at(&peers, &"a1".repeat(16), now);
+
+            persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
+
+            let warned = warn_snapshot();
+            assert!(
+                warned
+                    .iter()
+                    .any(|message| message.starts_with(prefix) && message.contains(cause)),
+                "no warning starts {prefix:?} naming {cause:?}: {warned:#?}"
+            );
+        }
     }
 
     #[test]
@@ -14790,161 +14766,537 @@ mod tests {
         assert_eq!(peers.get(&a_destination).unwrap().left_at, None);
     }
 
-    /// An announce first heard as the answer to this node's path request, on a row with
-    /// no learnt clock offset, files route facts only. The relay's plain rebroadcast of
-    /// the same announce is then a sighting, and a second plain copy is a replay.
-    #[test]
-    fn a_plain_copy_of_an_announce_first_heard_as_a_path_response_is_a_sighting_once() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
-        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
-        let name_hex = hex_lower(&origin.0);
-        let identity = TransportIdentity::new_from_rand(OsRng);
-        let a_hex = identity.address_hash().to_hex_string();
-        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
-        let app_data = AnnounceAppData {
-            version: MESH_PROTOCOL_VERSION,
-            display_name: Some("Ada".to_string()),
-        }
-        .encode()
-        .unwrap();
-        let tmp = TempDir::new("node-plain-after-path-response");
-        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
-        let (trust, _trust_dir) = TrustList::default()
-            .destination(&a_destination, &a_hex)
-            .open("node-plain-after-path-response-trust");
-        let hooks = MeshHooks::default();
-        let mut filer = AnnounceFiler {
-            peers: &peers,
-            trust: &trust,
-            hooks: &hooks,
-            throttle: DiscoveredThrottle::default(),
-        };
-        let announced = || {
-            AnnouncedDestination::without_key(
-                a_destination.clone(),
-                a_hex.clone(),
-                name_hex.clone(),
-            )
-        };
-        let trust_seen = || {
-            trust
-                .records()
-                .into_iter()
-                .find(|record| record.hash == a_destination)
-                .expect("the trusted record is listed")
-                .last_seen_at
-        };
-
-        assert_eq!(
-            filer.file(announced(), &app_data, 2, at(2_000)),
-            Some(PeerChange::Added)
-        );
-        let restarted = AnnounceStamp {
-            emitted: 1_790_000_000 + 3_000,
-            blob: [1; 10],
-        };
-
-        assert_eq!(
-            filer.file_stamped(announced(), &app_data, 3, true, restarted, at(3_000)),
-            Some(PeerChange::Refreshed)
-        );
-        let row = peers.get(&a_destination).unwrap();
-        assert_eq!(row.hops, 3, "the path response's route is followed");
-        assert_eq!(row.last_seen, at(2_000), "a path response is no sighting");
-
-        assert_eq!(
-            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_005)),
-            Some(PeerChange::Refreshed),
-            "the plain copy of the same announce is no replay"
-        );
-        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
-        assert_eq!(trust_seen(), at(3_005));
-
-        assert_eq!(
-            filer.file_stamped(announced(), &app_data, 2, false, restarted, at(3_010)),
-            None,
-            "a second plain copy is a replay"
-        );
-        assert_eq!(peers.get(&a_destination).unwrap().last_seen, at(3_005));
-        assert_eq!(trust_seen(), at(3_005));
+    /// A trusted row heard from a plain announce emitted and received at `at(2_000)`,
+    /// which teaches a clock offset of nothing, then marked left by a farewell stamped
+    /// `at(LEFT_SECS)`.
+    struct LeftRow {
+        peers: PeerTable,
+        trust: Arc<TrustStore>,
+        hooks: MeshHooks,
+        sink: Arc<RecordingHookSink>,
+        destination: String,
+        identity_hex: String,
+        name_hex: String,
+        app_data: Vec<u8>,
+        _dirs: (TempDir, TempDir),
     }
 
-    /// A farewell heard between a path response and the relay's plain copy of the same
-    /// announce leaves that copy a replay: the announce was made before the farewell, so
-    /// the row stays left, its `last_seen` and the trust list's sighting stay, and
-    /// nothing fires.
-    #[test]
-    fn a_plain_copy_of_a_path_response_announce_after_a_farewell_keeps_the_left_mark() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
-        let origin = OriginName([0x5f_u8; NAME_HASH_LEN]);
-        let name_hex = hex_lower(&origin.0);
-        let identity = TransportIdentity::new_from_rand(OsRng);
-        let a_hex = identity.address_hash().to_hex_string();
-        let a_destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
-        let app_data = AnnounceAppData {
-            version: MESH_PROTOCOL_VERSION,
-            display_name: Some("Ada".to_string()),
+    impl LeftRow {
+        const LEFT_SECS: u64 = 2_010;
+
+        fn at(secs: u64) -> SystemTime {
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs)
         }
-        .encode()
-        .unwrap();
-        let tmp = TempDir::new("node-plain-after-farewell");
-        let peers = PeerTable::load(tmp.path.join("peers.json"), at(1_000)).unwrap();
-        let (trust, _trust_dir) = TrustList::default()
-            .destination(&a_destination, &a_hex)
-            .open("node-plain-after-farewell-trust");
-        let hooks = MeshHooks::default();
-        let sink = RecordingHookSink::attach(&hooks);
-        let mut filer = AnnounceFiler {
-            peers: &peers,
-            trust: &trust,
-            hooks: &hooks,
-            throttle: DiscoveredThrottle::default(),
-        };
-        let announced = || {
-            AnnouncedDestination::without_key(
-                a_destination.clone(),
-                a_hex.clone(),
-                name_hex.clone(),
+
+        fn new(tag: &str) -> Self {
+            let origin = OriginName([0x5d_u8; NAME_HASH_LEN]);
+            let identity = TransportIdentity::new_from_rand(OsRng);
+            let identity_hex = identity.address_hash().to_hex_string();
+            let destination =
+                destination_address(&origin.0, identity.address_hash()).to_hex_string();
+            let app_data = AnnounceAppData {
+                version: MESH_PROTOCOL_VERSION,
+                display_name: Some("Ada".to_string()),
+            }
+            .encode()
+            .unwrap();
+            let tmp = TempDir::new(tag);
+            let peers = PeerTable::load(tmp.path.join("peers.json"), Self::at(1_000)).unwrap();
+            let (trust, trust_dir) = TrustList::default()
+                .destination(&destination, &identity_hex)
+                .open(&format!("{tag}-trust"));
+            let hooks = MeshHooks::default();
+            let sink = RecordingHookSink::attach(&hooks);
+            let row = Self {
+                peers,
+                trust,
+                hooks,
+                sink,
+                destination,
+                identity_hex,
+                name_hex: hex_lower(&origin.0),
+                app_data,
+                _dirs: (tmp, trust_dir),
+            };
+            assert_eq!(
+                row.file_stamped(2, false, 2_000, 1, 2_000),
+                Some(PeerChange::Added)
+            );
+            row.sink.drain();
+            assert_eq!(
+                row.peers.mark_left(
+                    &row.destination,
+                    FarewellTime::Stamped(Self::at(Self::LEFT_SECS))
+                ),
+                LeftMark::Marked
+            );
+            row
+        }
+
+        fn file_stamped(
+            &self,
+            hops: u8,
+            path_response: bool,
+            emitted_secs: u64,
+            blob_tag: u8,
+            received_secs: u64,
+        ) -> Option<PeerChange> {
+            let mut filer = AnnounceFiler {
+                peers: &self.peers,
+                trust: &self.trust,
+                hooks: &self.hooks,
+                throttle: DiscoveredThrottle::default(),
+            };
+            filer.file_stamped(
+                AnnouncedDestination::without_key(
+                    self.destination.clone(),
+                    self.identity_hex.clone(),
+                    self.name_hex.clone(),
+                ),
+                &self.app_data,
+                hops,
+                path_response,
+                AnnounceStamp {
+                    emitted: 1_790_000_000 + emitted_secs,
+                    blob: [blob_tag; 10],
+                },
+                Self::at(received_secs),
             )
-        };
-        let trust_seen = || {
-            trust
+        }
+
+        fn trust_seen(&self) -> SystemTime {
+            self.trust
                 .records()
                 .into_iter()
-                .find(|record| record.hash == a_destination)
+                .find(|record| record.hash == self.destination)
                 .expect("the trusted record is listed")
                 .last_seen_at
-        };
+        }
+    }
 
+    /// A fresh plain announce the instance made no later than its farewell, as a relay
+    /// forwards one on its retransmit delay, arrives after the mark: the route follows it,
+    /// while the mark, `last_seen` and the trust list's sighting stay, nothing fires and
+    /// no presence is recorded.
+    #[test]
+    fn a_plain_announce_made_by_the_farewell_follows_the_route_and_keeps_the_left_mark() {
+        let row = LeftRow::new("node-announce-before-farewell");
+        for (emitted, blob_tag, hops) in [(2_008, 2, 4), (LeftRow::LEFT_SECS, 3, 5)] {
+            assert_eq!(
+                row.file_stamped(hops, false, emitted, blob_tag, 2_011),
+                Some(PeerChange::Refreshed)
+            );
+            let record = row.peers.get(&row.destination).unwrap();
+            assert_eq!(
+                record.left_at,
+                Some(LeftRow::at(LeftRow::LEFT_SECS)),
+                "an announce emitted at {emitted} keeps the mark"
+            );
+            assert_eq!(record.hops, hops, "the route facts follow it");
+            assert_eq!(record.last_seen, LeftRow::at(2_000));
+        }
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+        assert!(row.sink.drain().is_empty(), "nothing fires");
+        assert!(row.peers.clear_left(&row.destination));
         assert_eq!(
-            filer.file(announced(), &app_data, 2, at(2_000)),
-            Some(PeerChange::Added)
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_011))),
+            LeftMark::Marked,
+            "neither announce is presence"
         );
-        let before_farewell = AnnounceStamp {
-            emitted: 1_790_000_000 + 3_000,
-            blob: [1; 10],
-        };
+    }
+
+    /// A fresh path response made before the farewell, though about now by the learnt
+    /// offset, follows the route and is no presence.
+    #[test]
+    fn a_path_response_made_before_the_farewell_follows_the_route_and_is_no_presence() {
+        let row = LeftRow::new("node-path-response-before-farewell");
         assert_eq!(
-            filer.file_stamped(announced(), &app_data, 3, true, before_farewell, at(3_000)),
+            row.file_stamped(4, true, 2_008, 2, 2_011),
             Some(PeerChange::Refreshed)
         );
-        sink.drain();
-        let left = at(3_002);
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.hops, 4, "the route facts follow it");
+        assert!(row.peers.clear_left(&row.destination));
         assert_eq!(
-            peers.mark_left(&a_destination, FarewellTime::Arrived(left)),
-            LeftMark::Marked
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_011))),
+            LeftMark::Marked,
+            "the response is no presence"
         );
+    }
+
+    #[test]
+    fn an_announce_made_after_the_farewell_lifts_the_left_mark() {
+        let row = LeftRow::new("node-announce-after-farewell");
+        assert_eq!(
+            row.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_011));
+    }
+
+    /// A path response emitted after the latest announce this run holds is a sighting at
+    /// its receipt, even when it beats the plain announce it copies: that plain copy, with
+    /// the same blob, then reads as a replay.
+    #[test]
+    fn a_path_response_newer_than_the_latest_announce_is_a_sighting_before_its_plain_copy() {
+        let row = LeftRow::new("node-path-response-first");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(4, true, 2_050, 2, 2_051),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.file_stamped(4, false, 2_050, 2, 2_052),
+            None,
+            "the plain copy is a replay"
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.last_seen, LeftRow::at(2_051));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_051));
+    }
+
+    /// A path response no newer than the latest announce this run holds, as a hub answers
+    /// from its store, is no sighting: the left mark, `last_seen` and the trust list's
+    /// sighting stay, while the route facts follow it.
+    #[test]
+    fn a_path_response_no_newer_than_the_latest_announce_is_no_sighting() {
+        let row = LeftRow::new("node-path-response-hub-replay");
+        assert_eq!(row.file_stamped(4, true, 1_990, 2, 2_100), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().left_at,
+            Some(LeftRow::at(LeftRow::LEFT_SECS))
+        );
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(5, true, 2_000, 3, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.hops, 5, "the route facts follow it");
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// After a restart the table holds no announce time for a row, so a path response,
+    /// however new, is no sighting.
+    #[test]
+    fn a_path_response_for_a_row_loaded_from_disk_is_no_sighting() {
+        let row = LeftRow::new("node-path-response-restart");
+        assert!(row.peers.clear_left(&row.destination));
+        row.peers.persist_if_dirty().unwrap();
+        let path = row._dirs.0.path.join("peers.json");
+        let restarted = LeftRow {
+            peers: PeerTable::load(path, LeftRow::at(2_100)).unwrap(),
+            ..row
+        };
+        assert_eq!(
+            restarted.file_stamped(4, true, 2_100, 2, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = restarted.peers.get(&restarted.destination).unwrap();
+        assert_eq!(record.hops, 4, "the route facts follow it");
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(restarted.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// A path response newer than the latest announce lifts a left mark only when made
+    /// after the farewell: one emitted in the farewell's second keeps the mark and
+    /// `last_seen`, one emitted after it lifts the mark and is a sighting.
+    #[test]
+    fn a_newer_path_response_lifts_the_left_mark_only_when_made_after_the_farewell() {
+        let row = LeftRow::new("node-path-response-after-farewell");
+        assert_eq!(
+            row.file_stamped(4, true, LeftRow::LEFT_SECS, 2, 2_012),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
 
         assert_eq!(
-            filer.file_stamped(announced(), &app_data, 2, false, before_farewell, at(3_005)),
-            None,
-            "the plain copy of an announce made before the farewell is a replay"
+            row.file_stamped(5, true, LeftRow::LEFT_SECS + 1, 3, 2_013),
+            Some(PeerChange::Refreshed)
         );
-        let row = peers.get(&a_destination).unwrap();
-        assert_eq!(row.left_at, Some(left), "the copy does not lift the mark");
-        assert_eq!(row.last_seen, at(2_000));
-        assert_eq!(trust_seen(), at(2_000));
-        assert!(sink.drain().is_empty(), "the copy fires nothing");
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_013));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_013));
+    }
+
+    /// A path response that is not presence neither moves `last_seen` nor lifts the mark,
+    /// and keeps nothing alive: the row is swept `PEER_TTL` after its last sighting though
+    /// the response came later. A plain announce made after the farewell moves `last_seen`
+    /// and lifts the mark.
+    #[test]
+    fn a_path_response_that_is_not_presence_neither_moves_last_seen_nor_keeps_the_row_alive() {
+        let row = LeftRow::new("node-path-response-ages-out");
+        let late = 2_000 + PEER_TTL.as_secs() - 60;
+        assert_eq!(
+            row.file_stamped(4, true, 2_005, 2, late),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+        assert_eq!(
+            row.peers.sweep(LeftRow::at(2_000) + PEER_TTL),
+            [row.destination.as_str()]
+        );
+
+        let returned = LeftRow::new("node-plain-announce-returns");
+        assert_eq!(
+            returned.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            Some(PeerChange::Refreshed)
+        );
+        let record = returned.peers.get(&returned.destination).unwrap();
+        assert_eq!(record.left_at, None);
+        assert_eq!(record.last_seen, LeftRow::at(2_011));
+    }
+
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct ReturnCounter(AtomicUsize);
+
+    #[cfg(unix)]
+    impl PeerSurface for ReturnCounter {
+        fn admit_peer_message(&self, _request: &PeerAdmission) -> Result<(), PeerRefusal> {
+            Ok(())
+        }
+
+        fn deliver_peer(&self, _message: PeerMessage) {}
+
+        fn file_peer(&self, _message: PeerMessage) {}
+
+        fn note_farewell(&self, _farewell: Farewell) {}
+
+        fn note_return(&self, _destination: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn local_destination(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// A `receive_announces` over a peer table of its own, fed from a channel the test
+    /// owns. The table holds the stub filed from `heard`, then marked left `LEFT_AFTER`
+    /// seconds past that announce's emission.
+    #[cfg(unix)]
+    struct LeftReceiver {
+        peers: Arc<PeerTable>,
+        announces: broadcast::Sender<AnnounceEvent>,
+        heard: AnnounceEvent,
+        destination: String,
+        _stop: tokio_util::sync::DropGuard,
+        _dirs: (TempDir, TempDir),
+    }
+
+    #[cfg(unix)]
+    impl LeftReceiver {
+        const LEFT_AFTER: u64 = 20;
+
+        async fn start(
+            tag: &str,
+            runtime: &Arc<MeshRuntime>,
+            heard: &AnnounceEvent,
+            identity_hex: &str,
+        ) -> Self {
+            let destination = heard
+                .destination
+                .lock()
+                .await
+                .desc
+                .address_hash
+                .to_hex_string();
+            let tmp = TempDir::new(tag);
+            let peers =
+                Arc::new(PeerTable::load(tmp.path.join("peers.json"), SystemTime::now()).unwrap());
+            let (trust, trust_dir) = TrustList::default()
+                .destination(&destination, identity_hex)
+                .open(&format!("{tag}-trust"));
+            let (announces, receiver) = broadcast::channel(8);
+            let cancel = CancellationToken::new();
+            tokio::spawn(receive_announces(
+                receiver,
+                peers.clone(),
+                trust,
+                runtime.propagation_nodes(),
+                MeshHooks::default(),
+                Arc::downgrade(runtime),
+                cancel.clone(),
+            ));
+            assert!(announces.send(heard.clone()).is_ok());
+            wait_until("the receiver to file the stub", || {
+                peers.get(&destination).is_some()
+            })
+            .await;
+            let left_at =
+                SystemTime::UNIX_EPOCH + Duration::from_secs(heard.emitted + Self::LEFT_AFTER);
+            assert_eq!(
+                peers.mark_left(&destination, FarewellTime::Stamped(left_at)),
+                LeftMark::Marked
+            );
+            Self {
+                peers,
+                announces,
+                heard: heard.clone(),
+                destination,
+                _stop: cancel.drop_guard(),
+                _dirs: (tmp, trust_dir),
+            }
+        }
+
+        fn row(&self) -> PeerRecord {
+            self.peers.get(&self.destination).unwrap()
+        }
+
+        /// Sends a fresh announce emitted `secs` past `heard` for each pair, as a path
+        /// response when `is_path_response`, and waits until the last pair's `hops` are
+        /// filed. The receiver handles one announce at a time, so every earlier one has
+        /// then run to its end, `note_return` included.
+        async fn announce(&self, emissions: [(u64, u8); 2], is_path_response: bool) {
+            for (secs, hops) in emissions {
+                let mut event = self.heard.clone();
+                event.emitted = self.heard.emitted + secs;
+                event.random_blob[5..].copy_from_slice(&event.emitted.to_be_bytes()[3..]);
+                event.hops = hops;
+                event.is_path_response = is_path_response;
+                assert!(self.announces.send(event).is_ok());
+            }
+            let last_hops = emissions[1].1;
+            wait_until("the receiver to file the last announce", || {
+                self.row().hops == last_hops
+            })
+            .await;
+        }
+    }
+
+    /// A runtime on a stub peer with a `ReturnCounter` attached as its peer surface, and
+    /// the stub's announce as its transport heard it.
+    #[cfg(unix)]
+    async fn hear_with_return_counter(
+        tag: &str,
+    ) -> (PeerStub, StartedRuntime, Arc<ReturnCounter>, AnnounceEvent) {
+        let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on(tag, stub.port()).await;
+        let runtime = started.runtime.clone();
+        let counter = Arc::new(ReturnCounter::default());
+        let surface: Arc<dyn PeerSurface> = counter.clone();
+        runtime.attach_peer_surface(Arc::downgrade(&surface));
+        let mut announces = runtime
+            .transport_handle()
+            .await
+            .unwrap()
+            .recv_announces()
+            .await;
+        let to = stub.destination_hex();
+        stub.announce(Some("Stub")).await;
+        stub.wait_to_be_filed(&runtime.peers(), &to).await;
+        let heard = loop {
+            let event = timeout(INTEROP_TIMEOUT, announces.recv())
+                .await
+                .expect("the stub's announce reaches the transport")
+                .unwrap();
+            if event
+                .destination
+                .lock()
+                .await
+                .desc
+                .address_hash
+                .to_hex_string()
+                == to
+            {
+                break event;
+            }
+        };
+        (stub, started, counter, heard)
+    }
+
+    /// `receive_announces` names a return only when the announce lifted the mark: a fresh
+    /// plain announce made before the farewell, though delivered after it, keeps the row
+    /// left and tells the surface nothing, while one made after it lifts the mark and is
+    /// named once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_announce_made_before_the_farewell_names_no_return() {
+        let (stub, started, counter, heard) = hear_with_return_counter("node-return").await;
+        let runtime = started.runtime.clone();
+
+        let before =
+            LeftReceiver::start("node-return-before", &runtime, &heard, &stub.identity_hex()).await;
+        let last_seen = before.row().last_seen;
+        before.announce([(15, 5), (18, 6)], false).await;
+        let row = before.row();
+        assert!(
+            row.left_at.is_some(),
+            "an announce made before the farewell keeps the mark"
+        );
+        assert_eq!(row.last_seen, last_seen);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "no return is named");
+
+        let after =
+            LeftReceiver::start("node-return-after", &runtime, &heard, &stub.identity_hex()).await;
+        after.announce([(30, 5), (31, 6)], false).await;
+        assert_eq!(after.row().left_at, None);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "the return is named once"
+        );
+
+        runtime.shutdown().await.unwrap();
+        stub.stop().await;
+    }
+
+    /// A path response names a return as a plain announce does once it lifts the mark: one
+    /// no newer than the latest announce, or newer but made before the farewell, keeps the
+    /// row left and tells the surface nothing, while one newer than the latest announce and
+    /// made after the farewell lifts the mark and is named once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_path_response_names_a_return_only_when_it_lifts_the_mark() {
+        let (stub, started, counter, heard) = hear_with_return_counter("node-path-return").await;
+        let runtime = started.runtime.clone();
+
+        let before = LeftReceiver::start(
+            "node-path-return-before",
+            &runtime,
+            &heard,
+            &stub.identity_hex(),
+        )
+        .await;
+        let last_seen = before.row().last_seen;
+        before.announce([(0, 5), (18, 6)], true).await;
+        let row = before.row();
+        assert!(
+            row.left_at.is_some(),
+            "neither path response lifts the mark"
+        );
+        assert_eq!(row.last_seen, last_seen);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "no return is named");
+
+        let after = LeftReceiver::start(
+            "node-path-return-after",
+            &runtime,
+            &heard,
+            &stub.identity_hex(),
+        )
+        .await;
+        after.announce([(30, 5), (31, 6)], true).await;
+        assert_eq!(after.row().left_at, None);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "the return is named once"
+        );
+
+        runtime.shutdown().await.unwrap();
+        stub.stop().await;
     }
 
     /// An announce the peer sent as a path response says where a known peer is, not that
@@ -15180,7 +15532,7 @@ mod tests {
     /// The announce path judges the owner line at the instant the announce is filed, the
     /// same instant it hands `note_key_change`, so the rows the verdict sees expired are
     /// the rows the line sees expired. Identity A, trusted for all destinations, announced
-    /// the instance at t(2000); its row lives for `PEER_TTL` after that. Under
+    /// the instance at t_epoch(2_000); its row lives for `PEER_TTL` after that. Under
     /// `collision_protection` an announce of the same instance by B, also trusted for all
     /// destinations, filed one second before the row expires (long past the row's life on
     /// the real clock) is a presence collision judged as B's request would be at that
@@ -15190,8 +15542,7 @@ mod tests {
     /// `warning:` for an identity the rung refuses.
     #[test]
     fn an_announces_owner_line_is_judged_at_the_instant_it_is_filed() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-        let a_seen = at(2_000);
+        let a_seen = t_epoch(2_000);
         let a_row_gone = a_seen + PEER_TTL;
         let origin = OriginName([0x6c_u8; NAME_HASH_LEN]);
         let name_hex = hex_lower(&origin.0);
@@ -15209,7 +15560,8 @@ mod tests {
         .unwrap();
         let fixture = |tag: &str| {
             let tmp = TempDir::new(tag);
-            let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), at(2_000)).unwrap());
+            let peers =
+                Arc::new(PeerTable::load(tmp.path.join("peers.json"), t_epoch(2_000)).unwrap());
             let (trust, trust_dir) = TrustList::default()
                 .identity(&a_hex, true)
                 .identity(&b_hex, true)
@@ -15311,6 +15663,102 @@ mod tests {
             },
             "no live row and nothing remembered: B's own grant admits it"
         );
+    }
+
+    /// An announce asks for the owner line whatever its verdict: one served and over no
+    /// record still hears of a peer table row holding the instance under another key.
+    /// With `collision_protection` off, A and B both trusted for all destinations, B's
+    /// announce of A's instance is served by B's own grant with nothing colliding, and A's
+    /// row is the only sign of the rotation. Filed one second before that row expires, the
+    /// announce earns the one served `warning:` line, judged at the instant it was filed.
+    #[test]
+    fn a_served_announce_over_no_record_still_tells_the_owner_of_a_live_presence_row() {
+        let a_seen = t_epoch(2_000);
+        let filed_at = a_seen + PEER_TTL - Duration::from_secs(1);
+        let origin = OriginName([0x6d_u8; NAME_HASH_LEN]);
+        let name_hex = hex_lower(&origin.0);
+        let a = TransportIdentity::new_from_rand(OsRng);
+        let a_hex = a.address_hash().to_hex_string();
+        let a_destination = destination_address(&origin.0, a.address_hash()).to_hex_string();
+        let b = TransportIdentity::new_from_rand(OsRng);
+        let b_hex = b.address_hash().to_hex_string();
+        let b_destination = destination_address(&origin.0, b.address_hash()).to_hex_string();
+        let app_data = AnnounceAppData {
+            version: MESH_PROTOCOL_VERSION,
+            display_name: None,
+        }
+        .encode()
+        .unwrap();
+        let tmp = TempDir::new("node-announce-served-presence");
+        let peers = Arc::new(PeerTable::load(tmp.path.join("peers.json"), a_seen).unwrap());
+        let (trust, _trust_dir) = TrustList::default()
+            .identity(&a_hex, true)
+            .identity(&b_hex, true)
+            .open("node-announce-served-presence-trust");
+        trust.set_collision_protection(false);
+        let surface = Arc::new(crate::mesh::knock::RecordingSurface::default());
+        trust.attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
+        trust.attach_presence(Arc::downgrade(&peers) as Weak<dyn InstancePresence>);
+        let hooks = MeshHooks::default();
+        let mut filer = AnnounceFiler {
+            peers: &peers,
+            trust: &trust,
+            hooks: &hooks,
+            throttle: DiscoveredThrottle::default(),
+        };
+        let mut file = |destination: &str, identity: &str, when: SystemTime| {
+            filer.file(
+                AnnouncedDestination::without_key(destination, identity, name_hex.clone()),
+                &app_data,
+                1,
+                when,
+            )
+        };
+
+        assert_eq!(
+            file(&a_destination, &a_hex, a_seen),
+            Some(PeerChange::Added)
+        );
+        assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
+        let before = std::fs::read(trust.path()).unwrap();
+
+        assert_eq!(
+            file(&b_destination, &b_hex, filed_at),
+            Some(PeerChange::Added)
+        );
+        let b_identity = parse_hash(&b_hex).unwrap();
+        let judged = trust.authorize_origin_at(&b_identity, &origin.0, filed_at);
+        assert_eq!(
+            judged.verdict,
+            crate::mesh::trust::Verdict {
+                decision: Decision::Allow,
+                rule: crate::mesh::trust::Rule::IdentityTrusted
+            }
+        );
+        assert!(judged.collisions.is_empty(), "{:#?}", judged.collisions);
+
+        let texts = surface.texts();
+        assert_eq!(texts.len(), 1, "{texts:#?}");
+        assert!(texts[0].starts_with("warning: "), "{}", texts[0]);
+        assert!(texts[0].contains(&a_hex), "{}", texts[0]);
+        assert!(texts[0].contains(&b_hex), "{}", texts[0]);
+        assert!(
+            texts[0].contains(crate::mesh::trust::PRESENCE_SERVED),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            !texts[0].contains(crate::mesh::trust::PRESENCE_REFUSED),
+            "{}",
+            texts[0]
+        );
+        assert!(
+            trust
+                .records()
+                .iter()
+                .all(|record| record.key_changed.is_none())
+        );
+        assert_eq!(std::fs::read(trust.path()).unwrap(), before);
     }
 
     #[test]
@@ -15428,7 +15876,10 @@ mod tests {
         let instance_id = runtime.instance_id().await;
         let hash = runtime.destination_hash().await;
         let interface = runtime.interfaces().remove(0);
-        assert!(interface.starts_with("private 127.0.0.1:"), "{interface}");
+        assert!(
+            interface.starts_with("local rnsd at 127.0.0.1:"),
+            "{interface}"
+        );
         let private_hex = runtime.private_key_hex();
         let slot = Arc::new(MeshSlot::default());
         let sink = RecordingHookSink::attach(&slot.hooks());
@@ -15447,7 +15898,6 @@ mod tests {
             env_value(&envs, "COYOTE_MESH_IDENTITY"),
             Some(fingerprint.as_str())
         );
-        assert_eq!(env_value(&envs, "COYOTE_MESH_INTERFACES"), Some("private"));
 
         // The node was started on its own handle; installing bound it to the slot's sink.
         let identity = "ab".repeat(16);
@@ -15707,6 +16157,10 @@ mod tests {
         let waited = asked.elapsed();
 
         assert_eq!(err, SendError::NoPropagationNode);
+        assert_eq!(
+            err.to_string(),
+            "That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard."
+        );
         assert!(
             waited >= PATH_REQUEST_TIMEOUT
                 && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),
@@ -15846,6 +16300,464 @@ mod tests {
         slot_b.stop().await.unwrap();
         slot_a.stop().await.unwrap();
         relay.stop().await;
+    }
+
+    /// A restarted node whose path to a trusted peer only this host's rnsd holds sends
+    /// that peer its bulletins: the link asks for the path, which the relay answers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_bulletin_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::message::RecipientOutcome;
+        use crate::mesh::test_support::RestartedBesideRnsd;
+
+        let restarted = RestartedBesideRnsd::start("node-bulletin-rnsd-only").await;
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "back again", None, None, None).unwrap();
+        let outcome = restarted.a.runtime.broadcast(&bulletin).await.unwrap();
+        let recipients: Vec<_> = outcome
+            .recipients
+            .iter()
+            .map(|report| (report.destination.clone(), report.outcome.clone()))
+            .collect();
+        assert_eq!(
+            recipients,
+            [(restarted.to_b.clone(), RecipientOutcome::Delivered)]
+        );
+        restarted.stop().await;
+    }
+
+    /// A restarted node leaving the mesh tells a trusted peer whose path only this host's
+    /// rnsd holds over a link, not through a propagation node. None is filed, so a leg
+    /// handed to one would be skipped as having none. The link itself can run past the
+    /// farewell's budget on a loaded host, which leaves the peer skipped with no reason;
+    /// that the link reaches the peer is the bulletin test's above.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
+        use crate::mesh::message::FarewellSkips;
+        use crate::mesh::test_support::RestartedBesideRnsd;
+
+        let restarted = RestartedBesideRnsd::start("node-farewell-rnsd-only").await;
+        let outcome = restarted.a.runtime.send_farewell().await;
+        assert_eq!(
+            (outcome.audience, outcome.held, outcome.skip_reasons),
+            (1, 0, FarewellSkips::default()),
+            "{outcome:?}"
+        );
+        restarted.stop().await;
+    }
+
+    /// A leave beside an rnsd that never answers a read of its path table waits no
+    /// longer than the farewell's budget, and the read leaves the fan-out time to tell
+    /// the trusted peer by this node's own path.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_beside_an_rnsd_that_never_answers_keeps_to_its_budget() {
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+        use crate::mesh::test_support::BesideHungRnsd;
+
+        let beside = BesideHungRnsd::start("node-farewell-hung-rnsd").await;
+        let started = Instant::now();
+        let outcome = beside.node.runtime.send_farewell().await;
+        let took = started.elapsed();
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                delivered: 1,
+                ..FarewellOutcome::default()
+            }
+        );
+        assert_eq!(beside.stub.take_farewells().len(), 1);
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        beside.stop().await;
+    }
+
+    /// A farewell whose link carried it and drew no answer is handed to the propagation
+    /// node within the farewell's budget, even when rnsd stops answering once the leave
+    /// has read its path table: nothing reads the table between the link and the post.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_is_held_when_its_link_goes_unanswered_and_rnsd_stops_answering() {
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-farewell-held-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let hang = Arc::new(AtomicBool::new(false));
+        let rnsd = FakeRnsd::holding_until(
+            vec![AddressHash::new_from_hex_string(&to).unwrap()],
+            hang.clone(),
+        )
+        .await;
+        let rnsd_dir = TempDir::new("node-farewell-held-hung-rnsd");
+        let node = TestNode::new("node-farewell-held-hung")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop_answering();
+
+        let started = Instant::now();
+        let (outcome, ()) = tokio::join!(node.runtime.send_farewell(), async {
+            wait_until("the link to carry the farewell", || !stub.seen().is_empty()).await;
+            hang.store(true, Ordering::Relaxed);
+        });
+        let took = started.elapsed();
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                held: 1,
+                ..FarewellOutcome::default()
+            },
+            "after {took:?}"
+        );
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        assert_eq!(
+            stub.take_farewells().len(),
+            1,
+            "the link carried the farewell"
+        );
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the held farewell");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+        posting.stop().await;
+        relay.stop().await;
+    }
+
+    /// A background send to a peer that went away, whose path was dropped and asked for
+    /// within `DROP_ASK_COOLDOWN` and that rnsd still holds a path to: the failed link is
+    /// tried once more as it is, rnsd is not told to drop the path, and the message held
+    /// at the propagation node deliberately reads no departure, since a route is held.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_link_failure_inside_the_drop_ask_cooldown_keeps_the_route_and_reads_no_departure() {
+        use crate::mesh::message::{PeerSendOptions, PeerVia, SendOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-cooldown-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to).unwrap()]).await;
+        let rnsd_dir = TempDir::new("node-cooldown-rnsd");
+        let node = TestNode::new("node-cooldown")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop().await;
+        node.runtime.route_book().start_drop_ask_cooldown(&to);
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        let options = PeerSendOptions {
+            request: RequestOptions {
+                request_timeout: Duration::from_secs(1),
+                link_timeout: Duration::from_secs(1),
+                ..PeerSendOptions::default().request
+            },
+            ..PeerSendOptions::default()
+        };
+
+        let sent = node.runtime.send_peer_with(&to, &message, options).await;
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: None,
+            })
+        );
+        assert_eq!(rnsd.drops(), 0, "the cooldown kept rnsd's path");
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the message");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        posting.stop().await;
+        relay.stop().await;
+    }
+
+    /// A background send whose link carries the message and draws no answer, beside an rnsd
+    /// that has stopped answering reads of its path table, is held at the propagation node
+    /// once the post-attempt read gives up at `PATH_READ_BUDGET`. The try fails at
+    /// `request_timeout` over a link that came up, which recovery leaves alone, so no route
+    /// read, drop or path wait comes before that read and it is the one rnsd wait after the
+    /// link. The departure comes from this node's own path, which the peer's announce left
+    /// in place: a route is held, so it reads none. The slack covers the post to the
+    /// propagation node, a link and an upload over the local relay that take one to two
+    /// seconds here, and still fails a read that waits a second budget.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_send_beside_an_rnsd_that_stops_answering_is_held_within_the_read_budget() {
+        use crate::mesh::message::{PeerSendOptions, PeerVia, SendOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::routes::PATH_READ_BUDGET;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub = PeerStub::listen("node-hung-read-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let hang = Arc::new(AtomicBool::new(false));
+        let rnsd = FakeRnsd::holding_until(
+            vec![AddressHash::new_from_hex_string(&to).unwrap()],
+            hang.clone(),
+        )
+        .await;
+        let rnsd_dir = TempDir::new("node-hung-read-rnsd");
+        let node = TestNode::new("node-hung-read")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop_answering();
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        let request_timeout = Duration::from_secs(1);
+        let options = PeerSendOptions {
+            request: RequestOptions {
+                request_timeout,
+                link_timeout: Duration::from_secs(1),
+                ..PeerSendOptions::default().request
+            },
+            ..PeerSendOptions::default()
+        };
+        let before = rnsd.path_table_reads();
+        hang.store(true, Ordering::Relaxed);
+
+        let started = Instant::now();
+        let sent = node.runtime.send_peer_with(&to, &message, options).await;
+        let took = started.elapsed();
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: None,
+            }),
+            "after {took:?}"
+        );
+        let bound = request_timeout + PATH_READ_BUDGET + Duration::from_secs(4);
+        assert!(took < bound, "the send took {took:?}, past {bound:?}");
+        assert_eq!(stub.seen().len(), 1, "the link carried the message");
+        assert_eq!(
+            rnsd.path_table_reads(),
+            before + 1,
+            "only the post-attempt read went to rnsd"
+        );
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the message");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+        posting.stop().await;
+        relay.stop().await;
+    }
+
+    /// A farewell to a peer that went away, over a path a network change marked suspect,
+    /// is held at the propagation node as soon as its one link fails: rnsd is never told
+    /// to drop the path, and the mark stays for the next request that recovers.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_whose_link_fails_goes_to_the_propagation_node_without_asking_for_a_path() {
+        use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+        use crate::mesh::propagation::pn_announce_app_data;
+        use crate::mesh::propagation::test_support::FakeNode as PostingNode;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let relay = TransportRelay::start().await;
+        let stub =
+            PeerStub::listen("node-farewell-no-ask-peer", TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(stub.port()).await;
+        let mut posting = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+        relay.dial(posting.port).await;
+        let to = stub.destination_hex();
+        let trusted = TrustList::default().destination(&to, &stub.identity_hex());
+        let rnsd = FakeRnsd::holding(vec![AddressHash::new_from_hex_string(&to).unwrap()]).await;
+        let rnsd_dir = TempDir::new("node-farewell-no-ask-rnsd");
+        let node = TestNode::new("node-farewell-no-ask")
+            .rnsd_port(relay.port)
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .prepare(move |paths| trusted.write(&paths.config_dir))
+            .start()
+            .await;
+        stub.trust(
+            &node.runtime.current_destination_hash(),
+            node.runtime.fingerprint(),
+        );
+        stub.announce(None).await;
+        stub.wait_to_be_filed(&node.runtime.peers(), &to).await;
+        let mut relay_heard = relay.announces().await;
+        posting.announce(&pn_announce_app_data(true, 0, 256)).await;
+        TransportRelay::heard_from(&mut relay_heard, &posting.desc.address_hash.to_hex_string())
+            .await;
+        wait_until("the node to file the propagation node", || {
+            node.runtime.propagation_nodes().select().is_ok()
+        })
+        .await;
+        stub.stop().await;
+        node.runtime.route_book().mark([to.clone()]);
+
+        let started = Instant::now();
+        let outcome = node.runtime.send_farewell().await;
+        let took = started.elapsed();
+        assert_eq!(
+            outcome,
+            FarewellOutcome {
+                audience: 1,
+                held: 1,
+                ..FarewellOutcome::default()
+            },
+            "after {took:?}"
+        );
+        assert!(
+            took < FAREWELL_BUDGET + Duration::from_millis(500),
+            "the leave waited past its budget: {took:?}"
+        );
+        assert_eq!(
+            rnsd.drops(),
+            0,
+            "rnsd was told to drop a path: {:?}",
+            rnsd.asked()
+        );
+        assert!(node.runtime.route_book().is_marked(&to));
+        tokio::time::timeout(Duration::from_secs(10), posting.next_received())
+            .await
+            .expect("the propagation node receives the held farewell");
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        posting.stop().await;
+        relay.stop().await;
+    }
+
+    /// With no trusted peer, neither a leave nor a bulletin reads rnsd's path table.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_farewell_or_a_bulletin_with_no_trusted_peer_reads_no_path_table() {
+        use crate::mesh::message::FarewellOutcome;
+        use crate::mesh::test_support::FakeRnsd;
+
+        let (addr, relay_handle, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("node-no-trusted-rnsd");
+        let node = TestNode::new("node-no-trusted")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+        let reads = rnsd.path_table_reads();
+
+        assert_eq!(
+            node.runtime.send_farewell().await,
+            FarewellOutcome::default()
+        );
+        let bulletin = OutboundPeer::new(PeerKind::Bulletin, "anyone?", None, None, None).unwrap();
+        let outcome = node.runtime.broadcast(&bulletin).await.unwrap();
+        assert!(outcome.recipients.is_empty(), "{outcome:?}");
+        assert_eq!(rnsd.path_table_reads() - reads, 0, "{:?}", rnsd.asked());
+
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(node.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
     }
 
     /// First contact with a destination this node has not heard: B, restarted with no
@@ -16681,70 +17593,23 @@ mod tests {
         assert!(slot.stop().await.unwrap());
     }
 
-    /// A request whose pending link is closed before it activates fails at the close as
-    /// `LinkNotOpened`, well inside its link timeout, and leaves the peer marked
-    /// link-failed, which `.mesh peers` reads as `no route`.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_link_closed_before_activation_marks_the_peer_no_route() {
-        let tag = "node-closed-before-activation";
-        let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
-        let started = started_runtime_on(tag, stub.port()).await;
-        let runtime = started.runtime.clone();
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime.clone()).unwrap();
-        stub.announce(Some("Stub")).await;
-        let to = stub.destination_hex();
-        stub.wait_to_be_filed(&runtime.peers(), &to).await;
-        let desc = runtime.resolve_destination(&to).await.unwrap();
-        stub.stop().await;
-        let transport = runtime.transport_handle().await.unwrap();
-        let pending = transport.link(desc).await.unwrap();
-        let held = Arc::strong_count(&pending);
-        let options = RequestOptions {
-            link_timeout: Duration::from_secs(30),
-            ..RequestOptions::default()
-        };
-        assert!(!runtime.link_failed(&to));
-
-        let attempt = runtime.request(&desc, "/echo", rmpv::Value::Nil, options);
-        let close = async {
-            wait_until("the request to hold the pending link", || {
-                Arc::strong_count(&pending) > held
-            })
-            .await;
-            pending.lock().await.close();
-        };
-        // The path rests on the stub's interface, which went down with it, so it is
-        // suspect: the failed link waits one path request before it is reported.
-        let (result, ()) = tokio::join!(
-            timeout(PATH_REQUEST_TIMEOUT + Duration::from_secs(5), attempt),
-            close
-        );
-
-        let result = result.expect("the request ends at the close, not at its 30 s link timeout");
-        assert!(
-            matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("closed before activation")),
-            "{result:?}"
-        );
-        assert!(runtime.link_failed(&to));
-        assert!(slot.stop().await.unwrap());
-    }
-
-    /// The same held peer, marked gone by a failed link while it answers path requests:
+    /// The same held peer, marked as having said it left while it answers path requests:
     /// a foreground request waits on the path request it sends, so the session that is
     /// back is reached on the request the user typed. A background request in the same
-    /// setup sends the path request without waiting and fails at once, as before.
+    /// setup sends the path request without waiting and fails at once.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_gone_session_that_answers_the_path_request_is_reached_on_the_same_foreground_request()
+    async fn a_left_session_that_answers_the_path_request_is_reached_on_the_same_foreground_request()
      {
         let message = OutboundPeer::new(PeerKind::Message, "back again", None, None, None).unwrap();
 
         let (stub, started, slot, desc) =
-            held_peer_whose_path_expired("node-gone-foreground").await;
+            held_peer_whose_path_expired("node-left-foreground").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         let foreground = RequestOptions {
             foreground: true,
             ..RequestOptions::default()
@@ -16766,9 +17631,12 @@ mod tests {
         stub.stop().await;
 
         let (stub, started, slot, desc) =
-            held_peer_whose_path_expired("node-gone-background").await;
+            held_peer_whose_path_expired("node-left-background").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         let asked = Instant::now();
         let result = runtime
             .request(
@@ -16792,16 +17660,19 @@ mod tests {
         stub.stop().await;
     }
 
-    /// A gone session that nothing answers for: a foreground request waits out
-    /// `GONE_PATH_GRACE` on the path request it sends, then fails naming no known path
-    /// without a second wait.
+    /// A session that said it left and that nothing answers for: a foreground request
+    /// waits out `GONE_PATH_GRACE` on the path request it sends, then fails naming no
+    /// known path without a second wait.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_foreground_request_to_a_gone_session_fails_after_about_the_gone_path_grace() {
         let (stub, started, slot, desc) =
             held_peer_whose_path_expired("node-gone-foreground-silent").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         stub.stop().await;
         let foreground = RequestOptions {
             foreground: true,
@@ -16834,7 +17705,10 @@ mod tests {
         let (stub, started, slot, desc) =
             held_peer_whose_path_expired("node-gone-foreground-capped").await;
         let runtime = started.runtime.clone();
-        runtime.peers().mark_link_failed(&stub.destination_hex());
+        runtime.peers().mark_left(
+            &stub.destination_hex(),
+            FarewellTime::Stamped(SystemTime::now()),
+        );
         stub.stop().await;
         let link_timeout = Duration::from_millis(500);
         let foreground = RequestOptions {
@@ -16916,6 +17790,67 @@ mod tests {
         let slot = Arc::new(MeshSlot::default());
         slot.install(started.runtime.clone()).unwrap();
         slot.stop().await.unwrap();
+        stub.stop().await;
+    }
+
+    /// The same restart with the peer marked as having said it left: its transport holds
+    /// neither its description nor a path, so the send waits on the path request the
+    /// resolve sends as it would for any peer, and the peer, which answers it, is reached
+    /// over the link on that same send.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_left_peer_known_by_its_stored_key_that_answers_the_path_request_is_reached_on_the_same_send()
+     {
+        use crate::mesh::trust::TrustOptions;
+
+        let stub =
+            PeerStub::listen("node-left-stored-key-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let mut started = started_runtime_on("node-left-stored-key", stub.port()).await;
+        stub.announce(Some("Stub")).await;
+        let to = stub.destination_hex();
+        stub.wait_to_be_filed(&started.runtime.peers(), &to).await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+        started.restart_on(stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &to,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            runtime
+                .peers()
+                .mark_left(&to, FarewellTime::Stamped(SystemTime::now())),
+            LeftMark::Marked
+        );
+        let hash = AddressHash::new_from_hex_string(&to).unwrap();
+        let transport = runtime.transport_handle().await.unwrap();
+        assert!(transport.destination_desc(&hash).await.is_none());
+        assert!(!transport.has_path(&hash).await);
+        let message = OutboundPeer::new(PeerKind::Message, "back yet?", None, None, None).unwrap();
+
+        let sent = runtime.send_peer(&to, &message).await;
+
+        assert_eq!(
+            sent,
+            Ok(SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::Direct,
+                departed: None,
+            })
+        );
+        assert_eq!(stub.seen().len(), 1);
+
+        assert!(slot.stop().await.unwrap());
         stub.stop().await;
     }
 
@@ -17088,72 +18023,46 @@ mod tests {
         stub.stop().await;
     }
 
-    #[test]
-    fn plan_interfaces_maps_configured_list_one_to_one() {
-        let plans = plan_interfaces(&[
-            MeshInterface::Lan,
-            MeshInterface::Private {
-                host: "127.0.0.1".to_string(),
-                port: 4242,
-            },
-            MeshInterface::Public {
-                host: "relay.example".to_string(),
-                port: 4965,
-            },
-        ]);
-
-        assert_eq!(
-            plans,
-            vec![
-                InterfacePlan::Lan,
-                InterfacePlan::Tcp {
-                    kind: "private",
-                    endpoint: "127.0.0.1:4242".to_string(),
-                },
-                InterfacePlan::Tcp {
-                    kind: "public",
-                    endpoint: "relay.example:4965".to_string(),
-                },
-            ]
-        );
-        assert_eq!(plan_interfaces(&[]), Vec::<InterfacePlan>::new());
-    }
-
-    #[test]
-    fn lan_bind_failure_message_keeps_its_prefix_and_names_the_local_relay() {
-        let message = lan_bind_failure_message(&"boom");
-        assert_eq!(
-            message,
-            "Failed to bind the mesh lan interface: boom. Another process may hold the discovery port; remove the lan entry from mesh.interfaces or stop that process. Two Coyote sessions on one host need a local relay; see Mesh-Deployment."
-        );
-        assert!(message.starts_with("Failed to bind the mesh lan interface"));
-    }
-
     /// Once `start` has built the request handler, every `abandon_start` below it hands
     /// the handler over, so an unwinding start drains it like `stop` does; only the
-    /// failure before the handler exists passes `None`.
+    /// failure before the handler exists passes `None`. The scan reads production code
+    /// only, so this test module's own spelling of the construction is not a match.
     #[test]
     fn every_abandon_after_the_handler_exists_drains_it() {
-        let source = include_str!("node.rs");
-        // Assembled at run time so this test's own text is not a second match.
-        let handler = ["let request_handler = Arc::new(", "LibraryHandler::new("].concat();
-        let start = source.split(handler.as_str()).collect::<Vec<_>>();
-        assert_eq!(start.len(), 2, "one handler construction in start");
-        let before = start[0]
-            .rsplit("async fn start(")
-            .next()
-            .expect("start precedes the handler");
-        let after = start[1]
-            .split("\n    }\n")
-            .next()
-            .expect("start ends after the handler");
-        let call = "abandon_start(";
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let handler = "let request_handler = Arc::new(LibraryHandler::new(";
+        let constructions: usize = code
+            .iter()
+            .flat_map(|(_, lines)| lines)
+            .map(|line| line.matches(handler).count())
+            .sum();
+        assert_eq!(constructions, 1, "one handler construction in the node");
+        let mut starts: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("start", &roots)
+                .into_iter()
+                .filter(|start| start.text.contains(handler))
+                .collect();
         assert_eq!(
-            before
-                .matches(&format!("{call}transport, joined, None)"))
-                .count(),
+            starts.len(),
             1,
-            "exactly one abandon before the handler, passing None"
+            "exactly one `start` in the node constructs the request handler"
+        );
+        let start = starts.remove(0);
+        let (before, after) = start
+            .text
+            .split_once(handler)
+            .expect("start constructs the handler");
+        let call = "abandon_start(";
+        let early: Vec<&str> = before
+            .match_indices(call)
+            .map(|(at, _)| &before[at..])
+            .collect();
+        assert_eq!(early.len(), 1, "exactly one abandon before the handler");
+        assert!(
+            early[0].starts_with(&format!("{call}Arc::new(transport), Vec::new(), None)")),
+            "the abandon before the handler passes None: {}",
+            early[0]
         );
         let calls: Vec<&str> = after
             .match_indices(call)
@@ -17170,37 +18079,16 @@ mod tests {
     }
 
     #[test]
-    fn loopback_hint_names_the_endpoint() {
-        assert_eq!(
-            loopback_hint("127.0.0.1:4242"),
-            " Nothing is listening on 127.0.0.1:4242. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-        );
-    }
-
-    #[test]
-    fn interface_state_display_distinguishes_retrying_from_given_up() {
+    fn interface_state_display_names_each_state() {
         assert_eq!(InterfaceState::Connected.to_string(), "connected");
-        assert_eq!(
-            InterfaceState::Unreachable {
-                reason: "x".to_string(),
-                retrying: true,
-            }
-            .to_string(),
-            "unreachable, retrying: x"
-        );
-        assert_eq!(
-            InterfaceState::Unreachable {
-                reason: "x".to_string(),
-                retrying: false,
-            }
-            .to_string(),
-            "unreachable: x"
-        );
         assert_eq!(
             InterfaceState::Connecting { dial_failure: None }.to_string(),
             "connecting"
         );
-        for advice in [DialAdvice::StartRnsd, DialAdvice::Redialing] {
+        for (advice, words) in [
+            (DialAdvice::StartRnsd, "not running, retrying: x"),
+            (DialAdvice::Redialing, "connecting, retrying: x"),
+        ] {
             assert_eq!(
                 InterfaceState::Connecting {
                     dial_failure: Some(DialFailure {
@@ -17209,7 +18097,7 @@ mod tests {
                     }),
                 }
                 .to_string(),
-                "connecting, retrying: x"
+                words
             );
         }
         assert_eq!(
@@ -17218,66 +18106,6 @@ mod tests {
             }
             .to_string(),
             "lost, retrying: x"
-        );
-    }
-
-    /// The local rnsd is read for a `local` attach, and for a `private` interface whose
-    /// host is this machine: its loopback, `localhost` or one of its own addresses. A
-    /// `private` or `public` interface to another host does not bring it, nor does `lan`.
-    #[test]
-    fn the_local_rnsd_is_read_for_a_private_interface_to_this_host_only() {
-        let own: Vec<std::net::IpAddr> = vec![
-            "127.0.0.1".parse().unwrap(),
-            "192.168.0.20".parse().unwrap(),
-            "fd00::20".parse().unwrap(),
-        ];
-        let private = |host: &str| MeshInterface::Private {
-            host: host.to_string(),
-            port: 4242,
-        };
-        for host in [
-            "127.0.0.1",
-            "127.0.0.2",
-            "localhost",
-            "[::1]",
-            "192.168.0.20",
-            "[fd00::20]",
-        ] {
-            assert!(
-                reads_local_rnsd(false, &[private(host)], &own),
-                "private {host} is this host's rnsd"
-            );
-        }
-        for host in [
-            "192.168.0.84",
-            "relay.example",
-            "reticulum.nepamesh.com",
-            "10.0.0.1",
-        ] {
-            assert!(
-                !reads_local_rnsd(false, &[private(host)], &own),
-                "private {host} is another host"
-            );
-        }
-        assert!(!reads_local_rnsd(
-            false,
-            &[
-                MeshInterface::Lan,
-                MeshInterface::Public {
-                    host: "127.0.0.1".to_string(),
-                    port: 4242
-                }
-            ],
-            &own
-        ));
-        assert!(reads_local_rnsd(true, &[], &own), "a local attach");
-        assert!(
-            reads_local_rnsd(
-                false,
-                &[private("192.168.0.84"), private("127.0.0.1")],
-                &own
-            ),
-            "any one private interface to this host"
         );
     }
 
@@ -17303,37 +18131,6 @@ mod tests {
         runtime.shutdown().await.unwrap();
     }
 
-    /// Return home's transition: the first sighting forgets what was asked, and a sighting
-    /// within `GREETING_DEBOUNCE` of it (an in-process interface back a read after rnsd's
-    /// upstream) is part of the same one and forgets nothing.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_return_home_transition_forgets_what_it_asked_once_per_debounce() {
-        let started = crate::mesh::test_support::started_runtime("node-return-home-began").await;
-        let runtime = &started.runtime;
-        runtime.return_home_asked.lock().insert("ab".repeat(16));
-        runtime.begin_return_home_transition();
-        assert!(
-            runtime.return_home_asked.lock().is_empty(),
-            "a new transition"
-        );
-        runtime.return_home_asked.lock().insert("cd".repeat(16));
-        runtime.begin_return_home_transition();
-        assert_eq!(
-            runtime.return_home_asked.lock().len(),
-            1,
-            "a sighting a moment later is the same transition"
-        );
-        *runtime.return_home_began.lock() =
-            Some(std::time::Instant::now() - GREETING_DEBOUNCE - Duration::from_secs(1));
-        runtime.begin_return_home_transition();
-        assert!(
-            runtime.return_home_asked.lock().is_empty(),
-            "a sighting past the debounce is a new transition"
-        );
-        runtime.shutdown().await.unwrap();
-    }
-
     /// A lone session's table holds no row of its own, so what it lists and resolves is
     /// the whole table, as before.
     #[cfg(unix)]
@@ -17350,6 +18147,82 @@ mod tests {
             runtime.peers().get(&stranger_dest)
         );
         assert!(runtime.listed_peer(&stranger_dest).is_some());
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Files this session's own row as a sibling session sharing the home would, and
+    /// checks the own identity's grant lets it past the trust check.
+    #[cfg(unix)]
+    fn sibling_filed_own_row(runtime: &MeshRuntime) {
+        let own = runtime.current_destination_hash();
+        let sighting = runtime.own_session_sighting(&runtime.current_instance_id(), "me");
+        runtime.peers().observe(sighting, SystemTime::now());
+        let record = runtime
+            .peers()
+            .get(&own)
+            .expect("the sibling filed the own row");
+        assert_eq!(
+            runtime
+                .trust()
+                .authorize(&record.identity_hash, &own)
+                .decision,
+            Decision::Allow,
+            "the own row passes the trust check"
+        );
+    }
+
+    /// The own row is no bulletin recipient, even with a path to it. A trusted stub this
+    /// node holds a path to stands in for that row, since the transport files no path to
+    /// the destination it serves.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_broadcast_sends_no_bulletin_to_the_own_row_it_holds_a_path_to() {
+        use crate::mesh::trust::TrustOptions;
+
+        let stub =
+            PeerStub::listen("node-own-row-bulletin-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("node-own-row-bulletin", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        stub.announce(Some("Stub")).await;
+        let own = stub.destination_hex();
+        stub.wait_to_be_filed(&runtime.peers(), &own).await;
+        runtime
+            .trust()
+            .trust_destination(
+                slot.as_ref(),
+                &own,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        runtime.take_as_own_destination(&own);
+        let bulletin =
+            OutboundPeer::new(PeerKind::Bulletin, "to everyone", None, None, None).unwrap();
+
+        let outcome = runtime.broadcast(&bulletin).await.unwrap();
+
+        assert!(
+            outcome.recipients.is_empty(),
+            "{own}: {:?}",
+            outcome.recipients
+        );
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// Leaving the mesh tells a sibling-filed own row nothing: it is not among the
+    /// farewell's audience, so no leg is built for it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn leaving_sends_no_farewell_to_a_sibling_filed_own_row() {
+        let started = crate::mesh::test_support::started_runtime("node-own-row-farewell").await;
+        let runtime = started.runtime.clone();
+        sibling_filed_own_row(&runtime);
+
+        let outcome = runtime.send_farewell().await;
+
+        assert_eq!(outcome, crate::mesh::message::FarewellOutcome::default());
         runtime.shutdown().await.unwrap();
     }
 
@@ -17441,81 +18314,34 @@ mod tests {
         relay.stop().await;
     }
 
-    /// A node whose only interface is `private` to a relay on this host's loopback reads
-    /// the local rnsd, as a `local` node does, so its upstream watch can greet.
+    /// A node always reads the local rnsd it joined, so its upstream watch can greet.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_on_a_private_loopback_relay_reads_the_local_rnsd() {
+    async fn a_node_always_reads_the_local_rnsd() {
         let relay = TransportRelay::start().await;
-        let tmp = TempDir::new("node-private-loopback-reader");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-private-loopback-reader")
+            .rnsd_port(relay.port)
+            .options(short_connect())
+            .start()
+            .await;
         assert!(runtime.rnsd_reader().is_some());
         runtime.shutdown().await.unwrap();
         relay.stop().await;
     }
 
     #[test]
-    fn is_loopback_covers_the_loopback_block_and_localhost() {
-        fn relay(endpoint: &str) -> InterfaceStatus {
-            InterfaceStatus {
-                label: format!("private {endpoint}"),
-                kind: "private",
-                endpoint: Some(endpoint.to_string()),
-                state: InterfaceState::Connected,
-            }
-        }
-
-        for endpoint in [
-            "127.0.0.1:4242",
-            "127.0.0.2:4242",
-            "[::1]:4242",
-            "LOCALHOST:4242",
-        ] {
-            assert!(relay(endpoint).is_loopback(), "{endpoint}");
-        }
-        for endpoint in ["10.0.0.1:4242", "relay.example:4965"] {
-            assert!(!relay(endpoint).is_loopback(), "{endpoint}");
-        }
-        assert!(
-            !InterfaceStatus {
-                label: "lan".to_string(),
-                kind: "lan",
-                endpoint: None,
-                state: InterfaceState::Connected,
-            }
-            .is_loopback()
-        );
-        for endpoint in ["@rns/default", "127.0.0.1:37428"] {
-            assert!(
-                InterfaceStatus {
-                    label: format!("local rnsd at {endpoint}"),
-                    kind: "local",
-                    endpoint: Some(endpoint.to_string()),
-                    state: InterfaceState::Connected,
-                }
-                .is_loopback(),
-                "{endpoint}"
-            );
-        }
-    }
-
-    #[test]
-    fn local_plans_carry_the_endpoint_text_and_the_local_kind() {
+    fn local_endpoints_print_the_socket_they_dial() {
         assert_eq!(
             LocalEndpoint::on_platform(true, None, None).to_string(),
             "@rns/default"
         );
         assert_eq!(
-            LocalEndpoint::on_platform(true, Some(1), Some("lab")).to_string(),
+            LocalEndpoint::on_platform(true, None, Some("lab")).to_string(),
             "@rns/lab"
         );
         assert_eq!(
@@ -17526,42 +18352,84 @@ mod tests {
             LocalEndpoint::on_platform(false, Some(37429), Some("lab")).to_string(),
             "127.0.0.1:37429"
         );
-        let plans = plan_interfaces(&[MeshInterface::Local {
-            port: Some(37429),
-            instance: Some("lab".to_string()),
-        }]);
-        let endpoint = LocalEndpoint::of(Some(37429), Some("lab"));
+    }
+
+    #[test]
+    fn a_configured_rnsd_port_dials_loopback_tcp_even_where_abstract_sockets_exist() {
         assert_eq!(
-            plans,
-            vec![InterfacePlan::Local {
-                endpoint: endpoint.clone()
-            }]
+            LocalEndpoint::on_platform(true, Some(4242), None),
+            LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 4242)))
         );
-        let status = plans[0].status(InterfaceState::Connecting { dial_failure: None });
-        assert_eq!(status.kind, "local");
-        assert_eq!(status.label, format!("local rnsd at {endpoint}"));
-        assert_eq!(status.endpoint, Some(endpoint.to_string()));
-        assert!(status.is_loopback());
+    }
+
+    #[test]
+    fn a_config_without_an_rnsd_block_dials_the_standard_shared_instance() {
+        assert_eq!(
+            LocalEndpoint::on_platform(true, None, None).to_string(),
+            "@rns/default"
+        );
+        assert_eq!(
+            LocalEndpoint::on_platform(false, None, None).to_string(),
+            "127.0.0.1:37428"
+        );
+        let expected = if cfg!(any(target_os = "linux", target_os = "android")) {
+            "@rns/default"
+        } else {
+            "127.0.0.1:37428"
+        };
+        assert_eq!(LocalEndpoint::of(None, None).to_string(), expected);
+    }
+
+    /// A node configured with `mesh.rnsd.port` attaches to the shared instance on that
+    /// loopback port, whatever the platform.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_configured_rnsd_port_joins_the_shared_instance_over_loopback_tcp() {
+        let relay = TransportRelay::start().await;
+        let config: MeshConfig =
+            serde_yaml::from_str(&format!("rnsd: {{port: {}}}", relay.port)).unwrap();
+        let TestNodeAttempt {
+            tmp: _tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-rnsd-port")
+            .config(config)
+            .options(short_connect())
+            .try_start()
+            .await;
+        let runtime = result.expect("the node joins the shared instance on the configured port");
+        assert_eq!(
+            runtime.interfaces(),
+            vec![format!("local rnsd at 127.0.0.1:{}", relay.port)]
+        );
+        runtime.shutdown().await.unwrap();
+        relay.stop().await;
     }
 
     #[tokio::test]
     async fn start_refuses_invalid_config_before_touching_disk() {
-        let tmp = TempDir::new("node-invalid");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let config = MeshConfig {
-            interfaces: vec![],
-            ..MeshConfig::default()
-        };
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session,
+            result,
+        } = TestNode::new("node-invalid")
+            .config(MeshConfig {
+                rnsd: MeshRnsd {
+                    port: Some(0),
+                    instance: None,
+                },
+                ..MeshConfig::default()
+            })
+            .try_start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
 
-        let err = MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-            .await
+        let err = result
             .err()
-            .expect("an empty interface list must be refused")
+            .expect("rnsd.port 0 must be refused")
             .to_string();
 
-        assert!(err.contains("mesh.interfaces"), "{err}");
+        assert!(err.contains("mesh.rnsd.port"), "{err}");
         assert!(!tmp.path.join("cache").exists());
         assert!(!identity_path.exists());
         assert_eq!(session.mesh_instance_id(), None);
@@ -17569,17 +18437,20 @@ mod tests {
 
     #[tokio::test]
     async fn start_refuses_invisible_display_name_before_touching_disk() {
-        let tmp = TempDir::new("node-invisible-name");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let config = MeshConfig {
-            display_name: Some("Al\u{202E}ex".into()),
-            ..MeshConfig::default()
-        };
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session,
+            result,
+        } = TestNode::new("node-invisible-name")
+            .config(MeshConfig {
+                display_name: Some("Al\u{202E}ex".into()),
+                ..MeshConfig::default()
+            })
+            .try_start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
 
-        let err = MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-            .await
+        let err = result
             .err()
             .expect("a display name with a bidi override must be refused")
             .to_string();
@@ -17590,24 +18461,188 @@ mod tests {
         assert_eq!(session.mesh_instance_id(), None);
     }
 
-    #[tokio::test]
-    async fn start_with_function_calling_disabled_is_refused() {
-        let tmp = TempDir::new("node-no-fc");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
+    /// Starts a node for a session already holding `instance_id`, so a test can plant
+    /// that instance's files before the start opens them.
+    async fn start_as_instance(
+        tmp: &TempDir,
+        config: &MeshConfig,
+        instance_id: &str,
+    ) -> Result<Arc<MeshRuntime>> {
         let mut session = Session::default();
-
-        let err = MeshRuntime::start(
-            &private_config(1),
-            false,
+        session.set_mesh_instance_id(instance_id.to_string());
+        MeshRuntime::start(
+            config,
+            true,
             &mut session,
-            paths,
+            mesh_paths(tmp),
             NodeOptions::default(),
         )
         .await
-        .err()
-        .expect("a node without function calling must be refused")
-        .to_string();
+    }
+
+    fn plant(path: &Path, contents: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, contents).unwrap();
+    }
+
+    #[tokio::test]
+    async fn start_opens_grants_before_sent_threads_and_files_no_row_when_grants_fail() {
+        let tmp = TempDir::new("node-start-grants-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let grants = GrantStore::new(&paths.cache_dir, &instance_id);
+        plant(grants.path(), "not a grant record\n");
+        let shared_sent_threads = mesh_cache_dir(&paths.cache_dir).join("sent-threads.json");
+        plant(
+            &shared_sent_threads,
+            r#"{"version":1,"sent":[],"received":[]}"#,
+        );
+
+        let err = start_as_instance(&tmp, &rnsd_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a corrupt grants file must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!("Mesh grant store '{}'", grants.path().display())),
+            "{err}"
+        );
+        assert!(
+            shared_sent_threads.exists(),
+            "the sent-threads open, which deletes the shared leftover, never ran"
+        );
+        assert!(
+            !instances::sessions_by_instance(&paths.cache_dir).contains_key(&instance_id),
+            "a failed start files no registry row"
+        );
+        assert!(
+            InstanceLock::acquire(&paths.cache_dir, &instance_id).is_ok(),
+            "a failed start releases its instance lock"
+        );
+        assert!(
+            paths.identity_path.exists(),
+            "the stores open after the identity is minted"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_opens_sent_threads_before_the_card_refusals() {
+        let tmp = TempDir::new("node-start-sent-threads-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let sent_threads =
+            mesh_cache_dir(&paths.cache_dir).join(format!("sent-threads-{instance_id}.json"));
+        plant(&sent_threads, r#"{"version":99,"sent":[],"received":[]}"#);
+        plant(
+            &card_refusals_path(&paths.cache_dir, &instance_id),
+            "not json",
+        );
+
+        let err = start_as_instance(&tmp, &rnsd_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a sent-threads list of another version must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!(
+                "Mesh sent-threads list '{}' is version 99",
+                sent_threads.display()
+            )),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_opens_the_card_refusals_before_it_prunes_the_envoy_memory() {
+        let tmp = TempDir::new("node-start-card-refusals-fail");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let card_refusals = card_refusals_path(&paths.cache_dir, &instance_id);
+        let config = MeshConfig {
+            envoy_memory: EnvoyMemoryConfig {
+                enabled: true,
+                ttl_hours: 1,
+                ..EnvoyMemoryConfig::default()
+            },
+            ..rnsd_config(1)
+        };
+        let planted =
+            EnvoySessions::open(&paths.cache_dir, &instance_id, &config.envoy_memory).unwrap();
+        planted
+            .save(
+                REMEMBERED_PEER,
+                &remembered_from(),
+                "stale",
+                peer_turns(),
+                two_hours_ago(),
+            )
+            .unwrap();
+        plant(&card_refusals, "not json");
+
+        let err = start_as_instance(&tmp, &config, &instance_id)
+            .await
+            .err()
+            .expect("a corrupt card-refusal list must refuse the start");
+        let err = format!("{err:#}");
+
+        assert!(
+            err.contains(&format!(
+                "Mesh card-refusal list '{}'",
+                card_refusals.display()
+            )),
+            "{err}"
+        );
+        assert!(
+            remembered_record(&planted, "stale").exists(),
+            "the envoy memory is pruned only after the card refusals open"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_refused_by_a_held_instance_lock_touches_neither_identity_nor_stores() {
+        let tmp = TempDir::new("node-start-lock-held");
+        let paths = mesh_paths(&tmp);
+        let instance_id = "ab".repeat(16);
+        let _held = InstanceLock::acquire(&paths.cache_dir, &instance_id).unwrap();
+        let shared_sent_threads = mesh_cache_dir(&paths.cache_dir).join("sent-threads.json");
+        plant(
+            &shared_sent_threads,
+            r#"{"version":1,"sent":[],"received":[]}"#,
+        );
+
+        let err = start_as_instance(&tmp, &rnsd_config(1), &instance_id)
+            .await
+            .err()
+            .expect("a held instance lock must refuse the start");
+
+        assert_eq!(
+            err.to_string(),
+            "This session already has mesh enabled in this Coyote process. Run `.mesh off` first, then `.mesh on` to start it again."
+        );
+        assert!(shared_sent_threads.exists());
+        assert!(!paths.identity_path.exists());
+    }
+
+    #[tokio::test]
+    async fn start_with_function_calling_disabled_is_refused() {
+        let TestNodeAttempt {
+            tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-no-fc")
+            .config(rnsd_config(1))
+            .function_calling(false)
+            .try_start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
+
+        let err = result
+            .err()
+            .expect("a node without function calling must be refused")
+            .to_string();
 
         assert!(err.contains("function_calling_support"), "{err}");
         assert!(!tmp.path.join("cache").exists());
@@ -17616,34 +18651,32 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_fails_naming_unreachable_private_relay() {
+    async fn start_fails_naming_the_unreachable_local_rnsd() {
         let port = closed_port().await;
         let tmp = TempDir::new("node-unreachable");
-        let paths = mesh_paths(&tmp);
-        let cache_dir = paths.cache_dir.clone();
+        let cache_dir = mesh_paths(&tmp).cache_dir;
         let mut session = Session::default();
 
-        let err = MeshRuntime::start(
-            &private_config(port),
-            true,
-            &mut session,
-            paths,
-            NodeOptions {
+        let err = TestNode::untagged()
+            .rnsd_port(port)
+            .options(NodeOptions {
                 connect_timeout: Duration::from_millis(300),
                 ..NodeOptions::default()
-            },
-        )
-        .await
-        .err()
-        .expect("a closed relay port must be refused")
-        .to_string();
+            })
+            .start_in(&tmp, &mut session)
+            .await
+            .err()
+            .expect("a closed rnsd port must be refused")
+            .to_string();
 
-        assert!(err.contains(&format!("127.0.0.1:{port}")), "{err}");
-        assert!(err.contains("private"), "{err}");
         assert!(
-            err.contains(&format!(
-                "Nothing is listening on 127.0.0.1:{port}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
+            err.starts_with(&format!(
+                "Local rnsd at 127.0.0.1:{port} is not reachable: "
             )),
+            "{err}"
+        );
+        assert!(
+            err.ends_with("This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd."),
             "{err}"
         );
         let instance_id = session.mesh_instance_id().unwrap();
@@ -17657,21 +18690,6 @@ mod tests {
         .await;
     }
 
-    /// A node configured on every port in `ports`, each a private relay on loopback.
-    #[cfg(unix)]
-    fn private_relays(ports: &[u16]) -> MeshConfig {
-        MeshConfig {
-            interfaces: ports
-                .iter()
-                .map(|port| MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: *port,
-                })
-                .collect(),
-            ..MeshConfig::default()
-        }
-    }
-
     /// Keeps the sequential join quick when a plan in the list is refused or unroutable.
     #[cfg(unix)]
     fn short_connect() -> NodeOptions {
@@ -17679,11 +18697,6 @@ mod tests {
             connect_timeout: Duration::from_millis(300),
             ..NodeOptions::default()
         }
-    }
-
-    #[cfg(unix)]
-    fn private_label(port: u16) -> String {
-        format!("private 127.0.0.1:{port}")
     }
 
     #[cfg(unix)]
@@ -17695,222 +18708,10 @@ mod tests {
             .collect()
     }
 
-    #[cfg(unix)]
-    fn is_retrying(state: &InterfaceState) -> bool {
-        matches!(state, InterfaceState::Unreachable { retrying: true, .. })
-    }
-
-    #[cfg(unix)]
-    fn all_connected(runtime: &MeshRuntime) -> bool {
-        runtime
-            .interface_states()
-            .iter()
-            .all(|status| status.state == InterfaceState::Connected)
-    }
-
-    /// Waits up to `CONNECT_LATER_TIMEOUT` for the slot's notifier to have been handed the
-    /// `[mesh]` line for `text`.
-    #[cfg(unix)]
-    async fn wait_for_mesh_line(sink: &RecordingSink, text: &str) {
-        let expected = Notification::new(Source::Mesh, text).render();
-        let deadline = tokio::time::Instant::now() + CONNECT_LATER_TIMEOUT;
-        while !sink.0.lock().contains(&expected) {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for the line {text:?}; saw {:?}",
-                sink.0.lock()
-            );
-            sleep(POLL).await;
-        }
-    }
-
-    /// The relay is named by a `.invalid` host, which no resolver answers, rather than an
-    /// unroutable address: a sandbox whose egress proxy accepts every connect would make
-    /// an address reachable.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_fails_without_the_loopback_hint_for_a_non_loopback_relay() {
-        let tmp = TempDir::new("node-unresolvable");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            interfaces: vec![MeshInterface::Private {
-                host: "relay.invalid".to_string(),
-                port: 4242,
-            }],
-            ..MeshConfig::default()
-        };
-
-        let err = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .err()
-        .expect("a relay that cannot be reached must be refused")
-        .to_string();
-
-        assert!(err.contains("relay.invalid:4242"), "{err}");
-        assert!(err.contains("is unreachable"), "{err}");
-        assert!(!err.contains("Nothing is listening on"), "{err}");
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the transport's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn start_comes_up_on_the_reachable_relay_and_keeps_the_refused_one_pending() {
-        let closed = closed_port().await;
-        let relay = TransportRelay::start().await;
-        let tmp = TempDir::new("node-partial");
-        let mut session = Session::default();
-
-        let runtime = MeshRuntime::start(
-            &private_relays(&[closed, relay.port]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .expect("one reachable relay is enough to come up");
-
-        let states = states_of(&runtime);
-        assert_eq!(states.len(), 2, "{states:?}");
-        assert_eq!(states[0].0, private_label(closed));
-        assert!(is_retrying(&states[0].1), "{states:?}");
-        // A relay's reason is the TCP client's own last error, not a `local` sentence.
-        let InterfaceState::Unreachable { reason, .. } = &states[0].1 else {
-            unreachable!()
-        };
-        let Some(WatchedInterface::Tcp { status, .. }) = runtime.watched_interfaces.first() else {
-            panic!("the refused relay is watched first");
-        };
-        assert_eq!(
-            status.to_json()["last_error"].as_str(),
-            Some(reason.as_str())
-        );
-        let endpoint = LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, closed)));
-        let dial_sentences = [
-            DialFailureKind::Refused,
-            DialFailureKind::NotFound,
-            DialFailureKind::Timeout,
-            DialFailureKind::Io(std::io::ErrorKind::ConnectionRefused),
-        ]
-        .map(|kind| dial_failure_sentence(kind, &endpoint));
-        let drop_sentences = [
-            DisconnectReason::PeerClosed,
-            DisconnectReason::Reset,
-            DisconnectReason::Timeout,
-            DisconnectReason::Io(std::io::ErrorKind::ConnectionRefused),
-        ]
-        .map(disconnect_sentence);
-        assert!(
-            !dial_sentences.contains(reason) && !drop_sentences.contains(reason),
-            "{reason}"
-        );
-        assert_eq!(
-            states[1],
-            (private_label(relay.port), InterfaceState::Connected)
-        );
-        assert_eq!(runtime.interfaces(), vec![private_label(relay.port)]);
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
-
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime).unwrap();
-        let peer_tmp = TempDir::new("node-partial-peer");
-        let mut peer_session = Session::default();
-        let peer = MeshRuntime::start(
-            &private_config(relay.port),
-            true,
-            &mut peer_session,
-            mesh_paths(&peer_tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
-        let peer_slot = Arc::new(MeshSlot::default());
-        peer_slot.install(peer).unwrap();
-
-        let card = status_round_trip(&slot, &peer_slot).await;
-
-        assert!(card.served_at_secs > 0);
-        assert!(slot.stop().await.unwrap());
-        assert!(peer_slot.stop().await.unwrap());
-        relay.stop().await;
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_pending_interface_connects_later_and_pushes_the_idle_line() {
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-connect-later");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let states = states_of(&runtime);
-        assert_eq!(
-            states[0],
-            (private_label(relay.port()), InterfaceState::Connected)
-        );
-        assert_eq!(states[1].0, private_label(held));
-        assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{} connected", private_label(held))).await;
-
-        assert_eq!(
-            states_of(&runtime),
-            vec![
-                (private_label(relay.port()), InterfaceState::Connected),
-                (private_label(held), InterfaceState::Connected),
-            ]
-        );
-        assert_eq!(
-            runtime.interfaces(),
-            vec![private_label(relay.port()), private_label(held)]
-        );
-        assert!(all_connected(&runtime));
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-    }
-
-    /// A `local` entry nothing answers at start: where the client dials an abstract
-    /// socket, one under a name no rnsd uses; elsewhere the loopback `port`, which the
-    /// caller holds closed.
-    #[cfg(unix)]
-    fn local_entry(port: u16) -> MeshInterface {
-        MeshInterface::Local {
-            port: Some(port),
-            instance: Some(format!("coyote-test-{port}")),
-        }
-    }
-
+    /// Where a node configured with `rnsd.port = port` dials.
     #[cfg(unix)]
     fn local_endpoint(port: u16) -> LocalEndpoint {
-        let MeshInterface::Local { port, instance } = local_entry(port) else {
-            unreachable!()
-        };
-        LocalEndpoint::of(port, instance.as_deref())
+        LocalEndpoint::of(Some(port), None)
     }
 
     /// Stands in for rnsd's shared-instance listener at `endpoint`: every connection is
@@ -17975,7 +18776,7 @@ mod tests {
     /// reached the backlog before the close can still land one short cycle, so a test
     /// counting connects ties them to the drops it saw. Awaiting the task proves the port
     /// is free for `restart_local_stub`.
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[cfg(unix)]
     fn accept_once_then_close(listener: tokio::net::TcpListener) -> JoinHandle<()> {
         tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
@@ -18044,34 +18845,28 @@ mod tests {
     async fn start_fails_with_one_next_step_when_the_local_rnsd_is_not_listening() {
         let port = closed_port().await;
         let endpoint = local_endpoint(port);
-        let tmp = TempDir::new("node-local-absent");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            interfaces: vec![local_entry(port)],
-            ..MeshConfig::default()
-        };
+        let TestNodeAttempt {
+            tmp: _tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-local-absent")
+            .rnsd_port(port)
+            .options(short_connect())
+            .try_start()
+            .await;
 
-        let err = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .err()
-        .expect("a local rnsd that is not listening must be refused")
-        .to_string();
+        let err = result
+            .err()
+            .expect("a local rnsd that is not listening must be refused")
+            .to_string();
 
         let reason = err
-            .strip_prefix(&format!(
-                "Local rnsd at {endpoint} (type: local) is not reachable: "
-            ))
+            .strip_prefix(&format!("Local rnsd at {endpoint} is not reachable: "))
             .and_then(|rest| rest.split_once(". This session cannot join"))
             .map(|(reason, _)| reason)
             .unwrap_or_else(|| panic!("{err}"));
         assert!(names_nothing_listening(reason, &endpoint), "{err}");
-        assert!(err.ends_with("start rnsd or fix mesh.interfaces."), "{err}");
+        assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
         assert!(!err.contains("Nothing is listening on"), "{err}");
         let metrics = tokio::runtime::Handle::current().metrics();
         wait_until("the transport's tasks to exit", || {
@@ -18080,21 +18875,19 @@ mod tests {
         .await;
     }
 
-    /// The `local` row follows the shared-instance client's events: `connecting` with the
-    /// client's dial failure until a listener answers, `connected` on the client's
-    /// `Connected` (and the kind joins `interface_kinds`), `lost, retrying` with the
-    /// orderly close's sentence when the listener goes away again, and it stays there
-    /// while the client's redials are refused, with no idle line for any of it. When the
+    /// The `local` row follows the shared-instance client's events: `connected` from
+    /// start, `lost, retrying` with the orderly close's sentence when the listener goes
+    /// away, and it stays there while the client's redials are refused. When the
     /// listener is back on the same port the client's redial lands and the row is
     /// `connected` again, each connect told at info exactly once; `stop` detaches the
     /// shared-instance client.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_local_row_follows_the_events_from_connecting_to_connected_to_lost() {
+    async fn a_local_row_follows_the_events_from_connected_to_lost_and_back() {
         use crate::testing::info_snapshot;
 
         install_log_collector();
-        let port = closed_port().await;
+        let (port, socket) = held_port().await;
         let endpoint = local_endpoint(port);
         let label = format!("local rnsd at {endpoint}");
         let connected_line = format!("Mesh interface {label} connected");
@@ -18104,49 +18897,24 @@ mod tests {
                 .filter(|line| *line == &connected_line)
                 .count()
         };
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-local-later");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![
-                    MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: relay.port(),
-                    },
-                    local_entry(port),
-                ],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let states = states_of(&runtime);
-        assert_eq!(states[1].0, label);
-        assert!(
-            matches!(&states[1].1, InterfaceState::Connecting { dial_failure: Some(DialFailure { reason, advice: DialAdvice::StartRnsd }) } if names_nothing_listening(reason, &endpoint)),
-            "{states:?}"
-        );
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-
-        let stub = restart_local_stub(&endpoint).await;
-        wait_for_state(&runtime, 1, "the local row to connect", |state| {
-            *state == InterfaceState::Connected
-        })
-        .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
+        let stub = serve_local_stub(&endpoint, socket).await;
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-local-later")
+            .rnsd_port(port)
+            .options(short_connect())
+            .start()
+            .await;
         assert_eq!(
-            runtime.interfaces(),
-            vec![private_label(relay.port()), label.clone()]
+            states_of(&runtime),
+            vec![(label.clone(), InterfaceState::Connected)]
         );
+        let (slot, notifier) = notified_slot();
+        slot.install(runtime.clone()).unwrap();
+        assert_eq!(runtime.interfaces(), vec![label.clone()]);
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(connects_told(), 1, "{:?}", info_snapshot());
 
@@ -18154,29 +18922,26 @@ mod tests {
         let lost = InterfaceState::Disconnected {
             reason: "rnsd closed the socket".to_string(),
         };
-        wait_for_state(&runtime, 1, "the local row to report the drop", |state| {
+        wait_for_state(&runtime, 0, "the local row to report the drop", |state| {
             *state == lost
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
         // The client's `Connecting` follows the drop at once; the row keeps the drop
         // through it and through the redials the held port refuses.
         sleep(LOCAL_RECONNECT_WAIT + WATCH_SETTLE).await;
-        assert_eq!(states_of(&runtime)[1].1, lost);
+        assert_eq!(states_of(&runtime)[0].1, lost);
 
         // rnsd is back where it was: the client's next redial lands, the row moves from
         // the drop to `connected` and that move is the second connect told.
         let restarted = restart_local_stub(&endpoint).await;
-        wait_for_state(&runtime, 1, "the local row to reconnect", |state| {
+        wait_for_state(&runtime, 0, "the local row to reconnect", |state| {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(connects_told(), 2, "{:?}", info_snapshot());
         let told: Vec<String> = notifier
-            .0
-            .lock()
+            .received()
             .iter()
             .flat_map(|rendered| rendered.lines())
             .collect();
@@ -18199,15 +18964,13 @@ mod tests {
         assert!(slot.stop().await.unwrap());
         assert!(transport.shared_instance().is_none());
         restarted.abort();
-        relay_handle.abort();
     }
 
     /// The shipped default as it is used: a `local`-only config with rnsd already
     /// listening comes up at once with the row `connected`, because the client's first
-    /// `Connected` arrived within the start wait and was told at info there; the kind is
-    /// the one the node serves on (`interface_kinds`, the `mesh.started` hook's
-    /// `COYOTE_MESH_INTERFACES`), no idle line is printed for it, the watcher does not
-    /// tell the connect a second time, and `stop` detaches the shared-instance client.
+    /// `Connected` arrived within the start wait and was told at info there; no idle
+    /// line is printed for it, the watcher does not tell the connect a second time, and
+    /// `stop` detaches the shared-instance client.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_local_only_node_with_rnsd_listening_is_connected_at_start() {
@@ -18218,27 +18981,22 @@ mod tests {
         let endpoint = local_endpoint(port);
         let label = format!("local rnsd at {endpoint}");
         let stub = serve_local_stub(&endpoint, socket).await;
-        let tmp = TempDir::new("node-local-present");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![local_entry(port)],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-local-present")
+            .rnsd_port(port)
+            .options(short_connect())
+            .start()
+            .await;
 
         assert_eq!(
             states_of(&runtime),
             vec![(label.clone(), InterfaceState::Connected)],
             "the client's first Connected arrived within the start wait"
         );
-        assert_eq!(runtime.interface_kinds(), vec!["local"]);
         assert_eq!(runtime.interfaces(), vec![label.clone()]);
         let transport = runtime.transport_handle().await.unwrap();
         assert!(
@@ -18246,13 +19004,8 @@ mod tests {
             "the transport is attached to the shared instance"
         );
 
-        let slot = Arc::new(MeshSlot::default());
-        let hooks = RecordingHookSink::attach(&slot.hooks());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
-        let envs = one_fire(&hooks, HookEvent::MeshStarted);
-        assert_eq!(env_value(&envs, "COYOTE_MESH_INTERFACES"), Some("local"));
 
         // A while later the row is still `connected`, nothing was said, and the watcher,
         // which only tells a connect that moved the row, has not repeated the one start
@@ -18260,9 +19013,9 @@ mod tests {
         sleep(WATCH_SETTLE * 2).await;
         assert_eq!(states_of(&runtime)[0].1, InterfaceState::Connected);
         assert!(
-            notifier.0.lock().is_empty(),
+            notifier.received().is_empty(),
             "a local row prints no idle line: {:?}",
-            notifier.0.lock()
+            notifier.received()
         );
         let connected_line = format!("Mesh interface {label} connected");
         assert_eq!(
@@ -18280,130 +19033,15 @@ mod tests {
         stub.abort();
     }
 
-    /// While the attached client's redials are refused, the row keeps `connecting` with
-    /// the dial failure's sentence, the kind has not joined, nothing is told at info, no
-    /// idle line is printed, and the watcher logs the repeated failure once rather than
-    /// on every redial. Once rnsd takes the client's redial the row is `connected`, told
-    /// at info exactly once.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_local_row_keeps_its_dial_reason_while_the_attached_client_redials() {
-        use crate::testing::{debug_snapshot, info_snapshot};
-
-        install_log_collector();
-        let port = closed_port().await;
-        let endpoint = local_endpoint(port);
-        let label = format!("local rnsd at {endpoint}");
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-local-dial-reason");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![
-                    MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: relay.port(),
-                    },
-                    local_entry(port),
-                ],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let InterfaceState::Connecting {
-            dial_failure: Some(failure),
-        } = states_of(&runtime)[1].1.clone()
-        else {
-            panic!("{:?}", states_of(&runtime));
-        };
-        let reason = failure.reason.clone();
-        assert!(names_nothing_listening(&reason, &endpoint), "{reason}");
-        assert_eq!(failure.advice, DialAdvice::StartRnsd);
-        let dial_line = format!("Mesh interface {label} could not dial rnsd: {reason}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-
-        let transport = runtime.transport_handle().await.unwrap();
-        assert!(
-            transport.shared_instance().is_some(),
-            "the transport is attached while its client dials"
-        );
-        // The client redials into a refusal for two redial waits; the row holds the
-        // reason, the kind stays out, nothing is told and the failure is logged once.
-        sleep(LOCAL_RECONNECT_WAIT * 2).await;
-        assert_eq!(
-            states_of(&runtime)[1].1,
-            InterfaceState::Connecting {
-                dial_failure: Some(failure.clone()),
-            },
-            "{:?}",
-            states_of(&runtime)
-        );
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
-        assert_eq!(
-            debug_snapshot()
-                .iter()
-                .filter(|line| *line == &dial_line)
-                .count(),
-            1,
-            "a repeated dial failure is logged once: {:?}",
-            debug_snapshot()
-        );
-        let connected_line = format!("Mesh interface {label} connected");
-        assert!(
-            !info_snapshot().iter().any(|line| line == &connected_line),
-            "nothing is connected while the client dials: {:?}",
-            info_snapshot()
-        );
-
-        // rnsd starts taking connections: the client's next redial lands and the row
-        // moves once.
-        let daemon = restart_local_stub(&endpoint).await;
-        wait_for_state(&runtime, 1, "the local row to connect", |state| {
-            *state == InterfaceState::Connected
-        })
-        .await;
-        assert_eq!(runtime.interface_kinds(), vec!["private", "local"]);
-        sleep(WATCH_SETTLE * 2).await;
-        assert_eq!(
-            info_snapshot()
-                .iter()
-                .filter(|line| *line == &connected_line)
-                .count(),
-            1,
-            "the connect is told once: {:?}",
-            info_snapshot()
-        );
-        assert!(
-            notifier.0.lock().is_empty(),
-            "a local row prints no idle line: {:?}",
-            notifier.0.lock()
-        );
-
-        assert!(slot.stop().await.unwrap());
-        assert!(transport.shared_instance().is_none());
-        daemon.abort();
-        relay_handle.abort();
-    }
-
     /// An rnsd that takes the client's connection and closes it at once: the client's
     /// `Connected` arrives within the start wait, so a `local`-only config starts with the
     /// row `connected`, told once, and the drop that follows is the watcher's to read,
-    /// which moves the row to `lost, retrying` with the kind out and no idle line. The
+    /// which moves the row to `lost, retrying` with no idle line. The
     /// row keeps the drop until a listener is back on the port and the client's redial
     /// lands. The client redials at once after a short-lived first stream, and under
     /// load that redial can land one extra cycle before the restart; every move into
-    /// `connected` is told once, so the count is one per drop told plus the start's. The
-    /// lever is written for the TCP shape, so the test runs where that shape is the
-    /// `local` endpoint (Linux and Android dial an abstract socket there).
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    /// `connected` is told once, so the count is one per drop told plus the start's.
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_local_rnsd_that_drops_the_client_at_once_starts_connected_then_reads_lost() {
         use crate::testing::{info_snapshot, warn_snapshot};
@@ -18420,43 +19058,35 @@ mod tests {
                 .count()
         };
         let stub = accept_once_then_close(socket.listen(16).unwrap());
-        let tmp = TempDir::new("node-local-drop-at-once");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![local_entry(port)],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-local-drop-at-once")
+            .rnsd_port(port)
+            .options(short_connect())
+            .start()
+            .await;
         assert_eq!(
             states_of(&runtime),
             vec![(label.clone(), InterfaceState::Connected)]
         );
         assert_eq!(connects_told(), 1, "{:?}", info_snapshot());
         stub.await.unwrap();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(runtime.clone()).unwrap();
 
         wait_for_state(&runtime, 0, "the local row to report the drop", |state| {
             matches!(state, InterfaceState::Disconnected { .. })
         })
         .await;
-        assert!(runtime.interface_kinds().is_empty());
 
         let daemon = restart_local_stub(&endpoint).await;
         wait_for_state(&runtime, 0, "the local row to reconnect", |state| {
             *state == InterfaceState::Connected
         })
         .await;
-        assert_eq!(runtime.interface_kinds(), vec!["local"]);
         sleep(WATCH_SETTLE * 2).await;
         let lost_line = format!("Mesh interface {label} lost rnsd; the transport is redialing it");
         let losses_told = warn_snapshot()
@@ -18479,8 +19109,7 @@ mod tests {
             "[mesh:relay] Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
         );
         let told: Vec<String> = notifier
-            .0
-            .lock()
+            .received()
             .iter()
             .flat_map(|rendered| rendered.lines())
             .collect();
@@ -18496,74 +19125,9 @@ mod tests {
         daemon.abort();
     }
 
-    /// Beside a relay the start wait reads past the client's refused dial: a listener
-    /// that comes up after it, inside `connect_timeout`, takes the client's redial, and
-    /// the row is `connected` when `start` returns.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_local_rnsd_beside_a_relay_that_listens_after_a_refused_dial_starts_connected() {
-        let port = closed_port().await;
-        let endpoint = local_endpoint(port);
-        let label = format!("local rnsd at {endpoint}");
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-local-listens-during-start");
-        let mut session = Session::default();
-        let started = tokio::time::Instant::now();
-        let (stub_up, late_stub) = tokio::sync::oneshot::channel();
-        {
-            let endpoint = endpoint.clone();
-            tokio::spawn(async move {
-                sleep(LOCAL_RECONNECT_WAIT / 4).await;
-                let _ = stub_up.send(restart_local_stub(&endpoint).await);
-            });
-        }
-
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![
-                    MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: relay.port(),
-                    },
-                    local_entry(port),
-                ],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions {
-                connect_timeout: Duration::from_secs(10),
-                ..NodeOptions::default()
-            },
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            states_of(&runtime),
-            vec![
-                (private_label(relay.port()), InterfaceState::Connected),
-                (label, InterfaceState::Connected),
-            ]
-        );
-        // The first dial was refused, so the connect that landed was a redial.
-        assert!(
-            started.elapsed() >= LOCAL_RECONNECT_WAIT,
-            "{:?}",
-            started.elapsed()
-        );
-        let stub = late_stub.await.unwrap();
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime).unwrap();
-        assert!(slot.stop().await.unwrap());
-        stub.abort();
-        relay_handle.abort();
-    }
-
     /// The client is attached with reasoned drops: an rnsd that resets the stream reads
     /// as a reset on the row, not as the orderly close.
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_local_rnsd_that_resets_the_stream_reads_lost_with_the_reset() {
         let (port, socket) = held_port().await;
@@ -18575,20 +19139,16 @@ mod tests {
             stream.set_zero_linger().unwrap();
             drop(stream);
         });
-        let tmp = TempDir::new("node-local-reset");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![local_entry(port)],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-local-reset")
+            .rnsd_port(port)
+            .options(short_connect())
+            .start()
+            .await;
         assert_eq!(states_of(&runtime)[0].1, InterfaceState::Connected);
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
@@ -18608,130 +19168,6 @@ mod tests {
         assert!(slot.stop().await.unwrap());
     }
 
-    /// Starts a node whose `local` entry is a closed port, next to a relay, and returns it
-    /// with its local row at `connecting` with the refused dial's reason.
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    async fn start_beside_a_relay_with_a_dialing_local(
-        tmp: &TempDir,
-        relay_port: u16,
-    ) -> (Arc<MeshRuntime>, LocalEndpoint) {
-        let port = closed_port().await;
-        let endpoint = local_endpoint(port);
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![
-                    MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: relay_port,
-                    },
-                    local_entry(port),
-                ],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            states_of(&runtime)[1].1,
-            InterfaceState::Connecting {
-                dial_failure: Some(DialFailure::of(DialFailureKind::Refused, &endpoint)),
-            }
-        );
-        (runtime, endpoint)
-    }
-
-    /// A `local` row that is still `connecting` when the operator turns the mesh off:
-    /// `stop` detaches the shared-instance client while it is dialing, nothing hangs
-    /// on the start wait's leftover receiver, the client does not keep dialing the
-    /// endpoint after the detach (an rnsd that comes up afterwards hears nothing), no
-    /// connect is ever told, and the same config dir starts again at once against that
-    /// rnsd with the row `connected`.
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_dialing_local_row_stops_cleanly_and_its_detached_client_dials_no_more() {
-        use crate::testing::info_snapshot;
-
-        install_log_collector();
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-local-dialing-stop");
-        let (runtime, endpoint) =
-            start_beside_a_relay_with_a_dialing_local(&tmp, relay.port()).await;
-        let label = format!("local rnsd at {endpoint}");
-        let connected_line = format!("Mesh interface {label} connected");
-        let transport = runtime.transport_handle().await.unwrap();
-        assert!(transport.shared_instance().is_some());
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime.clone()).unwrap();
-
-        let stopped_at = tokio::time::Instant::now();
-        assert!(slot.stop().await.unwrap(), "stop while the client dials");
-        assert!(
-            stopped_at.elapsed() < SHUTDOWN_GRACE,
-            "stop did not wait on the dialing client: {:?}",
-            stopped_at.elapsed()
-        );
-        assert!(
-            transport.shared_instance().is_none(),
-            "the dialing client is detached with the node"
-        );
-
-        // rnsd comes up after the stop: the detached client is gone and dials nothing.
-        let LocalEndpoint::Tcp(addr) = &endpoint else {
-            unreachable!("the TCP shape is the local endpoint on this platform")
-        };
-        let listener = rebind_local_port(addr).await;
-        let dial = tokio::time::timeout(LOCAL_RECONNECT_WAIT * 2 + Duration::from_secs(1), async {
-            listener.accept().await.map(|_| ())
-        })
-        .await;
-        assert!(
-            dial.is_err(),
-            "a client the stop detached must not dial the endpoint again: {dial:?}"
-        );
-        assert!(
-            !info_snapshot().iter().any(|line| line == &connected_line),
-            "nothing was ever connected: {:?}",
-            info_snapshot()
-        );
-
-        // The same config dir starts again against that rnsd, `local`-only, at once.
-        let daemon = serve_as_daemon(listener).await;
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![local_entry(addr.port())],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            states_of(&runtime),
-            vec![(label.clone(), InterfaceState::Connected)]
-        );
-        assert_eq!(
-            info_snapshot()
-                .iter()
-                .filter(|line| *line == &connected_line)
-                .count(),
-            1,
-            "the restart tells its connect once: {:?}",
-            info_snapshot()
-        );
-        runtime.shutdown().await.unwrap();
-        daemon.abort();
-        relay_handle.abort();
-    }
-
     /// On a `local`-only config the start is refused on the client's first dial failure,
     /// not after the whole `connect_timeout`: with a timeout far longer than any refused
     /// dial takes, `start` still bails within a few seconds, and the reason is the dial
@@ -18748,32 +19184,24 @@ mod tests {
         let endpoint = local_endpoint(port);
         let mut session = Session::default();
         let started_at = tokio::time::Instant::now();
-        let err = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![local_entry(port)],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions {
+        let err = TestNode::untagged()
+            .rnsd_port(port)
+            .options(NodeOptions {
                 connect_timeout,
                 ..NodeOptions::default()
-            },
-        )
-        .await
-        .err()
-        .expect("a local rnsd that refuses every dial must be refused")
-        .to_string();
+            })
+            .start_in(&tmp, &mut session)
+            .await
+            .err()
+            .expect("a local rnsd that refuses every dial must be refused")
+            .to_string();
         let elapsed = started_at.elapsed();
         assert!(
             elapsed < Duration::from_secs(10),
             "the refusal waits for the first dial failure, not connect_timeout ({connect_timeout:?}); took {elapsed:?}"
         );
         let reason = err
-            .strip_prefix(&format!(
-                "Local rnsd at {endpoint} (type: local) is not reachable: "
-            ))
+            .strip_prefix(&format!("Local rnsd at {endpoint} is not reachable: "))
             .and_then(|rest| rest.split_once(". This session cannot join"))
             .map(|(reason, _)| reason)
             .unwrap_or_else(|| panic!("{err}"));
@@ -18855,62 +19283,6 @@ mod tests {
         let slot = Arc::new(MeshSlot::default());
         slot.install(runtime.clone()).unwrap();
         slot.stop().await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn traffic_flows_over_an_interface_that_connected_after_start() {
-        let late_port = closed_port().await;
-        let relay_a = TransportRelay::start().await;
-        let tmp = TempDir::new("node-late-traffic");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay_a.port, late_port]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let states = states_of(&runtime);
-        assert_eq!(
-            states[0],
-            (private_label(relay_a.port), InterfaceState::Connected)
-        );
-        assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime).unwrap();
-
-        let relay_b = TransportRelay::start_on(late_port).await;
-        wait_for_mesh_line(
-            &notifier,
-            &format!("{} connected", private_label(late_port)),
-        )
-        .await;
-        let peer_tmp = TempDir::new("node-late-traffic-peer");
-        let mut peer_session = Session::default();
-        let peer = MeshRuntime::start(
-            &private_config(late_port),
-            true,
-            &mut peer_session,
-            mesh_paths(&peer_tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
-        let peer_slot = Arc::new(MeshSlot::default());
-        peer_slot.install(peer).unwrap();
-
-        let card = status_round_trip(&slot, &peer_slot).await;
-
-        assert!(card.served_at_secs > 0);
-        assert!(slot.stop().await.unwrap());
-        assert!(peer_slot.stop().await.unwrap());
-        relay_a.stop().await;
-        relay_b.stop().await;
     }
 
     /// The farewell between two in-process nodes on one relay, each trusting the other.
@@ -19104,6 +19476,49 @@ mod tests {
             pair.relay.stop().await;
         }
 
+        /// A farewell that arrives over a link marks the sender's row left at the time it
+        /// arrived, not the time the sender stamped, when the row was last heard well
+        /// before it, and keeps the row.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_farewell_marks_a_row_heard_well_before_it_left() {
+            let started = started_runtime("node-farewell-marks-left").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let sighting =
+                crate::mesh::test_support::derived_sighting("node-farewell-marks-left-peer", None);
+            let (destination, identity) = (
+                sighting.destination_hash.clone(),
+                sighting.identity_hash.clone(),
+            );
+            runtime
+                .peers()
+                .observe(sighting, SystemTime::now() - Duration::from_secs(600));
+            assert_eq!(runtime.peers().get(&destination).unwrap().left_at, None);
+
+            let received_at = SystemTime::now();
+            let sent_at = received_at - Duration::from_secs(30);
+            PeerSurface::note_farewell(
+                slot.as_ref(),
+                Farewell {
+                    source_identity: identity,
+                    source_destination: destination.clone(),
+                    message_id: "leaving".to_string(),
+                    sent_at,
+                    received_at,
+                    via: PeerVia::Direct,
+                },
+            );
+
+            let row = runtime.peers().get(&destination).expect("the row stays");
+            assert_eq!(
+                row.left_at,
+                Some(received_at),
+                "the row is left as of the farewell's arrival"
+            );
+            assert!(slot.stop().await.unwrap());
+        }
+
         /// A has a question open with B when B leaves; B's next start announces, and A's
         /// owner gets one idle line saying B is back and the question is still open. The
         /// mark is gone with that announce, so the next one says nothing.
@@ -19120,12 +19535,12 @@ mod tests {
 
             assert!(pair.slot_b.stop().await.unwrap());
             wait_until("A to mark B left", || pair.left_at_on_a().is_some()).await;
-            assert!(idle.pushed.lock().is_empty(), "leaving says nothing");
+            assert!(idle.notes().is_empty(), "leaving says nothing");
 
             pair.b.restart_on(pair.relay.port).await;
             pair.slot_b.install(pair.b.runtime.clone()).unwrap();
             wait_until("A's owner to hear that B is back", || {
-                !idle.pushed.lock().is_empty()
+                !idle.notes().is_empty()
             })
             .await;
             let name = pair.slot_a.who_at(&to_b);
@@ -19134,7 +19549,7 @@ mod tests {
                 format!("{} / {}", short(&pair.b.runtime.fingerprint), short(&to_b))
             );
             {
-                let pushed = idle.pushed.lock();
+                let pushed = idle.notes();
                 assert_eq!(pushed.len(), 1);
                 assert_eq!(pushed[0].source, Source::Reply);
                 let text = pushed[0].text.plain();
@@ -19160,7 +19575,7 @@ mod tests {
                     .expect("B announces again");
                 tokio::time::sleep(Duration::from_millis(1500)).await;
             }
-            assert_eq!(idle.pushed.lock().len(), 1, "the line comes once");
+            assert_eq!(idle.notes().len(), 1, "the line comes once");
 
             assert!(pair.slot_a.stop().await.unwrap());
             assert!(pair.slot_b.stop().await.unwrap());
@@ -19180,17 +19595,17 @@ mod tests {
 
         /// The idle lines A's owner heard that say a peer is back.
         fn back_lines(idle: &RecordingIdleSink) -> Vec<String> {
-            idle.pushed
-                .lock()
+            idle.notes()
                 .iter()
                 .map(|note| note.text.plain())
                 .filter(|text| text.contains(" is back; "))
                 .collect()
         }
 
-        /// A holds B marked left, though B is still up: a send from A would skip the link.
-        /// B asks A over a link, which lifts the mark at once and tells A's owner once that
-        /// B is back; A's reply then goes over the link. B's next request says nothing more.
+        /// A holds B marked left, though B is still up: A's path to it was heard before
+        /// then, so a send from A skips the link. B asks A over a link, which lifts the
+        /// mark at once and tells A's owner once that B is back; A's reply then goes over
+        /// the link. B's next request says nothing more.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_left_peer_that_asks_over_a_link_is_back_and_its_reply_goes_over_the_link() {
             let pair = Pair::start("node-left-asks").await;
@@ -19311,6 +19726,7 @@ mod tests {
                 title: None,
                 content: Some(lxmf.content),
                 fields: lxmf.fields,
+                raw_fields: None,
                 stamp_value: None,
             });
 
@@ -19359,11 +19775,19 @@ mod tests {
                     title: None,
                     content: Some(lxmf.content),
                     fields: lxmf.fields,
+                    raw_fields: None,
                     stamp_value: None,
                 }
             };
-            let before_b_asked = unix_now();
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            // Just past the newest emission A holds for B: B's request then follows it on
+            // B's clock by any offset A learnt, even one taught only by a late announce.
+            let before_b_asked = pair
+                .a
+                .runtime
+                .peers()
+                .latest_emitted(&to_b)
+                .expect("A holds B's announce time") as f64
+                + 0.01;
             status_round_trip(&pair.slot_b, &pair.slot_a).await;
             pair.hooks_a.drain();
 
@@ -19409,7 +19833,7 @@ mod tests {
             );
             assert_eq!(pair.slot_a.peer_inbox().len(), 0, "a farewell is not filed");
             assert!(envoy.job_ids().is_empty(), "a farewell is not the envoy's");
-            assert!(idle.pushed.lock().is_empty(), "a farewell says nothing");
+            assert!(idle.notes().is_empty(), "a farewell says nothing");
 
             assert!(pair.slot_a.stop().await.unwrap());
             assert!(pair.slot_b.stop().await.unwrap());
@@ -19437,6 +19861,7 @@ mod tests {
             let farewell = crate::mesh::message::farewell_message().unwrap();
             let before = SystemTime::now();
 
+            let body = to_request_body(&farewell, unix_now() - 3600.0);
             let reply = handler
                 .handle(AdmittedRequest {
                     link_id: LinkId::new_from_rand(OsRng),
@@ -19444,7 +19869,8 @@ mod tests {
                     destination_hash: AddressHash::new_from_hex_string(&to_b).unwrap(),
                     request_id: RequestId::from([1u8; 16]),
                     path_hash: PathHash::of(MESSAGE_PATH),
-                    body: to_request_body(&farewell, unix_now() - 3600.0),
+                    body_bytes: crate::mesh::test_support::packed(&body),
+                    body,
                 })
                 .await;
 
@@ -19565,475 +19991,36 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_aborts_the_connect_poller() {
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let closed = closed_port().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        let baseline = metrics.num_alive_tasks();
-        let tmp = TempDir::new("node-poller-stop");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), closed]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert!(is_retrying(&states_of(&runtime)[1].1));
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime).unwrap();
-
-        assert!(slot.stop().await.unwrap());
-
-        wait_until(
-            "the node's tasks, the interface watcher among them, to exit",
-            || metrics.num_alive_tasks() == baseline,
-        )
-        .await;
-        relay_handle.abort();
-    }
-
-    /// Every plan a loopback relay by a different spelling of the loopback host, every one
-    /// refused: the hint is appended and names the first plan's endpoint as written.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hint_names_the_first_endpoint_when_every_refused_plan_is_loopback() {
-        let first = closed_port().await;
-        let second = closed_port().await;
-        let tmp = TempDir::new("node-all-loopback-refused");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Private {
-                    host: "localhost".to_string(),
-                    port: first,
-                },
-                MeshInterface::Public {
-                    host: "::1".to_string(),
-                    port: second,
-                },
-            ],
-            ..MeshConfig::default()
-        };
-
-        let err = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .err()
-        .expect("two refused relays leave nothing to come up on")
-        .to_string();
-
-        assert!(
-            err.starts_with(&format!(
-                "Mesh relay localhost:{first} (type: private) is unreachable: "
-            )),
-            "{err}"
-        );
-        assert!(
-            err.ends_with(&format!(
-                " Nothing is listening on localhost:{first}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-            )),
-            "{err}"
-        );
-        assert_eq!(err.matches("Nothing is listening on").count(), 1, "{err}");
-        assert!(!err.contains(&format!("::1:{second}")), "{err}");
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the transport's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// A loopback relay and a non-loopback one both refused: the hint is for the case
-    /// where EVERY failed plan is loopback, so it stays off even though the first is.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn no_hint_when_a_refused_plan_is_not_loopback() {
-        let closed = closed_port().await;
-        let tmp = TempDir::new("node-mixed-refused");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            interfaces: vec![
-                MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: closed,
-                },
-                MeshInterface::Private {
-                    host: "relay.invalid".to_string(),
-                    port: 4242,
-                },
-            ],
-            ..MeshConfig::default()
-        };
-
-        let err = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .err()
-        .expect("no relay connected, so the node must not come up")
-        .to_string();
-
-        assert!(
-            err.starts_with(&format!(
-                "Mesh relay 127.0.0.1:{closed} (type: private) is unreachable: "
-            )),
-            "{err}"
-        );
-        assert!(!err.contains("Nothing is listening on"), "{err}");
-        assert!(
-            !err.contains("relay.invalid"),
-            "only the first failure is named: {err}"
-        );
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the transport's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// `mesh.started` names the kinds connected at install, not the configured list, and
-    /// a pending interface connecting later refires nothing: the hook consumer saw one
-    /// `private`, not `private,private`, and sees no second fire.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mesh_started_names_connected_kinds_only_and_a_late_connect_refires_nothing() {
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-started-connected-only");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(runtime.interface_kinds(), vec!["private"]);
-        let slot = Arc::new(MeshSlot::default());
-        let hooks = RecordingHookSink::attach(&slot.hooks());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-
-        let envs = one_fire(&hooks, HookEvent::MeshStarted);
-        assert_eq!(env_value(&envs, "COYOTE_MESH_INTERFACES"), Some("private"));
-
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{} connected", private_label(held))).await;
-
-        assert_eq!(runtime.interface_kinds(), vec!["private", "private"]);
-        let refired = hooks.snapshot();
-        assert!(
-            !refired
-                .iter()
-                .any(|(event, _)| *event == HookEvent::MeshStarted),
-            "a later connect must not refire mesh.started: {refired:?}"
-        );
-        // The idle line is the one announcement of the connect, and only one.
-        let line =
-            Notification::new(Source::Mesh, format!("{} connected", private_label(held))).render();
-        assert_eq!(
-            notifier
-                .0
-                .lock()
-                .iter()
-                .filter(|seen| **seen == line)
-                .count(),
-            1,
-            "{:?}",
-            notifier.0.lock()
-        );
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-    }
-
-    /// The only plan a relay on a loopback address other than `127.0.0.1`, refused: the
-    /// refusal still carries the local-daemon hint and names the endpoint as written,
-    /// because the whole 127/8 block is this machine.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hint_covers_a_relay_anywhere_in_the_loopback_block() {
-        let closed = closed_port().await;
-        let tmp = TempDir::new("node-loopback-block-hint");
-        let mut session = Session::default();
-
-        let err = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![MeshInterface::Private {
-                    host: "127.0.0.2".to_string(),
-                    port: closed,
-                }],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .err()
-        .expect("a refused relay on 127.0.0.2 must be refused")
-        .to_string();
-
-        assert!(err.contains(&format!("127.0.0.2:{closed}")), "{err}");
-        assert!(err.contains("private"), "{err}");
-        assert!(
-            err.ends_with(&format!(
-                " Nothing is listening on 127.0.0.2:{closed}. The default configuration expects a local Reticulum daemon (rnsd) there. Run scripts/mesh-relay.sh, or use type: lan to join the LAN without one; see Mesh-Deployment."
-            )),
-            "{err}"
-        );
-        assert!(
-            !err.contains("127.0.0.1"),
-            "the hint must name the endpoint as the operator wrote it: {err}"
-        );
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the transport's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// A node that comes up degraded says so once in the log, at warn, per unreachable
-    /// interface and by its label, where `--tail-logs` shows it, and says nothing of the
-    /// interfaces that connected. The refused relay sits on `127.0.0.3`, a host no other
-    /// test dials, and only the lines appended during this start are read: the warn buffer
-    /// is process-global and ephemeral ports recur across the suite.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_degraded_start_warns_once_per_unreachable_interface_in_the_log() {
-        install_log_collector();
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let closed = closed_port().await;
-        let refused_label = format!("private 127.0.0.3:{closed}");
-        let tmp = TempDir::new("node-degraded-warn");
-        let mut session = Session::default();
-        let before = warn_snapshot().len();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                interfaces: vec![
-                    MeshInterface::Private {
-                        host: "127.0.0.1".to_string(),
-                        port: relay.port(),
-                    },
-                    MeshInterface::Private {
-                        host: "127.0.0.3".to_string(),
-                        port: closed,
-                    },
-                ],
-                ..MeshConfig::default()
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let during: Vec<String> = warn_snapshot().into_iter().skip(before).collect();
-
-        let states = states_of(&runtime);
-        let InterfaceState::Unreachable { reason, .. } = &states[1].1 else {
-            panic!("{states:?}");
-        };
-        let about_refused: Vec<String> = during
-            .iter()
-            .filter(|line| line.contains(&refused_label))
-            .cloned()
-            .collect();
-        assert_eq!(
-            about_refused,
-            vec![format!(
-                "Mesh interface {refused_label} is unreachable and keeps reconnecting: {reason}"
-            )],
-            "{during:?}"
-        );
-        assert!(
-            !during
-                .iter()
-                .any(|line| line.contains(&private_label(relay.port()))),
-            "a connected interface is not warned about: {during:?}"
-        );
-        assert!(!about_refused[0].contains('\n'), "{about_refused:?}");
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(runtime).unwrap();
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-    }
-
-    /// The user is told of a late connect before the node announces over it, so the line
-    /// never waits on the announce. The announce takes the destination lock first; the test
-    /// holds that lock while the held port starts listening, which stalls the announce for
-    /// as long as the test likes: the line, the state flip and the single info log line
-    /// must all land regardless. Released, the announce completes and the node stops clean.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_connected_line_does_not_wait_on_the_announce() {
-        install_log_collector();
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let held_label = private_label(held);
-        let tmp = TempDir::new("node-line-before-announce");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert!(is_retrying(&states_of(&runtime)[1].1));
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let info_before = crate::testing::info_snapshot().len();
-        let warn_before = warn_snapshot().len();
-
-        let busy_destination = runtime.destination.lock().await;
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{held_label} connected")).await;
-
-        assert_eq!(
-            states_of(&runtime)[1],
-            (held_label.clone(), InterfaceState::Connected),
-            "the state flips before the user is told"
-        );
-        assert!(all_connected(&runtime));
-        let about_held: Vec<String> = crate::testing::info_snapshot()
-            .into_iter()
-            .skip(info_before)
-            .filter(|line| line.contains(&held_label))
-            .collect();
-        assert_eq!(
-            about_held,
-            vec![format!("Mesh interface {held_label} connected")],
-            "the connect is logged once, at info"
-        );
-        let expected_line =
-            Notification::new(Source::Mesh, format!("{held_label} connected")).render();
-        let lines_told = notifier
-            .0
-            .lock()
-            .iter()
-            .filter(|line| **line == expected_line)
-            .count();
-        assert_eq!(lines_told, 1, "{:?}", notifier.0.lock());
-        // Other nodes in the suite warn about announces of their own, so only this
-        // interface's announce failure would count.
-        assert!(
-            !warn_snapshot()
-                .into_iter()
-                .skip(warn_before)
-                .any(|line| line.contains("announce") && line.contains(&held_label)),
-            "a stalled announce is not a failed one"
-        );
-        drop(busy_destination);
-
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// The "Sent mesh announce" debug lines for `hash8` logged since `before`; the debug
-    /// buffer is shared by every node in the suite, so the count is scoped to one node.
+    /// The announces of `hash8` handed to the transport since `before`, read from the
+    /// debug lines: one sent and one coalesced into the announce already pending both
+    /// count, since which of the two the transport's same-second throttle makes of a
+    /// burst depends on the clock. The debug buffer is shared by every node in the suite,
+    /// so the count is scoped to one node.
     #[cfg(unix)]
     fn announces_since(before: usize, hash8: &str) -> usize {
-        let needle = format!("Sent mesh announce for destination {hash8}");
+        let sent = format!("Sent mesh announce for destination {hash8}");
+        let coalesced = coalesced_line(hash8);
         crate::testing::debug_snapshot()
             .into_iter()
             .skip(before)
-            .filter(|line| *line == needle)
+            .filter(|line| *line == sent || *line == coalesced)
             .count()
     }
 
-    /// The connect announce is a floor exception, not a floor reset: `last_announce` still
-    /// holds the start announce's instant afterwards, so a manual announce right after the
-    /// connect is still inside the original window and sends nothing.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_connect_announce_leaves_last_announce_unchanged() {
-        install_log_collector();
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let held_label = private_label(held);
-        let tmp = TempDir::new("node-connect-keeps-floor");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let (started_at, hash8) = {
-            let state = runtime.destination.lock().await;
-            (
-                state.last_announce,
-                short(&state.hash.to_hex_string()).to_string(),
-            )
-        };
-        assert!(started_at.is_some(), "the start announce sets the floor");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = crate::testing::debug_snapshot().len();
+    fn coalesced_line(hash8: &str) -> String {
+        format!("Mesh announce for destination {hash8} coalesced into the one already pending")
+    }
 
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{held_label} connected")).await;
-        wait_until("the connect announce to be sent", || {
-            announces_since(before, &hash8) == 1
-        })
-        .await;
-
-        assert_eq!(
-            runtime.destination.lock().await.last_announce,
-            started_at,
-            "the connect announce must not move the floor"
-        );
-        assert!(
-            !runtime.announce_now().await.unwrap(),
-            "a manual announce is still inside the start announce's floor"
-        );
-
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
+    /// Sleeps into the next whole wall-clock second, past the transport's same-second
+    /// throttle, so the next announce goes out at once rather than being deferred.
+    #[cfg(unix)]
+    async fn sleep_into_the_next_second() {
+        let into = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos();
+        sleep(Duration::from_nanos(u64::from(1_000_000_000 - into))).await;
     }
 
     /// A propagation fetch names the automatic sync's interval from the node's own config,
@@ -20087,7 +20074,7 @@ mod tests {
             .expect("the start announce is recorded");
         let floor = runtime.destination.lock().await.last_announce;
         assert!(floor.is_some());
-        sleep(Duration::from_millis(20)).await;
+        sleep_into_the_next_second().await;
 
         runtime.announce_on_connect().await.unwrap();
 
@@ -20105,7 +20092,7 @@ mod tests {
         // The heartbeat finds the floor aged out and announces through `announce_now`.
         runtime.destination.lock().await.last_announce =
             Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
-        sleep(Duration::from_millis(20)).await;
+        sleep_into_the_next_second().await;
         assert!(runtime.announce_now().await.unwrap());
         let after_heartbeat = runtime.last_announce_at().unwrap();
         assert!(
@@ -20113,6 +20100,39 @@ mod tests {
             "the heartbeat announce moves the mirror: {after_connect:?} then {after_heartbeat:?}"
         );
 
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
+    }
+
+    /// Within one second the transport sends the first announce, defers the second and
+    /// throttles the third. The third is not an error: it is coalesced into the deferred
+    /// one, says so in a debug line, and leaves `last_announce_at` at the deferred one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_throttled_announce_is_coalesced_and_leaves_last_announce_at_alone() {
+        install_log_collector();
+        let started = started_runtime("node-announce-coalesced").await;
+        let runtime = &started.runtime;
+        let hash8 = short(&runtime.current_destination_hash()).to_string();
+        sleep_into_the_next_second().await;
+        runtime.announce_on_connect().await.unwrap();
+        runtime.announce_on_connect().await.unwrap();
+        let deferred_at = runtime.last_announce_at().unwrap();
+        let before = crate::testing::debug_snapshot().len();
+        sleep(Duration::from_millis(20)).await;
+
+        runtime.announce_on_connect().await.unwrap();
+
+        assert_eq!(runtime.last_announce_at(), Some(deferred_at));
+        let coalesced = coalesced_line(&hash8);
+        assert_eq!(
+            crate::testing::debug_snapshot()
+                .into_iter()
+                .skip(before)
+                .filter(|line| *line == coalesced)
+                .count(),
+            1
+        );
         runtime.shutdown().await.unwrap();
         started.relay_handle.abort();
     }
@@ -20227,393 +20247,38 @@ mod tests {
         silent.relay_handle.abort();
     }
 
-    /// One connect announce per pending interface: the client's first `Connected` is its
-    /// one first connect, and a connection that holds sends no further event, so nothing
-    /// is announced later.
+    /// The floor holds an announce sent five seconds short of `REANNOUNCE_FLOOR_SECS` ago
+    /// back, sending nothing, and lets one sent a second past it through.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_second_connected_poll_never_reannounces() {
+    async fn announce_now_holds_inside_the_reannounce_floor_and_sends_once_past_it() {
         install_log_collector();
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let held_label = private_label(held);
-        let tmp = TempDir::new("node-connect-announces-once");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let hash8 = short(&runtime.destination_hash().await).to_string();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = crate::testing::debug_snapshot().len();
+        let started = started_runtime("node-reannounce-floor-edge").await;
+        let runtime = &started.runtime;
+        let hash8 = short(&runtime.current_destination_hash()).to_string();
 
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{held_label} connected")).await;
-        wait_until("the connect announce to be sent", || {
+        runtime.destination.lock().await.last_announce =
+            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS - 5));
+        let before = debug_snapshot().len();
+        assert!(!runtime.announce_now().await.unwrap(), "inside the floor");
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            announces_since(before, &hash8),
+            0,
+            "nothing sent inside the floor"
+        );
+
+        runtime.destination.lock().await.last_announce =
+            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
+        let before = debug_snapshot().len();
+        assert!(runtime.announce_now().await.unwrap(), "past the floor");
+        wait_until("the announce past the floor", || {
             announces_since(before, &hash8) == 1
         })
         .await;
 
-        sleep(WATCH_SETTLE * 3).await;
-        assert!(all_connected(&runtime));
-        assert_eq!(
-            announces_since(before, &hash8),
-            1,
-            "a connection that holds announces nothing more"
-        );
-        assert!(
-            runtime.mark_interface_connected(1).is_none(),
-            "a connect is recorded once"
-        );
-
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// The watcher's copy of a TCP client at `hash` whose status reads as never connected.
-    fn tcp_watch(hash: AddressHash, connected_at_start: bool) -> TcpWatch {
-        TcpWatch::of(&WatchedInterface::Tcp {
-            index: 0,
-            label: "relay".into(),
-            hash,
-            status: TcpClient::new("127.0.0.1:1").runtime_status_handle(),
-            connected_at_start,
-        })
-        .unwrap()
-    }
-
-    /// How long a test waits on a client the listener dropped to redial or close its side.
-    #[cfg(unix)]
-    const REDIAL_WAIT: Duration = Duration::from_secs(5);
-
-    #[cfg(unix)]
-    async fn accept(listener: &TcpListener) -> tokio::net::TcpStream {
-        tokio::time::timeout(REDIAL_WAIT, listener.accept())
-            .await
-            .expect("the client to redial")
-            .unwrap()
-            .0
-    }
-
-    /// Shuts down and reads to the client's EOF, so it reads a FIN, not a reset.
-    #[cfg(unix)]
-    async fn close_orderly(mut stream: tokio::net::TcpStream) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
-        stream.shutdown().await.unwrap();
-        let mut sink = [0u8; 1024];
-        tokio::time::timeout(REDIAL_WAIT, async {
-            while stream.read(&mut sink).await.unwrap_or(0) > 0 {}
-        })
-        .await
-        .expect("the client to close its side");
-    }
-
-    /// A client connected at start reads the `Connected` the stream held from the start
-    /// as nothing. A client pending at start tells one first connect on its first
-    /// `Connected` and nothing on a repeat. After a drop, a `Connected` whose stream count
-    /// did not rise was already credited and tells nothing. Dial events, and every event
-    /// of an interface that is not a TCP client (the shared-instance client publishes on
-    /// the same stream), tell nothing.
-    #[test]
-    fn tcp_events_tell_one_first_connect_and_nothing_for_a_stream_already_counted() {
-        let up = AddressHash::new_from_rand(OsRng);
-        let pending = AddressHash::new_from_rand(OsRng);
-        let other = AddressHash::new_from_rand(OsRng);
-        let mut watches = [tcp_watch(up, true), tcp_watch(pending, false)];
-        let connected = InterfaceEventKind::Connected;
-        let dropped = InterfaceEventKind::Disconnected {
-            reason: DisconnectReason::PeerClosed,
-        };
-
-        assert_eq!(
-            follow_tcp_event(&mut watches, up, InterfaceEventKind::Connecting),
-            None
-        );
-        assert_eq!(
-            follow_tcp_event(&mut watches, up, connected),
-            None,
-            "the connect at start the stream still held"
-        );
-        assert_eq!(follow_tcp_event(&mut watches, up, dropped), None);
-        assert_eq!(
-            follow_tcp_event(&mut watches, up, connected),
-            None,
-            "a count that did not rise"
-        );
-        assert!(watches[0].connected);
-
-        assert_eq!(
-            follow_tcp_event(
-                &mut watches,
-                pending,
-                InterfaceEventKind::DialFailed {
-                    reason: DialFailureKind::Refused,
-                },
-            ),
-            None
-        );
-        assert_eq!(
-            follow_tcp_event(&mut watches, pending, connected),
-            Some((pending, Transition::FirstConnect))
-        );
-        assert_eq!(follow_tcp_event(&mut watches, pending, connected), None);
-        assert_eq!(follow_tcp_event(&mut watches, pending, dropped), None);
-        assert_eq!(follow_tcp_event(&mut watches, pending, connected), None);
-        assert!(watches[1].connected);
-
-        assert_eq!(follow_tcp_event(&mut watches, other, connected), None);
-        assert_eq!(follow_tcp_event(&mut watches, other, dropped), None);
-    }
-
-    /// After the watcher fell behind, each client's status decides: a client whose stream
-    /// is up and is not marked connected gets a first connect if it never connected and a
-    /// reconnect if it had, one already marked connected gets nothing, and one marked
-    /// connected whose stream is down is unmarked, and a later `Connected` whose count
-    /// did not rise only marks it connected again.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lagged_watcher_reconciles_each_tcp_client_from_its_status() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let transport = Transport::new(TransportConfig::new(
-            SCOPE_APP_NAME,
-            &TransportIdentity::new_from_rand(OsRng),
-            false,
-        ));
-        let client = TcpClient::new(addr.to_string());
-        let up = client.runtime_status_handle();
-        let context = transport.iface_manager().lock().await.new_context(client);
-        let handle = tokio::spawn(TcpClient::spawn(context));
-        let (_stream, _) = listener.accept().await.unwrap();
-        wait_until("the client to connect", || {
-            up.to_json()["stream_state"].as_str() == Some("connected")
-        })
-        .await;
-        let watch = |status: &TcpRuntimeStatusHandle, connected_at_start| {
-            TcpWatch::of(&WatchedInterface::Tcp {
-                index: 0,
-                label: "relay".into(),
-                hash: AddressHash::new_from_rand(OsRng),
-                status: status.clone(),
-                connected_at_start,
-            })
-            .unwrap()
-        };
-        let down = TcpClient::new("127.0.0.1:1").runtime_status_handle();
-        let mut dropped_after_connecting = watch(&up, false);
-        dropped_after_connecting.has_connected = true;
-        let mut watches = [
-            watch(&up, false),
-            dropped_after_connecting,
-            watch(&up, true),
-            watch(&down, true),
-        ];
-        let hashes: Vec<_> = watches.iter().map(|watch| watch.hash).collect();
-
-        let transitions = reconcile_tcp_after_lag(&mut watches, 7);
-
-        assert_eq!(
-            transitions,
-            vec![
-                (hashes[0], Transition::FirstConnect),
-                (hashes[1], Transition::Reconnect),
-            ]
-        );
-        assert!(watches[..3].iter().all(|watch| watch.connected));
-        assert!(!watches[3].connected);
-        assert_eq!(
-            follow_tcp_event(&mut watches, hashes[3], InterfaceEventKind::Connected),
-            None
-        );
-        assert!(watches[3].connected);
-        handle.abort();
-    }
-
-    /// A relay that drops and redials while the watcher is not reading leaves the same
-    /// `connected` state behind, so only its stream count shows what happened. Before
-    /// any drop, a relay connected at start reads nothing after a lag. The listener then
-    /// drops the client past what the interface-event broadcast holds, the watcher reads
-    /// `Lagged`, and its catch-up tells exactly one reconnect for the relay it held
-    /// connected and one first connect for a client it never saw connect. The events the
-    /// receiver still holds after the lag, and a last `Connected` published after the
-    /// catch-up read the count, tell nothing more. A second catch-up with the count
-    /// unmoved tells nothing.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lagged_watcher_tells_one_reconnect_for_drops_and_redials_it_never_read() {
-        use tokio::sync::broadcast::error::TryRecvError;
-        use tokio::time::timeout;
-
-        /// Overflows the 1024-event broadcast: each drop publishes three events.
-        const DROPS: u64 = 400;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transport = Transport::new(TransportConfig::new(
-            SCOPE_APP_NAME,
-            &TransportIdentity::new_from_rand(OsRng),
-            false,
-        ));
-        let mut events = transport.interface_events();
-        let client = TcpClient::new(listener.local_addr().unwrap().to_string())
-            .with_reconnect_wait(Duration::from_millis(1));
-        let status = client.runtime_status_handle();
-        let context = transport.iface_manager().lock().await.new_context(client);
-        let hash = *context.channel.address();
-        let handle = tokio::spawn(TcpClient::spawn(context));
-        let mut stream = accept(&listener).await;
-        timeout(REDIAL_WAIT, async {
-            while !matches!(
-                next_interface_event(&mut events).await,
-                Ok(event) if event.iface() == hash && event.kind() == InterfaceEventKind::Connected
-            ) {}
-        })
-        .await
-        .expect("the first Connected");
-        let watched = |hash, connected_at_start| WatchedInterface::Tcp {
-            index: 0,
-            label: "relay".into(),
-            hash,
-            status: status.clone(),
-            connected_at_start,
-        };
-        let never = AddressHash::new_from_rand(OsRng);
-        let mut watches = [
-            TcpWatch::of(&watched(hash, true)).unwrap(),
-            TcpWatch::of(&watched(never, false)).unwrap(),
-        ];
-
-        assert_eq!(
-            reconcile_tcp_after_lag(&mut watches[..1], 1),
-            vec![],
-            "a relay connected at start that never dropped"
-        );
-
-        for _ in 0..DROPS {
-            close_orderly(stream).await;
-            stream = accept(&listener).await;
-        }
-        wait_until("every redial to be counted", || {
-            status.connected_streams() == 1 + DROPS
-                && status.to_json()["stream_state"].as_str() == Some("connected")
-        })
-        .await;
-        let missed = match next_interface_event(&mut events).await {
-            Err(missed) => missed,
-            Ok(event) => panic!("a watcher behind {DROPS} drops reads a lag, got {event:?}"),
-        };
-
-        let mut told = reconcile_tcp_after_lag(&mut watches, missed);
-        loop {
-            match events.try_recv() {
-                Ok(event) => {
-                    told.extend(follow_tcp_event(&mut watches, event.iface(), event.kind()))
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(error) => panic!("the held events read in order, got {error:?}"),
-            }
-        }
-        while let Ok(received) = timeout(WATCH_SETTLE, events.recv()).await {
-            let event = received.expect("no events past the first lag");
-            told.extend(follow_tcp_event(&mut watches, event.iface(), event.kind()));
-        }
-
-        assert_eq!(
-            told,
-            vec![
-                (hash, Transition::Reconnect),
-                (never, Transition::FirstConnect)
-            ]
-        );
-        assert!(watches[0].connected);
-        assert_eq!(reconcile_tcp_after_lag(&mut watches, missed), vec![]);
-        handle.abort();
-    }
-
-    /// A relay the watcher reads promptly tells one reconnect for each drop and redial:
-    /// every redial's `Connected` finds the stream count risen, and its drop tells nothing.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn each_prompt_redial_tells_one_reconnect() {
-        use tokio::time::timeout;
-
-        const DROPS: usize = 3;
-
-        /// Follows every event up to and including the client's next `Connected`.
-        async fn follow_to_connected(
-            events: &mut broadcast::Receiver<InterfaceEvent>,
-            watches: &mut [TcpWatch],
-            hash: AddressHash,
-        ) -> Vec<(AddressHash, Transition)> {
-            let mut told = Vec::new();
-            timeout(REDIAL_WAIT, async {
-                loop {
-                    let event = next_interface_event(events)
-                        .await
-                        .expect("a watcher that reads promptly does not lag");
-                    told.extend(follow_tcp_event(watches, event.iface(), event.kind()));
-                    if event.iface() == hash && event.kind() == InterfaceEventKind::Connected {
-                        return;
-                    }
-                }
-            })
-            .await
-            .expect("the client's Connected");
-            told
-        }
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let transport = Transport::new(TransportConfig::new(
-            SCOPE_APP_NAME,
-            &TransportIdentity::new_from_rand(OsRng),
-            false,
-        ));
-        let mut events = transport.interface_events();
-        let client = TcpClient::new(listener.local_addr().unwrap().to_string())
-            .with_reconnect_wait(Duration::from_millis(1));
-        let status = client.runtime_status_handle();
-        let context = transport.iface_manager().lock().await.new_context(client);
-        let hash = *context.channel.address();
-        let handle = tokio::spawn(TcpClient::spawn(context));
-        let mut stream = accept(&listener).await;
-        let mut watches = [TcpWatch::of(&WatchedInterface::Tcp {
-            index: 0,
-            label: "relay".into(),
-            hash,
-            status,
-            connected_at_start: false,
-        })
-        .unwrap()];
-
-        assert_eq!(
-            follow_to_connected(&mut events, &mut watches, hash).await,
-            vec![(hash, Transition::FirstConnect)]
-        );
-        for redial in 1..=DROPS {
-            close_orderly(stream).await;
-            stream = accept(&listener).await;
-            assert_eq!(
-                follow_to_connected(&mut events, &mut watches, hash).await,
-                vec![(hash, Transition::Reconnect)],
-                "redial {redial}"
-            );
-        }
-        handle.abort();
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
     }
 
     /// A node on a `TransportRelay`, installed in its own slot with a recording notifier.
@@ -20633,7 +20298,7 @@ mod tests {
         }
 
         async fn start_with(tag: &str, port: u16, options: NodeOptions) -> Self {
-            Self::start_watched(tag, private_config(port), options, true).await
+            Self::start_watched(tag, rnsd_config(port), options, true).await
         }
 
         /// A node on `config`, installed in a slot (which runs its interface watcher) when
@@ -20644,16 +20309,18 @@ mod tests {
             options: NodeOptions,
             watched: bool,
         ) -> Self {
-            let tmp = TempDir::new(tag);
-            let mut session = Session::default();
-            let runtime =
-                MeshRuntime::start(&config, true, &mut session, mesh_paths(&tmp), options)
-                    .await
-                    .unwrap();
+            let TestNodeAttempt {
+                tmp,
+                session: _session,
+                result,
+            } = TestNode::new(tag)
+                .config(config)
+                .options(options)
+                .try_start()
+                .await;
+            let runtime = result.unwrap();
             let hash = runtime.destination_hash().await;
-            let slot = Arc::new(MeshSlot::default());
-            let notifier = Arc::new(RecordingSink::default());
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+            let (slot, notifier) = notified_slot();
             if watched {
                 slot.install(runtime.clone()).unwrap();
             }
@@ -20664,16 +20331,6 @@ mod tests {
                 hash,
                 _tmp: tmp,
             }
-        }
-
-        fn hash8(&self) -> &str {
-            short(&self.hash)
-        }
-
-        /// Moves the start announce out of the floor, so the next `announce_now` sends.
-        async fn expire_announce_floor(&self) {
-            self.runtime.destination.lock().await.last_announce =
-                Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
         }
 
         /// The moment the floor counts from: the last announce that set it.
@@ -20687,458 +20344,58 @@ mod tests {
         }
     }
 
-    /// A path learned over a relay that then goes away rests on an interface that is
-    /// down: the next request drops it, asks the network once, and lands over the other
-    /// relay, which answers the path request from the session behind it, with nothing
-    /// typed in between. B never greets the second relay, so its route there is learned
-    /// only by that path request.
+    /// How long the shared-instance client waits, past its reconnect wait, before it
+    /// re-announces every destination over a restored connection. Private to
+    /// `src/transport/links_parts/transport_sections/shared_instance_reconnect.rs` in
+    /// coyote-rns-transport 0.19.1.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_request_over_a_relay_that_went_away_lands_over_the_other_relay() {
-        use crate::mesh::card::StatusError;
-        use crate::mesh::routes::{SuspectWhy, Suspicion};
-        use crate::mesh::test_support::wait_for_peer;
+    const REAPPEARED_ANNOUNCE_GRACE: Duration = Duration::from_secs(2);
 
-        install_log_collector();
-        let first = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
-        let second_port = closed_port().await;
-        let both = || MeshConfig {
-            interfaces: vec![
-                MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: first.port,
-                },
-                MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: second_port,
-                },
-            ],
-            ..MeshConfig::default()
-        };
-        let a = RelayNode::start_watched("node-roam-a", both(), short_connect(), true).await;
-        let b = RelayNode::start_watched("node-roam-b", both(), short_connect(), false).await;
-        // B is unwatched, so its interface events are this test's to read: its client to
-        // the second relay has landed once it has connected twice.
-        let mut b_events = b
-            .runtime
-            .interface_events
-            .lock()
-            .take()
-            .expect("an unwatched node keeps its interface events");
-        wait_for_peer(&a.runtime, &b.hash).await;
-        let second = TransportRelay::start_on_with_retries(second_port, 0).await;
-        let connected = format!("{} connected", private_label(second_port));
-        wait_for_mesh_line(&a.notifier, &connected).await;
-        let mut connected = 0;
-        timeout(Duration::from_secs(30), async {
-            while connected < 2 {
-                if let Ok(event) = b_events.recv().await
-                    && matches!(event.kind(), InterfaceEventKind::Connected)
-                {
-                    connected += 1;
-                }
-            }
-        })
-        .await
-        .expect("B's client to the second relay connected");
-
-        let transport = a.runtime.transport_handle().await.unwrap();
-        let b_hash = AddressHash::new_from_hex_string(&b.hash).unwrap();
-        let learned_over = transport
-            .path_interface(&b_hash)
-            .await
-            .expect("A holds a path to B")
-            .iface;
-
-        first.stop().await;
-        let down = Suspicion::Suspect(SuspectWhy::InterfaceDown);
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while a
-            .runtime
-            .routes(&transport)
-            .facts(&b_hash)
-            .await
-            .suspicion()
-            != down
-        {
-            assert!(
-                Instant::now() < deadline,
-                "A never saw the first relay's interface go down"
-            );
-            sleep(Duration::from_millis(100)).await;
-        }
-
-        let desc = a.runtime.resolve_destination(&b.hash).await.unwrap();
-        // B does not trust A, so it refuses or stays silent; either way the link came up,
-        // which is what this asks.
-        let answered = a.runtime.request_status(Route::unasked(desc)).await;
-        assert!(
-            !matches!(
-                answered,
-                Err(StatusError::Transport(
-                    RequestError::LinkActivationTimeout { .. }
-                        | RequestError::LinkNotOpened(_)
-                        | RequestError::LinkFailed(_)
-                ))
-            ),
-            "the request after the relay went away failed: {answered:?}; {:#?}",
-            debug_snapshot()
-                .into_iter()
-                .filter(|line| line.contains(&b.hash[..8]) && line.contains("Mesh"))
-                .collect::<Vec<_>>()
-        );
-        let path = transport.path_interface(&b_hash).await.unwrap();
-        assert_ne!(
-            path.iface, learned_over,
-            "the route now runs over the second relay"
-        );
-
-        assert!(a.slot.stop().await.unwrap());
-        b.runtime.shutdown().await.unwrap();
-        second.stop().await;
-    }
-
-    /// The one relay flaps: it goes away and comes back on the same port, forgetting every
-    /// path it held. A's client reconnects and the path it held to B rests on an
-    /// interface that came back since, so it is marked suspect. The next request from A
-    /// asks the network first and its link comes up, with nothing typed.
+    /// How soon after a restarted rnsd listens again two nodes attached to it must reach
+    /// each other: two reconnect waits of each node's shared-instance client (the redial
+    /// refused while rnsd was down, then the one that connects), the client's re-announce
+    /// after it reconnects (one more reconnect wait plus its grace), and one link timeout
+    /// for the background card fetch that trusting the peer starts. rnsd hands each
+    /// re-announce on to its other clients at once, so it adds no wait of its own.
+    /// 2 + 2 + 2 + 2 + 10 = 18 s. Once the card fetch has settled, the resolves and
+    /// status requests run over a fresh link and take well under a second each, so they
+    /// sit inside the budget's slack.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn after_the_relay_flaps_the_next_request_lands_with_nothing_typed() {
-        use crate::mesh::card::StatusError;
-        use crate::mesh::test_support::wait_for_peer;
-
-        install_log_collector();
-        let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
-        let port = relay.port;
-        let a =
-            RelayNode::start_watched("node-flap-a", private_config(port), short_connect(), true)
-                .await;
-        let b =
-            RelayNode::start_watched("node-flap-b", private_config(port), short_connect(), true)
-                .await;
-        wait_for_peer(&a.runtime, &b.hash).await;
-        let transport = a.runtime.transport_handle().await.unwrap();
-        let b_hash = AddressHash::new_from_hex_string(&b.hash).unwrap();
-        assert!(transport.path_interface(&b_hash).await.is_some());
-        a.expire_announce_floor().await;
-        b.expire_announce_floor().await;
-
-        relay.stop().await;
-        let relay = TransportRelay::start_on_with_retries(port, 0).await;
-        wait_for_mesh_line(
-            &a.notifier,
-            &format!("{} reconnected; announced", private_label(port)),
-        )
-        .await;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !a.runtime.route_book().is_marked(&b.hash) {
-            assert!(
-                Instant::now() < deadline,
-                "the path over the returned relay was never marked suspect"
-            );
-            sleep(Duration::from_millis(100)).await;
-        }
-        wait_for_mesh_line(
-            &b.notifier,
-            &format!("{} reconnected; announced", private_label(port)),
-        )
-        .await;
-        assert!(
-            a.runtime.route_book().is_marked(&b.hash),
-            "still marked before the request"
-        );
-
-        let desc = a.runtime.resolve_destination(&b.hash).await.unwrap();
-        let answered = a.runtime.request_status(Route::unasked(desc)).await;
-        assert!(
-            !matches!(
-                answered,
-                Err(StatusError::Transport(
-                    RequestError::LinkActivationTimeout { .. }
-                        | RequestError::LinkNotOpened(_)
-                        | RequestError::LinkFailed(_)
-                ))
-            ),
-            "the request after the relay flapped failed: {answered:?}"
-        );
-        assert!(
-            !a.runtime.route_book().is_marked(&b.hash),
-            "the mark was taken"
-        );
-
-        assert!(a.slot.stop().await.unwrap());
-        b.runtime.shutdown().await.unwrap();
-        relay.stop().await;
-    }
-
-    /// Two nodes on a fresh relay, both heard by it, connected long enough that the
-    /// transport counts the relay's stop as a drop and not as a failed connect.
-    #[cfg(unix)]
-    async fn two_nodes_on_a_relay(tag: &str) -> (TransportRelay, RelayNode, RelayNode) {
-        let relay = TransportRelay::start().await;
-        let mut announces = relay.announces().await;
-        let a = RelayNode::start(&format!("{tag}-a"), relay.port).await;
-        let b = RelayNode::start(&format!("{tag}-b"), relay.port).await;
-        TransportRelay::heard_from(&mut announces, &a.hash).await;
-        TransportRelay::heard_from(&mut announces, &b.hash).await;
-        sleep(Duration::from_secs(2)).await;
-        (relay, a, b)
-    }
-
-    /// The relay goes away and comes back on the same port: each node's client reconnects
-    /// on its own, each node announces again (the relay forgot every path it held), the
-    /// relay hears both, and nothing more is announced after that.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn both_nodes_reannounce_when_the_relay_restarts_on_the_same_port() {
-        install_log_collector();
-        let (relay, a, b) = two_nodes_on_a_relay("node-relay-restart").await;
-        let port = relay.port;
-        let label = private_label(port);
-        a.expire_announce_floor().await;
-        b.expire_announce_floor().await;
-        let before = debug_snapshot().len();
-
-        relay.stop().await;
-        let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
-        TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
-        let line = format!("{label} reconnected; announced");
-        wait_for_mesh_line(&a.notifier, &line).await;
-        wait_for_mesh_line(&b.notifier, &line).await;
-
-        sleep(WATCH_SETTLE * 3).await;
-        assert_eq!(
-            announces_since(before, a.hash8()),
-            1,
-            "one re-announce from a"
-        );
-        assert_eq!(
-            announces_since(before, b.hash8()),
-            1,
-            "one re-announce from b"
-        );
-        assert!(all_connected(&a.runtime));
-        assert!(all_connected(&b.runtime));
-
-        assert!(a.slot.stop().await.unwrap());
-        assert!(b.slot.stop().await.unwrap());
-        relay.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the nodes' tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// A reconnect inside the floor is greeted all the same: the start announce was
-    /// seconds ago, but the restarted relay holds no path to either node and answers path
-    /// requests only from its own table. The greeting leaves the floor's reference where
-    /// the start announce put it.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_reconnect_inside_the_floor_is_greeted_and_leaves_the_floor_alone() {
-        install_log_collector();
-        let (relay, a, b) = two_nodes_on_a_relay("node-relay-restart-floor").await;
-        let port = relay.port;
-        let label = private_label(port);
-        let floor_a = a.floor_reference().await;
-        let floor_b = b.floor_reference().await;
-        assert!(
-            floor_a.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS)
-                && floor_b.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS),
-            "the relay restarts inside the floor the start announces set"
-        );
-        let before = debug_snapshot().len();
-
-        relay.stop().await;
-        let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
-        TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
-        let line = format!("{label} reconnected; announced");
-        wait_for_mesh_line(&a.notifier, &line).await;
-        wait_for_mesh_line(&b.notifier, &line).await;
-
-        sleep(WATCH_SETTLE * 3).await;
-        assert_eq!(announces_since(before, a.hash8()), 1, "one greeting from a");
-        assert_eq!(announces_since(before, b.hash8()), 1, "one greeting from b");
-        assert_eq!(
-            a.floor_reference().await,
-            floor_a,
-            "a's greeting leaves the floor's reference at its start announce"
-        );
-        assert_eq!(
-            b.floor_reference().await,
-            floor_b,
-            "b's greeting leaves the floor's reference at its start announce"
-        );
-
-        assert!(a.slot.stop().await.unwrap());
-        assert!(b.slot.stop().await.unwrap());
-        relay.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the nodes' tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// Every `[mesh]` line the sink was handed, flattened.
-    #[cfg(unix)]
-    fn mesh_lines(sink: &RecordingSink) -> Vec<String> {
-        sink.0
-            .lock()
-            .iter()
-            .flat_map(|rendered| rendered.lines().to_vec())
-            .collect()
-    }
-
-    /// How many `[mesh]` lines the sink was handed that end with `text`.
-    #[cfg(unix)]
-    fn lines_ending_with(sink: &RecordingSink, text: &str) -> usize {
-        mesh_lines(sink)
-            .iter()
-            .filter(|line| line.ends_with(text))
-            .count()
-    }
-
-    /// A relay that goes away five times in a row, every return inside the floor. Each of
-    /// the first four returns is greeted and none moves the floor's reference; the fifth
-    /// within the hour is past `RECONNECT_GREETINGS_PER_HOUR`, sends nothing and says the
-    /// heartbeat carries the announce. Between a drop and the return nothing is said and
-    /// the interface still reads connected: the watcher reports returns, not outages.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_relay_that_flaps_is_greeted_four_times_an_hour_and_the_fifth_return_waits() {
-        install_log_collector();
-        let (mut relay, a, b) = two_nodes_on_a_relay("node-relay-flap").await;
-        let port = relay.port;
-        let label = private_label(port);
-        let floor_a = a.floor_reference().await;
-        let floor_b = b.floor_reference().await;
-        let announced = format!("{label} reconnected; announced");
-        let before = debug_snapshot().len();
-
-        relay.stop().await;
-        sleep(WATCH_SETTLE * 3).await;
-        for node in [&a, &b] {
-            assert!(
-                all_connected(&node.runtime),
-                "a drop alone flips no interface state"
-            );
-            assert!(
-                !mesh_lines(&node.notifier)
-                    .iter()
-                    .any(|line| line.contains("reconnected")),
-                "nothing is said until the client is back: {:?}",
-                mesh_lines(&node.notifier)
-            );
-        }
-
-        for greeting in 1..=RECONNECT_GREETINGS_PER_HOUR {
-            let (restarted, mut announces) = TransportRelay::start_on_subscribed(port).await;
-            relay = restarted;
-            TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
-            for node in [&a, &b] {
-                wait_until("the greeted reconnect line", || {
-                    lines_ending_with(&node.notifier, &announced) == greeting
-                })
-                .await;
-            }
-            // Stay connected past the client's stability window, so the next stop counts
-            // as a drop of a working connection rather than as a failed connect attempt.
-            sleep(Duration::from_millis(2500)).await;
-            relay.stop().await;
-        }
-
-        relay = TransportRelay::start_on(port).await;
-        let past_cap = format!(
-            "{label} reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
-        );
-        wait_for_mesh_line(&a.notifier, &past_cap).await;
-        wait_for_mesh_line(&b.notifier, &past_cap).await;
-
-        sleep(WATCH_SETTLE * 3).await;
-        for (node, floor, name) in [(&a, floor_a, "a"), (&b, floor_b, "b")] {
-            assert_eq!(
-                announces_since(before, node.hash8()),
-                RECONNECT_GREETINGS_PER_HOUR,
-                "five returns, four greetings from {name}"
-            );
-            assert_eq!(
-                lines_ending_with(&node.notifier, &announced),
-                RECONNECT_GREETINGS_PER_HOUR,
-                "four greeted reconnect lines from {name}: {:?}",
-                mesh_lines(&node.notifier)
-            );
-            assert_eq!(
-                node.floor_reference().await,
-                floor,
-                "no greeting moves {name}'s floor reference"
-            );
-        }
-
-        assert!(a.slot.stop().await.unwrap());
-        assert!(b.slot.stop().await.unwrap());
-        relay.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the nodes' tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// How long the transport relay waits before it retries an announce it rebroadcasts.
-    /// Private to `src/transport/announce_table.rs` in coyote-rns-transport 0.18.5.
-    #[cfg(unix)]
-    const PATHFINDER_RETRY_GRACE: Duration = Duration::from_secs(5);
-    /// The most random delay the transport relay adds to that wait, from the same file.
-    #[cfg(unix)]
-    const PATHFINDER_RETRY_WINDOW: Duration = Duration::from_millis(500);
-
-    /// How soon after a restarted relay listens again two nodes on it must reach each
-    /// other: two reconnect waits of the private relay's client (the redial refused while
-    /// the relay was down, then the one that connects), the relay's retry of the announces
-    /// it rebroadcasts, and one link timeout for the background card fetch that trusting
-    /// the peer starts. 5 + 5 + 5 + 0.5 + 10 = 25.5 s. Once the card fetch has settled,
-    /// the resolves and status requests run over a fresh link and take well under a second
-    /// each, so they sit inside the budget's slack.
-    #[cfg(unix)]
-    const RELAY_RESTART_REACH: Duration = TcpClient::DEFAULT_RECONNECT_WAIT
-        .saturating_mul(2)
-        .saturating_add(PATHFINDER_RETRY_GRACE)
-        .saturating_add(PATHFINDER_RETRY_WINDOW)
+    const RNSD_RESTART_REACH: Duration = LOCAL_RECONNECT_WAIT
+        .saturating_mul(3)
+        .saturating_add(REAPPEARED_ANNOUNCE_GRACE)
         .saturating_add(DEFAULT_LINK_TIMEOUT);
 
     // Waits that start inside the timed block keep their own asserts only when those
-    // cannot fire before `RELAY_RESTART_REACH` ends the block with its report.
+    // cannot fire before `RNSD_RESTART_REACH` ends the block with its report.
     #[cfg(unix)]
     const _: () = assert!(
-        crate::mesh::test_support::PEER_FILING_TIMEOUT.as_millis()
-            > RELAY_RESTART_REACH.as_millis()
+        crate::mesh::test_support::PEER_FILING_TIMEOUT.as_millis() > RNSD_RESTART_REACH.as_millis()
     );
 
-    /// Two nodes that trust each other on one relay, which restarts seconds after they
-    /// joined, inside the floor of their start announces. The restarted relay holds no
-    /// path to either and answers path requests only from its own table, so each node
-    /// greets it at once: the relay hears both destinations, each node hears the other's
-    /// greeting, and a status request each way goes through directly within seconds, with
-    /// neither peer ever marked as having no route. The relay may answer a node's path
-    /// request with the peer's greeting before it rebroadcasts it, and the node's
-    /// transport then drops the plain copy, so the greeting reaches a node either as a
-    /// sighting or as a route: the test asserts reachability within seconds, not presence.
+    /// Two nodes that trust each other on one rnsd, which restarts seconds after they
+    /// joined, inside the floor of their start announces. Each node's shared-instance
+    /// client redials the restarted rnsd and re-announces over the new connection, which
+    /// the node's floor does not gate: rnsd hears both destinations, each node hears the
+    /// other's greeting, and a status request each way goes through within seconds. A
+    /// greeting counts whether it lands as a sighting or as presence from a path
+    /// response: the test asserts reachability within seconds, not a sighting.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_relay_restart_inside_the_floor_leaves_both_nodes_reachable_within_seconds() {
+    async fn an_rnsd_restart_inside_the_floor_leaves_both_nodes_reachable_within_seconds() {
         use crate::mesh::test_support::wait_for_peer;
-        use crate::mesh::trust::TrustOptions;
 
         install_log_collector();
-        let relay = TransportRelay::start().await;
-        let port = relay.port;
-        let label = private_label(port);
-        let mut announces = relay.announces().await;
-        let a = RelayNode::start_with("node-relay-restart-reach-a", port, short_connect()).await;
-        let b = RelayNode::start_with("node-relay-restart-reach-b", port, short_connect()).await;
+        let rnsd = TransportRelay::start().await;
+        rnsd.serve_as_shared_instance().await;
+        let port = rnsd.port;
+        let back_line = format!(
+            "[mesh:relay] Back on the local rnsd ({});",
+            local_endpoint(port)
+        );
+        let mut announces = rnsd.announces().await;
+        let a = RelayNode::start_with("node-rnsd-restart-reach-a", port, short_connect()).await;
+        let b = RelayNode::start_with("node-rnsd-restart-reach-b", port, short_connect()).await;
         TransportRelay::heard_from_each(&mut announces, &[&a.hash, &b.hash]).await;
         wait_for_peer(&a.runtime, &b.hash).await;
         wait_for_peer(&b.runtime, &a.hash).await;
@@ -21162,16 +20419,28 @@ mod tests {
         assert!(
             floor_a.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS)
                 && floor_b.elapsed() < Duration::from_secs(REANNOUNCE_FLOOR_SECS),
-            "the relay restarts inside the floor the start announces set"
+            "rnsd restarts inside the floor the start announces set"
         );
 
-        relay.stop().await;
+        rnsd.stop().await;
         let restarted_at = SystemTime::now();
-        let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
+        let (rnsd, mut announces) = TransportRelay::start_on_subscribed(port).await;
+        rnsd.serve_as_shared_instance().await;
         let listening_at = Instant::now();
         let mut stages: Vec<(&'static str, Duration)> = Vec::new();
-        let reached = timeout(RELAY_RESTART_REACH, async {
+        let reached = timeout(RNSD_RESTART_REACH, async {
             let mut finished = |stage| stages.push((stage, listening_at.elapsed()));
+            let back = |node: &RelayNode| {
+                node.notifier
+                    .received()
+                    .iter()
+                    .flat_map(|rendered| rendered.lines())
+                    .any(|line| line.starts_with(&back_line))
+            };
+            poll_until(|| back(&a)).await;
+            finished("a back on rnsd");
+            poll_until(|| back(&b)).await;
+            finished("b back on rnsd");
             let mut unheard = [&a.hash, &b.hash]
                 .map(|hash| AddressHash::new_from_hex_string(hash).unwrap())
                 .to_vec();
@@ -21185,13 +20454,7 @@ mod tests {
                     Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
                 }
             }
-            finished("relay heard both");
-            let line =
-                Notification::new(Source::Mesh, format!("{label} reconnected; announced")).render();
-            poll_until(|| a.notifier.0.lock().contains(&line)).await;
-            finished("a reconnected; announced");
-            poll_until(|| b.notifier.0.lock().contains(&line)).await;
-            finished("b reconnected; announced");
+            finished("rnsd heard both");
             for (hearer, heard, stages_by_evidence) in [
                 (
                     &a,
@@ -21199,7 +20462,6 @@ mod tests {
                     [
                         "a heard b's greeting (sighting)",
                         "a heard b's greeting (presence)",
-                        "a heard b's greeting (route from a path response)",
                     ],
                 ),
                 (
@@ -21208,7 +20470,6 @@ mod tests {
                     [
                         "b heard a's greeting (sighting)",
                         "b heard a's greeting (presence)",
-                        "b heard a's greeting (route from a path response)",
                     ],
                 ),
             ] {
@@ -21218,7 +20479,6 @@ mod tests {
                     evidence = [
                         peers.get(&heard.hash).map(|peer| peer.last_seen),
                         peers.presence_at(&heard.hash),
-                        peers.route_alive_at(&heard.hash),
                     ]
                     .iter()
                     .position(|at| at.is_some_and(|at| at >= restarted_at));
@@ -21267,7 +20527,7 @@ mod tests {
         let cause = match reached {
             Ok(Ok(())) => None,
             Ok(Err(err)) => Some(err),
-            Err(_) => Some(format!("timed out after {RELAY_RESTART_REACH:?}")),
+            Err(_) => Some(format!("timed out after {RNSD_RESTART_REACH:?}")),
         };
         if let Some(cause) = cause {
             let last = stages.last().map_or("none", |(stage, _)| *stage);
@@ -21278,7 +20538,6 @@ mod tests {
                 let peers = hearer.runtime.peers();
                 let last_seen = peers.get(&heard.hash).map(|peer| peer.last_seen);
                 let presence = peers.presence_at(&heard.hash);
-                let route_alive = peers.route_alive_at(&heard.hash);
                 let hash = AddressHash::new_from_hex_string(&heard.hash).unwrap();
                 let has_path = match hearer.runtime.transport_handle().await {
                     Some(transport) => Some(transport.has_path(&hash).await),
@@ -21286,13 +20545,12 @@ mod tests {
                 };
                 pairs.push(format!(
                     "{pair}: last_seen {last_seen:?} vs restarted_at {restarted_at:?}, \
-                     presence {presence:?}, route_alive {route_alive:?}, \
-                     has_path {has_path:?}, link_failed {}",
-                    hearer.runtime.link_failed(&heard.hash)
+                     presence {presence:?}, has_path {has_path:?}, path marked suspect {}",
+                    hearer.runtime.route_book().is_marked(&heard.hash)
                 ));
             }
             panic!(
-                "the nodes did not reach each other after the restarted relay listened\n\
+                "the nodes did not reach each other after the restarted rnsd listened\n\
                  cause: {cause}\nlast stage reached: {last}\nstages: {stages:?}\n\
                  a's interfaces: {:?}\nb's interfaces: {:?}\n\
                  card fetch running a->b: {}, b->a: {}\n{}\nlast debug lines:\n{tail}",
@@ -21303,178 +20561,326 @@ mod tests {
                 pairs.join("\n"),
             );
         }
-        assert!(
-            !a.runtime.link_failed(&b.hash) && !b.runtime.link_failed(&a.hash),
-            "neither peer is marked as having no route"
-        );
         assert_eq!(a.floor_reference().await, floor_a);
         assert_eq!(b.floor_reference().await, floor_b);
 
         assert!(a.slot.stop().await.unwrap());
         assert!(b.slot.stop().await.unwrap());
-        relay.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the nodes' tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
+        rnsd.stop().await;
     }
 
-    /// A relay that was down when the node started: its failed attempts before the first
-    /// connect announce nothing, the first connect announces exactly once, and from then
-    /// on the client is watched like one that was up at start, so the relay's restart
-    /// announces again and the relay hears the node both times.
+    /// The host changes network and no interface reconnects: every path A holds may rest
+    /// on the old network, so the path it held to B is marked suspect too.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_relay_down_at_start_is_watched_for_restarts_after_its_first_connect() {
-        install_log_collector();
-        let late_port = closed_port().await;
-        let relay_a = TransportRelay::start().await;
-        let tmp = TempDir::new("node-late-then-restart");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay_a.port, late_port]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        assert!(is_retrying(&states_of(&runtime)[1].1));
-        let hash = runtime.destination_hash().await;
-        let hash8 = short(&hash).to_string();
-        let late_label = private_label(late_port);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = debug_snapshot().len();
-        // Let the client fail a few attempts first: attempts that fail before the first
-        // connect send no event.
-        sleep(WATCH_SETTLE * 2).await;
-        assert_eq!(announces_since(before, &hash8), 0);
+    async fn a_network_change_alone_marks_every_held_path_suspect() {
+        use crate::mesh::test_support::wait_for_peer;
 
-        let (relay_b, mut heard) = TransportRelay::start_on_subscribed(late_port).await;
-        wait_for_mesh_line(&notifier, &format!("{late_label} connected")).await;
-        TransportRelay::heard_from(&mut heard, &hash).await;
-        sleep(WATCH_SETTLE * 3).await;
-        assert_eq!(
-            announces_since(before, &hash8),
-            1,
-            "the first connect announces once, whatever the attempts before it"
-        );
-        assert!(all_connected(&runtime));
-        runtime.destination.lock().await.last_announce =
-            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
-        sleep(Duration::from_millis(2500)).await;
-
-        relay_b.stop().await;
-        let (relay_b, mut heard) = TransportRelay::start_on_subscribed(late_port).await;
-        wait_for_mesh_line(&notifier, &format!("{late_label} reconnected; announced")).await;
-        TransportRelay::heard_from(&mut heard, &hash).await;
-        sleep(WATCH_SETTLE * 3).await;
-        assert_eq!(
-            announces_since(before, &hash8),
-            2,
-            "the restart announces once more"
-        );
-        assert!(
-            !mesh_lines(&notifier)
-                .iter()
-                .any(|line| line.contains(&format!("{} reconnected", private_label(relay_a.port)))),
-            "the relay that never went away is not reported: {:?}",
-            mesh_lines(&notifier)
-        );
-        assert!(all_connected(&runtime));
-
-        assert!(slot.stop().await.unwrap());
-        relay_a.stop().await;
-        relay_b.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// A node configured not to announce: when its relay returns nothing goes out and no
-    /// line claims an announce went out or that the heartbeat will carry one, since
-    /// neither is true for it; its floor stays unset.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_node_that_does_not_announce_claims_no_announce_when_its_relay_returns() {
         install_log_collector();
         let relay = TransportRelay::start().await;
-        let port = relay.port;
-        let tmp = TempDir::new("node-relay-restart-silent");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                announce: false,
-                ..private_config(port)
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
-        let hash8 = short(&runtime.destination_hash().await).to_string();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = debug_snapshot().len();
-        sleep(Duration::from_millis(2500)).await;
+        let a = RelayNode::start("node-moved-a", relay.port).await;
+        let b = RelayNode::start("node-moved-b", relay.port).await;
+        wait_for_peer(&a.runtime, &b.hash).await;
+        let transport = a.runtime.transport_handle().await.unwrap();
+        let b_hash = AddressHash::new_from_hex_string(&b.hash).unwrap();
+        assert!(transport.path_interface(&b_hash).await.is_some());
+        assert!(!a.runtime.route_book().is_marked(&b.hash));
 
-        relay.stop().await;
-        let relay = TransportRelay::start_on(port).await;
-        // Wait for the client itself to report the drop and the return, then give the
-        // watcher a while on the restored connection.
-        let WatchedInterface::Tcp { status, .. } = &runtime.watched_interfaces()[0] else {
-            panic!("the relay is a TCP client");
+        let change = UpstreamChange {
+            reconnected: Vec::new(),
+            network_changed: vec!["en0".to_string()],
         };
-        let status = status.clone();
-        wait_until("the client to be back after the drop", || {
-            let json = status.to_json();
-            json["closed_events"].as_u64().unwrap_or_default()
-                + json["error_events"].as_u64().unwrap_or_default()
-                >= 1
-                && json["stream_state"].as_str() == Some("connected")
-        })
-        .await;
-        sleep(WATCH_SETTLE * 3).await;
+        a.runtime.after_upstream_change(&change);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !a.runtime.route_book().is_marked(&b.hash) {
+            assert!(
+                Instant::now() < deadline,
+                "a network change with no reconnect never marked the path to B suspect"
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
 
-        assert_eq!(announces_since(before, &hash8), 0);
-        assert!(runtime.destination.lock().await.last_announce.is_none());
-        let lines = mesh_lines(&notifier);
-        assert!(
-            !lines
-                .iter()
-                .any(|line| line.contains("announced") || line.contains("will announce")),
-            "no line may claim an announce for a node that never announces: {lines:?}"
-        );
-        assert!(all_connected(&runtime));
-
-        assert!(slot.stop().await.unwrap());
+        assert!(a.slot.stop().await.unwrap());
+        b.runtime.shutdown().await.unwrap();
         relay.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
+    }
+
+    /// The transport alone decides which route a destination takes, rnsd for a node
+    /// attached to it: a node asks for no route of its own when one of rnsd's upstreams
+    /// goes offline and comes back, or when an announce arrives while one is offline, and
+    /// its own interfaces' disconnects leave the paths over them reading as they were.
+    #[cfg(unix)]
+    mod rnsd_route_choice_tests {
+        use super::*;
+        use crate::mesh::routes::RouteFacts;
+        use crate::mesh::test_support::{
+            FakeRnsd, PeerStub, map, rnsd_stat, routes_over, wait_until,
+        };
+        use crate::mesh::upstream::TransitionKind;
+        use rns_transport::transport::InterfaceEventKind;
+
+        const TEAM_RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
+        const PUBLIC_HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
+
+        /// What the stand-in rnsd reports: whether Team Relay is online (the Public Hub
+        /// always is), and its one path row's interface and hops.
+        #[derive(Clone, Copy)]
+        struct RnsdView {
+            relay_online: bool,
+            row_over: &'static str,
+            hops: u8,
+        }
+
+        /// A stand-in rnsd holding one row to `destination` as `view` says at each request.
+        async fn rnsd_routing(
+            destination: AddressHash,
+            view: Arc<parking_lot::Mutex<RnsdView>>,
+        ) -> FakeRnsd {
+            let learned = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_secs_f64();
+            FakeRnsd::start(move |(verb, what)| {
+                let view = *view.lock();
+                match (verb.as_str(), what.as_str()) {
+                    ("get", "path_table") => rmpv::Value::Array(vec![map(vec![
+                        ("hash", rmpv::Value::Binary(destination.as_slice().to_vec())),
+                        ("timestamp", rmpv::Value::F64(learned)),
+                        ("via", rmpv::Value::Binary(vec![0x11; 16])),
+                        ("hops", rmpv::Value::from(view.hops)),
+                        ("expires", rmpv::Value::F64(learned + 604_800.0)),
+                        ("interface", rmpv::Value::from(view.row_over)),
+                    ])]),
+                    ("get", "interface_stats") => map(vec![(
+                        "interfaces",
+                        rmpv::Value::Array(vec![
+                            rnsd_stat(TEAM_RELAY, view.relay_online),
+                            rnsd_stat(PUBLIC_HUB, true),
+                        ]),
+                    )]),
+                    ("drop", "path") => rmpv::Value::from(true),
+                    ("get", "next_hop_if_name") => rmpv::Value::from("None"),
+                    ("get", "first_hop_timeout") => rmpv::Value::F64(6.05),
+                    _ => rmpv::Value::Nil,
+                }
+            })
+            .await
+        }
+
+        /// A node whose shared instance is `stub` and whose local rnsd reads as `rnsd`,
+        /// installed in a slot so its interface watcher runs, that has filed `stub` and
+        /// trusts it.
+        async fn trusting_the_stub(
+            tag: &str,
+            rnsd: &FakeRnsd,
+            rnsd_dir: &TempDir,
+            stub: &PeerStub,
+        ) -> (TestNodeHandle, Arc<MeshSlot>) {
+            let node = TestNode::new(tag)
+                .config(rnsd_config(stub.port()))
+                .options(NodeOptions {
+                    rnsd: rnsd.locator(rnsd_dir),
+                    ..NodeOptions::default()
+                })
+                .start()
+                .await;
+            let runtime = node.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            stub.wait_until_reachable(&runtime).await;
+            (node, slot)
+        }
+
+        fn transitions_of(runtime: &MeshRuntime, kind: TransitionKind) -> usize {
+            runtime
+                .interface_transitions()
+                .snapshot()
+                .iter()
+                .filter(|transition| transition.interface == TEAM_RELAY && transition.kind == kind)
+                .count()
+        }
+
+        /// Asserts for a while that rnsd is told to drop no path.
+        async fn assert_no_drop_for_a_while(rnsd: &FakeRnsd, after: &str) {
+            let until = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < until {
+                assert_eq!(
+                    rnsd.drops(),
+                    0,
+                    "{after}, Coyote asked rnsd to drop a path: {:?}",
+                    rnsd.asked()
+                );
+                sleep(POLL).await;
+            }
+        }
+
+        /// A trusted session reached in 1 hop over Team Relay; Team Relay goes offline,
+        /// rnsd finds the session 3 hops over the Public Hub, and Team Relay comes back
+        /// online. The route rnsd holds stays as it is: nothing is dropped or asked for.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_upstream_that_comes_back_leaves_rnsds_route_alone() {
+            let stub =
+                PeerStub::listen("node-upstream-back-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let destination = AddressHash::new_from_hex_string(&stub.destination_hex()).unwrap();
+            let view = Arc::new(parking_lot::Mutex::new(RnsdView {
+                relay_online: true,
+                row_over: TEAM_RELAY,
+                hops: 1,
+            }));
+            let rnsd = rnsd_routing(destination, view.clone()).await;
+            let rnsd_dir = TempDir::new("node-upstream-back-rnsd");
+            let (node, slot) =
+                trusting_the_stub("node-upstream-back", &rnsd, &rnsd_dir, &stub).await;
+            let runtime = node.runtime.clone();
+
+            view.lock().relay_online = false;
+            wait_until("the watcher to see Team Relay go offline", || {
+                transitions_of(&runtime, TransitionKind::Down) == 1
+            })
+            .await;
+            sleep(WATCH_SETTLE).await;
+            *view.lock() = RnsdView {
+                relay_online: true,
+                row_over: PUBLIC_HUB,
+                hops: 3,
+            };
+            wait_until("the watcher to see Team Relay come back", || {
+                transitions_of(&runtime, TransitionKind::Up) == 1
+            })
+            .await;
+            assert_no_drop_for_a_while(&rnsd, "after Team Relay came back").await;
+
+            assert!(slot.stop().await.unwrap());
+        }
+
+        /// rnsd holds a trusted session's route over Team Relay, which is offline, and an
+        /// announce for the session arrives. The route rnsd holds stays as it is: nothing
+        /// is dropped or asked for.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_announce_while_an_upstream_is_offline_leaves_rnsds_route_alone() {
+            let stub =
+                PeerStub::listen("node-announce-offline-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let destination = AddressHash::new_from_hex_string(&stub.destination_hex()).unwrap();
+            let view = Arc::new(parking_lot::Mutex::new(RnsdView {
+                relay_online: true,
+                row_over: TEAM_RELAY,
+                hops: 1,
+            }));
+            let rnsd = rnsd_routing(destination, view.clone()).await;
+            let rnsd_dir = TempDir::new("node-announce-offline-rnsd");
+            let (node, slot) =
+                trusting_the_stub("node-announce-offline", &rnsd, &rnsd_dir, &stub).await;
+            let runtime = node.runtime.clone();
+
+            view.lock().relay_online = false;
+            let seen = runtime
+                .rnsd_reader()
+                .unwrap()
+                .read_tcp_interfaces()
+                .await
+                .expect("the stand-in rnsd answers");
+            assert!(
+                seen.iter()
+                    .any(|interface| interface.name == TEAM_RELAY && !interface.online)
+            );
+            let mut announces = runtime
+                .transport_handle()
+                .await
+                .unwrap()
+                .recv_announces()
+                .await;
+            // An announce stamped in the same second as the last one the node took is no
+            // newer, so the stub announces again each second until one is taken.
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            'heard: loop {
+                assert!(
+                    Instant::now() < deadline,
+                    "the node never took the session's announce"
+                );
+                stub.announce(Some("Stub")).await;
+                let next = tokio::time::Instant::now() + Duration::from_secs(1);
+                while let Ok(event) = tokio::time::timeout_at(next, announces.recv()).await {
+                    if event.unwrap().destination.lock().await.desc.address_hash == destination {
+                        break 'heard;
+                    }
+                }
+            }
+            assert_no_drop_for_a_while(&rnsd, "after an announce with Team Relay offline").await;
+
+            assert!(slot.stop().await.unwrap());
+        }
+
+        /// A node holds a path over its own interface, which disconnects and connects
+        /// again. Read without rnsd, the path still reads as up and unchanged, and the
+        /// reconnect leaves a mark on it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_own_path_over_a_reconnected_interface_reads_up_and_is_marked() {
+            let stub = PeerStub::listen("node-own-path-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+            let node = TestNode::new("node-own-path")
+                .config(rnsd_config(stub.port()))
+                .start()
+                .await;
+            let runtime = node.runtime.clone();
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            let destination = AddressHash::new_from_hex_string(&to).unwrap();
+            let transport = runtime.transport_handle().await.unwrap();
+            let deadline = Instant::now() + INTEROP_TIMEOUT;
+            let path = loop {
+                if let Some(path) = transport.path_interface(&destination).await {
+                    break path;
+                }
+                assert!(Instant::now() < deadline, "the node never held the path");
+                sleep(POLL).await;
+            };
+
+            let book = runtime.route_book();
+            assert!(!book.note_interface_event(
+                path.iface,
+                InterfaceEventKind::Disconnected {
+                    reason: DisconnectReason::PeerClosed,
+                },
+            ));
+            assert!(book.note_interface_event(path.iface, InterfaceEventKind::Connected));
+            let facts = routes_over(&transport, None, &runtime.interface_transitions, book)
+                .facts(&destination)
+                .await;
+            assert!(
+                matches!(
+                    facts,
+                    RouteFacts::Known {
+                        online: Some(true),
+                        changed_since: false,
+                        ..
+                    }
+                ),
+                "{facts:?}"
+            );
+            runtime.after_interface_back(path.iface);
+            wait_until("the reconnect to mark the path", || book.is_marked(&to)).await;
+
+            runtime.shutdown().await.unwrap();
+        }
     }
 
     /// The greeting for an upstream reconnect of the local rnsd or a change of this host's
     /// network: once per transition, under the hourly cap, never moving the floor.
     mod upstream_greeting_tests {
         use super::*;
-        #[cfg(unix)]
-        use crate::mesh::message::held_path_fake::FakeSource;
-        #[cfg(unix)]
-        use crate::mesh::test_support::derived_sighting;
 
         const RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
 
@@ -21534,133 +20940,6 @@ mod tests {
             }
         }
 
-        /// A filed peer whose path the runtime lacks and a stand-in rnsd that holds it,
-        /// answers the path request at once and is read `unreadable` or not.
-        #[cfg(unix)]
-        fn rnsd_holding_a_filed_peer(
-            runtime: &MeshRuntime,
-            aspect: &str,
-            unreadable: bool,
-        ) -> (AddressHash, Arc<FakeSource>) {
-            let sighting = derived_sighting(aspect, None);
-            let hash = AddressHash::new_from_hex_string(&sighting.destination_hash).unwrap();
-            runtime.peers().observe(sighting, SystemTime::now());
-            let source = Arc::new(FakeSource {
-                held: HashSet::from([hash]),
-                answer_after: Some(0),
-                unreadable,
-                ..FakeSource::default()
-            });
-            runtime.set_held_path_source(source.clone());
-            (hash, source)
-        }
-
-        /// An upstream change that reconnected an interface starts a held path warm-up on
-        /// its own task, which asks rnsd for the filed peer's path, and one that only moved
-        /// the network starts none: the claim is taken before the task is spawned, so no
-        /// pass running and no read made right after the call means none started.
-        #[cfg(unix)]
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn an_upstream_reconnect_starts_a_held_path_warm_up() {
-            let started = started_runtime("node-upstream-warm-up").await;
-            let runtime = &started.runtime;
-            let (hash, source) =
-                rnsd_holding_a_filed_peer(runtime, "node-upstream-warm-up-peer", false);
-
-            let network_only = UpstreamChange {
-                reconnected: Vec::new(),
-                network_changed: vec!["en0".to_string()],
-            };
-            runtime.after_upstream_change(&network_only, false);
-            assert!(!runtime.held_path_warm_up.running(), "no warm-up started");
-            assert_eq!(*source.reads.lock(), 0, "no warm-up read rnsd");
-
-            runtime.after_upstream_change(&reconnected(), false);
-            wait_until("the reconnect warm-up to be answered", || {
-                runtime.held_path_warm_up.warmed()
-            })
-            .await;
-            assert_eq!(*source.requested.lock(), [hash]);
-            assert!(runtime.path_known(&hash.to_hex_string()).await);
-            runtime.shutdown().await.unwrap();
-        }
-
-        /// The join warm-up, which the first rnsd read and each upstream poll start, runs
-        /// once rnsd is known, on its own task so the caller goes on at once. A pass that
-        /// read nothing leaves it to run again at the next call, and once a pass got rnsd's
-        /// answer the next call starts nothing.
-        #[cfg(unix)]
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn the_join_warm_up_runs_until_rnsd_answers_and_then_not_again() {
-            let started = started_runtime("node-join-warm-up").await;
-            let runtime = &started.runtime;
-            assert!(
-                !runtime.warm_held_paths_in_background(true),
-                "nothing starts while rnsd is unknown"
-            );
-
-            let (hash, unread) = rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-peer", true);
-            assert!(runtime.warm_held_paths_in_background(true));
-            wait_until("the unanswered pass to end", || {
-                !runtime.held_path_warm_up.running()
-            })
-            .await;
-            assert_eq!(*unread.reads.lock(), 1);
-            assert!(!runtime.held_path_warm_up.warmed());
-
-            let answering = Arc::new(FakeSource {
-                held: HashSet::from([hash]),
-                answer_after: Some(0),
-                ..FakeSource::default()
-            });
-            runtime.set_held_path_source(answering.clone());
-            assert!(
-                runtime.warm_held_paths_in_background(true),
-                "an unanswered pass is retried"
-            );
-            wait_until("the retried pass to be answered", || {
-                runtime.held_path_warm_up.warmed()
-            })
-            .await;
-            assert_eq!(*answering.requested.lock(), [hash]);
-
-            assert!(
-                !runtime.warm_held_paths_in_background(true),
-                "the join warm-up ran"
-            );
-            assert_eq!(*answering.reads.lock(), 1);
-            runtime.shutdown().await.unwrap();
-        }
-
-        /// A join warm-up pass that finds every filed peer's path held here already has
-        /// nothing to ask rnsd, and the next call starts nothing.
-        #[cfg(unix)]
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn the_join_warm_up_stops_once_every_path_is_held_here() {
-            let started = started_runtime("node-join-warm-up-held").await;
-            let runtime = &started.runtime;
-            let (hash, _) =
-                rnsd_holding_a_filed_peer(runtime, "node-join-warm-up-held-peer", false);
-            let all_here = Arc::new(FakeSource {
-                held: HashSet::from([hash]),
-                local: parking_lot::Mutex::new(HashSet::from([hash])),
-                ..FakeSource::default()
-            });
-            runtime.set_held_path_source(all_here.clone());
-            assert!(runtime.warm_held_paths_in_background(true));
-            wait_until("the pass with nothing to ask to warm the paths", || {
-                runtime.held_path_warm_up.warmed()
-            })
-            .await;
-            assert!(
-                !runtime.warm_held_paths_in_background(true),
-                "the join warm-up ran"
-            );
-            assert_eq!(*all_here.reads.lock(), 0);
-            assert!(all_here.requested.lock().is_empty());
-            runtime.shutdown().await.unwrap();
-        }
-
         /// Five transitions in an hour: the first four are greeted with an announce each
         /// and the fifth is past the cap; none moves the floor's reference, which the
         /// heartbeat honours too, so its clock is untouched.
@@ -21714,9 +20993,7 @@ mod tests {
             ] {
                 let started = started_runtime_with(tag, |config| config.announce = announce).await;
                 let runtime = started.runtime.clone();
-                let slot = Arc::new(MeshSlot::default());
-                let notifier = Arc::new(RecordingSink::default());
-                slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+                let (slot, notifier) = notified_slot();
                 slot.install(runtime.clone()).unwrap();
                 let hash8 = short(&runtime.current_destination_hash()).to_string();
                 let before = debug_snapshot().len();
@@ -21738,14 +21015,13 @@ mod tests {
                 let line = "This host's network changed; announced so other sessions can find this one again";
                 if announce {
                     wait_until("the one greeting line", || {
-                        mesh_lines(&notifier)
-                            .iter()
-                            .any(|text| text.ends_with(line))
+                        notifier.lines().iter().any(|text| text.ends_with(line))
                     })
                     .await;
                 }
                 sleep(Duration::from_millis(300)).await;
-                let told: Vec<String> = mesh_lines(&notifier)
+                let told: Vec<String> = notifier
+                    .lines()
                     .into_iter()
                     .filter(|text| text.contains("[mesh:relay]"))
                     .collect();
@@ -21765,9 +21041,7 @@ mod tests {
             install_log_collector();
             let started = started_runtime("node-upstream-move-budget").await;
             let runtime = started.runtime.clone();
-            let slot = Arc::new(MeshSlot::default());
-            let notifier = Arc::new(RecordingSink::default());
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+            let (slot, notifier) = notified_slot();
             slot.install(runtime.clone()).unwrap();
             let hash8 = short(&runtime.current_destination_hash()).to_string();
             let mut reconnects = GreetingBudget::default();
@@ -21802,7 +21076,8 @@ mod tests {
             let moved_line =
                 "This host's network changed; announced so other sessions can find this one again";
             wait_until("every move line", || {
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.ends_with(moved_line))
                     .count()
@@ -21810,7 +21085,7 @@ mod tests {
             })
             .await;
             wait_until("the two lines past each cap", || {
-                let lines = mesh_lines(&notifier);
+                let lines = notifier.lines();
                 lines.iter().any(|text| {
                     text.contains("reconnected upstream; this session already sent its 4 greetings")
                 }) && lines.iter().any(|text| {
@@ -21821,29 +21096,16 @@ mod tests {
             })
             .await;
             assert_eq!(
-                mesh_lines(&notifier)
+                notifier
+                    .lines()
                     .iter()
                     .filter(|text| text.contains("already sent"))
                     .count(),
                 2,
                 "{:?}",
-                mesh_lines(&notifier)
+                notifier.lines()
             );
             assert!(slot.stop().await.unwrap());
-        }
-
-        /// A TCP client's reconnect within `SETTLE_CAP` of a move is part of it, and draws
-        /// on the move budget; one later than that is a reconnect of its own.
-        #[test]
-        fn a_reconnect_soon_after_a_move_is_part_of_it() {
-            let now = tokio::time::Instant::now();
-            assert!(!part_of_move(None, now));
-            assert!(part_of_move(Some(now), now + Duration::from_secs(15)));
-            assert!(part_of_move(Some(now), now + SETTLE_CAP));
-            assert!(!part_of_move(
-                Some(now),
-                now + SETTLE_CAP + Duration::from_secs(1)
-            ));
         }
 
         /// A node that does not announce sends nothing and keeps its budget whole.
@@ -21870,140 +21132,129 @@ mod tests {
             }
             runtime.shutdown().await.unwrap();
         }
+
+        /// Each budget grants its cap within an hour and refuses the next take; an hour
+        /// after the first take that one stops counting and frees a slot.
+        #[test]
+        fn each_greeting_budget_grants_its_cap_an_hour_and_frees_a_slot_an_hour_on() {
+            assert_eq!(RECONNECT_GREETINGS_PER_HOUR, 4);
+            assert_eq!(MOVE_GREETINGS_PER_HOUR, 8);
+            let start = Instant::now();
+            for (mut budget, cap) in [
+                (GreetingBudget::default(), RECONNECT_GREETINGS_PER_HOUR),
+                (GreetingBudget::moves(), MOVE_GREETINGS_PER_HOUR),
+            ] {
+                let minute = |n: u64| start + Duration::from_secs(60 * n);
+                for n in 0..cap as u64 {
+                    assert!(budget.take(minute(n)), "take {n} of {cap}");
+                }
+                assert!(!budget.take(minute(cap as u64)), "past the cap of {cap}");
+                assert!(
+                    !budget.take(start + Duration::from_secs(3599)),
+                    "the first take still counts a second short of the hour"
+                );
+                assert!(
+                    budget.take(start + Duration::from_secs(3600)),
+                    "an hour after the first take its slot is free"
+                );
+                assert!(
+                    !budget.take(start + Duration::from_secs(3600)),
+                    "and only that one"
+                );
+            }
+        }
+
+        /// A change naming a network move greets once and draws on the moves budget,
+        /// leaving the reconnect budget whole; a change with no move draws on the
+        /// reconnect budget instead.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_greeting_draws_on_the_budget_its_change_names() {
+            install_log_collector();
+            let started = started_runtime("node-upstream-budget-draw").await;
+            let runtime = started.runtime.clone();
+            let (slot, _notifier) = notified_slot();
+            slot.install(runtime.clone()).unwrap();
+            let hash8 = short(&runtime.current_destination_hash()).to_string();
+            for (change, drawn) in [(moved(), (1, 0)), (reconnected(), (0, 1))] {
+                let mut reconnects = GreetingBudget::default();
+                let mut moves = GreetingBudget::moves();
+                let before = debug_snapshot().len();
+                greet_upstream_change(&runtime, &slot, &mut reconnects, &mut moves, &change).await;
+                sleep(Duration::from_millis(300)).await;
+                assert_eq!(announces_since(before, &hash8), 1, "{change:?}");
+                assert_eq!(
+                    (moves.greeted_at.len(), reconnects.greeted_at.len()),
+                    drawn,
+                    "(moves, reconnects) drawn by {change:?}"
+                );
+            }
+            assert!(slot.stop().await.unwrap());
+            runtime.shutdown().await.unwrap();
+        }
+
+        /// The interface watcher is what greets a network change. Its host-address read
+        /// (`if_addrs`) cannot be faked, so no test drives it through a real move; this
+        /// holds only that the watcher still calls `greet_upstream_change`, whose
+        /// behaviour the tests above pin.
+        #[test]
+        fn the_watcher_greets_through_greet_upstream_change() {
+            use crate::mesh::test_support::read_source;
+            let node = read_source(Path::new("src/mesh/node.rs"));
+            let watcher = node
+                .split_once("async fn watch_interfaces(")
+                .and_then(|(_, rest)| rest.split_once("\n}\n"))
+                .expect("node.rs defines watch_interfaces")
+                .0;
+            assert!(
+                watcher.contains("greet_upstream_change("),
+                "the watcher greets an upstream change"
+            );
+        }
+
+        /// The installed slot runs the interface watcher only for a node with interfaces
+        /// to watch, and the watcher is what greets a network change: a node joined the
+        /// usual way has them.
+        #[cfg(unix)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_started_runtime_has_interfaces_for_the_watcher() {
+            let started = started_runtime("node-watched-interfaces").await;
+            assert!(!started.runtime.watched_interfaces().is_empty());
+            started.runtime.shutdown().await.unwrap();
+        }
     }
 
-    /// Every reconnect of a TCP relay is told, whatever became of the announce over it.
-    mod reconnect_line_tests {
+    mod greeting_line_tests {
         use super::*;
         use crate::mesh::card::StatusError;
-        use crate::mesh::fetch::FetchError as FileFetchError;
+        use crate::mesh::file_share::FileShareError;
 
-        /// A node configured not to announce still says its relay is back, that nothing
-        /// was sent over it, and how to turn announcing on.
-        #[cfg(unix)]
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_node_that_does_not_announce_says_its_relay_reconnected() {
-            let relay = TransportRelay::start().await;
-            let port = relay.port;
-            let tmp = TempDir::new("node-reconnect-line-silent");
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &MeshConfig {
-                    announce: false,
-                    ..private_config(port)
-                },
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
-            let slot = Arc::new(MeshSlot::default());
-            let notifier = Arc::new(RecordingSink::default());
-            slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-            slot.install(runtime.clone()).unwrap();
-            sleep(Duration::from_millis(2500)).await;
-
-            relay.stop().await;
-            let relay = TransportRelay::start_on(port).await;
-            wait_for_mesh_line(
-                &notifier,
-                &format!(
-                    "{} reconnected; this session does not announce, so nothing was sent over it. To announce, set `mesh.announce` to true in the config and restart Coyote.",
-                    private_label(port)
-                ),
-            )
-            .await;
-
-            assert!(slot.stop().await.unwrap());
-            relay.stop().await;
-        }
-
-        /// An announce that fails after a reconnect is told on the reconnect line in plain
-        /// words, with the heartbeat that will carry the announce instead; the cause stays
-        /// in the log.
-        #[cfg(unix)]
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_failed_reconnect_announce_is_told_on_the_reconnect_line() {
-            let (relay, a, b) = two_nodes_on_a_relay("node-reconnect-line-failed").await;
-            let port = relay.port;
-            a.expire_announce_floor().await;
-            fail_next_announce_of(AddressHash::new_from_hex_string(&a.hash).unwrap());
-
-            relay.stop().await;
-            let relay = TransportRelay::start_on(port).await;
-            wait_for_mesh_line(
-                &a.notifier,
-                &format!(
-                    "{} reconnected, but announcing over it failed; the next heartbeat will announce this session (details in the log).",
-                    private_label(port)
-                ),
-            )
-            .await;
-
-            assert!(a.slot.stop().await.unwrap());
-            assert!(b.slot.stop().await.unwrap());
-            relay.stop().await;
-        }
-
-        /// The sentences this node prints for a reconnect, a silent peer and a link that
-        /// never came up are plain ASCII.
+        /// The sentences this node prints for a silent peer and a link that never came up
+        /// are plain ASCII.
         #[test]
-        fn the_reconnect_no_answer_and_unlinked_sentences_are_ascii() {
-            let label = "private 127.0.0.1:4242";
-            let reconnect_lines = [
-                reconnect_line(label, &ReconnectGreeting::NodeDoesNotAnnounce),
-                reconnect_line(label, &ReconnectGreeting::Announced),
-                reconnect_line(label, &ReconnectGreeting::PastCap),
-                reconnect_line(
-                    label,
-                    &ReconnectGreeting::Failed(anyhow!("the transport said no")),
-                ),
-            ];
-            assert!(
-                !reconnect_lines[3].contains("the transport said no"),
-                "{}",
-                reconnect_lines[3]
-            );
+        fn the_no_answer_and_unlinked_sentences_are_ascii() {
             let peer = "bb".repeat(16);
             let own = "aa".repeat(16);
-            let no_answer = NoAnswer::new(&peer, own);
+            let no_answer = PeerDecline::silent(&peer, own);
             let never_linked = RequestError::LinkActivationTimeout {
                 path: STATUS_PATH.to_string(),
                 after: Duration::from_secs(10),
                 recently_seen: false,
                 retried_to: None,
             };
-            let sentences = reconnect_lines.into_iter().chain([
+            let sentences = [
                 no_answer.to_string(),
                 no_answer.next_action(),
-                SendError::NoAnswer(no_answer.clone()).to_string(),
-                StatusError::NoAnswer(no_answer.clone()).to_string(),
+                SendError::Declined(no_answer.clone()).to_string(),
+                StatusError::Declined(no_answer.clone()).to_string(),
                 StatusError::Transport(never_linked.clone()).to_string(),
-                FileFetchError::Transport(never_linked.clone()).to_string(),
+                FileShareError::Transport(never_linked.clone()).to_string(),
                 SendError::Propagation(PropagationError::Link(never_linked)).to_string(),
-            ]);
+            ];
             for sentence in sentences {
                 assert!(sentence.is_ascii(), "{sentence}");
                 assert!(!sentence.contains(STATUS_PATH), "{sentence}");
             }
-        }
-
-        /// A greeted reconnect says so; past the cap the line says the relay came back
-        /// again, how often, that the heartbeat carries the announce within about an hour
-        /// (its period is 3660 s), and the commands that send one now.
-        #[test]
-        fn the_greeted_and_past_cap_reconnect_lines_read_in_full() {
-            let label = "private 127.0.0.1:4242";
-            assert_eq!(
-                reconnect_line(label, &ReconnectGreeting::Announced),
-                "private 127.0.0.1:4242 reconnected; announced"
-            );
-            assert_eq!(
-                reconnect_line(label, &ReconnectGreeting::PastCap),
-                "private 127.0.0.1:4242 reconnected again (more than 4 times this hour), so this session waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
-            );
         }
 
         /// A client's first four reconnects within an hour are greeted and the fifth is
@@ -22030,7 +21281,6 @@ mod tests {
 
     mod lan_silent_note_tests {
         use super::*;
-        use crate::mesh::lan_count::LanReading::{Count, Unknown};
 
         /// The note goes under an empty result only on a node that knows no peer, sits
         /// on no relay and has a LAN: a peer or a relay already reaches the mesh, and a
@@ -22039,16 +21289,16 @@ mod tests {
         fn the_note_needs_no_known_peer_no_relay_and_a_lan() {
             assert_eq!(lan_silent_note(false, false, true), Some(LAN_SILENT_NOTE));
             assert_eq!(lan_silent_note(false, false, false), None, "no LAN");
-            for (knows_peers, on_relay) in [(false, true), (true, false), (true, true)] {
+            for (knows_peers, relay_online) in [(false, true), (true, false), (true, true)] {
                 assert_eq!(
-                    lan_silent_note(knows_peers, on_relay, true),
+                    lan_silent_note(knows_peers, relay_online, true),
                     None,
-                    "peers {knows_peers}, relay {on_relay}"
+                    "peers {knows_peers}, relay {relay_online}"
                 );
             }
         }
 
-        /// The Windows VM of #105: `mesh.interfaces` is `local` alone, rnsd runs the
+        /// The Windows VM of #105: the node joins its local rnsd, which runs the
         /// `[[Coyote Local]]` AutoInterface with no host, the `[[Coyote Sessions]]`
         /// loopback server, and a `[[Team Relay]]` set `enabled = No`, which RNS never
         /// builds. Nobody is heard. Whether no read has reached rnsd yet (the join read
@@ -22056,15 +21306,9 @@ mod tests {
         /// the note; a relay rnsd reads online, or a peer on disk, still takes it away.
         #[test]
         fn the_windows_vm_shape_gets_the_note_read_or_not_yet_read() {
-            let local = InterfaceStatus {
-                label: "local rnsd at 127.0.0.1:37428".to_string(),
-                kind: "local",
-                endpoint: Some("127.0.0.1:37428".to_string()),
-                state: InterfaceState::Connected,
-            };
             let note = |reading: Option<RnsdReading>, knows: bool| {
                 let (relay, lan) = rnsd_note_inputs(reading);
-                lan_silent_note(knows, on_relay(std::slice::from_ref(&local), relay), lan)
+                lan_silent_note(knows, relay, lan)
             };
             let vm = RnsdReading {
                 lan: Some(crate::mesh::lan_count::LanReading::Count(0)),
@@ -22096,8 +21340,8 @@ mod tests {
         }
 
         /// What the LAN reads never brings the note: an unknown count or no LAN reading at
-        /// all, with a session heard, keeps it away, and with no LAN interface known there
-        /// is no LAN to be silent.
+        /// all, with a session heard, keeps it away, and with no rnsd AutoInterface known
+        /// there is no LAN to be silent.
         #[test]
         fn an_unknown_or_empty_lan_reading_never_tells_the_note_over_a_heard_session() {
             for has_lan in [true, false] {
@@ -22128,62 +21372,6 @@ mod tests {
             assert!(!read_source(Path::new("src/repl/idle.rs")).contains("LAN_SILENT"));
         }
 
-        /// The counts come off the transport's own peer counter on the `lan` host
-        /// channel, as the discovery runtime installs it: none installed reads
-        /// `Unknown`, then the count, for the `.mesh status` LAN row.
-        #[tokio::test]
-        async fn the_in_process_lan_count_is_read_off_the_transport() {
-            let transport = Transport::new(TransportConfig::new(
-                SCOPE_APP_NAME,
-                &TransportIdentity::new_from_rand(OsRng),
-                false,
-            ));
-            let channel = transport
-                .iface_manager()
-                .lock()
-                .await
-                .new_channel_with_role_and_mode(
-                    LAN_CHANNEL_CAPACITY,
-                    IfaceRole::Multicast,
-                    InterfaceMode::default(),
-                );
-            let host = channel.address;
-            assert_eq!(
-                lan_readings(Some(&transport), &[host], None, ReadEffort::Patient).await,
-                LanReadings {
-                    readings: vec![Unknown],
-                    relay_online: false,
-                }
-            );
-
-            let counter = Arc::new(AtomicU64::new(0));
-            assert!(
-                transport
-                    .iface_manager()
-                    .lock()
-                    .await
-                    .set_peer_counter(&host, counter.clone())
-            );
-            let readings = lan_readings(Some(&transport), &[host], None, ReadEffort::Patient)
-                .await
-                .readings;
-            assert_eq!(readings, [Count(0)]);
-
-            counter.store(2, Ordering::Release);
-            let readings = lan_readings(Some(&transport), &[host], None, ReadEffort::Quick)
-                .await
-                .readings;
-            assert_eq!(readings, [Count(2)]);
-
-            assert!(
-                lan_readings(None, &[host], None, ReadEffort::Patient)
-                    .await
-                    .readings
-                    .is_empty()
-            );
-            drop(channel);
-        }
-
         /// Every row the peer table holds counts while it is within `PEER_TTL` of now,
         /// one loaded from disk as much as one heard in this run; an older one does not.
         #[test]
@@ -22203,57 +21391,18 @@ mod tests {
             );
         }
 
-        /// A `private` or `public` interface counts as a relay once it is connected, one
-        /// configured but not connected does not, nor does `lan` or `local`; rnsd's TCP
-        /// client online counts by itself.
-        #[test]
-        fn a_connected_relay_or_an_online_rnsd_tcp_client_counts_as_on_a_relay() {
-            let status = |kind: &'static str, state: InterfaceState| InterfaceStatus {
-                label: kind.to_string(),
-                kind,
-                endpoint: None,
-                state,
-            };
-            let down = || InterfaceState::Unreachable {
-                reason: "refused".to_string(),
-                retrying: true,
-            };
-            assert!(!on_relay(&[], false));
-            assert!(on_relay(&[], true));
-            for kind in ["private", "public"] {
-                assert!(on_relay(&[status(kind, InterfaceState::Connected)], false));
-                assert!(!on_relay(&[status(kind, down())], false), "{kind}");
-                assert!(on_relay(&[status(kind, down())], true), "{kind}");
-            }
-            assert!(!on_relay(
-                &[
-                    status("lan", InterfaceState::Connected),
-                    status("local", InterfaceState::Connected),
-                    status("private", InterfaceState::Connecting { dial_failure: None }),
-                ],
-                false
-            ));
-        }
-
-        /// A node whose one relay went away knows no peer and sits on no relay. With
-        /// relays alone it has no LAN to be silent and gets no note; with a `lan` row it
-        /// does. A peer row within `PEER_TTL`, one loaded from disk as much as one heard,
-        /// takes the note away, and so does a relay that is connected.
+        /// A node no read of rnsd has reached yet knows no relay and reads as having a LAN,
+        /// so an empty answer gets the note; a peer row within `PEER_TTL`, one loaded from
+        /// disk as much as one heard, takes it away.
         #[cfg(unix)]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_node_with_no_peer_and_no_relay_has_the_note_and_a_peer_or_a_relay_takes_it() {
-            use crate::mesh::test_support::{
-                leave_relay, started_runtime, started_runtime_on_doomed_relay,
-            };
+        async fn an_unread_rnsd_gives_the_note_and_a_peer_on_disk_takes_it() {
+            use crate::mesh::test_support::started_runtime;
 
-            let (alone, relay) = started_runtime_on_doomed_relay("lan-note-alone").await;
+            let alone = started_runtime("lan-note-alone").await;
             let slot = Arc::new(MeshSlot::default());
             slot.install(alone.runtime.clone()).unwrap();
-            leave_relay(relay, &alone.runtime).await;
             let now = SystemTime::now();
-            assert_eq!(alone.runtime.silent_lan_note(now), None, "relays alone");
-            assert_eq!(alone.runtime.silent_lan_note_now(now).await, None);
-            alone.runtime.add_lan_row();
             assert_eq!(alone.runtime.silent_lan_note(now), Some(LAN_SILENT_NOTE));
             assert_eq!(
                 alone.runtime.silent_lan_note_now(now).await,
@@ -22263,17 +21412,6 @@ mod tests {
             alone.runtime.peers().observe(sighting, now - PEER_TTL / 2);
             assert_eq!(alone.runtime.silent_lan_note(now), None, "a peer on disk");
             assert_eq!(alone.runtime.silent_lan_note_now(now).await, None);
-            assert!(slot.stop().await.unwrap());
-
-            let relayed = started_runtime("lan-note-relayed").await;
-            let slot = Arc::new(MeshSlot::default());
-            slot.install(relayed.runtime.clone()).unwrap();
-            relayed.runtime.add_lan_row();
-            assert_eq!(
-                relayed.runtime.silent_lan_note(SystemTime::now()),
-                None,
-                "a connected relay"
-            );
             assert!(slot.stop().await.unwrap());
         }
 
@@ -22286,419 +21424,23 @@ mod tests {
         }
     }
 
-    /// Stopping a node whose relay has just gone away, beside a relay it never reached,
-    /// is as prompt as stopping a connected one: both clients sit in their redial loop,
-    /// which ends on the stop the transport sends them, so neither is aborted, neither is
-    /// reported as slow, and both are logged as left. The node's tasks exit, the instance
-    /// lock comes free, and a node restarted on the same config dir carries the same
-    /// identity under a fresh session's destination, is heard over the returned relay at
-    /// once and still watches the late one, which it announces over once on its first
-    /// connect.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_with_one_relay_down_and_one_never_reached_is_prompt_and_restartable() {
-        install_log_collector();
-        let late_port = closed_port().await;
-        let relay = TransportRelay::start().await;
-        let port = relay.port;
-        let label = private_label(port);
-        let late_label = private_label(late_port);
-        let tmp = TempDir::new("node-stop-while-down");
-        let paths = mesh_paths(&tmp);
-        let cache_dir = paths.cache_dir.clone();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[port, late_port]),
-            true,
-            &mut session,
-            paths,
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let instance_id = runtime.instance_id().await;
-        let fingerprint = runtime.fingerprint.clone();
-        let states = states_of(&runtime);
-        assert_eq!(states[0], (label.clone(), InterfaceState::Connected));
-        assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let WatchedInterface::Tcp { status, .. } = &runtime.watched_interfaces()[0] else {
-            panic!("the first relay is a TCP client");
-        };
-        let status = status.clone();
-        // Stay connected past the client's stability window, so the relay's stop counts
-        // as a drop of a working connection and not as a failed connect attempt.
-        sleep(Duration::from_millis(2500)).await;
-        let before_drop = debug_snapshot().len();
-
-        relay.stop().await;
-        wait_until("the client to notice the drop", || {
-            let json = status.to_json();
-            json["closed_events"].as_u64().unwrap_or_default()
-                + json["error_events"].as_u64().unwrap_or_default()
-                >= 1
-                && json["stream_state"].as_str() != Some("connected")
-        })
-        .await;
-        sleep(WATCH_SETTLE * 2).await;
-        assert_eq!(
-            states_of(&runtime)[0].1,
-            InterfaceState::Connected,
-            "a drop alone flips no TCP row"
-        );
-        assert!(
-            !mesh_lines(&notifier)
-                .iter()
-                .any(|line| line.contains("reconnected")),
-            "nothing is said about a drop: {:?}",
-            mesh_lines(&notifier)
-        );
-        let dropped = format!("Mesh interface {label} dropped its connection (");
-        assert!(
-            debug_snapshot()
-                .into_iter()
-                .skip(before_drop)
-                .any(|line| line.starts_with(&dropped)
-                    && line.ends_with("); the client is redialing it")),
-            "the drop is logged once the client reports it: {:?}",
-            debug_snapshot()
-                .into_iter()
-                .skip(before_drop)
-                .collect::<Vec<_>>()
-        );
-
-        let before = debug_snapshot().len();
-        let started = Instant::now();
-        assert!(slot.stop().await.unwrap());
-        let took = started.elapsed();
-        assert!(
-            took < SHUTDOWN_GRACE,
-            "stopping two clients that are redialing took {took:?}"
-        );
-        let slow = |label: &str| format!("Mesh interface {label} did not stop within");
-        let warned = warn_snapshot();
-        for label in [&label, &late_label] {
-            assert!(
-                !warned.iter().any(|line| line.contains(&slow(label))),
-                "a redialing client ends on the stop and is not aborted: {warned:?}"
-            );
-        }
-        let left: Vec<String> = debug_snapshot().into_iter().skip(before).collect();
-        for label in [&label, &late_label] {
-            let line = format!("Left mesh interface {label}");
-            assert!(left.contains(&line), "{line:?} missing from {left:?}");
-        }
-        let reacquired = InstanceLock::acquire(&cache_dir, &instance_id)
-            .expect("stop must release the instance lock");
-        drop(reacquired);
-        // The relay is already stopped, so once the node's own tasks and its clients are
-        // gone nothing is left running.
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-
-        let (relay, mut announces) = TransportRelay::start_on_subscribed(port).await;
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[port, late_port]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .expect("the same config dir starts again once the first node has stopped");
-        assert_eq!(
-            runtime.fingerprint, fingerprint,
-            "the restarted node is the same identity"
-        );
-        let hash = runtime.destination_hash().await;
-        assert_ne!(runtime.instance_id().await, instance_id);
-        TransportRelay::heard_from(&mut announces, &hash).await;
-        let states = states_of(&runtime);
-        assert_eq!(states[0], (label.clone(), InterfaceState::Connected));
-        assert!(is_retrying(&states[1].1), "{states:?}");
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = debug_snapshot().len();
-
-        let (late_relay, mut heard) = TransportRelay::start_on_subscribed(late_port).await;
-        wait_for_mesh_line(&notifier, &format!("{late_label} connected")).await;
-        TransportRelay::heard_from(&mut heard, &hash).await;
-        sleep(WATCH_SETTLE * 2).await;
-        assert_eq!(announces_since(before, short(&hash)), 1);
-        assert!(all_connected(&runtime));
-
-        assert!(slot.stop().await.unwrap());
-        relay.stop().await;
-        late_relay.stop().await;
-        wait_until("the restarted node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// Two relays that were down at start come up together, so their clients' first
-    /// `Connected` events land back to back: each is told once, each first connect
-    /// announces once without the floor, and no `reconnected` line is printed for either,
-    /// since a first connect is not a reconnect. Both rows then follow their events: a
-    /// restart of one of them is reported for that relay alone, announced once more past
-    /// the floor, while the other two relays, which never went away, stay silent.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn two_relays_down_at_start_that_come_up_together_each_connect_once_and_then_follow_their_events()
-     {
-        install_log_collector();
-        let late_a = closed_port().await;
-        let late_b = closed_port().await;
-        let relay = TransportRelay::start().await;
-        let tmp = TempDir::new("node-two-late");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port, late_a, late_b]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let states = states_of(&runtime);
-        assert_eq!(states[0].1, InterfaceState::Connected);
-        assert!(is_retrying(&states[1].1), "{states:?}");
-        assert!(is_retrying(&states[2].1), "{states:?}");
-        let hash = runtime.destination_hash().await;
-        let hash8 = short(&hash).to_string();
-        let label_a = private_label(late_a);
-        let label_b = private_label(late_b);
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = debug_snapshot().len();
-        sleep(WATCH_SETTLE * 2).await;
-        assert_eq!(announces_since(before, &hash8), 0);
-
-        // Both relays listen long before the clients' next redial, which they took at the
-        // same moment, so both first connects land together.
-        let (relay_a, mut heard_a) = TransportRelay::start_on_subscribed(late_a).await;
-        let (relay_b, mut heard_b) = TransportRelay::start_on_subscribed(late_b).await;
-        wait_for_mesh_line(&notifier, &format!("{label_a} connected")).await;
-        wait_for_mesh_line(&notifier, &format!("{label_b} connected")).await;
-        TransportRelay::heard_from(&mut heard_a, &hash).await;
-        TransportRelay::heard_from(&mut heard_b, &hash).await;
-        sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
-        for label in [&label_a, &label_b] {
-            assert_eq!(
-                lines
-                    .iter()
-                    .filter(|line| line.contains(&format!("{label} connected")))
-                    .count(),
-                1,
-                "one connected line per relay: {lines:?}"
-            );
-        }
-        assert!(
-            !lines.iter().any(|line| line.contains("reconnected")),
-            "a first connect is never reported as a reconnect: {lines:?}"
-        );
-        assert_eq!(
-            announces_since(before, &hash8),
-            2,
-            "each first connect announces once and nothing else does"
-        );
-        assert!(all_connected(&runtime));
-
-        runtime.destination.lock().await.last_announce =
-            Some(Instant::now() - Duration::from_secs(REANNOUNCE_FLOOR_SECS + 1));
-        sleep(Duration::from_millis(2500)).await;
-        relay_b.stop().await;
-        let (relay_b, mut heard_b) = TransportRelay::start_on_subscribed(late_b).await;
-        wait_for_mesh_line(&notifier, &format!("{label_b} reconnected; announced")).await;
-        TransportRelay::heard_from(&mut heard_b, &hash).await;
-        sleep(WATCH_SETTLE * 3).await;
-        let lines = mesh_lines(&notifier);
-        assert_eq!(
-            lines
-                .iter()
-                .filter(|line| line.contains("reconnected"))
-                .count(),
-            1,
-            "only the relay that went away is reported: {lines:?}"
-        );
-        assert!(
-            !lines.iter().any(|line| {
-                line.contains(&format!("{label_a} reconnected"))
-                    || line.contains(&format!("{} reconnected", private_label(relay.port)))
-            }),
-            "{lines:?}"
-        );
-        assert_eq!(
-            announces_since(before, &hash8),
-            3,
-            "the restart announces once more"
-        );
-        assert!(all_connected(&runtime));
-
-        assert!(slot.stop().await.unwrap());
-        relay.stop().await;
-        relay_a.stop().await;
-        relay_b.stop().await;
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// A node configured not to announce stays silent on a late connect too, and its
-    /// floor stays unset.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn no_connect_announce_when_the_node_does_not_announce() {
-        install_log_collector();
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let held_label = private_label(held);
-        let tmp = TempDir::new("node-connect-silent");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &MeshConfig {
-                announce: false,
-                ..private_relays(&[relay.port(), held])
-            },
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let hash8 = {
-            let state = runtime.destination.lock().await;
-            assert!(state.last_announce.is_none());
-            short(&state.hash.to_hex_string()).to_string()
-        };
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let before = crate::testing::debug_snapshot().len();
-
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{held_label} connected")).await;
-        sleep(WATCH_SETTLE * 2).await;
-
-        assert_eq!(announces_since(before, &hash8), 0);
-        assert!(runtime.destination.lock().await.last_announce.is_none());
-
-        assert!(slot.stop().await.unwrap());
-        relay_handle.abort();
-        sink_handle.abort();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
-    /// `.mesh off` while the connect announce is still in flight: the watcher yields to the
-    /// stop at once rather than being aborted after the grace window, so the stop reports
-    /// no task it had to kill. The announce is stalled the same way, the destination lock
-    /// held by the test, and released only once the stop has waited longer than the grace
-    /// window, which is when a watcher that did not yield would have been aborted.
-    #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn stop_during_the_connect_announce_aborts_no_task() {
-        install_log_collector();
-        let (held, socket) = held_port().await;
-        let (relay, relay_handle, _) = loopback_relay().await;
-        let held_label = private_label(held);
-        let tmp = TempDir::new("node-stop-mid-announce");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_relays(&[relay.port(), held]),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            short_connect(),
-        )
-        .await
-        .unwrap();
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
-        slot.install(runtime.clone()).unwrap();
-        let warn_before = warn_snapshot().len();
-
-        let busy_destination = runtime.destination.lock().await;
-        let listener = socket.listen(16).unwrap();
-        let (sink_handle, _) = serve_as_sink(listener).await;
-        wait_for_mesh_line(&notifier, &format!("{held_label} connected")).await;
-
-        let stopping = tokio::spawn({
-            let slot = Arc::clone(&slot);
-            async move { slot.stop().await }
-        });
-        // The stop cannot finish while the destination is busy; hold it past the grace
-        // window so a watcher still inside its announce would have been aborted by now.
-        sleep(SHUTDOWN_GRACE + Duration::from_secs(1)).await;
-        assert!(!stopping.is_finished(), "stop needs the destination");
-        drop(busy_destination);
-        let stopped = tokio::time::timeout(SHUTDOWN_GRACE, stopping)
-            .await
-            .expect("stop must not wait out the grace window once the destination is free")
-            .unwrap()
-            .unwrap();
-        assert!(stopped);
-
-        let during: Vec<String> = warn_snapshot().into_iter().skip(warn_before).collect();
-        // The aborted-task line names no node; an interface that did not stop is another
-        // node's business and reads differently.
-        assert!(
-            !during
-                .iter()
-                .any(|line| line.starts_with("Mesh task did not stop within")),
-            "{during:?}"
-        );
-        relay_handle.abort();
-        sink_handle.abort();
-        let metrics = tokio::runtime::Handle::current().metrics();
-        wait_until("the node's tasks to exit", || {
-            metrics.num_alive_tasks() == 0
-        })
-        .await;
-    }
-
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_joins_only_the_configured_relay() {
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-join");
-        let mut session = Session::default();
-
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session,
+            runtime,
+            ..
+        } = TestNode::new("node-join")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
 
         assert_eq!(
             runtime.interfaces(),
-            vec![format!("private 127.0.0.1:{}", addr.port())]
+            vec![format!("local rnsd at 127.0.0.1:{}", addr.port())]
         );
         let instance_id = runtime.instance_id().await;
         assert_eq!(session.mesh_instance_id(), Some(instance_id.as_str()));
@@ -22717,20 +21459,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stop_persists_peer_table_under_cache_dir_mesh() {
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-persist-peers");
-        let paths = mesh_paths(&tmp);
-        let cache_dir = paths.cache_dir.clone();
-        let peers_path = mesh_cache_dir(&cache_dir).join("peers.json");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-persist-peers")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
+        let peers_path = mesh_cache_dir(&mesh_paths(&tmp).cache_dir).join("peers.json");
         runtime.peers().observe(
             PeerSighting {
                 destination_hash: "persisted-on-stop".to_string(),
@@ -22770,19 +21508,16 @@ mod tests {
         use crate::mesh::lock::acquire_mesh_lock;
 
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-persist-peers-off-worker");
-        let paths = mesh_paths(&tmp);
-        let peers_path = mesh_cache_dir(&paths.cache_dir).join("peers.json");
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-persist-peers-off-worker")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
+        let peers_path = mesh_cache_dir(&mesh_paths(&tmp).cache_dir).join("peers.json");
         runtime.peers().observe(
             PeerSighting {
                 destination_hash: "persisted-on-stop".to_string(),
@@ -22840,15 +21575,11 @@ mod tests {
 
         async fn start_on(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
             let mut session = Session::default();
-            MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                mesh_paths(tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap()
+            TestNode::untagged()
+                .rnsd_port(port)
+                .start_in(tmp, &mut session)
+                .await
+                .unwrap()
         }
 
         async fn stop(runtime: &Arc<MeshRuntime>) {
@@ -23071,7 +21802,7 @@ mod tests {
             let waited = asked.elapsed();
 
             assert!(
-                matches!(&err, FetchError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+                matches!(&err, SyncError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
                 "{err:?}"
             );
             assert!(
@@ -23092,7 +21823,7 @@ mod tests {
                 .await
                 .expect("stopping the node must end the fetch's path-request wait")
                 .unwrap();
-            assert!(matches!(outcome, Err(FetchError::Cancelled)), "{outcome:?}");
+            assert!(matches!(outcome, Err(SyncError::Cancelled)), "{outcome:?}");
             assert!(
                 stopping.elapsed() < Duration::from_secs(3),
                 "{:?}",
@@ -23106,8 +21837,7 @@ mod tests {
         /// stored key is still enough to hold the message on the persisted propagation node,
         /// and the send pays the resolve's one path-request wait: the link that follows
         /// fails without asking again, so the fallback comes after one
-        /// `PATH_REQUEST_TIMEOUT` plus the post, not two. That failed link marks the peer
-        /// `no route`, so the next send waits on no path request at all.
+        /// `PATH_REQUEST_TIMEOUT` plus the post, not two.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_message_to_an_offline_peer_known_by_its_stored_key_is_held_on_a_propagation_node()
          {
@@ -23182,19 +21912,6 @@ mod tests {
                 waited >= PATH_REQUEST_TIMEOUT
                     && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),
                 "the send waited {waited:?} before falling back"
-            );
-            node.next_received().await;
-            assert!(runtime.link_failed(&destination));
-
-            let message =
-                OutboundPeer::new(PeerKind::Message, "held again", None, None, None).unwrap();
-            let asked = Instant::now();
-            let outcome = runtime.send_peer(&destination, &message).await.unwrap();
-            let waited = asked.elapsed();
-            assert_eq!(outcome.via, PeerVia::StoreAndForward);
-            assert!(
-                waited < PATH_REQUEST_TIMEOUT,
-                "a peer whose last link failed is not asked for again: waited {waited:?}"
             );
             node.next_received().await;
 
@@ -23284,7 +22001,10 @@ mod tests {
                 .await
                 .expect("the propagation node receives the held farewell");
             assert!(
-                !runtime.link_failed(&destination),
+                !runtime
+                    .requests_made()
+                    .iter()
+                    .any(|(path, _)| path == MESSAGE_PATH),
                 "no link was tried to the peer"
             );
 
@@ -23385,18 +22105,14 @@ mod tests {
             port: u16,
             configured: &[String],
         ) -> Arc<MeshRuntime> {
-            let mut config = private_config(port);
+            let mut config = rnsd_config(port);
             config.propagation_nodes = configured.to_vec();
             let mut session = Session::default();
-            MeshRuntime::start(
-                &config,
-                true,
-                &mut session,
-                mesh_paths(tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap()
+            TestNode::untagged()
+                .config(config)
+                .start_in(tmp, &mut session)
+                .await
+                .unwrap()
         }
 
         /// The node never announces, as one whose hourly announce fell before the join:
@@ -23420,7 +22136,7 @@ mod tests {
             assert!(runtime.propagation_nodes().select().is_err());
             assert_eq!(
                 runtime.configured_propagation_nodes().hashes(),
-                std::slice::from_ref(&hex)
+                std::slice::from_ref(&node.desc.address_hash)
             );
 
             let slot = Arc::new(MeshSlot::default());
@@ -23429,7 +22145,9 @@ mod tests {
             slot.install(runtime.clone()).unwrap();
 
             wait_until("the configured node to be filed", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
             wait_until("the join-time sync to be asked again", || {
@@ -23480,7 +22198,12 @@ mod tests {
                 !moves_fetch_turn(true, &Ok(report(3, 1))),
                 "a deferred body"
             );
-            assert!(moves_fetch_turn(true, &Err(FetchError::NoPropagationNode)));
+            assert!(moves_fetch_turn(
+                true,
+                &Err(SyncError::NoPropagationNode(
+                    NodeSelectionError::NoPropagationNode
+                ))
+            ));
             assert!(!moves_fetch_turn(false, &Ok(report(3, 0))), "a named node");
         }
 
@@ -23553,11 +22276,13 @@ mod tests {
 
                 let picked = runtime.propagation_node_for(purpose).await;
                 assert!(
-                    matches!(picked, Err(FetchError::NoPropagationNode)),
+                    matches!(picked, Err(NodeSelectionError::NoPropagationNode)),
                     "{purpose:?}"
                 );
                 wait_until("the configured node to be filed", || {
-                    runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                    runtime
+                        .propagation_nodes()
+                        .holds(&node.desc.address_hash, SystemTime::now())
                 })
                 .await;
                 let picked = runtime.propagation_node_for(purpose).await.unwrap();
@@ -23616,7 +22341,9 @@ mod tests {
                 "this pick is made from the table as it stands"
             );
             wait_until("the configured node to be filed", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
             for purpose in [NodePurpose::Posting, NodePurpose::Fetching] {
@@ -23735,9 +22462,11 @@ mod tests {
             let sink = Arc::new(CountingSink::default());
 
             let err = runtime.fetch_propagated(&*sink).await.unwrap_err();
-            assert!(matches!(err, FetchError::NoPropagationNode), "{err:?}");
+            assert!(matches!(err, SyncError::NoPropagationNode(_)), "{err:?}");
             wait_until("the configured node to be filed after the sync", || {
-                runtime.propagation_nodes().holds(&hex, SystemTime::now())
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
             })
             .await;
 
@@ -23767,8 +22496,13 @@ mod tests {
             assert!(!runtime.resolve_configured_propagation_nodes().await);
 
             let now = SystemTime::now();
-            assert!(!runtime.propagation_nodes().holds(&not_a_node, now));
-            assert!(!runtime.propagation_nodes().holds(&silent, now));
+            let address = |hex: &str| AddressHash::new_from_hex_string(hex).unwrap();
+            assert!(
+                !runtime
+                    .propagation_nodes()
+                    .holds(&address(&not_a_node), now)
+            );
+            assert!(!runtime.propagation_nodes().holds(&address(&silent), now));
             let logs = crate::testing::info_snapshot();
             let told = |needle: String| logs.iter().filter(|line| line.contains(&needle)).count();
             assert_eq!(
@@ -23790,6 +22524,108 @@ mod tests {
             );
 
             stop(&runtime).await;
+            node.stop().await;
+        }
+
+        /// A node named in `mesh.propagation_nodes` that never announces is filed from
+        /// the answer to the path request made for it, and a sync fetches from it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_configured_propagation_node_is_fetched_from() {
+            use crate::mesh::propagation::pn_announce_app_data;
+
+            // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the fake matches it.
+            let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+            fake.listener
+                .transport
+                .set_destination_announce_app_data(
+                    &fake.listener.dest,
+                    Some(pn_announce_app_data(true, 0, 256)),
+                )
+                .await;
+            let started =
+                started_runtime_on_with("node-configured-pn-fetch", fake.listener.port, |config| {
+                    config.propagation_nodes = vec![fake.hex()];
+                })
+                .await;
+            let runtime = started.runtime.clone();
+            assert!(
+                runtime.resolve_configured_propagation_nodes().await,
+                "the configured node answers its path request"
+            );
+
+            let sink = CountingSink::default();
+            fake.script.reply_with([rmpv::Value::Array(vec![])]);
+            let report = tokio::time::timeout(FETCH_DEADLINE, runtime.fetch_propagated(&sink))
+                .await
+                .expect("the fetch must finish within FETCH_DEADLINE")
+                .unwrap();
+            assert_eq!(report.node, fake.hex());
+            assert_eq!(report.listed, 0);
+
+            stop(&runtime).await;
+            fake.stop().await;
+        }
+
+        /// A message to a trusted peer nothing has a path to is held on the node named in
+        /// `mesh.propagation_nodes`, which receives it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_message_to_a_pathless_peer_is_held_on_the_configured_propagation_node() {
+            use crate::mesh::propagation::pn_announce_app_data;
+
+            let mut node = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
+            node.transport
+                .set_destination_announce_app_data(
+                    &node.dest,
+                    Some(pn_announce_app_data(true, 0, 256)),
+                )
+                .await;
+            let hex = node.desc.address_hash.to_hex_string();
+            let started = started_runtime_on_with("node-configured-pn-post", node.port, |config| {
+                config.propagation_nodes = vec![hex.clone()];
+            })
+            .await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            wait_until("the configured node to be filed", || {
+                runtime
+                    .propagation_nodes()
+                    .holds(&node.desc.address_hash, SystemTime::now())
+            })
+            .await;
+
+            let peer = TransportIdentity::new_from_rand(OsRng);
+            let desc = SingleInputDestination::new(peer, session_destination_name("away")).desc;
+            let destination = desc.address_hash.to_hex_string();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: destination.clone(),
+                    identity_hash: desc.identity.address_hash.to_hex_string(),
+                    name_hash: hex_lower(desc.name.as_name_hash_slice()),
+                    public_key: Some(desc.identity.to_hex_string()),
+                    display_name: Some("Away".to_string()),
+                    protocol_version: 1,
+                    hops: 1,
+                },
+                SystemTime::now(),
+            );
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    &destination,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+
+            let message =
+                OutboundPeer::new(PeerKind::Message, "held for later", None, None, None).unwrap();
+            let outcome = runtime.send_peer(&destination, &message).await.unwrap();
+            assert_eq!(outcome.via, PeerVia::StoreAndForward);
+            node.next_received().await;
+
+            assert!(slot.stop().await.unwrap());
             node.stop().await;
         }
 
@@ -23850,17 +22686,17 @@ mod tests {
         async fn a_farewell_reaches_the_live_peer_holds_for_the_pathless_one_and_leaves_out_the_one_that_left()
          {
             use crate::mesh::message::{FAREWELL_BUDGET, FarewellOutcome};
+            use crate::mesh::propagation::pn_announce_app_data;
             use crate::mesh::trust::TrustOptions;
 
             let mut node = PostingNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
             let relay = TransportRelay::start().await;
-            let a = started_runtime_on_with("node-farewell-mixed-a", relay.port, |config| {
-                config.interfaces.push(MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: node.port,
-                });
-            })
-            .await;
+            let mut relay_heard = relay.announces().await;
+            relay.dial(node.port).await;
+            node.announce(&pn_announce_app_data(true, 0, 256)).await;
+            TransportRelay::heard_from(&mut relay_heard, &node.desc.address_hash.to_hex_string())
+                .await;
+            let a = started_runtime_on("node-farewell-mixed-a", relay.port).await;
             let b = started_runtime_on("node-farewell-mixed-b", relay.port).await;
             let slot_a = Arc::new(MeshSlot::default());
             slot_a.install(a.runtime.clone()).unwrap();
@@ -23904,7 +22740,7 @@ mod tests {
                     .unwrap();
                 destination
             };
-            let away = offline_row("away");
+            offline_row("away");
             let gone = offline_row("gone");
             assert_eq!(
                 a.runtime.peers().mark_left(
@@ -23935,7 +22771,6 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(10), node.next_received())
                 .await
                 .expect("the propagation node receives the held farewell");
-            assert!(!a.runtime.link_failed(&away), "no link was tried to it");
 
             assert!(slot_a.stop().await.unwrap());
             assert!(slot_b.stop().await.unwrap());
@@ -23948,21 +22783,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn install_configures_the_slot_limits_from_the_node_config() {
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-install-limits");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            peer_max_messages_per_hour: 3,
-            ..private_config(addr.port())
-        };
-        let runtime = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-install-limits")
+            .rnsd_port(addr.port())
+            .adjust(|config| config.peer_max_messages_per_hour = 3)
+            .start()
+            .await;
         assert_eq!(runtime.peer_limits().messages_per_hour, 3);
         let slot = Arc::new(MeshSlot::default());
         assert_eq!(slot.limits().config(), PeerLimitConfig::default());
@@ -23985,22 +22815,22 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn start_tolerates_corrupt_peer_table_left_by_previous_run() {
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-corrupt-peers");
-        let paths = mesh_paths(&tmp);
-        let peers_dir = mesh_cache_dir(&paths.cache_dir);
-        std::fs::create_dir_all(&peers_dir).unwrap();
-        std::fs::write(peers_dir.join("peers.json"), b"").unwrap();
-        let mut session = Session::default();
+        let TestNodeAttempt {
+            tmp,
+            session: _session,
+            result,
+        } = TestNode::new("node-corrupt-peers")
+            .rnsd_port(addr.port())
+            .prepare(|paths| {
+                let peers_dir = mesh_cache_dir(&paths.cache_dir);
+                std::fs::create_dir_all(&peers_dir).unwrap();
+                std::fs::write(peers_dir.join("peers.json"), b"").unwrap();
+            })
+            .try_start()
+            .await;
+        let peers_dir = mesh_cache_dir(&mesh_paths(&tmp).cache_dir);
 
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .expect("a corrupt peer table must not keep the node from starting");
+        let runtime = result.expect("a corrupt peer table must not keep the node from starting");
 
         assert!(runtime.peers().snapshot().is_empty());
         assert!(peers_dir.join("peers.json.corrupt").exists());
@@ -24014,19 +22844,16 @@ mod tests {
         let (addr, relay_handle, relay_closed) = loopback_relay().await;
         let metrics = tokio::runtime::Handle::current().metrics();
         let baseline = metrics.num_alive_tasks();
-        let tmp = TempDir::new("node-teardown");
-        let paths = mesh_paths(&tmp);
-        let cache_dir = paths.cache_dir.clone();
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-teardown")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
+        let cache_dir = mesh_paths(&tmp).cache_dir;
         let instance_id = runtime.instance_id().await;
         assert!(
             InstanceLock::acquire(&cache_dir, &instance_id).is_err(),
@@ -24056,19 +22883,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_running_node_holds_the_identity_lock_and_stop_releases_it() {
         let (addr, relay_handle, _) = loopback_relay().await;
-        let tmp = TempDir::new("node-identity-lock");
-        let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
-        let mut session = Session::default();
-        let runtime = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp,
+            session: _session,
+            runtime,
+            ..
+        } = TestNode::new("node-identity-lock")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
+        let identity_path = mesh_paths(&tmp).identity_path;
         let before = std::fs::read(&identity_path).unwrap();
         assert!(
             IdentityLock::exclusive(&identity_path).is_err(),
@@ -24102,24 +22926,16 @@ mod tests {
         let identity_path = mesh_paths(&tmp).identity_path;
         let mut first_session = Session::default();
         let mut second_session = Session::default();
-        let first = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut first_session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
-        let second = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut second_session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .expect("a second session on the same config dir must start alongside the first");
+        let first = TestNode::untagged()
+            .rnsd_port(addr.port())
+            .start_in(&tmp, &mut first_session)
+            .await
+            .unwrap();
+        let second = TestNode::untagged()
+            .rnsd_port(addr.port())
+            .start_in(&tmp, &mut second_session)
+            .await
+            .expect("a second session on the same config dir must start alongside the first");
         assert_eq!(first.fingerprint, second.fingerprint);
         assert!(IdentityLock::exclusive(&identity_path).is_err());
 
@@ -24145,16 +22961,12 @@ mod tests {
         use crate::mesh::trust::{IdentityStanding, SELF_TRUST_LABEL};
         use std::fs;
 
-        async fn start_in(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
-            MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut Session::default(),
-                mesh_paths(tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap()
+        async fn start_under(tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
+            TestNode::untagged()
+                .rnsd_port(port)
+                .start_in(tmp, &mut Session::default())
+                .await
+                .unwrap()
         }
 
         fn installed(runtime: &Arc<MeshRuntime>) -> Arc<MeshSlot> {
@@ -24178,8 +22990,8 @@ mod tests {
         async fn two_sessions_on_a_fresh_config_dir_answer_each_other_with_no_trust_command() {
             let relay = TransportRelay::start().await;
             let tmp = TempDir::new("node-self-trust-fresh");
-            let a = start_in(&tmp, relay.port).await;
-            let b = start_in(&tmp, relay.port).await;
+            let a = start_under(&tmp, relay.port).await;
+            let b = start_under(&tmp, relay.port).await;
             let (slot_a, slot_b) = (installed(&a), installed(&b));
             assert_eq!(a.fingerprint(), b.fingerprint());
             assert!(!a.self_trust_seeded_on_upgrade());
@@ -24213,8 +23025,8 @@ mod tests {
         async fn blocking_one_own_instance_refuses_it_while_the_other_is_served() {
             let relay = TransportRelay::start().await;
             let tmp = TempDir::new("node-self-trust-block");
-            let a = start_in(&tmp, relay.port).await;
-            let b = start_in(&tmp, relay.port).await;
+            let a = start_under(&tmp, relay.port).await;
+            let b = start_under(&tmp, relay.port).await;
             let (slot_a, slot_b) = (installed(&a), installed(&b));
             wait_for_peer(&a, &b.current_destination_hash()).await;
             wait_for_peer(&b, &a.current_destination_hash()).await;
@@ -24231,7 +23043,7 @@ mod tests {
 
             let refused = status_of(&a, &b).await;
             assert!(
-                matches!(refused, Err(StatusError::NotTrustedByPeer(_))),
+                matches!(&refused, Err(StatusError::Declined(d)) if d.kind() == DeclineKind::Refused),
                 "{refused:?}"
             );
             status_of(&b, &a)
@@ -24250,7 +23062,7 @@ mod tests {
                 .map(|key| identity::fingerprint(&key))
                 .unwrap();
 
-            let first = start_in(&tmp, addr.port()).await;
+            let first = start_under(&tmp, addr.port()).await;
             assert!(first.self_trust_seeded_on_upgrade());
             assert_eq!(
                 first.trust().identity_standing(&identity),
@@ -24260,7 +23072,7 @@ mod tests {
             );
             first.shutdown().await.unwrap();
 
-            let second = start_in(&tmp, addr.port()).await;
+            let second = start_under(&tmp, addr.port()).await;
             assert!(!second.self_trust_seeded_on_upgrade());
             second.shutdown().await.unwrap();
             relay_handle.abort();
@@ -24274,18 +23086,15 @@ mod tests {
         async fn start_as(name: &str, tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
             let mut session = Session::default();
             session.set_name(name.to_string());
-            MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                mesh_paths(tmp),
-                NodeOptions {
+            TestNode::untagged()
+                .rnsd_port(port)
+                .options(NodeOptions {
                     agent: Some("coder".to_string()),
                     ..NodeOptions::default()
-                },
-            )
-            .await
-            .unwrap()
+                })
+                .start_in(tmp, &mut session)
+                .await
+                .unwrap()
         }
 
         /// Two sessions on one cache dir each file their row at start, each sees the
@@ -24402,11 +23211,57 @@ mod tests {
             assert!(instances::live(&tmp.path.join("cache")).is_empty());
             relay_handle.abort();
         }
+
+        /// The instance registry names sessions; it grants nothing. A row of an untrusted
+        /// identity stays refused while the registry lists its destination as running.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_live_registry_entry_does_not_make_an_untrusted_row_trusted() {
+            let started = started_runtime("node-registry-is-not-trust").await;
+            let runtime = &started.runtime;
+            let sighting = crate::mesh::test_support::derived_sighting(
+                "node-registry-is-not-trust-peer",
+                None,
+            );
+            let (destination, identity) = (
+                sighting.destination_hash.clone(),
+                sighting.identity_hash.clone(),
+            );
+            runtime.peers().observe(sighting, SystemTime::now());
+            instances::register(
+                &runtime.cache_dir,
+                &fresh_instance_id(),
+                instances::InstanceRow::started_now(
+                    destination.clone(),
+                    "elsewhere".to_string(),
+                    None,
+                ),
+            );
+
+            assert!(
+                runtime
+                    .registered_sessions()
+                    .running
+                    .contains_key(&destination),
+                "the registry lists the destination as running"
+            );
+            assert_ne!(
+                runtime.trust().authorize(&identity, &destination).decision,
+                Decision::Allow
+            );
+            let row = runtime.peers().get(&destination).expect("the row is filed");
+            assert!(runtime.trusted_contact(&destination, &row).is_err());
+            assert!(matches!(
+                runtime.contact(&destination, AskPolicy::HumanTyped).await,
+                Err(ContactRefusal::NotTrusted)
+            ));
+            runtime.shutdown().await.unwrap();
+        }
     }
 
     #[cfg(unix)]
     mod name_addressing_tests {
         use super::*;
+        use crate::mesh::people::YOU;
         use crate::mesh::trust::IdentityStanding;
 
         /// A silence is worded for a line that reaches the model outside a fence, so it
@@ -24448,7 +23303,7 @@ mod tests {
             let shown = runtime.who_at(&destination).to_string();
             assert_eq!(shown, format!("{} / {}", advertised[0], advertised[1]));
 
-            let no_answer = runtime.no_answer(&destination);
+            let no_answer = runtime.decline(DeclineKind::Silent, &destination);
             for text in [no_answer.to_string(), no_answer.next_action()] {
                 for name in advertised {
                     assert!(!text.contains(name), "{name} reached the silence: {text}");
@@ -24458,6 +23313,69 @@ mod tests {
 
             runtime.shutdown().await.unwrap();
             started.relay_handle.abort();
+        }
+
+        /// With the mesh on, a slot names a session the way its running node does, here
+        /// by the names the peer advertised; a message that names no session is unnamed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_slot_names_a_session_as_its_running_node_does() {
+            let started = started_runtime("node-slot-who-on").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let identity = hex_lower(&[0x32; 16]);
+            let origin = [4u8; NAME_HASH_LEN];
+            let destination =
+                destination_address(&origin, &parse_hash(&identity).unwrap()).to_hex_string();
+            runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: destination.clone(),
+                    identity_hash: identity.clone(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                },
+                SystemTime::now(),
+            );
+            assert!(
+                runtime
+                    .trust()
+                    .record_advertised(&identity, &destination, Some("Ada"), Some("lab-desk"))
+                    .unwrap()
+            );
+
+            let named = slot.who(&identity, &destination);
+
+            assert_eq!(named, runtime.who(&identity, &destination).to_string());
+            assert_eq!(named, "Ada / lab-desk");
+            assert_eq!(slot.who(&identity, ""), "");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// With the mesh off, a slot falls back to the short hashes of the identity and
+        /// the session; a message that names no session is unnamed.
+        #[test]
+        fn a_slot_with_the_mesh_off_names_a_session_by_its_short_hashes() {
+            let slot = MeshSlot::default();
+            let identity = hex_lower(&[0x33; 16]);
+            let destination = hex_lower(&[0x34; 16]);
+
+            let named = slot.who(&identity, &destination);
+
+            assert_eq!(
+                named,
+                Namer::default()
+                    .who(Some(&identity), &destination)
+                    .to_string()
+            );
+            assert_eq!(
+                named,
+                format!("{} / {}", short(&identity), short(&destination))
+            );
+            assert_eq!(slot.who(&identity, ""), "");
         }
 
         /// Your named sessions come first in destination order, then `you`, then each
@@ -24616,6 +23534,325 @@ mod tests {
             assert!(slot.stop().await.unwrap());
             started.relay_handle.abort();
         }
+
+        /// What the address list, the proven sessions and both namers make of one fixed
+        /// registry, peer table and trust list, pinned whole so a change to how they read
+        /// those sources cannot move a name, a target or the order they come in.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn address_names_known_sessions_and_both_namers_on_a_static_registry() {
+            let started = started_runtime("node-names-static-registry").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            let you = runtime.fingerprint.clone();
+            let own = runtime.current_destination_hash();
+            runtime.rename_session("main");
+            let [desk, shared, twice, empty, blank, case, retired] =
+                [0x10, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17].map(|byte| hex_lower(&[byte; 16]));
+            let row = |destination: &str, session: &str| {
+                InstanceRow::started_now(destination.to_string(), session.to_string(), None)
+            };
+            let tombstone = |destination: &str, session: &str, ago: u64| InstanceRow {
+                gone_at: Some(now - Duration::from_secs(ago)),
+                ..row(destination, session)
+            };
+            let cache_dir = &runtime.cache_dir;
+            instances::register(cache_dir, "desk-id", row(&desk, "desk"));
+            instances::register(cache_dir, "old-id", row(&shared, "old"));
+            instances::unregister(cache_dir, "old-id");
+            instances::register(cache_dir, "new-id", row(&shared, "new"));
+            instances::register(cache_dir, "twice-1", tombstone(&twice, "second", 1));
+            instances::register(cache_dir, "twice-2", tombstone(&twice, "first", 2));
+            instances::register(cache_dir, "empty-id", row(&empty, ""));
+            instances::register(cache_dir, "blank-id", tombstone(&blank, "  ", 1));
+            instances::register(cache_dir, "case-id", tombstone(&case, "Laptop", 1));
+            instances::register(cache_dir, "retired-id", tombstone(&retired, "retired", 1));
+
+            let [alice, bob, carol] = [0x21, 0x22, 0x23].map(|byte| hex_lower(&[byte; 16]));
+            let derived = |identity: &str, origin: [u8; NAME_HASH_LEN]| {
+                destination_address(&origin, &parse_hash(identity).unwrap()).to_hex_string()
+            };
+            let sighting =
+                |destination: &str, identity: &str, origin: [u8; NAME_HASH_LEN]| PeerSighting {
+                    destination_hash: destination.to_string(),
+                    identity_hash: identity.to_string(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                };
+            let heard = derived(&alice, [1; NAME_HASH_LEN]);
+            runtime
+                .peers()
+                .observe(sighting(&heard, &alice, [1; NAME_HASH_LEN]), now);
+            let forged = hex_lower(&[0x44; 16]);
+            runtime
+                .peers()
+                .observe(sighting(&forged, &bob, [9; NAME_HASH_LEN]), now);
+            let quiet = derived(&carol, [7; NAME_HASH_LEN]);
+            runtime.peers().observe(
+                sighting(&quiet, &carol, [7; NAME_HASH_LEN]),
+                now - PEER_TTL - Duration::from_secs(60),
+            );
+            let trust = runtime.trust();
+            trust
+                .trust_destination(slot.as_ref(), &quiet, TrustOptions::default(), now)
+                .unwrap();
+            assert_eq!(runtime.peers().sweep(now), vec![quiet.clone()]);
+            trust.set_person_alias(&alice, Some("alice"), &[]).unwrap();
+            trust
+                .set_session_alias(&alice, &heard, Some("laptop"), &[])
+                .unwrap();
+            trust.set_person_alias(&bob, Some("desk"), &[]).unwrap();
+            trust
+                .set_session_alias(&you, &own, Some("home"), &[])
+                .unwrap();
+            assert!(
+                trust
+                    .record_advertised(&carol, &quiet, Some("carol-adv"), Some("carol-box"))
+                    .unwrap()
+            );
+
+            let session = |name: &str, destination: &str| AddressName {
+                name: name.to_string(),
+                target: NameTarget::Session {
+                    destination: destination.to_string(),
+                    identity: you.clone(),
+                },
+            };
+            let user = |name: &str, identity: &str, sessions: &[&String]| AddressName {
+                name: name.to_string(),
+                target: NameTarget::User {
+                    identity: identity.to_string(),
+                    sessions: sessions.iter().map(|at| at.to_string()).collect(),
+                },
+            };
+            let user_session = |name: &str, identity: &str, destination: &str| AddressName {
+                name: name.to_string(),
+                target: NameTarget::UserSession {
+                    destination: destination.to_string(),
+                    identity: identity.to_string(),
+                },
+            };
+            let mut running = vec![(&own, "main"), (&desk, "desk"), (&shared, "new")];
+            running.sort_unstable();
+            let mut yours = vec![&own, &desk, &shared, &empty];
+            yours.sort_unstable();
+            let mut people = vec![
+                ((&alice, None), user("alice", &alice, &[&heard])),
+                (
+                    (&alice, Some(&heard)),
+                    user_session("laptop", &alice, &heard),
+                ),
+                ((&carol, None), user("carol-adv", &carol, &[&quiet])),
+                (
+                    (&carol, Some(&quiet)),
+                    user_session("carol-box", &carol, &quiet),
+                ),
+                ((&you, Some(&own)), session("home", &own)),
+            ];
+            people.sort_unstable_by_key(|(key, _)| *key);
+            let mut expected: Vec<AddressName> = running
+                .into_iter()
+                .map(|(destination, name)| session(name, destination))
+                .collect();
+            expected.push(user(YOU, &you, &yours));
+            expected.extend(people.into_iter().map(|(_, name)| name));
+            expected.push(session("second", &twice));
+            expected.push(session("retired", &retired));
+            assert_eq!(runtime.address_names(), expected);
+
+            let mut known = vec![
+                (you.clone(), own.clone()),
+                (you.clone(), desk.clone()),
+                (you.clone(), shared.clone()),
+                (you.clone(), empty.clone()),
+                (alice.clone(), heard.clone()),
+                (carol.clone(), quiet.clone()),
+            ];
+            known.sort_unstable();
+            assert_eq!(runtime.known_sessions(), known);
+
+            let asked = [
+                (&you, &own),
+                (&you, &desk),
+                (&you, &shared),
+                (&you, &twice),
+                (&you, &empty),
+                (&you, &blank),
+                (&you, &case),
+                (&you, &retired),
+                (&alice, &heard),
+                (&bob, &forged),
+                (&carol, &quiet),
+            ];
+            let named = |namer: Namer| -> Vec<(String, String)> {
+                assert_eq!(namer.own_label(&own).as_deref(), Some("home"));
+                asked
+                    .iter()
+                    .map(|(identity, destination)| {
+                        (
+                            namer.who(Some(identity), destination).to_string(),
+                            namer.who(None, destination).to_string(),
+                        )
+                    })
+                    .collect()
+            };
+            let both = |who: String| (who.clone(), who);
+            let unnamed = |destination: &str| format!("unnamed / {}", short(destination));
+            let expected_namer = |quiet_who: String| {
+                vec![
+                    both("you / home".to_string()),
+                    both("you / desk".to_string()),
+                    both("you / new".to_string()),
+                    both("you / second".to_string()),
+                    both(format!("you / {}", short(&empty))),
+                    both(format!("you / {}", short(&blank))),
+                    both("you / Laptop".to_string()),
+                    both("you / retired".to_string()),
+                    ("alice / laptop".to_string(), unnamed(&heard)),
+                    (
+                        format!("{} / {}", short(&bob), short(&forged)),
+                        unnamed(&forged),
+                    ),
+                    (quiet_who, unnamed(&quiet)),
+                ]
+            };
+            assert_eq!(
+                named(runtime.namer()),
+                expected_namer("carol-adv / carol-box".to_string())
+            );
+            assert_eq!(
+                named(runtime.owner_namer()),
+                expected_namer(format!("{} / {}", short(&carol), short(&quiet)))
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// A person name that reads as one of your running sessions' names, whether your
+        /// own alias or one the peer advertised, is left out of both namers and of the
+        /// address list, so the name only ever means your session.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn both_namers_hide_a_person_name_that_reads_as_a_running_session_name() {
+            let started = started_runtime("node-names-hide-running").await;
+            let runtime = started.runtime.clone();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            runtime.rename_session("main");
+            let [build, review] = [0x10, 0x11].map(|byte| hex_lower(&[byte; 16]));
+            let cache_dir = &runtime.cache_dir;
+            for (id, destination, session) in [
+                ("build-id", &build, "build"),
+                ("review-id", &review, "Review"),
+            ] {
+                let row =
+                    InstanceRow::started_now(destination.to_string(), session.to_string(), None);
+                instances::register(cache_dir, id, row);
+            }
+
+            let [a, b, c] = [0x31, 0x32, 0x33].map(|byte| hex_lower(&[byte; 16]));
+            let derived = |identity: &str, origin: [u8; NAME_HASH_LEN]| {
+                destination_address(&origin, &parse_hash(identity).unwrap()).to_hex_string()
+            };
+            let sighting =
+                |destination: &str, identity: &str, origin: [u8; NAME_HASH_LEN]| PeerSighting {
+                    destination_hash: destination.to_string(),
+                    identity_hash: identity.to_string(),
+                    name_hash: hex_lower(&origin),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: MESH_PROTOCOL_VERSION,
+                    hops: 1,
+                };
+            let [a_dest, b_dest, c_dest] = [(&a, 1), (&b, 2), (&c, 3)].map(|(identity, byte)| {
+                let destination = derived(identity, [byte; NAME_HASH_LEN]);
+                runtime
+                    .peers()
+                    .observe(sighting(&destination, identity, [byte; NAME_HASH_LEN]), now);
+                destination
+            });
+            let trust = runtime.trust();
+            trust.set_person_alias(&a, Some("build"), &[]).unwrap();
+            trust
+                .trust_destination(slot.as_ref(), &b_dest, TrustOptions::default(), now)
+                .unwrap();
+            assert!(
+                trust
+                    .record_advertised(&b, &b_dest, Some("review"), Some("b-box"))
+                    .unwrap()
+            );
+            trust.set_person_alias(&c, Some("carol"), &[]).unwrap();
+
+            let hashes = |identity: &str, destination: &str| {
+                format!("{} / {}", short(identity), short(destination))
+            };
+            for namer in [runtime.namer(), runtime.owner_namer()] {
+                assert_eq!(
+                    namer.who(Some(&a), &a_dest).to_string(),
+                    hashes(&a, &a_dest)
+                );
+                assert_eq!(
+                    namer.who(Some(&c), &c_dest).to_string(),
+                    format!("carol / {}", short(&c_dest))
+                );
+            }
+            assert_eq!(
+                runtime.namer().who(Some(&b), &b_dest).to_string(),
+                format!("{} / b-box", short(&b))
+            );
+            assert_eq!(
+                runtime.owner_namer().who(Some(&b), &b_dest).to_string(),
+                hashes(&b, &b_dest)
+            );
+
+            let names = runtime.address_names();
+            let you = runtime.fingerprint.clone();
+            let identity_of = |target: &NameTarget| match target {
+                NameTarget::Session { identity, .. }
+                | NameTarget::User { identity, .. }
+                | NameTarget::UserSession { identity, .. } => identity.clone(),
+            };
+            let build_not_yours = |name: &AddressName| {
+                name.name == "build"
+                    && !matches!(&name.target, NameTarget::Session { identity, .. } if *identity == you)
+            };
+            let review_of_b = |name: &AddressName| {
+                name.name.eq_ignore_ascii_case("review") && identity_of(&name.target) == b
+            };
+            assert!(!names.iter().any(build_not_yours), "{names:?}");
+            assert!(!names.iter().any(review_of_b), "{names:?}");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
+        /// The running sessions, the ended ones, `you` and the namer behind the user
+        /// names all come from one registry read, so they judge the same sessions alive.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn address_names_reads_the_instance_registry_once() {
+            let started = started_runtime("node-address-names-one-read").await;
+            let runtime = started.runtime.clone();
+            let desk = hex_lower(&[0x10; 16]);
+            instances::register(
+                &runtime.cache_dir,
+                "desk-id",
+                InstanceRow::started_now(desk.clone(), "desk".to_string(), None),
+            );
+
+            let before = instances::registry_reads();
+            let names = runtime.address_names();
+            assert_eq!(
+                instances::registry_reads() - before,
+                1,
+                "address_names must read the registry exactly once: {names:?}"
+            );
+            assert!(names.iter().any(|name| name.name == "desk"), "{names:?}");
+            runtime.shutdown().await.unwrap();
+            started.relay_handle.abort();
+        }
     }
 
     const REMEMBERED_PEER: &str = "0123456789abcdef0123456789abcdef";
@@ -24674,23 +23911,20 @@ mod tests {
         async fn a_refused_start_writes_no_own_grant_and_no_marker() {
             let port = closed_port().await;
             let tmp = TempDir::new("node-refused-start-no-seed");
-            let paths = mesh_paths(&tmp);
-            let trust_path = crate::mesh::mesh_config_dir(&paths.config_dir).join("trust.yaml");
+            let trust_path =
+                crate::mesh::mesh_config_dir(&mesh_paths(&tmp).config_dir).join("trust.yaml");
             let mut session = Session::default();
 
-            MeshRuntime::start(
-                &private_config(port),
-                true,
-                &mut session,
-                paths,
-                NodeOptions {
+            TestNode::untagged()
+                .rnsd_port(port)
+                .options(NodeOptions {
                     connect_timeout: Duration::from_millis(300),
                     ..NodeOptions::default()
-                },
-            )
-            .await
-            .err()
-            .expect("a closed relay port must be refused");
+                })
+                .start_in(&tmp, &mut session)
+                .await
+                .err()
+                .expect("a closed relay port must be refused");
 
             let written = std::fs::read_to_string(&trust_path).unwrap_or_default();
             assert!(!written.contains("self_trust_seeded"), "{written}");
@@ -25140,7 +24374,7 @@ mod tests {
                 ttl_hours: 1,
                 ..EnvoyMemoryConfig::default()
             },
-            ..private_config(addr.port())
+            ..rnsd_config(addr.port())
         };
         let mut session = Session::default();
         let instance_id = session.ensure_mesh_instance_id().to_string();
@@ -25169,10 +24403,11 @@ mod tests {
             "a save never evicts the thread it writes, so the stale one is planted"
         );
 
-        let runtime =
-            MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-                .await
-                .unwrap();
+        let runtime = TestNode::untagged()
+            .config(config)
+            .start_in(&tmp, &mut session)
+            .await
+            .unwrap();
 
         let store = runtime
             .envoy_memory()
@@ -25223,17 +24458,18 @@ mod tests {
                 prune_unused_after_days: Some(30),
                 ..EnvoyMemoryConfig::default()
             },
-            ..private_config(addr.port())
+            ..rnsd_config(addr.port())
         };
         let mut session = Session::default();
         let instance_id = session.ensure_mesh_instance_id().to_string();
         let running = plant_year_old_store(&paths, &instance_id);
         let other = plant_year_old_store(&paths, "inst-other");
 
-        let runtime =
-            MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-                .await
-                .unwrap();
+        let runtime = TestNode::untagged()
+            .config(config)
+            .start_in(&tmp, &mut session)
+            .await
+            .unwrap();
 
         let deadline = Instant::now() + Duration::from_secs(10);
         while other.dir().exists() && Instant::now() < deadline {
@@ -25251,15 +24487,16 @@ mod tests {
         let (addr, relay_handle, _) = loopback_relay().await;
         let tmp = TempDir::new("node-envoy-store-no-sweep");
         let paths = mesh_paths(&tmp);
-        let config = private_config(addr.port());
+        let config = rnsd_config(addr.port());
         assert_eq!(config.envoy_memory.prune_unused_after_days, None);
         let mut session = Session::default();
         let other = plant_year_old_store(&paths, "inst-other");
 
-        let runtime =
-            MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-                .await
-                .unwrap();
+        let runtime = TestNode::untagged()
+            .config(config)
+            .start_in(&tmp, &mut session)
+            .await
+            .unwrap();
         tokio::time::sleep(Duration::from_millis(500)).await;
         runtime.shutdown().await.unwrap();
         relay_handle.abort();
@@ -25429,7 +24666,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -25441,7 +24678,7 @@ mod tests {
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".into()],
                     question: String::new(),
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-a")
                 },
                 then,
@@ -25456,7 +24693,7 @@ mod tests {
         };
         settle().await;
         assert!(
-            idle.pushed.lock().is_empty(),
+            idle.notes().is_empty(),
             "the immediate first tick is skipped"
         );
         assert!(store.get("stale-q").unwrap().is_some());
@@ -25467,7 +24704,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         {
-            let pushed = idle.pushed.lock();
+            let pushed = idle.notes();
             assert_eq!(
                 pushed
                     .iter()
@@ -25514,7 +24751,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -25540,11 +24777,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.pushed
-                .lock()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [format!(
                 "question stale-q from {id8} / {dest8} expired unanswered"
             )]
@@ -25566,7 +24799,7 @@ mod tests {
         let store = slot.inbound_store().unwrap();
         let then = SystemTime::now() - Duration::from_secs(8 * 86_400);
         let stale = InboundRecord {
-            received_at: rfc3339_utc(then),
+            received_at: Rfc3339::at(then),
             ..inbound_record("stale-q")
         };
         store.upsert(stale.clone(), then).unwrap();
@@ -25586,7 +24819,7 @@ mod tests {
         assert_eq!(err.to_string(), already_closed("stale-q").to_string());
 
         assert_eq!(store.get("stale-q").unwrap(), Some(stale));
-        assert!(idle.pushed.lock().is_empty(), "nothing is announced here");
+        assert!(idle.notes().is_empty(), "nothing is announced here");
         assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
     }
 
@@ -25723,6 +24956,43 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// The fork's first announce has `ANNOUNCE_STAMP_GRACE` of its own, as every other
+    /// first announce does: one whose stamp takes longer than `REKEY_GRACE` still goes out
+    /// during the re-key rather than at the next heartbeat, an hour away.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rekey_whose_announce_outlasts_the_rekey_grace_still_announces_the_fork() {
+        let started = started_runtime("node-rekey-slow-announce").await;
+        let runtime = &started.runtime;
+        let fork_id = fresh_instance_id();
+        let fork_hash = SingleInputDestination::new(
+            runtime.transport_identity.clone(),
+            session_destination_name(&fork_id),
+        )
+        .desc
+        .address_hash;
+        delay_next_announce_of(fork_hash, REKEY_GRACE + Duration::from_secs(1));
+        let before = runtime.last_announce_at();
+
+        runtime
+            .rekey(ForkRekey {
+                original_instance_id: Some(runtime.instance_id().await),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(runtime.destination_hash().await, fork_hash.to_hex_string());
+        assert!(
+            runtime.destination.lock().await.last_announce.is_some(),
+            "the fork was announced during the re-key"
+        );
+        assert_ne!(runtime.last_announce_at(), before);
+
+        runtime.shutdown().await.unwrap();
+        started.relay_handle.abort();
+    }
+
     /// A peer's refusal tells the owner on the other side which destination to trust:
     /// this node's current one. After a re-key (a `.session` switch moves the node to a
     /// fork instance) the sentence and the tool's `next_action` name the fork's
@@ -25734,7 +25004,7 @@ mod tests {
         let runtime = &started.runtime;
         let peer = "ab".repeat(16);
         let old_hash = runtime.destination_hash().await;
-        let before = runtime.remote_refusal(&peer).to_string();
+        let before = runtime.decline(DeclineKind::Refused, &peer).to_string();
         assert_eq!(before.matches(&old_hash).count(), 3, "{before}");
 
         runtime
@@ -25747,7 +25017,7 @@ mod tests {
         let new_hash = runtime.destination_hash().await;
         assert_ne!(new_hash, old_hash);
 
-        let refusal = runtime.remote_refusal(&peer);
+        let refusal = runtime.decline(DeclineKind::Refused, &peer);
         let sentence = refusal.to_string();
         assert!(
             !sentence.contains(&old_hash),
@@ -26167,7 +25437,7 @@ mod tests {
         sender.send(SharedInstanceEvent::Connecting).await.unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
 
-        let outcome = await_local_start(&mut events, deadline, false, &endpoint).await;
+        let outcome = await_local_start(&mut events, deadline, &endpoint).await;
 
         assert_eq!(outcome, LocalStart::NotConnected { dial_failure: None });
         assert!(tokio::time::Instant::now() >= deadline);
@@ -26175,36 +25445,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_local_start_wait_beside_other_interfaces_reads_past_a_dial_failure_to_the_deadline()
-    {
-        let endpoint = start_wait_endpoint();
-        let (sender, mut events) = mpsc::channel(4);
-        sender.send(SharedInstanceEvent::Connecting).await.unwrap();
-        sender
-            .send(SharedInstanceEvent::DialFailed {
-                reason: DialFailureKind::Refused,
-            })
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
-
-        let outcome = await_local_start(&mut events, deadline, false, &endpoint).await;
-
-        assert_eq!(
-            outcome,
-            LocalStart::NotConnected {
-                dial_failure: Some(DialFailure {
-                    reason: "nothing is listening at 127.0.0.1:37428".to_string(),
-                    advice: DialAdvice::StartRnsd,
-                }),
-            }
-        );
-        assert!(tokio::time::Instant::now() >= deadline);
-        drop(sender);
-    }
-
-    #[tokio::test]
-    async fn a_local_start_wait_alone_ends_on_the_first_dial_failure() {
+    async fn a_local_start_wait_ends_on_the_first_dial_failure() {
         let endpoint = start_wait_endpoint();
         let (sender, mut events) = mpsc::channel(4);
         sender
@@ -26217,10 +25458,10 @@ mod tests {
 
         let outcome = tokio::time::timeout(
             Duration::from_secs(1),
-            await_local_start(&mut events, deadline, true, &endpoint),
+            await_local_start(&mut events, deadline, &endpoint),
         )
         .await
-        .expect("the first dial failure ends a lone rnsd's wait");
+        .expect("the first dial failure ends the wait");
 
         assert_eq!(
             outcome,
@@ -26240,16 +25481,13 @@ mod tests {
         let (sender, mut events) = mpsc::channel(4);
         for event in [
             SharedInstanceEvent::Connecting,
-            SharedInstanceEvent::DialFailed {
-                reason: DialFailureKind::Refused,
-            },
             SharedInstanceEvent::Connected,
         ] {
             sender.send(event).await.unwrap();
         }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
-        let outcome = await_local_start(&mut events, deadline, false, &endpoint).await;
+        let outcome = await_local_start(&mut events, deadline, &endpoint).await;
 
         assert_eq!(outcome, LocalStart::Connected);
         drop(sender);
@@ -26263,44 +25501,61 @@ mod tests {
         drop(sender);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
-        let outcome = await_local_start(&mut events, deadline, false, &endpoint).await;
+        let outcome = await_local_start(&mut events, deadline, &endpoint).await;
 
         assert_eq!(outcome, LocalStart::StoppedReporting);
     }
 
-    /// Attaching a second shared instance is refused by the transport, so nothing is
-    /// left to retry the entry: its row reads `unreachable` with the attach's reason
-    /// and never `retrying`.
+    /// A stopped transport refuses an announce with `StampUnavailable`, the error an
+    /// announce whose stamp could not be ground gets too; it reads as any other announce
+    /// that could not be built.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_local_rnsd_the_transport_cannot_attach_reads_unreachable_and_not_retrying() {
+    async fn an_announce_without_a_stamp_fails_as_an_unbuilt_announce() {
         let identity = TransportIdentity::new_from_rand(OsRng);
-        let transport = Transport::new(TransportConfig::new(SCOPE_APP_NAME, &identity, false));
+        let transport = Transport::new(transport_config(SCOPE_APP_NAME, &identity, false));
+        let dest = transport
+            .register_destination(SingleInputDestination::new(
+                identity,
+                session_destination_name("unstamped"),
+            ))
+            .await;
+        let hash = dest.lock().await.desc.address_hash;
+        transport.stop().await;
+
+        let err = announce_destination(&transport, &dest, &hash, b"", &ArcSwapOption::empty())
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Failed to build the mesh announce for destination {}: stamp unavailable",
+                hash.to_hex_string()
+            )
+        );
+    }
+
+    /// Attaching a second shared instance is refused by the transport, and the start is
+    /// refused with the attach's reason.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_local_rnsd_the_transport_cannot_attach_is_not_reached() {
+        let identity = TransportIdentity::new_from_rand(OsRng);
+        let transport = Transport::new(transport_config(SCOPE_APP_NAME, &identity, false));
         let first = LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 1)));
         let _held = attach_local(&transport, &first).await.unwrap();
         let endpoint = LocalEndpoint::Tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 2)));
 
-        let joined = join_local(&transport, &endpoint, Duration::from_millis(300), false).await;
+        let joined = join_local(&transport, &endpoint, Duration::from_millis(300)).await;
 
-        let Joined::NotReached { reason, message } = &joined else {
-            panic!("a second attach must not reach: {}", joined.start_state());
+        let Joined::NotReached { message } = &joined else {
+            panic!("a second attach must not reach");
         };
         assert!(
-            reason.starts_with("attach to the shared instance failed: "),
-            "{reason}"
-        );
-        assert!(
-            message.starts_with("Local rnsd at 127.0.0.1:2 (type: local) is not reachable: "),
+            message.starts_with(
+                "Local rnsd at 127.0.0.1:2 is not reachable: attach to the shared instance failed: "
+            ),
             "{message}"
         );
-        let state = joined.start_state();
-        assert_eq!(
-            state,
-            InterfaceState::Unreachable {
-                reason: reason.clone(),
-                retrying: false,
-            }
-        );
-        assert!(!state.to_string().contains("retrying"), "{state}");
         transport.stop().await;
     }
 
@@ -26341,15 +25596,53 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// The answered question has no reply, so reopening the pending file would drop it
+    /// and rewrite the file; a refused install must not get that far.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_second_install_leaves_the_pending_file_unread() {
+        let started = started_runtime("node-install-twice-pending").await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let store = PendingStore::new(
+            started.runtime.cache_dir(),
+            &started.runtime.current_instance_id(),
+        );
+        store
+            .upsert(
+                PendingRecord {
+                    state: PendingState::Answered,
+                    ..pending("q-answered")
+                },
+                SystemTime::now(),
+            )
+            .unwrap();
+        let before = std::fs::read(store.path()).unwrap();
+
+        let err = slot
+            .install(started.runtime.clone())
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(err, MESH_ALREADY_ON);
+        assert_eq!(std::fs::read(store.path()).unwrap(), before);
+        reopen_pending(&store);
+        assert_ne!(
+            std::fs::read(store.path()).unwrap(),
+            before,
+            "a reopen would have rewritten the file"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
     /// `install` attaches the slot to the trust list as well as to the knock gate, so a key
     /// change the list notes reaches the same sink a knock would.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_key_change_noted_after_install_reaches_the_slots_sink() {
         let started = started_runtime("node-install-key-change").await;
-        let slot = Arc::new(MeshSlot::default());
-        let notifier = Arc::new(RecordingSink::default());
-        slot.set_notifier(Arc::clone(&notifier) as Arc<dyn NotificationSink>);
+        let (slot, notifier) = notified_slot();
         slot.install(started.runtime.clone()).unwrap();
         let now = SystemTime::now();
         let origin = [9u8; NAME_HASH_LEN];
@@ -26383,7 +25676,7 @@ mod tests {
         );
 
         assert_eq!(marked.len(), 1);
-        let received = notifier.0.lock().clone();
+        let received = notifier.received().clone();
         assert_eq!(received.len(), 1, "{received:#?}");
         let line = &received[0].lines()[0];
         assert!(line.contains("presented under"), "{line}");
@@ -26453,7 +25746,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("stale-q")
                 },
                 then,
@@ -26465,7 +25758,7 @@ mod tests {
             .upsert(
                 InboundRecord {
                     question: "an earlier asking".to_string(),
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..inbound_record("fresh")
                 },
                 then,
@@ -26482,11 +25775,7 @@ mod tests {
         let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
         let id8 = &hex_lower(&PEER_IDENTITY)[..8];
         assert_eq!(
-            idle.pushed
-                .lock()
-                .iter()
-                .map(|note| note.text.plain())
-                .collect::<Vec<_>>(),
+            idle.texts(),
             [
                 format!("question stale-q from {id8} / {dest8} expired unanswered"),
                 format!("question fresh from {id8} / {dest8} expired unanswered"),
@@ -26520,29 +25809,20 @@ mod tests {
     /// carry handing that reading to `adopt_from`.
     #[test]
     fn the_rekey_sweeps_and_carries_on_one_reading_of_the_clock() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
-
-        let opener = "async fn rekey(&self, rekey: ForkRekey)";
-        let body = production
-            .match_indices(opener)
-            .map(|(start, _)| {
-                let end = start
-                    + [
-                        "\n    pub(crate) fn ",
-                        "\n    pub(crate) async fn ",
-                        "\n    fn ",
-                    ]
-                    .iter()
-                    .filter_map(|next| production[start + opener.len()..].find(next))
-                    .min()
-                    .expect("another method follows the re-key")
-                    + opener.len();
-                &production[start..end]
-            })
-            .find(|body| body.contains("adopt_from("))
-            .expect("the slot's re-key carries the inbound rows");
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let mut carrying: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("rekey", &roots)
+                .into_iter()
+                .filter(|rekey| rekey.text.contains("adopt_from("))
+                .collect();
+        assert_eq!(
+            carrying.len(),
+            1,
+            "exactly one `rekey` in the node carries the inbound rows"
+        );
+        let rekey = carrying.remove(0);
+        let body = rekey.text.as_str();
         let before_grants = &body[..body
             .find("rebind_grants(")
             .expect("the grants are rebound after the inbound carry")];
@@ -26575,6 +25855,69 @@ mod tests {
             "the carry hands adopt_from the same reading"
         );
         assert_eq!(before_grants.matches("carry();").count(), 2);
+    }
+
+    /// Every announce bounded by `ANNOUNCE_STAMP_GRACE` names it as the budget it ran out
+    /// of. No seam holds the real transport's announce for 30 s, so the pin is on the shape:
+    /// each timeout message formats `ANNOUNCE_STAMP_GRACE.as_secs()` and nothing else.
+    #[test]
+    fn the_announce_timeouts_print_the_announce_stamp_grace() {
+        assert_eq!(ANNOUNCE_STAMP_GRACE, Duration::from_secs(30));
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let restart = "\"The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh\"";
+        for (function, template) in [
+            (
+                "start",
+                "\"The mesh session's first announce for destination {} was not sent within {}s\"",
+            ),
+            ("announce_now", restart),
+            ("announce_on_connect", restart),
+            (
+                "rekey",
+                "\"Mesh node {} did not announce fork instance {} within {}s of re-keying; the heartbeat will announce it\"",
+            ),
+        ] {
+            let printing: Vec<source_scan::Function> =
+                source_scan::function_definitions_named(function, &roots)
+                    .into_iter()
+                    .filter(|found| found.text.contains(template))
+                    .collect();
+            assert_eq!(
+                printing.len(),
+                1,
+                "exactly one `{function}` in the node prints {template}"
+            );
+            let (_, after) = printing[0].text.split_once(template).unwrap();
+            let arguments = macro_arguments(after);
+            assert!(
+                arguments
+                    .trim_end()
+                    .trim_end_matches(',')
+                    .ends_with("ANNOUNCE_STAMP_GRACE.as_secs()"),
+                "`{function}` prints {template} with the arguments {arguments}"
+            );
+            assert_eq!(arguments.matches(".as_secs()").count(), 1, "{arguments}");
+        }
+    }
+
+    /// The rest of a macro call after its template: everything up to the parenthesis
+    /// that closes the call.
+    fn macro_arguments(after_template: &str) -> &str {
+        let mut depth = 1;
+        for (at, c) in after_template.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &after_template[..at];
+                    }
+                }
+                _ => {}
+            }
+        }
+        panic!("the macro call never closes: {after_template}");
     }
 
     #[cfg(unix)]
@@ -27019,6 +26362,67 @@ mod tests {
                 .is_granted(&peer, "docs/fork.md", now)
                 .unwrap(),
             "the refund landed in the fork's own file"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A fork keeps its own card-fetch stops: a refusal recorded after the re-key lands
+    /// in the fork's card-refusals file and not the original's, the cadence holds the
+    /// fork's stops rather than the original's, and what it heard in this run is kept.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rekey_rebinds_the_card_refusals_to_the_fork_instance() {
+        use crate::mesh::card_refusals::{load_card_refusals, save_card_refusals};
+        use crate::mesh::test_support::derived_sighting;
+
+        let started = started_runtime("node-rekey-card-refusals").await;
+        let runtime = &started.runtime;
+        let cache_dir = runtime.cache_dir().to_path_buf();
+        let original_id = runtime.current_instance_id();
+        let fork_id = fresh_instance_id();
+        let [original_stop, fork_stop, stopped_after] =
+            ["original", "fork", "after"].map(|whose| {
+                let sighting = derived_sighting(&format!("node-rekey-card-refusals-{whose}"), None);
+                let destination = sighting.destination_hash.clone();
+                runtime.peers().observe(sighting, SystemTime::now());
+                destination
+            });
+        let cadence = runtime.card_cadence();
+        cadence.note_heard(&original_stop);
+        cadence.refused(&original_stop);
+        let original_file = card_refusals_path(&cache_dir, &original_id);
+        let fork_file = card_refusals_path(&cache_dir, &fork_id);
+        save_card_refusals(&fork_file, std::slice::from_ref(&fork_stop));
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+
+        slot.rekey(ForkRekey {
+            original_instance_id: Some(original_id),
+            fork_instance_id: fork_id,
+        })
+        .await
+        .unwrap();
+        cadence.refused(&stopped_after);
+
+        assert_eq!(
+            load_card_refusals(&original_file).unwrap().to_vec(),
+            std::slice::from_ref(&original_stop),
+            "the fork's refusal is not written to the original's file"
+        );
+        assert_eq!(
+            load_card_refusals(&fork_file).unwrap().to_vec(),
+            [fork_stop.clone(), stopped_after.clone()],
+            "the fork's refusal lands in the fork's own file"
+        );
+        assert!(cadence.is_refused(&fork_stop), "the fork's stops are held");
+        assert!(
+            !cadence.is_refused(&original_stop),
+            "the original's stops stay the original's"
+        );
+        assert!(
+            cadence.heard_in_run(&original_stop),
+            "what the run heard is kept across the re-key"
         );
         assert!(slot.stop().await.unwrap());
         started.relay_handle.abort();
@@ -27648,6 +27052,642 @@ mod tests {
         started.relay_handle.abort();
     }
 
+    /// A fork grants file the store cannot read, so a re-key to `fork_id` fails opening
+    /// the fork's grants.
+    #[cfg(unix)]
+    fn write_unreadable_fork_grants(cache_dir: &Path, fork_id: &str) {
+        let fork_store = GrantStore::new(cache_dir, fork_id);
+        std::fs::create_dir_all(fork_store.path().parent().unwrap()).unwrap();
+        std::fs::write(fork_store.path(), "not a grant record\n").unwrap();
+    }
+
+    /// A fork sent-threads list at a version this build does not write, so a re-key to
+    /// `fork_id` opens the fork's grants and then fails on its threads.
+    #[cfg(unix)]
+    fn write_newer_fork_sent_threads(cache_dir: &Path, fork_id: &str) {
+        let fork_path = SentThreads::open(cache_dir, fork_id)
+            .unwrap()
+            .path()
+            .to_path_buf();
+        std::fs::create_dir_all(fork_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &fork_path,
+            br#"{"version": 2, "sent": ["m-fork"], "received": []}"#,
+        )
+        .unwrap();
+    }
+
+    /// A fork card-refusal list that is not JSON, so a re-key to `fork_id` opens the
+    /// fork's grants and sent-threads list and then fails on its card refusals.
+    #[cfg(unix)]
+    fn write_unreadable_fork_card_refusals(cache_dir: &Path, fork_id: &str) {
+        let fork_path = card_refusals_path(cache_dir, fork_id);
+        std::fs::create_dir_all(fork_path.parent().unwrap()).unwrap();
+        std::fs::write(&fork_path, "not a card-refusal list\n").unwrap();
+    }
+
+    #[cfg(unix)]
+    type WriteRefusingFile = fn(&Path, &str);
+
+    /// The fork files a re-key opens that can refuse it: the grants first, then the
+    /// sent-threads list once the grants were rebound, then the card refusals.
+    #[cfg(unix)]
+    const REFUSING_FORK_FILES: [(&str, WriteRefusingFile); 3] = [
+        ("grants", write_unreadable_fork_grants),
+        ("sent-threads", write_newer_fork_sent_threads),
+        ("card-refusals", write_unreadable_fork_card_refusals),
+    ];
+
+    /// A re-key refused by the fork's grant store says so first: the outermost message is
+    /// the sentence telling the user the original is still served, with the store's own
+    /// error chained beneath it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_grants_refusal_leads_with_the_original_still_served() {
+        let started = started_runtime("node-rekey-grants-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        write_unreadable_fork_grants(&cache_dir, &fork_id);
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's grant store could not be opened, so the session still serves the original instance";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| !cause.is_empty()),
+            "the store's error is chained beneath: {chain}"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by the fork's sent-threads list says so first, with what to do,
+    /// and serves the very grant store it displaced rather than one reopened from disk.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_sent_threads_refusal_leads_with_the_fix_and_restores_the_same_grants() {
+        let started = started_runtime("node-rekey-sent-threads-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let grants_before = started.runtime.serving().grants();
+        write_newer_fork_sent_threads(&cache_dir, &fork_id);
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's sent-threads list could not be opened, so the session still serves the original instance and its grants. Move the fork's sent-threads file named below aside, then fork again.";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| !cause.is_empty()),
+            "the list's error is chained beneath: {chain}"
+        );
+        assert!(
+            Arc::ptr_eq(&grants_before, &started.runtime.serving().grants()),
+            "the displaced grant store itself is served again"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by the fork's card-refusal list says so first, with what to do,
+    /// names the refused file beneath it and leaves that file as it was.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fork_card_refusals_refusal_leads_with_the_fix() {
+        let started = started_runtime("node-rekey-card-refusals-wording").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let fork_id = fresh_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        write_unreadable_fork_card_refusals(&cache_dir, &fork_id);
+        let fork_path = card_refusals_path(&cache_dir, &fork_id);
+        let planted = std::fs::read(&fork_path).unwrap();
+
+        let err = slot
+            .rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+        let outermost = "The fork's card-refusal list could not be opened, so the session still serves the original instance, its grants and its sent threads. Move the fork's card-refusals file named below aside, then fork again.";
+        assert_eq!(err.to_string(), outermost);
+        let chain = format!("{err:#}");
+        assert!(
+            chain
+                .strip_prefix(outermost)
+                .and_then(|rest| rest.strip_prefix(": "))
+                .is_some_and(|cause| cause.contains(&fork_path.display().to_string())),
+            "the list's error, naming the file, is chained beneath: {chain}"
+        );
+        assert_eq!(
+            std::fs::read(&fork_path).unwrap(),
+            planted,
+            "the refused file is left as it was"
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key refused by a fork file puts back the original's pending and inbound
+    /// stores as they are on disk, not as the slot last held them: a question only the
+    /// original's pending file holds is open afterwards, and the inbound store is a new
+    /// one on the original's file that sees what was filed there.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_fork_rereads_the_original_pending_and_inbound_from_disk() {
+        for (refusing, write_refusing_file) in REFUSING_FORK_FILES {
+            let started = started_runtime(&format!("node-rekey-reread-{refusing}")).await;
+            let cache_dir = started.runtime.cache_dir().to_path_buf();
+            let original_id = started.runtime.current_instance_id();
+            let fork_id = fresh_instance_id();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(started.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            PendingStore::new(&cache_dir, &original_id)
+                .upsert(pending("q-on-disk"), now)
+                .unwrap();
+            assert!(
+                !slot.correlations().is_open("q-on-disk"),
+                "the slot does not hold the question written behind its back"
+            );
+            let inbound_before = slot.inbound_store().unwrap();
+            InboundStore::new(&cache_dir, &original_id)
+                .upsert(inbound_record("in-on-disk"), now)
+                .unwrap();
+            write_refusing_file(&cache_dir, &fork_id);
+
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(original_id.clone()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert!(
+                slot.correlations().is_open("q-on-disk"),
+                "{refusing}: the original's pending file was read again"
+            );
+            let inbound_after = slot.inbound_store().unwrap();
+            assert!(
+                !Arc::ptr_eq(&inbound_before, &inbound_after),
+                "{refusing}: the inbound store was opened again"
+            );
+            assert_eq!(
+                inbound_after.path(),
+                InboundStore::new(&cache_dir, &original_id).path(),
+                "{refusing}"
+            );
+            assert!(
+                inbound_after.get("in-on-disk").unwrap().is_some(),
+                "{refusing}: the reopened store reads the original's file"
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
+    /// A re-key refused by a fork file never touches the envoy memory: the original's
+    /// store stays bound and the fork's store is not pruned, since rebinding it would
+    /// have pruned it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_fork_keeps_the_original_envoy_memory_and_leaves_the_fork_unpruned() {
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ttl_hours: 1,
+            ..EnvoyMemoryConfig::default()
+        };
+        for (refusing, write_refusing_file) in REFUSING_FORK_FILES {
+            let started =
+                started_runtime_with(&format!("node-rekey-envoy-memory-kept-{refusing}"), |c| {
+                    c.envoy_memory = config.clone();
+                })
+                .await;
+            let cache_dir = started.runtime.cache_dir().to_path_buf();
+            let fork_id = fresh_instance_id();
+            let bound_before = started
+                .runtime
+                .envoy_memory()
+                .expect("an enabled store is opened at start");
+            let fork_store = EnvoySessions::open(&cache_dir, &fork_id, &config).unwrap();
+            fork_store
+                .save(
+                    REMEMBERED_PEER,
+                    &remembered_from(),
+                    "stale",
+                    peer_turns(),
+                    two_hours_ago(),
+                )
+                .unwrap();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(started.runtime.clone()).unwrap();
+            write_refusing_file(&cache_dir, &fork_id);
+
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(started.runtime.current_instance_id()),
+                fork_instance_id: fork_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert!(
+                Arc::ptr_eq(&bound_before, &started.runtime.envoy_memory().unwrap()),
+                "{refusing}: the original's store is still the one bound"
+            );
+            assert!(
+                remembered_record(&fork_store, "stale").exists(),
+                "{refusing}: the fork's store was never rebound, so never pruned"
+            );
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
+    /// Messages parked for the envoy are filed as left behind by the fork only once a
+    /// re-key takes: after a refused one the original still serves and they stay parked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_rekey_that_takes_files_the_parked_messages() {
+        let started = started_runtime("node-rekey-files-held").await;
+        let cache_dir = started.runtime.cache_dir().to_path_buf();
+        let original_id = started.runtime.current_instance_id();
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let message = peer_message(PeerKind::Message, "m-parked", None);
+        let received = ReceivedFacts::of(&message);
+        slot.held
+            .lock()
+            .entry(message.source_identity.clone())
+            .or_default()
+            .push_back(HeldMessage { message, received });
+        slot.held_count.fetch_add(1, Ordering::SeqCst);
+        let unreadable_grants_fork = fresh_instance_id();
+        write_unreadable_fork_grants(&cache_dir, &unreadable_grants_fork);
+
+        for (refused, original_instance_id, fork_instance_id) in [
+            (
+                "the wrong original",
+                fresh_instance_id(),
+                fresh_instance_id(),
+            ),
+            (
+                "an unreadable fork grants file",
+                original_id.clone(),
+                unreadable_grants_fork,
+            ),
+        ] {
+            slot.rekey(ForkRekey {
+                original_instance_id: Some(original_instance_id),
+                fork_instance_id,
+            })
+            .await
+            .unwrap_err();
+
+            assert_eq!(
+                slot.held_count.load(Ordering::SeqCst),
+                1,
+                "{refused}: still parked"
+            );
+            assert_eq!(slot.peer_inbox().len(), 0, "{refused}: nothing filed");
+        }
+
+        slot.rekey(ForkRekey {
+            original_instance_id: Some(original_id),
+            fork_instance_id: fresh_instance_id(),
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
+        assert!(slot.held.lock().is_empty());
+        let (envelopes, _) = slot.peer_inbox().drain();
+        assert_eq!(peer_ids(&envelopes), ["m-parked"]);
+        assert!(
+            idle.texts()
+                .iter()
+                .any(|text| text.starts_with("the session forked before the envoy could run; ")),
+            "{:?}",
+            idle.texts()
+        );
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A re-key one refused row asks for, with the fork lock it holds until the re-key
+    /// has been refused.
+    #[cfg(unix)]
+    type RefusedRekey = (ForkRekey, Option<InstanceLock>);
+
+    #[cfg(unix)]
+    type RefuseRekey = fn(&Path, &str, &str) -> RefusedRekey;
+
+    #[cfg(unix)]
+    fn rekey_from_to(original_id: &str, fork_id: &str) -> ForkRekey {
+        ForkRekey {
+            original_instance_id: Some(original_id.to_string()),
+            fork_instance_id: fork_id.to_string(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn refused_by_unreadable_fork_grants(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_unreadable_fork_grants(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_newer_fork_sent_threads(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_newer_fork_sent_threads(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_unreadable_fork_card_refusals(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        write_unreadable_fork_card_refusals(cache_dir, fork_id);
+        (rekey_from_to(original_id, fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_the_wrong_original(_: &Path, _: &str, fork_id: &str) -> RefusedRekey {
+        (rekey_from_to(&fresh_instance_id(), fork_id), None)
+    }
+
+    #[cfg(unix)]
+    fn refused_by_the_held_fork_lock(
+        cache_dir: &Path,
+        original_id: &str,
+        fork_id: &str,
+    ) -> RefusedRekey {
+        let held = InstanceLock::acquire(cache_dir, fork_id).unwrap();
+        (rekey_from_to(original_id, fork_id), Some(held))
+    }
+
+    /// Every step of a re-key that can refuse it: the three fork files, opened before
+    /// the node re-keys, and the runtime's own re-key after every store was rebound.
+    #[cfg(unix)]
+    const REFUSED_REKEYS: [(&str, RefuseRekey); 5] = [
+        ("fork grants unreadable", refused_by_unreadable_fork_grants),
+        (
+            "fork sent-threads newer",
+            refused_by_newer_fork_sent_threads,
+        ),
+        (
+            "fork card refusals unreadable",
+            refused_by_unreadable_fork_card_refusals,
+        ),
+        ("wrong original", refused_by_the_wrong_original),
+        ("fork lock held", refused_by_the_held_fork_lock),
+    ];
+
+    /// Wherever a re-key is refused, the slot is left on the original exactly as it was:
+    /// the same instance, the very grant store, sent-threads list and envoy memory it
+    /// served, its card-fetch stops kept in and written to its own card-refusals file,
+    /// its open questions, its inbound file, and its parked messages still parked.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
+        use crate::mesh::card_refusals::load_card_refusals;
+        use crate::mesh::test_support::derived_sighting;
+
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ttl_hours: 1,
+            ..EnvoyMemoryConfig::default()
+        };
+        for (refused, refuse) in REFUSED_REKEYS {
+            let started = started_runtime_with(
+                &format!("node-rekey-scope-kept-{}", refused.replace(' ', "-")),
+                |c| c.envoy_memory = config.clone(),
+            )
+            .await;
+            let runtime = &started.runtime;
+            let cache_dir = runtime.cache_dir().to_path_buf();
+            let original_id = runtime.current_instance_id();
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(runtime.clone()).unwrap();
+            slot.correlations().open(pending("q-original")).unwrap();
+            let message = peer_message(PeerKind::Message, "m-parked", None);
+            let received = ReceivedFacts::of(&message);
+            slot.held
+                .lock()
+                .entry(message.source_identity.clone())
+                .or_default()
+                .push_back(HeldMessage { message, received });
+            slot.held_count.fetch_add(1, Ordering::SeqCst);
+            let grants_before = runtime.serving().grants();
+            let sent_threads_before = runtime.sent_threads();
+            let envoy_memory_before = runtime
+                .envoy_memory()
+                .expect("an enabled store is opened at start");
+            let inbound_path_before = slot.inbound_store().unwrap().path().to_path_buf();
+            let [stopped_before, stopped_after] = ["before", "after"].map(|when| {
+                let sighting = derived_sighting(
+                    &format!("node-rekey-scope-kept-{}-{when}", refused.replace(' ', "-")),
+                    None,
+                );
+                let destination = sighting.destination_hash.clone();
+                runtime.peers().observe(sighting, SystemTime::now());
+                destination
+            });
+            let cadence = runtime.card_cadence();
+            cadence.refused(&stopped_before);
+            let fork_id = fresh_instance_id();
+            let fork_refusals = card_refusals_path(&cache_dir, &fork_id);
+            let (rekey, held_lock) = refuse(&cache_dir, &original_id, &fork_id);
+            let fork_refusals_before = std::fs::read(&fork_refusals).ok();
+
+            slot.rekey(rekey).await.unwrap_err();
+            drop(held_lock);
+            cadence.refused(&stopped_after);
+
+            assert_eq!(
+                runtime.current_instance_id(),
+                original_id,
+                "{refused}: the original instance is still served"
+            );
+            assert!(
+                cadence.is_refused(&stopped_before) && cadence.is_refused(&stopped_after),
+                "{refused}: the original's card-fetch stops are still held"
+            );
+            assert_eq!(
+                load_card_refusals(&card_refusals_path(&cache_dir, &original_id))
+                    .unwrap()
+                    .to_vec(),
+                [stopped_before.clone(), stopped_after.clone()],
+                "{refused}: a stop recorded after the refusal is written to the original's file"
+            );
+            assert_eq!(
+                std::fs::read(&fork_refusals).ok(),
+                fork_refusals_before,
+                "{refused}: the fork's card-refusals file is not written"
+            );
+            assert!(
+                Arc::ptr_eq(&grants_before, &runtime.serving().grants()),
+                "{refused}: the original's grant store itself is served"
+            );
+            assert!(
+                Arc::ptr_eq(&sent_threads_before, &runtime.sent_threads()),
+                "{refused}: the original's sent-threads list itself records"
+            );
+            assert!(
+                Arc::ptr_eq(&envoy_memory_before, &runtime.envoy_memory().unwrap()),
+                "{refused}: the original's envoy memory itself is bound"
+            );
+            assert!(
+                slot.correlations().is_open("q-original"),
+                "{refused}: the original's question is still open"
+            );
+            assert_eq!(
+                slot.inbound_store().unwrap().path(),
+                inbound_path_before,
+                "{refused}: the inbound store is the original's file"
+            );
+            assert_eq!(
+                slot.held_count.load(Ordering::SeqCst),
+                1,
+                "{refused}: still parked"
+            );
+            assert_eq!(slot.peer_inbox().len(), 0, "{refused}: nothing filed");
+            assert!(slot.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+    }
+
+    /// The fork's grant store is opened at its own reading of the clock, taken when the
+    /// grants are rebound, not the `now` the sweep and the carries share.
+    #[test]
+    fn the_rekey_opens_the_fork_grants_at_its_own_reading_of_the_clock() {
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let carrying: Vec<source_scan::Function> =
+            source_scan::function_definitions_named("rekey", &roots)
+                .into_iter()
+                .filter(|rekey| rekey.text.contains("adopt_from("))
+                .collect();
+        assert_eq!(
+            carrying.len(),
+            1,
+            "exactly one `rekey` in the node carries the inbound rows"
+        );
+        let (_, after) = carrying[0]
+            .text
+            .split_once("rebind_grants(")
+            .expect("the re-key rebinds the grants");
+        let arguments = macro_arguments(after);
+
+        assert!(
+            arguments.contains("SystemTime::now()"),
+            "the grants are opened at a fresh reading: {arguments}"
+        );
+        assert!(
+            !arguments
+                .split(',')
+                .any(|argument| argument.trim() == "now"),
+            "the grants are not opened at the shared reading: {arguments}"
+        );
+    }
+
+    /// A refused re-key puts the original's stores back only after its pending and
+    /// inbound stores were re-read from disk, and does so from one place: the rollback.
+    /// The stores go back in the order the fork rebind took them.
+    #[test]
+    fn a_refused_rekey_restores_the_stores_once_after_the_questions_are_reread() {
+        let code = node_module_code();
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let only = |name: &str, marker: &str| {
+            let mut found: Vec<source_scan::Function> =
+                source_scan::function_definitions_named(name, &roots)
+                    .into_iter()
+                    .filter(|function| function.text.contains(marker))
+                    .collect();
+            assert_eq!(found.len(), 1, "exactly one `{name}` holding `{marker}`");
+            found.remove(0).text
+        };
+        let rekey = only("rekey", "adopt_from(");
+        let roll_back = only("roll_back_rekey", "open_questions()");
+        let restore = only("restore", "self.envoy_memory.take()");
+
+        let at = |body: &str, needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` is in:\n{body}"))
+        };
+        let reread = at(&roll_back, ".open_questions()");
+        let adopt = at(&roll_back, ".adopt(");
+        let inbound = at(&roll_back, "inbound.lock()");
+        let put_back = at(&roll_back, ".restore()");
+        assert!(
+            reread < adopt && adopt < inbound && inbound < put_back,
+            "the stores are put back after the original's questions are re-read and adopted:\n{roll_back}"
+        );
+        assert_eq!(
+            rekey.matches(".restore()").count(),
+            0,
+            "the re-key leaves putting the stores back to its rollback:\n{rekey}"
+        );
+        assert_eq!(
+            roll_back.matches(".restore()").count(),
+            1,
+            "the rollback puts the stores back once:\n{roll_back}"
+        );
+        let grants = at(&restore, "self.grants.take()");
+        let sent_threads = at(&restore, "self.sent_threads.take()");
+        let card_cadence = at(&restore, "self.card_cadence.take()");
+        let envoy_memory = at(&restore, "self.envoy_memory.take()");
+        assert!(
+            grants < sent_threads && sent_threads < card_cadence && card_cadence < envoy_memory,
+            "grants, then sent threads, then card refusals, then envoy memory go back:\n{restore}"
+        );
+        let rebind_grants = at(&rekey, ".rebind_grants(");
+        let rebind_sent_threads = at(&rekey, ".rebind_sent_threads()");
+        let rebind_card_cadence = at(&rekey, ".rebind_card_cadence(");
+        let rebind_envoy_memory = at(&rekey, ".rebind_envoy_memory()");
+        assert!(
+            rebind_grants < rebind_sent_threads
+                && rebind_sent_threads < rebind_card_cadence
+                && rebind_card_cadence < rebind_envoy_memory,
+            "grants, then sent threads, then card refusals, then envoy memory are rebound:\n{rekey}"
+        );
+    }
+
     /// After a re-key the tools read the fork's own sent-threads list: a thread in the
     /// fork's file is known, one the original sent is not, and a new send records into
     /// the fork's file. The original's list stays on disk for a resume of the original.
@@ -27821,20 +27861,9 @@ mod tests {
         let message = PeerMessage::new(RawPeerMessage {
             source_identity: hex_lower(&PEER_IDENTITY),
             source_destination: hex_lower(&PEER_INSTANCE),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
             content: "hello".to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: format!("\u{1b}[2J{}", "i".repeat(PEER_ID_MAX_CHARS + 5)),
-            in_reply_to: None,
-            kind: PeerKind::Message,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         });
 
         slot.deliver_peer(message);
@@ -27851,7 +27880,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_nodes_exchange_announces_over_tcp() {
         let port = closed_port().await;
-        let node_b = Transport::new(TransportConfig::new(
+        let node_b = Transport::new(transport_config(
             "b",
             &TransportIdentity::new_from_rand(OsRng),
             false,
@@ -27869,21 +27898,16 @@ mod tests {
         .await;
         let mut b_announces = node_b.recv_announces().await;
 
-        let tmp = TempDir::new("node-interop");
-        let mut session = Session::default();
-        let config = MeshConfig {
-            display_name: Some("Alex".to_string()),
-            ..private_config(port)
-        };
-        let node_a = MeshRuntime::start(
-            &config,
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeHandle {
+            tmp: _tmp,
+            session: _session,
+            runtime: node_a,
+            ..
+        } = TestNode::new("node-interop")
+            .rnsd_port(port)
+            .adjust(|config| config.display_name = Some("Alex".to_string()))
+            .start()
+            .await;
         let a_hash = node_a.destination_hash().await;
 
         let event = timeout(INTEROP_TIMEOUT, b_announces.recv())
@@ -28017,7 +28041,13 @@ mod tests {
         envelope.version = newer;
 
         let err = runtime
-            .request_envelope(&desc, STATUS_PATH, envelope, RequestOptions::default())
+            .request_envelope(
+                &desc,
+                STATUS_PATH,
+                envelope,
+                RequestOptions::default(),
+                true,
+            )
             .await
             .unwrap_err();
 
@@ -28264,7 +28294,7 @@ mod tests {
                 retried_to: Some("Ann / laptop".to_string()),
             })
         };
-        let outcome = note_link_outcome(&peers, &hash, retried(), now);
+        let outcome = note_recently_seen(&peers, &hash, retried(), now);
         assert!(
             matches!(
                 &outcome,
@@ -28278,7 +28308,7 @@ mod tests {
         );
 
         peers.mark_left(&hash, FarewellTime::Arrived(now + Duration::from_secs(1)));
-        let outcome = note_link_outcome(&peers, &hash, retried(), now);
+        let outcome = note_recently_seen(&peers, &hash, retried(), now);
         assert!(
             matches!(
                 &outcome,
@@ -28292,11 +28322,189 @@ mod tests {
         );
     }
 
-    /// A link that never came up marks the row `no route`, and says the peer may have left
-    /// when it was heard within the stale window; a request whose link came up lifts the
-    /// mark whatever its own fate, and a failure on this node's side leaves it as it was.
+    /// A farewell over a link whose fields break a cap loses them on receipt, so it is an
+    /// ordinary bulletin and the allowed-request hook lifts the sender's left mark; one
+    /// within the caps is presence and leaves the mark.
     #[test]
-    fn a_failed_link_marks_the_peer_and_a_link_that_came_up_clears_it() {
+    fn a_link_farewell_over_the_field_caps_lifts_the_left_mark() {
+        use crate::mesh::message::{
+            OutboundPeer, PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, farewell_message,
+        };
+        use crate::mesh::peers::FarewellTime;
+
+        let deep = (0..PEER_FIELDS_MAX_DEPTH).fold(
+            serde_json::json!("leaf"),
+            |inner, _| serde_json::json!({ "n": inner }),
+        );
+        let cases = [
+            (
+                "too large",
+                serde_json::json!({
+                    "presence": "leaving",
+                    "pad": "x".repeat(PEER_FIELDS_MAX_BYTES),
+                }),
+                false,
+            ),
+            (
+                "too deep",
+                serde_json::json!({ "presence": "leaving", "deep": deep }),
+                false,
+            ),
+            ("within", serde_json::json!({ "presence": "leaving" }), true),
+        ];
+        for (case, fields, still_left) in cases {
+            let (_tmp, peers, hash) = compatible_peer_table(&format!("node-hook-farewell-{case}"));
+            let peers = Arc::new(peers);
+            assert_eq!(
+                peers.mark_left(
+                    &hash,
+                    FarewellTime::Arrived(SystemTime::now() + Duration::from_secs(1))
+                ),
+                LeftMark::Marked,
+                "{case}"
+            );
+            let farewell = OutboundPeer {
+                fields: Some(fields),
+                ..farewell_message().unwrap()
+            };
+            let body = to_request_body(&farewell, unix_now());
+            AllowedRequestHook {
+                peers: peers.clone(),
+                runtime: Weak::new(),
+            }
+            .allowed(
+                &AddressHash::new_from_hex_string(&hash).unwrap(),
+                PathHash::of(MESSAGE_PATH),
+                &body,
+                &crate::mesh::test_support::packed(&body),
+            );
+            assert_eq!(
+                peers.get(&hash).unwrap().left_at.is_some(),
+                still_left,
+                "{case}"
+            );
+        }
+    }
+
+    /// A farewell whose fields fit the cap only once re-encoded, here because an int was
+    /// sent as a uint32, is measured as sent by the allowed-request hook as by the
+    /// `/message` handler: both read it as an ordinary bulletin, so the hook lifts the
+    /// sender's left mark and the handler files it. Sent minimally, the same fields are a
+    /// farewell to both.
+    #[tokio::test]
+    async fn a_link_farewell_over_the_field_cap_only_as_sent_is_a_bulletin_to_hook_and_handler() {
+        use crate::mesh::message::{
+            OutboundPeer, PEER_FIELDS_MAX_BYTES, PRESENCE_LEAVING, farewell_message,
+        };
+        use crate::mesh::peers::FarewellTime;
+        use crate::mesh::test_support::packed;
+
+        let farewell_padded = |pad: usize| OutboundPeer {
+            fields: Some(serde_json::json!({
+                "presence": PRESENCE_LEAVING,
+                "n": 5,
+                "pad": "x".repeat(pad),
+            })),
+            ..farewell_message().unwrap()
+        };
+        let fields_of = |body: &rmpv::Value| {
+            body.as_map()
+                .unwrap()
+                .iter()
+                .find(|(key, _)| key.as_str() == Some("fields"))
+                .map(|(_, value)| packed(value))
+                .unwrap()
+        };
+        let overhead =
+            fields_of(&to_request_body(&farewell_padded(1_000), unix_now())).len() - 1_000;
+        let farewell = farewell_padded(PEER_FIELDS_MAX_BYTES - overhead);
+        let body = to_request_body(&farewell, unix_now());
+        let minimal_body = packed(&body);
+        let minimal_fields = fields_of(&body);
+        assert_eq!(minimal_fields.len(), PEER_FIELDS_MAX_BYTES);
+
+        let splice = |haystack: &[u8], needle: &[u8], with: &[u8]| {
+            let at = haystack
+                .windows(needle.len())
+                .position(|window| window == needle)
+                .unwrap();
+            [&haystack[..at], with, &haystack[at + needle.len()..]].concat()
+        };
+        let wide_fields = splice(
+            &minimal_fields,
+            &[0xa1, b'n', 0x05],
+            &[0xa1, b'n', 0xce, 0, 0, 0, 5],
+        );
+        let wide_body = splice(&minimal_body, &minimal_fields, &wide_fields);
+        assert_eq!(
+            rmpv::decode::read_value(&mut wide_body.as_slice()).unwrap(),
+            body,
+            "the uint32 decodes to the same body"
+        );
+
+        for (case, body_bytes, is_farewell) in [
+            ("non-minimal, over the cap as sent", wide_body, false),
+            ("minimal, at the cap", minimal_body, true),
+        ] {
+            let (_tmp, peers, hash) = compatible_peer_table("node-hook-farewell-as-sent");
+            let peers = Arc::new(peers);
+            assert_eq!(
+                peers.mark_left(
+                    &hash,
+                    FarewellTime::Arrived(SystemTime::now() + Duration::from_secs(1))
+                ),
+                LeftMark::Marked,
+                "{case}"
+            );
+            let destination = AddressHash::new_from_hex_string(&hash).unwrap();
+            AllowedRequestHook {
+                peers: peers.clone(),
+                runtime: Weak::new(),
+            }
+            .allowed(&destination, PathHash::of(MESSAGE_PATH), &body, &body_bytes);
+            assert_eq!(
+                peers.get(&hash).unwrap().left_at.is_some(),
+                is_farewell,
+                "{case}: the hook"
+            );
+
+            let slot = Arc::new(MeshSlot::default());
+            let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
+            let reply = handler
+                .handle(AdmittedRequest {
+                    link_id: LinkId::new_from_rand(OsRng),
+                    identity: *TransportIdentity::new_from_rand(OsRng).as_identity(),
+                    destination_hash: destination,
+                    request_id: RequestId::from([1u8; 16]),
+                    path_hash: PathHash::of(MESSAGE_PATH),
+                    body: body.clone(),
+                    body_bytes,
+                })
+                .await;
+            match reply {
+                Reply::Value(value) | Reply::Settled { value, .. } => {
+                    assert!(is_received_reply(&value, &farewell.id), "{case}: {value}")
+                }
+                Reply::Code(code) => panic!("{case}: refused with {code:?}"),
+                Reply::Silent => panic!("{case}: not acknowledged"),
+            }
+            let (filed, _) = slot.peer_inbox().drain();
+            assert_eq!(
+                peer_ids(&filed),
+                if is_farewell {
+                    vec![]
+                } else {
+                    vec![farewell.id.as_str()]
+                },
+                "{case}: the handler"
+            );
+        }
+    }
+
+    /// A link that never came up says the peer may have left when it was heard within the
+    /// stale window, and says nothing more once the row is stale.
+    #[test]
+    fn a_failed_link_says_the_peer_may_have_left_only_while_its_row_is_fresh() {
         let (_tmp, peers, hash) = compatible_peer_table("node-link-outcome");
         let now = SystemTime::now();
         let never_linked = || {
@@ -28308,8 +28516,7 @@ mod tests {
             })
         };
 
-        let outcome = note_link_outcome(&peers, &hash, never_linked(), now);
-        assert!(peers.link_failed(&hash));
+        let outcome = note_recently_seen(&peers, &hash, never_linked(), now);
         assert!(
             matches!(
                 outcome,
@@ -28321,7 +28528,7 @@ mod tests {
             "{outcome:?}"
         );
         let later = now + PEER_STALE_AFTER;
-        let outcome = note_link_outcome(&peers, &hash, never_linked(), later);
+        let outcome = note_recently_seen(&peers, &hash, never_linked(), later);
         assert!(
             matches!(
                 outcome,
@@ -28332,46 +28539,6 @@ mod tests {
             ),
             "a stale row says nothing more: {outcome:?}"
         );
-
-        let _ = note_link_outcome(&peers, &hash, Err(RequestError::NotRunning), now);
-        assert!(
-            peers.link_failed(&hash),
-            "this node's own failure keeps the mark"
-        );
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::Timeout {
-                path: STATUS_PATH.to_string(),
-                after: Duration::from_secs(1),
-            }),
-            now,
-        );
-        assert!(
-            !peers.link_failed(&hash),
-            "a link that came up clears the mark"
-        );
-
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::LinkNotOpened("no known path".to_string())),
-            now,
-        );
-        assert!(peers.link_failed(&hash));
-        let _ = note_link_outcome(&peers, &hash, Err(RequestError::LinkDropped), now);
-        assert!(
-            !peers.link_failed(&hash),
-            "a transfer that failed on a link that came up clears the mark"
-        );
-        let _ = note_link_outcome(
-            &peers,
-            &hash,
-            Err(RequestError::LinkNotOpened("no known path".to_string())),
-            now,
-        );
-        let _ = note_link_outcome(&peers, &hash, Ok(rmpv::Value::Nil), now);
-        assert!(!peers.link_failed(&hash));
     }
 
     /// A stub filed as compatible, then marked incompatible in the table as a wire refusal
@@ -28549,7 +28716,10 @@ mod tests {
                 runtime.list_shares(route, None, None).await.unwrap_err();
             }
             ACCESS_PATH => {
-                slot.request_access(to, &["docs/a.md".to_string()], "", Some(route))
+                let trusted = runtime
+                    .trusted_contact(to, &runtime.listed_peer(to).unwrap())
+                    .unwrap();
+                slot.request_access(to, &["docs/a.md".to_string()], "", Some((trusted, route)))
                     .await
                     .unwrap_err();
             }

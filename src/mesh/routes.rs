@@ -1,9 +1,10 @@
 //! Routes that may be stale. A path is *suspect* when the interface it was learned over is
-//! down, has come back since the path was learned, or cannot be told. Over a path not just
-//! asked for, a link that fails while the path is suspect, or never comes up while it is
-//! sound, drops that path in the local rnsd's table as well as this node's own, asks for
-//! it once and tries the link once more before the failure is reported; a sound path can
-//! still lead to an instance that has since moved. Reticulum keeps one path per
+//! down, has come back since the path was learned, or cannot be told; a network change
+//! replaces a suspect path before the next request over it. Over a path not just asked
+//! for, any link that fails, whether it never came up or came up and could not carry the
+//! request, drops that path in the local rnsd's table as well as this node's own, asks
+//! for it once and tries the link once more before the failure is reported; a sound path
+//! can still lead to an instance that has since moved. Reticulum keeps one path per
 //! destination and replaces it only for an announce with no more hops, so a dead one-hop
 //! route over an interface that went offline is never displaced by a live longer one on
 //! its own: a host that moved between networks would otherwise wait out every link to a
@@ -17,7 +18,7 @@
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::lan_count::RnsdLanReader;
 use crate::mesh::propagation::PropagationError;
-use crate::mesh::propagation_fetch::FetchError;
+use crate::mesh::propagation_fetch::SyncError;
 use crate::mesh::request::{MESSAGE_PATH, RequestError, redact_hashes, short};
 use crate::mesh::upstream::InterfaceTransitions;
 
@@ -35,7 +36,7 @@ use std::time::{Duration, SystemTime};
 /// tick, a quarter second, so this leaves room for a loaded host.
 const SETTLE_BUDGET: Duration = Duration::from_secs(2);
 /// Bound on one path-table or first-hop read from rnsd.
-const PATH_READ_BUDGET: Duration = Duration::from_secs(2);
+pub(crate) const PATH_READ_BUDGET: Duration = Duration::from_secs(2);
 /// Reticulum's `DEFAULT_PER_HOP_TIMEOUT`, which a link's establishment timeout adds per
 /// hop, and the first hop's figure when rnsd cannot be asked for it.
 const PER_HOP: Duration = Duration::from_secs(6);
@@ -44,16 +45,11 @@ const PER_HOP: Duration = Duration::from_secs(6);
 const MAINTENANCE_SLACK: Duration = Duration::from_secs(1);
 /// The most hops a retry is sized for; a count past it is read as unknown.
 const MAX_HOPS_COUNTED: u8 = 16;
-/// The least time between two weighings of one destination's path against an announce.
-const PREFERENCE_GAP: Duration = Duration::from_secs(60);
 /// The least time between two drops and asks for one destination's path after its link
 /// failed in the background: longer than a whole drop, ask and retry, so a loop retrying
 /// a peer that is down drops the shared path at most once a cycle. A large configured
 /// link timeout can make one cycle outlast it; drops stay bounded to one per window.
-const DROP_ASK_COOLDOWN: Duration = PREFERENCE_GAP;
-/// The least time between two read-time requests for one destination's path, the same
-/// gap rns-transport keeps between path requests for a destination.
-pub(crate) const PATH_REFRESH_GAP: Duration = Duration::from_secs(20);
+const DROP_ASK_COOLDOWN: Duration = Duration::from_secs(60);
 /// How far before a call's start a path may read as learned and still count as learned
 /// during it. rnsd runs on this host, so its timestamps share the clock; this only covers
 /// the rounding of rnsd's float timestamp.
@@ -104,49 +100,31 @@ pub(crate) enum RouteFacts {
 /// When a path rnsd holds was last heard: the later of rnsd's own learn time and this
 /// node's copy's, so a path heard again after its interface came back is fresh even when
 /// rnsd keeps the time it first learned the row.
-pub(crate) fn last_heard(
-    rnsd: SystemTime,
-    own: Option<SystemTime>,
-    own_via_rnsd: bool,
-) -> SystemTime {
-    own.filter(|_| own_via_rnsd)
-        .map_or(rnsd, |own| own.max(rnsd))
-}
-
-/// Why a path is suspect.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SuspectWhy {
-    InterfaceDown,
-    ChangedSince,
-    CannotTell,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Suspicion {
-    Suspect(SuspectWhy),
-    Sound,
-    NoPath,
+pub(crate) fn last_heard(rnsd: SystemTime, own: Option<SystemTime>) -> SystemTime {
+    own.map_or(rnsd, |own| own.max(rnsd))
 }
 
 impl RouteFacts {
-    pub(crate) fn suspicion(&self) -> Suspicion {
+    /// Whether the held path is suspect: its interface is down, came back since the path
+    /// was learned, or cannot be told. No path is not suspect.
+    pub(crate) fn suspect(&self) -> bool {
         match self {
-            Self::NoPath => Suspicion::NoPath,
+            Self::NoPath => false,
             Self::Unknown
             | Self::Known {
                 online: None,
                 changed_since: false,
                 ..
-            } => Suspicion::Suspect(SuspectWhy::CannotTell),
-            Self::Known {
+            }
+            | Self::Known {
                 online: Some(false),
                 ..
-            } => Suspicion::Suspect(SuspectWhy::InterfaceDown),
-            Self::Known {
+            }
+            | Self::Known {
                 changed_since: true,
                 ..
-            } => Suspicion::Suspect(SuspectWhy::ChangedSince),
-            Self::Known { .. } => Suspicion::Sound,
+            } => true,
+            Self::Known { .. } => false,
         }
     }
 }
@@ -162,34 +140,16 @@ pub(crate) enum Recovery {
     Report,
 }
 
-/// What a link that failed with `err` does next, given the path's `suspicion` and whether
-/// this was a first contact, a try over a path asked for during this call. An answer of
-/// any kind says the route works and is reported. A link that came up and could not carry
-/// the request is retried only over a suspect path; over a sound one it is reported. A
-/// link that never came up drops the path and asks, over a sound path too, as it may lead
-/// to an instance that moved; but a first contact over a sound path is tried once more as
-/// it is after an activation timeout, and reported otherwise.
-pub(crate) fn decide(err: &RequestError, suspicion: Suspicion, first_contact: bool) -> Recovery {
-    if !link_level(err) {
-        return Recovery::Report;
-    }
-    match suspicion {
-        Suspicion::Suspect(_) => Recovery::DropAndAsk,
-        Suspicion::Sound
-            if first_contact && matches!(err, RequestError::LinkActivationTimeout { .. }) =>
-        {
-            Recovery::RetryOnce
-        }
-        Suspicion::Sound
-            if !first_contact
-                && matches!(
-                    err,
-                    RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
-                ) =>
-        {
-            Recovery::DropAndAsk
-        }
-        Suspicion::Sound | Suspicion::NoPath => Recovery::Report,
+/// What a link that failed with `err` does next, given whether a path was held for it. An
+/// answer of any kind says the route works and is reported. Any link-level failure over a
+/// held path drops the path and asks, over a sound path too, as it may lead to an
+/// instance that moved; with no path held, one was already asked for and the failure is
+/// reported.
+pub(crate) fn decide(err: &RequestError, path_held: bool) -> Recovery {
+    if link_level(err) && path_held {
+        Recovery::DropAndAsk
+    } else {
+        Recovery::Report
     }
 }
 
@@ -220,6 +180,14 @@ fn link_came_up(err: &RequestError) -> bool {
             | RequestError::ResponseOversize { .. }
             | RequestError::Refused(_)
     )
+}
+
+/// Whether a try's `outcome` came over a link that came up, which ends the cooldown.
+fn linked<T, E>(outcome: &mut Result<T, E>, link_error: LinkErrorOf<E>) -> bool {
+    match outcome {
+        Ok(_) => true,
+        Err(err) => link_error(err).is_some_and(|failed| link_came_up(failed)),
+    }
 }
 
 /// The link timeout of the one retry: rnsd's first-hop figure plus `PER_HOP` a hop and the
@@ -261,131 +229,34 @@ pub(crate) fn paths_over(rows: &[(String, String)], affected: &Affected) -> Vec<
         .collect()
 }
 
-/// The local rnsd's AutoInterfaces, together, as `LanPresence` names them and return home
-/// remembers what they offered. No path-table interface reads this; `interface_key` folds
-/// theirs (`AutoInterfacePeer[...]`) into it.
-pub(crate) const RNSD_LAN: &str = "rnsd AutoInterfaces";
-
-/// The name a path over rnsd's `interface` is remembered and compared under: every one of
-/// rnsd's AutoInterfaces is the one LAN, `RNSD_LAN`.
-fn interface_key(interface: &str) -> &str {
-    if interface.starts_with("AutoInterface") {
-        RNSD_LAN
-    } else {
-        interface
-    }
-}
-
-/// The destinations among `wanted` (trusted sessions and filed propagation nodes) whose
-/// path in `rows` (destination hex, interface, hops, whether that interface is up) is worse
-/// than what `returned` offered before it went down: `offers` holds the hops each
-/// destination had over it then. A path over an interface that is down loses to the
-/// returned one, which is up; a path over an interface that is up loses only to fewer
-/// hops. A destination `returned` offered nothing for is left alone, since nothing says it
-/// reaches it shorter, as is one already over `returned`. Each destination at most once.
-pub(crate) fn return_home_candidates(
-    rows: &[(String, String, u8, bool)],
-    returned: &str,
-    offers: &HashMap<String, u8>,
-    wanted: &HashSet<String>,
-) -> Vec<String> {
-    let mut seen = HashSet::new();
-    rows.iter()
-        .filter(|(destination, interface, hops, online)| {
-            interface_key(interface) != returned
-                && wanted.contains(destination)
-                && offers
-                    .get(destination)
-                    .is_some_and(|offer| !online || offer < hops)
-        })
-        .filter(|(destination, ..)| seen.insert(destination.clone()))
-        .map(|(destination, ..)| destination.clone())
-        .collect()
-}
-
-/// The `candidates` that read as a destination hash and are not in `asked_before`, with
-/// their hash, each added to it: return home asks a destination once per transition
-/// however many interfaces come back in it.
-fn claim_unasked(
-    candidates: Vec<String>,
-    asked_before: &Mutex<HashSet<String>>,
-) -> Vec<(String, AddressHash)> {
-    let mut asked = asked_before.lock();
-    candidates
-        .into_iter()
-        .filter_map(|destination| {
-            let hash = AddressHash::new_from_hex_string(&destination).ok()?;
-            asked
-                .insert(destination.clone())
-                .then_some((destination, hash))
-        })
-        .collect()
-}
-
-/// One destination's last listing or warm-up ask of rnsd.
-struct PathRefresh {
-    at: std::time::Instant,
-    /// The pass that asked is still waiting for the path to arrive.
-    in_flight: bool,
-}
-
-/// This node's memory of its own interfaces' state and of the paths a transition made
-/// suspect.
+/// This node's memory of the paths a transition made suspect, of its own interfaces'
+/// missed events, and of the drops and asks it made.
 #[derive(Default)]
 pub(crate) struct RouteBook {
-    /// The in-process interfaces seen disconnected and not connected since.
-    down: Mutex<HashSet<AddressHash>>,
-    /// When each in-process interface last came back after a disconnect.
-    back_at: Mutex<HashMap<AddressHash, SystemTime>>,
-    /// What each interface offered when it last went down: the hops of every path over it
-    /// then, by destination, under its `interface_key` (an in-process one by its hash).
-    offers: Mutex<HashMap<String, HashMap<String, u8>>>,
     /// Destinations whose path a transition made suspect; the next request to each asks
     /// the network first.
     marked: Mutex<HashSet<String>>,
-    /// When each destination's held path was last weighed against an announce that
-    /// arrived over another interface, so a stream of announces weighs it at most once
-    /// per `PREFERENCE_GAP`.
-    weighed: Mutex<HashMap<String, std::time::Instant>>,
     /// When each destination's path was last dropped and asked for after a failed link,
     /// so a background caller does so at most once per `DROP_ASK_COOLDOWN`; cleared once
     /// a link to it comes up.
     drop_asked: Mutex<HashMap<String, std::time::Instant>>,
-    /// When each destination's path was last asked of rnsd for a listing or warm-up, so
-    /// repeated listings ask at most once per `PATH_REFRESH_GAP`, and whether that pass
-    /// still waits on it, so a listing meanwhile waits on the same path too.
-    refreshed: Mutex<HashMap<String, PathRefresh>>,
     /// Set when interface events were missed: an in-process interface with no event since
-    /// cannot be told down or up, so a path over it reads `Unknown`.
+    /// cannot be told, so a path over it reads `Unknown`.
     lagged: Mutex<Option<HashSet<AddressHash>>>,
 }
 
 impl RouteBook {
-    /// Folds one in-process interface event in. `true` when it says the interface came
-    /// back after a disconnect.
+    /// Folds one in-process interface event in. `true` when it says the interface
+    /// connected, so the paths over it are marked.
     pub(crate) fn note_interface_event(
         &self,
         iface: AddressHash,
         kind: InterfaceEventKind,
-        at: SystemTime,
     ) -> bool {
         if let Some(seen) = self.lagged.lock().as_mut() {
             seen.insert(iface);
         }
-        match kind {
-            InterfaceEventKind::Disconnected { .. } => {
-                self.down.lock().insert(iface);
-                false
-            }
-            InterfaceEventKind::Connected => {
-                let came_back = self.down.lock().remove(&iface);
-                if came_back {
-                    self.back_at.lock().insert(iface, at);
-                }
-                came_back
-            }
-            _ => false,
-        }
+        matches!(kind, InterfaceEventKind::Connected)
     }
 
     /// Interface events were missed: until each in-process interface reports again, its
@@ -402,42 +273,6 @@ impl RouteBook {
             .is_some_and(|seen| !seen.contains(iface))
     }
 
-    /// Whether any in-process interface is down now: only then can an announce over an
-    /// up one displace a path.
-    pub(crate) fn any_down(&self) -> bool {
-        !self.down.lock().is_empty()
-    }
-
-    fn in_process_online(&self, iface: &AddressHash) -> bool {
-        !self.down.lock().contains(iface)
-    }
-
-    fn in_process_back_since(&self, iface: &AddressHash, since: SystemTime) -> bool {
-        self.back_at.lock().get(iface).is_some_and(|at| *at > since)
-    }
-
-    /// Remembers `paths` (destination, hops) as what `interface` offered as it went down,
-    /// in place of anything it offered before.
-    pub(crate) fn remember_offers(
-        &self,
-        interface: &str,
-        paths: impl IntoIterator<Item = (String, u8)>,
-    ) {
-        self.offers
-            .lock()
-            .insert(interface.to_string(), paths.into_iter().collect());
-    }
-
-    /// What `interface` offered when it last went down; empty when it has not gone down
-    /// this run.
-    pub(crate) fn offers_of(&self, interface: &str) -> HashMap<String, u8> {
-        self.offers
-            .lock()
-            .get(interface)
-            .cloned()
-            .unwrap_or_default()
-    }
-
     /// Marks `destinations` suspect until each is next requested.
     pub(crate) fn mark(&self, destinations: impl IntoIterator<Item = String>) {
         self.marked.lock().extend(destinations);
@@ -451,21 +286,6 @@ impl RouteBook {
     #[cfg(test)]
     pub(crate) fn is_marked(&self, destination: &str) -> bool {
         self.marked.lock().contains(destination)
-    }
-
-    /// Claims the next weighing of `destination`'s path at `now`: `false` while one ran
-    /// within `PREFERENCE_GAP`.
-    fn claim_weighing(&self, destination: &str, now: std::time::Instant) -> bool {
-        let mut weighed = self.weighed.lock();
-        if weighed
-            .get(destination)
-            .is_some_and(|at| now.saturating_duration_since(*at) < PREFERENCE_GAP)
-        {
-            return false;
-        }
-        weighed.retain(|_, at| now.saturating_duration_since(*at) < PREFERENCE_GAP);
-        weighed.insert(destination.to_string(), now);
-        true
     }
 
     /// Claims a drop and ask of `destination`'s path at `now`: `false` while one ran
@@ -489,6 +309,12 @@ impl RouteBook {
         self.drop_asked.lock().remove(destination);
     }
 
+    /// Starts `destination`'s cooldown as a drop and ask run now would.
+    #[cfg(all(test, unix))]
+    pub(crate) fn start_drop_ask_cooldown(&self, destination: &str) {
+        self.claim_drop_ask(destination, std::time::Instant::now(), true);
+    }
+
     #[cfg(all(test, unix))]
     fn age_drop_ask(&self, destination: &str, by: Duration) {
         let mut asked = self.drop_asked.lock();
@@ -506,59 +332,6 @@ impl RouteBook {
             }
         }
     }
-
-    /// Claims the next read-time path request for `destination` at `now`: `false` while
-    /// one ran within `PATH_REFRESH_GAP`. The claim is in flight until settled or
-    /// released.
-    pub(crate) fn claim_refresh(&self, destination: &str, now: std::time::Instant) -> bool {
-        let mut refreshed = self.refreshed.lock();
-        if refreshed
-            .get(destination)
-            .is_some_and(|refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP)
-        {
-            return false;
-        }
-        refreshed.retain(|_, refresh| now.saturating_duration_since(refresh.at) < PATH_REFRESH_GAP);
-        refreshed.insert(
-            destination.to_string(),
-            PathRefresh {
-                at: now,
-                in_flight: true,
-            },
-        );
-        true
-    }
-
-    /// Whether a pass holding the claim for `destination` may still ask for its path or
-    /// wait for it to arrive.
-    pub(crate) fn refresh_in_flight(&self, destination: &str) -> bool {
-        self.refreshed
-            .lock()
-            .get(destination)
-            .is_some_and(|refresh| refresh.in_flight)
-    }
-
-    /// How long ago the refresh claim for `destination` was taken, if one is held.
-    #[cfg(all(test, unix))]
-    pub(crate) fn refresh_age(&self, destination: &str) -> Option<Duration> {
-        self.refreshed
-            .lock()
-            .get(destination)
-            .map(|refresh| refresh.at.elapsed())
-    }
-
-    /// Ends the wait on `destination`'s path but keeps the claim for the rest of the gap.
-    pub(crate) fn settle_refresh(&self, destination: &str) {
-        if let Some(refresh) = self.refreshed.lock().get_mut(destination) {
-            refresh.in_flight = false;
-        }
-    }
-
-    /// Gives back a claim whose request was never sent or whose read went unanswered, so
-    /// the next listing asks again inside the gap.
-    pub(crate) fn release_refresh(&self, destination: &str) {
-        self.refreshed.lock().remove(destination);
-    }
 }
 
 /// What this node's routes are read from and dropped in: its transport, the local rnsd
@@ -570,10 +343,6 @@ pub(crate) struct Routes<'a> {
     pub rnsd: Option<&'a RnsdLanReader>,
     pub transitions: &'a InterfaceTransitions,
     pub book: &'a RouteBook,
-    /// Every interface of this node reaches the destination through rnsd, so this node's
-    /// own copy of a path is rnsd's path heard again; with an interface of its own beside
-    /// rnsd, the copy may rest on that other route and says nothing of rnsd's row.
-    pub own_via_rnsd: bool,
 }
 
 /// rnsd's row for one destination, if it could be read.
@@ -622,6 +391,41 @@ impl Routes<'_> {
         )
     }
 
+    /// Which of `wanted` hold a path: rnsd's answer from one read of its path table, or
+    /// this node's own paths when rnsd is unknown or could not be read.
+    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
+        if wanted.is_empty() {
+            return HashSet::new();
+        }
+        match self.rnsd_holds(wanted).await {
+            Some(held) => held,
+            None => self.own_paths(wanted).await,
+        }
+    }
+
+    /// `routed` with rnsd's read cut off at `deadline`: a read still unanswered then
+    /// falls back to this node's own paths, as an unreadable one does.
+    pub(crate) async fn routed_by(
+        &self,
+        wanted: &[AddressHash],
+        deadline: tokio::time::Instant,
+    ) -> HashSet<AddressHash> {
+        match tokio::time::timeout_at(deadline, self.rnsd_holds(wanted)).await {
+            Ok(Some(held)) => held,
+            Ok(None) | Err(_) => self.own_paths(wanted).await,
+        }
+    }
+
+    async fn own_paths(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
+        let mut own = HashSet::new();
+        for hash in wanted {
+            if self.transport.has_path(hash).await {
+                own.insert(*hash);
+            }
+        }
+        own
+    }
+
     async fn rnsd_row(&self, destination: &AddressHash) -> RnsdRow {
         match self.rnsd_rows().await {
             Some(rows) => rows
@@ -629,6 +433,26 @@ impl Routes<'_> {
                 .find(|row| row.hash == *destination)
                 .map_or(RnsdRow::None, RnsdRow::Row),
             None => RnsdRow::Unreadable,
+        }
+    }
+
+    /// Whether a path to `destination` was heard after `since`, from one read of rnsd's
+    /// path table: its live row, last heard as `facts()` reads it, or this node's own
+    /// path when rnsd is unknown or could not be read. A path held from before `since`
+    /// is not.
+    pub(crate) async fn heard_since(&self, destination: &AddressHash, since: SystemTime) -> bool {
+        let own = self
+            .transport
+            .path_interface(destination)
+            .await
+            .map(|path| path.learned_at);
+        match self.rnsd_row(destination).await {
+            // A row whose timestamp is zero was dropped and not culled yet.
+            RnsdRow::Row(row) => {
+                row.timestamp > 0.0 && last_heard(learned_at(row.timestamp), own) > since
+            }
+            RnsdRow::None => false,
+            RnsdRow::Unreadable => own.is_some_and(|learned| learned > since),
         }
     }
 
@@ -653,7 +477,7 @@ impl Routes<'_> {
                         .path_interface(destination)
                         .await
                         .map(|path| path.learned_at);
-                    let learned_at = last_heard(learned_at(row.timestamp), own, self.own_via_rnsd);
+                    let learned_at = last_heard(learned_at(row.timestamp), own);
                     // A row whose timestamp is zero was dropped and not culled yet.
                     let changed_since = row.timestamp <= 0.0
                         || self.transitions.changed_since(&row.interface, learned_at);
@@ -677,16 +501,15 @@ impl Routes<'_> {
         if self.book.in_process_unknown(&path.iface) {
             return RouteFacts::Unknown;
         }
-        let online = self.book.in_process_online(&path.iface);
-        // Every in-process interface reports its disconnects as events, which the book
-        // folds in, so one the manager keeps no name for is told by its hash.
+        // Whether an in-process interface is up is not followed, so an own path reads as
+        // up and unchanged. The mark a reconnect sets (`after_interface_back`) acts only
+        // where rnsd's facts are read. An interface the manager keeps no name for is told
+        // by its hash.
         let interface = path.name.unwrap_or_else(|| path.iface.to_hex_string());
         RouteFacts::Known {
             interface,
-            online: Some(online),
-            changed_since: self
-                .book
-                .in_process_back_since(&path.iface, path.learned_at),
+            online: Some(true),
+            changed_since: false,
             learned_at: path.learned_at,
             hops: path.hops,
         }
@@ -733,74 +556,6 @@ impl Routes<'_> {
         }
     }
 
-    /// Drops rnsd's row to `destination` and asks the network once, keeping this node's
-    /// own copy, so links opened meanwhile still have a path: rnsd would answer a request
-    /// from its row, so only its row goes.
-    async fn replace_rnsd_row(&self, destination: &AddressHash) {
-        self.drop_rnsd(destination).await;
-        self.transport.request_path(destination, None, None).await;
-    }
-
-    /// An announce for `destination` arrived over `arrival`, an interface that is up. A
-    /// path held over an interface that is down is replaced whatever its hops: dropped
-    /// (rnsd's too, settled) and asked for again, the request in process going out over
-    /// `arrival`. Reticulum itself keeps the path with fewer hops. Through rnsd only rnsd's
-    /// row is dropped, this node's copy from the announce kept. Through rnsd every
-    /// announce arrives over the shared instance, so rnsd's row is read, and only while
-    /// the latest stats read saw one of its upstreams offline. Whether the path was
-    /// replaced.
-    pub(crate) async fn prefer_up(&self, destination: &AddressHash, arrival: AddressHash) -> bool {
-        let destination_hex = destination.to_hex_string();
-        let dest8 = short(&destination_hex).to_string();
-        let claim = || {
-            self.book
-                .claim_weighing(&destination_hex, std::time::Instant::now())
-        };
-        if let Some(reader) = self.rnsd {
-            let upstream_down = reader
-                .tcp_interfaces_seen()
-                .is_some_and(|interfaces| interfaces.iter().any(|interface| !interface.online));
-            if !upstream_down || !claim() {
-                return false;
-            }
-            let RnsdRow::Row(row) = self.rnsd_row(destination).await else {
-                return false;
-            };
-            let down = reader.interface_states().await.is_some_and(|states| {
-                states
-                    .iter()
-                    .any(|state| state.name == row.interface && !state.online)
-            });
-            if !down {
-                return false;
-            }
-            debug!(
-                "Mesh replaces rnsd's path to {dest8} over {}, which is down, with one over an interface that is up",
-                row.interface
-            );
-            self.replace_rnsd_row(destination).await;
-            return true;
-        }
-        let Some(path) = self.transport.path_interface(destination).await else {
-            return false;
-        };
-        if path.iface == arrival || self.book.in_process_online(&path.iface) || !claim() {
-            return false;
-        }
-        debug!(
-            "Mesh replaces the path to {dest8} over {}, which is down, ({} hops) with one over an interface that is up",
-            path.name
-                .as_deref()
-                .unwrap_or("an interface no longer registered"),
-            path.hops
-        );
-        self.transport.expire_path(destination).await;
-        self.transport
-            .request_path(destination, Some(arrival), None)
-            .await;
-        true
-    }
-
     /// The link timeout for the one retry to `destination`.
     pub(crate) async fn retry_timeout(
         &self,
@@ -836,29 +591,21 @@ impl Routes<'_> {
                 .into_iter()
                 .map(|row| (row.hash.to_hex_string(), row.interface))
                 .collect(),
-            None => self
-                .own_rows()
-                .await
-                .into_iter()
-                .map(|(destination, interface, _)| (destination, interface))
-                .collect(),
+            None => self.own_rows().await,
         };
         paths_over(&rows, affected)
     }
 
     /// The destinations whose path in this node's own table rests on `iface`.
     pub(crate) async fn own_destinations_over(&self, iface: AddressHash) -> Vec<String> {
-        let rows: Vec<(String, String)> = self
-            .own_rows()
-            .await
-            .into_iter()
-            .map(|(destination, interface, _)| (destination, interface))
-            .collect();
-        paths_over(&rows, &Affected::Interface(iface.to_hex_string()))
+        paths_over(
+            &self.own_rows().await,
+            &Affected::Interface(iface.to_hex_string()),
+        )
     }
 
-    /// This node's own paths: destination hex, interface hash hex, hops.
-    async fn own_rows(&self) -> Vec<(String, String, u8)> {
+    /// This node's own paths: destination hex, interface hash hex.
+    async fn own_rows(&self) -> Vec<(String, String)> {
         self.transport
             .path_table(None)
             .await
@@ -868,138 +615,11 @@ impl Routes<'_> {
                         (
                             row.destination.to_hex_string(),
                             row.interface.to_hex_string(),
-                            row.hops,
                         )
                     })
                     .collect()
             })
             .unwrap_or_default()
-    }
-
-    /// After rnsd's interfaces `down` went down: the paths over each are remembered as what
-    /// it offers, so return home can tell, when it comes back, whether it is the shorter
-    /// way. Unreadable rows remember nothing.
-    pub(crate) async fn remember_rnsd_offers(&self, down: &[String]) {
-        let Some(rows) = self.rnsd_rows().await else {
-            return;
-        };
-        for interface in down {
-            let paths: Vec<(String, u8)> = rows
-                .iter()
-                .filter(|row| interface_key(&row.interface) == interface)
-                .map(|row| (row.hash.to_hex_string(), row.hops))
-                .collect();
-            debug!(
-                "Mesh remembered {} path(s) over {interface}, which went down",
-                paths.len()
-            );
-            self.book.remember_offers(interface, paths);
-        }
-    }
-
-    /// `remember_rnsd_offers` for this node's own in-process interface `iface`.
-    pub(crate) async fn remember_own_offers(&self, iface: AddressHash) {
-        let iface = iface.to_hex_string();
-        let paths: Vec<(String, u8)> = self
-            .own_rows()
-            .await
-            .into_iter()
-            .filter(|(_, interface, _)| *interface == iface)
-            .map(|(destination, _, hops)| (destination, hops))
-            .collect();
-        self.book.remember_offers(&iface, paths);
-    }
-
-    /// After the rnsd interface `returned` came back: each of `wanted` whose path is worse
-    /// than what `returned` offered before it went down (`return_home_candidates`) has
-    /// rnsd's row dropped and asked for once, so the shorter route over `returned` can
-    /// answer; rnsd would answer the request from the long row otherwise. This node's own
-    /// copy stays, so a link opened meanwhile still has a path. How many were asked for.
-    pub(crate) async fn return_home_rnsd(
-        &self,
-        returned: &str,
-        wanted: &HashSet<String>,
-        asked_before: &Mutex<HashSet<String>>,
-    ) -> usize {
-        let offers = self.book.offers_of(returned);
-        if offers.is_empty() {
-            return 0;
-        }
-        let Some(rows) = self.rnsd_rows().await else {
-            return 0;
-        };
-        // An interface whose state cannot be read counts as up: a working path is never
-        // dropped on a guess.
-        let down: HashSet<String> = match self.rnsd {
-            Some(reader) => reader
-                .interface_states()
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|state| !state.online)
-                .map(|state| state.name)
-                .collect(),
-            None => HashSet::new(),
-        };
-        let rows: Vec<(String, String, u8, bool)> = rows
-            .into_iter()
-            .map(|row| {
-                let online = !down.contains(&row.interface);
-                (row.hash.to_hex_string(), row.interface, row.hops, online)
-            })
-            .collect();
-        let mut asked = 0;
-        for (destination, hash) in claim_unasked(
-            return_home_candidates(&rows, returned, &offers, wanted),
-            asked_before,
-        ) {
-            debug!(
-                "Mesh is asking again for the path to {}, which runs the long way round now that {returned} is back",
-                short(&destination)
-            );
-            self.replace_rnsd_row(&hash).await;
-            asked += 1;
-        }
-        asked
-    }
-
-    /// `return_home_rnsd` for an in-process interface that came back: a path request on
-    /// that interface alone, which the transport takes over the long route only for fewer
-    /// hops, so the working path is never dropped. How many were asked for.
-    pub(crate) async fn return_home_in_process(
-        &self,
-        iface: AddressHash,
-        wanted: &HashSet<String>,
-        asked_before: &Mutex<HashSet<String>>,
-    ) -> usize {
-        let returned = iface.to_hex_string();
-        let offers = self.book.offers_of(&returned);
-        if offers.is_empty() {
-            return 0;
-        }
-        let rows: Vec<(String, String, u8, bool)> = self
-            .own_rows()
-            .await
-            .into_iter()
-            .map(|(destination, interface, hops)| {
-                let online = AddressHash::new_from_hex_string(&interface)
-                    .map_or(true, |hash| self.book.in_process_online(&hash));
-                (destination, interface, hops, online)
-            })
-            .collect();
-        let mut asked = 0;
-        for (destination, hash) in claim_unasked(
-            return_home_candidates(&rows, &returned, &offers, wanted),
-            asked_before,
-        ) {
-            debug!(
-                "Mesh is asking for a shorter path to {} over an interface that came back",
-                short(&destination)
-            );
-            self.transport.request_path(&hash, Some(iface), None).await;
-            asked += 1;
-        }
-        asked
     }
 }
 
@@ -1007,12 +627,15 @@ impl Routes<'_> {
 /// its caller (`path_requested`), and whether a path request for the destination was
 /// actually sent just before it, by this call or the resolve that led to it (`asked`):
 /// only such a try is a first contact. A `foreground` try is one a user typed.
+/// A try with `recovers` unset is made once and never drops, asks for or retries a path,
+/// as a farewell that falls back to a propagation node at once needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LinkTry {
     pub link_timeout: Duration,
     pub path_requested: bool,
     pub asked: bool,
     pub foreground: bool,
+    pub recovers: bool,
 }
 
 /// How a caller's error is read for recovery: the link error it carries, if any.
@@ -1032,9 +655,9 @@ pub(crate) fn post_link_error(err: &mut PropagationError) -> Option<&mut Request
 }
 
 /// `LinkErrorOf` for a fetch from a propagation node.
-pub(crate) fn fetch_link_error(err: &mut FetchError) -> Option<&mut RequestError> {
+pub(crate) fn fetch_link_error(err: &mut SyncError) -> Option<&mut RequestError> {
     match err {
-        FetchError::Link(err) => Some(err),
+        SyncError::Link(err) => Some(err),
         _ => None,
     }
 }
@@ -1042,16 +665,17 @@ pub(crate) fn fetch_link_error(err: &mut FetchError) -> Option<&mut RequestError
 impl Routes<'_> {
     /// Runs `attempt`, and once more when it fails in a way a stale or far route explains:
     /// the path is dropped and asked for first, and the progress line says so once; a
-    /// first contact over a sound path is tried again as it is. A path a network change
-    /// marked suspect is replaced before the first try, and a call asks for a path at
-    /// most once: a failure after any ask, the caller's own, the mark's or the link's own
-    /// wait for a path it lacked, is tried again as it is. The link's ask is read off a
-    /// path learned after the first try started. The retry's link timeout is sized from
-    /// the route; a retry that still sees no link come up says a far peer can take longer,
-    /// naming `who`, and never that the peer left. Outside the foreground, a failed link
-    /// drops and asks for a destination's path at most once per `DROP_ASK_COOLDOWN` until
-    /// a link to it comes up, and is tried once more as it is otherwise; the mark's
-    /// replacement, driven by a network change, is not held back.
+    /// first contact is tried again as it is. A path a network change marked suspect is
+    /// replaced before the first try, and a call asks for a path at most once: a failure
+    /// after any ask, the caller's own, the mark's or the link's own wait for a path it
+    /// lacked, is tried again as it is. The link's ask is read off a path learned after the
+    /// first try started. The retry's link timeout is sized from the route; a retry that
+    /// still sees no link come up says a far peer can take longer, naming `who`, and never
+    /// that the peer left. Outside the foreground, a failed link drops and asks for a
+    /// destination's path at most once per `DROP_ASK_COOLDOWN` until a link to it comes up,
+    /// and is tried once more as it is otherwise; the mark's replacement, driven by a
+    /// network change, is not held back. A first try that does not recover is only run:
+    /// its mark stays for the next call that does.
     pub(crate) async fn recovering<T, E, Fut>(
         &self,
         destination: &AddressHash,
@@ -1064,18 +688,20 @@ impl Routes<'_> {
         Fut: Future<Output = Result<T, E>>,
     {
         let destination_hex = destination.to_hex_string();
+        if !first.recovers {
+            let mut outcome = attempt(first).await;
+            if linked(&mut outcome, link_error) {
+                self.book.clear_drop_ask(&destination_hex);
+            }
+            return outcome;
+        }
         let dest8 = short(&destination_hex).to_string();
         let mut first = first;
         let mut said = false;
         // Taken whether or not this node holds a path itself: rnsd may still hold the
         // stale row, and would answer a path request from it. A path learned again since
         // the mark, as from the session's own greeting, is sound and is left alone.
-        if self.book.take_mark(&destination_hex)
-            && matches!(
-                self.facts(destination).await.suspicion(),
-                Suspicion::Suspect(_)
-            )
-        {
+        if self.book.take_mark(&destination_hex) && self.facts(destination).await.suspect() {
             debug!(
                 "Mesh path to {dest8} rests on an interface that changed; asking the network for a new one first"
             );
@@ -1114,8 +740,7 @@ impl Routes<'_> {
             failed,
             RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_)
         );
-        let suspicion = facts.suspicion();
-        let mut recovery = decide(failed, suspicion, first_contact);
+        let mut recovery = decide(failed, !matches!(facts, RouteFacts::NoPath));
         // One path request per call: a path already asked for in it is not asked for again.
         if recovery == Recovery::DropAndAsk && first_contact {
             recovery = Recovery::RetryOnce;
@@ -1132,14 +757,14 @@ impl Routes<'_> {
             {
                 cooled_down = true;
                 debug!(
-                    "Mesh link to {dest8} failed over its path ({suspicion:?}): {}; its path was dropped and asked for within {} s, so it is tried once more as it is",
+                    "Mesh link to {dest8} failed over its path: {}; its path was dropped and asked for within {} s, so it is tried once more as it is",
                     redact_hashes(&failed.to_string()),
                     DROP_ASK_COOLDOWN.as_secs()
                 );
             }
             Recovery::DropAndAsk => {
                 debug!(
-                    "Mesh link to {dest8} failed over its path ({suspicion:?}): {}; dropping it and asking the network once",
+                    "Mesh link to {dest8} failed over its path: {}; dropping it and asking the network once",
                     redact_hashes(&failed.to_string())
                 );
                 if !said {
@@ -1166,13 +791,10 @@ impl Routes<'_> {
             path_requested,
             asked,
             foreground: first.foreground,
+            recovers: true,
         })
         .await;
-        let retry_linked = match &mut retried {
-            Ok(_) => true,
-            Err(err) => link_error(err).is_some_and(|failed| link_came_up(failed)),
-        };
-        if retry_linked {
+        if linked(&mut retried, link_error) {
             self.book.clear_drop_ask(&destination_hex);
         }
         // A retry that found no path at all says less than the first failure did.
@@ -1221,156 +843,16 @@ impl Routes<'_> {
 #[cfg(all(test, unix))]
 mod rnsd_tests {
     use super::*;
-    use crate::mesh::lan_count::RnsdLocator;
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::node::transport_config;
+    use crate::mesh::test_support::{FakeRnsd, TempDir, map, rnsd_stat as stat, routes_over};
     use crate::mesh::upstream::TransitionKind;
-    use hmac::{Hmac, Mac};
     use rmpv::Value;
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
-    use rns_transport::transport::TransportConfig;
-    use sha2::Sha256;
     use std::collections::VecDeque;
-    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
 
-    const KEY: [u8; 32] = [0x5a; 32];
-    const CHALLENGE: &[u8] = b"#CHALLENGE#";
-    const WELCOME: &[u8] = b"#WELCOME#";
-    const DIGEST: &[u8] = b"{sha256}";
     const TEAM_RELAY: &str = "TCPInterface[Team Relay/192.168.0.84:4244]";
     const PUBLIC_HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
-
-    fn frame(payload: &[u8]) -> Vec<u8> {
-        let mut out = i32::try_from(payload.len()).unwrap().to_be_bytes().to_vec();
-        out.extend_from_slice(payload);
-        out
-    }
-
-    async fn recv_frame<S: AsyncRead + Unpin>(stream: &mut S) -> std::io::Result<Vec<u8>> {
-        let mut header = [0u8; 4];
-        stream.read_exact(&mut header).await?;
-        let mut payload = vec![0u8; usize::try_from(i32::from_be_bytes(header)).unwrap()];
-        stream.read_exact(&mut payload).await?;
-        Ok(payload)
-    }
-
-    fn answer(message: &[u8]) -> Vec<u8> {
-        let mut mac = Hmac::<Sha256>::new_from_slice(&KEY).unwrap();
-        mac.update(message);
-        let mut out = DIGEST.to_vec();
-        out.extend_from_slice(&mac.finalize().into_bytes());
-        out
-    }
-
-    /// The request's verb and target: `("get", "path_table")`, `("drop", "path")`.
-    fn verb(request: &Value) -> (String, String) {
-        let map = request.as_map().unwrap();
-        for (key, value) in map {
-            let key = key.as_str().unwrap();
-            if key == "get" || key == "drop" {
-                return (key.to_string(), value.as_str().unwrap().to_string());
-            }
-        }
-        panic!("no verb in {request:?}");
-    }
-
-    /// A stand-in rnsd answering each request with `reply`, keeping the verbs in order.
-    struct FakeRnsd {
-        port: u16,
-        asked: Arc<Mutex<Vec<(String, String)>>>,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    impl FakeRnsd {
-        async fn start(reply: impl Fn(&(String, String)) -> Value + Send + Sync + 'static) -> Self {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let asked = Arc::new(Mutex::new(Vec::new()));
-            let log = asked.clone();
-            let reply = Arc::new(reply);
-            let task = tokio::spawn(async move {
-                loop {
-                    let Ok((mut stream, _)) = listener.accept().await else {
-                        return;
-                    };
-                    let (log, reply) = (log.clone(), reply.clone());
-                    tokio::spawn(async move {
-                        let mut message = DIGEST.to_vec();
-                        message.extend_from_slice(&[0x42; 40]);
-                        let mut challenge = CHALLENGE.to_vec();
-                        challenge.extend_from_slice(&message);
-                        stream.write_all(&frame(&challenge)).await.unwrap();
-                        assert_eq!(recv_frame(&mut stream).await.unwrap(), answer(&message));
-                        stream.write_all(&frame(WELCOME)).await.unwrap();
-                        let theirs = recv_frame(&mut stream).await.unwrap();
-                        let ours = answer(&theirs[CHALLENGE.len()..]);
-                        stream.write_all(&frame(&ours)).await.unwrap();
-                        assert_eq!(recv_frame(&mut stream).await.unwrap(), WELCOME);
-                        let request = recv_frame(&mut stream).await.unwrap();
-                        let request = rmpv::decode::read_value(&mut request.as_slice()).unwrap();
-                        let verb = verb(&request);
-                        log.lock().push(verb.clone());
-                        let mut packed = Vec::new();
-                        rmpv::encode::write_value(&mut packed, &reply(&verb)).unwrap();
-                        stream.write_all(&frame(&packed)).await.unwrap();
-                        let _ = stream.shutdown().await;
-                    });
-                }
-            });
-            Self { port, asked, task }
-        }
-
-        fn asked(&self) -> Vec<(String, String)> {
-            self.asked.lock().clone()
-        }
-
-        fn reader(&self, tmp: &TempDir) -> RnsdLanReader {
-            let dir = tmp.path.join("rnsd");
-            std::fs::create_dir_all(&dir).unwrap();
-            let key: String = KEY.iter().map(|byte| format!("{byte:02x}")).collect();
-            std::fs::write(
-                dir.join("config"),
-                format!(
-                    "[reticulum]\n  rpc_key = {key}\n  shared_instance_type = tcp\n  instance_control_port = {}\n",
-                    self.port
-                ),
-            )
-            .unwrap();
-            RnsdLanReader::new(
-                RnsdLocator {
-                    dir_override: Some(dir),
-                },
-                "default",
-            )
-        }
-    }
-
-    impl Drop for FakeRnsd {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
-
-    fn map(pairs: Vec<(&str, Value)>) -> Value {
-        Value::Map(
-            pairs
-                .into_iter()
-                .map(|(key, value)| (Value::from(key), value))
-                .collect(),
-        )
-    }
-
-    fn stat(name: &str, online: bool) -> Value {
-        map(vec![
-            ("name", Value::from(name)),
-            ("short_name", Value::from("relay")),
-            ("type", Value::from("TCPClientInterface")),
-            ("status", Value::from(online)),
-            ("rxb", Value::from(0)),
-            ("txb", Value::from(0)),
-        ])
-    }
 
     /// rnsd answering for one row to `destination` over `TEAM_RELAY`, learned `age` ago,
     /// with Team Relay `online` and the Public Hub up; a drop answers true and the next
@@ -1411,7 +893,7 @@ mod rnsd_tests {
     }
 
     fn transport() -> Transport {
-        Transport::new(TransportConfig::new(
+        Transport::new(transport_config(
             "routes",
             &PrivateIdentity::new_from_rand(OsRng),
             false,
@@ -1459,7 +941,6 @@ mod rnsd_tests {
             rnsd: Some(&reader),
             transitions: &transitions,
             book: &book,
-            own_via_rnsd: true,
         };
 
         assert_eq!(
@@ -1481,20 +962,53 @@ mod rnsd_tests {
         assert_eq!(routes.rnsd_holds(&[live]).await, None);
     }
 
-    #[test]
-    fn a_path_refresh_is_claimed_once_per_gap() {
+    /// `routed` answers from this node's own paths only when rnsd is unknown or cannot be
+    /// read; rnsd's answer, once read, wins both ways. Nothing wanted reads nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn routed_takes_rnsds_answer_when_read_and_this_nodes_own_paths_otherwise() {
+        use crate::mesh::test_support::{Connector, FakeNode};
+        use rns_transport::iface::tcp_server::TcpServer;
+
+        let shared = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
+        let mut connector =
+            Connector::connect(shared.listener.port, TcpServer::DEFAULT_CLIENT_MTU).await;
+        let own = shared.listener.desc.address_hash;
+        shared.announce().await;
+        connector.learn(&own).await;
+        assert!(connector.transport.has_path(&own).await);
+        let rnsd_only = AddressHash::new_from_hex_string(&"b1".repeat(16)).unwrap();
+
+        let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let start = std::time::Instant::now();
-        assert!(book.claim_refresh("ab", start));
-        assert!(book.refresh_in_flight("ab"));
-        book.settle_refresh("ab");
-        assert!(!book.refresh_in_flight("ab"));
-        assert!(!book.claim_refresh("ab", start + PATH_REFRESH_GAP / 2));
-        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP / 2));
-        assert!(book.claim_refresh("ab", start + PATH_REFRESH_GAP));
-        book.release_refresh("cd");
-        assert!(!book.refresh_in_flight("cd"));
-        assert!(book.claim_refresh("cd", start + PATH_REFRESH_GAP));
+        let mut routes = Routes {
+            transport: &connector.transport,
+            rnsd: None,
+            transitions: &transitions,
+            book: &book,
+        };
+        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+
+        let garbled_tmp = TempDir::new("routes-routed-garbled");
+        let garbled = FakeRnsd::start(|_| Value::from("not a table")).await;
+        let garbled_reader = garbled.reader(&garbled_tmp);
+        routes.rnsd = Some(&garbled_reader);
+        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+
+        let tmp = TempDir::new("routes-routed-held");
+        let rnsd = FakeRnsd::holding(vec![rnsd_only]).await;
+        let reader = rnsd.reader(&tmp);
+        routes.rnsd = Some(&reader);
+        assert_eq!(
+            routes.routed(&[own, rnsd_only]).await,
+            HashSet::from([rnsd_only])
+        );
+
+        let reads = rnsd.path_table_reads();
+        assert!(routes.routed(&[]).await.is_empty());
+        assert_eq!(rnsd.path_table_reads(), reads, "{:?}", rnsd.asked());
+
+        connector.stop().await;
+        shared.stop().await;
     }
 
     /// rnsd's row over an interface it reads offline is suspect, joined to the stats by
@@ -1509,23 +1023,14 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
 
         let facts = routes.facts(&destination()).await;
         assert!(
             matches!(&facts, RouteFacts::Known { interface, online: Some(false), hops: 1, .. } if interface == TEAM_RELAY),
             "{facts:?}"
         );
-        assert_eq!(
-            facts.suspicion(),
-            Suspicion::Suspect(SuspectWhy::InterfaceDown)
-        );
+        assert!(facts.suspect());
 
         let before = rnsd.asked().len();
         assert!(
@@ -1566,29 +1071,16 @@ mod rnsd_tests {
         let transport = transport();
         let transitions = InterfaceTransitions::default();
         let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Sound
-        );
+        let routes = routes_over(&transport, Some(&reader), &transitions, &book);
+        assert!(!routes.facts(&destination()).await.suspect());
 
         transitions.record(PUBLIC_HUB, TransitionKind::Up, SystemTime::now());
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Sound,
+        assert!(
+            !routes.facts(&destination()).await.suspect(),
             "another interface came back"
         );
         transitions.record(TEAM_RELAY, TransitionKind::Up, SystemTime::now());
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
+        assert!(routes.facts(&destination()).await.suspect());
 
         let moved = InterfaceTransitions::default();
         moved.record("en0", TransitionKind::AddressesChanged, SystemTime::now());
@@ -1596,10 +1088,7 @@ mod rnsd_tests {
             transitions: &moved,
             ..routes
         };
-        assert_eq!(
-            routes.facts(&destination()).await.suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
+        assert!(routes.facts(&destination()).await.suspect());
         assert_eq!(
             routes
                 .destinations_over(&Affected::Interface(TEAM_RELAY.to_string()))
@@ -1612,47 +1101,6 @@ mod rnsd_tests {
                 .await
                 .is_empty()
         );
-    }
-
-    /// A path rnsd holds over an interface that is down gives way to an announce that
-    /// arrived over one that is up, whatever its hops: the row is dropped settled and
-    /// asked for again, once per `PREFERENCE_GAP`. Over an interface that is up it stays.
-    #[tokio::test]
-    async fn a_path_over_a_down_interface_gives_way_to_an_announce_over_an_up_one() {
-        for (online, replaced) in [(false, true), (true, false)] {
-            let tmp = TempDir::new("routes-prefer-up");
-            let rnsd = rnsd_with_row(destination(), Duration::from_secs(60), online).await;
-            let reader = rnsd.reader(&tmp);
-            // The stats read the LAN row makes, which tells the preference an upstream is
-            // down at all.
-            reader.read().await;
-            let transport = transport();
-            let transitions = InterfaceTransitions::default();
-            let book = RouteBook::default();
-            let routes = Routes {
-                transport: &transport,
-                rnsd: Some(&reader),
-                transitions: &transitions,
-                book: &book,
-                own_via_rnsd: true,
-            };
-            let arrival = AddressHash::new_from_hex_string(&"cd".repeat(16)).unwrap();
-            assert_eq!(
-                routes.prefer_up(&destination(), arrival).await,
-                replaced,
-                "Team Relay online: {online}"
-            );
-            let dropped = rnsd
-                .asked()
-                .contains(&("drop".to_string(), "path".to_string()));
-            assert_eq!(dropped, replaced, "{:?}", rnsd.asked());
-            if replaced {
-                assert!(
-                    !routes.prefer_up(&destination(), arrival).await,
-                    "weighed at most once per gap"
-                );
-            }
-        }
     }
 
     fn never_linked() -> RequestError {
@@ -1713,6 +1161,7 @@ mod rnsd_tests {
             path_requested: asked,
             asked,
             foreground: false,
+            recovers: true,
         };
         let book = RouteBook::default();
         recover_on(
@@ -1749,13 +1198,7 @@ mod rnsd_tests {
         if marked == Mark::AfterChange {
             transitions.record(TEAM_RELAY, TransitionKind::Up, SystemTime::now());
         }
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book,
-            own_via_rnsd: true,
-        };
+        let routes = routes_over(&transport, Some(&reader), &transitions, book);
         let tries = Mutex::new(Vec::new());
         let answers = Mutex::new(VecDeque::from(answers));
         let said = Arc::new(Mutex::new(Vec::new()));
@@ -1945,309 +1388,6 @@ mod rnsd_tests {
         assert_eq!(run.outcome, Err(unanswered()));
     }
 
-    /// Return home after an interface came back: a trusted destination rnsd routes the
-    /// long way round, 3 hops over the Public Hub, has its row dropped and is asked for,
-    /// once per transition however many interfaces come back in it. A destination on the
-    /// interface that came back is not asked, and a new transition asks again.
-    #[tokio::test]
-    async fn return_home_asks_once_per_transition_for_a_destination_on_a_longer_path_elsewhere() {
-        let tmp = TempDir::new("routes-return-home");
-        let learned = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        let rnsd = FakeRnsd::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
-            ("get", "path_table") => Value::Array(vec![map(vec![
-                ("hash", Value::Binary(destination().as_slice().to_vec())),
-                ("timestamp", Value::F64(learned)),
-                ("via", Value::Binary(vec![0x11; 16])),
-                ("hops", Value::from(3)),
-                ("expires", Value::F64(learned + 604_800.0)),
-                ("interface", Value::from(PUBLIC_HUB)),
-            ])]),
-            ("get", "interface_stats") => map(vec![(
-                "interfaces",
-                Value::Array(vec![stat(TEAM_RELAY, true), stat(PUBLIC_HUB, true)]),
-            )]),
-            ("drop", "path") => Value::from(true),
-            ("get", "next_hop_if_name") => Value::from("None"),
-            other => panic!("unexpected request {other:?}"),
-        })
-        .await;
-        let reader = rnsd.reader(&tmp);
-        let transport = transport();
-        let transitions = InterfaceTransitions::default();
-        let book = RouteBook::default();
-        // Before each went down, Team Relay and the propagation node reached the
-        // destination in fewer hops than the hub's 3, and the hub in 3.
-        let dest = destination().to_hex_string();
-        book.remember_offers(TEAM_RELAY, [(dest.clone(), 1)]);
-        book.remember_offers("TCPInterface[Propagation Node]", [(dest.clone(), 2)]);
-        book.remember_offers(PUBLIC_HUB, [(dest, 3)]);
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        let drops = || {
-            rnsd.asked()
-                .iter()
-                .filter(|verb| *verb == &("drop".to_string(), "path".to_string()))
-                .count()
-        };
-        let wanted: HashSet<String> = [destination().to_hex_string()].into();
-        let asked = Mutex::new(HashSet::new());
-
-        assert_eq!(
-            routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
-            1
-        );
-        assert_eq!(drops(), 1);
-        assert_eq!(
-            routes
-                .return_home_rnsd("TCPInterface[Propagation Node]", &wanted, &asked)
-                .await,
-            0,
-            "asked once in the transition"
-        );
-        assert_eq!(drops(), 1);
-
-        asked.lock().clear();
-        assert_eq!(
-            routes.return_home_rnsd(PUBLIC_HUB, &wanted, &asked).await,
-            0,
-            "the path already runs over the interface that came back"
-        );
-        assert_eq!(
-            routes
-                .return_home_rnsd(TEAM_RELAY, &HashSet::new(), &asked)
-                .await,
-            0,
-            "nothing wanted"
-        );
-        assert_eq!(
-            routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
-            1,
-            "a new transition asks again"
-        );
-        assert_eq!(drops(), 2);
-    }
-
-    /// rnsd holding one path to `destination()` over `interface`, `hops` away, with each of
-    /// `states` (interface, online) as its interface stats; a drop answers true.
-    async fn rnsd_routing(
-        interface: &'static str,
-        hops: u8,
-        states: Vec<(&'static str, bool)>,
-    ) -> FakeRnsd {
-        let learned = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_secs_f64();
-        FakeRnsd::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
-            ("get", "path_table") => Value::Array(vec![map(vec![
-                ("hash", Value::Binary(destination().as_slice().to_vec())),
-                ("timestamp", Value::F64(learned)),
-                ("via", Value::Binary(vec![0x11; 16])),
-                ("hops", Value::from(hops)),
-                ("expires", Value::F64(learned + 604_800.0)),
-                ("interface", Value::from(interface)),
-            ])]),
-            ("get", "interface_stats") => map(vec![(
-                "interfaces",
-                Value::Array(
-                    states
-                        .iter()
-                        .map(|(name, online)| stat(name, *online))
-                        .collect(),
-                ),
-            )]),
-            ("drop", "path") => Value::from(true),
-            ("get", "next_hop_if_name") => Value::from("None"),
-            other => panic!("unexpected request {other:?}"),
-        })
-        .await
-    }
-
-    fn drops_of(rnsd: &FakeRnsd) -> usize {
-        rnsd.asked()
-            .iter()
-            .filter(|verb| *verb == &("drop".to_string(), "path".to_string()))
-            .count()
-    }
-
-    /// The live hub flap: the path to a session is 2 hops over Team Relay, the short way,
-    /// and the Public Hub comes back. Whatever the hub offered before it went down (the
-    /// same 2 hops, its own 3, or nothing for this destination), the working path is not
-    /// dropped and nothing says it runs the long way round.
-    #[tokio::test]
-    async fn a_hub_flap_leaves_a_shorter_lan_path_alone() {
-        crate::testing::install_log_collector();
-        let tmp = TempDir::new("routes-return-home-hub-flap");
-        let rnsd = rnsd_routing(TEAM_RELAY, 2, vec![(TEAM_RELAY, true), (PUBLIC_HUB, true)]).await;
-        let reader = rnsd.reader(&tmp);
-        let transport = transport();
-        let transitions = InterfaceTransitions::default();
-        let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        let dest = destination().to_hex_string();
-        let wanted: HashSet<String> = [dest.clone()].into();
-        let before = crate::testing::debug_snapshot().len();
-        for offered in [Some(3), Some(2), None] {
-            book.remember_offers(PUBLIC_HUB, offered.map(|hops| (dest.clone(), hops)));
-            let asked = Mutex::new(HashSet::new());
-            assert_eq!(
-                routes.return_home_rnsd(PUBLIC_HUB, &wanted, &asked).await,
-                0,
-                "the hub offered {offered:?}"
-            );
-        }
-        assert_eq!(drops_of(&rnsd), 0, "the LAN path stays");
-        let long_way = crate::testing::debug_snapshot()[before..]
-            .iter()
-            .filter(|line| {
-                line.contains("runs the long way round")
-                    && line.contains(&format!("now that {PUBLIC_HUB} is back"))
-            })
-            .count();
-        assert_eq!(long_way, 0);
-    }
-
-    /// The #110 case: away, the path is 3 hops over the Public Hub; Team Relay reached the
-    /// destination in 2 when it went down, read from rnsd's rows then. When it comes back
-    /// the hub row is dropped and asked for again.
-    #[tokio::test]
-    async fn a_lan_relay_that_returns_shorter_than_the_hub_path_asks_again() {
-        let tmp = TempDir::new("routes-return-home-relay-back");
-        let before_down =
-            rnsd_routing(TEAM_RELAY, 2, vec![(TEAM_RELAY, true), (PUBLIC_HUB, true)]).await;
-        let reader = before_down.reader(&tmp);
-        let transport = transport();
-        let transitions = InterfaceTransitions::default();
-        let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        routes.remember_rnsd_offers(&[TEAM_RELAY.to_string()]).await;
-        let dest = destination().to_hex_string();
-        assert_eq!(book.offers_of(TEAM_RELAY), [(dest.clone(), 2)].into());
-
-        let away = TempDir::new("routes-return-home-relay-back-away");
-        let rnsd = rnsd_routing(PUBLIC_HUB, 3, vec![(TEAM_RELAY, true), (PUBLIC_HUB, true)]).await;
-        let reader = rnsd.reader(&away);
-        let routes = Routes {
-            rnsd: Some(&reader),
-            ..routes
-        };
-        let wanted: HashSet<String> = [dest].into();
-        let asked = Mutex::new(HashSet::new());
-        assert_eq!(
-            routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
-            1
-        );
-        assert_eq!(drops_of(&rnsd), 1, "the hub row is dropped and asked for");
-    }
-
-    /// A path over an interface that is down loses to the one that came back, which is
-    /// up, even at the same hops (ANN-021); over an up interface the same hops stay.
-    #[tokio::test]
-    async fn a_path_over_a_down_interface_loses_to_the_returned_one_at_equal_hops() {
-        let dest = destination().to_hex_string();
-        let wanted: HashSet<String> = [dest.clone()].into();
-        for (hub_up, expected) in [(false, 1), (true, 0)] {
-            let tmp = TempDir::new("routes-return-home-up-beats-down");
-            let rnsd = rnsd_routing(
-                PUBLIC_HUB,
-                2,
-                vec![(TEAM_RELAY, true), (PUBLIC_HUB, hub_up)],
-            )
-            .await;
-            let reader = rnsd.reader(&tmp);
-            let transport = transport();
-            let transitions = InterfaceTransitions::default();
-            let book = RouteBook::default();
-            book.remember_offers(TEAM_RELAY, [(dest.clone(), 2)]);
-            let routes = Routes {
-                transport: &transport,
-                rnsd: Some(&reader),
-                transitions: &transitions,
-                book: &book,
-                own_via_rnsd: true,
-            };
-            let asked = Mutex::new(HashSet::new());
-            assert_eq!(
-                routes.return_home_rnsd(TEAM_RELAY, &wanted, &asked).await,
-                expected,
-                "hub up: {hub_up}"
-            );
-            assert_eq!(drops_of(&rnsd), expected);
-        }
-    }
-
-    /// At session start nothing has gone down this run, so nothing is known of what any
-    /// interface offers: an interface read back at the first readings asks for nothing,
-    /// even for a path 3 hops the other way, and rnsd is not even read.
-    #[tokio::test]
-    async fn session_start_runs_no_return_home_pass() {
-        let tmp = TempDir::new("routes-return-home-start");
-        let rnsd = rnsd_routing(PUBLIC_HUB, 3, vec![(TEAM_RELAY, true), (PUBLIC_HUB, true)]).await;
-        let reader = rnsd.reader(&tmp);
-        let transport = transport();
-        let transitions = InterfaceTransitions::default();
-        let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        let wanted: HashSet<String> = [destination().to_hex_string()].into();
-        let asked = Mutex::new(HashSet::new());
-        for returned in [TEAM_RELAY, PUBLIC_HUB, RNSD_LAN] {
-            assert_eq!(routes.return_home_rnsd(returned, &wanted, &asked).await, 0);
-        }
-        assert!(rnsd.asked().is_empty(), "{:?}", rnsd.asked());
-        let own = AddressHash::new_from_hex_string(&"cd".repeat(16)).unwrap();
-        assert_eq!(routes.return_home_in_process(own, &wanted, &asked).await, 0);
-    }
-
-    /// rnsd's AutoInterface rows, whatever follows the prefix, are remembered as the one
-    /// LAN, `RNSD_LAN`.
-    #[tokio::test]
-    async fn the_rnsd_lan_remembers_its_autointerface_paths() {
-        let tmp = TempDir::new("routes-return-home-lan-offers");
-        let rnsd = rnsd_routing("AutoInterface[Default Interface]", 1, Vec::new()).await;
-        let reader = rnsd.reader(&tmp);
-        let transport = transport();
-        let transitions = InterfaceTransitions::default();
-        let book = RouteBook::default();
-        let routes = Routes {
-            transport: &transport,
-            rnsd: Some(&reader),
-            transitions: &transitions,
-            book: &book,
-            own_via_rnsd: true,
-        };
-        routes.remember_rnsd_offers(&[RNSD_LAN.to_string()]).await;
-        assert_eq!(
-            book.offers_of(RNSD_LAN),
-            [(destination().to_hex_string(), 1)].into()
-        );
-    }
-
     /// A link that never came up over a sound path learned long ago may lead to an
     /// instance that moved: the path is dropped and asked for once and the link tried
     /// again, which comes up.
@@ -2270,10 +1410,33 @@ mod rnsd_tests {
         assert_eq!(run.said, [STALE]);
     }
 
-    /// A link that came up over a sound path and failed is reported as it is, with no drop
-    /// and no second ask.
+    /// A link that came up over a sound old path and failed may lead to an instance that
+    /// moved to a new socket: rnsd's row is dropped, the path asked for once, and the
+    /// retry comes up.
     #[tokio::test]
-    async fn a_link_that_came_up_and_failed_over_a_sound_path_is_reported_as_it_is() {
+    async fn a_link_that_came_up_and_failed_over_a_sound_path_is_dropped_and_asked_for() {
+        let run = recover(
+            "routes-recover-sound-link-failed",
+            Duration::from_secs(3600),
+            true,
+            Mark::No,
+            false,
+            Some(RequestError::LinkFailed("request not sent".to_string())),
+            None,
+        )
+        .await;
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
+        assert_eq!(run.drops, 1, "rnsd's row is dropped once");
+        assert!(run.tries[1].path_requested && run.tries[1].asked);
+        assert_eq!(run.said, [STALE]);
+    }
+
+    /// A link that came up over a sound path asked for in this call and failed is tried
+    /// once more as it is, with no drop and no second ask.
+    #[tokio::test]
+    async fn a_link_that_came_up_and_failed_over_a_sound_path_on_a_first_contact_is_tried_once_more_as_it_is()
+     {
         let run = recover(
             "routes-recover-sound-first-contact",
             Duration::from_secs(3600),
@@ -2284,11 +1447,8 @@ mod rnsd_tests {
             None,
         )
         .await;
-        assert_eq!(
-            run.outcome,
-            Err(RequestError::LinkFailed("request not sent".to_string()))
-        );
-        assert_eq!(run.tries.len(), 1);
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
         assert_eq!(run.drops, 0);
         assert!(run.said.is_empty());
     }
@@ -2314,8 +1474,8 @@ mod rnsd_tests {
     }
 
     /// A path learned after the first try started was asked for by opening the link: a
-    /// link that then never came up is tried once more as it is after an activation
-    /// timeout, and reported when no link was opened, never dropped or asked for again.
+    /// link that then never came up is tried once more as it is, never dropped or asked
+    /// for again.
     #[tokio::test]
     async fn a_path_learned_during_the_call_is_not_asked_for_again() {
         let learned = || SystemTime::now() + Duration::from_millis(500);
@@ -2334,19 +1494,18 @@ mod rnsd_tests {
         assert_eq!(run.drops, 0, "no drop and no second path request");
         assert!(run.said.is_empty(), "{:?}", run.said);
 
-        let not_opened = RequestError::LinkNotOpened("no link".to_string());
         let run = recover_learned(
             "routes-recover-learned-in-call-not-opened",
             learned(),
             true,
             Mark::No,
             false,
-            Some(not_opened.clone()),
+            Some(RequestError::LinkNotOpened("no link".to_string())),
             None,
         )
         .await;
-        assert_eq!(run.outcome, Err(not_opened));
-        assert_eq!(run.tries.len(), 1);
+        assert_eq!(run.outcome, Ok(()));
+        assert_eq!(run.tries.len(), 2);
         assert_eq!(run.drops, 0);
         assert!(run.said.is_empty(), "{:?}", run.said);
     }
@@ -2495,6 +1654,7 @@ mod rnsd_tests {
             path_requested: false,
             asked: false,
             foreground,
+            recovers: true,
         };
         let learned = SystemTime::now() - Duration::from_secs(3600);
         recover_on(book, tag, learned, true, Mark::No, first_try, answers).await
@@ -2534,6 +1694,7 @@ mod rnsd_tests {
             path_requested: false,
             asked: false,
             foreground: false,
+            recovers: true,
         };
         let learned = SystemTime::now() - Duration::from_secs(3600);
         let failing = || [Some(never_linked()), Some(never_linked())];
@@ -2641,11 +1802,74 @@ mod rnsd_tests {
         let run = recover_with_book(&book, "routes-cooldown-after", false, failing()).await;
         assert_eq!(run.drops, 0);
     }
+
+    /// A try that does not recover is made once whatever its link did, over a sound old
+    /// path or a marked one: nothing is dropped, asked for or said, the first error comes
+    /// back as it is, and a mark stays for the next call. Its link coming up still ends
+    /// the cooldown.
+    #[tokio::test]
+    async fn a_try_that_does_not_recover_is_made_once_and_keeps_the_mark() {
+        let first_try = LinkTry {
+            link_timeout: Duration::from_secs(10),
+            path_requested: false,
+            asked: false,
+            foreground: false,
+            recovers: false,
+        };
+        let learned = SystemTime::now() - Duration::from_secs(3600);
+        for (tag, marked, first) in [
+            (
+                "routes-no-recovery-failed",
+                Mark::No,
+                RequestError::LinkFailed("request not sent".to_string()),
+            ),
+            (
+                "routes-no-recovery-not-opened",
+                Mark::No,
+                RequestError::LinkNotOpened("no link".to_string()),
+            ),
+            ("routes-no-recovery-never-linked", Mark::No, never_linked()),
+            (
+                "routes-no-recovery-marked",
+                Mark::AfterChange,
+                never_linked(),
+            ),
+        ] {
+            let book = RouteBook::default();
+            let label = format!("{first:?}");
+            let answers = [Some(first.clone()), None];
+            let run = recover_on(&book, tag, learned, true, marked, first_try, answers).await;
+            assert_eq!(run.tries, [first_try], "{label}");
+            assert_eq!(run.drops, 0, "{label}");
+            assert!(run.said.is_empty(), "{label}: {:?}", run.said);
+            assert_eq!(run.outcome, Err(first), "{label}");
+            assert_eq!(
+                book.is_marked(&destination().to_hex_string()),
+                marked != Mark::No,
+                "{label}"
+            );
+        }
+
+        let book = RouteBook::default();
+        let failing = || [Some(never_linked()), Some(never_linked())];
+        recover_with_book(&book, "routes-no-recovery-cooled", false, failing()).await;
+        let tag = "routes-no-recovery-up";
+        let run = recover_on(&book, tag, learned, true, Mark::No, first_try, [None, None]).await;
+        assert_eq!(run.outcome, Ok(()));
+        let run = recover_with_book(&book, "routes-no-recovery-after", false, failing()).await;
+        assert_eq!(run.drops, 1, "a link that came up ended the cooldown");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A loop retrying a peer that is down drops the shared path at most once a minute.
+    #[test]
+    fn a_drop_and_ask_cools_down_for_a_minute() {
+        assert_eq!(DROP_ASK_COOLDOWN, Duration::from_secs(60));
+    }
 
     /// The live hub flap: the hub's interface came back, and a minute later the announce
     /// for a session arrived. rnsd kept the row under the time it first learned it, before
@@ -2661,33 +1885,29 @@ mod tests {
         transitions.record(hub, TransitionKind::Up, now - Duration::from_secs(60));
         let rnsd_learned = now - Duration::from_secs(3600);
 
-        let heard = last_heard(rnsd_learned, Some(now), true);
+        let heard = last_heard(rnsd_learned, Some(now));
         assert_eq!(heard, now);
         assert!(
             !transitions.changed_since(hub, heard),
             "heard after the return"
         );
 
-        assert_eq!(last_heard(rnsd_learned, None, true), rnsd_learned);
+        assert_eq!(last_heard(rnsd_learned, None), rnsd_learned);
         assert!(
-            transitions.changed_since(hub, last_heard(rnsd_learned, None, true)),
+            transitions.changed_since(hub, last_heard(rnsd_learned, None)),
             "only heard before the return"
         );
         assert!(
             transitions.changed_since(
                 hub,
-                last_heard(rnsd_learned, Some(now - Duration::from_secs(120)), true)
+                last_heard(rnsd_learned, Some(now - Duration::from_secs(120)))
             ),
             "this node's copy too is from before the return"
         );
         assert_eq!(
-            last_heard(now, Some(rnsd_learned), true),
+            last_heard(now, Some(rnsd_learned)),
             now,
             "rnsd's later time wins over an older copy"
-        );
-        assert!(
-            transitions.changed_since(hub, last_heard(rnsd_learned, Some(now), false)),
-            "a copy over an interface of this node's own beside rnsd vouches for nothing"
         );
         let at_the_return = now - Duration::from_secs(60);
         assert!(
@@ -2719,97 +1939,33 @@ mod tests {
     /// suspect; one over an interface up all along is sound.
     #[test]
     fn a_path_is_suspect_over_a_down_returned_or_unknown_interface() {
-        assert_eq!(
-            known(Some(false), false).suspicion(),
-            Suspicion::Suspect(SuspectWhy::InterfaceDown)
-        );
-        assert_eq!(
-            known(Some(true), true).suspicion(),
-            Suspicion::Suspect(SuspectWhy::ChangedSince)
-        );
-        assert_eq!(
-            known(None, false).suspicion(),
-            Suspicion::Suspect(SuspectWhy::CannotTell)
-        );
-        assert_eq!(
-            RouteFacts::Unknown.suspicion(),
-            Suspicion::Suspect(SuspectWhy::CannotTell)
-        );
-        assert_eq!(known(Some(true), false).suspicion(), Suspicion::Sound);
-        assert_eq!(RouteFacts::NoPath.suspicion(), Suspicion::NoPath);
+        assert!(known(Some(false), false).suspect());
+        assert!(known(Some(true), true).suspect());
+        assert!(known(None, false).suspect());
+        assert!(RouteFacts::Unknown.suspect());
+        assert!(!known(Some(true), false).suspect());
+        assert!(!RouteFacts::NoPath.suspect());
     }
 
-    /// A link failure over a suspect path drops, asks and retries, as does a link that
-    /// never came up over a sound one; a link that came up over a sound path is reported.
-    /// A first contact over a sound path is reported, but for an activation timeout, which
-    /// is tried once more; an answer of any kind, or no path at all, is reported.
+    /// Any link failure over a held path drops, asks and retries; with no path held, or
+    /// for an answer of any kind, the failure is reported.
     #[test]
     fn the_failed_link_decision() {
-        let suspect = Suspicion::Suspect(SuspectWhy::InterfaceDown);
         let link_failures = [
             activation_timeout(),
             RequestError::LinkFailed("request not sent".to_string()),
             RequestError::LinkNotOpened("no link".to_string()),
         ];
         for err in &link_failures {
-            assert_eq!(decide(err, suspect, false), Recovery::DropAndAsk, "{err:?}");
-            assert_eq!(
-                decide(err, Suspicion::Suspect(SuspectWhy::CannotTell), true),
-                Recovery::DropAndAsk
-            );
-            assert_eq!(
-                decide(err, Suspicion::NoPath, true),
-                Recovery::Report,
-                "{err:?}"
-            );
+            assert_eq!(decide(err, true), Recovery::DropAndAsk, "{err:?}");
+            assert_eq!(decide(err, false), Recovery::Report, "{err:?}");
         }
-        for never_up in [
-            activation_timeout(),
-            RequestError::LinkNotOpened("no link".to_string()),
-        ] {
-            assert_eq!(
-                decide(&never_up, Suspicion::Sound, false),
-                Recovery::DropAndAsk,
-                "{never_up:?}"
-            );
-        }
-        assert_eq!(
-            decide(
-                &RequestError::LinkFailed("request not sent".to_string()),
-                Suspicion::Sound,
-                false
-            ),
-            Recovery::Report
-        );
-        assert_eq!(
-            decide(&activation_timeout(), Suspicion::Sound, true),
-            Recovery::RetryOnce
-        );
-        assert_eq!(
-            decide(
-                &RequestError::LinkNotOpened("no link".to_string()),
-                Suspicion::Sound,
-                true
-            ),
-            Recovery::Report
-        );
-        assert_eq!(
-            decide(
-                &RequestError::LinkFailed("x".to_string()),
-                Suspicion::Sound,
-                true
-            ),
-            Recovery::Report
-        );
         let answered = RequestError::Timeout {
             path: "/status".to_string(),
             after: Duration::from_secs(30),
         };
-        assert_eq!(decide(&answered, suspect, true), Recovery::Report);
-        assert_eq!(
-            decide(&RequestError::LinkClosed, suspect, true),
-            Recovery::Report
-        );
+        assert_eq!(decide(&answered, true), Recovery::Report);
+        assert_eq!(decide(&RequestError::LinkClosed, true), Recovery::Report);
     }
 
     /// The retry waits for rnsd's first hop plus 6 s a hop and a second of slack, between
@@ -2862,88 +2018,30 @@ mod tests {
         assert_eq!(paths_over(&rows, &Affected::Everything), ["aa", "bb", "cc"]);
     }
 
-    /// Back home, only the trusted sessions and filed nodes whose path is worse than what
-    /// the returned interface offered are asked for again, each once: more hops over an up
-    /// interface, or any path over a down one. Equal hops, fewer hops, a destination it
-    /// offered nothing for, one already over it and a stranger are left alone.
+    /// Every connect of an in-process interface, the first as much as one after a
+    /// disconnect, marks the paths over it; a disconnect marks nothing.
     #[test]
-    fn return_home_asks_only_for_wanted_destinations_routed_the_long_way() {
-        let hub = "TCPInterface[Public Hub]";
-        let relay = "TCPInterface[Team Relay]";
-        let row = |destination: &str, interface: &str, hops: u8, online: bool| {
-            (destination.to_string(), interface.to_string(), hops, online)
-        };
-        let rows = vec![
-            row("alice", hub, 3, true),
-            row("alice", hub, 3, true),
-            row("pn", hub, 3, true),
-            row("equal", hub, 2, true),
-            row("near", hub, 1, true),
-            row("down", hub, 2, false),
-            row("unoffered", hub, 5, true),
-            row("home", relay, 2, true),
-            row("stranger", hub, 3, true),
-        ];
-        let offers: HashMap<String, u8> = [
-            ("alice", 2),
-            ("pn", 1),
-            ("equal", 2),
-            ("near", 2),
-            ("down", 2),
-            ("home", 1),
-            ("stranger", 1),
-        ]
-        .into_iter()
-        .map(|(destination, hops)| (destination.to_string(), hops))
-        .collect();
-        let wanted: HashSet<String> = ["alice", "pn", "equal", "near", "down", "unoffered", "home"]
-            .into_iter()
-            .map(String::from)
-            .collect();
-        assert_eq!(
-            return_home_candidates(&rows, relay, &offers, &wanted),
-            ["alice", "pn", "down"]
-        );
-        assert!(
-            return_home_candidates(&rows, relay, &HashMap::new(), &wanted).is_empty(),
-            "nothing offered, nothing asked"
-        );
-    }
-
-    /// An in-process interface that disconnects is down until it connects again, which
-    /// is a return; a connect with no disconnect before it is none.
-    #[test]
-    fn the_book_reads_an_in_process_interface_down_and_back() {
+    fn every_in_process_connect_marks_the_paths_over_it() {
         let book = RouteBook::default();
         let iface = AddressHash::new_from_hex_string(&"ab".repeat(16)).unwrap();
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
-        assert!(!book.note_interface_event(iface, InterfaceEventKind::Connected, t0));
-        assert!(book.in_process_online(&iface));
+        assert!(book.note_interface_event(iface, InterfaceEventKind::Connected));
         assert!(!book.note_interface_event(
             iface,
             InterfaceEventKind::Disconnected {
                 reason: rns_transport::transport::DisconnectReason::PeerClosed,
             },
-            t0
         ));
-        assert!(!book.in_process_online(&iface));
-        let back = t0 + Duration::from_secs(5);
-        assert!(book.note_interface_event(iface, InterfaceEventKind::Connected, back));
-        assert!(book.in_process_online(&iface));
-        assert!(book.in_process_back_since(&iface, t0));
-        assert!(!book.in_process_back_since(&iface, back));
+        assert!(book.note_interface_event(iface, InterfaceEventKind::Connected));
     }
 
     /// After missed events, an in-process interface cannot be told until it reports
-    /// again, and only one is down while any is.
+    /// again, a disconnect as much as a connect.
     #[test]
     fn missed_events_leave_an_interface_unknown_until_it_reports() {
         let book = RouteBook::default();
         let iface = AddressHash::new_from_hex_string(&"ab".repeat(16)).unwrap();
         let other = AddressHash::new_from_hex_string(&"cd".repeat(16)).unwrap();
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
         assert!(!book.in_process_unknown(&iface));
-        assert!(!book.any_down());
         book.note_lag();
         assert!(book.in_process_unknown(&iface) && book.in_process_unknown(&other));
         book.note_interface_event(
@@ -2951,11 +2049,9 @@ mod tests {
             InterfaceEventKind::Disconnected {
                 reason: rns_transport::transport::DisconnectReason::PeerClosed,
             },
-            t0,
         );
         assert!(!book.in_process_unknown(&iface));
         assert!(book.in_process_unknown(&other));
-        assert!(book.any_down());
     }
 
     /// A mark lasts until the destination is next requested.

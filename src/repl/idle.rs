@@ -22,7 +22,7 @@ use crate::mesh::idle::{
     SyncSchedule,
 };
 use crate::mesh::notify::{Notification, Source};
-use crate::mesh::{FetchError, FetchReport, LoggingInboundSink, NodePurpose, redact_hashes, short};
+use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
 use crate::supervisor::notification::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, SystemNotification, mesh_events_dropped,
 };
@@ -229,7 +229,7 @@ struct DriverLoop {
     no_node_logged: bool,
 }
 
-type SyncTask = JoinHandle<Result<FetchReport, FetchError>>;
+type SyncTask = JoinHandle<Result<FetchReport, SyncError>>;
 
 /// The slot must not outlive the loop that drains it: a loop that panics or is aborted
 /// would otherwise leave every later event queued for nobody. Idempotent with `stop`
@@ -470,13 +470,13 @@ impl DriverLoop {
 
     /// A fetch that ended after `.mesh off` emptied the slot arms nothing: the schedule is
     /// stopped before the outcome reaches it.
-    fn on_sync_finished(&mut self, joined: Result<Result<FetchReport, FetchError>, JoinError>) {
+    fn on_sync_finished(&mut self, joined: Result<Result<FetchReport, SyncError>, JoinError>) {
         let now = tokio::time::Instant::now().into_std();
         let outcome = match joined {
             Ok(outcome) => outcome,
             Err(join_error) => {
                 warn!("Propagation sync task did not finish: {join_error}");
-                Err(FetchError::Cancelled)
+                Err(SyncError::Cancelled)
             }
         };
         match &outcome {
@@ -513,7 +513,7 @@ impl DriverLoop {
 /// loop's `select!` needs no precondition that would leave an unpolled handle behind.
 async fn sync_outcome(
     task: &mut Option<SyncTask>,
-) -> Result<Result<FetchReport, FetchError>, JoinError> {
+) -> Result<Result<FetchReport, SyncError>, JoinError> {
     match task {
         Some(handle) => handle.await,
         None => std::future::pending().await,

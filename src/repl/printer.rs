@@ -853,7 +853,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_painted_with_its_tail_whole() {
         use crate::config::{AppState, RequestContext, WorkingMode};
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::repl::idle::IdleDriver;
         use parking_lot::RwLock;
         use std::time::{Duration, Instant};
@@ -878,24 +878,11 @@ mod tests {
         assert_eq!(words.chars().count(), 359);
         assert_eq!(words.chars().nth(160), Some('0'));
         let instance = "ab".repeat(16);
-        let original = PeerMessage {
-            source_identity: "cd".repeat(16),
-            source_destination: instance.clone(),
-            destination: "01".repeat(16),
-            title: None,
-            content: words,
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "a-1".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Ask,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        };
+        let original = PeerMessage::fixture()
+            .with_source_destination(instance.clone())
+            .with_content(words)
+            .with_message_id("a-1")
+            .with_kind(PeerKind::Ask);
         app.mesh.record_envoy_escalated(original, "a-1");
 
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -950,7 +937,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_plain_when_colour_is_off() {
         use crate::config::{AppState, RequestContext, WorkingMode};
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::repl::idle::IdleDriver;
         use parking_lot::RwLock;
         use std::time::{Duration, Instant};
@@ -966,24 +953,10 @@ mod tests {
             .set_notifier(Arc::clone(&printer) as Arc<dyn NotificationSink>);
         let driver = IdleDriver::start(Arc::clone(&ctx), Arc::clone(&app));
 
-        let original = PeerMessage {
-            source_identity: "cd".repeat(16),
-            source_destination: "ab".repeat(16),
-            destination: "01".repeat(16),
-            title: None,
-            content: "q".repeat(300),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "a-2".to_string(),
-            in_reply_to: None,
-            kind: PeerKind::Ask,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        };
+        let original = PeerMessage::fixture()
+            .with_content("q".repeat(300))
+            .with_message_id("a-2")
+            .with_kind(PeerKind::Ask);
         app.mesh.record_envoy_escalated(original, "a-2");
 
         let deadline = Instant::now() + Duration::from_secs(5);

@@ -1,11 +1,11 @@
 use crate::mesh::message::is_wire_id;
+use crate::mesh::ordered_snapshot::OrderedSnapshot;
 use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
-use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically_owner_only};
+use crate::mesh::{mesh_cache_dir, redact_hashes, write_atomically};
 
 use anyhow::{Context, Result, bail};
 use log::{debug, warn};
-use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,12 +45,21 @@ pub(crate) struct SentRecipient {
 pub(crate) const SENT_RECIPIENTS_VERSION: u64 = 1;
 
 /// `sent-recipients-<instance_id>.json`, oldest first. Cache: a file that cannot be read
-/// starts the list empty, and a follow-up on a thread it no longer names is refused.
+/// or parsed is set aside and the list starts empty, and a follow-up on a thread it no
+/// longer names goes to the one session that replied in it, or is refused. A readable
+/// version other than `SENT_RECIPIENTS_VERSION` is refused and the file left in place.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SentRecipientsFile {
     version: u64,
     recipients: Vec<SentRecipient>,
+}
+
+/// The two list files, read and set aside alike.
+#[derive(Clone, Copy)]
+enum ListFile {
+    Threads,
+    Recipients,
 }
 
 #[derive(Default)]
@@ -103,21 +112,11 @@ impl Held {
 /// the session that had it: a resumed session keeps its instance and so continues its
 /// own threads, while another session of the same identity, or a fork, holds its own.
 /// The instance lock keeps the file to one process while a node serves that instance.
-/// A change takes `write_lock` first, then `held`, is made and serialized under `held`,
-/// and lets `held` go before the write, so a single fsync'd write blocks no reader, a
-/// change waiting its turn holds nothing a reader needs, and the snapshots reach the
-/// disk in the order they were taken. The recipients file is written the same way,
-/// under `recipients_write_lock` and `recipients`.
+/// The threads and the recipients are each written as `OrderedSnapshot` says, to their
+/// own file.
 pub(crate) struct SentThreads {
-    path: PathBuf,
-    held: Mutex<Held>,
-    write_lock: Mutex<()>,
-    recipients_path: PathBuf,
-    recipients: Mutex<VecDeque<SentRecipient>>,
-    recipients_write_lock: Mutex<()>,
-    /// Whether `recipients` could be locked as each recipients write began.
-    #[cfg(test)]
-    recipients_free_at_write: Mutex<Vec<bool>>,
+    held: OrderedSnapshot<Held>,
+    recipients: OrderedSnapshot<VecDeque<SentRecipient>>,
 }
 
 impl SentThreads {
@@ -130,76 +129,71 @@ impl SentThreads {
         Self::load(dir.join(format!("sent-threads-{instance_id}.json")))
     }
 
-    /// Loads the lists at `path`. A missing file is empty and nothing is created until
-    /// the first thread is recorded. A file that cannot be read or parsed, or whose
-    /// version cannot be read, is moved aside to `<path>.corrupt` with a warning and the
-    /// lists start empty, as the peer table does. A readable version other than
-    /// `SENT_THREADS_VERSION` is refused and the file left in place. The lists read are
-    /// normalized as `Held::normalized` says, in memory only until the next write.
+    /// Loads the lists at `path`, and the recipients beside it, each as `ListFile::read`
+    /// says. Both files are read before either is set aside, so a refused version stops
+    /// the load with neither file moved. Nothing is created until the first thread or
+    /// recipient is recorded. The lists read are normalized as `Held::normalized` says,
+    /// in memory only until the next write; recipients whose thread is not a wire id are
+    /// dropped.
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
-        let held = match fs::read(&path) {
-            Ok(bytes) => match parse_sent_threads(&bytes) {
-                Ok(file) => Held::normalized(file),
-                Err(SentThreadsParse::Version(found)) => bail!(version_refusal(
-                    "sent-threads list",
-                    &path,
-                    None,
-                    found,
-                    SENT_THREADS_VERSION,
-                    Remedy::Cache
-                )),
-                Err(SentThreadsParse::Corrupt { cause, error }) => {
-                    set_aside_corrupt(&path, &cause, &error)
-                }
-            },
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Held::default(),
-            Err(err) => set_aside_corrupt(&path, "could not be read", &err.to_string()),
-        };
         let recipients_path = recipients_path_of(&path);
-        let recipients = load_recipients(&recipients_path);
+        let threads = ListFile::Threads.read(&path);
+        let recipients = ListFile::Recipients.read::<SentRecipientsFile>(&recipients_path);
+        let (threads, recipients) = (threads?, recipients?);
+        let held = ListFile::Threads
+            .kept(&path, threads)
+            .map(Held::normalized)
+            .unwrap_or_default();
+        let recipients = ListFile::Recipients
+            .kept(&recipients_path, recipients)
+            .map(|file| {
+                file.recipients
+                    .into_iter()
+                    .filter(|recipient| is_wire_id(&recipient.thread))
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Self {
-            path,
-            held: Mutex::new(held),
-            write_lock: Mutex::new(()),
-            recipients_path,
-            recipients: Mutex::new(recipients),
-            recipients_write_lock: Mutex::new(()),
-            #[cfg(test)]
-            recipients_free_at_write: Mutex::default(),
+            held: OrderedSnapshot::new(held, Some(path)),
+            recipients: OrderedSnapshot::new(recipients, Some(recipients_path)),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
-        &self.path
+        self.held.path().expect("the sent-threads list has a path")
     }
 
     pub(crate) fn contains(&self, thread: &str) -> bool {
-        let held = self.held.lock();
-        held.sent
-            .iter()
-            .chain(&held.received)
-            .any(|other| other == thread)
+        self.held.read(|held| {
+            held.sent
+                .iter()
+                .chain(&held.received)
+                .any(|other| other == thread)
+        })
     }
 
     /// Whether this instance sent or opened `thread`, as opposed to only receiving it.
     pub(crate) fn was_sent(&self, thread: &str) -> bool {
-        self.held.lock().sent.iter().any(|other| other == thread)
+        self.held
+            .read(|held| held.sent.iter().any(|other| other == thread))
     }
 
     /// The threads this instance sent, newest first.
     pub(crate) fn sent(&self) -> Vec<String> {
-        self.held.lock().sent.iter().rev().cloned().collect()
+        self.held
+            .read(|held| held.sent.iter().rev().cloned().collect())
     }
 
     /// The session and user the message that opened `thread` was sent to.
     pub(crate) fn recipient(&self, thread: &str) -> Option<SentRecipient> {
-        self.recipients
-            .lock()
-            .iter()
-            .rev()
-            .find(|recipient| recipient.thread == thread)
-            .cloned()
+        self.recipients.read(|recipients| {
+            recipients
+                .iter()
+                .rev()
+                .find(|recipient| recipient.thread == thread)
+                .cloned()
+        })
     }
 
     /// Records where the message that opened `thread` went, newest last and capped as
@@ -209,42 +203,45 @@ impl SentThreads {
         if !is_wire_id(thread) || destination.is_empty() {
             return;
         }
-        let _order = self.recipients_write_lock.lock();
-        let mut recipients = self.recipients.lock();
-        if recipients
-            .iter()
-            .any(|recipient| recipient.thread == thread)
-        {
-            return;
-        }
-        recipients.push_back(SentRecipient {
-            thread: thread.to_string(),
-            destination: destination.to_string(),
-            identity: identity.to_string(),
-        });
-        while recipients.len() > SENT_THREADS_MAX_ENTRIES {
-            recipients.pop_front();
-        }
-        let file = SentRecipientsFile {
-            version: SENT_RECIPIENTS_VERSION,
-            recipients: recipients.iter().cloned().collect(),
-        };
-        let json =
-            serde_json::to_vec(&file).context("Failed to serialize the mesh sent-recipients list");
-        drop(recipients);
-        #[cfg(test)]
-        self.recipients_free_at_write
-            .lock()
-            .push(self.recipients.try_lock().is_some());
-        let written =
-            json.and_then(|json| write_atomically_owner_only(&self.recipients_path, &json));
-        if let Err(err) = written {
-            warn!(
-                "Mesh sent-recipients list '{}' could not be written ({}); a follow-up on this thread works until the node stops",
-                self.recipients_path.display(),
-                redact_hashes(&format!("{err:#}"))
-            );
-        }
+        self.recipients.change(
+            |recipients| {
+                if recipients
+                    .iter()
+                    .any(|recipient| recipient.thread == thread)
+                {
+                    return ((), None);
+                }
+                recipients.push_back(SentRecipient {
+                    thread: thread.to_string(),
+                    destination: destination.to_string(),
+                    identity: identity.to_string(),
+                });
+                while recipients.len() > SENT_THREADS_MAX_ENTRIES {
+                    recipients.pop_front();
+                }
+                let file = SentRecipientsFile {
+                    version: SENT_RECIPIENTS_VERSION,
+                    recipients: recipients.iter().cloned().collect(),
+                };
+                (
+                    (),
+                    Some(
+                        serde_json::to_vec(&file)
+                            .context("Failed to serialize the mesh sent-recipients list"),
+                    ),
+                )
+            },
+            |path, json| {
+                let written = json.and_then(|json| write_atomically(path, &json));
+                if let Err(err) = written {
+                    warn!(
+                        "Mesh sent-recipients list '{}' could not be written ({}); a follow-up on this thread works until the node stops",
+                        path.display(),
+                        redact_hashes(&format!("{err:#}"))
+                    );
+                }
+            },
+        );
     }
 
     /// Records `thread` as one this instance sent or opened, moving it out of the
@@ -278,21 +275,30 @@ impl SentThreads {
         if !is_wire_id(thread) {
             return Ok(());
         }
-        let _order = self.write_lock.lock();
-        let mut held = self.held.lock();
-        if !change(&mut held) {
-            return Ok(());
-        }
-        held.evict_over_cap();
-        let file = SentThreadsFile {
-            version: SENT_THREADS_VERSION,
-            sent: held.sent.iter().cloned().collect(),
-            received: held.received.iter().cloned().collect(),
-        };
-        let json =
-            serde_json::to_vec(&file).context("Failed to serialize the mesh sent-threads list")?;
-        drop(held);
-        write_atomically_owner_only(&self.path, &json)
+        self.held
+            .change(
+                |held| {
+                    if !change(held) {
+                        return ((), None);
+                    }
+                    held.evict_over_cap();
+                    let file = SentThreadsFile {
+                        version: SENT_THREADS_VERSION,
+                        sent: held.sent.iter().cloned().collect(),
+                        received: held.received.iter().cloned().collect(),
+                    };
+                    (
+                        (),
+                        Some(
+                            serde_json::to_vec(&file)
+                                .context("Failed to serialize the mesh sent-threads list"),
+                        ),
+                    )
+                },
+                |path, json| write_atomically(path, &json?),
+            )
+            .1
+            .unwrap_or(Ok(()))
     }
 }
 
@@ -308,46 +314,6 @@ fn recipients_path_of(threads: &Path) -> PathBuf {
         None => format!("{name}.recipients"),
     };
     threads.with_file_name(recipients)
-}
-
-/// The recipients on file at `path`; empty when there is none, and, with a debug line,
-/// when it cannot be read: the list is cache.
-fn load_recipients(path: &Path) -> VecDeque<SentRecipient> {
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return VecDeque::new(),
-        Err(err) => {
-            debug!(
-                "Mesh sent-recipients list '{}' could not be read ({}); starting it empty",
-                path.display(),
-                redact_hashes(&err.to_string())
-            );
-            return VecDeque::new();
-        }
-    };
-    match serde_json::from_slice::<SentRecipientsFile>(&bytes) {
-        Ok(file) if file.version == SENT_RECIPIENTS_VERSION => file
-            .recipients
-            .into_iter()
-            .filter(|recipient| is_wire_id(&recipient.thread))
-            .collect(),
-        Ok(file) => {
-            debug!(
-                "Mesh sent-recipients list '{}' is version {}, not {SENT_RECIPIENTS_VERSION}; starting it empty",
-                path.display(),
-                file.version
-            );
-            VecDeque::new()
-        }
-        Err(err) => {
-            debug!(
-                "Mesh sent-recipients list '{}' could not be parsed ({}); starting it empty",
-                path.display(),
-                redact_hashes(&err.to_string())
-            );
-            VecDeque::new()
-        }
-    }
 }
 
 /// Deletes the list and lock in `dir` that earlier builds shared between every session
@@ -370,31 +336,119 @@ fn remove_shared_leftovers(dir: &Path) {
     }
 }
 
-enum SentThreadsParse {
+enum ListParse {
     Version(u64),
-    /// `cause` says in plain words what is wrong with the file; `error` is the parser's
-    /// own account.
-    Corrupt {
-        cause: String,
-        error: String,
-    },
+    Corrupt(Unusable),
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
-fn parse_sent_threads(bytes: &[u8]) -> Result<SentThreadsFile, SentThreadsParse> {
-    let probe: VersionProbe =
-        serde_json::from_slice(bytes).map_err(|err| SentThreadsParse::Corrupt {
-            cause: unversioned_cause(SENT_THREADS_VERSION),
-            error: err.to_string(),
-        })?;
-    if probe.version != SENT_THREADS_VERSION {
-        return Err(SentThreadsParse::Version(probe.version));
+/// Why a list file cannot be used: `cause` says in plain words what is wrong with it;
+/// `error` is the reader's or parser's own account.
+struct Unusable {
+    cause: String,
+    error: String,
+}
+
+impl ListFile {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Threads => "sent-threads list",
+            Self::Recipients => "sent-recipients list",
+        }
     }
-    serde_json::from_slice(bytes).map_err(|err| SentThreadsParse::Corrupt {
-        cause: format!("is not a version-{SENT_THREADS_VERSION} sent-threads list"),
-        error: err.to_string(),
-    })
+
+    fn version(self) -> u64 {
+        match self {
+            Self::Threads => SENT_THREADS_VERSION,
+            Self::Recipients => SENT_RECIPIENTS_VERSION,
+        }
+    }
+
+    /// Reads the file at `path` without touching it. A readable version other than
+    /// `version` is refused, and the file is left in place. Otherwise the result is the
+    /// file, `None` when it is missing, or why it cannot be used, which `kept` acts on.
+    fn read<T: DeserializeOwned>(self, path: &Path) -> Result<Result<Option<T>, Unusable>> {
+        match fs::read(path) {
+            Ok(bytes) => match self.parse(&bytes) {
+                Ok(file) => Ok(Ok(Some(file))),
+                Err(ListParse::Version(found)) => bail!(version_refusal(
+                    self.name(),
+                    path,
+                    None,
+                    found,
+                    self.version(),
+                    Remedy::Cache
+                )),
+                Err(ListParse::Corrupt(unusable)) => Ok(Err(unusable)),
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Ok(None)),
+            Err(err) => Ok(Err(Unusable {
+                cause: "could not be read".to_string(),
+                error: err.to_string(),
+            })),
+        }
+    }
+
+    /// The file `read` returned, or `None` when the list starts empty: a file that
+    /// cannot be used is set aside as `set_aside` says.
+    fn kept<T>(self, path: &Path, read: Result<Option<T>, Unusable>) -> Option<T> {
+        read.unwrap_or_else(|unusable| {
+            self.set_aside(path, &unusable.cause, &unusable.error);
+            None
+        })
+    }
+
+    /// Reads the version alone first so a file from another layout is refused by its
+    /// version rather than set aside as corrupt for whatever field that layout added or
+    /// dropped.
+    fn parse<T: DeserializeOwned>(self, bytes: &[u8]) -> Result<T, ListParse> {
+        let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
+            ListParse::Corrupt(Unusable {
+                cause: unversioned_cause(self.version()),
+                error: err.to_string(),
+            })
+        })?;
+        if probe.version != self.version() {
+            return Err(ListParse::Version(probe.version));
+        }
+        serde_json::from_slice(bytes).map_err(|err| {
+            ListParse::Corrupt(Unusable {
+                cause: format!("is not a version-{} {}", self.version(), self.name()),
+                error: err.to_string(),
+            })
+        })
+    }
+
+    /// Warns about a list that cannot be used, `cause` first and the raw `error` after
+    /// it, then what starting it empty costs, and renames it to `<path>.corrupt`,
+    /// replacing any earlier one. A failed rename is only warned about; the file is cache
+    /// and nothing downstream depends on the move.
+    fn set_aside(self, path: &Path, cause: &str, error: &str) {
+        let aside = path.with_extension("json.corrupt");
+        warn!(
+            "Mesh {} '{}' {} ({}). Starting with an empty list, so {}. Nothing else needs to be done; delete '{}' once you no longer need it.",
+            self.name(),
+            path.display(),
+            redact_hashes(cause),
+            redact_hashes(error),
+            match self {
+                Self::Threads =>
+                    "mesh__send and mesh__ask refuse an earlier thread until the peer writes in it again; omit thread to start a new conversation",
+                Self::Recipients =>
+                    "a follow-up on an earlier thread goes to the one session that replied in it, and is refused when none or several did",
+            },
+            aside.display()
+        );
+        if let Err(err) = fs::rename(path, &aside) {
+            warn!(
+                "Mesh {} '{}' could not be moved to '{}' ({}), so it will be read and set aside again at the next start. Remove or move the file at '{}' to stop this warning.",
+                self.name(),
+                path.display(),
+                aside.display(),
+                redact_hashes(&err.to_string()),
+                path.display()
+            );
+        }
+    }
 }
 
 /// The instances on `cache_dir` whose list holds `thread`, sent or received, sorted.
@@ -417,7 +471,9 @@ pub(crate) fn instances_holding_thread(cache_dir: &Path, thread: &str) -> Vec<St
             if instance_id.is_empty() {
                 return None;
             }
-            let file = parse_sent_threads(&fs::read(entry.path()).ok()?).ok()?;
+            let file: SentThreadsFile = ListFile::Threads
+                .parse(&fs::read(entry.path()).ok()?)
+                .ok()?;
             file.sent
                 .iter()
                 .chain(&file.received)
@@ -429,33 +485,11 @@ pub(crate) fn instances_holding_thread(cache_dir: &Path, thread: &str) -> Vec<St
     holders
 }
 
-/// Warns about a list that cannot be used, `cause` first and the raw `error` after it,
-/// renames it to `<path>.corrupt` (replacing any earlier one) and returns the empty lists
-/// the node starts with. A failed rename is only warned about; the file is cache and
-/// nothing downstream depends on the move.
-fn set_aside_corrupt(path: &Path, cause: &str, error: &str) -> Held {
-    let aside = path.with_extension("json.corrupt");
-    warn!(
-        "Mesh sent-threads list '{}' {} ({}). Starting with an empty list, so mesh__send and mesh__ask refuse an earlier thread until the peer writes in it again; omit thread to start a new conversation. Nothing else needs to be done; delete '{}' once you no longer need it.",
-        path.display(),
-        redact_hashes(cause),
-        redact_hashes(error),
-        aside.display()
-    );
-    if let Err(err) = fs::rename(path, &aside) {
-        warn!(
-            "Mesh sent-threads list '{}' could not be moved to '{}' ({}), so it will be read and set aside again at the next start. Remove or move the file at '{}' to stop this warning.",
-            path.display(),
-            aside.display(),
-            redact_hashes(&err.to_string()),
-            path.display()
-        );
-    }
-    Held::default()
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::ordered_snapshot::observations::{
+        arrivals_on, state_free_at_writes, wait_for_a_change_on,
+    };
     use super::super::test_support::TempDir;
     use super::*;
     use crate::testing::{install_log_collector, warn_snapshot};
@@ -465,11 +499,13 @@ mod tests {
     }
 
     fn sent(store: &SentThreads) -> Vec<String> {
-        store.held.lock().sent.iter().cloned().collect()
+        store.held.read(|held| held.sent.iter().cloned().collect())
     }
 
     fn received(store: &SentThreads) -> Vec<String> {
-        store.held.lock().received.iter().cloned().collect()
+        store
+            .held
+            .read(|held| held.received.iter().cloned().collect())
     }
 
     fn written(path: &Path) -> SentThreadsFile {
@@ -486,7 +522,10 @@ mod tests {
         threads.record_recipient(&first, &"d1".repeat(16), &"e1".repeat(16));
         threads.record_recipient(&second, &"d2".repeat(16), &"e2".repeat(16));
 
-        assert_eq!(*threads.recipients_free_at_write.lock(), [true, true]);
+        assert_eq!(
+            state_free_at_writes(&recipients_path_of(threads.path())),
+            [true, true]
+        );
         let reopened = store(&tmp);
         assert_eq!(
             reopened
@@ -770,17 +809,26 @@ mod tests {
             let tmp = TempDir::new("sent-threads-two-writers");
             let threads = store(&tmp);
             let thread = "a1".repeat(16);
+            let threads_path = threads.path().to_path_buf();
+            let recipients_path = recipients_path_of(&threads_path);
+            let wait = std::time::Duration::from_secs(2);
             let (threads_free, recipients_free) = std::thread::scope(|scope| {
-                let first_write = threads.write_lock.lock();
-                let first_recipient_write = threads.recipients_write_lock.lock();
+                let first_write = threads.held.order_for_test().lock();
+                let first_recipient_write = threads.recipients.order_for_test().lock();
+                let threads_since = arrivals_on(&threads_path);
+                let recipients_since = arrivals_on(&recipients_path);
                 let second = scope.spawn(|| threads.record_sent(&thread));
                 let second_recipient = scope.spawn(|| {
                     threads.record_recipient(&thread, &"d1".repeat(16), &"e1".repeat(16));
                 });
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                let wait = std::time::Duration::from_secs(2);
-                let threads_free = threads.held.try_lock_for(wait).is_some();
-                let recipients_free = threads.recipients.try_lock_for(wait).is_some();
+                wait_for_a_change_on(&threads_path, threads_since, wait);
+                wait_for_a_change_on(&recipients_path, recipients_since, wait);
+                let threads_free = threads.held.state_for_test().try_lock_for(wait).is_some();
+                let recipients_free = threads
+                    .recipients
+                    .state_for_test()
+                    .try_lock_for(wait)
+                    .is_some();
                 drop(first_write);
                 drop(first_recipient_write);
                 second.join().unwrap().unwrap();
@@ -872,6 +920,115 @@ mod tests {
         assert_eq!(mode, 0o600);
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_recipients_file_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("sent-threads-recipients-owner-only");
+        let store = store(&tmp);
+
+        store.record_recipient("m-1", "d-1", "e-1");
+
+        let path = recipients_path_of(store.path());
+        let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn the_lists_are_written_as_compact_json() {
+        let tmp = TempDir::new("sent-threads-bytes");
+        let store = store(&tmp);
+
+        store.record_sent("m-1").unwrap();
+        store.record_received("t-1").unwrap();
+        store.record_recipient("m-1", "d-1", "e-1");
+        store.record_recipient("m-2", "d-2", "");
+
+        assert_eq!(
+            fs::read(store.path()).unwrap(),
+            br#"{"version":1,"sent":["m-1"],"received":["t-1"]}"#
+        );
+        assert_eq!(
+            fs::read(recipients_path_of(store.path())).unwrap(),
+            br#"{"version":1,"recipients":[{"thread":"m-1","destination":"d-1","identity":"e-1"},{"thread":"m-2","destination":"d-2","identity":""}]}"#
+        );
+    }
+
+    /// A thread already on record keeps its first recipient, and a thread that is not a
+    /// wire id or a recipient with no destination is not recorded; none of them writes.
+    #[test]
+    fn a_recipient_that_changes_nothing_skips_the_write() {
+        let tmp = TempDir::new("sent-threads-recipient-unchanged");
+        let store = store(&tmp);
+        let path = recipients_path_of(store.path());
+        store.record_recipient("m-1", "d-1", "e-1");
+        fs::remove_file(&path).unwrap();
+
+        store.record_recipient("m-1", "d-2", "e-2");
+        store.record_recipient("has a space", "d-1", "e-1");
+        store.record_recipient("m-2", "", "e-1");
+
+        assert!(!path.exists(), "nothing changed, so nothing is written");
+        assert_eq!(
+            store
+                .recipient("m-1")
+                .map(|recipient| recipient.destination),
+            Some("d-1".to_string())
+        );
+        assert_eq!(store.recipient("has a space"), None);
+        assert_eq!(store.recipient("m-2"), None);
+    }
+
+    /// A failed threads write is the caller's error, and the lists in memory keep the
+    /// change.
+    #[test]
+    fn a_failed_threads_write_is_returned_and_the_change_kept() {
+        let tmp = TempDir::new("sent-threads-write-fails");
+        let store = store(&tmp);
+        fs::create_dir_all(store.path()).unwrap();
+
+        let err = store.record_sent("m-1").unwrap_err();
+
+        assert!(
+            format!("{err:#}")
+                .starts_with(&format!("Failed to write '{}': ", store.path().display())),
+            "{err:#}"
+        );
+        assert!(store.contains("m-1"));
+    }
+
+    /// A failed recipients write is only warned about, and the recipient is kept in
+    /// memory.
+    #[test]
+    fn a_failed_recipients_write_is_warned_about_and_the_recipient_kept() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-threads-recipient-write-fails");
+        let store = store(&tmp);
+        let path = recipients_path_of(store.path());
+        fs::create_dir_all(&path).unwrap();
+
+        store.record_recipient("m-1", "d-1", "e-1");
+
+        assert_eq!(
+            store
+                .recipient("m-1")
+                .map(|recipient| recipient.destination),
+            Some("d-1".to_string())
+        );
+        let path_text = path.display().to_string();
+        let warns = warn_snapshot();
+        assert!(
+            warns.iter().any(|message| message.starts_with(&format!(
+                "Mesh sent-recipients list '{path_text}' could not be written (Failed to write '{path_text}': "
+            )) && message.ends_with(
+                "); a follow-up on this thread works until the node stops"
+            )),
+            "no warning names {path_text}; captured: {warns:#?}"
+        );
+    }
+
     #[test]
     fn load_sets_aside_a_corrupt_file_and_starts_empty() {
         install_log_collector();
@@ -898,6 +1055,11 @@ mod tests {
                 ))),
             "no warning names {path_text}; captured: {warns:#?}"
         );
+        assert_warned(&threads_set_aside_warning(
+            &path,
+            &unversioned_cause(SENT_THREADS_VERSION),
+            &parse_error::<VersionProbe>(b"{not json"),
+        ));
     }
 
     /// A file with a readable version 1 but another shape is not a list this build can
@@ -925,6 +1087,278 @@ mod tests {
             warns.iter().any(|message| message.contains(&path_text)
                 && message.contains("is not a version-1 sent-threads list (")),
             "no warning names {path_text}; captured: {warns:#?}"
+        );
+    }
+
+    /// The warning a recipients file set aside at `path` is reported with.
+    fn recipients_set_aside_warning(path: &Path, cause: &str, error: &str) -> String {
+        format!(
+            "Mesh sent-recipients list '{}' {cause} ({error}). Starting with an empty list, so a follow-up on an earlier thread goes to the one session that replied in it, and is refused when none or several did. Nothing else needs to be done; delete '{}' once you no longer need it.",
+            path.display(),
+            path.with_extension("json.corrupt").display()
+        )
+    }
+
+    /// The warning a threads file set aside at `path` is reported with.
+    fn threads_set_aside_warning(path: &Path, cause: &str, error: &str) -> String {
+        format!(
+            "Mesh sent-threads list '{}' {cause} ({error}). Starting with an empty list, so mesh__send and mesh__ask refuse an earlier thread until the peer writes in it again; omit thread to start a new conversation. Nothing else needs to be done; delete '{}' once you no longer need it.",
+            path.display(),
+            path.with_extension("json.corrupt").display()
+        )
+    }
+
+    fn assert_warned(expected: &str) {
+        let warns = warn_snapshot();
+        assert!(
+            warns.iter().any(|message| message == expected),
+            "no warning reads {expected:?}; captured: {warns:#?}"
+        );
+    }
+
+    /// The parser's account of why `bytes` is not a `T`.
+    fn parse_error<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> String {
+        match serde_json::from_slice::<T>(bytes) {
+            Ok(_) => panic!("{} parses", String::from_utf8_lossy(bytes)),
+            Err(err) => err.to_string(),
+        }
+    }
+
+    /// A corrupt recipients file is set aside as a corrupt threads list is, and the
+    /// threads list beside it still loads.
+    #[test]
+    fn load_sets_aside_a_corrupt_recipients_file_and_starts_empty() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-recipients-corrupt");
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let aside = tmp.path.join("sent-recipients-inst.json.corrupt");
+        fs::write(&path, br#"{"version":1,"sent":["m-1"],"received":[]}"#).unwrap();
+        fs::write(&recipients, b"{not json").unwrap();
+
+        let store =
+            SentThreads::load(path).expect("a corrupt recipients list must not block the load");
+
+        assert!(store.contains("m-1"), "the threads list loads as before");
+        assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
+        assert!(!recipients.exists(), "the corrupt file must be moved aside");
+        assert_eq!(fs::read(&aside).unwrap(), b"{not json");
+        assert_warned(&recipients_set_aside_warning(
+            &recipients,
+            &unversioned_cause(SENT_RECIPIENTS_VERSION),
+            &parse_error::<VersionProbe>(b"{not json"),
+        ));
+    }
+
+    /// Writes `bytes` as the recipients file beside an empty threads list, loads it and
+    /// checks the file was set aside byte for byte with the warning `cause` names.
+    fn assert_recipients_set_aside(tag: &str, bytes: &[u8], cause: &str, error: &str) {
+        install_log_collector();
+        let tmp = TempDir::new(tag);
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        fs::write(&recipients, bytes).unwrap();
+
+        let store =
+            SentThreads::load(path).expect("a recipients list set aside must not block the load");
+
+        assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
+        assert!(!recipients.exists(), "the file must be moved aside");
+        assert_eq!(
+            fs::read(recipients.with_extension("json.corrupt")).unwrap(),
+            bytes
+        );
+        assert_warned(&recipients_set_aside_warning(&recipients, cause, error));
+    }
+
+    #[test]
+    fn load_sets_aside_an_unversioned_recipients_file() {
+        let unversioned = unversioned_cause(SENT_RECIPIENTS_VERSION);
+        assert_recipients_set_aside(
+            "sent-recipients-empty",
+            b"",
+            &unversioned,
+            &parse_error::<VersionProbe>(b""),
+        );
+        let bytes = br#"{"recipients":[]}"#;
+        assert_recipients_set_aside(
+            "sent-recipients-unversioned",
+            bytes,
+            &unversioned,
+            &parse_error::<VersionProbe>(bytes),
+        );
+    }
+
+    /// A readable version 1 with a field the layout does not have, or an entry that is
+    /// not a recipient, is set aside and named for what it is not.
+    #[test]
+    fn load_sets_aside_a_recipients_file_of_another_shape_under_version_1() {
+        let cause = "is not a version-1 sent-recipients list";
+        let unknown_field = br#"{"version":1,"recipients":[],"threads":["m-1"]}"#;
+        assert_recipients_set_aside(
+            "sent-recipients-unknown-field",
+            unknown_field,
+            cause,
+            &parse_error::<SentRecipientsFile>(unknown_field),
+        );
+        let bad_entry = br#"{"version":1,"recipients":[{"thread":"m-1"}]}"#;
+        assert_recipients_set_aside(
+            "sent-recipients-bad-entry",
+            bad_entry,
+            cause,
+            &parse_error::<SentRecipientsFile>(bad_entry),
+        );
+    }
+
+    /// A recipients file that cannot be moved aside is warned about twice, and left
+    /// where it is to be read again at the next start.
+    #[test]
+    fn a_recipients_file_that_cannot_be_moved_aside_is_warned_about() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-recipients-stuck");
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let aside = recipients.with_extension("json.corrupt");
+        fs::write(&recipients, b"{not json").unwrap();
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(aside.join("keep"), b"").unwrap();
+
+        let store =
+            SentThreads::load(path).expect("a stuck recipients list must not block the load");
+
+        assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
+        assert_eq!(fs::read(&recipients).unwrap(), b"{not json");
+        assert!(aside.join("keep").exists());
+        assert_warned(&recipients_set_aside_warning(
+            &recipients,
+            &unversioned_cause(SENT_RECIPIENTS_VERSION),
+            &parse_error::<VersionProbe>(b"{not json"),
+        ));
+        let rename_error = fs::rename(&recipients, &aside).unwrap_err().to_string();
+        assert_warned(&format!(
+            "Mesh sent-recipients list '{}' could not be moved to '{}' ({rename_error}), so it will be read and set aside again at the next start. Remove or move the file at '{}' to stop this warning.",
+            recipients.display(),
+            aside.display(),
+            recipients.display()
+        ));
+    }
+
+    /// A recipients path that is a directory reads as an error other than missing on
+    /// every platform, so it stands in for a file that cannot be read.
+    #[test]
+    fn load_sets_aside_a_recipients_file_that_cannot_be_read() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-recipients-unreadable");
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let aside = recipients.with_extension("json.corrupt");
+        fs::create_dir_all(&recipients).unwrap();
+        let read_error = fs::read(&recipients).unwrap_err().to_string();
+
+        let store =
+            SentThreads::load(path).expect("an unreadable recipients list must not block the load");
+
+        assert_eq!(store.recipient("m-1"), None);
+        assert!(store.recipients.read(|recipients| recipients.is_empty()));
+        assert!(!recipients.exists(), "the path must be moved aside");
+        assert!(aside.is_dir());
+        assert_warned(&recipients_set_aside_warning(
+            &recipients,
+            "could not be read",
+            &read_error,
+        ));
+    }
+
+    /// A recipients file of a version this build does not write is refused as a threads
+    /// list of one is, and the file left in place.
+    fn assert_recipients_version_is_refused(tag: &str, found: u64, cause: &str) {
+        let tmp = TempDir::new(tag);
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "version": found,
+            "recipients": [],
+        }))
+        .unwrap();
+        fs::write(&recipients, &bytes).unwrap();
+
+        let err = match SentThreads::load(path) {
+            Ok(_) => panic!("a version {found} recipients list must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            version_refusal(
+                "sent-recipients list",
+                &recipients,
+                None,
+                found,
+                SENT_RECIPIENTS_VERSION,
+                Remedy::Cache
+            )
+        );
+        assert!(err.contains(&recipients.display().to_string()), "{err}");
+        assert!(err.contains(cause), "{err}");
+        assert_eq!(
+            fs::read(&recipients).unwrap(),
+            bytes,
+            "a refused file is left as it was"
+        );
+        assert!(!recipients.with_extension("json.corrupt").exists());
+    }
+
+    #[test]
+    fn load_refuses_a_newer_recipients_version_naming_the_path() {
+        assert_recipients_version_is_refused("sent-recipients-newer", 2, "upgrade Coyote");
+    }
+
+    #[test]
+    fn load_refuses_a_pre_baseline_recipients_version_as_having_no_migration() {
+        assert_recipients_version_is_refused("sent-recipients-older", 0, "no migration");
+    }
+
+    /// A refused recipients file stops the load before anything is set aside, so a
+    /// corrupt threads list beside it is left where it is and no warning claims it was
+    /// started empty.
+    #[test]
+    fn a_refused_recipients_version_leaves_a_corrupt_threads_list_in_place() {
+        install_log_collector();
+        let tmp = TempDir::new("sent-recipients-refused-beside-corrupt");
+        let path = tmp.path.join("sent-threads-inst.json");
+        let recipients = recipients_path_of(&path);
+        let recipients_bytes = br#"{"version":2,"recipients":[]}"#;
+        fs::write(&path, b"{not json").unwrap();
+        fs::write(&recipients, recipients_bytes).unwrap();
+
+        let err = match SentThreads::load(path.clone()) {
+            Ok(_) => panic!("a version 2 recipients list must be refused"),
+            Err(err) => err.to_string(),
+        };
+
+        assert_eq!(
+            err,
+            version_refusal(
+                "sent-recipients list",
+                &recipients,
+                None,
+                2,
+                SENT_RECIPIENTS_VERSION,
+                Remedy::Cache
+            )
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(fs::read(&recipients).unwrap(), recipients_bytes);
+        assert!(!path.with_extension("json.corrupt").exists());
+        assert!(!recipients.with_extension("json.corrupt").exists());
+        let path_text = path.display().to_string();
+        let warns = warn_snapshot();
+        assert!(
+            !warns.iter().any(|message| message.contains(&path_text)),
+            "a warning names {path_text}; captured: {warns:#?}"
         );
     }
 

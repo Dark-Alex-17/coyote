@@ -45,6 +45,25 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         RefusalCode::Timeout,
     ];
     for code in codes {
+        // The exhaustive match makes a new variant name itself here; the contains and length
+        // checks catch an entry dropped from or swapped in ALL, not a new variant left out of both.
+        match code {
+            RefusalCode::NoIdentity
+            | RefusalCode::NoAccess
+            | RefusalCode::InvalidKey
+            | RefusalCode::InvalidData
+            | RefusalCode::InvalidStamp
+            | RefusalCode::Throttled
+            | RefusalCode::NotFound
+            | RefusalCode::Timeout => {}
+        }
+        assert!(
+            RefusalCode::ALL.contains(&code),
+            "{code:?} missing from ALL"
+        );
+    }
+    assert_eq!(RefusalCode::ALL.len(), 8);
+    for code in RefusalCode::ALL {
         assert_eq!(RefusalCode::from_wire(&code.to_wire()), Some(code));
     }
     assert_eq!(
@@ -53,6 +72,15 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
         "LXMPeer.ERROR_NO_IDENTITY packs as msgpack uint8"
     );
     assert_eq!(packed(RefusalCode::NoAccess.to_wire()), vec![0xcc, 0xf1]);
+    assert_eq!(packed(RefusalCode::InvalidKey.to_wire()), vec![0xcc, 0xf3]);
+    assert_eq!(packed(RefusalCode::InvalidData.to_wire()), vec![0xcc, 0xf4]);
+    assert_eq!(
+        packed(RefusalCode::InvalidStamp.to_wire()),
+        vec![0xcc, 0xf5]
+    );
+    assert_eq!(packed(RefusalCode::Throttled.to_wire()), vec![0xcc, 0xf6]);
+    assert_eq!(packed(RefusalCode::NotFound.to_wire()), vec![0xcc, 0xfd]);
+    assert_eq!(packed(RefusalCode::Timeout.to_wire()), vec![0xcc, 0xfe]);
     assert_eq!(RefusalCode::from_wire(&Value::from(0xf2)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(1)), None);
     assert_eq!(RefusalCode::from_wire(&Value::from(-0xf0)), None);
@@ -61,6 +89,39 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
     assert_ne!(
         RequestError::Refused(RefusalCode::NoIdentity),
         RequestError::Refused(RefusalCode::NoAccess)
+    );
+}
+
+/// A code reads by its integer value whatever width the decoder gave it; text that spells
+/// a code is still a body.
+#[test]
+fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0u64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xf0i64)),
+        Some(RefusalCode::NoIdentity)
+    );
+    assert_eq!(
+        RefusalCode::from_wire(&Value::from(0xfeu16)),
+        Some(RefusalCode::Timeout)
+    );
+    assert_eq!(RefusalCode::from_wire(&Value::from("240")), None);
+    assert_eq!(RefusalCode::from_wire(&Value::from("0xf0")), None);
+    for bytes in [&[0xcc, 0xfe][..], &[0xcd, 0x00, 0xfe][..]] {
+        let value = rmpv::decode::read_value(&mut &bytes[..]).unwrap();
+        assert_eq!(
+            RefusalCode::from_wire(&value),
+            Some(RefusalCode::Timeout),
+            "{bytes:x?}"
+        );
+    }
+    let int16 = rmpv::decode::read_value(&mut &[0xd1, 0x00, 0xf0][..]).unwrap();
+    assert_eq!(
+        RefusalCode::from_wire(&int16),
+        Some(RefusalCode::NoIdentity)
     );
 }
 
@@ -199,9 +260,9 @@ fn dispatch_errors_round_trip_as_maps_and_never_read_as_refusal_codes() {
 }
 
 /// Every refusal must be built at one site so the bytes cannot drift between rules. The
-/// needle and the test-module markers are assembled at runtime so this test's own text
-/// never matches them. Only the trailing test module is stripped: a `#[cfg(test)]` on an
-/// import or a helper method must not end the scan early.
+/// scan reads production code only (`source_scan::production_code`): comments and test
+/// modules are dropped wherever they sit, and files that are test modules as a whole,
+/// such as `src/mesh/test_support` and this file, are skipped.
 ///
 /// The propagation fetch and the knock are the client half: they read a refusal a peer
 /// sent us, so they may name the code only inside an `RequestError::Refused(..)` pattern and
@@ -213,35 +274,26 @@ fn dispatch_errors_round_trip_as_maps_and_never_read_as_refusal_codes() {
 /// `Throttled`, the two `Reply::Code`s it may build.
 #[test]
 fn no_access_is_named_at_exactly_one_site_outside_the_error_module() {
-    let needle = ["RefusalCode::", "NoAccess"].concat();
-    let refused = ["RequestError::Refused(", &needle, ")"].concat();
-    let arms = [[&refused, " =>"].concat(), [&refused, ") =>"].concat()];
-    let constructed = [&refused, ");"].concat();
-    let markers = [
-        ["#[cfg(test)]", "\nmod tests"].concat(),
-        ["#[cfg(test)]", "\nmod no_answer_tests"].concat(),
-        ["#[cfg(test)]", "\npub(crate) mod test_support"].concat(),
-    ];
+    use crate::source_scan::{self, needles};
+
+    let needle = needles::NO_ACCESS;
+    let refused = needles::NO_ACCESS_REFUSED;
+    let arms = [format!("{refused} =>"), format!("{refused}) =>")];
+    let constructed = format!("{refused});");
     let mut sites = Vec::new();
     for path in crate::mesh::test_support::rust_sources() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name == "error.rs" || path.ends_with("request/tests.rs") {
+        if name == "error.rs" || source_scan::is_test_file(&path) {
             continue;
         }
-        let source = crate::mesh::test_support::read_source(&path);
-        let end = markers
-            .iter()
-            .filter_map(|marker| source.find(marker))
-            .min()
-            .unwrap_or(source.len());
-        let production = &source[..end];
+        let production = &source_scan::production_code(&path).join("\n");
         if name == "handler.rs" {
             assert!(production.contains("code.to_wire()"));
         }
         if name == "node.rs" {
             assert!(production.contains("impl MeshRuntime"));
         }
-        let count = production.matches(&needle).count();
+        let count = production.matches(needle).count();
         assert!(
             !production.contains(&constructed),
             "{name} must never build a refusal outside the dispatcher"
@@ -415,7 +467,7 @@ pub(crate) mod network {
         KNOWN_PATHS, KnockEvent, KnockSink, LIST_PATH, LoggingKnockSink, MAX_FETCH_RESPONSE_BYTES,
         MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH, ReservedPath, STATUS_PATH,
     };
-    use super::super::error::{RefusalCode, RemoteRefusal, RequestError};
+    use super::super::error::{RefusalCode, RequestError};
     use super::super::frame::{Envelope, NAME_HASH_LEN, OriginName, PathHash, RequestId};
     use super::super::handler::{
         Admission, HANDLER_TIMEOUT, InboundRequest, LibraryHandler,
@@ -427,9 +479,8 @@ pub(crate) mod network {
         identify, open_link, request_on_link,
     };
     use super::request_frame;
-    use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, MeshInterface};
+    use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
     use crate::config::{ForkRekey, MeshConfig, Session};
-    use crate::function::mesh::{inherit_reply_thread, outbound_from_args};
     use crate::hooks::HookEvent;
     use crate::mesh::access::{
         AccessError, AccessMessage, AccessOptions, AccessOutcome, AccessRequestOutcome, GrantKind,
@@ -442,10 +493,13 @@ pub(crate) mod network {
         REPO_NAME_MAX_CHARS, STATE_IDLE, StatusCard, StatusError, StatusHandler,
         TODO_GOAL_MAX_CHARS, build_card,
     };
+    use crate::mesh::decline::{DeclineKind, PeerDecline};
     use crate::mesh::envoy::{EnvoyJob, EnvoySink};
     use crate::mesh::envoy_sessions::{EnvoyRole, EnvoyTurn, RememberedOf};
     use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
-    use crate::mesh::fetch::{FILE_FETCH_REQUEST_TIMEOUT, FetchError, Fetched, ListedFile};
+    use crate::mesh::file_share::{
+        FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, ListedFile,
+    };
     use crate::mesh::identity::load_or_mint_identity;
     use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
     use crate::mesh::knock::{
@@ -461,8 +515,8 @@ pub(crate) mod network {
         received_reply, to_request_body,
     };
     use crate::mesh::node::{
-        DRAINED_ON_ABANDON, FullEnvoy, KnockOptions, MeshRuntime, MeshSlot, NodeOptions,
-        RecordingEnvoy, SHUTDOWN_GRACE, fail_next_announce_of,
+        DRAINED_ON_ABANDON, FullEnvoy, KnockOptions, MeshRuntime, MeshSlot, RecordingEnvoy,
+        SHUTDOWN_GRACE, fail_next_announce_of,
     };
     use crate::mesh::notify::Source;
     use crate::mesh::peers::{FarewellTime, LeftMark, PEER_TTL, PeerSighting, PeerTable};
@@ -477,15 +531,15 @@ pub(crate) mod network {
     use crate::mesh::shares::WriteScope;
     use crate::mesh::snapshot::{MeshSnapshot, RepoInfo, TurnState};
     use crate::mesh::test_support::{
-        Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TrustList,
-        contains_bytes, loopback_relay, mesh_paths, private_config, snapshot_fixture,
-        started_runtime, wait_until,
+        Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TestNode,
+        TestNodeAttempt, TransportRelay, TrustList, contains_bytes, loopback_relay, map,
+        mesh_paths, rnsd_config, snapshot_fixture, started_runtime, t_epoch, wait_until,
     };
     use crate::mesh::trust::{
-        IdentityStanding, InstancePresence, Rule, ServedBy, TRUST_FILE_VERSION, TrustChange,
-        TrustOptions, TrustRecord,
+        IdentityStanding, InstancePresence, KeyChange, Mark, Rule, ServedBy, TRUST_FILE_VERSION,
+        TrustChange, TrustOptions, TrustRecord, TrustStore,
     };
-    use crate::mesh::{destination_address, hex_lower, mesh_config_dir, rfc3339_utc, short};
+    use crate::mesh::{Rfc3339, destination_address, hex_lower, mesh_config_dir, short};
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -1464,6 +1518,7 @@ pub(crate) mod network {
         pub(crate) node_a: Arc<MeshRuntime>,
         recorder_a: Arc<Recorder>,
         pub(crate) a_desc: DestinationDesc,
+        relay: Option<TransportRelay>,
         _tmp: TempDir,
     }
 
@@ -1487,22 +1542,52 @@ pub(crate) mod network {
             configure: impl FnOnce(&mut MeshConfig),
             trust: impl FnOnce(&Responder) -> TrustList,
         ) -> Self {
+            Self::start_joined(tag, &[], configure, trust).await
+        }
+
+        /// `start_with` with node A joined to a relay that dials the responder and every
+        /// server on `ports`, so A reaches each of them through it.
+        pub(crate) async fn start_via_relay(
+            tag: &str,
+            ports: &[u16],
+            trust: impl FnOnce(&Responder) -> TrustList,
+        ) -> Self {
+            Self::start_joined(tag, ports, |_| {}, trust).await
+        }
+
+        async fn start_joined(
+            tag: &str,
+            ports: &[u16],
+            configure: impl FnOnce(&mut MeshConfig),
+            trust: impl FnOnce(&Responder) -> TrustList,
+        ) -> Self {
             let recorder_b = Arc::new(Recorder::default());
             // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the responder matches it.
             let responder =
                 Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
             let mut b_announces = responder.transport.recv_announces().await;
+            let relay = if ports.is_empty() {
+                None
+            } else {
+                let relay = TransportRelay::start().await;
+                relay.dial(responder.port).await;
+                for port in ports {
+                    relay.dial(*port).await;
+                }
+                Some(relay)
+            };
 
             let tmp = TempDir::new(tag);
             let paths = mesh_paths(&tmp);
             trust(&responder).write(&paths.config_dir);
-            let mut config = private_config(responder.port);
+            let mut config = rnsd_config(relay.as_ref().map_or(responder.port, |relay| relay.port));
             configure(&mut config);
             let mut session = Session::default();
-            let node_a =
-                MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
-                    .await
-                    .unwrap();
+            let node_a = TestNode::untagged()
+                .config(config)
+                .start_in(&tmp, &mut session)
+                .await
+                .unwrap();
             let recorder_a = Arc::new(Recorder::default());
             let a_hash = node_a.destination_hash().await;
             let a_desc = loop {
@@ -1521,6 +1606,7 @@ pub(crate) mod network {
                 node_a,
                 recorder_a,
                 a_desc,
+                relay,
                 _tmp: tmp,
             }
         }
@@ -1642,9 +1728,15 @@ pub(crate) mod network {
         }
 
         /// Takes node B off the network while node A, and anything else A joined, stays
-        /// up: B's listener stops, so nothing answers for B any more.
+        /// up: B's listener stops and the relay, if A joined one, forgets its path to B, so
+        /// nothing answers for B any more.
         pub(crate) async fn stop_b(&self) {
             self.responder.stop_listening().await;
+            if let Some(relay) = &self.relay {
+                relay
+                    .expire_path(&self.responder.desc.address_hash.to_hex_string())
+                    .await;
+            }
         }
 
         /// Node A's config dir, where its global share list lives.
@@ -3503,17 +3595,15 @@ pub(crate) mod network {
         let responder = Responder::listen(recorder_b.clone(), TcpServer::DEFAULT_CLIENT_MTU).await;
         let mut b_announces = responder.transport.recv_announces().await;
 
-        let tmp = TempDir::new("request-runtime");
-        let mut session = Session::default();
-        let node_a = MeshRuntime::start(
-            &private_config(responder.port),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .unwrap();
+        let TestNodeAttempt {
+            tmp: _tmp,
+            session: _session,
+            result,
+        } = TestNode::new("request-runtime")
+            .rnsd_port(responder.port)
+            .try_start()
+            .await;
+        let node_a = result.unwrap();
         let recorder_a = Arc::new(Recorder::default());
         node_a.set_request_handler(recorder_a.clone());
         let a_hash = node_a.destination_hash().await;
@@ -4063,12 +4153,14 @@ pub(crate) mod network {
     /// A `/knock` request from `identity` as `handle` receives it once `admit` has let the
     /// identity through, naming the instance under `origin`.
     fn admitted_knock(identity: Identity, origin: OriginName) -> InboundRequest {
+        let data = Envelope::new(origin, Value::Nil).into_value();
         InboundRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: Some(identity),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(KNOCK_PATH),
-            data: Envelope::new(origin, Value::Nil).into_value(),
+            data_bytes: super::packed(data.clone()),
+            data,
         }
     }
 
@@ -4098,15 +4190,24 @@ pub(crate) mod network {
         ));
     }
 
-    /// Hands `rule` to the dispatcher's refusal seam as `handle` would after the store
-    /// refused, recording every `(id8, outcome)` it logs into `logged`.
+    /// Hands the store's verdict on `identity` naming `origin`, which must refuse under
+    /// `rule`, to the dispatcher's refusal seam as `handle` would, recording every
+    /// `(id8, outcome)` it logs into `logged`.
     fn refusal_under(
         dispatcher: &Dispatcher,
+        trust: &TrustStore,
         rule: Rule,
         identity: &Identity,
+        origin: OriginName,
         logged: &Mutex<Vec<(String, String)>>,
     ) -> Reply {
-        let origin = OriginName::of(&fresh_destination_name());
+        let judgement = trust.judge_origin(
+            &identity.address_hash,
+            &origin.0,
+            SystemTime::now(),
+            Mark::OnKeyChange,
+        );
+        assert_eq!(judgement.origin.verdict.rule, rule, "the store's verdict");
         let knock = KnockEvent {
             identity_hash: identity.address_hash.to_hex_string(),
             destination_hash: destination_address(&origin.0, &identity.address_hash)
@@ -4116,7 +4217,7 @@ pub(crate) mod network {
             path_hash: PathHash::of(KNOCK_PATH),
             data: Some(Value::Nil),
         };
-        dispatcher.refusal(rule, &[], knock, SystemTime::now(), &|id8, outcome| {
+        dispatcher.refusal(judgement, knock, &|id8, outcome| {
             logged.lock().push((id8.to_string(), outcome.to_string()))
         })
     }
@@ -4129,12 +4230,21 @@ pub(crate) mod network {
     fn a_verdict_blocked_after_the_standing_check_is_answered_silently() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-blocked-verdict");
+        let (trust, _tmp) = TrustList::default()
+            .block(&identity_hex)
+            .open("request-dispatch-blocked-verdict");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityBlocked, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityBlocked,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Silent));
         assert_eq!(sink.count(), 0, "a blocked identity never knocks");
@@ -4153,16 +4263,33 @@ pub(crate) mod network {
     fn refusals_other_than_a_blocked_identity_still_answer_no_access() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-refusal-bytes");
+        let denied_origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .deny(&destination_address(&denied_origin.0, &identity.address_hash).to_hex_string())
+            .open("request-dispatch-refusal-bytes");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let closed = refusal_under(&dispatcher, Rule::DefaultClosed, &identity, &logged);
+        let closed = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DefaultClosed,
+            &identity,
+            OriginName::of(&fresh_destination_name()),
+            &logged,
+        );
         assert!(matches!(closed, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "default-closed knocks");
 
-        let denied = refusal_under(&dispatcher, Rule::DestinationDenied, &identity, &logged);
+        let denied = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DestinationDenied,
+            &identity,
+            denied_origin,
+            &logged,
+        );
         assert!(matches!(denied, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 1, "a denied destination does not knock");
 
@@ -4176,18 +4303,59 @@ pub(crate) mod network {
         );
     }
 
+    /// The owner line and the refusal taxonomy both read the decision and rule together,
+    /// so an allowed judgement on the refusal path would mis-answer both.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "only a refused judgement takes the refusal path")]
+    fn an_allowed_judgement_on_the_refusal_path_is_a_debug_assertion_failure() {
+        let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .destination(
+                &destination_address(&origin.0, &identity.address_hash).to_hex_string(),
+                &identity.address_hash.to_hex_string(),
+            )
+            .open("request-dispatch-refusal-allowed");
+        let dispatcher = Dispatcher::new(trust.clone(), Arc::new(SpySink::default()));
+
+        refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::DestinationTrusted,
+            &identity,
+            origin,
+            &Mutex::new(Vec::new()),
+        );
+    }
+
     /// An identity-changed refusal answers `NoAccess` and files no knock: the store's
-    /// key-change line to the human stands in for it.
+    /// key-change line to the human stands in for it. The instance named is one the list
+    /// binds to another identity.
     #[test]
     fn an_identity_changed_refusal_answers_no_access_without_a_knock() {
         let identity = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let identity_hex = identity.address_hash.to_hex_string();
-        let (trust, _tmp) = TrustList::default().open("request-dispatch-identity-changed-refusal");
+        let bound_to = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let origin = OriginName::of(&fresh_destination_name());
+        let (trust, _tmp) = TrustList::default()
+            .destination(
+                &destination_address(&origin.0, &bound_to.address_hash).to_hex_string(),
+                &bound_to.address_hash.to_hex_string(),
+            )
+            .open("request-dispatch-identity-changed-refusal");
         let sink = Arc::new(SpySink::default());
-        let dispatcher = Dispatcher::new(trust, sink.clone());
+        let dispatcher = Dispatcher::new(trust.clone(), sink.clone());
         let logged = Mutex::new(Vec::new());
 
-        let reply = refusal_under(&dispatcher, Rule::IdentityChanged, &identity, &logged);
+        let reply = refusal_under(
+            &dispatcher,
+            &trust,
+            Rule::IdentityChanged,
+            &identity,
+            origin,
+            &logged,
+        );
 
         assert!(matches!(reply, Reply::Code(RefusalCode::NoAccess)));
         assert_eq!(sink.count(), 0, "identity changed does not knock");
@@ -4257,9 +4425,202 @@ pub(crate) mod network {
         );
     }
 
+    /// The drops `handle` makes on the identity's standing alone, each as its whole line.
+    /// The standing is read before the envelope, so an unknown or blocked identity hears
+    /// nothing whether its envelope is well formed, on another protocol version or
+    /// unreadable.
+    #[tokio::test]
+    async fn handle_drops_on_standing_before_reading_the_envelope_and_logs_the_whole_line() {
+        install_log_collector();
+        let stranger = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let blocked = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let (trust, _tmp) = TrustList::default()
+            .block(&blocked.address_hash.to_hex_string())
+            .open("request-dispatch-standing-drop-lines");
+        let sink = Arc::new(SpySink::default());
+        let dispatcher = Dispatcher::new(trust, sink.clone());
+
+        for (identity, outcome) in [
+            (stranger, "dropped: unknown identity"),
+            (blocked, "dropped: blocked identity"),
+        ] {
+            let origin = OriginName::of(&fresh_destination_name());
+            for data in [
+                Envelope::new(origin, Value::Nil).into_value(),
+                envelope_at(origin, Some(MESH_PROTOCOL_VERSION + 1)),
+                Value::Nil,
+            ] {
+                let mut request = admitted_knock(identity, origin);
+                request.data = data.clone();
+                let line = format!(
+                    "Mesh request {} for {KNOCK_PATH} from {} on link {}: {outcome}",
+                    request.request_id,
+                    short(&identity.address_hash.to_hex_string()),
+                    request.link_id.to_hex_string()
+                );
+
+                let reply = dispatcher.handle_at(request, SystemTime::now()).await;
+
+                assert!(matches!(reply, Reply::Silent), "{outcome}: {data:?}");
+                assert_debug_logged_exactly(&line);
+            }
+        }
+        assert_eq!(sink.count(), 0, "a standing drop never knocks");
+    }
+
+    /// Records each owner line the trust store offers with whether `line` was already in
+    /// the debug log when it was offered, so the dispatcher's log and the store's surface
+    /// read as one ordered record.
+    struct LoggedBeforeSurface {
+        line: String,
+        offered: Mutex<Vec<(String, bool)>>,
+    }
+
+    impl KnockSurface for LoggedBeforeSurface {
+        fn surface(&self, note: IdleNotify) -> bool {
+            let logged = debug_snapshot().iter().any(|message| message == &self.line);
+            self.offered.lock().push((note.text.plain(), logged));
+            true
+        }
+    }
+
+    /// `request` dispatched over `trust` at `now`, with every owner line it earned and,
+    /// for each, whether `line` had been logged before the line was offered.
+    async fn dispatched_with_owner_lines(
+        trust: Arc<TrustStore>,
+        request: InboundRequest,
+        now: SystemTime,
+        line: &str,
+    ) -> (Reply, Vec<(String, bool)>) {
+        let surface = Arc::new(LoggedBeforeSurface {
+            line: line.to_string(),
+            offered: Mutex::default(),
+        });
+        trust.attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
+        let dispatcher = Dispatcher::new(trust, Arc::new(SpySink::default()));
+        let reply = dispatcher.handle_at(request, now).await;
+        let offered = surface.offered.lock().clone();
+        (reply, offered)
+    }
+
+    /// Both refusals that mark a record, identity changed and a denied destination whose
+    /// name hash re-derives a record bound to another identity, log the refusal before the
+    /// record's owner line is offered, and the mark carries the instant `handle_at` judged
+    /// the verdict at rather than a later read of the clock.
+    #[tokio::test]
+    async fn a_marking_refusal_is_logged_before_its_owner_line_and_marks_at_the_verdicts_instant() {
+        install_log_collector();
+        let judged_at = t_epoch(1_790_000_500);
+        for (rule, deny) in [
+            (Rule::IdentityChanged, false),
+            (Rule::DestinationDenied, true),
+        ] {
+            let old_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+            let new_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+            let new_key_hex = new_key.address_hash.to_hex_string();
+            let origin = OriginName::of(&fresh_destination_name());
+            let bound = destination_address(&origin.0, &old_key.address_hash).to_hex_string();
+            let mut list = TrustList::default()
+                .destination(&bound, &old_key.address_hash.to_hex_string())
+                .identity(&new_key_hex, false);
+            if deny {
+                list = list
+                    .deny(&destination_address(&origin.0, &new_key.address_hash).to_hex_string());
+            }
+            let (trust, _tmp) = list.open(&format!("request-dispatch-mark-order-{rule:?}"));
+            let request = admitted_knock(new_key, origin);
+            let line = format!(
+                "Mesh request {} for {KNOCK_PATH} from {} on link {}: refused: {rule:?}",
+                request.request_id,
+                short(&new_key_hex),
+                request.link_id.to_hex_string()
+            );
+
+            let (reply, offered) =
+                dispatched_with_owner_lines(trust.clone(), request, judged_at, &line).await;
+
+            assert!(
+                matches!(reply, Reply::Code(RefusalCode::NoAccess)),
+                "{rule:?}"
+            );
+            assert_debug_logged_exactly(&line);
+            assert_eq!(offered.len(), 1, "{rule:?}: {offered:#?}");
+            let (text, logged_first) = &offered[0];
+            assert!(text.starts_with("error: "), "{rule:?}: {text}");
+            assert!(
+                *logged_first,
+                "{rule:?}: the refusal is logged before its owner line is offered"
+            );
+            let marked = trust
+                .records()
+                .into_iter()
+                .find(|record| record.hash == bound)
+                .unwrap();
+            assert_eq!(
+                marked.key_changed,
+                Some(KeyChange {
+                    seen_identity: new_key_hex,
+                    at: judged_at,
+                }),
+                "{rule:?}"
+            );
+        }
+    }
+
+    /// An identity trusted for all destinations over a colliding record is served, and
+    /// its warning is offered and the record marked, at the instant `handle_at` judged the
+    /// verdict at, before the request is logged as served.
+    #[tokio::test]
+    async fn a_request_served_over_a_colliding_record_marks_at_the_verdicts_instant_before_it_is_served()
+     {
+        install_log_collector();
+        let judged_at = t_epoch(1_790_000_500);
+        let old_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let new_key = *TransportIdentity::new_from_rand(OsRng).as_identity();
+        let new_key_hex = new_key.address_hash.to_hex_string();
+        let origin = OriginName::of(&fresh_destination_name());
+        let bound = destination_address(&origin.0, &old_key.address_hash).to_hex_string();
+        let (trust, _tmp) = TrustList::default()
+            .destination(&bound, &old_key.address_hash.to_hex_string())
+            .identity(&new_key_hex, true)
+            .open("request-dispatch-served-mark-order");
+        let request = admitted_knock(new_key, origin);
+        let line = format!(
+            "Mesh request {} for {KNOCK_PATH} from {} on link {}: served: IdentityTrusted (over a colliding record)",
+            request.request_id,
+            short(&new_key_hex),
+            request.link_id.to_hex_string()
+        );
+
+        let (reply, offered) =
+            dispatched_with_owner_lines(trust.clone(), request, judged_at, &line).await;
+
+        assert!(matches!(reply, Reply::Value(Value::Nil)));
+        assert_debug_logged_exactly(&line);
+        assert_eq!(offered.len(), 1, "{offered:#?}");
+        let (text, logged_first) = &offered[0];
+        assert!(text.starts_with("warning: "), "{text}");
+        assert!(
+            !*logged_first,
+            "the warning is offered before the request is served"
+        );
+        let marked = trust
+            .records()
+            .into_iter()
+            .find(|record| record.hash == bound)
+            .unwrap();
+        assert_eq!(
+            marked.key_changed,
+            Some(KeyChange {
+                seen_identity: new_key_hex,
+                at: judged_at,
+            })
+        );
+    }
+
     /// The dispatcher's verdict and the owner line it tells are judged at
     /// one instant, the one `handle_at` is handed, so the peer table rows the two see
-    /// expired are the same rows. The holder's row was heard at t(2000) and lives for
+    /// expired are the same rows. The holder's row was heard at t_epoch(2_000) and lives for
     /// `PEER_TTL` after that. A request from another identity trusted for all destinations,
     /// received one second before that, is a presence collision for both halves: `NoAccess`, no
     /// knock, the one `error:` line, nothing marked. Received at the instant the row
@@ -4268,8 +4629,7 @@ pub(crate) mod network {
     /// no line or a served request with an error line.
     #[tokio::test]
     async fn a_dispatched_requests_verdict_and_its_owner_line_see_the_same_peer_table_instant() {
-        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
-        let holder_seen = at(2_000);
+        let holder_seen = t_epoch(2_000);
         let row_gone = holder_seen + PEER_TTL;
         let holder = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let presenter = *TransportIdentity::new_from_rand(OsRng).as_identity();
@@ -4385,8 +4745,7 @@ pub(crate) mod network {
     #[tokio::test]
     async fn a_presence_refusal_told_through_the_dispatcher_outlives_the_holders_row_on_a_registered_path()
      {
-        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
-        let holder_seen = at(2_000);
+        let holder_seen = t_epoch(2_000);
         let row_gone = holder_seen + PEER_TTL;
         let holder = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let presenter = *TransportIdentity::new_from_rand(OsRng).as_identity();
@@ -4500,8 +4859,7 @@ pub(crate) mod network {
     #[tokio::test]
     async fn with_protection_off_the_dispatcher_serves_a_presence_collision_silently_and_remembers_nothing()
      {
-        let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(secs);
-        let holder_seen = at(2_000);
+        let holder_seen = t_epoch(2_000);
         let row_gone = holder_seen + PEER_TTL;
         let holder = *TransportIdentity::new_from_rand(OsRng).as_identity();
         let presenter = *TransportIdentity::new_from_rand(OsRng).as_identity();
@@ -4934,8 +5292,9 @@ pub(crate) mod network {
     }
 
     /// A fully trusted identity on another protocol version is refused with the version
-    /// refusal on every path, one the dispatcher has no route for included, before any
-    /// handler or the knock sink sees it: the check sits in the one place all paths pass.
+    /// refusal on every path the dispatcher routes, before any handler or the knock sink
+    /// sees it: the check sits in the one place all paths pass. A path it has no route for
+    /// is dropped before the version is read, so that request hears nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn wrong_version_requests_are_refused_on_every_path_without_reaching_a_handler() {
         install_log_collector();
@@ -4947,7 +5306,7 @@ pub(crate) mod network {
         let link_id = *link.lock().await.id();
         let newer = MESH_PROTOCOL_VERSION + 1;
 
-        for path in KNOWN_PATHS.into_iter().chain(["/echo"]) {
+        for path in KNOWN_PATHS {
             let err = request_on_link(
                 &requester.transport,
                 &link,
@@ -4967,6 +5326,16 @@ pub(crate) mod network {
                 "{path}"
             );
         }
+        let err = request_on_link(
+            &requester.transport,
+            &link,
+            "/echo",
+            envelope_at(requester.origin, Some(newer)),
+            SHORT_REQUEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, timed_out("/echo"));
 
         assert_eq!(recorder.seen_count(), 0, "no handler was entered");
         assert_eq!(gate.sink.count(), 0, "a version refusal is not a knock");
@@ -5698,26 +6067,28 @@ pub(crate) mod network {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn mesh_runtime_refuses_to_start_on_a_corrupt_trust_list() {
         let (addr, relay, _) = loopback_relay().await;
-        let tmp = TempDir::new("request-runtime-corrupt-trust");
+        let TestNodeAttempt {
+            tmp,
+            session: _,
+            result,
+        } = TestNode::new("request-runtime-corrupt-trust")
+            .rnsd_port(addr.port())
+            .prepare(|paths| {
+                let trust_path = mesh_config_dir(&paths.config_dir).join("trust.yaml");
+                fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
+                fs::write(
+                    &trust_path,
+                    format!("version: {TRUST_FILE_VERSION}\nidentities: [not, a, map]\n"),
+                )
+                .unwrap();
+            })
+            .try_start()
+            .await;
         let paths = mesh_paths(&tmp);
-        let identity_path = paths.identity_path.clone();
+        let identity_path = paths.identity_path;
         let trust_path = mesh_config_dir(&paths.config_dir).join("trust.yaml");
-        fs::create_dir_all(trust_path.parent().unwrap()).unwrap();
-        fs::write(
-            &trust_path,
-            format!("version: {TRUST_FILE_VERSION}\nidentities: [not, a, map]\n"),
-        )
-        .unwrap();
 
-        let Err(err) = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut Session::default(),
-            paths,
-            NodeOptions::default(),
-        )
-        .await
-        else {
+        let Err(err) = result else {
             panic!("a corrupt trust list must refuse the start");
         };
 
@@ -5759,14 +6130,10 @@ pub(crate) mod network {
         fail_next_announce_of(hash);
         let drained_before = DRAINED_ON_ABANDON.load(Ordering::SeqCst);
 
-        let Err(err) = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            paths,
-            NodeOptions::default(),
-        )
-        .await
+        let Err(err) = TestNode::untagged()
+            .rnsd_port(addr.port())
+            .start_in(&tmp, &mut session)
+            .await
         else {
             panic!("a failed first announce must refuse the start");
         };
@@ -5785,15 +6152,11 @@ pub(crate) mod network {
             "the abandoned start must wait for its request handlers"
         );
 
-        let node = MeshRuntime::start(
-            &private_config(addr.port()),
-            true,
-            &mut session,
-            mesh_paths(&tmp),
-            NodeOptions::default(),
-        )
-        .await
-        .expect("the abandoned start must release the instance and identity locks");
+        let node = TestNode::untagged()
+            .rnsd_port(addr.port())
+            .start_in(&tmp, &mut session)
+            .await
+            .expect("the abandoned start must release the instance and identity locks");
         let slot = Arc::new(MeshSlot::default());
         slot.install(node).unwrap();
         assert!(slot.stop().await.unwrap());
@@ -8489,18 +8852,7 @@ pub(crate) mod network {
         trust: impl FnOnce(&Responder) -> TrustList,
     ) -> (NodePair, FakeNode) {
         let node = FakeNode::listen(TcpServer::DEFAULT_CLIENT_MTU).await;
-        let port = node.port;
-        let pair = NodePair::start_with(
-            tag,
-            |config| {
-                config.interfaces.push(MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port,
-                });
-            },
-            trust,
-        )
-        .await;
+        let pair = NodePair::start_via_relay(tag, &[node.port], trust).await;
         node.announce(&pn_announce_app_data(true, 0, 256)).await;
         let table = pair.node_a.propagation_nodes();
         wait_until("node A to learn the propagation node", || {
@@ -8525,6 +8877,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }
@@ -8757,6 +9110,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }
@@ -9642,7 +9996,11 @@ pub(crate) mod network {
             .request_status_with(&pair.responder.desc, short_options())
             .await
             .unwrap_err();
-        assert_eq!(err, StatusError::NoAnswer(pair.node_a.no_answer(&b_hex)));
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
+        assert_eq!(
+            err,
+            StatusError::Declined(pair.node_a.decline(DeclineKind::Silent, &b_hex))
+        );
         assert_eq!(handler.calls(), 0);
 
         let (trust, _tmp) = trusts_a.open("request-status-client-placeholder");
@@ -9703,9 +10061,10 @@ pub(crate) mod network {
             .unwrap_err();
 
         assert_eq!(handler.calls(), 0);
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            StatusError::NotTrustedByPeer(RemoteRefusal::new(
+            StatusError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -9768,7 +10127,7 @@ pub(crate) mod network {
             &pair.responder.desc.identity.address_hash.to_hex_string(),
             &b_instance,
         );
-        let expected = RemoteRefusal::new(&b_instance, Some(&b_who), a_instance.clone());
+        let expected = PeerDecline::refused(&b_instance, Some(&b_who), a_instance.clone());
 
         let listed = pair
             .node_a
@@ -9782,7 +10141,8 @@ pub(crate) mod network {
             .unwrap_err();
 
         for err in [listed, fetched] {
-            let FetchError::NotTrustedByPeer(refusal) = &err else {
+            // Pins the decline's kind; keep the exact payload comparison, not a matches!.
+            let FileShareError::Declined(refusal) = &err else {
                 panic!("a peer's refusal is not a transport failure: {err:?}");
             };
             assert_eq!(*refusal, expected);
@@ -10092,8 +10452,8 @@ pub(crate) mod network {
             peer_identity: responder.desc.identity.address_hash.to_hex_string(),
             thread: ask.id.clone(),
             question: ask.content.clone(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + Duration::from_secs(30)),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + Duration::from_secs(30)),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -10115,6 +10475,7 @@ pub(crate) mod network {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: None,
             stamp_value: None,
         })
     }
@@ -10189,9 +10550,9 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks node B a question and files it; B answers the way the send tool builds
-    /// an answer, a message with the question's id as `in_reply_to`, so the slot answers
-    /// the correlation, wakes the waiter and hands the answer over once.
+    /// Node A asks node B a question and files it; B answers with the reply the send tool
+    /// would build, the question's id as `in_reply_to` and no thread of its own, so the
+    /// slot answers the correlation, wakes the waiter and hands the answer over once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_ask_is_answered_by_a_reply_that_resolves_the_correlation() {
         let pair = NodePair::start_with("request-peer-ask-reply", |_| {}, trusting_b).await;
@@ -10221,12 +10582,8 @@ pub(crate) mod network {
         assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(MESSAGE_PATH));
         assert!(slot.correlations().is_open(&ask.id));
 
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10267,8 +10624,10 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node A asks in thread `t-1`; node B answers through the send tool without naming
-    /// a thread and knows nothing of the ask beyond its id, so the wire carries none.
+    /// Node A asks in thread `t-1`; node B answers with the reply the send tool would
+    /// build, the question's id as `in_reply_to` and no thread of its own. B knows
+    /// nothing of the ask beyond its id, so `inherit_reply_thread` finds no thread and
+    /// the wire carries none.
     /// A files the answer under `t-1` from its own correlation.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reply_naming_no_thread_lands_in_the_thread_the_ask_was_sent_in() {
@@ -10293,16 +10652,11 @@ pub(crate) mod network {
             .await
             .unwrap();
 
-        let reply = inherit_reply_thread(
-            &MeshSlot::default(),
-            outbound_from_args(
-                PeerKind::Message,
-                "this one",
-                &serde_json::json!({ "in_reply_to": ask.id }),
+        let reply = MeshSlot::default()
+            .inherit_reply_thread(
+                OutboundPeer::new(PeerKind::Reply, "this one", None, Some(&ask.id), None).unwrap(),
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap();
         assert_eq!(reply.thread, None, "B knows no thread to put on the wire");
         let outcome = b_sends_to_a(&pair, &reply).await.unwrap();
         assert!(is_received_reply(&outcome, &reply.id));
@@ -10615,12 +10969,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "all good here",
-            &serde_json::json!({ "in_reply_to": ask.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "all good here", None, Some(&ask.id), None).unwrap();
         assert_eq!(reply.kind, PeerKind::Reply);
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
@@ -10789,12 +11139,8 @@ pub(crate) mod network {
             None,
         )
         .unwrap();
-        let reply = outbound_from_args(
-            PeerKind::Message,
-            "here you go",
-            &serde_json::json!({ "in_reply_to": ours.id }),
-        )
-        .unwrap();
+        let reply =
+            OutboundPeer::new(PeerKind::Reply, "here you go", None, Some(&ours.id), None).unwrap();
         for message in [&bulletin, &notice, &reply] {
             let outcome = b_sends_to_a(&pair, message).await.unwrap();
             assert!(
@@ -11230,7 +11576,8 @@ pub(crate) mod network {
 
     /// The same expired path with node B gone while node A and the propagation node stay
     /// up: the send's one path request goes unanswered, so the message is stored with the
-    /// propagation node after one `PATH_REQUEST_TIMEOUT`, not at once.
+    /// propagation node after one `PATH_REQUEST_TIMEOUT`, not at once, and the outcome
+    /// says B has no route.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_whose_path_expired_and_who_is_gone_is_stored_after_one_path_request() {
         let (pair, mut node) =
@@ -11238,6 +11585,7 @@ pub(crate) mod network {
         pair.introduce_b_to_a().await;
         let b_hash = pair.responder.desc.address_hash;
         let b_instance = b_hash.to_hex_string();
+        let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
         pair.stop_b().await;
         let transport = pair.node_a.transport_handle().await.unwrap();
         assert!(transport.expire_path(&b_hash).await, "A held a path to B");
@@ -11257,7 +11605,7 @@ pub(crate) mod network {
             SendOutcome {
                 id: message.id.clone(),
                 via: PeerVia::StoreAndForward,
-                departed: None,
+                departed: Some(Departure::NoRoute { last_seen }),
             }
         );
         assert!(
@@ -11267,13 +11615,40 @@ pub(crate) mod network {
         );
         node.next_received().await;
         assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
+        node.nothing_else_received();
         pair.stop_node_a().await;
         node.stop().await;
     }
 
-    /// Node B said it was leaving: node A tries no link to it, though B is still up and
-    /// would answer, and waits for no path, though the path to B has expired. The message
-    /// goes to the propagation node at once, and the outcome says B left.
+    /// The same expired path to a gone node B with no propagation node known: the send
+    /// has nowhere to hold the message and says so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_whose_path_expired_and_who_is_gone_with_no_propagation_node_is_not_sent() {
+        let pair = NodePair::start_with("request-peer-expired-no-node", |_| {}, trusting_b).await;
+        pair.introduce_b_to_a().await;
+        let b_hash = pair.responder.desc.address_hash;
+        let b_instance = b_hash.to_hex_string();
+        pair.stop_b().await;
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+
+        let err = pair
+            .node_a
+            .send_peer_with(&b_instance, &message, peer_send_options())
+            .await
+            .unwrap_err();
+
+        assert_eq!(err, SendError::NoPropagationNode);
+        assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
+        pair.stop_node_a().await;
+    }
+
+    /// Node B said it was leaving and A's path to it has expired: node A tries no link to
+    /// it, though B is still up and would answer, and waits for no path, since it still
+    /// holds B's description. The message goes to the propagation node at once, and the
+    /// outcome says B left.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_peer_that_said_it_left_is_not_tried_and_its_message_is_held_at_once() {
         let (pair, mut node) =
@@ -11313,7 +11688,7 @@ pub(crate) mod network {
         );
         assert!(
             waited < PATH_REQUEST_TIMEOUT,
-            "a peer that left is not waited on: {waited:?}"
+            "a held description is not waited on: {waited:?}"
         );
         assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
         node.next_received().await;
@@ -11322,11 +11697,80 @@ pub(crate) mod network {
         node.stop().await;
     }
 
-    /// The same peer with no propagation node known: nothing is tried and nothing is
-    /// queued, and the sender gets the unreachable wording it gets for any peer.
+    /// Drops A's path to B and asks the network for it again, so the path A then holds
+    /// was heard after anything done before; B's mark, if any, is left in place.
+    async fn path_to_b_heard_again(pair: &NodePair) {
+        let b_hash = pair.responder.desc.address_hash;
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
+        assert!(
+            transport
+                .await_path(&b_hash, PATH_REQUEST_TIMEOUT, None)
+                .await,
+            "B answered A's path request"
+        );
+        assert!(
+            pair.node_a
+                .peers()
+                .get(&b_hash.to_hex_string())
+                .is_some_and(|row| row.left_at.is_some()),
+            "a path response does not lift B's mark"
+        );
+    }
+
+    /// Node B said it was leaving, and A still holds the path it heard before then: that
+    /// path says nothing of whether B is still there, so no link is tried and nothing
+    /// waits for one. The message goes to the propagation node at once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_that_said_it_left_with_no_propagation_node_reads_when_it_left() {
-        let pair = NodePair::start_with("request-peer-left-no-node", |_| {}, trusting_b).await;
+    async fn a_peer_that_said_it_left_with_a_path_from_before_is_held_at_once() {
+        let (pair, mut node) =
+            pair_with_propagation_node_trusting("request-peer-left-old-path", trusting_b).await;
+        pair.introduce_b_to_a().await;
+        let b_instance = pair.responder.desc.address_hash.to_hex_string();
+        let left_at = SystemTime::now();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(left_at)),
+            LeftMark::Marked
+        );
+        assert!(pair.node_a.path_known(&b_instance).await);
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        pair.recorder_b
+            .queue(Script::Reply(Reply::Value(received_reply(&message.id))));
+
+        let asked = Instant::now();
+        let sent = pair
+            .node_a
+            .send_peer_with(&b_instance, &message, peer_send_options())
+            .await
+            .unwrap();
+        let waited = asked.elapsed();
+
+        assert_eq!(
+            sent,
+            SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::StoreAndForward,
+                departed: Some(Departure::Left(left_at)),
+            }
+        );
+        assert!(waited < PATH_REQUEST_TIMEOUT, "{waited:?}");
+        assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
+        node.next_received().await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// Node B said it was leaving, but A has heard a path to it since: the message goes
+    /// over the link and nothing reaches the propagation node. Delivering to B does not
+    /// lift its mark; only a request from B does.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_said_it_left_with_a_path_heard_since_is_reached_over_the_link() {
+        let (pair, mut node) =
+            pair_with_propagation_node_trusting("request-peer-left-routed", trusting_b).await;
         pair.introduce_b_to_a().await;
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
         assert_eq!(
@@ -11335,6 +11779,57 @@ pub(crate) mod network {
                 .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
             LeftMark::Marked
         );
+        path_to_b_heard_again(&pair).await;
+        let message =
+            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
+        pair.recorder_b
+            .queue(Script::Reply(Reply::Value(received_reply(&message.id))));
+
+        let sent = pair
+            .node_a
+            .send_peer_with(&b_instance, &message, peer_send_options())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            sent,
+            SendOutcome {
+                id: message.id.clone(),
+                via: PeerVia::Direct,
+                departed: None,
+            }
+        );
+        assert_eq!(pair.recorder_b.seen_count(), 1);
+        assert!(
+            pair.node_a
+                .peers()
+                .get(&b_instance)
+                .is_some_and(|row| row.left_at.is_some()),
+            "a delivery to B leaves its mark"
+        );
+        sleep(Duration::from_millis(500)).await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// The same peer with no path held and no propagation node known: nothing is tried
+    /// and nothing is queued, and the sender gets the unreachable wording it gets for any
+    /// peer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_said_it_left_with_no_propagation_node_reads_when_it_left() {
+        let pair = NodePair::start_with("request-peer-left-no-node", |_| {}, trusting_b).await;
+        pair.introduce_b_to_a().await;
+        let b_hash = pair.responder.desc.address_hash;
+        let b_instance = b_hash.to_hex_string();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
+            LeftMark::Marked
+        );
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
         let message =
             OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
         pair.recorder_b
@@ -11370,81 +11865,6 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// Node B is gone and its last link failed: node A waits for no path, though the path
-    /// to B has expired, and the message goes to the propagation node at once, the outcome
-    /// saying B has no route.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_is_held_without_waiting_for_a_path() {
-        let (pair, mut node) =
-            pair_with_propagation_node_trusting("request-peer-no-route-held", trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_hash = pair.responder.desc.address_hash;
-        let b_instance = b_hash.to_hex_string();
-        let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
-        pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        let transport = pair.node_a.transport_handle().await.unwrap();
-        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-
-        let asked = Instant::now();
-        let sent = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap();
-        let waited = asked.elapsed();
-
-        assert_eq!(
-            sent,
-            SendOutcome {
-                id: message.id.clone(),
-                via: PeerVia::StoreAndForward,
-                departed: Some(Departure::NoRoute { last_seen }),
-            }
-        );
-        assert!(
-            waited < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {waited:?}"
-        );
-        node.next_received().await;
-        node.nothing_else_received();
-        pair.stop_node_a().await;
-        node.stop().await;
-    }
-
-    /// The same gone peer with no propagation node known: no path is waited for and
-    /// nothing is queued; the sender gets the unreachable wording.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_with_no_propagation_node_reads_unreachable_at_once() {
-        let pair = NodePair::start_with("request-peer-no-route-no-node", |_| {}, trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_hash = pair.responder.desc.address_hash;
-        let b_instance = b_hash.to_hex_string();
-        pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        let transport = pair.node_a.transport_handle().await.unwrap();
-        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-
-        let asked = Instant::now();
-        let err = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap_err();
-
-        assert_eq!(err, SendError::NoPropagationNode);
-        assert!(
-            asked.elapsed() < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {:?}",
-            asked.elapsed()
-        );
-        pair.stop_node_a().await;
-    }
-
     /// A bulletin is still tried over a link to a peer that said it left: its fan-out
     /// reports each recipient on its own row, so B, up and answering, gets it directly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11476,52 +11896,15 @@ pub(crate) mod network {
         node.stop().await;
     }
 
-    /// A peer whose last link failed but whose path node A still holds is tried over it:
-    /// B answers, the message goes direct and the outcome names no departure.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_peer_whose_last_link_failed_is_still_tried_over_a_held_path() {
-        let (pair, mut node) =
-            pair_with_propagation_node_trusting("request-peer-no-route-direct", trusting_b).await;
-        pair.introduce_b_to_a().await;
-        let b_instance = pair.responder.desc.address_hash.to_hex_string();
-        pair.node_a.peers().mark_link_failed(&b_instance);
-        assert!(pair.node_a.path_known(&b_instance).await);
-        let message =
-            OutboundPeer::new(PeerKind::Message, "are you there", None, None, None).unwrap();
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(received_reply(&message.id))));
-
-        let sent = pair
-            .node_a
-            .send_peer_with(&b_instance, &message, peer_send_options())
-            .await
-            .unwrap();
-
-        assert_eq!(
-            sent,
-            SendOutcome {
-                id: message.id.clone(),
-                via: PeerVia::Direct,
-                departed: None,
-            }
-        );
-        assert_eq!(pair.recorder_b.seen_count(), 1);
-        assert!(
-            !pair.node_a.link_failed(&b_instance),
-            "the link lifts the mark"
-        );
-        node.nothing_else_received();
-        pair.stop_node_a().await;
-        node.stop().await;
-    }
-
-    /// An access request to a peer that said it left is not tried over a link either: it
-    /// is stored with the propagation node at once and reads pending, saying B left.
+    /// An access request to a peer that said it left, with A's path to it expired, is not
+    /// tried over a link either: it is stored with the propagation node at once and reads
+    /// pending, saying B left.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_access_request_to_a_peer_that_said_it_left_is_held_without_a_link() {
         let (pair, mut node) = pair_with_propagation_node("request-access-left-held").await;
         pair.introduce_b_to_a().await;
-        let b_instance = pair.responder.desc.address_hash.to_hex_string();
+        let b_hash = pair.responder.desc.address_hash;
+        let b_instance = b_hash.to_hex_string();
         let left_at = SystemTime::now();
         assert_eq!(
             pair.node_a
@@ -11529,6 +11912,8 @@ pub(crate) mod network {
                 .mark_left(&b_instance, FarewellTime::Stamped(left_at)),
             LeftMark::Marked
         );
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
         let request = access_request("acc-left", &["src/x.rs"], "need it");
 
         let outcome = pair
@@ -11553,11 +11938,54 @@ pub(crate) mod network {
         node.stop().await;
     }
 
-    /// The same request with no propagation node known: no link is tried and nothing is
-    /// queued; the requester gets the unreachable wording.
+    /// An access request to a peer that said it left, while A holds only the path it
+    /// heard before then, is stored with the propagation node at once with no link tried.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_access_request_to_a_peer_that_said_it_left_with_no_node_reads_unreachable() {
-        let pair = NodePair::start("request-access-left-no-node").await;
+    async fn an_access_request_to_a_peer_that_said_it_left_with_a_path_from_before_is_held() {
+        let (pair, mut node) = pair_with_propagation_node("request-access-left-old-path").await;
+        pair.introduce_b_to_a().await;
+        let b_instance = pair.responder.desc.address_hash.to_hex_string();
+        let left_at = SystemTime::now();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(left_at)),
+            LeftMark::Marked
+        );
+        assert!(pair.node_a.path_known(&b_instance).await);
+        let request = access_request("acc-left-old", &["src/x.rs"], "need it");
+
+        let asked = Instant::now();
+        let outcome = pair
+            .node_a
+            .request_access_wire(&pair.responder.desc, &request, fallback_access_options())
+            .await
+            .unwrap();
+        let waited = asked.elapsed();
+
+        assert_eq!(
+            outcome,
+            AccessRequestOutcome {
+                id: "acc-left-old".to_string(),
+                status: AccessOutcome::Pending,
+                via: PeerVia::StoreAndForward,
+                departed: Some(Departure::Left(left_at)),
+            }
+        );
+        assert!(waited < PATH_REQUEST_TIMEOUT, "{waited:?}");
+        assert_eq!(pair.recorder_b.seen_count(), 0, "no link was tried to B");
+        node.next_received().await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// An access request to a peer that said it left, once A has heard a path to it
+    /// since, goes over the link and reads the peer's own answer; nothing is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_access_request_to_a_peer_that_said_it_left_with_a_path_heard_since_goes_over_the_link()
+     {
+        let (pair, mut node) = pair_with_propagation_node("request-access-left-routed").await;
         pair.introduce_b_to_a().await;
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
         assert_eq!(
@@ -11566,6 +11994,53 @@ pub(crate) mod network {
                 .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
             LeftMark::Marked
         );
+        path_to_b_heard_again(&pair).await;
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            ("id", Value::from("acc-left-routed")),
+            ("status", Value::from("pending")),
+        ]))));
+        let request = access_request("acc-left-routed", &["src/x.rs"], "need it");
+
+        let outcome = pair
+            .node_a
+            .request_access_wire(&pair.responder.desc, &request, fallback_access_options())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome,
+            AccessRequestOutcome {
+                id: "acc-left-routed".to_string(),
+                status: AccessOutcome::Pending,
+                via: PeerVia::Direct,
+                departed: None,
+            }
+        );
+        assert_eq!(pair.recorder_b.seen_count(), 1);
+        assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(ACCESS_PATH));
+        sleep(Duration::from_millis(500)).await;
+        node.nothing_else_received();
+        pair.stop_node_a().await;
+        node.stop().await;
+    }
+
+    /// The same request with no path held and no propagation node known: no link is
+    /// tried and nothing is queued; the requester gets the unreachable wording.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_access_request_to_a_peer_that_said_it_left_with_no_node_reads_unreachable() {
+        let pair = NodePair::start("request-access-left-no-node").await;
+        pair.introduce_b_to_a().await;
+        let b_hash = pair.responder.desc.address_hash;
+        let b_instance = b_hash.to_hex_string();
+        assert_eq!(
+            pair.node_a
+                .peers()
+                .mark_left(&b_instance, FarewellTime::Stamped(SystemTime::now())),
+            LeftMark::Marked
+        );
+        let transport = pair.node_a.transport_handle().await.unwrap();
+        assert!(transport.expire_path(&b_hash).await, "A held a path to B");
         let request = access_request("acc-left-none", &["src/x.rs"], "need it");
 
         let err = pair
@@ -11579,22 +12054,20 @@ pub(crate) mod network {
         pair.stop_node_a().await;
     }
 
-    /// An access request to a gone peer whose last link failed and whose path expired is
-    /// stored with the propagation node without a path wait, and says B has no route.
+    /// An access request to a gone peer whose path expired is stored with the propagation
+    /// node once no path comes back when asked for, and says B has no route.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_access_request_to_a_peer_whose_last_link_failed_is_held_without_waiting() {
+    async fn an_access_request_to_a_gone_peer_with_no_path_is_held_saying_it_has_no_route() {
         let (pair, mut node) = pair_with_propagation_node("request-access-no-route-held").await;
         pair.introduce_b_to_a().await;
         let b_hash = pair.responder.desc.address_hash;
         let b_instance = b_hash.to_hex_string();
         let last_seen = pair.node_a.peers().get(&b_instance).unwrap().last_seen;
         pair.stop_b().await;
-        pair.node_a.peers().mark_link_failed(&b_instance);
         let transport = pair.node_a.transport_handle().await.unwrap();
         assert!(transport.expire_path(&b_hash).await, "A held a path to B");
         let request = access_request("acc-no-route", &["src/x.rs"], "need it");
 
-        let asked = Instant::now();
         let outcome = pair
             .node_a
             .request_access_wire(&pair.responder.desc, &request, fallback_access_options())
@@ -11609,11 +12082,6 @@ pub(crate) mod network {
                 via: PeerVia::StoreAndForward,
                 departed: Some(Departure::NoRoute { last_seen }),
             }
-        );
-        assert!(
-            asked.elapsed() < PATH_REQUEST_TIMEOUT,
-            "a peer whose last link failed is not waited on: {:?}",
-            asked.elapsed()
         );
         node.next_received().await;
         node.nothing_else_received();
@@ -12191,9 +12659,10 @@ pub(crate) mod network {
             .await
             .unwrap_err();
 
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            SendError::NotTrustedByPeer(RemoteRefusal::new(
+            SendError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -12250,16 +12719,9 @@ pub(crate) mod network {
         let c_port = responder_c.port;
         let c_instance = responder_c.desc.address_hash.to_hex_string();
         let c_identity = responder_c.desc.identity.address_hash.to_hex_string();
-        let pair = NodePair::start_with(
-            "request-peer-broadcast",
-            |config| {
-                config.interfaces.push(MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: c_port,
-                });
-            },
-            |responder| trusting_b(responder).destination(&c_instance, &c_identity),
-        )
+        let pair = NodePair::start_via_relay("request-peer-broadcast", &[c_port], |responder| {
+            trusting_b(responder).destination(&c_instance, &c_identity)
+        })
         .await;
         pair.introduce_b_to_a().await;
         let c_app_data = AnnounceAppData {
@@ -12311,9 +12773,10 @@ pub(crate) mod network {
         assert_eq!(b_report.outcome, RecipientOutcome::Delivered);
         assert_eq!(b_report.display_name.as_deref(), Some("Bea"));
         let c_report = report(&c_instance);
+        // Pins the variant-to-kind pairing; keep it an exact comparison, not a matches!.
         assert_eq!(
             c_report.outcome,
-            RecipientOutcome::NoAnswer(pair.node_a.no_answer(&c_instance))
+            RecipientOutcome::NoAnswer(pair.node_a.decline(DeclineKind::Silent, &c_instance))
         );
         assert_eq!(c_report.display_name.as_deref(), Some("Cy"));
         assert_eq!(pair.recorder_b.last().path_hash, PathHash::of(MESSAGE_PATH));
@@ -12438,17 +12901,8 @@ pub(crate) mod network {
         workspace
     }
 
-    fn wire_map(entries: Vec<(&str, Value)>) -> Value {
-        Value::Map(
-            entries
-                .into_iter()
-                .map(|(key, value)| (Value::from(key), value))
-                .collect(),
-        )
-    }
-
     pub(crate) fn fetch_body(path: &str, if_sha256: Option<[u8; 32]>) -> Value {
-        wire_map(vec![
+        map(vec![
             ("v", Value::from(PEER_WIRE_VERSION)),
             ("path", Value::from(path)),
             (
@@ -12491,7 +12945,7 @@ pub(crate) mod network {
         let listed = b_asks_a(
             &pair,
             LIST_PATH,
-            wire_map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
+            map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
             short_options(),
         )
         .await;
@@ -12558,7 +13012,7 @@ pub(crate) mod network {
     }
 
     pub(crate) fn access_body(id: &str, paths: &[&str], reason: &str) -> Value {
-        wire_map(vec![
+        map(vec![
             ("v", Value::from(PEER_WIRE_VERSION)),
             ("id", Value::from(id)),
             (
@@ -13060,8 +13514,8 @@ pub(crate) mod network {
                 peer_identity: pair.a_desc.identity.address_hash.to_hex_string(),
                 thread: "acc-sf".to_string(),
                 question: "access: src/secret.rs".to_string(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -13222,7 +13676,7 @@ pub(crate) mod network {
         let bytes = b"# a\n".to_vec();
         let digest: [u8; 32] = Sha256::digest(&bytes).into();
         let ok_body = |sha256: [u8; 32]| {
-            wire_map(vec![
+            map(vec![
                 ("v", Value::from(PEER_WIRE_VERSION)),
                 ("status", Value::from("ok")),
                 ("size", Value::from(bytes.len() as u64)),
@@ -13296,20 +13750,19 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::NotServed), "{err:?}");
+        assert!(matches!(err, FileShareError::NotServed), "{err:?}");
         assert_eq!(err.to_string(), "that session does not share files");
 
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(wire_map(vec![
-                ("v", Value::from(PEER_WIRE_VERSION)),
-                ("status", Value::from("weird")),
-            ]))));
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            ("status", Value::from("weird")),
+        ]))));
         let err = pair
             .node_a
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::UnknownStatus), "{err:?}");
+        assert!(matches!(err, FileShareError::UnknownStatus), "{err:?}");
         assert_eq!(err.to_string(), "that session sent an unknown status");
 
         pair.recorder_b
@@ -13319,22 +13772,21 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Corrupt), "{err:?}");
+        assert!(matches!(err, FileShareError::Corrupt), "{err:?}");
 
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(wire_map(vec![
-                ("v", Value::from(PEER_WIRE_VERSION)),
-                (
-                    "entries",
-                    Value::Array(vec![wire_map(vec![
-                        ("path", Value::from("docs/a.md")),
-                        ("size", Value::from(bytes.len() as u64)),
-                        ("sha256", Value::Binary(digest.to_vec())),
-                        ("mtime", Value::F64(1_700_000_000.0)),
-                    ])]),
-                ),
-                ("next", Value::Nil),
-            ]))));
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            (
+                "entries",
+                Value::Array(vec![map(vec![
+                    ("path", Value::from("docs/a.md")),
+                    ("size", Value::from(bytes.len() as u64)),
+                    ("sha256", Value::Binary(digest.to_vec())),
+                    ("mtime", Value::F64(1_700_000_000.0)),
+                ])]),
+            ),
+            ("next", Value::Nil),
+        ]))));
         let page = pair
             .node_a
             .list_shares(Route::unasked(*b_desc), None, None)
@@ -13403,20 +13855,19 @@ pub(crate) mod network {
         fs::create_dir_all(&inbox_root).unwrap();
         fs::write(inbox_root.join(b_hex.to_lowercase()), b"not a directory").unwrap();
 
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(wire_map(vec![
-                ("v", Value::from(PEER_WIRE_VERSION)),
-                ("status", Value::from("ok")),
-                ("size", Value::from(bytes.len() as u64)),
-                ("sha256", Value::Binary(digest.to_vec())),
-                ("bytes", Value::Binary(bytes.clone())),
-            ]))));
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            ("v", Value::from(PEER_WIRE_VERSION)),
+            ("status", Value::from("ok")),
+            ("size", Value::from(bytes.len() as u64)),
+            ("sha256", Value::Binary(digest.to_vec())),
+            ("bytes", Value::Binary(bytes.clone())),
+        ]))));
         let err = pair
             .node_a
             .fetch_file(Route::unasked(*b_desc), "docs/a.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Stage(_)), "{err:?}");
+        assert!(matches!(err, FileShareError::Stage(_)), "{err:?}");
 
         let claims = pair.node_a.memory().claims_for_tests(&b_hex).unwrap();
         assert_eq!(
@@ -13454,10 +13905,7 @@ pub(crate) mod network {
 
         let asks = [
             (STATUS_PATH, Value::Nil),
-            (
-                LIST_PATH,
-                wire_map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
-            ),
+            (LIST_PATH, map(vec![("v", Value::from(PEER_WIRE_VERSION))])),
             (FETCH_PATH, fetch_body("docs/a.md", None)),
             (FETCH_PATH, fetch_body("src/x.rs", None)),
             (FETCH_PATH, fetch_body("docs/missing.md", None)),
@@ -13502,7 +13950,7 @@ pub(crate) mod network {
         let listed = b_asks_a(
             &pair,
             LIST_PATH,
-            wire_map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
+            map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
             short_options(),
         )
         .await;
@@ -13576,11 +14024,11 @@ pub(crate) mod network {
 
         let answers: Vec<(Value, Fetched)> = vec![
             (
-                wire_map(vec![v(), ("status", Value::from("not_shared"))]),
+                map(vec![v(), ("status", Value::from("not_shared"))]),
                 Fetched::NotShared,
             ),
             (
-                wire_map(vec![
+                map(vec![
                     v(),
                     ("status", Value::from("too_large")),
                     ("limit", Value::from(4_194_304u64)),
@@ -13588,7 +14036,7 @@ pub(crate) mod network {
                 Fetched::TooLarge { limit: 4_194_304 },
             ),
             (
-                wire_map(vec![
+                map(vec![
                     v(),
                     ("status", Value::from("not_modified")),
                     ("sha256", Value::Binary(digest.to_vec())),
@@ -13596,7 +14044,7 @@ pub(crate) mod network {
                 Fetched::NotModified { sha256: digest },
             ),
             (
-                wire_map(vec![
+                map(vec![
                     v(),
                     ("status", Value::from("invalid_path")),
                     ("rule", Value::from("segment")),
@@ -13629,20 +14077,19 @@ pub(crate) mod network {
             );
         }
 
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(wire_map(vec![
-                v(),
-                ("status", Value::from("ok")),
-                ("size", Value::from(bytes.len() as u64)),
-                ("sha256", Value::Binary([0x11; 32].to_vec())),
-                ("bytes", Value::Binary(bytes.clone())),
-            ]))));
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            v(),
+            ("status", Value::from("ok")),
+            ("size", Value::from(bytes.len() as u64)),
+            ("sha256", Value::Binary([0x11; 32].to_vec())),
+            ("bytes", Value::Binary(bytes.clone())),
+        ]))));
         let err = pair
             .node_a
             .fetch_file(Route::unasked(*b_desc), "docs/c.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::Corrupt), "{err:?}");
+        assert!(matches!(err, FileShareError::Corrupt), "{err:?}");
         assert!(
             !staged_at.exists(),
             "bytes that fail their hash were left in the inbox"
@@ -13659,7 +14106,7 @@ pub(crate) mod network {
             .fetch_file(Route::unasked(*b_desc), "docs/c.md", None)
             .await
             .unwrap_err();
-        assert!(matches!(err, FetchError::NotServed), "{err:?}");
+        assert!(matches!(err, FileShareError::NotServed), "{err:?}");
         assert_eq!(err.to_string(), "that session does not share files");
 
         for refusal in [
@@ -13677,7 +14124,7 @@ pub(crate) mod network {
                 .list_shares(Route::unasked(*b_desc), Some("docs/"), None)
                 .await
                 .unwrap_err();
-            assert!(matches!(err, FetchError::NotServed), "{err:?}");
+            assert!(matches!(err, FileShareError::NotServed), "{err:?}");
             assert_eq!(err.to_string(), "that session does not share files");
         }
         assert_eq!(
@@ -13686,15 +14133,14 @@ pub(crate) mod network {
             "a refused listing is not remembered"
         );
 
-        pair.recorder_b
-            .queue(Script::Reply(Reply::Value(wire_map(vec![
-                v(),
-                ("status", Value::from("ok")),
-                ("size", Value::from(bytes.len() as u64)),
-                ("sha256", Value::Binary(digest.to_vec())),
-                ("bytes", Value::Binary(bytes.clone())),
-                ("colour", Value::from("blue")),
-            ]))));
+        pair.recorder_b.queue(Script::Reply(Reply::Value(map(vec![
+            v(),
+            ("status", Value::from("ok")),
+            ("size", Value::from(bytes.len() as u64)),
+            ("sha256", Value::Binary(digest.to_vec())),
+            ("bytes", Value::Binary(bytes.clone())),
+            ("colour", Value::from("blue")),
+        ]))));
         let fetched = pair
             .node_a
             .fetch_file(Route::unasked(*b_desc), "docs/c.md", None)
@@ -13761,7 +14207,7 @@ pub(crate) mod network {
         let listed = b_asks_a(
             &pair,
             LIST_PATH,
-            wire_map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
+            map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
             short_options(),
         )
         .await;
@@ -13967,7 +14413,7 @@ pub(crate) mod network {
         let listed = b_asks_a(
             &pair,
             LIST_PATH,
-            wire_map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
+            map(vec![("v", Value::from(PEER_WIRE_VERSION))]),
             short_options(),
         )
         .await;
@@ -14653,9 +15099,10 @@ pub(crate) mod network {
 
         let b_instance = pair.responder.desc.address_hash.to_hex_string();
         let a_instance = pair.node_a.destination_hash().await;
+        // Pins the decline's kind; keep it an exact comparison, not a matches!.
         assert_eq!(
             err,
-            AccessError::NotTrustedByPeer(RemoteRefusal::new(
+            AccessError::Declined(PeerDecline::refused(
                 &b_instance,
                 Some(&unnamed_who(
                     &pair.responder.desc.identity.address_hash.to_hex_string(),
@@ -14716,7 +15163,7 @@ pub(crate) mod network {
                     thread: "q-same".to_string(),
                     question: "may I?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -14735,7 +15182,7 @@ pub(crate) mod network {
                     thread: "acc-other".to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["docs/theirs.md".to_string()],
                     reason: "theirs".to_string(),

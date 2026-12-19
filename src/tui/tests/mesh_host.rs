@@ -316,14 +316,14 @@ fn a_refused_autostart_without_a_session_holds_the_note_back() {
 fn an_autostart_refused_for_another_reason_comes_back_as_a_notice() {
     run_async(async {
         let mut ctx = mesh_enabled_ctx();
-        ctx.update_app_config(|config| config.mesh.interfaces.clear());
+        ctx.update_app_config(|config| config.mesh.rnsd.port = Some(0));
 
         let (mesh, returned, notices) = autostart_on(ctx).await;
 
         assert_eq!(notices.len(), 1, "{notices:?}");
         assert_eq!(notices[0].0, NoticeKind::ToolWarning);
         assert!(
-            notices[0].1.contains("mesh.interfaces is empty"),
+            notices[0].1.contains("mesh.rnsd.port 0 is out of range"),
             "{notices:?}"
         );
         assert!(returned.app.mesh.get().is_none());
@@ -491,7 +491,7 @@ fn a_lost_task_lets_go_of_the_mesh() {
         .expect("exit_leaving_the_task_behind");
     let exit_end = exit_leaving
         + code[exit_leaving..]
-            .find("std::process::exit(0)")
+            .find("crate::config::envoy::exit_process(0)")
             .expect("exit_leaving_the_task_behind's exit");
     let exit_body = &code[exit_leaving..exit_end];
     let call = ["mesh.leave_", "behind();"].concat();

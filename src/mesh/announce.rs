@@ -1,5 +1,4 @@
 use crate::config::MeshConfig;
-use crate::config::mesh_config::MeshInterface;
 use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
 
 use anyhow::{Result, bail};
@@ -42,7 +41,7 @@ pub(crate) const RECONNECT_GREETINGS_PER_HOUR: usize = 4;
 pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;
 /// How often a running node re-announces so peers can tell it is still there.
 /// An hour matches the Reticulum announce-rate default: a transport node rate-limits
-/// announces per destination (RNS 1.5.2 Interfaces/Interface.py:90-92, DEFAULT_AR_TARGET
+/// announces per destination (RNS 1.6.2 Interfaces/Interface.py:89-91, DEFAULT_AR_TARGET
 /// = 3600 s, DEFAULT_AR_GRACE = 5) and, once a destination has exceeded the grace count,
 /// Transport.py blocks its rebroadcast until an hour after the last accepted announce. A
 /// heartbeat shorter than that is still recorded by rnsd after a few violations, but no
@@ -51,7 +50,7 @@ pub(crate) const MOVE_GREETINGS_PER_HOUR: usize = 8;
 /// ticker runs `HEARTBEAT_SLACK_SECS` late rather than exactly on this.
 pub(crate) const HEARTBEAT_SECS: u64 = 3600;
 /// How much longer than `HEARTBEAT_SECS` the heartbeat ticker waits between announces.
-/// Transport.py:2319 counts a violation when `now - last < announce_rate_target`, a strict
+/// Storage.py:95 counts a violation when `now - last < announce_rate_target`, a strict
 /// compare, so a heartbeat ticked at exactly 3600 s lands at the relay at 3600 s give or
 /// take jitter and about half of them would count. With the slack every steady-state
 /// heartbeat measures at or above the target, and since each accepted on-time announce
@@ -175,23 +174,13 @@ pub(crate) fn is_variation_selector(c: char) -> bool {
     matches!(c, '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
 }
 
-/// The display name is withheld when any configured interface is public unless the user
-/// opted in with `display_name_on_public`. A session running `agent` announces the name as
-/// `<display_name> . <agent>`; the label only decorates a name, so with no name announced
-/// there is no label either.
+/// A session running `agent` announces the display name as `<display_name> . <agent>`; the
+/// label only decorates a name, so with no name set there is no label either.
 pub(crate) fn announce_app_data(config: &MeshConfig, agent: Option<&str>) -> Result<Vec<u8>> {
-    let public = config
-        .interfaces()
-        .iter()
-        .any(|interface| matches!(interface, MeshInterface::Public { .. }));
-    let display_name = if public && !config.display_name_on_public {
-        None
-    } else {
-        config
-            .display_name
-            .as_deref()
-            .map(|name| with_agent_label(name, agent))
-    };
+    let display_name = config
+        .display_name
+        .as_deref()
+        .map(|name| with_agent_label(name, agent));
     AnnounceAppData {
         version: MESH_PROTOCOL_VERSION,
         display_name,
@@ -228,7 +217,9 @@ fn with_agent_label(name: &str, agent: Option<&str>) -> String {
 mod tests {
     use super::*;
     use crate::config::Session;
+    use crate::source_scan;
     use std::ops::RangeInclusive;
+    use std::path::Path;
 
     fn decoded_name(config: &MeshConfig) -> Option<String> {
         let bytes = announce_app_data(config, None).unwrap();
@@ -241,18 +232,13 @@ mod tests {
         bytes
     }
 
-    fn private() -> MeshInterface {
-        MeshInterface::Private {
-            host: "relay.internal".to_string(),
-            port: 4242,
-        }
-    }
-
-    fn public() -> MeshInterface {
-        MeshInterface::Public {
-            host: "relay.example.com".to_string(),
-            port: 4242,
-        }
+    #[test]
+    fn a_set_display_name_is_announced_whatever_else_the_config_holds() {
+        let config: MeshConfig = serde_yaml::from_str(
+            "{display_name: Al, interfaces: [{type: public, host: h, port: 1}]}",
+        )
+        .unwrap();
+        assert_eq!(decoded_name(&config), Some("Al".to_string()));
     }
 
     #[test]
@@ -276,24 +262,67 @@ mod tests {
 
     /// The heartbeat ticker runs on the period; the sweeps poll on the bare heartbeat,
     /// so a window derived from the period is swept within an hour of elapsing.
+    /// The tickers belong to the node runtime, so the scan reads the `node` module's
+    /// production code wherever in that module they live.
     #[test]
     fn only_the_heartbeat_ticker_carries_the_slack() {
-        let source = include_str!("node.rs");
-        let test_module = ["\n#[cfg(test)]\n", "mod tests {"].concat();
-        let production = &source[..source.find(&test_module).expect("the test module opens")];
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let code = source_scan::module_code(&mesh, "node");
+        let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
+        let body = |name: &str| {
+            source_scan::functions_named(name, &roots)
+                .unwrap_or_else(|err| panic!("{err}"))
+                .text
+        };
+        assert!(
+            body("announce_periodically").contains("Duration::from_secs(HEARTBEAT_PERIOD_SECS)"),
+            "announce_periodically ticks on the period, slack included"
+        );
+        for sweep in ["sweep_peers", "sweep_envoy_memory", "sweep_pending"] {
+            let text = body(sweep);
+            assert!(
+                text.contains("Duration::from_secs(HEARTBEAT_SECS)")
+                    && !text.contains("HEARTBEAT_PERIOD_SECS"),
+                "{sweep} polls on the bare heartbeat, so a window derived from the period is \
+                 swept within an hour of elapsing"
+            );
+        }
+        let production = source_scan::module_text(&mesh, "node");
         assert_eq!(
             production
-                .matches("interval(Duration::from_secs(HEARTBEAT_PERIOD_SECS))")
+                .matches("Duration::from_secs(HEARTBEAT_PERIOD_SECS)")
                 .count(),
             1,
             "announce_periodically is the one ticker on the period"
         );
         assert_eq!(
             production
-                .matches("interval(Duration::from_secs(HEARTBEAT_SECS))")
+                .matches("Duration::from_secs(HEARTBEAT_SECS)")
                 .count(),
             3,
-            "sweep_peers, sweep_envoy_memory and sweep_pending tick on the bare heartbeat"
+            "sweep_peers, sweep_envoy_memory and sweep_pending are the only tickers on the bare heartbeat"
+        );
+        // Whole tokens outside `use` items, since an import names the constant without reading it.
+        let mut in_use = false;
+        let uses: usize = production
+            .lines()
+            .filter(|line| {
+                in_use |= line.trim_start().starts_with("use ");
+                let counted = !in_use;
+                in_use &= !line.contains(';');
+                counted
+            })
+            .map(|line| {
+                line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .filter(|word| *word == "HEARTBEAT_SECS")
+                    .count()
+            })
+            .sum();
+        assert_eq!(
+            uses, 4,
+            "node reads HEARTBEAT_SECS only in the three bare-heartbeat tickers and the hooks' refire check"
         );
     }
 
@@ -540,29 +569,6 @@ mod tests {
         assert_eq!(session.messages().len(), 2);
     }
 
-    #[test]
-    fn public_interface_withholds_display_name_unless_opted_in() {
-        let base = MeshConfig {
-            display_name: Some("Alex".to_string()),
-            interfaces: vec![MeshInterface::Lan, public()],
-            display_name_on_public: false,
-            ..MeshConfig::default()
-        };
-        assert_eq!(decoded_name(&base), None);
-
-        let opted_in = MeshConfig {
-            display_name_on_public: true,
-            ..base.clone()
-        };
-        assert_eq!(decoded_name(&opted_in), Some("Alex".to_string()));
-
-        let private_only = MeshConfig {
-            interfaces: vec![MeshInterface::Lan, private()],
-            ..base
-        };
-        assert_eq!(decoded_name(&private_only), Some("Alex".to_string()));
-    }
-
     mod agent_label {
         use super::*;
 
@@ -597,23 +603,7 @@ mod tests {
         }
 
         #[test]
-        fn the_label_follows_the_name_on_public_and_never_stands_in_for_it() {
-            let withheld = MeshConfig {
-                interfaces: vec![MeshInterface::Lan, public()],
-                display_name_on_public: false,
-                ..named("alice")
-            };
-            assert_eq!(labelled(&withheld, "pr-reviewer"), None);
-
-            let opted_in = MeshConfig {
-                display_name_on_public: true,
-                ..withheld
-            };
-            assert_eq!(
-                labelled(&opted_in, "pr-reviewer").as_deref(),
-                Some("alice . pr-reviewer")
-            );
-
+        fn the_label_never_stands_in_for_an_unset_name() {
             assert_eq!(labelled(&MeshConfig::default(), "pr-reviewer"), None);
         }
 

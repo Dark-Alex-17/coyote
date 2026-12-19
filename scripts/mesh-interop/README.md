@@ -4,50 +4,52 @@ The interop half of the mesh conformance suite (`src/mesh/conformance/interop.rs
 test spawns the pinned Python Reticulum/LXMF reference as a subprocess, joins this crate's
 node to it as a TCP client (the production `rnsd` relay topology) and proves the two agree
 on the wire: announce filing, request replies, message delivery and store-and-forward
-through a real LXMF propagation node. Nine cases spawn the pinned `rnsd` itself instead.
-Seven attach this crate's nodes to it as `local` shared-instance clients: a knock lands
+through a real LXMF propagation node. Six cases spawn the pinned `rnsd` itself instead.
+Four attach this crate's nodes to it as `local` shared-instance clients: a knock lands
 through it and both rows follow it down when it is killed and back when it is restarted;
 two sessions of one user started together are both heard by a third user at once; a
 link to the first of two sessions of one user still reaches it after the second attached;
-a listing (`mesh__peers`, with and without status cards, and `.mesh people list`) gets
-back a lost path rnsd still holds without moving the peer's last sighting; a second
-listing inside the refresh gap does not ask rnsd again; a node started again gets back
-the paths rnsd holds without any listing; and a node with a second interface that
-bypasses rnsd never asks it. The eighth runs it as a transport relay with a TCP server
+and a listing (`mesh__peers`, with and without status cards, and `.mesh people list`)
+reads a peer reachable while rnsd still holds its path after this node lost it, without
+moving the peer's last sighting. The fifth runs it as a transport relay with a TCP server
 interface that two sessions of one user and a third user dial with a `private` entry,
-and a link to either session reaches that session. The ninth runs it with an
+and a link to either session reaches that session. The sixth runs it with an
 AutoInterface on a discovery group of its own: a node attached to it reads 0 LAN hosts
 over rnsd's RPC listener, and a wrong `rpc_key` leaves the count unknown, told once at
 debug, rather than warning. The vectors half, which needs nothing but Rust, lives next to
 it in the `*_vectors.rs` modules of that directory (and, for the REPL's attachment rules,
 in `src/repl/mesh_share_vectors.rs`).
 
+The reference peer (`reference_peer.py`) is an interop test fixture that sends deliberately
+dirty data; it is NOT a SCOPE-conformant peer and must not be used as a reference for the
+spec.
+
 ## Pins
 
 | Repository | Commit |
 |---|---|
-| https://github.com/markqvist/Reticulum | `ea98db4f53dcf0defc0e71a16e60d28b1229c4e6` |
-| https://github.com/markqvist/LXMF | `727830cefda83d9c6e3982b48675425f3f988f9c` |
+| https://github.com/markqvist/Reticulum | `88bbf939a8e2a3b61f2504d011cfd685c9de290c` |
+| https://github.com/markqvist/LXMF | `15ca16fc37e7992cbc6c18cc936479befebad91c` |
 
 ### Verification record
 
-Last verified 2026-11-24, on macOS (the netns rows do not exist on this host; they and the
+Last verified 2026-12-13, on macOS (the netns rows do not exist on this host; they and the
 Linux run of row 1 are covered by the `Mesh Interop` CI job), with the Rust side at
-[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.18.5`
+[`coyote-rns-transport`](https://github.com/Dark-Alex-17/coyote-rns-transport) `0.19.1`
 (Coyote's fork of `reticulum-rs-transport`), `lxmf-wire` `0.14.0` and `reticulum-rs-core`
-`0.14.0`, and the Python side at RNS `1.5.2` / LXMF `0.9.6` (the two commits pinned above):
+`0.14.0`, and the Python side at RNS `1.6.2` / LXMF `1.3.2` (the two commits pinned above):
 
 | Invocation | Result |
 |---|---|
-| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 85 passed, 0 ignored |
-| `cargo test --all mesh::fuzz` | 21 passed |
-| `cargo test --all --no-fail-fast` | 9293 passed, 0 failed, 21 ignored in the unit binary; 718 passed, 0 failed, 1 ignored across the integration and doc binaries |
+| `COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored` (vectors + interop) | 89 passed, 0 ignored |
+| `cargo test --all mesh::fuzz` | 20 passed |
+| `cargo test --all --no-fail-fast` | 12800 passed, 0 failed, 34 ignored in the unit binary; 1559 passed, 0 failed, 1 ignored across the integration binaries |
 
 Rows 2 and 3 also run on all three legs of the CI matrix, and row 1 runs only in the Linux
 `Mesh Interop` job; none of those runs is part of this record.
-Row 1 was taken again on 2026-12-06, on the same host and pins, once the held path cases
-had joined the suite; rows 2 and 3 are from 2026-11-24 and predate those cases, so row 3's
-counts do not include them.
+Rows 1 and 2 were taken on 2026-12-13 on this host at the pins above; row 1 passed all 89 in
+each of five consecutive runs. Row 3 was taken on 2026-12-13 at the same pins in the
+project's offload gate sandbox.
 Re-run the three commands and refresh this table whenever either side's pin moves.
 
 The reference is imported straight from the clones via `PYTHONPATH`, never from a `pip
@@ -66,7 +68,7 @@ COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
 ```
 
 Independently of the interop setup, the wiki lint runs with
-`COYOTE_WIKI_DIR=../coyote.wiki cargo test --test mesh_wiki_docs`.
+`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`.
 
 `setup.sh` is idempotent: a second run verifies the pins and the imports and does nothing
 else. The interop tests are `#[ignore]`d, so a plain `cargo test` never spawns Python; without
@@ -82,7 +84,7 @@ Reticulum's interfaces and LXMF's router on first import starts late enough to m
 | `COYOTE_MESH_INTEROP_DIR` | Where the clones and venv live (default `~/.cache/coyote/mesh-interop`). |
 | `COYOTE_MESH_INTEROP_PYTHON` | The interpreter to spawn (default `<dir>/venv/bin/python`, else `python3`). |
 | `COYOTE_MESH_INTEROP_DEBUG` | Set to have the reference log at `RNS.LOG_DEBUG` on stderr, and to print this crate's captured `mesh` debug log to stderr when each reference shuts down. |
-| `COYOTE_WIKI_DIR` | A checkout of the project wiki (relative paths resolve against the crate root). Switches on `tests/mesh_wiki_docs.rs`, which pins the `Mesh*`, `Hooks` and `Home` wiki pages and the README to the REPL verb table, hook events, `mesh__*` tools and staging-inbox layout in the source; unset or blank, those tests print `skipping: ...` and pass, except the check of the `mesh__peers` declaration against the source's held path refresh numbers, which runs either way. |
+| `COYOTE_WIKI_DIR` | A checkout of the project wiki (relative paths resolve against the crate root). Switches on the wiki half of `src/doc_drift.rs`, whose mesh checks pin the `Mesh*`, `Hooks` and `Home` wiki pages and the README to the REPL verb table, hook events, `mesh__*` tools and staging-inbox layout in the source; unset or blank, the wiki halves print `skipping: ...` and the repo-only halves still run, among them the check that the `mesh__peers` declaration says where a listing reads its paths. |
 
 ## `reference_peer.py`
 

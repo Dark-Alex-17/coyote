@@ -58,7 +58,17 @@ jobs:
       RUSTFLAGS: --deny warnings
 
     steps:
+    # The hygiene checks in src/hygiene_pins.rs diff origin/main...HEAD, which needs the
+    # full history and the origin/main ref. One leg is enough: the check is
+    # platform-independent.
     - uses: actions/checkout@v4
+      with:
+        fetch-depth: ${{ matrix.os == 'ubuntu-latest' && '0' || '1' }}
+
+    # The hygiene checks skip rather than fail without origin/main, so this leg fails here.
+    - name: The Hygiene Diff Has Its Base
+      if: matrix.os == 'ubuntu-latest'
+      run: git merge-base origin/main HEAD || { echo "::error::origin/main is not in this checkout, so the hygiene checks in src/hygiene_pins.rs would skip instead of run; this leg must check out with fetch-depth 0."; exit 1; }
 
     - name: Install Rust Toolchain Components
       uses: dtolnay/rust-toolchain@stable
@@ -84,8 +94,12 @@ jobs:
     # `cargo test --all` also runs the mesh fuzz harness (src/mesh/fuzz): 2000 iterations per
     # target under a 10 s wall cap, on all three legs. Setting COYOTE_MESH_FUZZ_ITERS=<n> runs
     # exactly n iterations and lifts the wall cap (a local soak, not for CI).
+    # macOS runs the relay scenario table under /bin/bash 3.2, the bash the README
+    # one-liner lands in on a Mac; elsewhere it is the bash on PATH.
     - name: Test
       run: cargo nextest run --all --profile ci -E 'not group(pty)'
+      env:
+        COYOTE_TEST_BASH: ${{ matrix.os == 'macos-latest' && '/bin/bash' || '' }}
 
     - name: Test (pty suites)
       if: success() || failure()
@@ -174,12 +188,17 @@ jobs:
         } >> "$GITHUB_STEP_SUMMARY"
 
   # The shell and PowerShell scripts under scripts/: shellcheck and PSScriptAnalyzer on
-  # the ubuntu leg, then the mesh relay script's install, config and idempotency paths
-  # under a throwaway HOME on all three OSes: a dry run writes nothing, a real run
-  # installs rnsd and writes the Reticulum config, a second run changes nothing, an
-  # existing config is printed around and never touched (one that cannot serve Coyote
-  # stops the run with exit 2), --relay edits only the config the script wrote, usage
-  # errors and a root run without --allow-root exit 1.
+  # the ubuntu leg, the installer flag probes, and the parts of the mesh relay that need
+  # the network or the runner itself, under a throwaway HOME on all three OSes: a real
+  # install of rnsd from the network and an idempotent second run under each shell, the
+  # runner-level refusals (the PowerShell relay off Windows, Git Bash, root or
+  # Administrator), the launchd plist under plutil on macOS, the Windows-only scenarios,
+  # the venv rung under the Roaming profile and Windows PowerShell 5.1. The other relay
+  # scenarios run as the relay scenario table inside `cargo test --all`
+  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs). The checks the table
+  # does not make stay inline: on Windows the config scenarios whose rows the ps1
+  # executor skips or runs without these checks, and on both shells the --relay and
+  # existing-config checks on a real install.
   # Service installation is NOT exercised here: GitHub runners have no user session
   # manager (no `systemctl --user` bus, no logged-in launchd GUI domain, no interactive
   # logon for a Scheduled Task), so that path is checked by hand on a VM.
@@ -272,12 +291,6 @@ jobs:
         mkdir -p "$HOME"
         cfg="$HOME/.reticulum/config"
 
-        echo "::group::dry run writes nothing"
-        "${relay[@]}" --no-service --dry-run
-        [ ! -e "$HOME/.reticulum" ]
-        [ ! -e "$BIN_DIR/rnsd" ]
-        echo "::endgroup::"
-
         echo "::group::a relative --bin-dir resolves against the cwd, --version lands in the plan"
         out=$(cd "$RUNNER_TEMP" && "${relay[0]}" "$GITHUB_WORKSPACE/scripts/mesh-relay.sh" --bin-dir ./rel-bin --no-service --dry-run)
         printf '%s\n' "$out"
@@ -291,18 +304,6 @@ jobs:
         echo "::group::the PowerShell relay refuses a non-Windows host with exit 2"
         rc=0; pwsh -NoProfile -File scripts/mesh-relay.ps1 -NoService -DryRun || rc=$?; [ "$rc" -eq 2 ]
         echo "::endgroup::"
-
-        if [ "$RUNNER_OS" = Linux ]; then
-          echo "::group::the systemd plan from the dry run names the absolute rnsd and writes nothing"
-          plan=$("${relay[@]}" --dry-run)
-          printf '%s\n' "$plan"
-          grep -q "ExecStart=\"$BIN_DIR/rnsd\"" <<<"$plan"
-          grep -q 'Environment=PYTHONUNBUFFERED=1' <<<"$plan"
-          grep -q 'WantedBy=default.target' <<<"$plan"
-          grep -q 'enable-linger' <<<"$plan"
-          [ ! -e "$XDG_CONFIG_HOME/systemd" ]
-          echo "::endgroup::"
-        fi
 
         echo "::group::install rnsd and write the config"
         "${relay[@]}" --no-service
@@ -352,54 +353,6 @@ jobs:
         grep -qF "Error: Your Reticulum config at $home2/.reticulum/config has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote." <<<"$out"
         echo "::endgroup::"
 
-        echo "::group::a stale config that dials public nodes is told so before the exit 2"
-        home4="$RUNNER_TEMP/mesh-home-stale"
-        mkdir -p "$home4/.reticulum"
-        printf '%s\n' '[reticulum]' 'enable_transport = no' '[interfaces]' \
-          '  [[Dublin]]' '    type = TCPClientInterface' '    enabled = yes' '    target_host = dublin.connect.reticulum.network' '    target_port = 4965' \
-          '  [[Routable]]' '    type = TCPClientInterface' '    enabled = yes' '    target_host = 203.0.113.7' '    target_port = 4242' \
-          '  [[Home]]' '    type = TCPClientInterface' '    enabled = yes' '    target_host = 192.168.1.20' '    target_port = 4242' \
-          > "$home4/.reticulum/config"
-        rc=0; out=$(HOME="$home4" "${relay[@]}" --no-service 2>&1) || rc=$?
-        printf '%s\n' "$out"
-        [ "$rc" -eq 2 ]
-        grep -qF 'Note: this config also dials 2 public Reticulum nodes; your announces reach them (see mesh.display_name_on_public).' <<<"$out"
-        grep -qF "Error: Your Reticulum config at $home4/.reticulum/config has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote." <<<"$out"
-        echo "::endgroup::"
-
-        echo "::group::--relay on a foreign config that serves Coyote writes nothing and says where the stanza goes"
-        home5="$RUNNER_TEMP/mesh-home-foreign"
-        mkdir -p "$home5/.reticulum"
-        printf '%s\n' '[reticulum]' 'enable_transport = True' '[interfaces]' \
-          '  [[Loop]]' '    type = TCPServerInterface' '    enabled = Yes' '    listen_ip = 127.0.0.1' '    listen_port = 4242' \
-          > "$home5/.reticulum/config"
-        foreign=$(shasum -a 256 "$home5/.reticulum/config")
-        out=$(HOME="$home5" "${relay[@]}" --no-service --relay relay.example:4242)
-        printf '%s\n' "$out"
-        grep -qF "Next: add the [[Team Relay]] stanza above to $home5/.reticulum/config, then " <<<"$out"
-        if grep -qF '.mesh on' <<<"$out"; then echo "::error::a foreign config was told to run .mesh on"; exit 1; fi
-        [ "$(shasum -a 256 "$home5/.reticulum/config")" = "$foreign" ]
-        echo "::endgroup::"
-
-        echo "::group::a config under ~/.config/reticulum is the one rnsd reads"
-        home3="$RUNNER_TEMP/mesh-home-xdg"
-        mkdir -p "$home3/.config/reticulum"
-        printf 'custom\n' > "$home3/.config/reticulum/config"
-        rc=0; out=$(HOME="$home3" "${relay[@]}" --no-service) || rc=$?
-        printf '%s\n' "$out"
-        [ "$rc" -eq 2 ]
-        grep -q "Config dir: rnsd reads $home3/.config/reticulum because it already holds a config" <<<"$out"
-        grep -q "$home3/.config/reticulum/config already exists, not touched" <<<"$out"
-        [ ! -e "$home3/.reticulum" ]
-        cmp "$RUNNER_TEMP/expected-config" "$home3/.config/reticulum/config"
-        echo "::endgroup::"
-
-        echo "::group::usage errors exit 1, --help exits 0"
-        rc=0; "${relay[@]}" --bogus || rc=$?; [ "$rc" -eq 1 ]
-        rc=0; "${relay[@]}" --no-service --relay nonsense || rc=$?; [ "$rc" -eq 1 ]
-        "${relay[@]}" --help
-        echo "::endgroup::"
-
         echo "::group::root is refused without --allow-root"
         rc=0; sudo -E env HOME="$HOME" "${relay[@]}" --no-service --dry-run || rc=$?; [ "$rc" -eq 1 ]
         sudo -E env HOME="$HOME" "${relay[@]}" --no-service --dry-run --allow-root
@@ -444,12 +397,6 @@ jobs:
         }
         New-Item -ItemType Directory -Force -Path $env:USERPROFILE | Out-Null
         $cfg = Join-Path $env:USERPROFILE '.reticulum\config'
-
-        Write-Output '::group::dry run writes nothing'
-        Invoke-Relay 0 @('-NoService', '-DryRun', '-AllowRoot')
-        if (Test-Path (Join-Path $env:USERPROFILE '.reticulum')) { throw 'dry run created .reticulum' }
-        if (Test-Path (Join-Path $env:BIN_DIR 'rnsd.cmd')) { throw 'dry run created rnsd.cmd' }
-        Write-Output '::endgroup::'
 
         Write-Output '::group::the Scheduled Task plan from the dry run names the task, the log and the environment, and registers nothing'
         $plan = (Invoke-Relay 0 @('-DryRun', '-AllowRoot')) -join "`n"
@@ -568,30 +515,9 @@ jobs:
         if ((Get-FileHash -Algorithm SHA256 $cfg5).Hash -ne $before5) { throw 'a foreign config was modified' }
         Write-Output '::endgroup::'
 
-        Write-Output '::group::a config under %USERPROFILE%\.config\reticulum is the one rnsd reads'
-        $home3 = Join-Path $env:RUNNER_TEMP 'mesh-home-xdg'
-        New-Item -ItemType Directory -Force -Path (Join-Path $home3 '.config\reticulum') | Out-Null
-        $cfg3 = Join-Path $home3 '.config\reticulum\config'
-        Set-Content -Path $cfg3 -Value 'custom'
-        $before3 = (Get-FileHash -Algorithm SHA256 $cfg3).Hash
-        $env:USERPROFILE = $home3
-        try {
-          $out = Invoke-Relay 2 @('-NoService', '-AllowRoot')
-        } finally {
-          $env:USERPROFILE = $mainHome
-        }
-        $out | Write-Output
-        $joined = $out -join "`n"
-        if ($joined -notmatch [regex]::Escape("Config dir: rnsd reads $(Join-Path $home3 '.config\reticulum') because it already holds a config")) { throw 'the run does not pick .config\reticulum' }
-        if ((Get-FileHash -Algorithm SHA256 $cfg3).Hash -ne $before3) { throw 'the .config\reticulum config was modified' }
-        if (Test-Path (Join-Path $home3 '.reticulum')) { throw '.reticulum was created although rnsd reads .config\reticulum' }
-        Write-Output '::endgroup::'
-
-        Write-Output '::group::usage errors exit 1, -Help exits 0'
+        Write-Output '::group::an unknown switch exits 1'
         # An unknown switch is refused by the parameter binder, so exit 1 here is pwsh's own.
         Invoke-Relay 1 @('-Bogus')
-        Invoke-Relay 1 @('-NoService', '-AllowRoot', '-Relay', 'nonsense')
-        Invoke-Relay 0 @('-Help')
         Write-Output '::endgroup::'
 
         Write-Output '::group::Administrator is refused without -AllowRoot'

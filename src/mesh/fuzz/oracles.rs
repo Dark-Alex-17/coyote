@@ -15,14 +15,16 @@ use crate::mesh::announce::{
     ANNOUNCE_MAGIC, AnnounceAppData, MAX_DISPLAY_NAME_BYTES, is_control_or_invisible,
 };
 use crate::mesh::card::{STATUS_CARD_VERSION, StatusCard, StatusError};
-use crate::mesh::fetch::{CURSOR_MAX_BYTES, FetchError, FetchReply, SharesPage, read_fetch_reply};
+use crate::mesh::file_share::{
+    CURSOR_MAX_BYTES, FetchReply, FileShareError, SharesPage, read_fetch_reply,
+};
 use crate::mesh::knock::{KNOCK_TYPE, KnockMessage, decode_knock_message, intro_from_request_body};
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_MESSAGE_TYPE,
-    PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf, PeerMessage, PeerVia,
-    RawPart, RawPeerMessage, admit_parts, decode_peer_lxmf, encode_parts, from_request_body,
-    inline_size, is_wire_id, packed_len, to_request_body,
+    PEER_WIRE_VERSION, Part, PartLimits, PartSizes, PartsWire, PeerBody, PeerKind, PeerLxmf,
+    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, admit_parts,
+    decode_received_peer_lxmf, from_received_body, from_request_body, is_wire_id, to_request_body,
 };
 use crate::mesh::pending::{
     CorrelationKind, PENDING_RECORD_VERSION, PENDING_TTL, PendingRecord, PendingState, PendingStore,
@@ -44,7 +46,7 @@ use crate::mesh::shares::LIST_PAGE_SIZE;
 use crate::mesh::test_support::{TempDir, TrustList};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WIRE_PATH_MAX_SEGMENTS, WirePath};
-use crate::mesh::{destination_address, display_text, hex_lower, parse_rfc3339, rfc3339_utc};
+use crate::mesh::{Rfc3339, destination_address, display_text, hex_lower};
 
 use arbitrary::{Arbitrary, Unstructured};
 use async_trait::async_trait;
@@ -916,12 +918,30 @@ fn check_tier(
         request_id: RequestId::from([1u8; ADDRESS_HASH_SIZE]),
         path_hash,
         data: data.clone(),
+        data_bytes: packed(data),
     };
     let reply = fx
         .rt
         .block_on(RequestHandler::handle(&fx.dispatcher, request));
     let handled = fx.handler.0.load(Ordering::SeqCst) - handled_before;
     let knocks = std::mem::take(&mut *fx.knocks.0.lock().unwrap());
+    let Some(path) = KNOWN_PATHS
+        .into_iter()
+        .find(|path| PathHash::of(path) == path_hash)
+    else {
+        ensure(matches!(reply, Reply::Silent), || {
+            format!(
+                "an unregistered path is dropped in silence before anything else is judged, got {}",
+                describe_reply(&reply)
+            )
+        })?;
+        ensure(handled == 0, || {
+            "an unregistered path never reaches a handler".to_string()
+        })?;
+        return ensure(knocks.is_empty(), || {
+            "an unregistered path files no knock".to_string()
+        });
+    };
     let (Some(identity), false) = (tier.identity, tier.gate == Gate::Silent) else {
         ensure(matches!(reply, Reply::Silent), || {
             format!(
@@ -1043,21 +1063,6 @@ fn check_tier(
                     ensure(knocks.is_empty(), || {
                         "an allowed request files no knock".to_string()
                     })?;
-                    let Some(path) = KNOWN_PATHS
-                        .into_iter()
-                        .find(|path| PathHash::of(path) == path_hash)
-                    else {
-                        ensure(handled == 0, || {
-                            "(c) only /status has a provider here; no other path may run it"
-                                .to_string()
-                        })?;
-                        return ensure(matches!(reply, Reply::Silent), || {
-                            format!(
-                                "a path the dispatcher has no route for is dropped in silence, got {}",
-                                describe_reply(&reply)
-                            )
-                        });
-                    };
                     let Reply::Value(value) = &reply else {
                         return Err(format!(
                             "an allowed request is answered with a value, got {}",
@@ -2562,9 +2567,11 @@ fn bin32_of(value: Option<&Value>) -> Option<[u8; 32]> {
 fn check_list_page(value: &Value) -> Result<(), String> {
     let observed = SharesPage::from_value(value, "fuzz");
     match (expect_list_page(value), &observed) {
-        (ListClass::Malformed(key), Err(FetchError::Malformed(got))) => ensure(*got == key, || {
-            format!("list page: the refusal names `{key}`, the decoder said `{got}`")
-        }),
+        (ListClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
+            ensure(*got == key, || {
+                format!("list page: the refusal names `{key}`, the decoder said `{got}`")
+            })
+        }
         (ListClass::Readable { kept, next }, Ok(page)) => {
             ensure(page.entries.len() == kept, || {
                 format!(
@@ -2725,19 +2732,19 @@ fn expect_fetch_reply(value: &Value) -> FetchClass {
 fn check_fetch_reply(value: &Value) -> Result<(), String> {
     let observed = read_fetch_reply(value);
     match (expect_fetch_reply(value), &observed) {
-        (FetchClass::NotServed, Err(FetchError::NotServed)) => Ok(()),
-        (FetchClass::Malformed(key), Err(FetchError::Malformed(got))) => {
+        (FetchClass::NotServed, Err(FileShareError::NotServed)) => Ok(()),
+        (FetchClass::Malformed(key), Err(FileShareError::Malformed(got))) => {
             ensure(*got == key, || {
                 format!("fetch reply: the refusal names `{key}`, the decoder said `{got}`")
             })
         }
-        (FetchClass::Oversize(len), Err(FetchError::Oversize { len: got })) => {
+        (FetchClass::Oversize(len), Err(FileShareError::Oversize { len: got })) => {
             ensure(*got == len, || {
                 format!("fetch reply: the oversize refusal names {len} bytes, got {got}")
             })
         }
-        (FetchClass::Corrupt, Err(FetchError::Corrupt)) => Ok(()),
-        (FetchClass::UnknownStatus, Err(FetchError::UnknownStatus)) => Ok(()),
+        (FetchClass::Corrupt, Err(FileShareError::Corrupt)) => Ok(()),
+        (FetchClass::UnknownStatus, Err(FileShareError::UnknownStatus)) => Ok(()),
         (FetchClass::Readable(expected), Ok(reply)) => ensure(*reply == expected, || {
             format!("fetch reply: the reply reads as {expected:?}, the decoder gave {reply:?}")
         }),
@@ -3432,9 +3439,11 @@ impl PartsGen {
 
 /// What a decoded body promises of its optional keys on either route: a `thread` is an id
 /// or absent, a disposition is carried by a reply and only a reply, `retry_after` only by
-/// a reply, and `parts` keeps at most what was listed, counting a non-list as one dropped
-/// and otherwise every element of a known `type` either read or dropped, an unknown one
-/// neither. Nothing in these keys refuses a body; that is the reason lists' job to check.
+/// a reply whose disposition is `Refused` or `BudgetExhausted`, and `parts` keeps at most
+/// what was listed, counting a non-list as one dropped and otherwise every element past
+/// the first `MAX_PARTS` as dropped and, within them, every element of a known `type`
+/// either read or dropped, an unknown one neither. Nothing in these keys refuses a body;
+/// that is the reason lists' job to check.
 struct DecodedExtras<'a> {
     kind: PeerKind,
     thread: Option<&'a str>,
@@ -3494,44 +3503,49 @@ fn check_extras(entries: &[(Value, Value)], extras: &DecodedExtras<'_>) -> Resul
             extras.disposition, extras.kind
         )
     })?;
-    ensure(extras.retry_after.is_none() || is_reply, || {
+    let may_wait = matches!(
+        extras.disposition,
+        Some(Disposition::Refused | Disposition::BudgetExhausted)
+    );
+    ensure(extras.retry_after.is_none() || may_wait, || {
         format!(
-            "message body: only a reply carries retry_after, got {:?} on {:?}",
-            extras.retry_after, extras.kind
+            "message body: only a refused or budget_exhausted reply carries retry_after, got {:?} on {:?} {:?}",
+            extras.retry_after, extras.kind, extras.disposition
         )
     })?;
     let parts = first(entries, "parts");
-    let known_typed = parts.and_then(Value::as_array).map_or(0, |items| {
+    let items = parts.and_then(Value::as_array);
+    let past_the_cap = items.map_or(0, |items| items.len().saturating_sub(MAX_PARTS));
+    let known_typed = items.map_or(0, |items| {
         items
             .iter()
+            .take(MAX_PARTS)
             .filter(|item| {
                 item.as_map()
                     .and_then(|entries| first(entries, "type"))
-                    .is_some_and(|kind| {
-                        let kind = match kind {
-                            Value::String(text) => text.as_bytes(),
-                            Value::Binary(bytes) => bytes.as_slice(),
-                            _ => return false,
-                        };
-                        PART_TYPES.iter().any(|known| known.as_bytes() == kind)
+                    .is_some_and(|kind| match kind {
+                        Value::String(text) => PART_TYPES
+                            .iter()
+                            .any(|known| known.as_bytes() == text.as_bytes()),
+                        _ => false,
                     })
             })
             .count()
     });
     ensure(extras.parts <= known_typed, || {
         format!(
-            "message body: {} parts decoded from a list naming {known_typed} known types",
+            "message body: {} parts decoded from the first {MAX_PARTS} elements, which name {known_typed} known types",
             extras.parts
         )
     })?;
     let expected_dropped = if parts.is_some_and(|value| !value.is_array()) {
         1
     } else {
-        u32::try_from(known_typed - extras.parts).map_err(|err| err.to_string())?
+        u32::try_from(known_typed - extras.parts + past_the_cap).map_err(|err| err.to_string())?
     };
     ensure(extras.dropped_parts == expected_dropped, || {
         format!(
-            "message body: a parts that is not a list counts one dropped, else every known type not read; got {} for {parts:?}",
+            "message body: a parts that is not a list counts one dropped, else every element past the first {MAX_PARTS} and every known type within them not read; got {} for {parts:?}",
             extras.dropped_parts
         )
     })
@@ -3592,7 +3606,7 @@ fn expect_body_gate(value: &Value) -> Option<&'static str> {
 
 fn check_body(value: &Value) -> Result<(), String> {
     let gate = expect_body_gate(value);
-    match from_request_body(value) {
+    match from_received_body(&ReceivedBody::from_value(value)) {
         Err(reason) => {
             ensure(BODY_REASONS.contains(&reason), || {
                 format!("message body: `{reason}` is not one of the refusals the body table names")
@@ -3606,7 +3620,7 @@ fn check_body(value: &Value) -> Result<(), String> {
                 None => Ok(()),
             }
         }
-        Ok(body) => {
+        Ok((body, sizes)) => {
             ensure(gate.is_none(), || {
                 format!(
                     "message body: a body that is not a map or not version 1 must be refused, got {body:?}"
@@ -3651,32 +3665,67 @@ fn check_body(value: &Value) -> Result<(), String> {
                     "message body round trip: from_request_body(to_request_body(body)) must equal body with nothing dropped; got {again:?} for {body:?}"
                 )
             })?;
-            check_admission(&body.parts, body.dropped_parts)
+            check_admission(&body.parts, &sizes.parts, body.dropped_parts)
         }
     }
 }
 
+/// The sizes as read of the parts `admitted` kept, matched in order against the parts
+/// read, since admission only ever drops.
+fn kept_sizes<'a>(
+    parts: &[RawPart],
+    sizes: &'a [PartSizes],
+    admitted: &[RawPart],
+) -> Result<Vec<&'a PartSizes>, String> {
+    let mut read = parts.iter().zip(sizes);
+    admitted
+        .iter()
+        .map(|part| {
+            read.by_ref()
+                .find(|(candidate, _)| *candidate == part)
+                .map(|(_, sizes)| sizes)
+                .ok_or_else(|| format!("message parts: {part:?} was admitted but not read"))
+        })
+        .collect()
+}
+
 /// The receiver's part admission on what a codec read, with no inbox to stage into: what
-/// `admit_parts` keeps fits every cap and `PeerMessage::new_with` keeps only what passed,
-/// every file name and reference still a wire path, no inline file kept as a path, and
-/// every part the sender attached either kept or counted.
-fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String> {
+/// `admit_parts` keeps fits every cap on the sizes the parts arrived at and the message
+/// keeps only what passed, every file name and reference still a wire path, no inline
+/// file kept as a path, and every part the sender attached either kept or counted.
+fn check_admission(
+    parts: &[RawPart],
+    wire: &PartsWire,
+    dropped_on_read: u32,
+) -> Result<(), String> {
     let source_destination = "0b".repeat(ADDRESS_HASH_SIZE);
-    let (admitted, dropped) =
-        admit_parts(parts.to_vec(), &PartLimits::default(), &source_destination);
+    ensure(wire.sizes.len() == parts.len(), || {
+        format!(
+            "message parts: {} parts read but {} measured",
+            parts.len(),
+            wire.sizes.len()
+        )
+    })?;
+    let (admitted, dropped) = admit_parts(
+        parts.to_vec(),
+        wire,
+        &PartLimits::default(),
+        &source_destination,
+    );
     ensure(admitted.len() <= MAX_PARTS, || {
         format!(
             "message parts: at most {MAX_PARTS} parts are admitted, got {}",
             admitted.len()
         )
     })?;
-    let encoded = packed_len(&encode_parts(&admitted));
-    ensure(encoded <= MAX_PARTS_BYTES, || {
+    let kept = kept_sizes(parts, &wire.sizes, &admitted)?;
+    let received = wire.header + kept.iter().map(|sizes| sizes.element).sum::<usize>();
+    ensure(received <= MAX_PARTS_BYTES, || {
         format!(
-            "message parts: the admitted parts encode to {encoded} bytes, over {MAX_PARTS_BYTES}"
+            "message parts: the admitted parts took {received} bytes as received, over {MAX_PARTS_BYTES}"
         )
     })?;
-    let inline_total: u64 = admitted.iter().map(inline_size).sum();
+    let inline_total: u64 = kept.iter().map(|sizes| sizes.inline).sum();
     ensure(inline_total <= MAX_INLINE_FILE_TOTAL, || {
         format!("message parts: {inline_total} inline bytes admitted, over {MAX_INLINE_FILE_TOTAL}")
     })?;
@@ -3688,7 +3737,7 @@ fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String
         )
     })?;
 
-    let message = PeerMessage::new_with(
+    let message = PeerMessage::new_with_fields(
         RawPeerMessage {
             source_identity: "0a".repeat(ADDRESS_HASH_SIZE),
             source_destination,
@@ -3707,6 +3756,8 @@ fn check_admission(parts: &[RawPart], dropped_on_read: u32) -> Result<(), String
             parts: parts.to_vec(),
             dropped_parts: dropped_on_read,
         },
+        None,
+        wire,
         &PartLimits::default(),
         None,
     );
@@ -4059,12 +4110,13 @@ fn inbound_message(content: Vec<u8>, fields: Value) -> InboundMessage {
         title: None,
         content: Some(content),
         fields: Some(fields),
+        raw_fields: None,
         stamp_value: None,
     }
 }
 
 fn check_peer_fields(fields: &Value) -> Result<(), String> {
-    let observed = decode_peer_lxmf(&inbound_with(fields.clone()));
+    let (observed, sizes) = decode_received_peer_lxmf(&inbound_with(fields.clone()));
     match (expect_typed(fields, PEER_MESSAGE_TYPE), &observed) {
         (None, PeerLxmf::NotAPeer) => Ok(()),
         (Some(_), PeerLxmf::Malformed(reason)) => ensure(PEER_REASONS.contains(reason), || {
@@ -4079,7 +4131,7 @@ fn check_peer_fields(fields: &Value) -> Result<(), String> {
                 .ok_or_else(|| "peer fields: a peer came from a custom data map".to_string())?;
             check_in_reply_to_per_kind(peer.kind, peer.in_reply_to.as_deref())?;
             check_extras(data, &DecodedExtras::of_peer(peer))?;
-            check_admission(&peer.parts, peer.dropped_parts)
+            check_admission(&peer.parts, &sizes.parts, peer.dropped_parts)
         }
         (expected, observed) => Err(format!(
             "peer fields: typed={expected:?} by the predicate, decoded as {observed:?}"
@@ -4405,23 +4457,15 @@ impl RecordGen {
         let age = u64::from(self.age_secs) % (2 * PENDING_TTL.as_secs());
         let sent_at = UNIX_EPOCH + Duration::from_secs(FIXED_NOW_SECS - age);
         let id = format!("q{:08x}", self.id);
-        let reply = self.with_reply.then(|| PeerMessage {
-            source_identity: "0a".repeat(ADDRESS_HASH_SIZE),
-            source_destination: "0b".repeat(ADDRESS_HASH_SIZE),
-            destination: "0c".repeat(ADDRESS_HASH_SIZE),
-            title: None,
-            content: "answer".to_string(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: format!("r{:08x}", self.id),
-            in_reply_to: Some(id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+        let reply = self.with_reply.then(|| {
+            PeerMessage::fixture()
+                .with_source_identity("0a".repeat(ADDRESS_HASH_SIZE))
+                .with_source_destination("0b".repeat(ADDRESS_HASH_SIZE))
+                .with_destination("0c".repeat(ADDRESS_HASH_SIZE))
+                .with_content("answer")
+                .with_message_id(format!("r{:08x}", self.id))
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply)
         });
         PendingRecord {
             version: PENDING_RECORD_VERSION,
@@ -4430,8 +4474,8 @@ impl RecordGen {
             peer_identity: "0a".repeat(ADDRESS_HASH_SIZE),
             thread: id,
             question: self.question.chars().take(40).collect(),
-            sent_at: rfc3339_utc(sent_at),
-            timeout_at: rfc3339_utc(sent_at + Duration::from_secs(u64::from(self.timeout_secs))),
+            sent_at: Rfc3339::at(sent_at),
+            timeout_at: Rfc3339::at(sent_at + Duration::from_secs(u64::from(self.timeout_secs))),
             state: if self.answered {
                 PendingState::Answered
             } else {
@@ -4507,7 +4551,7 @@ impl JsonlGen {
     }
 }
 
-/// The file rule of `read_jsonl`: every non-blank line is a current-version pending record
+/// The file rule of `JsonlStore::list`: every non-blank line is a current-version pending record
 /// with an RFC 3339 `sent_at`, or the whole file is refused naming the first line that is not.
 fn expect_pending(text: &str) -> Result<Vec<PendingRecord>, usize> {
     text.lines()
@@ -4517,8 +4561,7 @@ fn expect_pending(text: &str) -> Result<Vec<PendingRecord>, usize> {
             serde_json::from_str::<PendingRecord>(line)
                 .ok()
                 .filter(|record| {
-                    record.version == PENDING_RECORD_VERSION
-                        && parse_rfc3339(&record.sent_at).is_some()
+                    record.version == PENDING_RECORD_VERSION && record.sent_at.time().is_some()
                 })
                 .ok_or(index + 1)
         })

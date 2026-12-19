@@ -43,7 +43,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Must track `ARG RNS_VERSION` in deployment/propagation-node/Dockerfile (the interop-verified version).
-$DefaultRnsSpec = 'rns==1.5.2'
+$DefaultRnsSpec = 'rns==1.6.2'
 
 $TaskName = 'Coyote rnsd'
 $ListenPort = 4242
@@ -181,7 +181,7 @@ instance_name = default
 
 [logging]
 
-# rnsd applies its -v flags only when this section exists (Reticulum.py:459-467).
+# rnsd applies its -v flags only when this section exists (Reticulum.py:502-510).
 # 4 = LOG_INFO, the value RNS's own default config ships.
 loglevel = 4
 

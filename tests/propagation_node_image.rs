@@ -26,10 +26,10 @@ use std::process::Command;
 
 /// The versions `scripts/mesh-interop/README.md` says the harness is verified
 /// against; the image must install exactly these.
-const RNS_VERSION: &str = "1.5.2";
-const LXMF_VERSION: &str = "0.9.6";
+const RNS_VERSION: &str = "1.6.2";
+const LXMF_VERSION: &str = "1.3.2";
 
-/// The warning lxmd 0.9.6 logs when `auth_required = yes` and the allowed list
+/// The warning lxmd 1.3.2 logs when `auth_required = yes` and the allowed list
 /// is empty (the typo is upstream's). The README quotes it verbatim.
 const EMPTY_ALLOWED_WARNING: &str = "Clint authentication was enabled, but no identity hashes could be loaded from /data/lxmd/allowed. Nobody will be able to sync messages from this propagation node.";
 
@@ -299,14 +299,14 @@ fn readme_documents_the_private_network_contract() {
 
 #[test]
 fn readme_allowed_file_rules_match_upstreams_loader() {
-    // lxmd 0.9.6 reads `allowed` with `bytes.splitlines()`, which treats CRLF as a
+    // lxmd 1.3.2 reads `allowed` with `bytes.splitlines()`, which treats CRLF as a
     // line break, so a CRLF-terminated 32-hex line is accepted; only lines whose
     // remaining bytes are not exactly 32 (whitespace, comments, short/long) are
     // dropped. The README must not tell operators otherwise.
     let readme = read(deployment_dir().join("README.md"));
     assert!(
         readme.contains("LF or CRLF line endings both work"),
-        "README must say a CRLF-terminated `allowed` line is accepted; lxmd 0.9.6 strips the CRLF in bytes.splitlines"
+        "README must say a CRLF-terminated `allowed` line is accepted; lxmd 1.3.2 strips the CRLF in bytes.splitlines"
     );
 }
 
@@ -495,18 +495,18 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
     let citations: [Citation<'_>; 10] = [
         (
             "README",
-            "lxmd.py:103-116",
+            "lxmd.py:108-121",
             &lxmd_py,
-            103,
-            116,
+            108,
+            121,
             &["\"enable_node\"", "\"auth_required\""],
         ),
         (
             "README",
-            "lxmd.py:248-268",
+            "lxmd.py:275-295",
             &lxmd_py,
-            248,
-            268,
+            275,
+            295,
             &[
                 "allowed_identities",
                 ".splitlines()",
@@ -515,42 +515,42 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
         ),
         (
             "README",
-            "lxmd.py:204-210",
+            "lxmd.py:231-237",
             &lxmd_py,
-            204,
-            210,
+            231,
+            237,
             &["\"static_peers\"", "bytes.fromhex(static_peer)"],
         ),
         (
             "README",
-            "lxmd.py:217-220",
+            "lxmd.py:244-247",
             &lxmd_py,
-            217,
-            220,
+            244,
+            247,
             &["\"from_static_only\"", "as_bool(\"from_static_only\")"],
         ),
         (
             "README",
-            "LXMRouter.py:309",
+            "LXMRouter.py:389",
             &router_py,
-            309,
-            309,
+            389,
+            389,
             &["node_state    = self.propagation_node and not self.from_static_only"],
         ),
         (
             "README",
-            "LXMRouter.py:1417-1429",
+            "LXMRouter.py:1698-1706",
             &router_py,
-            1417,
-            1429,
+            1698,
+            1706,
             &["def identity_allowed", "ERROR_NO_ACCESS"],
         ),
         (
             "README",
-            "lxmd.py:639-643",
+            "lxmd.py:670-674",
             &lxmd_py,
-            639,
-            643,
+            670,
+            674,
             &[
                 "RNS.Transport.has_path(control_destination.hash)",
                 "RNS.Transport.request_path(control_destination.hash)",
@@ -558,10 +558,10 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
         ),
         (
             "README",
-            "lxmd.py:631-635",
+            "lxmd.py:662-666",
             &lxmd_py,
-            631,
-            635,
+            662,
+            666,
             &[
                 "def check_timeout",
                 "Getting lxmd statistics timed out",
@@ -570,18 +570,18 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
         ),
         (
             "entrypoint.sh",
-            "lxmd.py:307-313",
+            "lxmd.py:333-339",
             &lxmd_py,
-            307,
-            313,
+            333,
+            339,
             &["/etc/lxmd", "/.config/lxmd", "/.lxmd"],
         ),
         (
             "entrypoint.sh",
-            "lxmd.py:366-371",
+            "lxmd.py:392-397",
             &lxmd_py,
-            366,
-            371,
+            392,
+            397,
             &[
                 "No Primary Identity file found",
                 "identity.to_file(identitypath)",
@@ -619,7 +619,7 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
         "LXMRouter's autopeer depth default is no longer 4; fix the README's 'within four hops'"
     );
 
-    // entrypoint.sh: "RNS writes identities with a plain open(path, \"wb\") (RNS/Identity.py:665)".
+    // entrypoint.sh: "RNS writes identities with a plain open(path, \"wb\") (RNS/Identity.py:1026)".
     let Some(rns) = upstream_rns_dir() else {
         eprintln!(
             "skipping: no pinned RNS clone; run scripts/mesh-interop/setup.sh (checks it out under ${{COYOTE_MESH_INTEROP_DIR:-$HOME/.cache/coyote/mesh-interop}}/reticulum) or set COYOTE_PN_UPSTREAM_RNS; cannot check the entrypoint's RNS/Identity.py citation"
@@ -632,13 +632,13 @@ fn readme_upstream_citations_resolve_in_the_pinned_lxmf_clone() {
         "the pinned clone is not RNS {RNS_VERSION}: {rns_version:?}"
     );
     assert!(
-        entrypoint.contains("RNS/Identity.py:665"),
-        "entrypoint.sh no longer cites `RNS/Identity.py:665`; update this test"
+        entrypoint.contains("RNS/Identity.py:1026"),
+        "entrypoint.sh no longer cites `RNS/Identity.py:1026`; update this test"
     );
-    let cited = cited_lines(&rns.join("RNS").join("Identity.py"), 665, 665);
+    let cited = cited_lines(&rns.join("RNS").join("Identity.py"), 1026, 1026);
     assert!(
         cited.contains("open(path, \"wb\")"),
-        "entrypoint.sh cites `RNS/Identity.py:665` for the plain `open(path, \"wb\")`, but RNS {RNS_VERSION} has there:\n{cited}"
+        "entrypoint.sh cites `RNS/Identity.py:1026` for the plain `open(path, \"wb\")`, but RNS {RNS_VERSION} has there:\n{cited}"
     );
 }
 
@@ -768,7 +768,7 @@ fn docs_say_messages_are_posted_and_held_messages_are_fetched_back_automatically
 fn readme_status_note_matches_what_docker_exec_actually_does() {
     // Of the two `lxmd --status` forms only the separate-namespace `docker run` one
     // writes into the daemon's live `/data/reticulum/storage/` on exit (it reaches the
-    // path wait, exits 200 and rewrites destination_table, known_destinations,
+    // path wait, exits 200 and rewrites destination_table, known_destinations.db,
     // packet_hashlist.raw and tunnels). Inside the daemon's network namespace the
     // `docker exec` instance never comes up: it dies while creating the "Coyote Peers"
     // TCPServerInterface with `[Errno 98] Address already in use` (exit 255) and writes
@@ -795,7 +795,7 @@ fn readme_status_note_matches_what_docker_exec_actually_does() {
 fn readme_multi_node_advice_names_the_knob_coyote_actually_honours() {
     // README: "`static_peers = <hashes>` is the knob ... Do not set `from_static_only
     // = yes` ... on a node Coyote should post to. It clears the propagation-node flag
-    // in the node's announce (`LXMRouter.py:309`, ...), and Coyote only posts to nodes
+    // in the node's announce (`LXMRouter.py:389`, ...), and Coyote only posts to nodes
     // that announce that flag, so `mesh__send` would answer `no_propagation_node`".
     let readme = one_line(&read(deployment_dir().join("README.md")));
     assert!(
@@ -843,8 +843,8 @@ fn readme_multi_node_advice_names_the_knob_coyote_actually_honours() {
     );
     let parser = read(repo_root().join("src").join("mesh").join("propagation.rs"));
     assert!(
-        parser.contains("LXMRouter.py:309") && parser.contains("NotAPropagationNode"),
-        "README says Coyote only posts to nodes announcing the propagation-node flag (LXMRouter.py:309); src/mesh/propagation.rs must read that slot and refuse the rest"
+        parser.contains("LXMRouter.py:389") && parser.contains("NotAPropagationNode"),
+        "README says Coyote only posts to nodes announcing the propagation-node flag (LXMRouter.py:389); src/mesh/propagation.rs must read that slot and refuse the rest"
     );
 }
 

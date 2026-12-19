@@ -5,7 +5,7 @@
 //!
 //! Upstream `pack_propagation_transient_with_rng` encrypts to the recipient's long-term
 //! identity key (`lxmf-core/src/message/wire.rs:335-358`), where the reference prefers the
-//! latest announced ratchet (`LXMessage.py:427-428`). Python recipients still decrypt such
+//! latest announced ratchet (`LXMessage.py:445-446`). Python recipients still decrypt such
 //! a message through their identity-key fallback, so this is a forward-secrecy gap, not an
 //! interop one.
 
@@ -42,15 +42,18 @@ use tokio_util::sync::CancellationToken;
 
 /// The highest announced stamp cost this node will mine for when posting; `prepare_envelope`
 /// refuses a node above it. Announces above it are still filed, because fetching mines
-/// nothing: fetched bodies carry no propagation stamp (`LXMRouter.py:1494`), so a node too
+/// nothing: fetched bodies carry no propagation stamp (`LXMRouter.py:1771`), so a node too
 /// dear to post to is still worth fetching from. The reference clamps an operator's
 /// configured cost only from below (`PROPAGATION_COST_MIN = 13`, default
-/// `PROPAGATION_COST = 16`, `LXMRouter.py:50-54`; `lxmd.py:166-178`), so an announce may
-/// demand anything, each extra bit doubling the expected 2^cost hashes, and the reference
-/// client mines whatever `[5][0]` says with no ceiling (`LXMRouter.py:404-410`). The only
-/// cost ceiling the reference applies anywhere is `MAX_PEERING_COST = 26` (`LXMRouter.py:51`,
-/// `:1893-1898`), borrowed here as the propagation ceiling. Costs below 13 are accepted as
-/// announced: a reference node cannot announce them, and refusing them would buy nothing.
+/// `PROPAGATION_COST = 22.5`, `LXMRouter.py:65-67, 165`; `lxmd.py:186-191`), so an announce
+/// may demand anything, each extra bit doubling the expected 2^cost hashes, and the
+/// reference client mines whatever it says up to `RNS.Transport.STAMP_COST_CAP = 100`
+/// (`LXMRouter.py:495-521`), a bound on the stamp search space rather than on effort. The
+/// only effort ceiling the reference applies is on peering, `MAX_PEERING_COST`
+/// (`LXMRouter.py:64, 2345-2350`); 26 is its LXMF 0.9.6 value, kept here as the propagation
+/// ceiling although LXMF 1.3.2 raised it to 31.5, and it still clears the 23 a default
+/// 1.3.2 node announces. Costs below 13 are accepted as announced: a reference node cannot
+/// announce them, and refusing them would buy nothing.
 pub(crate) const MAX_ACCEPTED_STAMP_COST: u32 = 26;
 
 /// Bounds the wait for the node to finish receiving an envelope sent as a resource; a
@@ -61,7 +64,7 @@ pub(crate) const PROPAGATION_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60
 
 /// How long after a completed send the link is watched for the node's rejection signal
 /// before the transfer is reported as accepted. The reference answers an invalid stamp on a
-/// packet with `[ERROR_INVALID_STAMP]` and a teardown (`LXMRouter.py:2134-2136`), and a
+/// packet with `[ERROR_INVALID_STAMP]` and a teardown (`LXMRouter.py:2597-2599`), and a
 /// stamp it accepts with a packet proof only. The proof is not read as acceptance: a node
 /// on the Rust transport proves every link packet before its application sees it
 /// (`link_sections/new.rs:323-324`), so only a rejection or the window passing decides.
@@ -74,14 +77,14 @@ pub(crate) const PROPAGATION_REJECT_WINDOW: Duration = Duration::from_secs(2);
 /// it must finish before the post returns.
 const PROPAGATION_CANCEL_GRACE: Duration = Duration::from_secs(2);
 
-/// Aspect of the destination a propagation node serves clients on (`LXMRouter.py:173`) and
-/// a client posts to (`LXMRouter.py:2722`).
+/// Aspect of the destination a propagation node serves clients on (`LXMRouter.py:635`) and
+/// a client posts to (`LXMRouter.py:3294`).
 const PROPAGATION_ASPECT: &str = "propagation";
-/// Aspect of the destination a message is addressed to and fetched for (`LXMRouter.py:339,
-/// 1432`).
+/// Aspect of the destination a message is addressed to and fetched for (`LXMRouter.py:421,
+/// 1709`).
 const DELIVERY_ASPECT: &str = "delivery";
 /// The reference's kilobyte, used wherever it compares a transfer against an announced
-/// limit (`LXMRouter.py:1866, 2103`).
+/// limit (`LXMRouter.py:2319, 2560`).
 const LIMIT_KB_BYTES: u64 = 1000;
 /// Names the exchange in the timeouts a post reports.
 const PROPAGATION_PATH_LABEL: &str = "lxmf.propagation";
@@ -90,7 +93,7 @@ const PROPAGATION_PATH_LABEL: &str = "lxmf.propagation";
 pub(crate) enum PropagationNodeError {
     NotAPropagationNode,
     /// The app_data does not have the layout `LXMF.pn_announce_data_is_valid` demands
-    /// (`LXMF.py:191-211`), or a validated slot holds a value out of range; the text says
+    /// (`LXMF.py:239-271`), or a validated slot holds a value out of range; the text says
     /// which.
     InvalidAnnounce(String),
     NegativeStampCost(i64),
@@ -126,23 +129,27 @@ impl std::error::Error for PropagationNodeError {}
 pub(crate) struct PropagationNode {
     pub destination: DestinationDesc,
     /// The stamp cost every posted message must meet, slot `[5][0]` of the announce
-    /// (`LXMRouter.py:404-410`).
+    /// (`LXMRouter.py:397`). LXMF 1.3.2 announces the cost there rounded up to whole bits
+    /// and the fractional one in slot `[7]` (`:391, 399`), so a stamp mined at this cost
+    /// also meets the node's own target.
     pub stamp_cost: u32,
-    /// The node's per-transfer limit in its kilobytes, slot `[3]` (`LXMRouter.py:314`).
+    /// The node's per-transfer limit in its kilobytes, slot `[3]` (`LXMRouter.py:395`).
     pub per_transfer_limit_kb: u64,
-    /// Slot `[2]`, `propagation_node and not from_static_only` (`LXMRouter.py:309`):
+    /// Slot `[2]`, `propagation_node and not from_static_only` (`LXMRouter.py:389`):
     /// whether the node takes posted messages from anyone. It does not gate fetching:
-    /// `from_static_only` only guards inbound propagation resources (`LXMRouter.py:2089,
-    /// 2157`) and `message_get_request` never reads it (`LXMRouter.py:1427-1429`), so a
+    /// `from_static_only` only guards inbound propagation resources (`LXMRouter.py:2546,
+    /// 2629`) and `message_get_request` never reads it (`LXMRouter.py:1704-1706`), so a
     /// node announcing `false` here still serves `/get`.
     pub propagation_enabled: bool,
 }
 
 impl PropagationNode {
     /// Reads a node out of its announce. `app_data` must have the reference layout
-    /// `[False, timebase, enabled, per_transfer_kb, per_sync_kb, [cost, flex, peering], {}]`
-    /// (`LXMRouter.py:307-319`); the layout check is upstream's, the sign check on the cost
-    /// is ours. No ceiling is applied here: that belongs to posting, in `prepare_envelope`.
+    /// `[False, timebase, enabled, per_transfer_kb, per_sync_kb, [cost, flex, peering], {}]`,
+    /// to which LXMF 1.3.2 appends the unrounded costs as slot `[7]` (`LXMRouter.py:387-401`);
+    /// the layout check is upstream's and reads nothing past `[6]`, the sign check on the
+    /// cost is ours. No ceiling is applied here: that belongs to posting, in
+    /// `prepare_envelope`.
     pub(crate) fn from_announce(
         destination: &DestinationDesc,
         app_data: &[u8],
@@ -202,8 +209,8 @@ pub(crate) enum PropagationError {
     StampCostAboveCeiling { cost: u32, max: u32 },
     /// The envelope would exceed the node's announced per-transfer limit; nothing was mined
     /// or sent. The node itself refuses an incoming resource above its per-sync limit
-    /// (`LXMRouter.py:2102-2106`), which is never below the per-transfer one
-    /// (`LXMRouter.py:145-146`), so the announced limit is the conservative bound.
+    /// (`LXMRouter.py:2559-2563`), which is never below the per-transfer one
+    /// (`LXMRouter.py:185-186`), so the announced limit is the conservative bound.
     Oversize { len: usize, max: usize },
     /// The message could not be signed, encrypted or packed.
     Encode(String),
@@ -215,7 +222,7 @@ pub(crate) enum PropagationError {
     /// The transport reported the resource failed, rejected or cancelled.
     TransferFailed,
     /// The node closed the link after receiving the message. The reference does this for a
-    /// resource whose stamp it rejects (`LXMRouter.py:2277-2278`), so retrying with the
+    /// resource whose stamp it rejects (`LXMRouter.py:2791-2792`), so retrying with the
     /// same stamp is pointless.
     ClosedAfterTransfer,
     /// The verdict watch fell `skipped` link events behind and the node's answer may have
@@ -372,7 +379,7 @@ pub(crate) struct PreparedEnvelope {
 }
 
 /// The `lxmf.delivery` destination hash of `identity`: what a message names as its source
-/// and destination, and what the node later serves a fetch for (`LXMRouter.py:339, 1432`).
+/// and destination, and what the node later serves a fetch for (`LXMRouter.py:421, 1709`).
 pub(crate) fn lxmf_delivery_hash(identity: &Identity) -> AddressHash {
     SingleOutputDestination::new(*identity, DestinationName::new(APP_NAME, DELIVERY_ASPECT))
         .desc
@@ -394,12 +401,12 @@ pub(crate) fn propagation_node_destination(identity: Identity) -> DestinationDes
 }
 
 /// A signed message from `sender` to the recipient whose delivery hash is
-/// `recipient_delivery`, laid out as `LXMessage.pack` does (`LXMessage.py:359-383`). A
+/// `recipient_delivery`, laid out as `LXMessage.pack` does (`LXMessage.py:377-401`). A
 /// missing title goes as empty bytes and missing fields as an empty map, which is what the
-/// reference constructor substitutes (`LXMessage.py:129, 213-214`); Python consumers call
-/// `title.decode` on what arrives (`LXMessage.py:196-197`), so a msgpack nil would crash
+/// reference constructor substitutes (`LXMessage.py:130, 223-224`); Python consumers call
+/// `title.decode` on what arrives (`LXMessage.py:206-207`), so a msgpack nil would crash
 /// them. Fields other than a map are refused for the same reason: reference readers treat
-/// the slot as a dict (`LXMessage.py:213-214`).
+/// the slot as a dict (`LXMessage.py:223-224`).
 pub(crate) fn build_signed_message(
     sender: &PrivateIdentity,
     recipient_delivery: &AddressHash,
@@ -441,8 +448,8 @@ fn address_bytes(hash: &AddressHash) -> [u8; 16] {
 
 /// Which way an envelope of `len` bytes travels over a link whose MDU is `mdu`: the same
 /// test RNS `Link.request` makes. The reference client uses the stricter
-/// `LINK_PACKET_MAX_CONTENT = MDU - LXMF_OVERHEAD` (`LXMessage.py:89, 435-441`); the node
-/// accepts both representations (`LXMRouter.py:2110-2136, 2194-2290`), so the physical
+/// `LINK_PACKET_MAX_CONTENT = MDU - LXMF_OVERHEAD` (`LXMessage.py:90, 453-459`); the node
+/// accepts both representations (`LXMRouter.py:2573-2599, 2673-2804`), so the physical
 /// bound is the one that matters.
 pub(crate) fn representation_for(len: usize, mdu: usize) -> SizeBranch {
     if len <= mdu {
@@ -486,8 +493,8 @@ pub(crate) async fn mine_propagation_stamp(
 
 /// Signs, encrypts and stamps `message` for `node`, without touching the network. The
 /// order is fixed by the wire format: the transient id is the hash of the encrypted message
-/// (`LXMessage.py:429-433`), the stamp is mined over that id, and the envelope carries both
-/// (`LXMRouter.py:2110-2120`). Encrypting again would mint a fresh ephemeral key and a
+/// (`LXMessage.py:447-451`), the stamp is mined over that id, and the envelope carries both
+/// (`LXMRouter.py:2573-2583`). Encrypting again would mint a fresh ephemeral key and a
 /// different id, so the encrypted bytes are made once and reused. The cost ceiling and the
 /// size check run before any mining so an envelope this node would not stamp, or the node
 /// would refuse, costs no work.
@@ -540,19 +547,19 @@ pub(crate) async fn prepare_envelope(
 
 /// Hands one message to `node` for later delivery to `recipient`. The link is opened (or
 /// reused) without identifying on it, as the reference client does when posting
-/// (`LXMRouter.py:2714-2725`; identify is for fetching, `:495`), and left up afterwards:
+/// (`LXMRouter.py:3285-3297`; identify is for fetching, `:592`), and left up afterwards:
 /// the transport reuses it for the next message, as the reference does under
 /// `P_LINK_MAX_INACTIVITY`. A packet's acceptance is inferred, not proven: one that drew
 /// no rejection inside the watch window counts as delivered (see
 /// `PROPAGATION_REJECT_WINDOW` for why its proof is not read). A resource is confirmed
 /// received by the transport's outcome for it, and then watched for the same window, since
 /// the reference tears the link down after proving a resource whose stamp it rejects
-/// (`LXMRouter.py:2277-2278`).
+/// (`LXMRouter.py:2791-2792`).
 ///
 /// Calls for the same node must be serialised by the caller: the refusal sentinel and the
 /// teardown carry no message id and the out-link is shared, so two concurrent posts could
 /// not tell whose verdict arrived (the reference holds one `for_lxmessage` per link,
-/// `LXMRouter.py:2725`). That serialisation is enough because a resource the post leaves
+/// `LXMRouter.py:3297`). That serialisation is enough because a resource the post leaves
 /// unresolved, on any exit, is cancelled or its out-link reset before this returns, so no
 /// later post can read its teardown. `propagation_enabled` is deliberately not checked
 /// here; the node picker owns that decision.
@@ -572,7 +579,7 @@ pub(crate) async fn propagate(
 /// Puts a prepared envelope in front of `node` and waits for its verdict. The link events
 /// are subscribed right before the send so no answer to it can slip past. The envelope is
 /// borrowed so a retry can resend the same transient id and stamp, as the reference does
-/// by caching its encrypted form across attempts (`LXMessage.py:426-428`). A node with no
+/// by caching its encrypted form across attempts (`LXMessage.py:444-446`). A node with no
 /// path is asked for one inside the link, a wait `cancel` does not end; a caller that must
 /// stay cancellable asks first and sets `path_requested` in `options`.
 pub(crate) async fn send_envelope(
@@ -892,7 +899,7 @@ async fn drain_during_transfer(
 /// message, the link closing is `ClosedAfterTransfer`, and silence accepts it when the
 /// window passes. A packet proof is not a verdict (see `PROPAGATION_REJECT_WINDOW`). The
 /// reference tears the link down after a rejected resource without sending a sentinel
-/// (`LXMRouter.py:2277-2278`), so the close is the verdict there. Falling behind the link
+/// (`LXMRouter.py:2791-2792`), so the close is the verdict there. Falling behind the link
 /// events fails closed as `VerdictLost`, since the skipped events may have held the answer.
 /// Takes no transport so it can be driven from synthetic channels.
 async fn watch_reject_window(
@@ -944,7 +951,7 @@ fn refusal_on(event: &LinkEvent, link_id: LinkId) -> Option<RefusalCode> {
 }
 
 /// The refusal sentinel in a signalling packet, `msgpack([code])`
-/// (`LXMRouter.py:2501-2511`); anything else on the link is not a verdict.
+/// (`LXMRouter.py:3039-3049`); anything else on the link is not a verdict.
 fn refusal_in(bytes: &[u8]) -> Option<RefusalCode> {
     match rmpv::decode::read_value(&mut Cursor::new(bytes)).ok()? {
         rmpv::Value::Array(items) => RefusalCode::from_wire(items.first()?),
@@ -959,8 +966,9 @@ fn unix_now() -> Result<f64, PropagationError> {
         .map_err(|_| PropagationError::Encode("system clock is before the UNIX epoch".to_string()))
 }
 
-/// `LXMRouter.get_propagation_node_app_data` (`LXMRouter.py:307-319`), slot for slot, for
-/// every test that needs a node's announce.
+/// `LXMRouter.get_propagation_node_app_data` (`LXMRouter.py:387-401`), slot for slot as
+/// LXMF 1.3.2 announces it, for every test that needs a node's announce. The costs are
+/// whole, so slot `[5]` already holds the ceiling of the fractional slot `[7]`.
 #[cfg(test)]
 pub(crate) fn pn_announce_slots(
     enabled: bool,
@@ -979,6 +987,11 @@ pub(crate) fn pn_announce_slots(
             rmpv::Value::from(18),
         ]),
         rmpv::Value::Map(vec![]),
+        rmpv::Value::Array(vec![
+            rmpv::Value::F64(cost as f64),
+            rmpv::Value::F64(3.0),
+            rmpv::Value::F64(18.0),
+        ]),
     ]
 }
 
@@ -998,6 +1011,8 @@ pub(crate) mod test_support {
     use super::*;
 
     #[cfg(unix)]
+    use crate::mesh::node::transport_config;
+    #[cfg(unix)]
     use crate::mesh::test_support::{INTEROP_TIMEOUT, closed_port, wait_until};
     #[cfg(unix)]
     use rns_transport::destination::SingleInputDestination;
@@ -1008,15 +1023,13 @@ pub(crate) mod test_support {
     #[cfg(unix)]
     use rns_transport::resource::{ResourceComplete, ResourceEvent, ResourceEventKind};
     #[cfg(unix)]
-    use rns_transport::transport::TransportConfig;
-    #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
     #[cfg(unix)]
     use tokio::sync::mpsc;
     #[cfg(unix)]
     use tokio::task::JoinHandle;
 
-    /// `(timestamp, [transient payloads])`, the envelope `LXMessage.py:433` packs.
+    /// `(timestamp, [transient payloads])`, the envelope `LXMessage.py:451` packs.
     pub(crate) fn decode_envelope(bytes: &[u8]) -> (f64, Vec<Vec<u8>>) {
         let value = rmpv::decode::read_value(&mut Cursor::new(bytes)).unwrap();
         let rmpv::Value::Array(outer) = value else {
@@ -1090,7 +1103,7 @@ pub(crate) mod test_support {
         /// must match.
         pub(crate) async fn listen(client_mtu: usize) -> Self {
             let port = closed_port().await;
-            let transport = Arc::new(Transport::new(TransportConfig::new(
+            let transport = Arc::new(Transport::new(transport_config(
                 "pn",
                 &TransportIdentity::new_from_rand(OsRng),
                 false,
@@ -1174,9 +1187,9 @@ pub(crate) mod test_support {
 
     /// Forwards data packets and completed resources on the node's in-links, and sends
     /// `msgpack([ERROR_INVALID_STAMP])` back on the same link when `reject` is set, as
-    /// `LXMRouter.propagation_packet` does (`LXMRouter.py:2134-2136`), or tears the link
+    /// `LXMRouter.propagation_packet` does (`LXMRouter.py:2597-2599`), or tears the link
     /// down when `teardown` is set, as `LXMRouter.propagation_resource_concluded` does
-    /// for a rejected resource (`LXMRouter.py:2277-2278`).
+    /// for a rejected resource (`LXMRouter.py:2791-2792`).
     #[cfg(unix)]
     async fn drain(
         transport: Arc<Transport>,
@@ -1286,12 +1299,12 @@ mod tests {
             PropagationError::TransferFailed.naming_node(hex, label),
             PropagationError::TransferFailed
         );
-        let sync = crate::mesh::propagation_fetch::FetchError::Link(RequestError::LinkNotOpened(
+        let sync = crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(
             format!("no known path to destination {hex}"),
         ))
         .naming_node(hex, label);
         assert!(
-            matches!(&sync, crate::mesh::propagation_fetch::FetchError::Link(RequestError::LinkNotOpened(text)) if text == "no known path to propagation node 9af2fd91 (configured)"),
+            matches!(&sync, crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(text)) if text == "no known path to propagation node 9af2fd91 (configured)"),
             "{sync:?}"
         );
     }
@@ -1303,7 +1316,7 @@ mod tests {
     /// A cost a debug build mines in roughly half a second (measured at 0.1-0.8 s), so a
     /// run of them fills the window the not-blocked test measures over.
     const MEASURED_COST: u32 = 16;
-    /// The reference's default per-transfer limit, `PROPAGATION_LIMIT` (`LXMRouter.py:55`).
+    /// The reference's default per-transfer limit, `PROPAGATION_LIMIT` (`LXMRouter.py:68`).
     const DEFAULT_LIMIT_KB: i64 = 256;
 
     /// Every timed-out wait on the way to a propagation node names the node, never the
@@ -1520,6 +1533,27 @@ mod tests {
         disabled[2] = rmpv::Value::Boolean(false);
         let node = PropagationNode::from_announce(&desc, &app_data_from(disabled)).unwrap();
         assert!(!node.propagation_enabled);
+    }
+
+    #[test]
+    fn from_announce_reads_the_rounded_up_cost_a_default_lxmf_1_3_2_node_announces() {
+        let mut slots = pn_slots(23, DEFAULT_LIMIT_KB);
+        slots[5] = rmpv::Value::Array(vec![
+            rmpv::Value::from(23),
+            rmpv::Value::from(3),
+            rmpv::Value::from(24),
+        ]);
+        slots[7] = rmpv::Value::Array(vec![
+            rmpv::Value::F64(22.5),
+            rmpv::Value::F64(3.0),
+            rmpv::Value::F64(23.2),
+        ]);
+        assert_eq!(slots.len(), 8);
+        let node =
+            PropagationNode::from_announce(&propagation_desc(), &app_data_from(slots)).unwrap();
+        assert_eq!(node.stamp_cost, 23);
+        assert_eq!(node.per_transfer_limit_kb, 256);
+        assert!(node.propagation_enabled);
     }
 
     #[tokio::test]
@@ -2378,13 +2412,14 @@ mod tests {
     #[cfg(unix)]
     mod network {
         use super::*;
-        use crate::mesh::node::SHUTDOWN_GRACE;
+        use crate::mesh::node::{SHUTDOWN_GRACE, transport_config};
         use crate::mesh::propagation::test_support::{FakeNode, Received};
+        use crate::mesh::tcp_client_state::TcpClientState;
 
         use rns_transport::destination::link::LinkStatus;
         use rns_transport::iface::tcp_client::TcpClient;
         use rns_transport::resource::{LINK_PACKET_MDU, ResourceEvent, ResourceEventKind};
-        use rns_transport::transport::{AnnounceEvent, TransportConfig};
+        use rns_transport::transport::AnnounceEvent;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::{TcpListener, TcpStream};
         use tokio::task::JoinHandle;
@@ -2413,7 +2448,7 @@ mod tests {
 
         impl Client {
             async fn connect(port: u16) -> Self {
-                let transport = Arc::new(Transport::new(TransportConfig::new(
+                let transport = Arc::new(Transport::new(transport_config(
                     "client",
                     &TransportIdentity::new_from_rand(OsRng),
                     false,
@@ -2425,7 +2460,7 @@ mod tests {
                 let iface = *context.channel.address();
                 let iface_task = tokio::spawn(TcpClient::spawn(context));
                 wait_until("the client to connect", || {
-                    status.to_json()["stream_state"].as_str() == Some("connected")
+                    TcpClientState::of(&status) == TcpClientState::Connected
                 })
                 .await;
                 Self {

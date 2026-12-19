@@ -10,8 +10,16 @@ On start the process writes a Reticulum config with transport enabled and a sing
 TCPServerInterface on a free loopback port, starts Reticulum, creates a Coyote-shaped peer
 destination (``scope.session.<instance_id>``) serving ``/status`` and ``/message``, and prints
 ``READY {json}`` once the Rust side may connect.
+
+With ``--announce-at-required-cost`` the destinations announce at the stamp cost RNS
+requires of an announce (``Transport.DESTINATION_COST``) instead of the higher value it
+targets by default, so a stamp the reference grinds itself takes about a third as long.
+
+This peer is an interop test fixture that sends deliberately dirty data; it is NOT a
+SCOPE-conformant peer and must not be used as a reference for the spec.
 """
 
+import argparse
 import json
 import os
 import secrets
@@ -26,6 +34,7 @@ import traceback
 import RNS
 import LXMF
 from LXMF.LXStamper import STAMP_SIZE
+from RNS.Stamps import quantize_cost, stamp_value, stamp_workblock
 
 MESH_APP = "scope"
 ANNOUNCE_MAGIC = b"SCOPE"
@@ -117,21 +126,24 @@ class AnnounceWatch:
 
 
 class ReferencePeer:
-    def __init__(self):
+    def __init__(self, announce_at_required_cost=False):
         self.tmp = tempfile.mkdtemp(prefix="coyote-mesh-reference-")
         try:
-            self._start()
+            self._start(announce_at_required_cost)
         except Exception:
             shutil.rmtree(self.tmp, ignore_errors=True)
             raise
 
-    def _start(self):
+    def _start(self, announce_at_required_cost):
         self.relay_port = free_port()
         config_dir = os.path.join(self.tmp, "reticulum")
         os.makedirs(config_dir)
         write_config(config_dir, self.relay_port)
         level = RNS.LOG_DEBUG if os.environ.get("COYOTE_MESH_INTEROP_DEBUG") else RNS.LOG_CRITICAL
         self.reticulum = RNS.Reticulum(configdir=config_dir, loglevel=level, logdest=log)
+        if announce_at_required_cost:
+            # A destination copies this target when it is built (RNS/Destination.py:175).
+            RNS.Transport.DESTINATION_VALUE = RNS.Transport.DESTINATION_COST
 
         self.identity = RNS.Identity()
         self.instance_id = secrets.token_hex(16)
@@ -150,6 +162,8 @@ class ReferencePeer:
         self.destination.register_request_handler(
             "/message", response_generator=self.serve_message, allow=RNS.Destination.ALLOW_ALL
         )
+        self.accepted_links = []
+        self.destination.set_link_established_callback(self._link_accepted)
         self.watches = []
         self.router = None
         self.router_identity = None
@@ -164,6 +178,10 @@ class ReferencePeer:
         }
 
     # Request handlers on the peer destination.
+
+    def _link_accepted(self, link):
+        # `Link.validate_request` sets `stamp_cost` to the value of the request's stamp.
+        self.accepted_links.append({"link_id": link.link_id.hex(), "stamp_cost": link.stamp_cost})
 
     def _note_request(self, path, data, remote_identity):
         emit(
@@ -219,6 +237,56 @@ class ReferencePeer:
                 return {"hops": RNS.Transport.hops_to(destination_hash)}
             time.sleep(0.05)
         raise TimeoutError(f"no path to {destination_hash.hex()}")
+
+    def cmd_stamp_value(self, args):
+        """The validated stamp value of the last announce heard for a destination, with the
+        announce cost this reference requires."""
+        destination_hash = bytes.fromhex(args["destination_hash"])
+        return {
+            "stamp_value": RNS.Identity.recall_stamp_value(destination_hash),
+            "destination_cost": RNS.Transport.DESTINATION_COST,
+        }
+
+    def cmd_own_stamp_value(self, args):
+        """The value of the announce stamp the peer or propagation node destination holds,
+        None until one is ground or set, with the announce cost RNS requires."""
+        return {
+            "stamp_value": self._stamped_destination(args).stamp_value,
+            "destination_cost": RNS.Transport.DESTINATION_COST,
+        }
+
+    def cmd_accepted_links(self, args):
+        """Every link this peer's destination accepted, with the link cost it enforces."""
+        return {
+            "links": list(self.accepted_links),
+            "link_cost": self.destination.get_link_cost(),
+            "enforced": RNS.Transport.LR_STAMPS_ENFORCED,
+        }
+
+    def _stamped_destination(self, args):
+        which = args.get("destination", "peer")
+        if which == "peer":
+            return self.destination
+        if which == "pn" and self.router is not None:
+            return self.router.propagation_destination
+        raise ValueError(f"no {which!r} destination to stamp")
+
+    def cmd_stamp_material(self, args):
+        return {"stamp_material": self._stamped_destination(args).stamp_material().hex()}
+
+    def cmd_set_stamp(self, args):
+        """Gives the peer or propagation node destination an announce stamp ground by the
+        caller, checked here first, so its announces go out without RNS grinding one. RNS
+        grinds before the first announce (RNS/Destination.py:313-317), on a single core on
+        macOS and Windows (RNS/Stamps.py:344-346)."""
+        destination = self._stamped_destination(args)
+        stamp = bytes.fromhex(args["stamp"])
+        value = stamp_value(stamp_workblock(destination.stamp_material(), expand_rounds=0), stamp)
+        if value < quantize_cost(destination.target_value):
+            raise ValueError(f"stamp value {value} is below {destination.target_value}")
+        destination.stamp = stamp
+        destination.stamp_value = value
+        return {"stamp_value": value}
 
     def _envelope_from(self, args):
         if "raw_envelope" in args:
@@ -293,10 +361,7 @@ class ReferencePeer:
         )
         self.router.enable_propagation()
         # `enable_propagation` schedules the node announce `NODE_ANNOUNCE_DELAY` (20 s) out;
-        # the same announce is sent now so the test does not wait for it.
-        self.router.propagation_destination.announce(
-            app_data=self.router.get_propagation_node_app_data()
-        )
+        # the test sends it sooner with `pn_announce`, after `set_stamp`.
         return {
             "destination_hash": self.router.propagation_destination.hash.hex(),
             "stamp_cost": self.router.propagation_stamp_cost,
@@ -304,7 +369,7 @@ class ReferencePeer:
         }
 
     def cmd_pn_announce(self, args):
-        """Re-announces the propagation node, for a peer that restarted after `pn_start`."""
+        """Announces the propagation node."""
         if self.router is None:
             raise RuntimeError("no propagation node is running")
         self.router.propagation_destination.announce(
@@ -398,10 +463,13 @@ def serve(peer):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--announce-at-required-cost", action="store_true")
+    options = parser.parse_args()
     peer = None
     exit_code = 0
     try:
-        peer = ReferencePeer()
+        peer = ReferencePeer(announce_at_required_cost=options.announce_at_required_cost)
         print("READY " + json.dumps(peer.ready()), flush=True)
         serve(peer)
     except Exception:

@@ -396,9 +396,8 @@ the reference implementation of SCOPE, and "mesh" is Coyote's name for its SCOPE
 
 The `mesh` block controls the [Coyote Mesh](https://github.com/Dark-Alex-17/coyote/wiki/Mesh), which lets Coyote
 instances discover and message each other. It is off by default, and setting `mesh.enabled: true` requires
-`function_calling_support: true`; config loading is refused otherwise. Interface entries under `mesh.interfaces` are
-always checked when config is parsed; the remaining `mesh` keys (rate limits, retention, the function-calling
-requirement) are only checked when `mesh.enabled` is `true`.
+`function_calling_support: true`; config loading is refused otherwise. The `mesh` keys (the `mesh.rnsd` endpoint,
+rate limits, retention, the function-calling requirement) are only checked when `mesh.enabled` is `true`.
 The wire protocol is specified separately in the [SCOPE repository](https://github.com/Dark-Alex-17/scope-protocol).
 Trusted peers can also fetch the files you share and ask for others; see
 [Mesh File Sharing](https://github.com/Dark-Alex-17/coyote/wiki/Mesh-File-Sharing).
@@ -423,11 +422,11 @@ destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]`
 | `mesh.enabled`                    | `false`         | Join the mesh whenever the REPL has a session (at start with `--session` or when you enter one with `.session`; `.mesh off` keeps it off for the rest of the run; one-shot runs never join); nothing leaves the machine while this is `false` |
 | `mesh.announce`                   | `true`          | Announce this node so peers can see it; `false` is outbound-only (see peers without being seen); also turns the automatic propagation sync off (`.mesh messaging sync` still works) |
 | `mesh.display_name`               | `null`          | Opt-in plaintext label carried in the announce                                                                                                                               |
-| `mesh.display_name_on_public`     | `false`         | Also carry `display_name` when any interface is `type: public`, where presence is world-visible                                                                              |
 | `mesh.share_session_name`         | `true`          | Carry this session's name on the status card to trusted peers only (never in an announce, knock or message, never logged); Coyote shares it by default; the SCOPE spec's default is off |
 | `mesh.person_name`                | `null`          | The name you prefer to be called, at most 64 characters; carried on the status card to trusted peers only; `null` sends no name                                             |
 | `mesh.about`                      | `null`          | One human-written line on what this node's envoy can help with, at most 200 characters; shown on the status card to trusted peers, never in the announce                   |
-| `mesh.interfaces`                 | `[{type: local}]` | Interfaces the node joins: `local` (shared-instance client of the host rnsd; takes no `host`; optional `port`, default 37428, used where there is no abstract socket, and optional `instance`, default `default`, the rnsd instance whose abstract socket `@rns/<instance>` is dialed on Linux and Android; at most once), `private`/`public` with `host` and `port` for a relay, or `lan` (link-local only; the no-daemon fallback; takes no `host`/`port`, at most once). No auto-detection, no fallback |
+| `mesh.rnsd.instance`              | `default`       | The local rnsd shared instance the node joins, its only way onto the mesh; on Linux and Android, with `mesh.rnsd.port` unset, the node dials the abstract socket `@rns/<instance>` |
+| `mesh.rnsd.port`                  | `null`          | The shared instance's loopback TCP port. Set, the node dials TCP `127.0.0.1:<port>` on every platform; unset, it dials the abstract socket on Linux and Android and `127.0.0.1:37428` elsewhere |
 | `mesh.brief`                      | `auto`          | `auto` (status card + session digest + user brief), `manual` (card + user brief; no digest, so no model spend), or `off` (status card only)                                  |
 | `mesh.digest_prompt`              | `null`          | Prompt used to build the shareable session digest; `null` or blank uses the built-in default                                                                                 |
 | `mesh.brief_model`                | `null`          | Model used to build the digest; `null` uses the session's current model                                                                                                      |

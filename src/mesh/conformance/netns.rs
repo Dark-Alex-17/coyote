@@ -18,10 +18,13 @@
 //!     coyote-b [10.77.0.3] --veth--+
 //! ```
 //!
-//! Process model: the test process stays in the root namespace and supervises three children.
-//! The relay is the pinned Python `rnsd` with transport enabled, since a `MeshConfig` can only
-//! dial TCP, never listen. Each node is this test binary re-invoked on `netns_child`, which
-//! starts a `MeshRuntime` there and answers JSON-line commands on stdin. Children rather than
+//! Process model: the test process stays in the root namespace and supervises five children.
+//! The relay is the pinned Python `rnsd` with transport enabled. Each node namespace runs its
+//! own pinned `rnsd` sharing its instance, with a TCP client interface to the relay, because a
+//! node joins only the shared instance of an rnsd on its own host. Each node is this test
+//! binary re-invoked on `netns_child`, which starts a `MeshRuntime` there on the default
+//! shared instance (an abstract socket, so one per namespace) and answers JSON-line commands
+//! on stdin. Children rather than
 //! threads because a network namespace is a property of a task: the runtime binds sockets
 //! from whichever worker thread runs it, and `setns` would move one thread only. Every child
 //! is entered with `sudo -n ip netns exec <ns>` and dropped back to the caller's uid, gid and
@@ -49,29 +52,27 @@
 //! identity the callee knows but has not trusted is refused with `NoAccess` (an unknown
 //! identity would hear silence, as `interop` notes); and once each trusts the other, a
 //! `/status` request returns the other's card with its display name and published state.
-//! Every byte of that crosses the relay. A second test starts two `lan` nodes in one
-//! namespace and asserts the second refuses to bind with the message the product prints,
-//! without touching the host's discovery port; the same child then starts a node on
-//! `lan` plus a loopback relay and asserts it comes up with `lan` reported unreachable
-//! and the relay connected.
+//! Every byte of that crosses the relay.
 
 use super::interop::{interop_enabled, off_switch_skip_line, require_reference};
 use crate::config::Session;
-use crate::config::mesh_config::{MeshConfig, MeshInterface};
+use crate::config::mesh_config::MeshConfig;
 use crate::mesh::card::STATE_IDLE;
+use crate::mesh::conformance::interop_node_options;
 use crate::mesh::node::{MeshRuntime, MeshSlot, NodeOptions};
 use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
 use crate::mesh::test_support::{
-    TempDir, TrustList, disable_ingress_control, loopback_relay, mesh_paths, snapshot_fixture,
-    started_runtime,
+    TempDir, TrustList, disable_ingress_control, mesh_paths, snapshot_fixture, started_runtime,
 };
 use crate::mesh::trust::TrustOptions;
+use crate::source_scan;
 
 use rns_transport::hash::AddressHash;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
 use std::process::{self, ChildStdin, Command, Output, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -106,7 +107,7 @@ const NODE_B_IP: &str = "10.77.0.3";
 /// The throwaway namespace the privilege probe creates; `teardown.sh` sweeps stragglers.
 const PROBE_NS_PREFIX: &str = "coyote-probe-";
 
-/// Selects the child mode: `node` or `lan-collision`.
+/// Selects the child mode: `node`.
 const CHILD_MODE: &str = "COYOTE_MESH_NETNS_CHILD";
 const CHILD_RELAY: &str = "COYOTE_MESH_NETNS_RELAY";
 const CHILD_NAME: &str = "COYOTE_MESH_NETNS_NAME";
@@ -115,10 +116,11 @@ const CHILD_KNOWN_IDENTITY: &str = "COYOTE_MESH_NETNS_KNOWN_IDENTITY";
 const CHILD_TEST: &str = "mesh::conformance::netns::netns_child";
 const DEBUG: &str = "COYOTE_MESH_INTEROP_DEBUG";
 
-/// The relay importing Reticulum and a node dialing it until it listens.
+/// The relay and a node's own rnsd importing Reticulum, and a node dialing its rnsd
+/// until that one shares its instance.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// One dial of the relay from a node child; its retry loop runs to `START_TIMEOUT` and then
-/// waits out one more of these before it reports.
+/// One dial of the node's own rnsd from a node child; its retry loop runs to
+/// `START_TIMEOUT` and then waits out one more of these before it reports.
 const CHILD_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The other node's announce, relayed live or answered to a path request.
 const PEER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -538,35 +540,43 @@ impl Node {
     }
 }
 
-/// The relay and both nodes, torn down together. Fields drop in order: the nodes go before
-/// the relay they are dialing.
+/// The relay, both nodes and each node's own rnsd, torn down together. Fields drop in
+/// order: the nodes go before their rnsds, and those before the relay they are dialing.
 struct Harness {
     a: Node,
     b: Node,
+    _a_rnsd: Supervised,
+    _b_rnsd: Supervised,
     relay: Supervised,
     _tmp: TempDir,
 }
 
 impl Harness {
     async fn start(privilege: &Privilege) -> Self {
-        let (dir, python) = require_reference();
+        let reference = require_reference();
         let tmp = TempDir::new("netns-relay");
-        let relay_dir = tmp.path.join("relay");
-        fs::create_dir_all(&relay_dir).unwrap();
-        fs::write(relay_dir.join("config"), relay_config()).unwrap();
-        let envs = [
-            ("PYTHONPATH", dir.join("reticulum").display().to_string()),
-            ("PYTHONUNBUFFERED", "1".to_string()),
-        ];
-        let program = [
-            python.display().to_string(),
-            "-m".to_string(),
-            "RNS.Utilities.rnsd".to_string(),
-            "--config".to_string(),
-            relay_dir.display().to_string(),
-            "-v".to_string(),
-        ];
-        let relay = Supervised::spawn(privilege, "rnsd", RELAY_NS, &envs, &program).await;
+        let spawn_rnsd = |label: &'static str, ns: &'static str, config: String| {
+            let config_dir = tmp.path.join(label);
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::write(config_dir.join("config"), config).unwrap();
+            let (dir, python) = &reference;
+            let envs = [
+                ("PYTHONPATH", dir.join("reticulum").display().to_string()),
+                ("PYTHONUNBUFFERED", "1".to_string()),
+            ];
+            let program = [
+                python.display().to_string(),
+                "-m".to_string(),
+                "RNS.Utilities.rnsd".to_string(),
+                "--config".to_string(),
+                config_dir.display().to_string(),
+                "-v".to_string(),
+            ];
+            async move { Supervised::spawn(privilege, label, ns, &envs, &program).await }
+        };
+        let relay = spawn_rnsd("rnsd", RELAY_NS, relay_config()).await;
+        let a_rnsd = spawn_rnsd("rnsd-a", NODE_A_NS, node_rnsd_config()).await;
+        let b_rnsd = spawn_rnsd("rnsd-b", NODE_B_NS, node_rnsd_config()).await;
         let a = Node::start(privilege, NODE_A_NS, "Alpha", None).await;
         // Bravo knows Alpha's identity without trusting it: the default-closed verdict,
         // which knocks and refuses, where an unknown identity would hear silence.
@@ -574,6 +584,8 @@ impl Harness {
         Self {
             a,
             b,
+            _a_rnsd: a_rnsd,
+            _b_rnsd: b_rnsd,
             relay,
             _tmp: tmp,
         }
@@ -597,6 +609,14 @@ impl Drop for Harness {
 fn relay_config() -> String {
     format!(
         "[reticulum]\n  enable_transport = Yes\n  share_instance = No\n  respond_to_probes = No\n\n[interfaces]\n  [[Relay]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = {RELAY_IP}\n    listen_port = {RELAY_PORT}\n    ingress_control = No\n"
+    )
+}
+
+/// A node namespace's own rnsd: it shares the default instance, which a node joins with
+/// no `mesh.rnsd` set, and dials the relay over TCP as a host's rnsd dials a team relay.
+fn node_rnsd_config() -> String {
+    format!(
+        "[reticulum]\n  enable_transport = No\n  share_instance = Yes\n\n[interfaces]\n  [[Relay]]\n    type = TCPClientInterface\n    enabled = Yes\n    target_host = {RELAY_IP}\n    target_port = {RELAY_PORT}\n    ingress_control = No\n"
     )
 }
 
@@ -667,7 +687,8 @@ async fn two_nodes_in_separate_namespaces_reach_each_other_through_the_relay() {
         .await
         .expect_err("a known but untrusted caller hears a refusal, not a card");
     let error = refused["error"].as_str().unwrap_or_default();
-    assert!(error.contains("NotTrustedByPeer"), "{refused}");
+    assert!(error.contains("Declined(PeerDecline {"), "{refused}");
+    assert!(error.contains("kind: Refused"), "{refused}");
     assert!(
         error.contains(&format!("destination: {:?}", b.destination_hash)),
         "{refused}"
@@ -714,67 +735,6 @@ async fn assert_reads_card(from: &mut Node, to: &Node) {
             .is_some_and(|secs| secs > 1_700_000_000),
         "{card}"
     );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs CAP_NET_ADMIN (scripts/mesh-netns/setup.sh) and COYOTE_MESH_INTEROP=1"]
-async fn two_lan_nodes_in_one_namespace_cannot_both_bind() {
-    let Some(privilege) = gate() else {
-        return;
-    };
-    let started = Instant::now();
-    let envs = [(CHILD_MODE, "lan-collision".to_string())];
-    let mut child = Supervised::spawn(
-        &privilege,
-        "lan-collision",
-        NODE_A_NS,
-        &envs,
-        &test_binary(),
-    )
-    .await;
-    let (prefix, reply) = child.next_message(Instant::now() + START_TIMEOUT).await;
-    assert_eq!(prefix, "OK", "{reply}");
-    let refusal = reply["refusal"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{reply}"));
-    assert!(
-        refusal.starts_with("Failed to bind the mesh lan interface"),
-        "{refusal}"
-    );
-    assert!(
-        refusal
-            .ends_with("Two Coyote sessions on one host need a local relay; see Mesh-Deployment."),
-        "{refusal}"
-    );
-    let interfaces = reply["interfaces"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{reply}"));
-    assert_eq!(interfaces.len(), 2, "{reply}");
-    assert_eq!(interfaces[0]["label"], "lan", "{reply}");
-    let lan_state = interfaces[0]["state"]
-        .as_str()
-        .unwrap_or_else(|| panic!("{reply}"));
-    let lan_reason = lan_state
-        .strip_prefix("unreachable: ")
-        .unwrap_or_else(|| panic!("lan is not reported as given up: {reply}"));
-    assert!(
-        refusal.contains(lan_reason),
-        "the lan state does not carry the bind error the refusal names: {reply}"
-    );
-    let sink_port = reply["sink_port"]
-        .as_u64()
-        .unwrap_or_else(|| panic!("{reply}"));
-    assert_eq!(
-        interfaces[1]["label"],
-        format!("private 127.0.0.1:{sink_port}"),
-        "{reply}"
-    );
-    assert_eq!(interfaces[1]["state"], "connected", "{reply}");
-    assert!(
-        child.exited_within(EXIT_GRACE * 2),
-        "the child did not exit"
-    );
-    eprintln!("netns lan collision: {:.1?} wall-clock", started.elapsed());
 }
 
 /// `setup.sh` over namespaces that already exist: exit 0, no `creating` line, the relay
@@ -922,7 +882,6 @@ fn netns_child() {
         .unwrap();
     match mode.to_str() {
         Some("node") => runtime.block_on(serve_node()),
-        Some("lan-collision") => runtime.block_on(lan_collision()),
         _ => panic!("unknown {CHILD_MODE} {mode:?}"),
     }
     if env::var_os(DEBUG).is_some() {
@@ -970,16 +929,13 @@ async fn next_command(lines: &Receiver<String>) -> Option<Value> {
     }
 }
 
-/// `node` mode: a node dialing the relay, then commands until `quit` or stdin closes.
+/// `node` mode: a node joined to its namespace's rnsd, then commands until `quit` or
+/// stdin closes.
 async fn serve_node() {
     let relay = env::var(CHILD_RELAY).unwrap();
-    let (host, port) = relay.rsplit_once(':').unwrap();
+    let (_, port) = relay.rsplit_once(':').unwrap();
     let name = env::var(CHILD_NAME).unwrap();
     let config = MeshConfig {
-        interfaces: vec![MeshInterface::Private {
-            host: host.to_string(),
-            port: port.parse().unwrap(),
-        }],
         display_name: Some(name.clone()),
         ..MeshConfig::default()
     };
@@ -991,8 +947,8 @@ async fn serve_node() {
             .write(&paths.config_dir);
     }
     let mut session = Session::default();
-    // The relay was spawned moments before this node and is still importing Reticulum, so
-    // a refused connection is retried until it listens.
+    // The namespace's rnsd was spawned moments before this node and is still importing
+    // Reticulum, so a refused connection is retried until it shares its instance.
     let deadline = Instant::now() + START_TIMEOUT;
     let mut attempts = 0u32;
     let mut first_error = None;
@@ -1000,7 +956,7 @@ async fn serve_node() {
         attempts += 1;
         let options = NodeOptions {
             connect_timeout: CHILD_CONNECT_TIMEOUT,
-            ..NodeOptions::default()
+            ..interop_node_options()
         };
         match MeshRuntime::start(&config, true, &mut session, mesh_paths(&tmp), options).await {
             Ok(runtime) => break runtime,
@@ -1139,112 +1095,10 @@ async fn connect(addr: &str) -> Result<Value, String> {
     })
 }
 
-/// `lan-collision` mode: the second `lan` node in one namespace must refuse to bind, and
-/// a third on `lan` plus a loopback relay must come up with `lan` reported unreachable
-/// and the relay connected. Both go out in one `OK`.
-async fn lan_collision() {
-    let config = MeshConfig {
-        interfaces: vec![MeshInterface::Lan],
-        ..MeshConfig::default()
-    };
-    let first_tmp = TempDir::new("netns-lan-first");
-    let mut first_session = Session::default();
-    let first = match MeshRuntime::start(
-        &config,
-        true,
-        &mut first_session,
-        mesh_paths(&first_tmp),
-        NodeOptions::default(),
-    )
-    .await
-    {
-        Ok(runtime) => runtime,
-        Err(err) => {
-            emit(
-                "ERR",
-                json!({ "error": format!("the first lan node did not start: {err:#}") }),
-            );
-            return;
-        }
-    };
-    let first_slot = Arc::new(MeshSlot::default());
-    first_slot.install(first).unwrap();
-    let second_tmp = TempDir::new("netns-lan-second");
-    let mut second_session = Session::default();
-    let refusal = match MeshRuntime::start(
-        &config,
-        true,
-        &mut second_session,
-        mesh_paths(&second_tmp),
-        NodeOptions::default(),
-    )
-    .await
-    {
-        Ok(second) => {
-            let second_slot = Arc::new(MeshSlot::default());
-            second_slot.install(second).unwrap();
-            assert!(second_slot.stop().await.unwrap());
-            emit(
-                "ERR",
-                json!({ "error": "the second lan node started alongside the first" }),
-            );
-            assert!(first_slot.stop().await.unwrap());
-            return;
-        }
-        Err(err) => format!("{err:#}"),
-    };
-    let (sink_addr, sink_handle, _) = loopback_relay().await;
-    let partial_tmp = TempDir::new("netns-lan-partial");
-    let mut partial_session = Session::default();
-    match MeshRuntime::start(
-        &MeshConfig {
-            interfaces: vec![
-                MeshInterface::Lan,
-                MeshInterface::Private {
-                    host: "127.0.0.1".to_string(),
-                    port: sink_addr.port(),
-                },
-            ],
-            ..MeshConfig::default()
-        },
-        true,
-        &mut partial_session,
-        mesh_paths(&partial_tmp),
-        NodeOptions::default(),
-    )
-    .await
-    {
-        Ok(partial) => {
-            let interfaces: Vec<Value> = partial
-                .interface_states()
-                .iter()
-                .map(|status| json!({ "label": status.label, "state": status.state.to_string() }))
-                .collect();
-            let partial_slot = Arc::new(MeshSlot::default());
-            partial_slot.install(partial).unwrap();
-            emit(
-                "OK",
-                json!({
-                    "refusal": refusal,
-                    "sink_port": sink_addr.port(),
-                    "interfaces": interfaces,
-                }),
-            );
-            assert!(partial_slot.stop().await.unwrap());
-        }
-        Err(err) => emit(
-            "ERR",
-            json!({ "error": format!("the lan+relay node did not start alongside the first: {err:#}") }),
-        ),
-    }
-    sink_handle.abort();
-    assert!(first_slot.stop().await.unwrap());
-}
-
 // ---- checks that run without a namespace ----
 
 /// The relay is "a transport-enabled `rnsd` relay with a
-/// `TCPServerInterface`" that the two `private` nodes dial on the bridge address. It must
+/// `TCPServerInterface`" that the nodes' own rnsds dial on the bridge address. It must
 /// also never share the host's own Reticulum instance, or the namespace isolation the
 /// suite asserts would be a fiction on a host running `rnsd`.
 #[test]
@@ -1315,7 +1169,7 @@ async fn disable_ingress_control_flips_only_ingress_control_on_every_interface()
         .collect();
     assert!(
         !hashes.is_empty(),
-        "a private node has at least one interface"
+        "a started node has at least one interface"
     );
     {
         let mut manager = manager.lock().await;
@@ -1360,34 +1214,42 @@ async fn disable_ingress_control_flips_only_ingress_control_on_every_interface()
 #[test]
 fn every_test_that_reaches_a_namespace_is_ignored_with_the_same_reason() {
     const REASON: &str = "#[ignore = \"needs CAP_NET_ADMIN (scripts/mesh-netns/setup.sh) and COYOTE_MESH_INTEROP=1\"]";
-    let source = include_str!("netns.rs");
-    let lines: Vec<&str> = source.lines().collect();
-    let entries: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.trim() == "let Some(privilege) = gate() else {")
-        .map(|(i, _)| i)
+    let conformance = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src")
+        .join("mesh")
+        .join("conformance");
+    let files: Vec<(PathBuf, Vec<String>)> = source_scan::module_files(&conformance, "netns")
+        .into_iter()
+        .map(|path| {
+            let lines = source_scan::code(&path);
+            (path, lines)
+        })
         .collect();
-    assert_eq!(
-        entries.len(),
-        3,
-        "three namespace-touching tests are expected"
-    );
-    for entry in entries {
-        let window = &lines[entry.saturating_sub(6)..entry];
-        assert!(
-            window.iter().any(|line| line.trim() == REASON),
-            "the test entering a namespace at line {} lacks the shared ignore reason:\n{}",
-            entry + 1,
-            window.join("\n")
-        );
+    let mut entries = 0;
+    for (path, lines) in &files {
+        for (index, line) in lines.iter().enumerate() {
+            if line.trim() != "let Some(privilege) = gate() else {" {
+                continue;
+            }
+            entries += 1;
+            let window = &lines[index.saturating_sub(6)..index];
+            assert!(
+                window.iter().any(|line| line.trim() == REASON),
+                "the test entering a namespace at {}:{} lacks the shared ignore reason:\n{}",
+                path.display(),
+                index + 1,
+                window.join("\n")
+            );
+        }
     }
+    assert_eq!(entries, 2, "two namespace-touching tests are expected");
     assert_eq!(
-        lines
+        files
             .iter()
+            .flat_map(|(_, lines)| lines)
             .filter(|line| line.trim_start().starts_with("#[ignore"))
             .count(),
-        3,
+        2,
         "no other ignore form in this module"
     );
 }

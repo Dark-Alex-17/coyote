@@ -2,9 +2,9 @@
 FROM python:3.12-slim
 
 # The versions the mesh interop harness is verified against
-# (scripts/mesh-interop/README.md: RNS 1.5.2 / LXMF 0.9.6).
-ARG RNS_VERSION=1.5.2
-ARG LXMF_VERSION=0.9.6
+# (scripts/mesh-interop/README.md: RNS 1.6.2 / LXMF 1.3.2).
+ARG RNS_VERSION=1.6.2
+ARG LXMF_VERSION=1.3.2
 
 # lxmd logs with print(); without this the lines sit in Python's block buffer until exit.
 ENV PYTHONUNBUFFERED=1

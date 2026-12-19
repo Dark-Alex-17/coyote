@@ -38,8 +38,8 @@ use crate::mesh::pending::{
     PENDING_QUESTION_MAX_CHARS,
 };
 use crate::mesh::{
-    CappedText, age_text, canonical_hash, capped_peer_text, display_text, redact_hashes,
-    refusal_reply, rfc3339_utc, short,
+    CappedText, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text, redact_hashes,
+    refusal_reply, short,
 };
 use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
 use crate::utils::{AbortSignal, create_abort_signal};
@@ -59,8 +59,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Sleep;
 use tokio_util::sync::CancellationToken;
 
-/// Jobs waiting for the worker; past this the slot delivers to the inbox instead, so a
-/// burst of peer traffic cannot queue unbounded model work.
+/// Jobs waiting for the worker plus messages the slot parked, across every sender; past
+/// this the slot delivers to the inbox instead, so a burst of peer traffic cannot queue
+/// unbounded model work.
 pub(crate) const ENVOY_QUEUE_MAX: usize = 8;
 /// Ceiling on one envoy run, escalation hold included.
 pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
@@ -74,6 +75,13 @@ pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";
 pub(crate) const DECLINED_FALLBACK_TEXT: &str = "this session will not handle that request";
 /// What the peer hears when the provider refused to answer; the category stays local.
 pub(crate) const PROVIDER_REFUSAL_TEXT: &str = "the envoy declined to answer";
+/// What the peer hears when the envoy run outlived `ENVOY_RUN_TIMEOUT_SECS`.
+pub(crate) const TIMED_OUT_REPLY_TEXT: &str = "no answer (timed out)";
+/// What the peer hears when the run was cut short before it answered: the session
+/// shutting down, or the mesh going off.
+pub(crate) const SHUTTING_DOWN_REPLY_TEXT: &str = "no answer (this session is shutting down)";
+/// What the peer hears when the envoy could not run or its run failed.
+pub(crate) const UNAVAILABLE_REPLY_TEXT: &str = "this session cannot answer right now";
 /// The idle line's reason for a message the envoy never ran because the mesh went off
 /// first; the message itself is in the inbox.
 pub(crate) const LEFT_BEFORE_ENVOY_RAN: &str = "you left the mesh before the envoy could run";
@@ -984,7 +992,7 @@ impl EnvoyRunner {
                 .unwrap_or_default(),
             envoy_question: display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS)
                 .unwrap_or_default(),
-            received_at: rfc3339_utc(now),
+            received_at: Rfc3339::at(now),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -1146,23 +1154,20 @@ impl EnvoyRunner {
                 None,
             ),
             EnvoyOutcome::TimedOut => (
-                "no answer (timed out)".to_string(),
+                TIMED_OUT_REPLY_TEXT.to_string(),
                 Some(format!("timed out after {ENVOY_RUN_TIMEOUT_SECS} s")),
             ),
             EnvoyOutcome::Interrupted => (
-                "no answer (this session is shutting down)".to_string(),
+                SHUTTING_DOWN_REPLY_TEXT.to_string(),
                 Some("shutting down".to_string()),
             ),
             EnvoyOutcome::Unavailable(reason) => (
-                "this session cannot answer right now".to_string(),
+                UNAVAILABLE_REPLY_TEXT.to_string(),
                 Some(format!("unavailable: {reason}")),
             ),
             EnvoyOutcome::Failed(err) | EnvoyOutcome::ProviderFailed(err) => {
                 warn!("Mesh envoy run for {id} failed: {}", redact_hashes(err));
-                (
-                    "this session cannot answer right now".to_string(),
-                    Some(err.clone()),
-                )
+                (UNAVAILABLE_REPLY_TEXT.to_string(), Some(err.clone()))
             }
             EnvoyOutcome::Refused(refusal) => (
                 refusal.reason.peer_text().to_string(),
@@ -1333,12 +1338,10 @@ impl EnvoyRunner {
             );
         }
     }
-}
 
-impl EnvoySink for EnvoyRunner {
     /// The reservation rides in the job from here on: a refused enqueue hands the job
     /// back and dropping it releases the slot.
-    fn accept(&self, mut job: EnvoyJob) -> Result<(), PeerRefusal> {
+    fn reserve(&self, mut job: EnvoyJob) -> Result<EnvoyJob, PeerRefusal> {
         if job.message.in_reply_to.is_some() {
             return Err(PeerRefusal::capacity(RefusalReason::LoopGuard));
         }
@@ -1349,13 +1352,37 @@ impl EnvoySink for EnvoyRunner {
                 .limits()
                 .try_reserve(&job.message.source_identity, Instant::now())?,
         );
+        Ok(job)
+    }
+
+    fn enqueue(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
         self.jobs
             .try_send(job)
             .map_err(|_| PeerRefusal::capacity(RefusalReason::EnvoyBusy))
     }
+}
+
+impl EnvoySink for EnvoyRunner {
+    /// The loop guard and the sender's own limits are judged before the node-wide bound.
+    fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        let job = self.reserve(job)?;
+        self.app
+            .load()
+            .mesh
+            .admit_to_envoy(|| self.waiting(), || self.enqueue(job))
+    }
+
+    fn accept_parked(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        let job = self.reserve(job)?;
+        self.enqueue(job)
+    }
+
+    fn waiting(&self) -> usize {
+        ENVOY_QUEUE_MAX.saturating_sub(self.jobs.capacity())
+    }
 
     fn has_room(&self) -> bool {
-        self.jobs.capacity() > 0
+        !self.app.load().mesh.envoy_bound_full(self.waiting())
     }
 
     fn answer(&self, id: &str, text: &str) -> bool {
@@ -1639,7 +1666,7 @@ fn run_error_outcome(err: &anyhow::Error) -> EnvoyOutcome {
         redact_hashes(&format!("{err:#}"))
     );
     EnvoyOutcome::ProviderFailed(format!(
-        "{plain}; the sender was told this session cannot answer right now"
+        "{plain}; the sender was told {UNAVAILABLE_REPLY_TEXT}"
     ))
 }
 
@@ -1805,7 +1832,7 @@ mod tests {
     #[cfg(unix)]
     use crate::mesh::test_support::{
         PeerStub, StartedRuntime, TransportRelay, closed_port, started_runtime_on,
-        started_runtime_on_with, wait_for_peer,
+        started_runtime_on_with, wait_for_peer, wait_past_the_second_of,
     };
     use crate::mesh::{destination_address, hex_lower};
     use crate::supervisor::mailbox::EnvelopePayload;
@@ -1845,15 +1872,10 @@ mod tests {
     }
 
     fn app_configured(tweak: impl FnOnce(&mut AppConfig)) -> Arc<AppState> {
-        let mut config = AppConfig {
-            model_id: TEST_MODEL_ID.into(),
-            function_calling_support: true,
-            ..AppConfig::default()
-        };
-        tweak(&mut config);
-        Arc::new(AppState {
-            config: Arc::new(config),
-            ..AppState::test_default()
+        AppState::test_with(|config| {
+            config.model_id = TEST_MODEL_ID.into();
+            config.function_calling_support = true;
+            tweak(config);
         })
     }
 
@@ -1887,21 +1909,10 @@ mod tests {
     fn raw_job(kind: PeerKind, id: &str, content: &str) -> RawPeerMessage {
         RawPeerMessage {
             source_identity: hex_lower(&PEER_IDENTITY),
-            source_destination: hex_lower(&[0xab; 16]),
-            destination: hex_lower(&[0x01; 16]),
-            title: None,
             content: content.into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
             message_id: id.into(),
-            in_reply_to: None,
             kind,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
+            ..RawPeerMessage::fixture()
         }
     }
 
@@ -4323,7 +4334,7 @@ mod tests {
             thread: id.to_string(),
             question: "an earlier question".to_string(),
             envoy_question: String::new(),
-            received_at: rfc3339_utc(SystemTime::now()),
+            received_at: Rfc3339::at(SystemTime::now()),
             kind: InboundKind::Question,
             paths: Vec::new(),
             reason: String::new(),
@@ -4404,7 +4415,7 @@ mod tests {
         store
             .upsert(
                 InboundRecord {
-                    received_at: rfc3339_utc(then),
+                    received_at: Rfc3339::at(then),
                     ..other_peer_record("msg-x")
                 },
                 then,
@@ -4678,13 +4689,15 @@ mod tests {
         destination: &str,
         message: &OutboundPeer,
     ) -> AdmittedRequest {
+        let body = to_request_body(message, 1_700_000_000.0);
         AdmittedRequest {
             link_id: LinkId::new_from_rand(OsRng),
             identity: *identity.as_identity(),
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(MESSAGE_PATH),
-            body: to_request_body(message, 1_700_000_000.0),
+            body_bytes: crate::mesh::test_support::packed(&body),
+            body,
         }
     }
 
@@ -4704,6 +4717,7 @@ mod tests {
             title: None,
             content: Some(lxmf.content),
             fields: lxmf.fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }
@@ -4743,11 +4757,12 @@ mod tests {
     /// `Throttled` before any acknowledgement, since a run of the sender's is in
     /// flight, and nothing is filed or counted. By store-and-forward the nine asks still
     /// under the hourly count of ten meet the run in flight: eight are parked behind it
-    /// and the ninth, past the per-sender bound, is filed; the rest are over the hourly
+    /// and the ninth, past the node-wide bound, is filed; the rest are over the hourly
     /// limit and filed too, and the peer is owed one typed reply per reason for the
     /// hour. Until the run in flight ends the envoy runs exactly one, the REPL hears one
-    /// refusal line per reason, and another identity is untouched; then the parked
-    /// eight run one after another.
+    /// refusal line per reason, and another identity's ask is refused on its link, since
+    /// the parked eight fill the node's bound; then the parked eight run one after
+    /// another.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_flood_from_one_identity_is_bounded_on_both_inbound_paths() {
@@ -4863,20 +4878,20 @@ mod tests {
             handler
                 .handle(admitted_request(&b, &b_destination, &from_b))
                 .await,
-            Reply::Value(_)
+            Reply::Code(RefusalCode::Throttled)
         ));
 
-        gate.add_permits(10);
+        gate.add_permits(9);
         wait_until(
-            "the admitted asks and the parked eight to be answered",
-            || runs.load(Ordering::SeqCst) == 10 && idle.count("envoy replied: ok") == 10,
+            "the admitted ask and the parked eight to be answered",
+            || runs.load(Ordering::SeqCst) == 9 && idle.count("envoy replied: ok") == 9,
         )
         .await;
         runner.stop().await;
         assert_eq!(
             app.mesh.peer_inbox().len(),
-            62,
-            "forty-two filed propagated asks and ten exchanges"
+            60,
+            "forty-two filed propagated asks and nine exchanges"
         );
         source.remove_dir();
     }
@@ -5148,10 +5163,10 @@ mod tests {
         source.remove_dir();
     }
 
-    /// At most `ENVOY_QUEUE_MAX` messages wait per sender: with one of its runs in
-    /// flight and eight parked, the next held message from it is filed in the inbox with
-    /// the throttle reply store-and-forward is owed once an hour. The eight still run,
-    /// in order.
+    /// At most `ENVOY_QUEUE_MAX` messages wait across the node: with one of the sender's
+    /// runs in flight and eight parked, the next held message from it is filed in the
+    /// inbox with the throttle reply store-and-forward is owed once an hour. The eight
+    /// still run, in order.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_ninth_parked_message_overflows_to_the_inbox() {
@@ -5175,7 +5190,12 @@ mod tests {
             .map(|n| format!("overflow {n:02}"))
             .collect();
         let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
-        let ids = sender.sync(&app, &bodies);
+        let first = sender.sync(&app, &bodies[..1]);
+        wait_until("the first message to run", || seen.lock().len() == 1).await;
+        let ids: Vec<String> = first
+            .into_iter()
+            .chain(sender.sync(&app, &bodies[1..]))
+            .collect();
         assert_eq!(ids.len(), ENVOY_QUEUE_MAX + 2);
 
         wait_until("the overflowing message to be filed", || {
@@ -5223,13 +5243,14 @@ mod tests {
         source.remove_dir();
     }
 
-    /// A parked message is handed over when its sender's run gives its place back; if
-    /// the envoy's shared queue is full then, it takes the refusal path a full queue
-    /// takes on arrival: filed in the inbox with the reason, the throttle reply claimed
-    /// once for the hour, and its received hook routed to the inbox.
+    /// A parked message already holds one of the node's `ENVOY_QUEUE_MAX` places, so
+    /// moving into the envoy's queue when its sender's run gives its place back takes
+    /// no new one: with it parked, seven queued jobs fill the bound and an eighth is
+    /// refused busy, yet the parked message is still handed over and runs, with nothing
+    /// filed and no busy refusal spent on its sender.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn a_parked_message_meeting_a_full_shared_queue_is_refused_to_the_inbox() {
+    async fn a_parked_message_moving_into_the_queue_takes_no_new_place() {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-held-full");
         let (source, _source) = stub_envoy_source();
         let app = test_app();
@@ -5251,11 +5272,11 @@ mod tests {
             .limits()
             .try_reserve(&sender.hex, Instant::now())
             .unwrap();
-        let ids = sender.sync(&app, &["waits for a full queue"]);
+        let ids = sender.sync(&app, &["held until room"]);
         assert_eq!(app.mesh.peer_inbox().len(), 0, "parked, not filed");
 
         let other = |n: u8| {
-            let mut job = job(PeerKind::Message, &format!("other-{n}"), "other");
+            let mut job = job(PeerKind::Message, &format!("other-{n}"), "queued behind");
             job.message.source_identity = hex_lower(&[n; 16]);
             job
         };
@@ -5264,52 +5285,593 @@ mod tests {
             seen.lock().len() == 1
         })
         .await;
-        for n in 1..=ENVOY_QUEUE_MAX {
+        for n in 1..ENVOY_QUEUE_MAX {
             let n = u8::try_from(n).unwrap();
             assert!(runner.accept(other(0x10 + n)).is_ok());
         }
-        assert!(!runner.has_room());
+        assert!(
+            !runner.has_room(),
+            "the parked message and seven queued jobs fill the bound"
+        );
+        let refusal = runner.accept(other(0x18)).unwrap_err();
+        assert_eq!(refusal.reason, RefusalReason::EnvoyBusy);
+        assert_eq!(refusal.retry_after, PEER_RETRY_AFTER_CAPACITY);
 
         drop(in_flight);
-        wait_until("the parked message to be refused and filed", || {
-            app.mesh.peer_inbox().len() == 1
+        wait_until("the parked message to be handed over", || {
+            routed_fires(&hooks) == [(ids[0].clone(), "envoy".to_string())]
         })
         .await;
-        let (envelopes, _) = app.mesh.peer_inbox().drain();
-        assert_eq!(peer_of(&envelopes[0]).message_id, ids[0]);
-        assert!(idle.has("envoy_busy"), "{:?}", idle.texts());
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "nothing was filed");
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        wait_until(
+            "the queued jobs and the parked message to be answered",
+            || idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX + 1,
+        )
+        .await;
+        runner.stop().await;
+        assert!(!idle.has("envoy_busy"), "{:?}", idle.texts());
         assert!(
-            !app.mesh.limits().claim_peer_reply(
+            app.mesh.limits().claim_peer_reply(
                 &sender.hex,
                 RefusalReason::EnvoyBusy,
                 Instant::now()
             ),
-            "the refusal path claimed the hour's reply"
+            "no busy refusal was spent on the sender"
         );
         assert_eq!(
-            routed_fires(&hooks),
-            [(ids[0].clone(), "inbox".to_string())]
+            runs_of(&seen, &["held until room", "queued behind"])
+                .iter()
+                .filter(|body| *body == "held until room")
+                .count(),
+            1
         );
         assert_eq!(
-            app.mesh
-                .limits()
-                .window_of(&sender.hex, Instant::now())
-                .unwrap()
-                .in_flight,
-            0,
-            "the refused offer gave its reservation back"
+            app.mesh.peer_inbox().len(),
+            2 * (ENVOY_QUEUE_MAX + 1),
+            "nine exchanges, no refusal"
         );
+        source.remove_dir();
+    }
+
+    /// A job carrying `content` from a sender whose identity is `n` sixteen times over.
+    fn job_from_identity(n: u8, content: &str) -> EnvoyJob {
+        let mut job = job(PeerKind::Message, &format!("other-{n}"), content);
+        job.message.source_identity = hex_lower(&[n; 16]);
+        job
+    }
+
+    /// The bound on parked messages is node-wide: with two senders each at their cap,
+    /// four parked from each fill it, and a ninth from either sender is filed in the
+    /// inbox as a sender-concurrency refusal. Once their runs end the eight parked run
+    /// and the two filed never do.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn parked_messages_from_every_sender_share_one_bound() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-shared");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-shared-a");
+        let b = HeldSender::new("mesh-envoy-held-shared-b");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let b_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&b.hex, Instant::now())
+            .unwrap();
+        let from_a = ["shared a1", "shared a2", "shared a3", "shared a4"];
+        let from_b = ["shared b1", "shared b2", "shared b3", "shared b4"];
+        let over = ["shared a5", "shared b5"];
+
+        a.sync(&app, &from_a);
+        b.sync(&app, &from_b);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+        assert!(!runner.has_room(), "eight parked fill the bound");
+        for (sender, body) in [(&a, over[0]), (&b, over[1])] {
+            let refused = sender.sync(&app, &[body]);
+            let (envelopes, _) = app.mesh.peer_inbox().drain();
+            assert_eq!(
+                envelopes
+                    .iter()
+                    .map(|envelope| peer_of(envelope).message_id.clone())
+                    .collect::<Vec<_>>(),
+                refused,
+                "{body}"
+            );
+        }
+        assert_eq!(idle.count("peer_concurrency"), 2, "{:?}", idle.texts());
+
+        drop(a_in_flight);
+        drop(b_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX);
+        wait_until("the eight parked to be answered", || {
+            idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX
+        })
+        .await;
+        runner.stop().await;
+        let mut ran = runs_of(&seen, &[&from_a[..], &from_b[..], &over[..]].concat());
+        ran.sort();
+        assert_eq!(ran, [&from_a[..], &from_b[..]].concat());
+        source.remove_dir();
+    }
+
+    /// One sender's eight parked messages leave no place to park another sender's
+    /// message, which is filed; once one of the eight is handed over and runs, the
+    /// place it left takes the other sender's next message.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn one_senders_eight_parked_leave_no_place_for_another_until_one_runs() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-one-fills");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-one-fills-a");
+        let b = HeldSender::new("mesh-envoy-held-one-fills-b");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let b_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&b.hex, Instant::now())
+            .unwrap();
+        let from_a: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("filler a{n}"))
+            .collect();
+        let from_a: Vec<&str> = from_a.iter().map(String::as_str).collect();
+
+        a.sync(&app, &from_a);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+        let refused = b.sync(&app, &["filler b1"]);
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(peer_of(&envelopes[0]).message_id, refused[0]);
+        assert!(idle.has("peer_concurrency"), "{:?}", idle.texts());
+
+        drop(a_in_flight);
+        wait_until("the first of the eight to run", || seen.lock().len() == 1).await;
+        assert!(runner.has_room(), "the one handed over left its place");
+        b.sync(&app, &["filler b2"]);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "parked, not filed");
+        assert!(!runner.has_room());
+
+        drop(b_in_flight);
         gate.add_permits(ENVOY_QUEUE_MAX + 1);
-        wait_until("the other jobs to be answered", || {
+        wait_until("the eight and the second message to be answered", || {
             idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX + 1
         })
         .await;
         runner.stop().await;
-        assert!(
-            runs_of(&seen, &["other"])
+        let ran = runs_of(&seen, &[&from_a[..], &["filler b1", "filler b2"]].concat());
+        assert!(ran.contains(&"filler b2".to_string()), "{ran:?}");
+        assert!(!ran.contains(&"filler b1".to_string()), "{ran:?}");
+        source.remove_dir();
+    }
+
+    /// Jobs waiting in the envoy's queue count against the same bound as parked
+    /// messages: a held message from a sender at its cap is filed rather than parked
+    /// while eight queued jobs fill the bound, and so is the fifth from that sender
+    /// once four queued jobs and four parked fill it; a job from a sender with room is
+    /// then refused busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_capped_senders_message_is_not_parked_while_queued_jobs_fill_the_bound() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-queued");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let c = HeldSender::new("mesh-envoy-held-queued-c");
+        let c_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&c.hex, Instant::now())
+            .unwrap();
+
+        assert!(runner.accept(job_from_identity(0x10, "queued job")).is_ok());
+        wait_until("the worker to take the first job", || {
+            seen.lock().len() == 1
+        })
+        .await;
+        for n in 1..=ENVOY_QUEUE_MAX {
+            let n = u8::try_from(n).unwrap();
+            assert!(
+                runner
+                    .accept(job_from_identity(0x10 + n, "queued job"))
+                    .is_ok()
+            );
+        }
+        let filed_from_c = || {
+            let (envelopes, _) = app.mesh.peer_inbox().drain();
+            envelopes
                 .iter()
-                .all(|body| body == "other")
+                .filter_map(|envelope| match &envelope.payload {
+                    EnvelopePayload::Peer(message) if message.source_identity == c.hex => {
+                        Some(message.message_id.clone())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let refused = c.sync(&app, &["capped c0"]);
+        assert_eq!(filed_from_c(), refused, "filed, not parked");
+        assert!(idle.has("peer_concurrency"), "{:?}", idle.texts());
+
+        gate.add_permits(4);
+        wait_until("four queued jobs to leave the queue", || {
+            seen.lock().len() == 5
+        })
+        .await;
+        assert!(runner.has_room(), "four queued jobs");
+        c.sync(&app, &["capped c1", "capped c2", "capped c3", "capped c4"]);
+        assert!(filed_from_c().is_empty(), "four parked");
+        assert!(!runner.has_room(), "four queued and four parked");
+        let refused = c.sync(&app, &["capped c5"]);
+        assert_eq!(filed_from_c(), refused, "filed, not parked");
+        let busy = runner
+            .accept(job_from_identity(0x20, "queued job"))
+            .unwrap_err();
+        assert_eq!(busy.reason, RefusalReason::EnvoyBusy);
+
+        drop(c_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        wait_until("the queued jobs and the four parked to be answered", || {
+            idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX + 5
+        })
+        .await;
+        runner.stop().await;
+        source.remove_dir();
+    }
+
+    /// A link asks before it acknowledges whether the envoy has room, and eight parked
+    /// messages leave none: a third sender with room of its own is refused busy on its
+    /// link, and an offer of its job is refused busy too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_link_is_refused_busy_while_parked_messages_fill_the_bound() {
+        use crate::mesh::message::PeerAdmission;
+
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-link");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-link-a");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let from_a: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("link parked {n}"))
+            .collect();
+        let from_a: Vec<&str> = from_a.iter().map(String::as_str).collect();
+        a.sync(&app, &from_a);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+
+        assert!(!runner.has_room());
+        let third = hex_lower(&[0x30; 16]);
+        let on_link = PeerSurface::admit_peer_message(
+            app.mesh.as_ref(),
+            &PeerAdmission {
+                source_identity: &third,
+                source_destination: &hex_lower(&[0x31; 16]),
+                message_id: "link-third",
+                kind: PeerKind::Message,
+                in_reply_to: None,
+                thread: None,
+                disposition: None,
+                via: PeerVia::Direct,
+            },
         );
+        assert_eq!(on_link.unwrap_err().reason, RefusalReason::EnvoyBusy);
+        assert_eq!(
+            runner
+                .accept(job_from_identity(0x30, "link third"))
+                .unwrap_err()
+                .reason,
+            RefusalReason::EnvoyBusy
+        );
+
+        drop(a_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX);
+        wait_until("the eight parked to be answered", || {
+            idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX
+        })
+        .await;
+        runner.stop().await;
+        source.remove_dir();
+    }
+
+    /// The first offer of a held message is judged against the node-wide bound too:
+    /// with eight parked, a held message from a third sender with room of its own is
+    /// refused busy and filed in the inbox, its received hook routed there, rather
+    /// than parked or queued. It never runs, and the eight still do once released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_held_message_from_a_sender_with_room_is_refused_busy_while_the_bound_is_full() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-busy");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let hooks = crate::mesh::events::RecordingHookSink::attach(&app.mesh.hooks());
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-busy-a");
+        let c = HeldSender::new("mesh-envoy-held-busy-c");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let from_a: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("busy parked {n}"))
+            .collect();
+        let from_a: Vec<&str> = from_a.iter().map(String::as_str).collect();
+        a.sync(&app, &from_a);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+        assert!(!runner.has_room());
+
+        let refused = c.sync(&app, &["busy third"]);
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        assert_eq!(envelopes.len(), 1);
+        assert_eq!(peer_of(&envelopes[0]).message_id, refused[0]);
+        assert!(idle.has("envoy_busy"), "{:?}", idle.texts());
+        assert!(!idle.has("peer_concurrency"), "{:?}", idle.texts());
+        assert_eq!(
+            routed_fires(&hooks),
+            [(refused[0].clone(), "inbox".to_string())]
+        );
+        assert!(!runner.has_room(), "the refused message took no place");
+
+        drop(a_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        let in_flight = |hex: &str| {
+            app.mesh
+                .limits()
+                .window_of(hex, Instant::now())
+                .map_or(0, |window| window.in_flight)
+        };
+        wait_until(
+            "the eight parked to be answered and their places given back",
+            || idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX && in_flight(&a.hex) == 0,
+        )
+        .await;
+        assert_eq!(
+            in_flight(&c.hex),
+            0,
+            "the refusal gave its reservation back"
+        );
+        runner.stop().await;
+        let mut ran = runs_of(&seen, &[&from_a[..], &["busy third"]].concat());
+        ran.sort();
+        let mut expected: Vec<String> = from_a.iter().map(|body| body.to_string()).collect();
+        expected.sort();
+        assert_eq!(ran, expected);
+        source.remove_dir();
+    }
+
+    /// The node-wide bound is judged after everything an offer was judged on before
+    /// it: with eight parked, a job carrying `in_reply_to` is still refused as a loop
+    /// guard, a sender over its hourly token ceiling still hears that ceiling, and a
+    /// sender at its cap still hears its cap. Only a sender with room hears busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_shared_bound_is_judged_after_the_loop_guard_and_the_senders_own_limits() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-precedence");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            tokens_per_hour: 100,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        let a = HeldSender::new("mesh-envoy-held-precedence-a");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        let from_a: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("precedence {n}"))
+            .collect();
+        let from_a: Vec<&str> = from_a.iter().map(String::as_str).collect();
+        a.sync(&app, &from_a);
+        assert_eq!(app.mesh.peer_inbox().len(), 0, "eight parked");
+
+        let mut reply = job_from_identity(0x40, "a reply");
+        reply.message.in_reply_to = Some("earlier".into());
+        assert_eq!(
+            runner.accept(reply).unwrap_err().reason,
+            RefusalReason::LoopGuard
+        );
+        let spent = hex_lower(&[0x41; 16]);
+        app.mesh.limits().debit(&spent, 100, None, Instant::now());
+        assert_eq!(
+            runner
+                .accept(job_from_identity(0x41, "over its ceiling"))
+                .unwrap_err()
+                .reason,
+            RefusalReason::TokenCeiling
+        );
+        let mut capped = job_from_identity(0x42, "at its cap");
+        capped.message.source_identity = a.hex.clone();
+        assert_eq!(
+            runner.accept(capped).unwrap_err().reason,
+            RefusalReason::PeerConcurrency
+        );
+        assert_eq!(
+            runner
+                .accept(job_from_identity(0x43, "with room"))
+                .unwrap_err()
+                .reason,
+            RefusalReason::EnvoyBusy
+        );
+
+        runner.stop().await;
+        assert_eq!(
+            app.mesh.peer_inbox().len(),
+            ENVOY_QUEUE_MAX,
+            "the eight parked were filed"
+        );
+        drop(a_in_flight);
+        source.remove_dir();
+    }
+
+    /// Parked messages give their places back however they leave: once eight parked are
+    /// filed by a stopping envoy, and again once eight parked have run, the envoy takes
+    /// exactly `ENVOY_QUEUE_MAX` jobs behind the one running and refuses the next busy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn parked_messages_give_their_places_back_when_filed_and_when_run() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-held-places");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        app.mesh.limits().configure(PeerLimitConfig {
+            concurrency: 1,
+            messages_per_hour: 0,
+            ..PeerLimitConfig::default()
+        });
+        let gate = Arc::new(Semaphore::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let bodies: Vec<String> = (1..=ENVOY_QUEUE_MAX)
+            .map(|n| format!("places {n}"))
+            .collect();
+        let bodies: Vec<&str> = bodies.iter().map(String::as_str).collect();
+        let full_behind_one_running = |runner: &EnvoyRunner, first: u8| {
+            for n in 1..=ENVOY_QUEUE_MAX {
+                let n = u8::try_from(n).unwrap();
+                assert!(
+                    runner
+                        .accept(job_from_identity(first + n, "queued job"))
+                        .is_ok(),
+                    "job {n} has a place"
+                );
+            }
+            let busy = runner
+                .accept(job_from_identity(first + 9, "queued job"))
+                .unwrap_err();
+            assert_eq!(busy.reason, RefusalReason::EnvoyBusy);
+        };
+
+        let stopped =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        stopped.attach();
+        let a = HeldSender::new("mesh-envoy-held-places-a");
+        let a_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&a.hex, Instant::now())
+            .unwrap();
+        a.sync(&app, &bodies);
+        stopped.stop().await;
+        assert_eq!(
+            app.mesh.peer_inbox().len(),
+            ENVOY_QUEUE_MAX,
+            "all eight filed"
+        );
+        drop(a_in_flight);
+
+        let runner =
+            EnvoyRunner::start_with(Arc::clone(&app), recording_parked_drive(&gate, &seen));
+        runner.attach();
+        assert!(runner.accept(job_from_identity(0x10, "queued job")).is_ok());
+        wait_until("the worker to take the first job", || {
+            seen.lock().len() == 1
+        })
+        .await;
+        full_behind_one_running(&runner, 0x10);
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        wait_until("the queued jobs to be answered", || {
+            idle.count("envoy replied: ok") == ENVOY_QUEUE_MAX + 1
+        })
+        .await;
+
+        let b = HeldSender::new("mesh-envoy-held-places-b");
+        let b_in_flight = app
+            .mesh
+            .limits()
+            .try_reserve(&b.hex, Instant::now())
+            .unwrap();
+        b.sync(&app, &bodies);
+        drop(b_in_flight);
+        gate.add_permits(ENVOY_QUEUE_MAX);
+        wait_until("the eight parked to be answered", || {
+            idle.count("envoy replied: ok") == 2 * ENVOY_QUEUE_MAX + 1
+        })
+        .await;
+        assert!(runner.accept(job_from_identity(0x30, "queued job")).is_ok());
+        wait_until("the worker to take the next job", || {
+            seen.lock().len() == 2 * ENVOY_QUEUE_MAX + 2
+        })
+        .await;
+        full_behind_one_running(&runner, 0x30);
+        gate.add_permits(ENVOY_QUEUE_MAX + 1);
+        wait_until("the last queued jobs to be answered", || {
+            idle.count("envoy replied: ok") == 3 * ENVOY_QUEUE_MAX + 2
+        })
+        .await;
+        runner.stop().await;
         source.remove_dir();
     }
 
@@ -8646,18 +9208,30 @@ mod tests {
         async fn restart_b(&mut self) {
             let mut relay_announces = self.relay.announces().await;
             assert!(self.app_b.mesh.stop().await.unwrap());
+            let peers_a = self.a.runtime.peers();
+            wait_until("A to mark B left from its farewell", || {
+                peers_a
+                    .get(&self.to_b)
+                    .is_some_and(|row| row.left_at.is_some())
+            })
+            .await;
+            let left_at = peers_a.get(&self.to_b).and_then(|row| row.left_at).unwrap();
+            wait_past_the_second_of(left_at).await;
             self.b.restart_on(self.relay.port).await;
             self.app_b.mesh.install(self.b.runtime.clone()).unwrap();
             TransportRelay::heard_from(&mut relay_announces, &self.to_b).await;
             // B's stop said goodbye to A, which tries nothing over a link to B until it
             // has filed B's next announce.
-            let peers_a = self.a.runtime.peers();
             wait_until("A to file B's announce and lift its farewell", || {
                 peers_a
                     .get(&self.to_b)
                     .is_some_and(|row| row.left_at.is_none())
             })
             .await;
+            // The relay may forward B's older announce to A while B is down, and the card
+            // fetch A starts on it holds a pending link to the old B that the next request
+            // would be handed.
+            wait_for_peer(&self.a.runtime, &self.to_b).await;
             assert!(
                 self.b
                     .runtime
@@ -9380,8 +9954,8 @@ mod tests {
                 peer_identity: identity_a,
                 thread: "q-1".into(),
                 question: "how far along?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -9495,8 +10069,8 @@ mod tests {
                 peer_identity: identity_a,
                 thread: "q-2".into(),
                 question: "any news?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,

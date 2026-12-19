@@ -67,7 +67,7 @@ pub use self::bundles::list_installed_bundles;
 pub(crate) use self::command_prefix::live_prefix_override;
 pub use self::command_prefix::{CommandPrefix, LivePrefix, install_live_prefix, live_prefix};
 use self::conflict::{InstallMode, StickyMode};
-pub use self::envoy::{cleanup_envoy_dir, register_envoy_source};
+pub use self::envoy::register_envoy_source;
 pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
@@ -2564,13 +2564,7 @@ clients:
     fn config_example_loads_with_the_config_loader() {
         let example = Config::load_from_str(CONFIG_EXAMPLE).unwrap();
         assert!(!example.mesh.enabled);
-        assert_eq!(
-            example.mesh.interfaces,
-            vec![mesh_config::MeshInterface::Local {
-                port: None,
-                instance: None
-            }]
-        );
+        assert_eq!(example.mesh.rnsd, mesh_config::MeshRnsd::default());
     }
 
     #[test]

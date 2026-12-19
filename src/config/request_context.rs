@@ -44,7 +44,7 @@ use crate::function::{
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
-    mesh::{MESH_FUNCTION_PREFIX, trust_label},
+    mesh::MESH_FUNCTION_PREFIX,
     rag_query::RAG_FUNCTION_PREFIX,
     skill::{SKILL_FUNCTION_PREFIX, report_withheld_tools},
     todo::TODO_FUNCTION_PREFIX,
@@ -66,13 +66,13 @@ use crate::mesh::people::UNNAMED;
 use crate::mesh::shares::GLOB_METACHARACTERS;
 use crate::mesh::trust::{
     Decision, IdentityStanding, OverlayRecord, Rule, Tier, TrustRecord, Verdict, row_derives,
-    same_hash,
+    same_hash, trust_label,
 };
 use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
 use crate::mesh::{
-    AddressName, MeshPaths, MeshRuntime, MeshSlot, NameTarget, PeerRecord, age_text,
-    canonical_hash, capped_peer_text, display_text, parse_rfc3339, peer_session_name,
-    redact_hashes, rfc3339_utc, short,
+    AddressName, MeshPaths, MeshRuntime, MeshSlot, NameTarget, PeerRecord, Rfc3339, age_text,
+    canonical_hash, capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc,
+    short,
 };
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
@@ -460,17 +460,13 @@ fn heard_peers(runtime: &MeshRuntime) -> Vec<PeerRecord> {
 /// The knock cache as `.mesh access requests` would list it; an unreadable cache completes to
 /// nothing rather than failing the key press.
 fn cached_knocks(runtime: &MeshRuntime, now: SystemTime) -> Vec<KnockRecord> {
-    runtime
-        .knock_gate()
-        .cache()
-        .list(now)
-        .unwrap_or_else(|err| {
-            debug!(
-                "knock cache unreadable while completing `.mesh`: {}",
-                redact_hashes(&format!("{err:#}"))
-            );
-            Vec::new()
-        })
+    runtime.pending_knocks(now).unwrap_or_else(|err| {
+        debug!(
+            "knock cache unreadable while completing `.mesh`: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
+        Vec::new()
+    })
 }
 
 fn blocked_identities(runtime: &MeshRuntime) -> HashSet<String> {
@@ -809,7 +805,9 @@ impl Sighting<'_> {
                 label.or_else(|| cut(knock.display_name.as_deref())),
                 Some((
                     knock.hops,
-                    parse_rfc3339(&knock.received_at)
+                    knock
+                        .received_at
+                        .time()
                         .map(|then| age_text(now, then))
                         .unwrap_or_else(|| "unknown".to_string()),
                 )),
@@ -8457,12 +8455,11 @@ impl RequestContext {
             return Vec::new();
         };
         let namer = runtime.namer();
-        let peers = runtime.peers();
         let mut own: Vec<(String, String)> = runtime
             .own_sessions()
             .into_iter()
             .filter(|(destination, session)| {
-                peers.get(destination).is_none() && !session.trim().is_empty()
+                runtime.peer_row(destination).is_none() && !session.trim().is_empty()
             })
             .collect();
         own.sort_unstable();
@@ -8620,8 +8617,8 @@ impl RequestContext {
             [group, _] if crate::repl::mesh::is_group(group) => {
                 return crate::repl::mesh::COMMANDS
                     .iter()
-                    .filter(|(name, ..)| name == group)
-                    .map(|(_, verb, _, summary)| (format!("{verb} "), Some(summary.to_string())))
+                    .filter(|spec| spec.group == *group)
+                    .map(|spec| (format!("{} ", spec.verb), Some(spec.summary.to_string())))
                     .collect();
             }
             [group, verb, rest @ ..] if crate::repl::mesh::is_group(group) => {
@@ -8766,11 +8763,12 @@ impl RequestContext {
         id: &str,
         destination: &str,
         identity: &str,
-        stamp: &str,
+        stamp: &Rfc3339,
         question: &str,
     ) -> String {
         let name = self.app.mesh.who(identity, destination);
-        let age = parse_rfc3339(stamp)
+        let age = stamp
+            .time()
             .map(|then| age_text(now, then))
             .unwrap_or_default();
         let question = capped_peer_text(question, ANSWER_COMPLETION_QUESTION_CHARS)
@@ -8844,7 +8842,9 @@ impl RequestContext {
             .into_iter()
             .filter(|record| record.kind == InboundKind::Access)
             .map(|record| {
-                let age = parse_rfc3339(&record.received_at)
+                let age = record
+                    .received_at
+                    .time()
                     .map(|then| age_text(now, then))
                     .unwrap_or_default();
                 let description = format!(
@@ -8939,8 +8939,7 @@ impl RequestContext {
                 let now = SystemTime::now();
                 let peer = typed_destination(&names, peer);
                 let claims = runtime
-                    .peers()
-                    .get(&peer)
+                    .peer_row(&peer)
                     .and_then(|record| runtime.memory().claims_of(&peer, &record.identity_hash))
                     .unwrap_or_default();
                 let listing = runtime.last_listing(&peer);
@@ -11957,17 +11956,11 @@ mod tests {
             mesh.starts_with("  enabled                               false\n"),
             "{mesh}"
         );
-        let default_interface = if cfg!(any(target_os = "linux", target_os = "android")) {
-            "local rnsd at @rns/default"
-        } else {
-            "local rnsd at 127.0.0.1:37428"
-        };
         assert!(
-            mesh.contains(&format!(
-                "  interfaces[0]                         {default_interface}\n"
-            )),
+            mesh.contains("  rnsd.instance                         default\n"),
             "{mesh}"
         );
+        assert!(!mesh.contains("interfaces["), "{mesh}");
     }
 
     /// The split estimates each part on its own while the prompt joins them
@@ -16744,12 +16737,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_bails_when_kept_tail_covers_session() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 10,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 10);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         let input = Input::from_str(&ctx, "hello", Some(Role::new("", ""))).unwrap();
         ctx.session
@@ -16807,16 +16796,14 @@ mod tests {
         create_dir_all(index.parent().unwrap()).unwrap();
         let fact = format!("- {}\n", "x".repeat(158));
         write(&index, fact.repeat(10_000)).unwrap();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            memory_facts_cap: Some(2_000_000),
-            memory_drill_cap: Some(2_000_000),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
+            config.memory_facts_cap = Some(2_000_000);
+            config.memory_drill_cap = Some(2_000_000);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         let memory_tokens = ctx.system_prompt_split.lock().unwrap().memory_tokens;
@@ -16843,14 +16830,12 @@ mod tests {
     {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         assert!(ctx.system_prompt_split.lock().unwrap().memory_tokens > 0);
@@ -16910,12 +16895,8 @@ mod tests {
     fn extract_role_records_a_memoryless_split_when_memory_is_off() {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            ..AppConfig::default()
-        });
-        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.memory = Some(false));
+        let ctx = RequestContext::new(app, WorkingMode::Cmd);
         let app = ctx.app.config.clone();
 
         ctx.extract_role(&app).unwrap();
@@ -16927,14 +16908,12 @@ mod tests {
     #[serial]
     fn memory_role_tokens_pins_the_role_prompt_estimate() {
         let _guard = HelperConfigDirGuard::new();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            workspace_instructions: Some(false),
-            function_calling_support: false,
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.memory = Some(false);
+            config.workspace_instructions = Some(false);
+            config.function_calling_support = false;
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let prompt = "You are a careful reviewer of pull requests.";
         ctx.role = Some(Role::new("pinned", prompt));
         let app = ctx.app.config.clone();
@@ -17124,12 +17103,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_clears_runtime_readings_on_success() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 1,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 1);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         for text in ["first", "second"] {
             let input = Input::from_str(&ctx, text, Some(Role::new("", ""))).unwrap();
@@ -17159,12 +17134,8 @@ mod tests {
     /// client the config does not declare fails before any network round trip.
     #[test]
     fn compress_session_uses_the_test_summary_fetch_when_set() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         session.set_model(Model::from_config("test-seeded", &[ModelData::new("chat")]).remove(0));
         ctx.session = Some(session);
@@ -17283,9 +17254,8 @@ mod tests {
     /// A ctx holding a session whose model declares `window` as
     /// `max_input_tokens`, or no window at all for `None`.
     fn checkpoint_ctx(window: Option<usize>, config: AppConfig) -> RequestContext {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(config);
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|app_config| *app_config = config);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         if let Some(window) = window {
             session.set_model(windowed_model(window));
@@ -17675,12 +17645,8 @@ mod tests {
 
     #[test]
     fn compress_session_folds_forward_across_chunks() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         // A 2_000-token window gives a 1_200-token chunk budget; the session
         // built below estimates past the window itself.
@@ -20399,23 +20365,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -21546,23 +21496,7 @@ mod tests {
 
     #[test]
     fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                mcp_server_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.mcp_server_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_mcp_servers(Some(vec!["all".to_string()]));
@@ -21686,23 +21620,7 @@ mod tests {
 
     #[test]
     fn state_omits_function_calling_when_app_disables_it() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
 
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
@@ -21868,23 +21786,7 @@ mod tests {
 
     #[test]
     fn tools_info_errors_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
         let err = ctx.tools_info().unwrap_err();
@@ -28903,7 +28805,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn save_session_under_a_new_name_files_the_mesh_row_under_it() {
-        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, private_config};
+        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, rnsd_config};
         use crate::mesh::{MeshRuntime, NodeOptions};
 
         let sessions = TempDir::new("rc-save-session-sessions");
@@ -28913,7 +28815,7 @@ mod tests {
         let mut started_for = Session::default();
         started_for.set_name("orig".to_string());
         let node = MeshRuntime::start(
-            &private_config(addr.port()),
+            &rnsd_config(addr.port()),
             true,
             &mut started_for,
             mesh_paths(&tmp),
@@ -29391,13 +29293,13 @@ mod tests {
     #[serial]
     async fn mesh_tool_handlers_run_against_an_installed_node() {
         use crate::function::mesh::{PEER_TEXT_IS_DATA, handle_mesh_tool};
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
             PendingState,
         };
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::PeerSighting;
         use crate::utils::untrusted_content::wrap_short;
 
@@ -29465,31 +29367,23 @@ mod tests {
                 peer_identity: b_identity.clone(),
                 thread: "q1".into(),
                 question: "what now?".into(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + DEFAULT_COLLECT_TIMEOUT),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
             })
             .unwrap();
-        ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-            source_identity: b_identity.clone(),
-            source_destination: b_dest.clone(),
-            destination: started.runtime.current_destination_hash(),
-            title: None,
-            content: "all good here".into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "r1".into(),
-            in_reply_to: Some("q1".into()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }));
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(b_identity.clone())
+                .with_source_destination(b_dest.clone())
+                .with_destination(started.runtime.current_destination_hash())
+                .with_content("all good here")
+                .with_message_id("r1")
+                .with_in_reply_to(Some("q1".into()))
+                .with_kind(PeerKind::Reply),
+        );
         let replied = handle_mesh_tool(
             &mut ctx,
             "mesh__collect",
@@ -29544,7 +29438,7 @@ mod tests {
     #[serial]
     async fn mesh_ask_and_send_succeed_against_a_trusted_reachable_peer() {
         use crate::function::mesh::handle_mesh_tool;
-        use crate::mesh::message::{PeerKind, PeerMessage, PeerVia, RawPeerMessage};
+        use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::test_support::{PeerStub, derived_sighting, started_runtime_on};
         use crate::mesh::trust::TrustOptions;
         use crate::utils::untrusted_content::wrap_short;
@@ -29623,24 +29517,16 @@ mod tests {
             .expect("the ask opens a correlation");
         assert_eq!(question.record.peer_destination, to);
         assert_eq!(question.record.peer_identity, stub.identity_hex());
-        ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
-            source_identity: stub.identity_hex(),
-            source_destination: to.clone(),
-            destination: runtime.current_destination_hash(),
-            title: None,
-            content: "soon".into(),
-            fields: None,
-            timestamp: 1_700_000_000.0,
-            message_id: "r1".into(),
-            in_reply_to: Some(id.clone()),
-            kind: PeerKind::Reply,
-            via: PeerVia::Direct,
-            thread: None,
-            disposition: None,
-            retry_after: None,
-            parts: Vec::new(),
-            dropped_parts: 0,
-        }));
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(stub.identity_hex())
+                .with_source_destination(to.clone())
+                .with_destination(runtime.current_destination_hash())
+                .with_content("soon")
+                .with_message_id("r1")
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply),
+        );
         let collected = handle_mesh_tool(
             &mut ctx,
             "mesh__collect",
@@ -43647,23 +43533,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_no_tools_enabled_and_jobs_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                max_concurrent_jobs: Some(0),
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-                mesh: Default::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.max_concurrent_jobs = Some(0));
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         assert!(ctx.select_functions(&Role::default()).is_none());
     }
@@ -44576,7 +44446,7 @@ mod tests {
         #[serial]
         async fn fetch_and_request_complete_the_destination_a_name_stands_for() {
             use crate::mesh::card::build_card;
-            use crate::mesh::fetch::ListedFile;
+            use crate::mesh::file_share::ListedFile;
             use crate::mesh::trust::TrustOptions;
 
             let _guard = HelperConfigDirGuard::new();
@@ -44607,7 +44477,7 @@ mod tests {
                     SystemTime::now(),
                 );
             }
-            runtime.memory().remember_card(
+            runtime.card_memory().remember_card(
                 &trusted,
                 build_card(
                     None,
@@ -45151,7 +45021,7 @@ mod tests {
             assert!(
                 crate::repl::mesh::COMMANDS
                     .iter()
-                    .any(|(g, v, ..)| *g == group && *v == verb),
+                    .any(|spec| spec.group == group && spec.verb == verb),
                 "`{group} {verb}` completes but is no row of the command table"
             );
         }
@@ -45209,9 +45079,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_info_reads_the_peer_table_and_the_knock_cache_in_one_row_shape() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::{KNOCK_RECORD_VERSION, KnockRecord};
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
 
@@ -45343,7 +45213,7 @@ mod tests {
         // reads the same however long the assertions take. The bare one knocked four
         // times over the minutes before, newest appended last, so its one row must carry
         // the newest knock's age.
-        let knocked_at = |minutes: u64| rfc3339_utc(now - Duration::from_secs(minutes * 60));
+        let knocked_at = |minutes: u64| Rfc3339::at(now - Duration::from_secs(minutes * 60));
         let received_at = knocked_at(5);
         let long_intro = "x".repeat(crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS);
         let kim = hex_lower(&[0xdd; 16]);
@@ -45545,9 +45415,9 @@ mod tests {
         tag: &str,
         adjust: impl FnOnce(&mut MeshConfig),
     ) -> MeshCompletionFixture {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting, started_runtime_with};
         use crate::mesh::trust::TrustOptions;
 
@@ -45586,7 +45456,7 @@ mod tests {
         // Knocked minutes apart, oldest appended first, so "newest first" is a real order.
         // Kim's knock derives like a real one, so `trust` can prove it as the completion
         // promises; the other two are refused for reasons the hashes do not reach.
-        let knocked_at = |minutes: u64| rfc3339_utc(now - Duration::from_secs(minutes * 60));
+        let knocked_at = |minutes: u64| Rfc3339::at(now - Duration::from_secs(minutes * 60));
         let kim = derived_sighting(&format!("{tag}-kim"), Some("Kim"));
         let provable_knock = KnockRecord {
             version: KNOCK_RECORD_VERSION,
@@ -45705,8 +45575,8 @@ mod tests {
         fixture: &MeshCompletionFixture,
         tag: &str,
     ) -> String {
+        use crate::mesh::Rfc3339;
         use crate::mesh::knocks::{KNOCK_RECORD_VERSION, KnockRecord};
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::derived_sighting;
 
         let now = SystemTime::now();
@@ -45727,7 +45597,7 @@ mod tests {
             .append(
                 KnockRecord {
                     version: KNOCK_RECORD_VERSION,
-                    received_at: rfc3339_utc(now - Duration::from_secs(2 * 60)),
+                    received_at: Rfc3339::at(now - Duration::from_secs(2 * 60)),
                     identity_hash: identity,
                     destination_hash: destination.clone(),
                     name_hash: gus_name_hash,
@@ -46798,7 +46668,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_destination_rows_share_one_shape_per_verb() {
-        use crate::function::mesh::TRUST_LABELS;
+        use crate::mesh::trust::TRUST_LABELS;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-shape").await;
@@ -46898,9 +46768,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_trust_offers_a_destination_with_four_cached_knocks_once() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-four-knocks").await;
@@ -46918,7 +46788,7 @@ mod tests {
                 .append(
                     KnockRecord {
                         version: KNOCK_RECORD_VERSION,
-                        received_at: rfc3339_utc(now - Duration::from_secs(minutes * 60)),
+                        received_at: Rfc3339::at(now - Duration::from_secs(minutes * 60)),
                         identity_hash: identity.clone(),
                         destination_hash: destination.clone(),
                         name_hash: hex_lower(&[0xf3; 10]),
@@ -46968,9 +46838,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_trust_drops_a_knocker_whose_newest_knock_lacks_its_name_hash() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::knocks::KNOCK_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-newest-knock").await;
@@ -46990,7 +46860,7 @@ mod tests {
                 .append(
                     KnockRecord {
                         version: KNOCK_RECORD_VERSION,
-                        received_at: rfc3339_utc(now - Duration::from_secs(minutes * 60)),
+                        received_at: Rfc3339::at(now - Duration::from_secs(minutes * 60)),
                         identity_hash: identity.clone(),
                         destination_hash: destination.clone(),
                         name_hash,
@@ -47309,12 +47179,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_offers_heard_peers_and_open_questions_from_the_cache() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
             PENDING_RECORD_VERSION, PendingRecord, PendingState,
         };
-        use crate::mesh::rfc3339_utc;
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
 
@@ -47414,8 +47284,8 @@ mod tests {
                 peer_identity: hex_lower(&[0xab; 16]),
                 thread: "q1".to_string(),
                 question: "what now?".to_string(),
-                sent_at: rfc3339_utc(now),
-                timeout_at: rfc3339_utc(now + std::time::Duration::from_secs(600)),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + std::time::Duration::from_secs(600)),
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
@@ -47434,7 +47304,7 @@ mod tests {
                     thread: "p1".to_string(),
                     question: "may I read the plan?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47503,7 +47373,7 @@ mod tests {
                     thread: "p3".to_string(),
                     question: long.to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47540,7 +47410,7 @@ mod tests {
                     thread: "p2".to_string(),
                     question: "line one\nline two\x1b[31m\x07 tail".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -47580,7 +47450,7 @@ mod tests {
                     thread: "acc-1".to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".to_string()],
                     reason: String::new(),
@@ -47659,11 +47529,11 @@ mod tests {
     #[test]
     #[serial]
     fn mesh_completion_judges_expiry_and_age_by_the_callers_clock() {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
             INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_TTL,
         };
-        use crate::mesh::rfc3339_utc;
         use std::time::Duration;
 
         let _guard = HelperConfigDirGuard::new();
@@ -47688,7 +47558,7 @@ mod tests {
                             String::new()
                         },
                         envoy_question: String::new(),
-                        received_at: rfc3339_utc(received_at),
+                        received_at: Rfc3339::at(received_at),
                         kind,
                         paths: if kind == InboundKind::Access {
                             vec!["src/x.rs".to_string()]
@@ -48203,7 +48073,7 @@ mod tests {
     mod mesh_request_completion {
         use super::*;
         #[cfg(unix)]
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         #[cfg(unix)]
         fn seed_listing(fixture: &MeshCompletionFixture, paths: &[&str]) {
@@ -48745,9 +48615,9 @@ mod tests {
         reason: &str,
         now: SystemTime,
     ) {
+        use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::INBOUND_RECORD_VERSION;
-        use crate::mesh::rfc3339_utc;
 
         ctx.app
             .mesh
@@ -48762,7 +48632,7 @@ mod tests {
                     thread: id.to_string(),
                     question: String::new(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(now),
+                    received_at: Rfc3339::at(now),
                     kind,
                     paths: paths.iter().map(|path| (*path).to_string()).collect(),
                     reason: reason.to_string(),
@@ -48910,7 +48780,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_offers_trusted_heard_peers_then_the_last_listing() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch").await;
@@ -49049,7 +48919,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_describes_the_last_listing_by_size_and_age() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-listing").await;
@@ -49094,7 +48964,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_orders_references_grants_then_the_listing_once_each() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-order").await;
@@ -49160,7 +49030,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_omits_hostile_peer_paths_and_keeps_the_clean_ones() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-hostile").await;
@@ -49241,7 +49111,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_drops_the_claims_of_a_rotated_peer_identity_unwritten() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
         use crate::mesh::test_support::PeerSighting;
 
         let _guard = HelperConfigDirGuard::new();
@@ -49308,7 +49178,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn repl_complete_mesh_fetch_keeps_a_clean_twin_of_an_omitted_hostile_path() {
-        use crate::mesh::fetch::ListedFile;
+        use crate::mesh::file_share::ListedFile;
 
         let _guard = HelperConfigDirGuard::new();
         let fixture = seed_mesh_completion_fixture("rc-mesh-complete-fetch-clean-twin").await;
@@ -49423,7 +49293,9 @@ mod tests {
         );
         assert_eq!(completion_description(&fresh, &second), second_untagged);
 
-        runtime.memory().remember_card(&trusted, card(&["fetch"]));
+        runtime
+            .card_memory()
+            .remember_card(&trusted, card(&["fetch"]));
         let capable = fixture.complete(&["files", "fetch", ""]);
         assert_eq!(
             completion_values(&capable),
@@ -49442,7 +49314,7 @@ mod tests {
         );
 
         runtime
-            .memory()
+            .card_memory()
             .remember_card(&trusted, card(&["list", "message"]));
         assert_eq!(
             fixture.complete(&["files", "fetch", ""]),
