@@ -1,4 +1,5 @@
 use super::{emit_assistant_text, emit_notice};
+use crate::config::todo_state::TodoState;
 use crate::config::{AppConfig, Input, RequestContext, RoleLike, Session, TURN_INTERRUPTED_TEXT};
 use crate::events::{NoticeKind, Origin};
 use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail, pending_tasks};
@@ -7,9 +8,7 @@ use crate::graph::dispatch::{GraphTurn, run_graph_turn};
 use crate::graph::llm::CompletionRunner;
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
-use crate::repl::{
-    DEFAULT_CONTINUATION_PROMPT, EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal,
-};
+use crate::repl::{EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal};
 use crate::supervisor::TaskKind;
 use crate::utils::{
     AbortSignal, TaskCancelGuard, json_output, strip_think_tag, wait_user_interrupt,
@@ -336,37 +335,26 @@ impl TurnDriver<'_> {
                     GuardrailAction::NoAction => {}
                 }
             }
-            let do_continue = should_continue(ctx) && !abort_signal.aborted_ctrlc();
-
-            if do_continue {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo().list().render_for_model();
-                    let remaining = ctx.todo().list().incomplete_count();
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.todo().continues();
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
-                    emit_notice(
-                        ui.as_ref(),
-                        NoticeKind::AutoContinue,
-                        format!(
-                            "\n📋 {}",
-                            dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing ({count}/{max}): {remaining} incomplete todo(s) remain"
-                            ))
-                        ),
-                        Origin::from(&*ctx),
-                    );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
+            let policy = ctx.continue_policy();
+            let next = if abort_signal.aborted_ctrlc() {
+                None
+            } else {
+                ctx.edit_todos(|t| t.next_continuation(&policy))
+            };
+            if let Some(next) = next {
+                emit_notice(
+                    ui.as_ref(),
+                    NoticeKind::AutoContinue,
+                    format!(
+                        "\n📋 {}",
+                        dim_notice_color(app.as_ref()).italic().paint(format!(
+                            "Auto-continuing ({}/{}): {} incomplete todo(s) remain",
+                            next.count, policy.max, next.remaining
+                        ))
+                    ),
+                    Origin::from(&*ctx),
+                );
+                input = Input::from_str(ctx, &next.text, None)?;
                 retried_after_compress = false;
                 continue;
             }
@@ -374,7 +362,7 @@ impl TurnDriver<'_> {
             settle_turn(ctx, app.as_ref()).await;
 
             let agent_can_continue_after_compress =
-                should_continue(ctx) && !abort_signal.aborted_ctrlc();
+                ctx.todo().would_continue(&ctx.continue_policy()) && !abort_signal.aborted_ctrlc();
 
             // Auto-continue keys off the compression CONDITION, not the outcome:
             // a transiently failed compression retries at the next turn end, and
@@ -382,36 +370,24 @@ impl TurnDriver<'_> {
             // banner with incomplete todos.
             let compression = maybe_auto_compress(ctx, app.as_ref()).await;
             if compression.fired && agent_can_continue_after_compress {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo().list().render_for_model();
-                    let remaining = ctx.todo().list().incomplete_count();
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.todo().continues();
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
+                let policy = ctx.continue_policy();
+                if let Some(next) = ctx.edit_todos(|t| t.next_continuation(&policy)) {
                     emit_notice(
                         ui.as_ref(),
                         NoticeKind::AutoContinue,
                         format!(
                             "\n📋 {}",
                             dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing after compression ({count}/{max}): {remaining} incomplete todo(s) remain"
+                                "Auto-continuing after compression ({}/{}): {} incomplete todo(s) remain",
+                                next.count, policy.max, next.remaining
                             ))
                         ),
                         Origin::from(&*ctx),
                     );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
-                retried_after_compress = false;
-                continue;
+                    input = Input::from_str(ctx, &next.text, None)?;
+                    retried_after_compress = false;
+                    continue;
+                }
             }
 
             ui.turn_divider();
@@ -505,7 +481,7 @@ fn has_visible_text(output: &str) -> bool {
 /// chat: the continuation counter resets, the pause banner is emitted and a
 /// temp session gets its autoname.
 async fn settle_turn(ctx: &mut RequestContext, app: &AppConfig) {
-    reset_continuation(ctx);
+    ctx.edit_todos(TodoState::end_turn);
     emit_pause_banner(ctx);
     autoname_with_notice(ctx, app).await;
 }
@@ -658,19 +634,6 @@ pub(crate) fn dim_notice_color(app: &AppConfig) -> nu_ansi_term::Color {
     } else {
         nu_ansi_term::Color::DarkGray
     }
-}
-
-fn should_continue(ctx: &RequestContext) -> bool {
-    let config = ctx.auto_continue_config();
-    ctx.app.config.function_calling_support
-        && config.enabled
-        && ctx.todo().continues() < config.max_continues
-        && ctx.todo().list().has_incomplete()
-        && ctx.todo().paused().is_none()
-}
-
-pub(crate) fn reset_continuation(ctx: &mut RequestContext) {
-    ctx.reset_continuation_count();
 }
 
 pub(crate) fn spawn_turn_interrupt_bridge(abort_signal: &AbortSignal) -> TaskCancelGuard {

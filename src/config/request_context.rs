@@ -19,7 +19,7 @@ use super::skill_registry::{
     AgentToolGate, SkillBodyMode, SkillRegistry, grants_cover_tool, skill_instructions_block,
     strip_skill_blocks,
 };
-use super::todo_state::TodoState;
+use super::todo_state::{ContinuePolicy, TodoState};
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
@@ -2218,14 +2218,11 @@ impl RequestContext {
         self.edit_todos(TodoState::clear);
     }
 
-    pub fn increment_auto_continue_count(&mut self) {
-        self.edit_todos(TodoState::note_continue);
-    }
-
     pub fn pause_auto_continue(&mut self, reason: &str) {
         self.edit_todos(|t| t.pause(reason));
     }
 
+    #[cfg(test)]
     pub fn resume_auto_continue(&mut self) {
         self.edit_todos(TodoState::resume);
     }
@@ -2273,10 +2270,6 @@ impl RequestContext {
                 items: self.todo.list().todos.clone(),
             });
         }
-    }
-
-    pub fn reset_continuation_count(&mut self) {
-        self.edit_todos(TodoState::end_turn);
     }
 
     pub fn state(&self) -> StateFlags {
@@ -3834,6 +3827,17 @@ impl RequestContext {
             max_continues: max,
             inject_instructions: inject,
             continuation_prompt: prompt,
+        }
+    }
+
+    pub fn continue_policy(&self) -> ContinuePolicy {
+        let config = self.auto_continue_config();
+        ContinuePolicy {
+            enabled: self.app.config.function_calling_support && config.enabled,
+            max: config.max_continues,
+            prompt: config
+                .continuation_prompt
+                .unwrap_or_else(|| prompts::DEFAULT_CONTINUATION_PROMPT.to_string()),
         }
     }
 
@@ -21733,6 +21737,41 @@ mod tests {
             msg.contains("Auto-continuation is disabled"),
             "expected error to mention auto-continuation, got: {msg}"
         );
+    }
+
+    #[test]
+    fn continue_policy_needs_function_calling_and_auto_continue() {
+        let cases = [
+            ("function calling off", false, true, false),
+            ("auto_continue off", true, false, false),
+            ("both on", true, true, true),
+        ];
+        for (name, function_calling, auto_continue, enabled) in cases {
+            let mut ctx = create_test_ctx();
+            ctx.update_app_config(|app| {
+                app.function_calling_support = function_calling;
+                app.auto_continue = auto_continue;
+                app.max_auto_continues = 7;
+            });
+
+            let policy = ctx.continue_policy();
+
+            assert_eq!(policy.enabled, enabled, "{name}");
+            assert_eq!(policy.max, 7, "{name}");
+        }
+    }
+
+    #[test]
+    fn continue_policy_prompt_falls_back_to_the_default() {
+        let mut ctx = create_test_ctx();
+        assert_eq!(
+            ctx.continue_policy().prompt,
+            prompts::DEFAULT_CONTINUATION_PROMPT
+        );
+
+        ctx.update_app_config(|app| app.continuation_prompt = Some("Keep going".to_string()));
+
+        assert_eq!(ctx.continue_policy().prompt, "Keep going");
     }
 
     #[test]
