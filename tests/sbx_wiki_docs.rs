@@ -1403,7 +1403,6 @@ fn usage_probe_built_in_kit_bullets_describe_the_kits_they_name() {
         ("perplexity", "perplexity"),
         ("tavily", "tavily"),
         ("twilio", "twilio"),
-        ("github mcp", "githubcopilot"),
         ("atlassian mcp", "atlassian"),
         ("ddg-search mcp", "duckduckgo"),
         ("npm registry", "npmjs"),

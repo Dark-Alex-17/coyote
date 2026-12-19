@@ -37102,51 +37102,129 @@ mod tests {
         }
     }
 
-    /// The dead personal GitHub MCP server is gone from the librarian:
-    /// the graph binds `github` (server list, the OSS node's `tools:`
-    /// entry, and the discovery tool names in its prose) and neither the
-    /// graph nor the README mention the old name. The README's routing
-    /// prose and mermaid describe the fail-closed paths.
+    /// The librarian's OSS branch finds repos with web search and reads
+    /// them with its own structured git tools from `tools.sh`, never the
+    /// free-form `git_command`, because `auto_confirm` defaults on and the
+    /// tool arguments come from untrusted web content. Only ddg-search is
+    /// bound as an MCP server, `search_oss` names the clone and `git -C`
+    /// steps the tools run, and `tools.sh` pins git to https without eval
+    /// and rejects any repo that is not a plain `owner/name` before git runs.
+    /// No GitHub MCP name survives in the graph or the README, whose
+    /// routing prose and mermaid describe the fail-closed paths.
     #[test]
-    fn usage_probe_librarian_assets_bind_the_github_mcp_server_and_document_fail_closed_routing() {
+    fn usage_probe_librarian_search_oss_uses_structured_git_tools_and_fail_closed_routing() {
         use crate::graph::NodeType;
 
         const GRAPH_YAML: &str = include_str!("../../assets/agents/librarian/graph.yaml");
         const README: &str = include_str!("../../assets/agents/librarian/README.md");
+        const TOOLS_SH: &str = include_str!("../../assets/agents/librarian/tools.sh");
 
         let graph = load_bundled_graph("librarian");
-        assert_eq!(graph.mcp_servers, ["ddg-search", "github"]);
+        assert_eq!(graph.mcp_servers, ["ddg-search"]);
+        assert!(
+            !graph.global_tools.iter().any(|t| t == "git_command.sh"),
+            "{:?}",
+            graph.global_tools
+        );
         let NodeType::Llm(search_oss) = &graph.nodes["search_oss"].node_type else {
             panic!("search_oss must be an llm node");
         };
         // Assembled at run time so this file itself never carries the old
-        // server name: the acceptance check is a repo-wide grep for it.
-        let old_name = format!("personal-{}", "github");
+        // server names: the acceptance check is a repo-wide grep for them.
+        let server = "github";
+        let old_name = format!("personal-{server}");
         let tools = search_oss.tools.clone().unwrap_or_default();
-        assert!(tools.iter().any(|t| t == "mcp:github"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.contains(&old_name)), "{tools:?}");
-        let instructions = search_oss.instructions.as_deref().unwrap_or_default();
         for tool in [
-            "mcp_search_github",
-            "mcp_describe_github",
-            "mcp_invoke_github",
+            "web_search_coyote",
+            "oss_repo_exists",
+            "oss_clone",
+            "oss_grep",
+            "oss_log",
+        ] {
+            assert!(tools.iter().any(|t| t == tool), "{tools:?}");
+        }
+        assert!(!tools.iter().any(|t| t == "git_command"), "{tools:?}");
+        assert!(!tools.iter().any(|t| t.contains(server)), "{tools:?}");
+        let instructions = search_oss.instructions.as_deref().unwrap_or_default();
+        for step in [
+            "git clone",
+            "git -C",
+            "git ls-remote https://github.com/<owner>/<name> HEAD",
+            "site:github.com",
+            "git clone --depth 1 --single-branch",
+            "/tmp/coyote-librarian/<owner>-<name>",
+            "log -n 5 --format=%H",
+            "grep -n -I -e <pattern>",
+            "stars: unknown",
+            "NO_OSS_EXAMPLES_FOUND",
         ] {
             assert!(
-                instructions.contains(tool),
-                "search_oss instructions must name the {tool} discovery tool"
+                instructions.contains(step),
+                "search_oss instructions must name the {step:?} step"
+            );
+        }
+        let auto_confirm = graph
+            .variables
+            .iter()
+            .find(|v| v.name == "auto_confirm")
+            .expect("librarian must declare auto_confirm");
+        assert_eq!(auto_confirm.default.as_deref(), Some("1"));
+        for function in [
+            "oss_repo_exists()",
+            "oss_clone()",
+            "oss_grep()",
+            "oss_log()",
+        ] {
+            assert!(
+                TOOLS_SH.contains(function),
+                "tools.sh must define {function}"
+            );
+        }
+        assert!(TOOLS_SH.contains("GIT_ALLOW_PROTOCOL=https"));
+        assert!(!TOOLS_SH.contains("eval"), "tools.sh must not eval");
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        for repo in [
+            "--upload-pack=touch /tmp/x",
+            "ext::sh -c id",
+            "a/b;id",
+            "a/b/c",
+            "../etc",
+            "-x/y",
+            "a/.git",
+        ] {
+            let out = Command::new(&bash)
+                .arg("-c")
+                .arg("source \"$0\"; oss_repo_exists")
+                .arg(&tools_path)
+                .env("argc_repo", repo)
+                .output()
+                .expect("bash runs tools.sh");
+            assert!(!out.status.success(), "oss_repo_exists accepted {repo:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("error: repo"),
+                "oss_repo_exists must reject {repo:?} before git runs: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
 
+        let mcp_needles = ["search", "describe", "invoke"]
+            .map(|verb| format!("mcp_{verb}_{server}"))
+            .into_iter()
+            .chain([format!("mcp:{server}"), format!("{server} MCP"), old_name]);
         for (label, text) in [("graph.yaml", GRAPH_YAML), ("README.md", README)] {
-            assert!(
-                !text.contains(&old_name),
-                "librarian {label} still mentions {old_name}"
-            );
+            for needle in mcp_needles.clone() {
+                assert!(
+                    !text.contains(&needle),
+                    "librarian {label} still mentions {needle}"
+                );
+            }
         }
         for needle in [
             "synthesize -.->|\"fallback\"| end_failure",
             "final_format -->|\"empty\"| end_failure",
-            "github MCP",
+            "oss_clone",
         ] {
             assert!(
                 README.contains(needle),
@@ -37159,6 +37237,107 @@ mod tests {
                 "README prose must describe the {needle} route"
             );
         }
+    }
+
+    /// Drives `oss_clone`, `oss_grep` and `oss_log` from the librarian's
+    /// `tools.sh` against a repo seeded at the real clone root, so no network
+    /// is needed: a clone whose origin matches is reused, grep output keeps
+    /// git's `path:line:` form and stops at 200 lines, a pattern with no hit
+    /// still succeeds, the log lists the seeded commit, and a directory whose
+    /// origin names another repo is refused.
+    #[test]
+    fn librarian_tools_sh_reuses_a_seeded_clone_and_greps_and_logs_it() {
+        const SCRIPT: &str = r#"
+source "$0"
+fixture="$CLONE_ROOT/$OWNER-fixture"
+other="$CLONE_ROOT/$OWNER-other"
+trap 'rm -rf "$fixture" "$other"' EXIT
+_prepare_clone_root
+git init -q "$fixture"
+mkdir "$fixture/src"
+printf 'fn needle() {}\n' > "$fixture/src/lib.rs"
+for i in $(seq 1 1000); do printf 'hit %s\n' "$i"; done > "$fixture/src/many.txt"
+git -C "$fixture" add src
+git -C "$fixture" -c user.name=t -c user.email=t@t commit -q -m seed
+git -C "$fixture" remote add origin "https://github.com/$OWNER/fixture"
+git init -q "$other"
+git -C "$other" remote add origin "https://github.com/$OWNER/elsewhere"
+printf 'seeded %s\n' "$(git -C "$fixture" rev-parse HEAD)"
+echo '== clone'
+argc_repo="$OWNER/fixture" oss_clone
+echo '== grep'
+argc_repo="$OWNER/fixture" argc_pattern=needle oss_grep
+echo '== miss'
+argc_repo="$OWNER/fixture" argc_pattern=absent_pattern oss_grep
+echo '== cap'
+argc_repo="$OWNER/fixture" argc_pattern='^hit' oss_grep
+echo '== log'
+argc_repo="$OWNER/fixture" oss_log
+echo '== other'
+if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refused; fi
+"#;
+        let owner = format!(
+            "coyote-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        let out = Command::new(&bash)
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(&tools_path)
+            .env("OWNER", &owner)
+            .env("LLM_OUTPUT", "/dev/stdout")
+            .output()
+            .expect("bash runs tools.sh");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "tools.sh script failed\nstdout:\n{stdout}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let section = |name: &str| -> Vec<&str> {
+            stdout
+                .lines()
+                .skip_while(|l| *l != format!("== {name}"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("== "))
+                .collect()
+        };
+        let seeded = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("seeded "))
+            .expect("script prints the seeded HEAD");
+        assert!(
+            seeded.len() == 40 && seeded.chars().all(|c| c.is_ascii_hexdigit()),
+            "{seeded:?}"
+        );
+        assert_eq!(
+            section("clone"),
+            [format!(
+                "Reusing clone of {owner}/fixture at /tmp/coyote-librarian/{owner}-fixture"
+            )]
+        );
+        assert_eq!(section("grep"), ["src/lib.rs:1:fn needle() {}"]);
+        assert_eq!(
+            section("miss"),
+            [format!("No matches for absent_pattern in {owner}/fixture")]
+        );
+        let cap = section("cap");
+        assert_eq!(cap.len(), 200, "{cap:?}");
+        assert_eq!(cap[0], "src/many.txt:1:hit 1");
+        assert_eq!(section("log"), [seeded]);
+        let other = section("other");
+        assert_eq!(other.last(), Some(&"refused"), "{other:?}");
+        assert!(
+            other.iter().any(|l| l.contains("refusing to use it")),
+            "{other:?}"
+        );
     }
 
     // ---- review-gauntlet suite-script regression tests ----
@@ -43339,7 +43518,7 @@ mod tests {
             "install_mcp_config must preserve user-added MCP servers"
         );
         assert!(
-            result.contains("github"),
+            result.contains("ddg-search"),
             "install_mcp_config must add new bundled servers"
         );
     }
