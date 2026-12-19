@@ -2,8 +2,6 @@
 //! config-relative path. Each answer carries the hash of the file as the
 //! answer left it, so a later edit invalidates the remembered choice.
 
-#![cfg_attr(not(test), expect(dead_code))] // TASK-1233: consumed by the conflict run
-
 use super::bundles::{load_versioned_yaml, save_versioned_yaml};
 use super::conflict::ConflictAction;
 use super::paths;
@@ -88,10 +86,12 @@ impl ConflictChoiceStore {
         self.conflicts.insert(key.to_string(), remembered);
     }
 
+    #[cfg_attr(not(test), expect(dead_code))] // TASK-1234: obsolete-file memory
     pub(crate) fn obsolete(&self, key: &str) -> Option<&Remembered<ObsoleteChoice>> {
         self.obsolete.get(key)
     }
 
+    #[cfg_attr(not(test), expect(dead_code))] // TASK-1234: obsolete-file memory
     pub(crate) fn set_obsolete(&mut self, key: &str, remembered: Remembered<ObsoleteChoice>) {
         self.obsolete.insert(key.to_string(), remembered);
     }

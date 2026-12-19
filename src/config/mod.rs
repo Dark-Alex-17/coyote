@@ -67,7 +67,8 @@ pub use self::bundles::list_installed_bundles;
 #[cfg(test)]
 pub(crate) use self::command_prefix::live_prefix_override;
 pub use self::command_prefix::{CommandPrefix, LivePrefix, install_live_prefix, live_prefix};
-use self::conflict::{InstallMode, StickyMode};
+use self::conflict::{ConflictAction, ConflictRun, InstallMode, NonInteractive, RunKind};
+use self::conflict_choices::ConflictChoiceStore;
 pub use self::envoy::{cleanup_envoy_dir, register_envoy_source};
 pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
@@ -582,15 +583,18 @@ pub fn default_messages_file() -> PathBuf {
 }
 
 /// Skip mode never reaches the prompter; it is threaded through because
-/// the installers share their conflict path with the prompting modes.
+/// the installers share their conflict path with the prompting modes. The
+/// run reads no remembered choices, so a corrupt choices file cannot stop
+/// startup.
 pub fn install_builtins(prompter: &dyn Prompter) -> Result<()> {
     hooks::sweep_stale_payload_files();
     Functions::install_builtin_global_tools(false)?;
     Agent::install_builtin_agents(InstallMode::Skip, prompter)?;
     Macro::install_macros(false)?;
     Skill::install_builtin_skills(false)?;
-    hooks::install_builtin_hooks(InstallMode::Skip, &mut StickyMode::None, prompter)?;
-    Role::install_builtin_role_hooks(InstallMode::Skip, &mut StickyMode::None, prompter)?;
+    let mut run = ConflictRun::without_memory(NonInteractive::Keep, prompter);
+    hooks::install_builtin_hooks(InstallMode::Skip, &mut run)?;
+    Role::install_builtin_role_hooks(InstallMode::Skip, &mut run)?;
     Ok(())
 }
 
@@ -708,14 +712,20 @@ pub fn install_assets(
         AssetCategory::Functions => Functions::install_builtin_global_tools(true)?,
         AssetCategory::Skills => Skill::install_builtin_skills(true)?,
         AssetCategory::Hooks => {
-            let mut sticky = if assume_yes {
-                StickyMode::KeepAll
+            let mut run = if assume_yes {
+                ConflictRun::forced(ConflictAction::Keep, prompter)
             } else {
-                StickyMode::None
+                ConflictRun::remembering(
+                    ConflictChoiceStore::load()?,
+                    RunKind::Install,
+                    NonInteractive::Keep,
+                    prompter,
+                )
             };
-            hooks::install_builtin_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
-            Role::install_builtin_role_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
-            Agent::install_builtin_agent_hooks(InstallMode::Prompt, &mut sticky, prompter)?;
+            hooks::install_builtin_hooks(InstallMode::Prompt, &mut run)?;
+            Role::install_builtin_role_hooks(InstallMode::Prompt, &mut run)?;
+            Agent::install_builtin_agent_hooks(InstallMode::Prompt, &mut run)?;
+            run.finish()?;
         }
         AssetCategory::McpConfig => Functions::install_mcp_config()?,
     }
@@ -2942,7 +2952,7 @@ hooks:
 
     #[test]
     #[serial_test::serial]
-    fn install_assets_hooks_shares_one_sticky_scope_across_all_three_locations() {
+    fn install_assets_hooks_shares_one_run_across_all_three_locations() {
         use crate::config::conflict::prompt_script;
 
         let _guard = TestConfigDirGuard::new("hooks-three-locations");
@@ -2952,27 +2962,16 @@ hooks:
         let shipped = vec![("hook.sh".to_string(), "shipped\n".to_string())];
 
         // Drives the exact three installers `install_assets(Hooks)` runs,
-        // threading one sticky scope through all of them.
-        let refresh = |sticky: &mut StickyMode| {
-            hooks::install_builtin_hooks(InstallMode::Prompt, sticky, &prompt_script::Scripted)
+        // threading one run through all of them.
+        let refresh = |run: &mut ConflictRun<'static>| {
+            hooks::install_builtin_hooks(InstallMode::Prompt, run).unwrap();
+            role::install_and_reconcile_role_hooks(&role_dir, &shipped, InstallMode::Prompt, run)
                 .unwrap();
-            role::install_and_reconcile_role_hooks(
-                &role_dir,
-                &shipped,
-                InstallMode::Prompt,
-                sticky,
-                &prompt_script::Scripted,
-            )
-            .unwrap();
-            agent::install_and_reconcile_agent_hooks(
-                "probe",
-                &shipped,
-                InstallMode::Prompt,
-                sticky,
-                &prompt_script::Scripted,
-            )
-            .unwrap();
+            agent::install_and_reconcile_agent_hooks("probe", &shipped, InstallMode::Prompt, run)
+                .unwrap();
         };
+        let new_run =
+            || ConflictRun::without_memory(NonInteractive::Keep, &prompt_script::Scripted);
         let modify_all = || {
             fs::write(&notify, "local global").unwrap();
             fs::write(role_dir.join("hook.sh"), "local role").unwrap();
@@ -2980,7 +2979,7 @@ hooks:
         };
 
         let script = prompt_script::install(&[]);
-        refresh(&mut StickyMode::None);
+        refresh(&mut new_run());
         assert_eq!(
             prompt_script::prompts_asked(),
             0,
@@ -2992,10 +2991,8 @@ hooks:
         // replace the role and agent conflicts too.
         modify_all();
         let script = prompt_script::install(&["replace-all"]);
-        let mut sticky = StickyMode::None;
-        refresh(&mut sticky);
+        refresh(&mut new_run());
         assert_eq!(prompt_script::prompts_asked(), 1);
-        assert_eq!(sticky, StickyMode::ReplaceAll);
         assert!(
             read_to_string(&notify)
                 .unwrap()
@@ -3014,10 +3011,8 @@ hooks:
         // And one keep-all must keep every location's local edit.
         modify_all();
         let script = prompt_script::install(&["keep-all"]);
-        let mut sticky = StickyMode::None;
-        refresh(&mut sticky);
+        refresh(&mut new_run());
         assert_eq!(prompt_script::prompts_asked(), 1);
-        assert_eq!(sticky, StickyMode::KeepAll);
         assert_eq!(read_to_string(&notify).unwrap(), "local global");
         assert_eq!(
             read_to_string(role_dir.join("hook.sh")).unwrap(),
@@ -3054,6 +3049,66 @@ hooks:
         assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
     }
 
+    #[test]
+    #[serial_test::serial]
+    fn install_builtins_never_reads_the_choices_file() {
+        use crate::config::conflict::prompt_script;
+
+        let _guard = TestConfigDirGuard::new("install-builtins-corrupt-choices");
+        let _script = prompt_script::install(&[]);
+        fs::write(
+            paths::conflict_choices_file(),
+            "conflicts:\n  - not a map\n",
+        )
+        .unwrap();
+
+        install_builtins(&prompt_script::Scripted).unwrap();
+
+        assert!(paths::hooks_dir().join("notify.sh").is_file());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_hooks_reinstall_remembers_its_answer_for_the_next_one() {
+        use crate::config::bundles::hash_bytes;
+        use crate::config::conflict::prompt_script;
+        use crate::prompt::{PromptAnswer, ScriptedPrompter};
+
+        let _guard = TestConfigDirGuard::new("install-builtins-hooks-memory");
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        install_builtins(&prompt_script::Scripted).unwrap();
+        let notify = paths::hooks_dir().join("notify.sh");
+        fs::write(&notify, "# local edit").unwrap();
+
+        let first = ScriptedPrompter::new(vec![
+            PromptAnswer::Confirmed(true),
+            PromptAnswer::Selected("keep".into()),
+        ]);
+        install_assets(AssetCategory::Hooks, &first, false, ".").unwrap();
+        let remembered = ConflictChoiceStore::load()
+            .unwrap()
+            .conflict("hooks/notify.sh")
+            .cloned()
+            .unwrap();
+        assert_eq!(remembered.choice, ConflictAction::Keep);
+        assert_eq!(remembered.sha256, hash_bytes(b"# local edit"));
+
+        let second = ScriptedPrompter::new(vec![
+            PromptAnswer::Confirmed(true),
+            PromptAnswer::Selected("use previous choices".into()),
+        ]);
+        install_assets(AssetCategory::Hooks, &second, false, ".").unwrap();
+
+        let requests = second.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].question,
+            "You chose before for some of the files in this install \
+             (first: hooks/notify.sh). Use your previous choices?"
+        );
+        assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
+    }
+
     /// `--install-builtins hooks --yes` on a terminal starts the hook
     /// installers in keep-all mode: no conflict menu, local edits kept.
     #[test]
@@ -3075,6 +3130,7 @@ hooks:
 
         assert!(prompter.requests().is_empty());
         assert_eq!(read_to_string(&notify).unwrap(), "# local edit");
+        assert!(!paths::conflict_choices_file().exists());
     }
 
     /// Under the full-screen UI the overwrite warning is followed by a

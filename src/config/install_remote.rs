@@ -3,7 +3,8 @@ use super::bundles::{
     hash_file,
 };
 use crate::config::builtin_manifest::is_builtin_manifest_name;
-use crate::config::conflict::{ConflictAction, NonInteractive, StickyMode, resolve_conflict};
+use crate::config::conflict::{ConflictAction, ConflictRun, NonInteractive, RunKind};
+use crate::config::conflict_choices::ConflictChoiceStore;
 use crate::config::{
     AssetCategory, BUNDLE_MANIFEST_FILE, CommandPrefix, InstallFilter, paths, reserved_agent,
     set_executable_bit_if_script,
@@ -89,6 +90,16 @@ fn install_remote_with_io(
     }
 
     let mut store = BundleStore::load()?;
+    let mut run = if force {
+        ConflictRun::forced(ConflictAction::Replace, io.prompter)
+    } else {
+        ConflictRun::remembering(
+            ConflictChoiceStore::load()?,
+            RunKind::Install,
+            NonInteractive::Bail { remedy: io.remedy },
+            io.prompter,
+        )
+    };
     let bundle = register_bundle(
         &mut store,
         &url,
@@ -104,13 +115,9 @@ fn install_remote_with_io(
 
     if !plan.files.is_empty() {
         print_plan_summary(&plan);
-        let sticky = if force {
-            StickyMode::ReplaceAll
-        } else {
-            StickyMode::None
-        };
-        apply_plan(&plan, sticky, &mut store, &bundle, io)?;
+        apply_plan(&plan, &mut run, &mut store, &bundle)?;
     }
+    run.finish()?;
 
     if let Some((remote_mcp, local_mcp)) = &plan.mcp_json {
         let local = local_mcp.exists().then_some(local_mcp.as_path());
@@ -403,6 +410,16 @@ fn update_bundle_with_io(spec: &str, assume_yes: bool, io: InstallIo<'_>) -> Res
     };
     let source = record.source.clone();
     let recorded_ref = record.git_ref.clone();
+    let mut run = if assume_yes {
+        ConflictRun::forced(ConflictAction::Keep, io.prompter)
+    } else {
+        ConflictRun::remembering(
+            ConflictChoiceStore::load()?,
+            RunKind::Update,
+            NonInteractive::Bail { remedy: io.remedy },
+            io.prompter,
+        )
+    };
 
     let has_override = ref_override.is_some();
     let effective_ref = ref_override.or(recorded_ref);
@@ -441,15 +458,11 @@ fn update_bundle_with_io(spec: &str, assume_yes: bool, io: InstallIo<'_>) -> Res
 
     if !plan.files.is_empty() {
         print_plan_summary(&plan);
-        let sticky = if assume_yes {
-            StickyMode::KeepAll
-        } else {
-            StickyMode::None
-        };
-        apply_plan(&plan, sticky, &mut store, &bundle, io)?;
+        apply_plan(&plan, &mut run, &mut store, &bundle)?;
     }
 
     handle_obsolete_files(&mut store, &bundle, &plan, assume_yes, io.prompter)?;
+    run.finish()?;
 
     if let Some((remote_mcp, local_mcp)) = &plan.mcp_json {
         let local = local_mcp.exists().then_some(local_mcp.as_path());
@@ -2094,10 +2107,9 @@ struct ApplyReport {
 
 fn apply_plan(
     plan: &InstallPlan,
-    initial_mode: StickyMode,
+    run: &mut ConflictRun<'_>,
     store: &mut BundleStore,
     bundle: &str,
-    io: InstallIo<'_>,
 ) -> Result<ApplyReport> {
     let mut report = ApplyReport {
         new_count: 0,
@@ -2106,7 +2118,6 @@ fn apply_plan(
         refreshed_count: 0,
         kept_count: 0,
     };
-    let mut sticky = initial_mode;
 
     for planned in &plan.files {
         match planned.kind {
@@ -2123,12 +2134,10 @@ fn apply_plan(
                 record_written_file(store, bundle, planned, FileAction::Replaced)?;
                 report.refreshed_count += 1;
             }
-            PlannedKind::Conflict => match resolve_conflict(
+            PlannedKind::Conflict => match run.resolve(
                 &planned.dst,
                 planned.top_category.label(),
-                &mut sticky,
-                NonInteractive::Bail { remedy: io.remedy },
-                io.prompter,
+                &hash_file(&planned.src)?,
             )? {
                 ConflictAction::Keep => report.kept_count += 1,
                 ConflictAction::Replace => {
@@ -2662,6 +2671,7 @@ mod tests {
     use crate::config;
     use crate::config::builtin_manifest::BUILTIN_MANIFEST_FILE;
     use crate::config::conflict;
+    use crate::config::conflict_choices::Remembered;
     use crate::prompt::{
         HeadlessPrompter, NeedsHuman, PromptAction, PromptAnswer, ScriptedPrompter,
     };
@@ -4835,14 +4845,14 @@ mod tests {
             mcp_json: None,
         };
 
-        let err = apply_plan(
-            &plan,
-            StickyMode::None,
-            &mut store,
-            "aborty",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap_err();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::without_memory(
+            NonInteractive::Bail {
+                remedy: CLI_CONFLICT_REMEDY,
+            },
+            &prompter,
+        );
+        let err = apply_plan(&plan, &mut run, &mut store, "aborty").unwrap_err();
 
         assert!(
             err.to_string().contains("Refusing to overwrite"),
@@ -4894,14 +4904,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::KeepAll,
-            &mut store,
-            "beta",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "beta").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "alpha content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5244,14 +5249,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::KeepAll,
-            &mut store,
-            "omc",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "omc").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "local edit");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5298,14 +5298,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::ReplaceAll,
-            &mut store,
-            "omc",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Replace, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "omc").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "upstream content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5352,6 +5347,265 @@ mod tests {
         let _ = fs::remove_dir_all(&src_root);
     }
 
+    /// A bundle shipping `macros/user.yaml` over a local copy the user
+    /// wrote, so installing it meets one conflict.
+    fn local_conflict_bundle(label: &str, name: &str) -> (PathBuf, PathBuf) {
+        let src_root = fresh_temp_dir(label);
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, &format!("name: {name}\n"));
+        write_src(&repo, "macros/user.yaml", "upstream v1\n");
+        init_bundle_repo(&repo);
+        fs::create_dir_all(paths::macros_dir()).unwrap();
+        fs::write(paths::macros_dir().join("user.yaml"), "local\n").unwrap();
+        (src_root, repo)
+    }
+
+    fn remembered_conflict(key: &str) -> Option<Remembered<ConflictAction>> {
+        ConflictChoiceStore::load().unwrap().conflict(key).cloned()
+    }
+
+    #[test]
+    #[serial]
+    fn a_kept_conflict_is_remembered_and_applied_by_a_later_unattended_update() {
+        use crate::config::bundles::hash_bytes;
+
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-keep");
+        let (src_root, repo) = local_conflict_bundle("mem-keep-src-", "mem-keep");
+        {
+            let _script = conflict::prompt_script::install(&["keep"]);
+            install_remote(
+                repo.to_str().unwrap(),
+                None,
+                false,
+                &conflict::prompt_script::Scripted,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Keep,
+                sha256: hash_bytes(b"local\n"),
+            })
+        );
+        commit_file(&repo, "macros/user.yaml", "upstream v2\n");
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        update_bundle("mem-keep", false, &ScriptedPrompter::refusing()).unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "local\n"
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_replaced_conflict_is_remembered_with_the_written_hash() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install(&["replace"]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-replace");
+        let (src_root, repo) = local_conflict_bundle("mem-replace-src-", "mem-replace");
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap();
+
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"upstream v1\n"),
+            })
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn flagged_runs_ignore_and_record_no_conflict_choices() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-flags");
+        let (src_root, repo) = local_conflict_bundle("mem-flags-src-", "mem-flags");
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            true,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        assert!(!paths::conflict_choices_file().exists());
+
+        fs::write(paths::macros_dir().join("user.yaml"), "local again\n").unwrap();
+        let mut store = ConflictChoiceStore::load().unwrap();
+        store.set_conflict(
+            "macros/user.yaml",
+            Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"local again\n"),
+            },
+        );
+        store.save().unwrap();
+        commit_file(&repo, "macros/user.yaml", "upstream v2\n");
+        update_bundle("mem-flags", true, &ScriptedPrompter::refusing()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "local again\n"
+        );
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"local again\n"),
+            })
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_forced_install_replaces_over_a_remembered_keep_and_leaves_it_stored() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-force-keep");
+        let (src_root, repo) = local_conflict_bundle("mem-force-keep-src-", "mem-force-keep");
+        let kept = Remembered {
+            choice: ConflictAction::Keep,
+            sha256: hash_bytes(b"local\n"),
+        };
+        let mut store = ConflictChoiceStore::load().unwrap();
+        store.set_conflict("macros/user.yaml", kept.clone());
+        store.save().unwrap();
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            true,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "upstream v1\n"
+        );
+        assert_eq!(remembered_conflict("macros/user.yaml"), Some(kept));
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn an_aborted_install_saves_none_of_its_answers() {
+        let _script = conflict::prompt_script::install(&["keep", "abort"]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-abort");
+        let (src_root, repo) = local_conflict_bundle("mem-abort-src-", "mem-abort");
+        commit_file(&repo, "macros/other.yaml", "upstream other\n");
+        fs::write(paths::macros_dir().join("other.yaml"), "local other\n").unwrap();
+
+        let err = install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("aborted by user"), "got: {err}");
+        assert_eq!(conflict::prompt_script::prompts_asked(), 2);
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_corrupt_choices_file_fails_an_install_before_any_file_is_written() {
+        let _script = conflict::prompt_script::install(&[]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-corrupt");
+        let src_root = fresh_temp_dir("mem-corrupt-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, "macros/new.yaml", "new\n");
+        init_bundle_repo(&repo);
+        fs::write(
+            paths::conflict_choices_file(),
+            "conflicts:\n  - not a map\n",
+        )
+        .unwrap();
+
+        let err = install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("removing it forgets your remembered conflict choices"),
+            "got: {err:#}"
+        );
+        assert!(!paths::macros_dir().join("new.yaml").exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_corrupt_choices_file_fails_an_update_before_any_file_is_written() {
+        let _script = conflict::prompt_script::install(&[]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-corrupt-upd");
+        let src_root = fresh_temp_dir("mem-corrupt-upd-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: corrupt-upd\n");
+        write_src(&repo, "macros/old.yaml", "old v1\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        commit_file(&repo, "macros/old.yaml", "old v2\n");
+        commit_file(&repo, "macros/new.yaml", "new\n");
+        fs::write(
+            paths::conflict_choices_file(),
+            "conflicts:\n  - not a map\n",
+        )
+        .unwrap();
+
+        let err = update_bundle("corrupt-upd", false, &ScriptedPrompter::refusing()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("removing it forgets your remembered conflict choices"),
+            "got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("old.yaml")).unwrap(),
+            "old v1\n"
+        );
+        assert!(!paths::macros_dir().join("new.yaml").exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
     #[test]
     fn apply_plan_replace_all_transfers_ownership_between_bundles() {
         let dir = fresh_temp_dir("upd-transfer-");
@@ -5388,14 +5642,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::ReplaceAll,
-            &mut store,
-            "beta",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Replace, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "beta").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "beta content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();

@@ -1,15 +1,19 @@
 //! Shared keep/replace conflict resolution for installers that must not
 //! silently clobber locally modified files. The bundle installer and the
 //! builtin hook installers all funnel per-file conflicts through
-//! [`resolve_conflict`], so the prompt wording and the sticky
+//! [`ConflictRun::resolve`], so the prompt wording and the
 //! keep-all/replace-all semantics are identical everywhere, including when
-//! one sticky scope spans several install locations in a single run.
+//! one run spans several install locations.
 
+use super::bundles::{hash_bytes, hash_file};
+use super::conflict_choices::{ConflictChoiceStore, ObsoleteChoice, Remembered};
+use super::install_remote::config_relative_key;
 use crate::prompt::{Prompter, can_ask, require_human, select_closed};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,21 +23,20 @@ pub(crate) enum InstallMode {
     Prompt,
 }
 
-/// A `keep-all`/`replace-all` answer outlives the file it was given for:
-/// the caller threads one value through every subsequent conflict in the
-/// same run.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) enum StickyMode {
-    None,
-    KeepAll,
-    ReplaceAll,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum ConflictAction {
     Keep,
     Replace,
+}
+
+impl ConflictAction {
+    fn past_tense(self) -> &'static str {
+        match self {
+            Self::Keep => "kept",
+            Self::Replace => "replaced",
+        }
+    }
 }
 
 /// What a conflict comes to when no question can be shown.
@@ -48,13 +51,257 @@ pub(crate) enum NonInteractive {
     Keep,
 }
 
+/// What the user started, named in the question that offers remembered
+/// answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunKind {
+    Install,
+    Update,
+}
+
+impl RunKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Install => "install",
+            Self::Update => "update",
+        }
+    }
+}
+
+/// An answer that outlives the file it was given for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Blanket<A> {
+    Unset,
+    /// A human's `*-all` answer: recorded for every file it covers.
+    Chosen(A),
+    /// A flag's answer: never recorded, and it beats remembered answers.
+    Imposed(A),
+}
+
+/// The once-per-run decision about remembered answers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reuse {
+    Unasked,
+    UsePrevious,
+    ChooseAgain,
+}
+
+/// The conflict state of one install or update. Human answers are
+/// remembered per file with the hash of the file as the answer left it,
+/// and saved by [`ConflictRun::finish`]; a run that errors first saves
+/// nothing.
+pub(crate) struct ConflictRun<'p> {
+    prompter: &'p dyn Prompter,
+    kind: RunKind,
+    unattended: NonInteractive,
+    conflict_all: Blanket<ConflictAction>,
+    #[expect(dead_code)] // TASK-1234: obsolete-file memory
+    obsolete_all: Blanket<ObsoleteChoice>,
+    /// `None` never offers remembered answers and records nothing.
+    memory: Option<ConflictChoiceStore>,
+    reuse: Reuse,
+    dirty: bool,
+}
+
+impl<'p> ConflictRun<'p> {
+    pub(super) fn remembering(
+        store: ConflictChoiceStore,
+        kind: RunKind,
+        unattended: NonInteractive,
+        prompter: &'p dyn Prompter,
+    ) -> Self {
+        Self {
+            memory: Some(store),
+            kind,
+            ..Self::without_memory(unattended, prompter)
+        }
+    }
+
+    /// Reads no choices file, so a corrupt one cannot block the run.
+    pub(crate) fn without_memory(unattended: NonInteractive, prompter: &'p dyn Prompter) -> Self {
+        Self {
+            prompter,
+            kind: RunKind::Install,
+            unattended,
+            conflict_all: Blanket::Unset,
+            obsolete_all: Blanket::Unset,
+            memory: None,
+            reuse: Reuse::Unasked,
+            dirty: false,
+        }
+    }
+
+    /// Every conflict resolves to `action` regardless of memory, and
+    /// nothing is recorded.
+    pub(crate) fn forced(action: ConflictAction, prompter: &'p dyn Prompter) -> Self {
+        let obsolete_all = match action {
+            ConflictAction::Keep => Blanket::Imposed(ObsoleteChoice::Keep),
+            ConflictAction::Replace => Blanket::Unset,
+        };
+        Self {
+            conflict_all: Blanket::Imposed(action),
+            obsolete_all,
+            ..Self::without_memory(NonInteractive::Keep, prompter)
+        }
+    }
+
+    /// `incoming_sha256` is the hash of what a `replace` would write.
+    pub(crate) fn resolve(
+        &mut self,
+        dst: &Path,
+        category: &str,
+        incoming_sha256: &str,
+    ) -> Result<ConflictAction> {
+        if let Blanket::Imposed(action) = self.conflict_all {
+            return Ok(action);
+        }
+
+        let key = config_relative_key(dst);
+        if let Some(action) = self.reusable_answer(&key, dst)? {
+            // The file a reused replace leaves behind is the incoming one,
+            // so the next run only recognises it by the new hash.
+            if action == ConflictAction::Replace {
+                self.record(&key, dst, action, incoming_sha256)?;
+            }
+            // Through `io::stdout()` rather than `println!`, which the test
+            // harness intercepts before it reaches fd 1, so tests can capture
+            // the line with `crate::testing::capture_stdout`.
+            writeln!(
+                io::stdout(),
+                "{} {key} (remembered choice)",
+                action.past_tense()
+            )?;
+            return Ok(action);
+        }
+
+        if let Blanket::Chosen(action) = self.conflict_all {
+            self.record(&key, dst, action, incoming_sha256)?;
+            return Ok(action);
+        }
+
+        match self.unattended {
+            NonInteractive::Keep if !can_ask(self.prompter) => return Ok(ConflictAction::Keep),
+            NonInteractive::Keep => {}
+            NonInteractive::Bail { remedy } => require_human(
+                self.prompter,
+                format_args!("overwrite local file {}", dst.display()),
+                remedy,
+            )?,
+        }
+
+        let prompt = format!("Conflict at {} (category: {category})", dst.display());
+        let choice = select_choice(&prompt, self.prompter)?;
+
+        let action = match choice.as_str() {
+            "keep" => ConflictAction::Keep,
+            "replace" => ConflictAction::Replace,
+            "keep-all" => {
+                self.conflict_all = Blanket::Chosen(ConflictAction::Keep);
+                ConflictAction::Keep
+            }
+            "replace-all" => {
+                self.conflict_all = Blanket::Chosen(ConflictAction::Replace);
+                ConflictAction::Replace
+            }
+            "abort" => bail!("Install aborted by user at conflict resolution."),
+            _ => unreachable!("select_closed only hands back an offered option"),
+        };
+        self.record(&key, dst, action, incoming_sha256)?;
+        Ok(action)
+    }
+
+    /// Saves the choices file when this run recorded an answer.
+    pub(crate) fn finish(self) -> Result<()> {
+        match self.memory {
+            Some(memory) if self.dirty => memory.save(),
+            _ => Ok(()),
+        }
+    }
+
+    /// The remembered answer for `key`, unless the file changed since it
+    /// was given or the user chose to answer again.
+    fn reusable_answer(&mut self, key: &str, dst: &Path) -> Result<Option<ConflictAction>> {
+        let Some(remembered) = self.memory.as_ref().and_then(|memory| memory.conflict(key)) else {
+            return Ok(None);
+        };
+        let action = remembered.choice;
+        if hash_file(dst)? != remembered.sha256 {
+            return Ok(None);
+        }
+        Ok(self.may_reuse(key)?.then_some(action))
+    }
+
+    /// Asks at most once per run, at the first file with a valid remembered
+    /// answer, because the write loops find conflicts one at a time and
+    /// cannot count them up front. With nobody to ask, remembered answers
+    /// apply.
+    fn may_reuse(&mut self, first_key: &str) -> Result<bool> {
+        if self.reuse == Reuse::Unasked {
+            self.reuse = if can_ask(self.prompter) {
+                self.ask_reuse(first_key)?
+            } else {
+                Reuse::UsePrevious
+            };
+        }
+        Ok(self.reuse == Reuse::UsePrevious)
+    }
+
+    fn ask_reuse(&self, first_key: &str) -> Result<Reuse> {
+        let question = format!(
+            "You chose before for some of the files in this {} (first: {first_key}). \
+             Use your previous choices?",
+            self.kind.label()
+        );
+        let answer = select_closed(
+            self.prompter,
+            &question,
+            vec![USE_PREVIOUS.to_string(), CHOOSE_AGAIN.to_string()],
+        )
+        .with_context(|| "failed to read the remembered-choices answer")?;
+        Ok(if answer == USE_PREVIOUS {
+            Reuse::UsePrevious
+        } else {
+            Reuse::ChooseAgain
+        })
+    }
+
+    /// A keep is remembered with the local file's hash, a replace with the
+    /// incoming content's hash: either way, the file as the answer left it.
+    fn record(
+        &mut self,
+        key: &str,
+        dst: &Path,
+        action: ConflictAction,
+        incoming_sha256: &str,
+    ) -> Result<()> {
+        let Some(memory) = self.memory.as_mut() else {
+            return Ok(());
+        };
+        let sha256 = match action {
+            ConflictAction::Keep => hash_file(dst)?,
+            ConflictAction::Replace => incoming_sha256.to_string(),
+        };
+        memory.set_conflict(
+            key,
+            Remembered {
+                choice: action,
+                sha256,
+            },
+        );
+        self.dirty = true;
+        Ok(())
+    }
+}
+
+const USE_PREVIOUS: &str = "use previous choices";
+const CHOOSE_AGAIN: &str = "choose again";
+
 pub(crate) fn should_replace_existing(
     dst: &Path,
     content: &str,
     category: &str,
     mode: InstallMode,
-    sticky: &mut StickyMode,
-    prompter: &dyn Prompter,
+    run: &mut ConflictRun<'_>,
 ) -> Result<bool> {
     match mode {
         InstallMode::Skip => Ok(false),
@@ -63,53 +310,11 @@ pub(crate) fn should_replace_existing(
             if fs::read(dst).is_ok_and(|local| local == content.as_bytes()) {
                 return Ok(false);
             }
-            match resolve_conflict(dst, category, sticky, NonInteractive::Keep, prompter)? {
+            match run.resolve(dst, category, &hash_bytes(content.as_bytes()))? {
                 ConflictAction::Keep => Ok(false),
                 ConflictAction::Replace => Ok(true),
             }
         }
-    }
-}
-
-pub(crate) fn resolve_conflict(
-    dst: &Path,
-    category: &str,
-    sticky: &mut StickyMode,
-    non_interactive: NonInteractive,
-    prompter: &dyn Prompter,
-) -> Result<ConflictAction> {
-    match *sticky {
-        StickyMode::KeepAll => return Ok(ConflictAction::Keep),
-        StickyMode::ReplaceAll => return Ok(ConflictAction::Replace),
-        StickyMode::None => {}
-    }
-
-    match non_interactive {
-        NonInteractive::Keep if !can_ask(prompter) => return Ok(ConflictAction::Keep),
-        NonInteractive::Keep => {}
-        NonInteractive::Bail { remedy } => require_human(
-            prompter,
-            format_args!("overwrite local file {}", dst.display()),
-            remedy,
-        )?,
-    }
-
-    let prompt = format!("Conflict at {} (category: {category})", dst.display());
-    let choice = select_choice(&prompt, prompter)?;
-
-    match choice.as_str() {
-        "keep" => Ok(ConflictAction::Keep),
-        "replace" => Ok(ConflictAction::Replace),
-        "keep-all" => {
-            *sticky = StickyMode::KeepAll;
-            Ok(ConflictAction::Keep)
-        }
-        "replace-all" => {
-            *sticky = StickyMode::ReplaceAll;
-            Ok(ConflictAction::Replace)
-        }
-        "abort" => bail!("Install aborted by user at conflict resolution."),
-        _ => unreachable!("select_closed only hands back an offered option"),
     }
 }
 
@@ -248,25 +453,21 @@ mod tests {
         remedy: " or pass --some-flag.",
     };
 
-    fn resolve(
-        category: &str,
-        sticky: &mut StickyMode,
-        non_interactive: NonInteractive,
-    ) -> Result<ConflictAction> {
-        resolve_conflict(&dst(), category, sticky, non_interactive, &Scripted)
+    fn resolve(category: &str, run: &mut ConflictRun<'_>) -> Result<ConflictAction> {
+        run.resolve(&dst(), category, "incoming")
     }
 
     #[test]
-    fn sticky_modes_short_circuit_without_prompting() {
-        let mut sticky = StickyMode::KeepAll;
+    fn forced_runs_short_circuit_without_prompting() {
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &Scripted);
         assert!(matches!(
-            resolve("macros", &mut sticky, BAIL).unwrap(),
+            resolve("macros", &mut run).unwrap(),
             ConflictAction::Keep
         ));
 
-        let mut sticky = StickyMode::ReplaceAll;
+        let mut run = ConflictRun::forced(ConflictAction::Replace, &Scripted);
         assert!(matches!(
-            resolve("macros", &mut sticky, BAIL).unwrap(),
+            resolve("macros", &mut run).unwrap(),
             ConflictAction::Replace
         ));
     }
@@ -321,31 +522,24 @@ mod tests {
     fn an_answer_outside_the_offered_options_is_an_error() {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Selected("maybe".into())]);
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &prompter);
 
-        let err = resolve_conflict(
-            &dst(),
-            "hooks",
-            &mut sticky,
-            NonInteractive::Keep,
-            &prompter,
-        )
-        .unwrap_err();
+        let err = resolve("hooks", &mut run).unwrap_err();
 
         assert!(
             format!("{err:#}").contains("'maybe' is not one of the offered options"),
             "got: {err:#}"
         );
-        assert_eq!(sticky, StickyMode::None);
+        assert_eq!(run.conflict_all, Blanket::Unset);
     }
 
     #[test]
     #[serial]
     fn non_interactive_bail_keeps_the_bundle_error_shape() {
         let _script = prompt_script::install_non_interactive();
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(BAIL, &Scripted);
 
-        let err = resolve("macros", &mut sticky, BAIL).unwrap_err();
+        let err = resolve("macros", &mut run).unwrap_err();
 
         assert_eq!(
             err.to_string(),
@@ -362,12 +556,12 @@ mod tests {
     #[serial]
     fn non_interactive_keep_resolves_without_error_or_prompt() {
         let _script = prompt_script::install_non_interactive();
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &Scripted);
 
-        let action = resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap();
+        let action = resolve("hooks", &mut run).unwrap();
 
         assert!(matches!(action, ConflictAction::Keep));
-        assert_eq!(sticky, StickyMode::None);
+        assert_eq!(run.conflict_all, Blanket::Unset);
         assert_eq!(prompt_script::prompts_asked(), 0);
     }
 
@@ -379,51 +573,46 @@ mod tests {
     fn under_the_tui_a_forced_non_tty_still_asks_through_the_prompter() {
         let _script = prompt_script::install_non_interactive();
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-        let mut sticky = StickyMode::None;
 
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Selected("replace".into())]);
-        let action = resolve_conflict(
-            &dst(),
-            "hooks",
-            &mut sticky,
-            NonInteractive::Keep,
-            &prompter,
-        )
-        .unwrap();
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &prompter);
+        let action = resolve("hooks", &mut run).unwrap();
         assert!(matches!(action, ConflictAction::Replace));
         assert_eq!(prompter.requests().len(), 1);
+        assert_eq!(run.conflict_all, Blanket::Unset);
 
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Selected("keep".into())]);
-        let action = resolve_conflict(&dst(), "macros", &mut sticky, BAIL, &prompter).unwrap();
+        let mut run = ConflictRun::without_memory(BAIL, &prompter);
+        let action = resolve("macros", &mut run).unwrap();
         assert!(matches!(action, ConflictAction::Keep));
         assert_eq!(prompter.requests().len(), 1);
-        assert_eq!(sticky, StickyMode::None);
+        assert_eq!(run.conflict_all, Blanket::Unset);
     }
 
     #[test]
     #[serial]
-    fn scripted_answers_drive_actions_and_sticky_transitions() {
+    fn scripted_answers_drive_actions_and_blanket_transitions() {
         let _script = prompt_script::install(&["keep", "replace", "replace-all"]);
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &Scripted);
 
         assert!(matches!(
-            resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap(),
+            resolve("hooks", &mut run).unwrap(),
             ConflictAction::Keep
         ));
-        assert_eq!(sticky, StickyMode::None);
+        assert_eq!(run.conflict_all, Blanket::Unset);
         assert!(matches!(
-            resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap(),
+            resolve("hooks", &mut run).unwrap(),
             ConflictAction::Replace
         ));
-        assert_eq!(sticky, StickyMode::None);
+        assert_eq!(run.conflict_all, Blanket::Unset);
         assert!(matches!(
-            resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap(),
+            resolve("hooks", &mut run).unwrap(),
             ConflictAction::Replace
         ));
-        assert_eq!(sticky, StickyMode::ReplaceAll);
-        // The sticky answer now short-circuits: no further prompt is asked.
+        assert_eq!(run.conflict_all, Blanket::Chosen(ConflictAction::Replace));
+        // The blanket answer now short-circuits: no further prompt is asked.
         assert!(matches!(
-            resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap(),
+            resolve("hooks", &mut run).unwrap(),
             ConflictAction::Replace
         ));
         assert_eq!(prompt_script::prompts_asked(), 3);
@@ -433,9 +622,9 @@ mod tests {
     #[serial]
     fn abort_answer_bails_with_the_bundle_abort_message() {
         let _script = prompt_script::install(&["abort"]);
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &Scripted);
 
-        let err = resolve("hooks", &mut sticky, NonInteractive::Keep).unwrap_err();
+        let err = resolve("hooks", &mut run).unwrap_err();
 
         assert!(
             err.to_string()
@@ -453,14 +642,13 @@ mod tests {
         let path = dir.join("hook.sh");
         fs::write(&path, "same content").unwrap();
 
-        let mut sticky = StickyMode::None;
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &Scripted);
         let replace = should_replace_existing(
             &path,
             "same content",
             "hooks",
             InstallMode::Prompt,
-            &mut sticky,
-            &Scripted,
+            &mut run,
         )
         .unwrap();
 
@@ -478,27 +666,351 @@ mod tests {
         let path = dir.join("hook.sh");
         fs::write(&path, "local edit").unwrap();
 
-        let mut sticky = StickyMode::None;
-        let skip = should_replace_existing(
-            &path,
-            "shipped",
-            "hooks",
-            InstallMode::Skip,
-            &mut sticky,
-            &Scripted,
-        );
-        let force = should_replace_existing(
-            &path,
-            "shipped",
-            "hooks",
-            InstallMode::Force,
-            &mut sticky,
-            &Scripted,
-        );
+        let mut run = ConflictRun::without_memory(NonInteractive::Keep, &Scripted);
+        let skip = should_replace_existing(&path, "shipped", "hooks", InstallMode::Skip, &mut run);
+        let force =
+            should_replace_existing(&path, "shipped", "hooks", InstallMode::Force, &mut run);
 
         let _ = fs::remove_dir_all(&dir);
         assert!(!skip.unwrap());
         assert!(force.unwrap());
         assert_eq!(prompt_script::prompts_asked(), 0);
+    }
+
+    struct MemoryDir(PathBuf);
+
+    impl MemoryDir {
+        fn new(label: &str) -> Self {
+            let dir = crate::utils::temp_file(label, "");
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn file(&self, name: &str, content: &str) -> PathBuf {
+            let path = self.0.join(name);
+            fs::write(&path, content).unwrap();
+            path
+        }
+
+        fn store_path(&self) -> PathBuf {
+            self.0.join("conflict-choices.yaml")
+        }
+
+        fn store(&self) -> ConflictChoiceStore {
+            ConflictChoiceStore::load_from(self.store_path()).unwrap()
+        }
+
+        fn remember(&self, path: &Path, choice: ConflictAction, sha256: &str) {
+            let mut store = self.store();
+            store.set_conflict(
+                &config_relative_key(path),
+                Remembered {
+                    choice,
+                    sha256: sha256.to_string(),
+                },
+            );
+            store.save().unwrap();
+        }
+
+        fn remembered(&self, path: &Path) -> Option<Remembered<ConflictAction>> {
+            self.store().conflict(&config_relative_key(path)).cloned()
+        }
+
+        fn run<'p>(
+            &self,
+            unattended: NonInteractive,
+            prompter: &'p dyn Prompter,
+        ) -> ConflictRun<'p> {
+            ConflictRun::remembering(self.store(), RunKind::Update, unattended, prompter)
+        }
+    }
+
+    impl Drop for MemoryDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn sha(content: &str) -> String {
+        hash_bytes(content.as_bytes())
+    }
+
+    fn remembered(choice: ConflictAction, content: &str) -> Option<Remembered<ConflictAction>> {
+        Some(Remembered {
+            choice,
+            sha256: sha(content),
+        })
+    }
+
+    #[test]
+    #[serial]
+    fn menu_answers_are_recorded_with_the_hash_of_the_file_as_left() {
+        let _script = prompt_script::install(&["keep", "replace"]);
+        let dir = MemoryDir::new("conflict-record-");
+        let kept = dir.file("kept.sh", "kept local");
+        let replaced = dir.file("replaced.sh", "replaced local");
+
+        let mut run = dir.run(BAIL, &Scripted);
+        let first = run.resolve(&kept, "hooks", &sha("kept incoming")).unwrap();
+        let second = run
+            .resolve(&replaced, "hooks", &sha("replaced incoming"))
+            .unwrap();
+        run.finish().unwrap();
+
+        assert_eq!(first, ConflictAction::Keep);
+        assert_eq!(second, ConflictAction::Replace);
+        assert_eq!(
+            dir.remembered(&kept),
+            remembered(ConflictAction::Keep, "kept local")
+        );
+        assert_eq!(
+            dir.remembered(&replaced),
+            remembered(ConflictAction::Replace, "replaced incoming")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_blanket_answer_records_every_file_it_covers() {
+        let _script = prompt_script::install(&["keep-all"]);
+        let dir = MemoryDir::new("conflict-blanket-");
+        let a = dir.file("a.sh", "a local");
+        let b = dir.file("b.sh", "b local");
+
+        let mut run = dir.run(NonInteractive::Keep, &Scripted);
+        run.resolve(&a, "hooks", &sha("a incoming")).unwrap();
+        run.resolve(&b, "hooks", &sha("b incoming")).unwrap();
+        run.finish().unwrap();
+
+        assert_eq!(prompt_script::prompts_asked(), 1);
+        assert_eq!(
+            dir.remembered(&a),
+            remembered(ConflictAction::Keep, "a local")
+        );
+        assert_eq!(
+            dir.remembered(&b),
+            remembered(ConflictAction::Keep, "b local")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn remembered_answers_are_offered_once_and_then_applied() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let dir = MemoryDir::new("conflict-reuse-");
+        let kept = dir.file("kept.sh", "kept local");
+        let replaced = dir.file("replaced.sh", "shipped v1");
+        let fresh = dir.file("fresh.sh", "fresh local");
+        dir.remember(&kept, ConflictAction::Keep, &sha("kept local"));
+        dir.remember(&replaced, ConflictAction::Replace, &sha("shipped v1"));
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Selected("use previous choices".into()),
+            PromptAnswer::Selected("keep".into()),
+        ]);
+
+        let mut run = dir.run(NonInteractive::Keep, &prompter);
+        let actions = [
+            run.resolve(&kept, "hooks", &sha("kept v2")).unwrap(),
+            run.resolve(&replaced, "hooks", &sha("shipped v2")).unwrap(),
+            run.resolve(&fresh, "hooks", &sha("fresh v2")).unwrap(),
+        ];
+        run.finish().unwrap();
+
+        assert_eq!(
+            actions,
+            [
+                ConflictAction::Keep,
+                ConflictAction::Replace,
+                ConflictAction::Keep
+            ]
+        );
+        let requests = prompter.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[0].question,
+            format!(
+                "You chose before for some of the files in this update (first: {}). \
+                 Use your previous choices?",
+                config_relative_key(&kept)
+            )
+        );
+        assert_eq!(
+            requests[0].options,
+            ["use previous choices", "choose again"]
+        );
+        assert!(requests[1].question.starts_with("Conflict at "));
+        assert_eq!(
+            dir.remembered(&replaced),
+            remembered(ConflictAction::Replace, "shipped v2")
+        );
+        assert_eq!(
+            dir.remembered(&fresh),
+            remembered(ConflictAction::Keep, "fresh local")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn each_reused_answer_prints_one_remembered_choice_line() {
+        let _script = prompt_script::install_non_interactive();
+        let dir = MemoryDir::new("conflict-reuse-lines-");
+        let kept = dir.file("kept.sh", "kept local");
+        let replaced = dir.file("replaced.sh", "shipped v1");
+        let fresh = dir.file("fresh.sh", "fresh local");
+        dir.remember(&kept, ConflictAction::Keep, &sha("kept local"));
+        dir.remember(&replaced, ConflictAction::Replace, &sha("shipped v1"));
+
+        let (saved, mut reader) = crate::testing::capture_stdout();
+        let mut run = dir.run(NonInteractive::Keep, &Scripted);
+        run.resolve(&kept, "hooks", &sha("kept v2")).unwrap();
+        run.resolve(&replaced, "hooks", &sha("shipped v2")).unwrap();
+        run.resolve(&fresh, "hooks", &sha("fresh v2")).unwrap();
+        drop(saved);
+        run.finish().unwrap();
+        let out = crate::testing::read_all(&mut reader);
+
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            [
+                format!("kept {} (remembered choice)", config_relative_key(&kept)),
+                format!(
+                    "replaced {} (remembered choice)",
+                    config_relative_key(&replaced)
+                ),
+            ]
+        );
+        assert_eq!(prompt_script::prompts_asked(), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn choose_again_asks_every_conflict_and_overwrites_the_memory() {
+        let _script = prompt_script::install(&["choose again", "replace-all"]);
+        let dir = MemoryDir::new("conflict-again-");
+        let a = dir.file("a.sh", "a local");
+        let b = dir.file("b.sh", "b local");
+        dir.remember(&a, ConflictAction::Keep, &sha("a local"));
+        dir.remember(&b, ConflictAction::Keep, &sha("b local"));
+
+        let mut run = dir.run(NonInteractive::Keep, &Scripted);
+        let first = run.resolve(&a, "hooks", &sha("a incoming")).unwrap();
+        let second = run.resolve(&b, "hooks", &sha("b incoming")).unwrap();
+        run.finish().unwrap();
+
+        assert_eq!(first, ConflictAction::Replace);
+        assert_eq!(second, ConflictAction::Replace);
+        assert_eq!(prompt_script::prompts_asked(), 2);
+        assert_eq!(
+            dir.remembered(&a),
+            remembered(ConflictAction::Replace, "a incoming")
+        );
+        assert_eq!(
+            dir.remembered(&b),
+            remembered(ConflictAction::Replace, "b incoming")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn an_edited_file_ignores_its_remembered_answer() {
+        let _script = prompt_script::install_non_interactive();
+        let dir = MemoryDir::new("conflict-stale-");
+        let path = dir.file("hook.sh", "edited since");
+        dir.remember(&path, ConflictAction::Replace, &sha("shipped v1"));
+
+        let mut run = dir.run(NonInteractive::Keep, &Scripted);
+        let kept = run.resolve(&path, "hooks", &sha("shipped v2")).unwrap();
+        run.finish().unwrap();
+        let mut run = dir.run(BAIL, &Scripted);
+        let err = run
+            .resolve(&path, "macros", &sha("shipped v2"))
+            .unwrap_err();
+
+        assert_eq!(kept, ConflictAction::Keep);
+        assert!(
+            err.to_string()
+                .starts_with("Refusing to overwrite local file"),
+            "got: {err}"
+        );
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            dir.remembered(&path),
+            remembered(ConflictAction::Replace, "shipped v1")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn one_replace_answer_carries_through_later_upgrades_without_prompting() {
+        let dir = MemoryDir::new("conflict-upgrades-");
+        let path = dir.file("hook.sh", "local edit");
+        {
+            let _script = prompt_script::install(&["replace"]);
+            let mut run = dir.run(BAIL, &Scripted);
+            run.resolve(&path, "hooks", &sha("v1")).unwrap();
+            fs::write(&path, "v1").unwrap();
+            run.finish().unwrap();
+        }
+
+        let _script = prompt_script::install_non_interactive();
+        for (installed, incoming) in [("v1", "v2"), ("v2", "v3")] {
+            assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+            let mut run = dir.run(BAIL, &Scripted);
+            let action = run.resolve(&path, "hooks", &sha(incoming)).unwrap();
+            fs::write(&path, incoming).unwrap();
+            run.finish().unwrap();
+            assert_eq!(action, ConflictAction::Replace);
+        }
+
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            dir.remembered(&path),
+            remembered(ConflictAction::Replace, "v3")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn a_forced_run_beats_a_valid_remembered_answer() {
+        let _script = prompt_script::install(&[]);
+        let dir = MemoryDir::new("conflict-forced-");
+        let path = dir.file("hook.sh", "local");
+        dir.remember(&path, ConflictAction::Replace, &sha("local"));
+
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &Scripted);
+        let action = run.resolve(&path, "hooks", &sha("incoming")).unwrap();
+        run.finish().unwrap();
+
+        assert_eq!(action, ConflictAction::Keep);
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            dir.remembered(&path),
+            remembered(ConflictAction::Replace, "local")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn an_abort_saves_none_of_the_answers_before_it() {
+        let _script = prompt_script::install(&["keep", "abort"]);
+        let dir = MemoryDir::new("conflict-abort-");
+        let a = dir.file("a.sh", "a local");
+        let b = dir.file("b.sh", "b local");
+
+        let mut run = dir.run(NonInteractive::Keep, &Scripted);
+        run.resolve(&a, "hooks", &sha("a incoming")).unwrap();
+        run.resolve(&b, "hooks", &sha("b incoming")).unwrap_err();
+
+        assert!(!dir.store_path().exists());
+    }
+
+    #[test]
+    fn a_run_without_answers_writes_no_choices_file() {
+        let dir = MemoryDir::new("conflict-clean-");
+
+        dir.run(NonInteractive::Keep, &Scripted).finish().unwrap();
+
+        assert!(!dir.store_path().exists());
     }
 }
