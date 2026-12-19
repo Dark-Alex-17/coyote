@@ -136,6 +136,12 @@ enum RunsVerb {
     },
     /// Create, delete and limit run groups
     Group(GroupCommand),
+    /// Start the runs daemon at login, so queued and scheduled runs resume after a reboot
+    #[command(after_help = "Example:\n  coyote runs install-daemon")]
+    InstallDaemon,
+    /// Stop starting the runs daemon at login; a daemon with active runs keeps serving
+    #[command(after_help = "Example:\n  coyote runs uninstall-daemon")]
+    UninstallDaemon,
     /// Print this message or the help of the given subcommand(s)
     #[command(after_help = "Example:\n  coyote runs help submit")]
     Help(HelpVerb),
@@ -179,6 +185,8 @@ impl RunsVerb {
             ]),
             Self::Groups { json } => list_groups(*json),
             Self::Group(group) => group.verb.flat_args(),
+            Self::InstallDaemon => vec!["--install-daemon".to_string()],
+            Self::UninstallDaemon => vec!["--uninstall-daemon".to_string()],
             Self::Help(help) => help.flat_args(&["runs"]),
         }
     }
@@ -418,7 +426,7 @@ mod tests {
     use std::ffi::OsString;
 
     /// Each verb and the flat flags it stands for.
-    const VERB_FLAGS: [(&[&str], &[&str]); 30] = [
+    const VERB_FLAGS: [(&[&str], &[&str]); 32] = [
         (
             &["runs", "submit", "--label", "x", "-a", "reviewer", "p"],
             &["--run", "--run-label=x", "-a", "reviewer", "p"],
@@ -527,6 +535,8 @@ mod tests {
             &["runs", "group", "parallel", "g", "4"],
             &["--run-group=g", "--run-parallel=4"],
         ),
+        (&["runs", "install-daemon"], &["--install-daemon"]),
+        (&["runs", "uninstall-daemon"], &["--uninstall-daemon"]),
     ];
 
     /// Each short option beside its hidden `--run-*` alias.

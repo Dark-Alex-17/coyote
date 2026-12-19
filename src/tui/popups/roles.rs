@@ -1525,6 +1525,7 @@ mod tests {
                 ControlRequest::LoadPopup {
                     id: PopupId::Roles,
                     generation,
+                    ..
                 } => Some(generation),
                 _ => None,
             })

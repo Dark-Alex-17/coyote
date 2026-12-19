@@ -13,6 +13,7 @@ use chrono::{
     TimeDelta, TimeZone,
 };
 use clap::builder::ValueRange;
+use clap::error::ErrorKind;
 use clap::{Arg, Command, CommandFactory, Parser};
 use is_terminal::IsTerminal;
 use path_absolutize::Absolutize;
@@ -25,6 +26,7 @@ pub(crate) const DEFAULT_GROUP: &str = "default";
 const JSON_ARG: &str = "json";
 const FILE_ARG: &str = "file";
 const DEFERRED_SOURCES: [&str; 2] = ["cmd:", "vault:"];
+const MISSING_PROMPT: &str = "--run requires a prompt argument; REPL mode is not supported";
 
 /// The submitter's environment as a run keeps it. Only `stored` holds
 /// values; it goes to the engine and nowhere else.
@@ -97,27 +99,44 @@ impl SubmitRequest {
     /// submit` is read from the flat arguments it was translated to, so the
     /// subcommand's own words are never stored.
     pub(crate) fn from_cli(cli: &Cli) -> Result<Self> {
-        let args = match &cli.desugared_args {
-            Some(args) => args.clone(),
-            None => std::env::args_os()
-                .skip(1)
-                .map(|arg| {
-                    arg.into_string()
-                        .map_err(|arg| anyhow!("The argument {arg:?} is not UTF-8"))
-                })
-                .collect::<Result<Vec<_>>>()?,
-        };
+        if cli.desugared_args.is_some() {
+            return Self::from_desugared(cli, piped_stdin()?);
+        }
+        let args = std::env::args_os()
+            .skip(1)
+            .map(|arg| {
+                arg.into_string()
+                    .map_err(|arg| anyhow!("The argument {arg:?} is not UTF-8"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         let cwd = std::env::current_dir().context("Failed to read the current directory")?;
         Self::new(cli, &args, piped_stdin()?, &cwd, Local::now())
     }
 
-    /// The submit `args` ask for, as typed after `coyote --run`.
-    pub(crate) fn from_args(args: &[String]) -> Result<Self> {
-        let mut full = vec!["coyote".to_string(), "--run".to_string()];
-        full.extend_from_slice(args);
-        let cli = Cli::try_parse_from(&full)?;
+    /// The submit a desugared `coyote runs submit` asks for, read from the
+    /// flat `--run` arguments it was translated to.
+    pub(crate) fn from_desugared(cli: &Cli, stdin: Option<Vec<u8>>) -> Result<Self> {
+        let Some(args) = &cli.desugared_args else {
+            bail!("The command line was not translated from a coyote subcommand");
+        };
         let cwd = std::env::current_dir().context("Failed to read the current directory")?;
-        Self::new(&cli, &full[1..], None, &cwd, Local::now())
+        Self::new(cli, args, stdin, &cwd, Local::now())
+    }
+
+    /// The submit `coyote runs submit <args>` asks for. A missing invocation
+    /// fails as a submit with no prompt does; other parse errors stay
+    /// `clap::Error`s.
+    pub(crate) fn from_submit_args(args: &[String]) -> Result<Self> {
+        let argv = ["coyote", "runs", "submit"]
+            .into_iter()
+            .map(str::to_string)
+            .chain(args.iter().cloned());
+        let cli = match Cli::try_parse_from(argv) {
+            Ok(cli) => cli.desugar_command()?,
+            Err(err) if err.kind() == ErrorKind::MissingRequiredArgument => bail!(MISSING_PROMPT),
+            Err(err) => return Err(err.into()),
+        };
+        Self::from_desugared(&cli, None)
     }
 
     /// A fresh submit of a stored run, with no delay; `--run-env` values
@@ -152,7 +171,7 @@ impl SubmitRequest {
         now: DateTime<Local>,
     ) -> Result<Self> {
         if cli.prompt_args().is_empty() && cli.file.is_empty() && stdin.is_none() {
-            bail!("--run requires a prompt argument; REPL mode is not supported");
+            bail!(MISSING_PROMPT);
         }
         let (literal_env, deferred_env) = parse_run_env(&cli.run_env)?;
         let run_cwd = match &cli.run_cwd {
@@ -1044,14 +1063,120 @@ mod tests {
     }
 
     #[test]
-    fn from_args_reads_the_flags_after_run() {
-        let request =
-            SubmitRequest::from_args(&strings(&["--run-group", "reviews", "-a", "probe", "go"]))
-                .unwrap();
+    fn from_submit_args_reads_the_flat_run_group_flag() {
+        let request = SubmitRequest::from_submit_args(&strings(&[
+            "--run-group",
+            "reviews",
+            "-a",
+            "probe",
+            "go",
+        ]))
+        .unwrap();
 
         assert_eq!(request.group, "reviews");
         assert_eq!(request.argv, strings(&["-a", "probe", "go"]));
         assert_eq!(request.stdin, None);
+    }
+
+    #[test]
+    fn from_desugared_refuses_a_cli_that_was_not_desugared() {
+        let flat = Cli::try_parse_from(["coyote", "--run", "go"]).unwrap();
+
+        assert!(SubmitRequest::from_desugared(&flat, None).is_err());
+    }
+
+    #[test]
+    fn from_desugared_reads_what_from_submit_args_reads() {
+        let cli = Cli::try_parse_from([
+            "coyote", "runs", "submit", "--group", "reviews", "--", "-a", "probe", "go",
+        ])
+        .unwrap()
+        .desugar_command()
+        .unwrap();
+
+        let desugared = SubmitRequest::from_desugared(&cli, Some(b"piped".to_vec())).unwrap();
+        let typed =
+            SubmitRequest::from_submit_args(&strings(&["--group", "reviews", "-a", "probe", "go"]))
+                .unwrap();
+
+        assert_eq!(desugared.argv, strings(&["-a", "probe", "go"]));
+        assert_eq!(desugared.argv, typed.argv);
+        assert_eq!(desugared.group, typed.group);
+        assert_eq!(desugared.prompt, typed.prompt);
+        assert_eq!(desugared.agent, typed.agent);
+        assert_eq!(desugared.cwd, typed.cwd);
+        assert_eq!(desugared.stdin.as_deref(), Some(&b"piped"[..]));
+    }
+
+    #[test]
+    fn from_submit_args_without_an_invocation_asks_for_a_prompt() {
+        for args in [&[][..], &["--label", "x"]] {
+            let error = SubmitRequest::from_submit_args(&strings(args))
+                .err()
+                .unwrap();
+
+            assert_eq!(
+                error.to_string(),
+                "--run requires a prompt argument; REPL mode is not supported",
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn from_submit_args_queues_the_invocation_with_its_options() {
+        let request = SubmitRequest::from_submit_args(&strings(&[
+            "--group", "reviews", "-a", "probe", "go now",
+        ]))
+        .unwrap();
+
+        assert_eq!(request.group, "reviews");
+        assert_eq!(request.agent.as_deref(), Some("probe"));
+        assert_eq!(request.prompt.as_deref(), Some("go now"));
+        assert_eq!(request.argv, strings(&["-a", "probe", "go now"]));
+        assert_eq!(request.stdin, None);
+
+        let aliased = SubmitRequest::from_submit_args(&strings(&[
+            "--run-group",
+            "reviews",
+            "--run-label",
+            "x",
+            "go",
+        ]))
+        .unwrap();
+
+        assert_eq!(aliased.group, "reviews");
+        assert_eq!(aliased.label.as_deref(), Some("x"));
+        assert_eq!(aliased.argv, strings(&["go"]));
+    }
+
+    #[test]
+    fn from_submit_args_keeps_other_parse_errors_as_clap_errors() {
+        let bad_value = SubmitRequest::from_submit_args(&strings(&["--priority", "high", "go"]))
+            .err()
+            .unwrap();
+        assert!(bad_value.is::<clap::Error>(), "{bad_value:#}");
+
+        let sandboxed = SubmitRequest::from_submit_args(&strings(&["--", "--sandbox", "go"]))
+            .err()
+            .unwrap();
+        assert!(sandboxed.is::<clap::Error>(), "{sandboxed:#}");
+        assert!(
+            sandboxed
+                .to_string()
+                .contains("a queued run cannot launch a sandbox"),
+            "{sandboxed:#}"
+        );
+    }
+
+    #[test]
+    fn a_submit_option_after_the_invocation_is_prompt_text() {
+        let args = strings(&["-m", "x", "--group", "g", "hi"]);
+        let request = SubmitRequest::from_submit_args(&args).unwrap();
+
+        assert_eq!(request.group, "default");
+        assert_eq!(request.prompt.as_deref(), Some("--group g hi"));
+        assert_eq!(request.argv, args);
     }
 
     /// The request `from_cli` builds for `coyote <args>`, short of reading

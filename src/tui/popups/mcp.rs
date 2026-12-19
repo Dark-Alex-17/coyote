@@ -1436,7 +1436,10 @@ mod tests {
             )
             .await;
             ctx.tool_scope.mcp_runtime = mcp;
-            (popups::load(PopupId::Mcp, &ctx).await.unwrap(), server)
+            (
+                popups::load(PopupId::Mcp, &ctx, None).await.unwrap(),
+                server,
+            )
         });
         assert!(matches!(data, PopupData::Mcp(_)));
         let mut popup = popups::Popup::open(PopupId::Mcp, OpenOpts { filter: None });

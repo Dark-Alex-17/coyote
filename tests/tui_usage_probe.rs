@@ -366,7 +366,11 @@ mod vault_popup {
             after.contains("1secret"),
             "saving over 'OVR_K9' did not keep a single entry:\n{after}"
         );
-        pty.read_for(std::time::Duration::from_secs(2));
+        let reported = frame(&mut pty, |f| f.contains("updatedinthevault"));
+        assert!(
+            reported.contains("updatedinthevault"),
+            "saving over 'OVR_K9' showed no update banner:\n{reported}"
+        );
         key(&mut pty, b"r");
         let shown = frame(&mut pty, |f| {
             f.contains("secondV4lk9") || f.contains("firstV4lk9")
@@ -1081,6 +1085,285 @@ mod popup_leave_lines_under_every_prefix {
             "picking the model sent a request to the model"
         );
         quit_and_check(&mut pty);
+    }
+}
+
+#[cfg(unix)]
+mod agent_listings_read_no_session_file {
+    //! Listing agents and their saved sessions reads directory metadata
+    //! alone. A saved session that is a named pipe blocks whoever opens it,
+    //! so a listing that still paints beside one never read it. The Agents
+    //! list, the Sessions pop-up, the start form and the resume view each
+    //! paint with such a pipe in place; the start form and the resume view
+    //! read the chosen agent and the chosen session alone.
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+    use std::time::{Duration, SystemTime};
+
+    use super::common::pty::Pty;
+    use super::common::tui_harness::*;
+
+    const ROWS: u16 = 40;
+    const COLS: u16 = 130;
+    const ALT_O: &[u8] = b"\x1bo";
+    const AGENTS: &str = "\u{250c}Agents";
+    const DAY: u64 = 86_400;
+
+    fn write_agent(dir: &Path, name: &str, extra: &str) {
+        let agent_dir = dir.join("agents").join(name);
+        fs::create_dir_all(agent_dir.join("sessions")).unwrap();
+        fs::write(
+            agent_dir.join("config.yaml"),
+            format!("name: {name}\ninstructions: be brief\n{extra}"),
+        )
+        .unwrap();
+    }
+
+    fn session(dir: &Path, agent: &str, name: &str, body: &str, age_secs: u64) {
+        let path = dir
+            .join("agents")
+            .join(agent)
+            .join("sessions")
+            .join(format!("{name}.yaml"));
+        fs::write(&path, body).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+            .unwrap();
+    }
+
+    /// A saved session of `agent` that is a named pipe: reading it blocks
+    /// until a writer opens it, which none does.
+    fn pipe(dir: &Path, agent: &str, name: &str) {
+        let path = dir
+            .join("agents")
+            .join(agent)
+            .join("sessions")
+            .join(format!("{name}.yaml"));
+        let status = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(status.success(), "mkfifo {}", path.display());
+    }
+
+    /// Agent `writer` (variable `audience`) with saved session `launch`
+    /// (2 messages, audience `devsq9v`) and `torn` (not YAML), and agent
+    /// `stuck` with no variables and a `broken` session that is not YAML.
+    fn seed(dir: &Path) {
+        write_dry_run_config_with(dir, "");
+        write_agent(
+            dir,
+            "writer",
+            "description: Drafts q9w\n\
+             variables:\n\
+             \x20 - name: audience\n\
+             \x20   description: who reads it\n",
+        );
+        session(
+            dir,
+            "writer",
+            "launch",
+            "model: dryrun:dry-model\n\
+             agent_variables:\n  audience: devsq9v\n\
+             messages:\n  - role: user\n    content: a\n  - role: assistant\n    content: b\n",
+            DAY,
+        );
+        session(dir, "writer", "torn", "messages: [unclosed\n", 5 * DAY);
+        write_agent(dir, "stuck", "description: Stuck q9s\n");
+        session(dir, "stuck", "broken", "messages: [unclosed\n", 2 * DAY);
+    }
+
+    fn boot(dir: &Path) -> Pty {
+        let mut pty = spawn_tui(dir, &[]);
+        pty.wait_for("no session", PTY_DEADLINE).unwrap();
+        pty.resize(ROWS, COLS).unwrap();
+        pty.read_for(HOTKEY_GAP);
+        pty
+    }
+
+    fn screen(pty: &mut Pty, shows: impl Fn(&str) -> bool) -> String {
+        let at = repaint_until(pty, ROWS, COLS, |f| shows(&squeezed(f)));
+        screen_after(pty.raw(), at, ROWS, COLS).join("\n")
+    }
+
+    /// Opens the Agents list and puts the highlight on `writer`.
+    fn open_agents_on_writer(pty: &mut Pty) -> String {
+        pty.send(b".agent\r").unwrap();
+        let at = repaint_until(pty, ROWS, COLS, |f| {
+            let f = squeezed(f);
+            f.contains(AGENTS) && f.contains("q9w") && f.contains("q9s")
+        });
+        let grid = screen_after(pty.raw(), at, ROWS, COLS);
+        let row = |marker: &str| grid.iter().position(|r| r.contains(marker));
+        if let (Some(target), Some(cursor)) = (row("q9w"), row("\u{25b8} ")) {
+            let step: &[u8] = if target > cursor { DOWN } else { b"\x1b[A" };
+            for _ in 0..target.abs_diff(cursor) {
+                key(pty, step);
+            }
+        }
+        grid.join("\n")
+    }
+
+    /// Enter on `writer` opens the chooser, whose counts load for writer.
+    fn open_writer_chooser(pty: &mut Pty) -> String {
+        key(pty, b"\r");
+        screen(pty, |f| {
+            f.contains("Resumeasavedsession") && f.contains("2messages")
+        })
+    }
+
+    fn leave(pty: &mut Pty) {
+        for _ in 0..3 {
+            key(pty, ESC);
+        }
+        quit_declining_save(pty);
+    }
+
+    /// The Agents list paints every agent with its saved-session count
+    /// although one of stuck's sessions is a pipe and another is not YAML,
+    /// and no row is left loading.
+    #[test]
+    fn the_agents_list_paints_beside_a_session_that_cannot_be_read() {
+        let dir = fresh_config_dir("probe-agents-list-pipe");
+        let _guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        pipe(&dir, "stuck", "pipe");
+        let mut pty = boot(&dir);
+
+        let frame = open_agents_on_writer(&mut pty);
+        let flat = squeezed(&frame);
+        assert!(flat.contains("stuckStuckq9s2"), "stuck's row:\n{frame}");
+        assert!(flat.contains("writerDraftsq9w2"), "writer's row:\n{frame}");
+        assert!(
+            !flat.contains("Loading"),
+            "the list is still loading:\n{frame}"
+        );
+        leave(&mut pty);
+    }
+
+    /// The Sessions pop-up lists stuck's pipe and broken sessions by name
+    /// beside writer's.
+    #[test]
+    fn the_sessions_popup_lists_a_session_that_cannot_be_read() {
+        let dir = fresh_config_dir("probe-sessions-popup-pipe");
+        let _guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        pipe(&dir, "stuck", "pipe");
+        let mut pty = boot(&dir);
+
+        key(&mut pty, ALT_O);
+        key(&mut pty, b"s");
+        let frame = screen(&mut pty, |f| {
+            f.contains("\u{250c}Sessions")
+                && ["pipe", "broken", "launch", "torn"]
+                    .iter()
+                    .all(|name| f.contains(name))
+        });
+        let flat = squeezed(&frame);
+        for name in ["pipe", "broken", "launch", "torn"] {
+            assert!(flat.contains(name), "`{name}` is not listed:\n{frame}");
+        }
+        assert!(!flat.contains("Loading"), "still loading:\n{frame}");
+        leave(&mut pty);
+    }
+
+    /// After the chooser counted writer's sessions, a pipe appears among
+    /// stuck's sessions and writer's own; the start form for a new writer
+    /// session still opens with writer's variable, as it reads writer's
+    /// definition alone.
+    #[test]
+    fn the_start_form_reads_only_the_chosen_agent() {
+        let dir = fresh_config_dir("probe-agent-vars-only-chosen");
+        let _guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        let mut pty = boot(&dir);
+        open_agents_on_writer(&mut pty);
+        let chooser = open_writer_chooser(&mut pty);
+        let flat = squeezed(&chooser);
+        assert!(flat.contains("Newsession"), "no chooser:\n{chooser}");
+        assert!(flat.contains("5d·0messages"), "torn's note:\n{chooser}"); // debris-exempt: the note's separator
+
+        pipe(&dir, "stuck", "pipe");
+        pipe(&dir, "writer", "pipe");
+        key(&mut pty, b"\r");
+        let form = screen(&mut pty, |f| {
+            f.contains("Ctrl+Sstart") && f.contains("audience")
+        });
+        let flat = squeezed(&form);
+        assert!(
+            flat.contains("Ctrl+Sstart") && flat.contains("audience"),
+            "the start form did not open with writer's variable:\n{form}"
+        );
+        assert!(
+            !flat.contains("Loading"),
+            "the form is still loading:\n{form}"
+        );
+        leave(&mut pty);
+    }
+
+    /// Resuming `launch` shows the variables it was started with and its
+    /// message count with pipes beside it in writer's and stuck's session
+    /// folders: the resume view reads the chosen session file alone.
+    #[test]
+    fn the_resume_view_reads_only_the_chosen_session() {
+        let dir = fresh_config_dir("probe-agent-vars-resume-chosen");
+        let _guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        let mut pty = boot(&dir);
+        open_agents_on_writer(&mut pty);
+        open_writer_chooser(&mut pty);
+
+        pipe(&dir, "stuck", "pipe");
+        pipe(&dir, "writer", "pipe");
+        // The chooser lists what the Agents list read before the pipes
+        // appeared: `launch` sits right under the new session.
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        let view = screen(&mut pty, |f| {
+            f.contains("Enterresume") && f.contains("devsq9v")
+        });
+        let flat = squeezed(&view);
+        for want in [
+            "Enterresume",
+            "launch",
+            "2messages",
+            "Setwhenthesessionstarted",
+            "devsq9v",
+        ] {
+            assert!(
+                flat.contains(want),
+                "the resume view lacks `{want}`:\n{view}"
+            );
+        }
+        leave(&mut pty);
+    }
+
+    /// Resuming a session whose file is not YAML says the file can't be
+    /// read rather than listing variables.
+    #[test]
+    fn the_resume_view_of_a_torn_session_says_it_cannot_be_read() {
+        let dir = fresh_config_dir("probe-agent-vars-resume-torn");
+        let _guard = TempDirGuard(dir.clone());
+        seed(&dir);
+        let mut pty = boot(&dir);
+        open_agents_on_writer(&mut pty);
+        open_writer_chooser(&mut pty);
+
+        key(&mut pty, DOWN);
+        key(&mut pty, DOWN);
+        key(&mut pty, b"\r");
+        let view = screen(&mut pty, |f| {
+            f.contains("Enterresume") && f.contains("can'tberead")
+        });
+        let flat = squeezed(&view);
+        assert!(flat.contains("torn"), "not torn's resume view:\n{view}");
+        assert!(
+            flat.contains("Thesessionfilecan'tberead."),
+            "the resume view does not say the file can't be read:\n{view}"
+        );
+        assert!(!flat.contains("Thesessionhasnone."), "{view}");
+        leave(&mut pty);
     }
 }
 

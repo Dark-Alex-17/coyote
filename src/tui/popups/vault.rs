@@ -249,7 +249,9 @@ impl State {
         let list = self.list.get_mut();
         list.set_items(rows);
         list.set_footer(Line::raw(format!("{count} · {}", data.provider)));
-        self.revealed = None;
+        if self.revealed.as_ref().map(|(key, _)| key) != self.selected().as_ref() {
+            self.revealed = None;
+        }
         if self.revealing.is_some() && self.revealing != self.selected() {
             self.revealing = None;
         }
@@ -278,9 +280,12 @@ impl State {
     }
 
     /// The banner sits in the detail pane, so a folded screen opens it in
-    /// the list's place.
+    /// the list's place. The run may have changed the vault, so a value
+    /// revealed before it is dropped; the reload that follows keeps one
+    /// revealed after it.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.banner = result_banner(&result);
+        self.revealed = None;
         if self.banner.is_some() && !side_by_side(self.width) {
             self.fold.detail_open = true;
         }
@@ -1190,6 +1195,70 @@ mod tests {
                 value: Revealed("tok-123".to_string()),
             },
         );
+        assert!(state.revealed.is_none());
+        assert!(!draw(&state, 120, 36).contains("tok-123"));
+    }
+
+    #[test]
+    fn a_reveal_asked_for_after_a_save_survives_the_slower_reload() {
+        let reloaded = state(&SECRETS);
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        state.on_result(RunResult {
+            output: "Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            error: None,
+            cancelled: false,
+        });
+        press(&mut state, PopupKey::Act('r'));
+        state.set_detail(
+            "DOCS_TOKEN",
+            Detail {
+                value: Revealed("tok-456".to_string()),
+            },
+        );
+        state.set_data(*reloaded.data.unwrap());
+        let shown = draw(&state, 120, 36);
+        assert!(shown.contains("tok-456"), "{shown}");
+        assert!(
+            shown.contains("Secret 'DOCS_TOKEN' updated in the vault."),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn a_reveal_from_before_a_run_is_dropped_when_it_reports() {
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('r'));
+        state.set_detail(
+            "DOCS_TOKEN",
+            Detail {
+                value: Revealed("tok-123".to_string()),
+            },
+        );
+        state.on_result(RunResult {
+            output: "Secret 'DOCS_TOKEN' updated in the vault.".to_string(),
+            error: None,
+            cancelled: false,
+        });
+        let after = draw(&state, 120, 36);
+        assert!(!after.contains("tok-123"), "{after}");
+        assert!(after.contains("hidden: r to reveal"), "{after}");
+    }
+
+    #[test]
+    fn a_shown_value_whose_secret_the_reload_removed_is_hidden() {
+        let reloaded = state(&["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]);
+        let mut state = state(&SECRETS);
+        press(&mut state, PopupKey::Down);
+        press(&mut state, PopupKey::Act('r'));
+        state.set_detail(
+            "DOCS_TOKEN",
+            Detail {
+                value: Revealed("tok-123".to_string()),
+            },
+        );
+        state.set_data(*reloaded.data.unwrap());
         assert!(state.revealed.is_none());
         assert!(!draw(&state, 120, 36).contains("tok-123"));
     }

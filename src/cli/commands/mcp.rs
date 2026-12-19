@@ -1,5 +1,5 @@
 use super::HelpVerb;
-use crate::cli::completer::mcp_server_completer;
+use crate::cli::completer::{mcp_any_server_completer, mcp_server_completer};
 use crate::cli::{McpScopeArg, McpTransportArg, mcp_scope_help};
 use clap::{Args, Subcommand, ValueEnum, ValueHint};
 use clap_complete::ArgValueCompleter;
@@ -30,7 +30,7 @@ enum McpVerb {
     /// Remove an MCP server by name
     #[command(after_help = "Example:\n  coyote mcp remove github")]
     Remove {
-        #[arg(value_name = "NAME", add = ArgValueCompleter::new(mcp_server_completer))]
+        #[arg(value_name = "NAME", add = ArgValueCompleter::new(mcp_any_server_completer))]
         name: String,
         /// Scope to remove from: user or workspace. Default: user, then workspace
         #[arg(long, value_enum, value_name = "SCOPE")]
@@ -49,7 +49,7 @@ enum McpVerb {
     /// Show the JSON config for one MCP server
     #[command(after_help = "Example:\n  coyote mcp get github")]
     Get {
-        #[arg(value_name = "NAME", add = ArgValueCompleter::new(mcp_server_completer))]
+        #[arg(value_name = "NAME", add = ArgValueCompleter::new(mcp_any_server_completer))]
         name: String,
         /// Scope to look in: user or workspace. Default: user, then workspace
         #[arg(long, value_enum, value_name = "SCOPE")]

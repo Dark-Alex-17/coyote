@@ -310,6 +310,8 @@ pub(super) enum ControlRequest {
     },
     LoadPopup {
         id: PopupId,
+        /// What the open pop-up's `load_filter` gave.
+        filter: Option<String>,
         generation: u64,
     },
     LoadDetail {
@@ -441,9 +443,13 @@ pub(super) fn spawn_control_request(
                 });
             });
         }
-        ControlRequest::LoadPopup { id, generation } => {
+        ControlRequest::LoadPopup {
+            id,
+            filter,
+            generation,
+        } => {
             tasks.spawn(async move {
-                let result = catch_popup_load(popups::load(id, &control)).await;
+                let result = catch_popup_load(popups::load(id, &control, filter.as_deref())).await;
                 let _ = tx.send(UiMsg::PopupLoaded {
                     id,
                     generation,
@@ -959,8 +965,14 @@ impl App {
         self.popup_data_loads.stamp(id, generation);
         self.popup_detail_loads.forget(id);
         self.popup_load_failures.retain(|(failed, _)| *failed != id);
-        self.control_requests
-            .push(ControlRequest::LoadPopup { id, generation });
+        let filter = self
+            .open_popup_mut(id)
+            .and_then(|popup| popup.load_filter());
+        self.control_requests.push(ControlRequest::LoadPopup {
+            id,
+            filter,
+            generation,
+        });
     }
 
     /// Asks for the detail of the row with `key` in the pop-up on top.

@@ -53,7 +53,7 @@ pub(crate) use self::agent::AgentConfig;
 pub(crate) use self::agent::default_max_agent_depth;
 pub(crate) use self::agent::roster_line;
 pub use self::agent::{
-    Agent, AgentListing, AgentVariable, AgentVariables, complete_agent_variables,
+    Agent, AgentListing, AgentVariable, AgentVariables, complete_agent_variables, list_agents,
     list_agents_for_humans, list_agents_with_descriptions, load_agent_variables,
     try_load_agent_variables, validate_agent_name,
 };
@@ -113,8 +113,9 @@ pub use self::round_chains::RoundChains;
 pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot, UsageEntry, UsageLedger};
 pub(crate) use self::session::ExitedSession;
 pub use self::session::{
-    ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, TURN_INTERRUPTED_TEXT,
-    labeled_session_names, session_scope_dirs,
+    ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, SessionSummary,
+    TURN_INTERRUPTED_TEXT, labeled_session_names, read_session_summary, saved_session_files,
+    session_scope_dirs,
 };
 #[allow(unused_imports)]
 pub use self::skill::Skill;
