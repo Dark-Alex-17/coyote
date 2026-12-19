@@ -317,9 +317,11 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     let listed = wait_for(&mut repl, PROMPT);
     assert!(!listed.to_lowercase().contains("error"), "{listed}");
 
-    // A value clap rejects gives the verb's usage line and adds no group.
+    // A value clap rejects gives clap's reason, then the verb's usage line,
+    // and adds no group.
     repl.send(".runs group add reviews --parallel abc\r")
         .unwrap();
+    wait_for(&mut repl, r"invalid value 'abc' for '--parallel <N>'");
     wait_for(
         &mut repl,
         r"Usage: \.runs group add \[OPTIONS\] <NAME>\r?\n",
@@ -327,8 +329,12 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     wait_for(&mut repl, PROMPT);
     assert_eq!(group_parallel(sandbox, "reviews"), None);
 
-    // A missing operand gives the usage line.
+    // A missing operand gives clap's reason, then the usage line.
     repl.send(".runs show\r").unwrap();
+    wait_for(
+        &mut repl,
+        r"the following required arguments were not provided",
+    );
     wait_for(&mut repl, r"Usage: \.runs show");
     wait_for(&mut repl, PROMPT);
 
@@ -373,8 +379,9 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
 }
 
 /// Tab in the real REPL: a verb's short option and a group name complete
-/// inline from the daemon the REPL started, the completed line acts, and
-/// Tab on a malformed `.runs` line leaves the REPL going.
+/// inline from the daemon the REPL started, the completed line acts, a
+/// submit's attached `--model=` completes from the config's models, and Tab
+/// on a malformed `.runs` line leaves the REPL going.
 #[test]
 fn tab_completes_a_runs_option_and_a_group_name_in_the_repl() {
     let autostart = AutostartSandbox::new("cache");
@@ -398,15 +405,43 @@ fn tab_completes_a_runs_option_and_a_group_name_in_the_repl() {
     wait_for(&mut repl, r"Paused group reviews");
     wait_for(&mut repl, PROMPT);
 
-    // Malformed lines: Tab offers what it can and the REPL stays up.
-    for line in [
-        ".runs kill --bogus -",
-        ".runs submit -- --",
-        ".runs group nope -",
+    // A run flag's value completes from the config's models when spaced, and
+    // the same model completes in the attached spelling, before the prompt
+    // and after it. reedline drops the keys it has read past a Ctrl+C, so
+    // each step here and below waits for the REPL to show it took the line,
+    // then for the Ctrl+C hint and the fresh prompt printed after it, before
+    // typing on.
+    for (line, completed) in [
+        (
+            ".runs submit p --model dry",
+            r"\.runs submit p --model dryrun:dry-model",
+        ),
+        (
+            ".runs submit --model=dry",
+            r"\.runs submit --model=dryrun:dry-model",
+        ),
+        (
+            ".runs submit p --model=dry",
+            r"\.runs submit p --model=dryrun:dry-model",
+        ),
     ] {
         repl.send(format!("{line}\t")).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for(&mut repl, completed);
         repl.send("\x03").unwrap();
+        wait_for(&mut repl, r"To exit, press Ctrl\+D");
+        wait_for(&mut repl, PROMPT);
+    }
+
+    // Malformed lines: Tab offers what it can and the REPL stays up.
+    for (line, echoed) in [
+        (".runs kill --bogus -", r"\.runs kill --bogus -"),
+        (".runs submit -- --", r"\.runs submit -- --"),
+        (".runs group nope -", r"\.runs group nope -"),
+    ] {
+        repl.send(format!("{line}\t")).unwrap();
+        wait_for(&mut repl, echoed);
+        repl.send("\x03").unwrap();
+        wait_for(&mut repl, r"To exit, press Ctrl\+D");
         wait_for(&mut repl, PROMPT);
     }
     repl.send(".runs groups\r").unwrap();
