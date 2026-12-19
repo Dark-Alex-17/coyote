@@ -7,7 +7,7 @@
 
 use super::bundles::{hash_bytes, hash_file};
 use super::conflict_choices::{ConflictChoiceStore, ObsoleteChoice, Remembered};
-use super::install_remote::config_relative_key;
+use super::paths::config_relative_key;
 use crate::prompt::{
     NeedsHuman, PromptCancelled, Prompter, can_ask, require_human, select_closed,
     select_closed_or_cancel,

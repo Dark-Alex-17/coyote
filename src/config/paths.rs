@@ -187,6 +187,13 @@ pub fn conflict_choices_file() -> PathBuf {
     local_dir("conflict-choices.yaml")
 }
 
+/// The config-dir-relative, `/`-separated form of `dst`, or its absolute path
+/// when it lies outside the config dir.
+pub(crate) fn config_relative_key(dst: &Path) -> String {
+    let rel = dst.strip_prefix(config_dir()).unwrap_or(dst);
+    rel.to_string_lossy().replace('\\', "/")
+}
+
 pub fn roles_dir() -> PathBuf {
     match env::var(get_env_name("roles_dir")) {
         Ok(value) => PathBuf::from(value),
@@ -654,6 +661,26 @@ mod tests {
     use serial_test::serial;
     use std::sync::Arc;
     use std::{fs, time};
+
+    #[test]
+    #[serial]
+    fn config_relative_key_strips_the_config_dir() {
+        let guard = TestConfigDirGuard::new("relative-key");
+
+        let key = config_relative_key(&guard.path.join("hooks").join("x.sh"));
+
+        assert_eq!(key, "hooks/x.sh");
+    }
+
+    #[test]
+    #[serial]
+    fn config_relative_key_keeps_a_path_outside_the_config_dir() {
+        let _guard = TestConfigDirGuard::new("relative-key-outside");
+
+        let key = config_relative_key(Path::new("/elsewhere/hooks/x.sh"));
+
+        assert_eq!(key, "/elsewhere/hooks/x.sh");
+    }
 
     #[test]
     fn validate_skill_name_accepts_alphanumerics_and_dashes() {
