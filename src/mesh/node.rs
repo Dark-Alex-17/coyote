@@ -15071,6 +15071,39 @@ mod tests {
         );
     }
 
+    /// A row marked left by a farewell timed earlier than the newest emission held, as a
+    /// farewell timed by this node's clock reads when the instance's clock runs ahead,
+    /// still takes a repeat of that emission as a copy already heard: either kind reads
+    /// `None`, keeps the mark and `last_seen`, and fires nothing.
+    #[test]
+    fn a_repeat_on_a_row_left_before_its_newest_emission_reads_none_and_keeps_the_mark() {
+        let row = LeftRow::new("node-left-before-latest");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(4, false, 3_000, 2_020),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Arrived(LeftRow::at(2_030))),
+            LeftMark::Marked
+        );
+        row.sink.drain();
+
+        for path_response in [false, true] {
+            assert_eq!(
+                row.file_stamped(4, path_response, 3_000, 2_040),
+                None,
+                "a repeat of the newest emission is no sighting"
+            );
+        }
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(2_030)));
+        assert_eq!(record.last_seen, LeftRow::at(2_020));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_020));
+        assert!(row.sink.drain().is_empty(), "a repeat fires nothing");
+    }
+
     /// An announce is weighed against the farewell as both stand: one emitted no later
     /// than `left_at` keeps the mark, however far behind the instance's clock its earlier
     /// announces read.
