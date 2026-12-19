@@ -43,8 +43,7 @@ use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
 use crate::graph::llm::CompletionFuture;
 use crate::mcp::oauth::{
-    MCP_OAUTH_MIN_VALIDITY, McpTokenStatus, SBX_MCP_OAUTH_REFRESH, is_safe_mcp_server_name,
-    load_or_refresh_mcp_token_valid_for,
+    McpTokenStatus, ProxyTokenStatus, is_safe_mcp_server_name, mcp_token_for_proxy,
 };
 use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
 use crate::prompt::{InquirePrompter, Prompter};
@@ -1021,24 +1020,21 @@ async fn resolve_mcp_oauth_token(server: &str) -> Result<String> {
         bail!("Invalid MCP server name '{server}': it must not contain '/', '\\' or '..'");
     }
 
-    match load_or_refresh_mcp_token_valid_for(server, MCP_OAUTH_MIN_VALIDITY).await {
-        McpTokenStatus::Token(token) => Ok(token),
-        McpTokenStatus::NotAuthenticated => bail!(
+    match mcp_token_for_proxy(server).await {
+        ProxyTokenStatus::Fresh(token) => Ok(token),
+        ProxyTokenStatus::Stale(token) => {
+            eprintln!(
+                "Warning: refreshing the OAuth token for MCP server '{server}' failed; serving the current token. Run `coyote --auth-mcp {server}` to re-authenticate"
+            );
+            Ok(token)
+        }
+        ProxyTokenStatus::Unavailable(McpTokenStatus::NotAuthenticated) => bail!(
             "MCP server '{server}' has no stored OAuth token; run `coyote --auth-mcp {server}`"
         ),
-        McpTokenStatus::RefreshFailed => {
-            // A token that outlives sbx's cache window is still safe to serve.
-            match load_or_refresh_mcp_token_valid_for(server, SBX_MCP_OAUTH_REFRESH).await {
-                McpTokenStatus::Token(token) => {
-                    eprintln!(
-                        "Warning: refreshing the OAuth token for MCP server '{server}' failed; serving the current token. Run `coyote --auth-mcp {server}` to re-authenticate"
-                    );
-                    Ok(token)
-                }
-                _ => bail!(
-                    "Failed to refresh the OAuth token for MCP server '{server}'; run `coyote --auth-mcp {server}`"
-                ),
-            }
+        ProxyTokenStatus::Unavailable(McpTokenStatus::RefreshFailed | McpTokenStatus::Token(_)) => {
+            bail!(
+                "Failed to refresh the OAuth token for MCP server '{server}'; run `coyote --auth-mcp {server}`"
+            )
         }
     }
 }

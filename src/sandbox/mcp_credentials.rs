@@ -165,6 +165,16 @@ pub(crate) fn collect_credentials(
     servers: &serde_json::Map<String, Value>,
     oauth_servers: &BTreeSet<String>,
 ) -> Result<Vec<CredentialSpec>> {
+    collect_credentials_with(servers, oauth_servers, &mut |warning| {
+        eprintln!("{warning}")
+    })
+}
+
+fn collect_credentials_with(
+    servers: &serde_json::Map<String, Value>,
+    oauth_servers: &BTreeSet<String>,
+    warn: &mut dyn FnMut(&str),
+) -> Result<Vec<CredentialSpec>> {
     struct Aggregate {
         all_injectable: bool,
         inject: BTreeSet<InjectRule>,
@@ -191,7 +201,7 @@ pub(crate) fn collect_credentials(
                     });
                     oauth_scopes.insert(source, scope);
                 }
-                Err(warning) => eprintln!("{warning}"),
+                Err(warning) => warn(&warning),
             }
         }
         for occurrence in occurrences {
@@ -233,7 +243,7 @@ pub(crate) fn collect_credentials(
     let mut slot_conflicted: BTreeSet<CredentialSource> = BTreeSet::new();
     for ((domain, header), secrets) in &secrets_by_slot {
         if secrets.len() > 1 {
-            eprintln!(
+            warn(&format!(
                 "MCP secrets {} all target the '{header}' header for '{domain}'. The \
                  sandbox proxy cannot tell which one a given request needs, so these \
                  secrets will be provisioned as placeholder-based custom secrets \
@@ -244,7 +254,7 @@ pub(crate) fn collect_credentials(
                     .map(CredentialSource::label)
                     .collect::<Vec<_>>()
                     .join(", ")
-            );
+            ));
             slot_conflicted.extend(secrets.iter().cloned());
         }
     }
@@ -288,6 +298,11 @@ pub(crate) fn collect_credentials(
         let (custom_hosts, custom_allow_entries) = if proxy_managed {
             (Vec::new(), Vec::new())
         } else if let Some(scope) = oauth_scopes.get(&source) {
+            if let CredentialSource::McpOAuth { server } = &source
+                && let Some(warning) = scope.demoted_port_warning(server)
+            {
+                warn(&warning);
+            }
             (vec![scope.host.clone()], vec![scope.domain.clone()])
         } else {
             let mut targets: BTreeSet<String> = BTreeSet::new();
@@ -348,21 +363,35 @@ struct OAuthScope {
     host: String,
 }
 
+impl OAuthScope {
+    /// sbx `set-custom --host` rejects `host:port`, so a demoted OAuth
+    /// credential is registered for the bare host and the server's port is
+    /// dropped.
+    fn demoted_port_warning(&self, server: &str) -> Option<String> {
+        (self.domain != self.host).then(|| {
+            format!(
+                "Warning: the OAuth token for MCP server '{server}' ({}) will be sent to {} on any \
+                 port, because sbx custom-secret targets cannot carry a port.",
+                self.domain, self.host
+            )
+        })
+    }
+}
+
 /// The scope of an OAuth server, or the warning explaining why its token is
 /// not provisioned. The URL scheme decides, never the server's `type`.
 fn oauth_scope(server_name: &str, config: &Value) -> std::result::Result<OAuthScope, String> {
-    let url = config.get("url").and_then(Value::as_str);
-    let Some(domain) = url.and_then(parse_https_domain) else {
+    let Some(domain) = config
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(parse_https_domain)
+    else {
         return Err(format!(
             "MCP server '{server_name}' uses a non-https URL; the sandbox proxy only injects \
              over HTTPS, so its OAuth token is not provisioned"
         ));
     };
-    let Some(host) = url
-        .and_then(|raw| Url::parse(raw).ok())
-        .and_then(|url| url.host_str().map(str::to_string))
-        .filter(|host| is_usable_host(host))
-    else {
+    let Some(host) = server_url_host(config) else {
         return Err(format!(
             "MCP server '{server_name}' has no usable host in its URL, so its OAuth token \
              is not provisioned"
@@ -370,6 +399,16 @@ fn oauth_scope(server_name: &str, config: &Value) -> std::result::Result<OAuthSc
     };
 
     Ok(OAuthScope { domain, host })
+}
+
+/// The bare host of the server's `url`, or None when it is missing, unparseable or unusable.
+fn server_url_host(config: &Value) -> Option<String> {
+    config
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|raw| Url::parse(raw).ok())
+        .and_then(|url| url.host_str().map(str::to_string))
+        .filter(|host| is_usable_host(host))
 }
 
 pub(crate) fn quoted_list<'a, I: IntoIterator<Item = &'a String>>(items: I) -> String {
@@ -531,13 +570,7 @@ pub(crate) fn server_secret_hosts(server: &Value) -> ServerSecretHosts {
     let mut hosts = ServerSecretHosts::default();
     scrape_hosts_value(server, &mut hosts);
 
-    if let Some(host) = server
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(|raw| Url::parse(raw).ok())
-        .and_then(|url| url.host_str().map(str::to_string))
-        .filter(|host| is_usable_host(host))
-    {
+    if let Some(host) = server_url_host(server) {
         hosts.targets.insert(host);
     }
 
@@ -1852,6 +1885,55 @@ mod tests {
             panic!("a placeholder host must not yield an OAuth scope");
         };
         assert!(warning.contains("'tenant'"), "{warning}");
+    }
+
+    fn demoted_oauth_warnings(url: &str) -> Vec<String> {
+        let servers = servers(json!({
+            "h-prod": { "type": "http", "url": url },
+            "h-staging": { "type": "http", "url": url }
+        }));
+        let mut warnings = Vec::new();
+        let credentials = collect_credentials_with(
+            &servers,
+            &oauth_set(&["h-prod", "h-staging"]),
+            &mut |warning| warnings.push(warning.to_string()),
+        )
+        .unwrap();
+        assert!(credentials.iter().all(|c| !c.proxy_managed));
+        warnings
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_a_non_default_port_warns_that_the_port_is_dropped() {
+        let warnings = demoted_oauth_warnings("https://h.example:8443/mcp");
+
+        let Some(warning) = warnings
+            .iter()
+            .find(|w| w.contains("'h-prod'") && w.contains("on any port"))
+        else {
+            panic!("no port warning names 'h-prod': {warnings:?}");
+        };
+
+        assert!(warning.contains("h.example:8443"), "{warning}");
+        assert!(
+            warning.contains("sent to h.example on any port"),
+            "{warning}"
+        );
+        assert_eq!(
+            warning,
+            "Warning: the OAuth token for MCP server 'h-prod' (h.example:8443) will be sent to \
+             h.example on any port, because sbx custom-secret targets cannot carry a port."
+        );
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_the_default_port_does_not_warn() {
+        let warnings = demoted_oauth_warnings("https://h.example/mcp");
+
+        assert!(
+            !warnings.iter().any(|w| w.contains("on any port")),
+            "{warnings:?}"
+        );
     }
 
     #[test]
