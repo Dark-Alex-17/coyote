@@ -36,9 +36,25 @@ const OPTIONAL_VALUE_FLAGS: [&str; 4] = ["--run-kill", "--run-wait", "--run-star
 const REQUIRED_VALUE_FLAGS: [&str; 4] =
     ["--run-show", "--run-log", "--run-follow", "--run-enqueue"];
 
-const RUNS_VERBS: [&str; 16] = [
-    "submit", "list", "show", "log", "follow", "wait", "start", "pause", "kill", "rerun", "remove",
-    "stash", "enqueue", "clean", "groups", "group",
+const RUNS_VERBS: [&str; 18] = [
+    "submit",
+    "list",
+    "show",
+    "log",
+    "follow",
+    "wait",
+    "start",
+    "pause",
+    "kill",
+    "rerun",
+    "remove",
+    "stash",
+    "enqueue",
+    "clean",
+    "groups",
+    "group",
+    "install-daemon",
+    "uninstall-daemon",
 ];
 
 /// `coyote runs` lines whose last word completes to run ids or groups.

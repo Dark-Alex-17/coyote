@@ -9,6 +9,7 @@ pub(crate) mod engine;
 pub(crate) mod exec;
 pub(crate) mod format;
 pub(crate) mod log;
+pub(crate) mod login;
 pub(crate) mod model;
 pub(crate) mod paths;
 pub(crate) mod records;
