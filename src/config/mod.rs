@@ -41,6 +41,7 @@ mod skill;
 mod skill_policy;
 mod skill_registry;
 pub(crate) mod todo;
+pub(crate) mod todo_state;
 mod tool_scope;
 pub(crate) mod ui_kind;
 mod ui_mode;

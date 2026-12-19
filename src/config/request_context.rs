@@ -19,7 +19,7 @@ use super::skill_registry::{
     AgentToolGate, SkillBodyMode, SkillRegistry, grants_cover_tool, skill_instructions_block,
     strip_skill_blocks,
 };
-use super::todo::TodoList;
+use super::todo_state::TodoState;
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
@@ -1550,15 +1550,12 @@ pub struct RequestContext {
     pub run_stats: Arc<RunStats>,
     pub notification_queue: Arc<NotificationQueue>,
     pub current_depth: usize,
-    pub auto_continue_count: usize,
     pub pending_tasks_guardrail_count: u32,
-    pub todo_list: TodoList,
+    pub(in crate::config) todo: TodoState,
     /// The notices the full-screen UI filed, kept in the session as the
     /// todo list is.
     pub notices: NoticeStore,
     pub skill_registry: SkillRegistry,
-    pub last_continuation_response: Option<String>,
-    pub auto_continue_paused: Option<String>,
     pub pending_prefill: Option<String>,
     /// The images `pending_prefill`'s `[Image #N]` placeholders name. The
     /// REPL drops them when it takes the text: only the TUI sends image
@@ -1665,13 +1662,10 @@ impl RequestContext {
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
             notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
@@ -1772,13 +1766,10 @@ impl RequestContext {
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
             notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
@@ -1912,13 +1903,10 @@ impl RequestContext {
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
             current_depth: self.current_depth,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: self.todo_list.clone(),
+            todo: self.todo.for_branch(),
             notices: self.notices.clone(),
             skill_registry: self.skill_registry.clone(),
-            last_continuation_response: None,
-            auto_continue_paused: self.auto_continue_paused.clone(),
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
@@ -2003,13 +1991,10 @@ impl RequestContext {
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
             notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
@@ -2199,54 +2184,50 @@ impl RequestContext {
         &self.app.rag_cache
     }
 
-    pub fn init_todo_list(&mut self, goal: &str) {
-        self.todo_list = TodoList::new(goal);
-        self.auto_continue_paused = None;
+    pub fn todo(&self) -> &TodoState {
+        &self.todo
+    }
+
+    /// The only way to change todo state. Afterwards it always mirrors the
+    /// state into the session (Session::sync_todo_state is equality-guarded,
+    /// so an unchanged state never dirties it), and publishes TodoUpdated
+    /// (root context only) when the list changed.
+    pub fn edit_todos<R>(&mut self, f: impl FnOnce(&mut TodoState) -> R) -> R {
+        let before = self.todo.list_rev();
+        let out = f(&mut self.todo);
         self.sync_todo_state_to_session();
-        self.publish_todo_update();
+        if self.todo.list_rev() != before {
+            self.publish_todo_update();
+        }
+        out
+    }
+
+    pub fn init_todo_list(&mut self, goal: &str) {
+        self.edit_todos(|t| t.init(goal));
     }
 
     pub fn add_todo(&mut self, task: &str) -> usize {
-        let id = self.todo_list.add(task);
-        self.sync_todo_state_to_session();
-        self.publish_todo_update();
-        id
+        self.edit_todos(|t| t.add(task))
     }
 
     pub fn mark_todo_done(&mut self, id: usize) -> bool {
-        let marked = self.todo_list.mark_done(id);
-        self.sync_todo_state_to_session();
-        if marked {
-            self.publish_todo_update();
-        }
-        marked
+        self.edit_todos(|t| t.mark_done(id))
     }
 
     pub fn clear_todo_list(&mut self) {
-        self.todo_list.clear();
-        self.auto_continue_count = 0;
-        self.auto_continue_paused = None;
-        self.sync_todo_state_to_session();
-        self.publish_todo_update();
-    }
-
-    pub(crate) fn replace_todo_list(&mut self, list: TodoList) {
-        self.todo_list = list;
-        self.publish_todo_update();
+        self.edit_todos(TodoState::clear);
     }
 
     pub fn increment_auto_continue_count(&mut self) {
-        self.auto_continue_count += 1;
+        self.edit_todos(TodoState::note_continue);
     }
 
     pub fn pause_auto_continue(&mut self, reason: &str) {
-        self.auto_continue_paused = Some(reason.to_string());
-        self.sync_todo_state_to_session();
+        self.edit_todos(|t| t.pause(reason));
     }
 
     pub fn resume_auto_continue(&mut self) {
-        self.auto_continue_paused = None;
-        self.sync_todo_state_to_session();
+        self.edit_todos(TodoState::resume);
     }
 
     /// Eagerly mirrors todo state into the session copy so every save path
@@ -2254,7 +2235,7 @@ impl RequestContext {
     /// state without each needing its own sync step.
     fn sync_todo_state_to_session(&mut self) {
         if let Some(session) = self.session.as_mut() {
-            session.sync_todo_state(&self.todo_list, self.auto_continue_paused.as_deref());
+            session.sync_todo_state(&self.todo);
         }
     }
 
@@ -2289,18 +2270,13 @@ impl RequestContext {
     fn publish_todo_update(&self) {
         if self.self_agent_id.is_none() {
             events::bus().publish(Event::TodoUpdated {
-                items: self.todo_list.todos.clone(),
+                items: self.todo.list().todos.clone(),
             });
         }
     }
 
     pub fn reset_continuation_count(&mut self) {
-        self.auto_continue_count = 0;
-        self.last_continuation_response = None;
-    }
-
-    pub fn set_last_continuation_response(&mut self, response: String) {
-        self.last_continuation_response = Some(response);
+        self.edit_todos(TodoState::end_turn);
     }
 
     pub fn state(&self) -> StateFlags {
@@ -2462,11 +2438,11 @@ impl RequestContext {
             );
         }
 
-        if self.todo_list.is_empty() {
+        if self.todo.list().is_empty() {
             return Ok("No todos in the running list.\n".to_string());
         }
 
-        let mut out = self.todo_list.render_for_model();
+        let mut out = self.todo.list().render_for_model();
         out.push('\n');
         Ok(out)
     }
@@ -2817,8 +2793,7 @@ impl RequestContext {
             self.discontinuous_last_message();
             self.last_graph_branch = None;
             self.graph_chat_fc_warned = false;
-            self.replace_todo_list(TodoList::default());
-            self.auto_continue_paused = None;
+            self.edit_todos(TodoState::reset);
             self.notices = NoticeStore::default();
             if let Some(delegate) = self.delegate_agent_mut() {
                 delegate.exit_session();
@@ -9589,17 +9564,12 @@ impl RequestContext {
         self.graph_chat_fc_warned = false;
         // Adopt the session's todo state wholesale: a session without any todo
         // state resets ctx to defaults, so nothing leaks across a session switch.
-        let (todo_list, auto_continue_paused) = match &self.session {
-            Some(session) => (
-                session.todo_list().clone(),
-                session.auto_continue_paused().map(str::to_string),
-            ),
-            // Structurally unreachable today (both arms above assign Some);
-            // kept so the no-leakage reset stays explicit.
-            None => (TodoList::default(), None),
-        };
-        self.replace_todo_list(todo_list);
-        self.auto_continue_paused = auto_continue_paused;
+        let saved = self
+            .session
+            .as_ref()
+            .map(Session::saved_todo_state)
+            .unwrap_or_default();
+        self.edit_todos(|t| t.adopt(saved));
         self.notices = self
             .session
             .as_ref()
@@ -9813,12 +9783,7 @@ impl RequestContext {
         self.self_agent_id = None;
         self.parent_supervisor = None;
         self.current_depth = 0;
-        self.auto_continue_count = 0;
-        self.replace_todo_list(TodoList::default());
-        self.auto_continue_paused = None;
-        // Defensive: the already-in-a-session bail above guarantees no session
-        // is attached here; this sync only matters if that bail is relaxed.
-        self.sync_todo_state_to_session();
+        self.edit_todos(TodoState::reset);
 
         let mut session_rebuild = None;
         let seated = if let Some(session_name) = session_name.as_deref() {
@@ -10034,10 +9999,8 @@ impl RequestContext {
             self.escalation_queue = None;
             self.notification_queue = Arc::new(NotificationQueue::new());
             self.current_depth = 0;
-            self.auto_continue_count = 0;
             self.pending_tasks_guardrail_count = 0;
-            self.replace_todo_list(TodoList::default());
-            self.auto_continue_paused = None;
+            self.edit_todos(TodoState::reset);
             self.last_graph_branch = None;
             self.graph_chat_fc_warned = false;
             // The values the agent was started with stay seated for its
@@ -10517,10 +10480,10 @@ impl RequestContext {
             .clone()
             .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
 
-        let todo_prefix = if self.auto_continue_config().enabled && !self.todo_list.is_empty() {
+        let todo_prefix = if self.auto_continue_config().enabled && !self.todo.list().is_empty() {
             format!(
                 "[ACTIVE TODO LIST]\n{}\n\n",
-                self.todo_list.render_for_model()
+                self.todo.list().render_for_model()
             )
         } else {
             String::new()
@@ -11708,6 +11671,7 @@ mod tests {
     use crate::config::reserved_agents::{
         BuiltinAgentUnavailable, BuiltinSourceGuard, FixedDirSource,
     };
+    use crate::config::todo::TodoList;
     use crate::config::tool_scope::test_fixtures::{FixtureServer, fixture_runtime};
     use crate::config::{AppState, SESSIONS_DIR_NAME, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
     use crate::function::jobs::RingBuf;
@@ -12815,28 +12779,52 @@ mod tests {
 
     #[test]
     #[serial]
-    fn replace_todo_list_publishes_on_root_and_not_on_child() {
-        let mut root = create_test_ctx();
-        let mut replacement = TodoList::new("g");
-        replacement.add("replace-probe-x7x");
+    fn edit_todos_publishes_root_list_changes_and_syncs_saved_changes() {
+        const PROBE: &str = "edit-todos-probe-x7x";
+        type Edit = fn(&mut TodoState);
+        let edits: [(&str, Edit, bool, bool); 3] = [
+            (
+                "list change",
+                |t| {
+                    t.add("edit-todos-added-x7x");
+                },
+                true,
+                true,
+            ),
+            ("pause-only change", |t| t.pause("why"), false, true),
+            ("no change", |_| {}, false, false),
+        ];
         let recording = crate::events::RecordingSink::install();
+        for child in [false, true] {
+            for with_session in [false, true] {
+                for (name, edit, list_changed, saved_changed) in edits {
+                    let case = format!("child={child} session={with_session} {name}");
+                    let mut ctx = create_test_ctx();
+                    if child {
+                        ctx.self_agent_id = Some("agent-todo-x7x".into());
+                    }
+                    let mut list = TodoList::new("g");
+                    list.add(PROBE);
+                    ctx.edit_todos(|t| t.adopt(TodoState::from_saved(list, None)));
+                    if with_session {
+                        // A YAML round trip yields a clean session that already
+                        // mirrors the context's state.
+                        let mut session = Session::default();
+                        session.sync_todo_state(ctx.todo());
+                        let yaml = serde_yaml::to_string(&session).unwrap();
+                        ctx.session = Some(serde_yaml::from_str(&yaml).unwrap());
+                    }
+                    todo_updates_bearing(&recording, PROBE);
 
-        root.replace_todo_list(replacement.clone());
+                    ctx.edit_todos(edit);
 
-        let updates = todo_updates_bearing(&recording, "replace-probe-x7x");
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0], replacement.todos);
-        assert_eq!(root.todo_list, replacement);
-
-        let mut child = create_test_ctx();
-        child.self_agent_id = Some("agent-todo-x7x".into());
-        let mut replacement = TodoList::new("g");
-        replacement.add("replace-child-probe-x7x");
-
-        child.replace_todo_list(replacement.clone());
-
-        assert!(todo_updates_bearing(&recording, "replace-child-probe-x7x").is_empty());
-        assert_eq!(child.todo_list, replacement);
+                    let published = !todo_updates_bearing(&recording, PROBE).is_empty();
+                    assert_eq!(published, !child && list_changed, "{case}");
+                    let dirty = ctx.session.as_ref().is_some_and(Session::dirty);
+                    assert_eq!(dirty, with_session && saved_changed, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -19338,7 +19326,7 @@ mod tests {
         ctx.set_last_graph_branch(graph::route::Branch::Chat, false);
         ctx.graph_chat_fc_warned = true;
         ctx.init_todo_list("Ship feature");
-        ctx.auto_continue_paused = Some("Which database?".to_string());
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         let err = ctx.exit_session().unwrap_err();
 
@@ -19350,8 +19338,8 @@ mod tests {
         assert!(!ctx.last_message.as_ref().unwrap().continuous);
         assert_eq!(ctx.last_graph_branch, None);
         assert!(!ctx.graph_chat_fc_warned);
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
     }
 
     /// `last_message` keeps the request-only patch and preamble, but leaving
@@ -28309,9 +28297,36 @@ mod tests {
 
         run_async(ctx.use_session(&app, Some("with-todos"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list.goal, "Ship feature");
-        assert_eq!(ctx.todo_list.todos.len(), 1);
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
+        assert_eq!(ctx.todo().list().goal, "Ship feature");
+        assert_eq!(ctx.todo().list().todos.len(), 1);
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
+    }
+
+    #[test]
+    #[serial]
+    fn use_session_with_the_same_todo_state_leaves_it_clean_and_publishes_once() {
+        const PROBE: &str = "switch-probe-x7x";
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.init_todo_list("Ship feature");
+        ctx.add_todo(PROBE);
+        ctx.pause_auto_continue("Which database?");
+        let session_path = ctx.session_file("same-todos");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            format!(
+                "model: test-seeded:test-chat\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n    - id: 1\n      desc: {PROBE}\n      done: false\nauto_continue_paused: Which database?\n"
+            ),
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        let recording = crate::events::RecordingSink::install();
+
+        run_async(ctx.use_session(&app, Some("same-todos"), utils::create_abort_signal())).unwrap();
+
+        assert_eq!(todo_updates_bearing(&recording, PROBE).len(), 1);
+        assert!(!ctx.session.as_ref().unwrap().dirty());
     }
 
     #[test]
@@ -28333,8 +28348,8 @@ mod tests {
 
         run_async(ctx.use_session(&app, Some("plain"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
     }
 
     #[test]
@@ -28349,8 +28364,8 @@ mod tests {
 
         run_async(ctx.use_session(&app, Some("mid-task"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list.goal, "Ship feature");
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
+        assert_eq!(ctx.todo().list().goal, "Ship feature");
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.todo_list().goal, "Ship feature");
         assert_eq!(session.auto_continue_paused(), Some("Which database?"));
@@ -28364,12 +28379,12 @@ mod tests {
         write_paused_todo_session(&ctx, "paused");
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("paused"), utils::create_abort_signal())).unwrap();
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-        assert!(ctx.todo_list.has_incomplete());
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
+        assert!(ctx.todo().list().has_incomplete());
 
         ctx.resume_auto_continue();
 
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
         assert!(
             ctx.session
                 .as_ref()
@@ -28389,13 +28404,13 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("paused-exit"), utils::create_abort_signal()))
             .unwrap();
-        assert!(ctx.auto_continue_paused.is_some());
+        assert!(ctx.todo().paused().is_some());
 
         ctx.exit_session().unwrap();
 
         assert!(ctx.session.is_none());
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
     }
 
     fn knock_filed() -> NoticeChange {
@@ -33413,8 +33428,8 @@ mod tests {
         let abort = utils::create_abort_signal();
         run_async(ctx.use_agent(&app, &agent_name, Some("agent_session"), abort)).unwrap();
 
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
         let session = ctx.session.as_ref().expect("agent session should engage");
         assert!(
             session.todo_list().is_default(),

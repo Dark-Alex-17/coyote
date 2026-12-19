@@ -131,7 +131,7 @@ impl RequestContext {
             model,
             prompt: self.app.config.mesh.digest_prompt().to_string(),
             covered_messages: digest_message_count(session),
-            todo: render_todo(&self.todo_list)
+            todo: render_todo(self.todo().list())
                 .and_then(|todo| sanitize_block(&todo, DIGEST_TODO_MAX_CHARS)),
             usage: DigestUsage {
                 app: self.app.config.clone(),
@@ -585,7 +585,7 @@ impl MeshDigestDriver {
         }
         let grew = len >= covered + MESH_DIGEST_MIN_NEW_MESSAGES;
         let shrunk = len < covered.max(self.pending_covered.unwrap_or(0));
-        let todo_changed = ctx.todo_list != self.last_todo;
+        let todo_changed = *ctx.todo().list() != self.last_todo;
         if shrunk {
             self.clear(&app.mesh);
         }
@@ -612,7 +612,7 @@ impl MeshDigestDriver {
         }
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
         let request = ctx.mesh_digest_request()?;
-        self.last_todo = ctx.todo_list.clone();
+        self.last_todo = ctx.todo().list().clone();
         Some(PlannedDigest {
             request,
             mesh: Arc::clone(&app.mesh),
@@ -1634,7 +1634,7 @@ mod tests {
             let at = start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
             {
                 let mut turn = ctx.write();
-                turn.todo_list.add("write the seam");
+                turn.edit_todos(|t| t.add("write the seam"));
                 driver.maybe_refresh_in_turn(&turn, at, model.fetch(FIXED_DIGEST));
             }
             wait_for_task(&mut driver).await;
@@ -1805,7 +1805,7 @@ mod tests {
             {
                 let mut turn = ctx.write();
                 assert!(turn.enter_delegate_turn());
-                turn.todo_list.add("write the seam");
+                turn.edit_todos(|t| t.add("write the seam"));
                 driver.maybe_refresh_in_turn(
                     &turn,
                     start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1),
@@ -1851,7 +1851,7 @@ mod tests {
                     "nothing changed since the last digest"
                 );
 
-                turn.todo_list.add("write the seam");
+                turn.edit_todos(|t| t.add("write the seam"));
                 driver.maybe_refresh_in_turn(
                     &turn,
                     start + MESH_DIGEST_MIN_INTERVAL / 2,
@@ -1915,7 +1915,7 @@ mod tests {
             let in_turn_at = start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
             {
                 let mut turn = ctx.write();
-                turn.todo_list.add("write the seam");
+                turn.edit_todos(|t| t.add("write the seam"));
                 driver.maybe_refresh_in_turn(&turn, in_turn_at, model.fetch(FIXED_DIGEST));
             }
             wait_for_task(&mut driver).await;
@@ -1958,7 +1958,7 @@ mod tests {
         async fn the_first_turn_seeded_as_the_repl_does_digests_in_turn() {
             let mut ctx = test_ctx(MeshBrief::Auto);
             add_n_turns(&mut ctx, 4);
-            ctx.todo_list.add("write the seam");
+            ctx.edit_todos(|t| t.add("write the seam"));
             let model = Arc::new(FakeModel::default());
             let mut driver = MeshDigestDriver::without_node_gate();
             let now = Instant::now();
@@ -1977,7 +1977,7 @@ mod tests {
         async fn a_busy_driver_skips_the_progress_point() {
             let mut ctx = test_ctx(MeshBrief::Auto);
             add_n_turns(&mut ctx, 4);
-            ctx.todo_list.add("write the seam");
+            ctx.edit_todos(|t| t.add("write the seam"));
             let hook = Arc::new(parking_lot::Mutex::new(
                 MeshDigestDriver::without_node_gate(),
             ));
@@ -2011,7 +2011,7 @@ mod tests {
             let mut ctx = test_ctx(MeshBrief::Auto);
             Arc::get_mut(&mut ctx.app).unwrap().mesh = Arc::new(MeshSlot::without_node_gate());
             add_n_turns(&mut ctx, 4);
-            ctx.todo_list.add("write the seam");
+            ctx.edit_todos(|t| t.add("write the seam"));
             let shared_ctx = shared(ctx);
             let model = Arc::new(FakeModel::default());
             let mut driver = MeshDigestDriver::without_node_gate();
@@ -2922,7 +2922,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn transcript_never_reaches_the_brief_or_the_card() {
         let mut ctx = test_ctx(MeshBrief::Auto);
-        ctx.todo_list.goal = String::new();
         add_turns(
             &mut ctx,
             &[
@@ -2994,7 +2993,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn brief_off_spends_no_tokens() {
         let mut ctx = test_ctx(MeshBrief::Off);
-        ctx.todo_list.goal = String::new();
         add_turns(
             &mut ctx,
             &[

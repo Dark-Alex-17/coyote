@@ -1090,8 +1090,8 @@ impl App {
             self.forget_pasted_images();
             self.pasted_images = std::mem::take(&mut ctx.pending_prefill_images);
         }
-        self.todo
-            .set(ctx.todo_list.goal.clone(), ctx.todo_list.todos.clone());
+        let todo = ctx.todo().list();
+        self.todo.set(todo.goal.clone(), todo.todos.clone());
         self.notices.sync_with(ctx);
         // Read again on every return, never kept from the start: `.agent`
         // swaps the supervisor and drops the queue. The queue is made here

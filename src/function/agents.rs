@@ -1121,9 +1121,9 @@ fn todo_continuation_prompt(ctx: &mut RequestContext) -> Option<String> {
     let config = ctx.auto_continue_config();
     if !ctx.app.config.function_calling_support
         || !config.enabled
-        || ctx.auto_continue_count >= config.max_continues
-        || !ctx.todo_list.has_incomplete()
-        || ctx.auto_continue_paused.is_some()
+        || ctx.todo().continues() >= config.max_continues
+        || !ctx.todo().list().has_incomplete()
+        || ctx.todo().paused().is_some()
     {
         return None;
     }
@@ -1131,9 +1131,9 @@ fn todo_continuation_prompt(ctx: &mut RequestContext) -> Option<String> {
     ctx.increment_auto_continue_count();
     debug!(
         "Auto-continuing child agent ({}/{}): {} incomplete todo(s) remain",
-        ctx.auto_continue_count,
+        ctx.todo().continues(),
         config.max_continues,
-        ctx.todo_list.incomplete_count()
+        ctx.todo().list().incomplete_count()
     );
 
     let prompt = config
@@ -1141,7 +1141,10 @@ fn todo_continuation_prompt(ctx: &mut RequestContext) -> Option<String> {
         .as_deref()
         .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
 
-    Some(format!("{prompt}\n\n{}", ctx.todo_list.render_for_model()))
+    Some(format!(
+        "{prompt}\n\n{}",
+        ctx.todo().list().render_for_model()
+    ))
 }
 
 fn render_teammate_roster(self_id: &str, registry: &PeerRegistry) -> String {
@@ -14925,7 +14928,7 @@ mod tests {
 
         assert!(prompt.contains("TODO CONTINUATION"), "{prompt}");
         assert!(prompt.contains("build the thing"), "{prompt}");
-        assert_eq!(ctx.auto_continue_count, 1);
+        assert_eq!(ctx.todo().continues(), 1);
     }
 
     #[test]
@@ -14946,7 +14949,8 @@ mod tests {
         assert!(todo_continuation_prompt(&mut ctx).is_some());
 
         // Continuation cap reached → run may end.
-        ctx.auto_continue_count = ctx.auto_continue_config().max_continues;
+        let max = ctx.auto_continue_config().max_continues;
+        ctx.edit_todos(|t| t.set_continues(max));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
 
         // Auto-continue disabled → run may end even with incomplete todos.

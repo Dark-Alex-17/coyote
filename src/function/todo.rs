@@ -184,7 +184,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             }
         }
         "list" => {
-            let list = &ctx.todo_list;
+            let list = ctx.todo().list();
             if list.is_empty() {
                 Ok(json!({"goal": "", "todos": []}))
             } else {
@@ -263,7 +263,7 @@ mod tests {
 
         let error = result["error"].as_str().unwrap();
         assert!(error.contains("requires an active session"));
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
     }
 
     fn auto_continue_ctx() -> RequestContext {
@@ -356,7 +356,7 @@ mod tests {
 
         let updates = todo_updates(&recording);
         assert!(bearing(&updates, PROBE).is_empty());
-        assert_eq!(ctx.todo_list.todos.len(), 1);
+        assert_eq!(ctx.todo().list().todos.len(), 1);
     }
 
     #[test]
@@ -374,7 +374,7 @@ mod tests {
         let error = result["error"].as_str().unwrap();
         assert!(error.contains("graph llm nodes"));
         assert!(
-            ctx.todo_list.is_default(),
+            ctx.todo().list().is_default(),
             "the guard must fire before any todo state mutation (goal included)"
         );
 
@@ -413,6 +413,6 @@ mod tests {
                 "{action}: {result}"
             );
         }
-        assert!(ctx.todo_list.is_default());
+        assert!(ctx.todo().list().is_default());
     }
 }

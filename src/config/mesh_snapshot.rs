@@ -17,13 +17,13 @@ impl RequestContext {
     /// `mesh_snapshot` as seen from `cwd`.
     pub fn mesh_snapshot_at(&self, cwd: PathBuf, state: TurnState) -> MeshSnapshot {
         let repo = RepoInfo::discover(&cwd);
-        let goal = self.todo_list.goal.trim();
+        let goal = self.todo().list().goal.trim();
         let brief = self.app.mesh.brief();
         MeshSnapshot {
             objective: (!goal.is_empty()).then(|| goal.to_string()),
             state,
             repo,
-            todo: self.todo_list.clone(),
+            todo: self.todo().list().clone(),
             brief: BriefState {
                 mode: self.app.config.mesh.brief,
                 text: brief.as_ref().map(|brief| brief.text.clone()),
@@ -125,14 +125,16 @@ mod tests {
     #[test]
     fn capture_maps_the_context_fields() {
         let mut ctx = create_test_ctx();
-        ctx.todo_list.goal = "ship it".into();
-        ctx.todo_list.add("write the seam");
+        ctx.edit_todos(|t| {
+            t.init("ship it");
+        });
+        ctx.edit_todos(|t| t.add("write the seam"));
         let state = TurnState::working_now();
 
         let snap = ctx.mesh_snapshot(state);
 
         assert_eq!(snap.objective.as_deref(), Some("ship it"));
-        assert_eq!(snap.todo, ctx.todo_list);
+        assert_eq!(snap.todo, *ctx.todo().list());
         assert_eq!(snap.state, state);
         assert_eq!(snap.brief.mode, ctx.app.config.mesh.brief);
         assert_eq!(snap.brief.text, None);
@@ -145,7 +147,9 @@ mod tests {
     #[test]
     fn blank_goal_means_no_objective() {
         let mut ctx = create_test_ctx();
-        ctx.todo_list.goal = "   ".into();
+        ctx.edit_todos(|t| {
+            t.init("   ");
+        });
         assert_eq!(ctx.mesh_snapshot(TurnState::idle_now()).objective, None);
     }
 
@@ -196,7 +200,9 @@ mod tests {
         let mut ctx = create_test_ctx();
         let working = TurnState::working_now();
         publish_mesh_snapshot(&ctx, working);
-        ctx.todo_list.goal = "new goal".into();
+        ctx.edit_todos(|t| {
+            t.init("new goal");
+        });
 
         refresh_mesh_snapshot(&ctx);
 
@@ -527,11 +533,11 @@ mod progress_point_tests {
         publish_mesh_snapshot(&ctx, TurnState::working_now());
         let start = Instant::now();
 
-        ctx.todo_list.add("first");
+        ctx.edit_todos(|t| t.add("first"));
         mesh_progress_point_at(&ctx, start);
         assert_eq!(published(&ctx).todo.todos.len(), 1);
 
-        ctx.todo_list.add("second");
+        ctx.edit_todos(|t| t.add("second"));
         mesh_progress_point_at(
             &ctx,
             start + MESH_PROGRESS_MIN_INTERVAL - Duration::from_millis(1),
@@ -547,7 +553,7 @@ mod progress_point_tests {
         let mut ctx = todo_ctx();
         let working = TurnState::working_now();
         publish_mesh_snapshot(&ctx, working);
-        ctx.todo_list.add("first");
+        ctx.edit_todos(|t| t.add("first"));
 
         mesh_progress_point_at(&ctx, Instant::now());
 
@@ -576,7 +582,7 @@ mod progress_point_tests {
             ctx.app.mesh.progress_capture_due_at(Instant::now()),
             "a batch claimed the progress clock"
         );
-        assert_eq!(ctx.todo_list.todos.len(), 2);
+        assert_eq!(ctx.todo().list().todos.len(), 2);
     }
 
     #[tokio::test]
@@ -601,7 +607,7 @@ mod progress_point_tests {
             1,
             "only the first batch was captured"
         );
-        assert_eq!(ctx.todo_list.todos.len(), 10);
+        assert_eq!(ctx.todo().list().todos.len(), 10);
         let pending = ctx
             .app
             .mesh
@@ -618,13 +624,13 @@ mod progress_point_tests {
     async fn a_throttled_change_is_published_when_the_interval_ends() {
         let mut ctx = todo_ctx();
         publish_mesh_snapshot(&ctx, TurnState::working_now());
-        ctx.todo_list.add("first");
+        ctx.edit_todos(|t| t.add("first"));
         mesh_progress_point_at(&ctx, Instant::now());
         let first = published(&ctx);
         assert_eq!(first.todo.todos.len(), 1);
 
         tokio::time::advance(Duration::from_secs(2)).await;
-        ctx.todo_list.add("second");
+        ctx.edit_todos(|t| t.add("second"));
         mesh_progress_point_at(&ctx, Instant::now());
         assert!(Arc::ptr_eq(&published(&ctx), &first), "too soon to publish");
 
@@ -643,7 +649,7 @@ mod progress_point_tests {
         let mut ctx = todo_ctx();
         publish_mesh_snapshot(&ctx, TurnState::working_now());
         mesh_progress_point_at(&ctx, Instant::now());
-        ctx.todo_list.add("first");
+        ctx.edit_todos(|t| t.add("first"));
         mesh_progress_point_at(&ctx, Instant::now());
         assert!(ctx.app.mesh.pending_progress_for_tests().is_some());
 
@@ -691,20 +697,20 @@ mod progress_point_tests {
     #[test]
     fn a_forked_branch_publishes_the_roots_todo_list() {
         let mut root = todo_ctx();
-        root.todo_list.add("the root's task");
+        root.edit_todos(|t| t.add("the root's task"));
 
         let branch = root.fork_for_branch();
 
         assert!(branch.owns_mesh_session());
         assert!(Arc::ptr_eq(&branch.app.mesh, &root.app.mesh));
         // Todo tools are refused in graph llm nodes, so a branch never edits its copy.
-        assert_eq!(branch.todo_list, root.todo_list);
+        assert_eq!(branch.todo().list(), root.todo().list());
     }
 
     #[tokio::test]
     async fn a_real_child_context_never_reaches_the_roots_slot() {
         let mut root = todo_ctx();
-        root.todo_list.add("the root's task");
+        root.edit_todos(|t| t.add("the root's task"));
         publish_mesh_snapshot(&root, TurnState::working_now());
         let before = published(&root);
         let mut child = RequestContext::new_for_child(
@@ -720,7 +726,11 @@ mod progress_point_tests {
 
         add_todo_batch(&mut child, "the child's task").await;
 
-        assert_eq!(child.todo_list.todos.len(), 1, "the child ran its batch");
+        assert_eq!(
+            child.todo().list().todos.len(),
+            1,
+            "the child ran its batch"
+        );
         assert!(Arc::ptr_eq(&published(&root), &before));
         assert!(child.app.mesh.snapshot().is_none());
     }
@@ -728,7 +738,7 @@ mod progress_point_tests {
     #[tokio::test]
     async fn an_envoy_or_child_batch_on_the_shared_slot_leaves_the_snapshot_alone() {
         let mut root = todo_ctx();
-        root.todo_list.add("the root's task");
+        root.edit_todos(|t| t.add("the root's task"));
         publish_mesh_snapshot(&root, TurnState::working_now());
         let before = published(&root);
 
@@ -741,7 +751,11 @@ mod progress_point_tests {
 
             add_todo_batch(&mut other, agent_id).await;
 
-            assert_eq!(other.todo_list.todos.len(), 1, "{agent_id} ran its batch");
+            assert_eq!(
+                other.todo().list().todos.len(),
+                1,
+                "{agent_id} ran its batch"
+            );
             let after = published(&root);
             assert!(Arc::ptr_eq(&after, &before), "{agent_id} published");
             assert_eq!(after.todo, before.todo);

@@ -10450,7 +10450,7 @@ mod tests {
         let out = run_async(call_with_args("todo__pause", json!({"reason": "   "})).eval(&mut ctx))
             .unwrap();
         assert_eq!(out["error"], "reason is required");
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
 
         // A real reason pauses auto-continue, preserving the todo list.
         run_async(call_with_args("todo__init", json!({"goal": "ship"})).eval(&mut ctx)).unwrap();
@@ -10460,23 +10460,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(out["status"], "ok");
-        assert_eq!(
-            ctx.auto_continue_paused.as_deref(),
-            Some("need prod API key")
-        );
-        assert!(ctx.todo_list.has_incomplete());
+        assert_eq!(ctx.todo().paused(), Some("need prod API key"));
+        assert!(ctx.todo().list().has_incomplete());
 
         // The next real user message lifts the pause.
         ctx.resume_auto_continue();
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
 
         // Re-initializing or clearing the list also lifts a stale pause.
         ctx.pause_auto_continue("stale");
         run_async(call_with_args("todo__init", json!({"goal": "new"})).eval(&mut ctx)).unwrap();
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
         ctx.pause_auto_continue("stale again");
         run_async(call_with_args("todo__clear", json!({})).eval(&mut ctx)).unwrap();
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
     }
 
     /// Subagents are driven to completion autonomously: their turn boundary
@@ -10505,7 +10502,7 @@ mod tests {
         let err = out["error"].as_str().unwrap();
         assert!(err.contains("unavailable to subagents"), "{err}");
         assert!(err.contains("user__"), "{err}");
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
     }
 
     #[test]

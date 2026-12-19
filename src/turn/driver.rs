@@ -341,11 +341,10 @@ impl TurnDriver<'_> {
             if do_continue {
                 let full_prompt = {
                     let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo_list.render_for_model();
-                    let remaining = ctx.todo_list.incomplete_count();
-                    ctx.set_last_continuation_response(output.clone());
+                    let todo_state = ctx.todo().list().render_for_model();
+                    let remaining = ctx.todo().list().incomplete_count();
                     ctx.increment_auto_continue_count();
-                    let count = ctx.auto_continue_count;
+                    let count = ctx.todo().continues();
                     let max = config.max_continues;
 
                     let prompt = config
@@ -385,10 +384,10 @@ impl TurnDriver<'_> {
             if compression.fired && agent_can_continue_after_compress {
                 let full_prompt = {
                     let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo_list.render_for_model();
-                    let remaining = ctx.todo_list.incomplete_count();
+                    let todo_state = ctx.todo().list().render_for_model();
+                    let remaining = ctx.todo().list().incomplete_count();
                     ctx.increment_auto_continue_count();
-                    let count = ctx.auto_continue_count;
+                    let count = ctx.todo().continues();
                     let max = config.max_continues;
 
                     let prompt = config
@@ -665,9 +664,9 @@ fn should_continue(ctx: &RequestContext) -> bool {
     let config = ctx.auto_continue_config();
     ctx.app.config.function_calling_support
         && config.enabled
-        && ctx.auto_continue_count < config.max_continues
-        && ctx.todo_list.has_incomplete()
-        && ctx.auto_continue_paused.is_none()
+        && ctx.todo().continues() < config.max_continues
+        && ctx.todo().list().has_incomplete()
+        && ctx.todo().paused().is_none()
 }
 
 pub(crate) fn reset_continuation(ctx: &mut RequestContext) {
@@ -680,11 +679,11 @@ pub(crate) fn spawn_turn_interrupt_bridge(abort_signal: &AbortSignal) -> TaskCan
 }
 
 pub(crate) fn pause_banner_text(ctx: &RequestContext) -> Option<String> {
-    let reason = ctx.auto_continue_paused.as_deref()?;
-    if !ctx.todo_list.has_incomplete() {
+    let reason = ctx.todo().paused()?;
+    if !ctx.todo().list().has_incomplete() {
         return None;
     }
-    let remaining = ctx.todo_list.incomplete_count();
+    let remaining = ctx.todo().list().incomplete_count();
     Some(format!(
         "Auto-continue paused, awaiting user ({remaining} incomplete todo(s) preserved): {reason}"
     ))
@@ -1306,7 +1305,7 @@ mod tests {
 
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(calls.load(Ordering::SeqCst), 3);
-        assert_eq!(ctx.auto_continue_count, 0);
+        assert_eq!(ctx.todo().continues(), 0);
         let session = ctx.session.as_ref().unwrap();
         let [user, tool, closing] = session.messages() else {
             panic!("one exchange: {:?}", session.messages());

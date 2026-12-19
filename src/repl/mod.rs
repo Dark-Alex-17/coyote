@@ -2077,7 +2077,7 @@ async fn dispatch_repl_line(
                             "Auto-continue is not enabled. Set 'auto_continue: true' in your config to enable it."
                         );
                     }
-                    if ctx.todo_list.is_empty() {
+                    if ctx.todo().list().is_empty() {
                         println!("Todo list is already empty.");
                     } else {
                         ctx.clear_todo_list();
@@ -5281,7 +5281,7 @@ local_hello() {\n\
             let mut ctx = engage_graph_agent(repl_ctx(), &name).await;
             ctx.init_todo_list("Ship feature");
             ctx.add_todo("Write code");
-            ctx.auto_continue_count = 3;
+            ctx.edit_todos(|t| t.set_continues(3));
             ctx.pause_auto_continue("Which database?");
             assert_eq!(
                 ctx.session.as_ref().unwrap().auto_continue_paused(),
@@ -5290,8 +5290,8 @@ local_hello() {\n\
 
             repl_command(&mut ctx, ".run hello").await.unwrap();
 
-            assert_eq!(ctx.auto_continue_paused, None);
-            assert_eq!(ctx.auto_continue_count, 0);
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.auto_continue_paused(), None);
             assert_eq!(session.last_run().unwrap().prompt, "hello");
@@ -5332,26 +5332,26 @@ local_hello() {\n\
         write_config_agent(&config);
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &graph).await;
-            ctx.auto_continue_count = 3;
+            ctx.edit_todos(|t| t.set_continues(3));
             ctx.pause_auto_continue("Which database?");
 
             repl_command(&mut ctx, ".run").await.unwrap();
 
-            assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-            assert_eq!(ctx.auto_continue_count, 3);
+            assert_eq!(ctx.todo().paused(), Some("Which database?"));
+            assert_eq!(ctx.todo().continues(), 3);
 
             let mut ctx = repl_ctx();
             let app = ctx.app.config.clone();
             ctx.use_agent(&app, &config, None, create_abort_signal())
                 .await
                 .unwrap();
-            ctx.auto_continue_count = 3;
+            ctx.edit_todos(|t| t.set_continues(3));
             ctx.pause_auto_continue("Which database?");
 
             repl_command(&mut ctx, ".run x").await.unwrap_err();
 
-            assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-            assert_eq!(ctx.auto_continue_count, 3);
+            assert_eq!(ctx.todo().paused(), Some("Which database?"));
+            assert_eq!(ctx.todo().continues(), 3);
         });
     }
 

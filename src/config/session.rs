@@ -3,6 +3,7 @@ use super::memory::Truncated;
 use super::notices::NoticeStore;
 use super::run_stats::{merge_by_key, record_by_key};
 use super::todo::TodoList;
+use super::todo_state::TodoState;
 use super::*;
 
 use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
@@ -656,8 +657,8 @@ impl Session {
         let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
-            todo_list: ctx.todo_list.clone(),
-            auto_continue_paused: ctx.auto_continue_paused.clone(),
+            todo_list: ctx.todo().list().clone(),
+            auto_continue_paused: ctx.todo().paused().map(str::to_string),
             notifications: ctx.notices.clone(),
             ..Default::default()
         };
@@ -666,7 +667,7 @@ impl Session {
         // todo/pause state: `Session::exit` only saves dirty sessions, and a
         // create-then-exit must not destroy the sole copy of that state.
         // Notices alone never make a session worth saving.
-        session.dirty = !ctx.todo_list.is_default() || ctx.auto_continue_paused.is_some();
+        session.dirty = ctx.todo().has_saved_state();
         Ok(session)
     }
 
@@ -784,14 +785,16 @@ impl Session {
         self.auto_continue_paused.as_deref()
     }
 
-    pub fn sync_todo_state(&mut self, todo_list: &TodoList, auto_continue_paused: Option<&str>) {
-        if self.todo_list == *todo_list
-            && self.auto_continue_paused.as_deref() == auto_continue_paused
-        {
+    pub fn saved_todo_state(&self) -> TodoState {
+        TodoState::from_saved(self.todo_list.clone(), self.auto_continue_paused.clone())
+    }
+
+    pub fn sync_todo_state(&mut self, todo: &TodoState) {
+        if self.todo_list() == todo.list() && self.auto_continue_paused() == todo.paused() {
             return;
         }
-        self.todo_list = todo_list.clone();
-        self.auto_continue_paused = auto_continue_paused.map(str::to_string);
+        self.todo_list = todo.list().clone();
+        self.auto_continue_paused = todo.paused().map(str::to_string);
         self.dirty = true;
     }
 
@@ -5512,7 +5515,10 @@ last_run:
         todo_list.add("Write code");
         todo_list.add("Write tests");
         todo_list.mark_done(1);
-        session.sync_todo_state(&todo_list, Some("Which database should tests target?"));
+        session.sync_todo_state(&TodoState::from_saved(
+            todo_list.clone(),
+            Some("Which database should tests target?".into()),
+        ));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
@@ -5530,7 +5536,7 @@ last_run:
         // `todo__init` sets a goal before any items exist; the serde skip
         // predicate must not treat that as an empty list.
         let mut session = Session::default();
-        session.sync_todo_state(&TodoList::new("Ship feature"), None);
+        session.sync_todo_state(&TodoState::from_saved(TodoList::new("Ship feature"), None));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
