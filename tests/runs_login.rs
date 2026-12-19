@@ -2,17 +2,23 @@
 //! OS tools are replaced by the debug build's recorder and the platform is
 //! forced, so no test touches the real launchd, systemd or registry, and the
 //! files land in the sandbox's home.
+#![cfg(debug_assertions)] // the login seams exist only in debug builds
 
 mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use common::runs::AutostartSandbox;
 use common::runs::{RunsSandbox, TestRunsDaemon};
 
 const TOOLS_DIR_ENV: &str = "COYOTE_RUNS_LOGIN_TOOLS_DIR";
 const PLATFORM_ENV: &str = "COYOTE_RUNS_LOGIN_PLATFORM";
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -310,4 +316,355 @@ fn a_windows_install_twice_keeps_the_serving_daemon_and_writes_the_run_value() {
         ]
     );
     assert!(daemon.is_running());
+}
+
+/// `command` without `COYOTE_CACHE_DIR`, so the cache falls back to the
+/// sandbox's home.
+fn without_cache_dir(mut command: Command) -> Command {
+    command
+        .env_remove("COYOTE_CACHE_DIR")
+        .env_remove("XDG_CACHE_HOME");
+    command
+}
+
+#[test]
+fn the_macos_agent_has_the_spec_keys_absolute_paths_and_mode_0644_and_no_env_without_a_cache_dir() {
+    let sandbox = RunsSandbox::new("cache");
+    let login = Login::new(&sandbox);
+    login.answer("id", 0, "501\n");
+    login.answer("launchctl-print", 113, "");
+
+    let output = without_cache_dir(login.command(&sandbox, "macos"))
+        .arg("--install-daemon")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let exe = exe_in(&text(&output.stdout));
+    assert!(Path::new(&exe).is_absolute(), "{exe}");
+    let plist = plist_path(&login.home);
+    let content = fs::read_to_string(&plist).unwrap();
+    for expected in [
+        "<key>Label</key>\n\t<string>com.coyote.runs</string>".to_string(),
+        format!(
+            "<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{exe}</string>\n\t\t<string>--runs-daemon</string>\n\t</array>"
+        ),
+        "<key>RunAtLoad</key>\n\t<true/>".to_string(),
+        "<key>KeepAlive</key>\n\t<false/>".to_string(),
+        "<key>ProcessType</key>\n\t<string>Background</string>".to_string(),
+    ] {
+        assert!(content.contains(&expected), "{expected}\n---\n{content}");
+    }
+    assert!(!content.contains("EnvironmentVariables"), "{content}");
+    assert!(
+        !content.contains('~') && !content.contains("$HOME"),
+        "{content}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&plist).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, "{mode:o}");
+    }
+}
+
+#[test]
+fn the_linux_unit_quotes_and_escapes_the_exe_and_omits_the_env_without_a_cache_dir() {
+    let sandbox = RunsSandbox::new("cache");
+    let login = Login::new(&sandbox);
+    let odd = login.home.parent().unwrap().join("we%ird$dir sp");
+    fs::create_dir_all(&odd).unwrap();
+    let exe = odd.join(if cfg!(windows) {
+        "coyote.exe"
+    } else {
+        "coyote"
+    });
+    fs::copy(env!("CARGO_BIN_EXE_coyote"), &exe).unwrap();
+
+    // The sandbox's command, but running the copy, with no `coyote` on PATH.
+    let template = without_cache_dir(login.command(&sandbox, "linux"));
+    let mut command = Command::new(&exe);
+    for (key, value) in template.get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    let output = command
+        .env("PATH", "")
+        .arg("--install-daemon")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains(&exe.display().to_string()), "{stdout}");
+    let content = fs::read_to_string(unit_path(&login.home)).unwrap();
+    let escaped = exe
+        .display()
+        .to_string()
+        .replace('%', "%%")
+        .replace('$', "$$");
+    assert!(
+        content.contains(&format!("ExecStart=\"{escaped}\" --runs-daemon\n")),
+        "{content}"
+    );
+    assert!(content.contains("WantedBy=default.target"), "{content}");
+    assert!(!content.contains("Environment="), "{content}");
+}
+
+#[test]
+fn the_linux_unit_carries_the_cache_dir_set_at_install() {
+    let sandbox = RunsSandbox::new("ca%che");
+    let login = Login::new(&sandbox);
+
+    let output = login.run(&sandbox, "linux", &["runs", "install-daemon"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let content = fs::read_to_string(unit_path(&login.home)).unwrap();
+    let cache = sandbox.cache_dir().display().to_string().replace('%', "%%");
+    assert!(
+        content.contains(&format!("Environment=\"COYOTE_CACHE_DIR={cache}\"\n")),
+        "{content}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_item_runs_the_first_coyote_on_path_that_is_this_binary() {
+    let sandbox = RunsSandbox::new("cache");
+    let login = Login::new(&sandbox);
+    let root = login.home.parent().unwrap().to_path_buf();
+    let (other, linked) = (root.join("bin-other"), root.join("bin-linked"));
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&linked).unwrap();
+    fs::write(other.join("coyote"), "#!/bin/sh\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(other.join("coyote"), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_coyote"), linked.join("coyote")).unwrap();
+    login.answer("id", 0, "501\n");
+    login.answer("launchctl-print", 113, "");
+
+    let output = login
+        .command(&sandbox, "macos")
+        .env(
+            "PATH",
+            format!("{}:{}:/usr/bin:/bin", other.display(), linked.display()),
+        )
+        .arg("--install-daemon")
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let used = linked.join("coyote").display().to_string();
+    assert_eq!(exe_in(&text(&output.stdout)), used, "{}", describe(&output));
+    let content = fs::read_to_string(plist_path(&login.home)).unwrap();
+    assert!(
+        content.contains(&format!("<string>{used}</string>")),
+        "{content}"
+    );
+}
+
+#[test]
+fn a_windows_install_keeps_a_task_manager_disabled_item_off_and_says_so() {
+    let mut daemon = TestRunsDaemon::start();
+    let sandbox = daemon.shared_sandbox();
+    let login = Login::new(&sandbox);
+    login.answer(
+        "reg-query",
+        0,
+        "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run\r\n    CoyoteRuns    REG_BINARY    030000000000000000000000\r\n\r\n",
+    );
+
+    let output = login.run(&sandbox, "windows", &["runs", "install-daemon"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert!(
+        text(&output.stdout).contains("disabled"),
+        "{}",
+        describe(&output)
+    );
+    let calls = login.take_calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.contains("StartupApproved") || call.starts_with("reg query ")),
+        "{calls:?}"
+    );
+    assert!(
+        calls
+            .iter()
+            .any(|call| call.starts_with(&format!("reg add {RUN_KEY} /v CoyoteRuns "))),
+        "{calls:?}"
+    );
+    assert!(daemon.is_running());
+}
+
+#[test]
+fn uninstall_with_nothing_installed_notes_it_in_one_line_on_linux_and_windows() {
+    let sandbox = RunsSandbox::new("cache");
+    let login = Login::new(&sandbox);
+
+    let linux = login.run(&sandbox, "linux", &["--uninstall-daemon"]);
+    assert_eq!(linux.status.code(), Some(0), "{}", describe(&linux));
+    assert_eq!(
+        text(&linux.stdout).lines().count(),
+        1,
+        "{}",
+        describe(&linux)
+    );
+    assert!(text(&linux.stdout).starts_with("No runs daemon login item"));
+    assert!(login.take_calls().is_empty());
+
+    login.answer("reg-query", 1, "");
+    let windows = login.run(&sandbox, "windows", &["runs", "uninstall-daemon"]);
+    assert_eq!(windows.status.code(), Some(0), "{}", describe(&windows));
+    assert_eq!(
+        text(&windows.stdout).lines().count(),
+        1,
+        "{}",
+        describe(&windows)
+    );
+    assert!(text(&windows.stdout).starts_with("No runs daemon login item"));
+    assert!(
+        login
+            .take_calls()
+            .iter()
+            .all(|call| !call.starts_with("reg delete")),
+    );
+    assert_eq!(login.home_entries(), 0);
+}
+
+#[test]
+fn install_and_uninstall_conflict_with_each_other_and_with_memory_migrate() {
+    let sandbox = RunsSandbox::new("cache");
+    let login = Login::new(&sandbox);
+
+    for args in [
+        &["--install-daemon", "--uninstall-daemon"][..],
+        &["--memory-migrate", "workspace", "--install-daemon"],
+        &["--memory-migrate", "workspace", "--uninstall-daemon"],
+        &["--install-daemon", "--run-clean"],
+        &["runs", "install-daemon", "extra"],
+    ] {
+        let output = login.run(&sandbox, "linux", args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert!(login.take_calls().is_empty(), "{args:?}");
+        assert_eq!(login.home_entries(), 0, "{args:?}");
+    }
+}
+
+/// A sandbox whose daemon is running one run that waits for a gate file.
+#[cfg(unix)]
+fn with_an_active_run() -> (AutostartSandbox, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    let gate = sandbox.config_dir().join("gate");
+    let child = sandbox.config_dir().join("held.sh");
+    fs::write(
+        &child,
+        format!(
+            "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.05; done\n",
+            gate.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&child, fs::Permissions::from_mode(0o755)).unwrap();
+    let submitted = sandbox
+        .command()
+        .env("COYOTE_RUNS_CHILD_EXE", &child)
+        .args(["--run", "hold"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(submitted.status.success(), "{}", describe(&submitted));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let groups = sandbox
+            .command()
+            .args(["--list-run-groups", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&groups.stdout).unwrap();
+        if report["groups"][0]["running"] == 1 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the run never started: {report}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    (autostart, gate)
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_never_stops_a_daemon_with_active_runs() {
+    let (autostart, gate) = with_an_active_run();
+    let sandbox = autostart.sandbox();
+    let login = Login::new(sandbox);
+    login.answer("id", 0, "501\n");
+    login.answer("launchctl-print", 0, "state = running\n");
+
+    let installed = login.run(sandbox, "macos", &["--install-daemon"]);
+    assert_eq!(installed.status.code(), Some(0), "{}", describe(&installed));
+    assert!(
+        login
+            .take_calls()
+            .iter()
+            .all(|call| !call.contains("bootout")),
+        "install with active runs must not boot the daemon out"
+    );
+
+    let removed = login.run(sandbox, "macos", &["runs", "uninstall-daemon"]);
+    assert_eq!(removed.status.code(), Some(0), "{}", describe(&removed));
+    assert!(!plist_path(&login.home).exists());
+    assert!(
+        text(&removed.stdout).contains("logout"),
+        "{}",
+        describe(&removed)
+    );
+    assert!(
+        login
+            .take_calls()
+            .iter()
+            .all(|call| !call.contains("bootout"))
+    );
+
+    let linux = login.run(sandbox, "linux", &["--install-daemon"]);
+    assert_eq!(linux.status.code(), Some(0), "{}", describe(&linux));
+    assert!(
+        login
+            .take_calls()
+            .iter()
+            .all(|call| !call.contains(" start ")),
+        "a serving daemon needs no start"
+    );
+    let linux = login.run(sandbox, "linux", &["--uninstall-daemon"]);
+    assert_eq!(linux.status.code(), Some(0), "{}", describe(&linux));
+    let calls = login.take_calls();
+    assert!(
+        calls
+            .iter()
+            .all(|call| !call.contains("--now") && !call.contains(" stop ")),
+        "{calls:?}"
+    );
+
+    let listed = sandbox
+        .command()
+        .args(["--list-run-groups", "--json"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(report["groups"][0]["running"], 1, "{report}");
+    fs::write(gate, "").unwrap();
 }

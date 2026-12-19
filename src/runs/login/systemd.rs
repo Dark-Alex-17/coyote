@@ -1,8 +1,8 @@
 //! The Linux item: a systemd user unit.
 
 use super::{
-    DAEMON_FLAG, DaemonState, Installed, LoginItem, MANUAL_START, Runner, not_installed,
-    remove_item_file, run_checked, write_item_file,
+    DAEMON_FLAG, DaemonState, Installed, LoginItem, MANUAL_START, Runner, SERVING_UNCHANGED,
+    not_installed, remove_item_file, run_checked, write_item_file,
 };
 use crate::utils::get_env_name;
 use anyhow::{Result, bail};
@@ -26,18 +26,21 @@ pub(super) fn install(
     write_item_file(&path, &unit(item))?;
     run_checked(runner, "systemctl", &["--user", "daemon-reload"])?;
     run_checked(runner, "systemctl", &["--user", "enable", UNIT])?;
+    let mut lines = vec![
+        format!(
+            "Installed the systemd user unit '{}', which starts the runs daemon at login: {}",
+            path.display(),
+            item.command()
+        ),
+        "'loginctl enable-linger' makes it start at boot, before you log in".to_string(),
+    ];
     if state == DaemonState::Stopped {
         run_checked(runner, "systemctl", &["--user", "start", UNIT])?;
+    } else {
+        lines.push(SERVING_UNCHANGED.to_string());
     }
     Ok(Installed {
-        lines: vec![
-            format!(
-                "Installed the systemd user unit '{}', which starts the runs daemon at login: {}",
-                path.display(),
-                item.command()
-            ),
-            "'loginctl enable-linger' makes it start at boot, before you log in".to_string(),
-        ],
+        lines,
         start_daemon: false,
     })
 }
@@ -207,7 +210,7 @@ mod tests {
             let home = TempDir::new("systemd-install-serving");
             let mut runner = FakeRunner::succeeding();
 
-            install(
+            let installed = install(
                 &mut runner,
                 &item(&home.path, "/usr/bin/coyote", None),
                 state,
@@ -223,6 +226,7 @@ mod tests {
                 ],
                 "{state:?}"
             );
+            assert_eq!(installed.lines[2], SERVING_UNCHANGED, "{state:?}");
         }
     }
 

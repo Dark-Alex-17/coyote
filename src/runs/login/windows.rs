@@ -1,7 +1,11 @@
 //! The Windows item: a value under the per-user Run key, which needs no
 //! elevation and shows in Task Manager's startup apps.
 
-use super::{DAEMON_FLAG, DaemonState, Installed, LoginItem, Runner, not_installed, run_checked};
+use super::{
+    DAEMON_FLAG, DaemonState, Installed, LoginItem, Runner, SERVING_UNCHANGED, not_installed,
+    run_checked,
+};
+use crate::utils::get_env_name;
 use anyhow::{Context, Result};
 
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
@@ -34,6 +38,16 @@ pub(super) fn install(
         lines.push(format!(
             "Task Manager has {VALUE} disabled; enable it under Startup apps for it to start at login"
         ));
+    }
+    if item.cache_dir.is_some() {
+        let name = get_env_name("cache_dir");
+        lines.push(format!(
+            "A Run value cannot carry {name}, so the daemon started at login serves the default \
+             queue; set {name} as a user environment variable to keep this one"
+        ));
+    }
+    if state != DaemonState::Stopped {
+        lines.push(SERVING_UNCHANGED.to_string());
     }
     Ok(Installed {
         lines,
@@ -138,7 +152,39 @@ mod tests {
             let installed = install(&mut runner, &item(), state).unwrap();
 
             assert!(!installed.start_daemon, "{state:?}");
+            assert_eq!(
+                installed.lines.last().unwrap(),
+                SERVING_UNCHANGED,
+                "{state:?}"
+            );
         }
+    }
+
+    #[test]
+    fn a_cache_dir_set_at_install_time_is_reported_as_not_carried() {
+        let mut runner = FakeRunner::new(|call| match call {
+            call if call.starts_with("reg query") => (1, ""),
+            _ => (0, ""),
+        });
+        let item = LoginItem {
+            cache_dir: Some(r"D:\coyote\cache".to_string()),
+            ..item()
+        };
+
+        let installed = install(&mut runner, &item, DaemonState::Stopped).unwrap();
+
+        assert_eq!(installed.lines.len(), 2, "{:?}", installed.lines);
+        assert!(
+            installed.lines[1].contains("cannot carry COYOTE_CACHE_DIR"),
+            "{:?}",
+            installed.lines
+        );
+        assert!(
+            runner.calls[1]
+                .ends_with(r#"/d "C:\Program Files\Coyote\coyote.exe" --runs-daemon /f"#),
+            "{:?}",
+            runner.calls
+        );
     }
 
     #[test]

@@ -21,6 +21,8 @@ use std::process::{Command, Stdio};
 
 const DAEMON_FLAG: &str = "--runs-daemon";
 const MANUAL_START: &str = "Start 'coyote --runs-daemon' from your own startup mechanism instead.";
+const SERVING_UNCHANGED: &str = "A runs daemon is already serving, so it keeps running \
+     unchanged; the new login item applies the next time it starts";
 /// Replaces the OS tools with a recorder in debug builds, so a test can
 /// install without touching the real service managers.
 #[cfg(debug_assertions)]
@@ -205,6 +207,23 @@ impl LoginItem {
     fn command(&self) -> String {
         format!("{} {DAEMON_FLAG}", self.exe)
     }
+
+    /// Each item format is line-based, so a line break in a path would
+    /// smuggle in another key, directive or command.
+    fn check_single_line(&self) -> Result<()> {
+        let paths = [
+            ("binary path", Some(&self.exe)),
+            ("cache dir", self.cache_dir.as_ref()),
+        ];
+        for (what, path) in paths {
+            if let Some(path) = path
+                && path.contains(['\n', '\r'])
+            {
+                bail!("The {what} {path:?} contains a line break, so it cannot go in a login item");
+            }
+        }
+        Ok(())
+    }
 }
 
 /// `HOME` comes first on every host, so a test's sandboxed home holds even
@@ -247,6 +266,7 @@ pub(crate) fn install(
     item: &LoginItem,
     state: DaemonState,
 ) -> Result<Installed> {
+    item.check_single_line()?;
     match platform {
         Platform::MacOs => launchd::install(runner, item, state),
         Platform::Linux => systemd::install(runner, item, state),
@@ -442,5 +462,35 @@ mod tests {
             Platform::named("netbsd"),
             Platform::Other("netbsd".to_string())
         );
+    }
+
+    #[test]
+    fn a_line_break_in_the_binary_path_or_cache_dir_is_refused_before_anything_runs() {
+        let platforms = [Platform::MacOs, Platform::Linux, Platform::Windows];
+        for (exe, cache_dir) in [
+            ("/opt/coyote/bin/coyote\nExecStartPre=/bin/sh", None),
+            (
+                "/opt/coyote/bin/coyote",
+                Some("/tmp/cache\r\nRestart=always"),
+            ),
+        ] {
+            for platform in &platforms {
+                let home = TempDir::new("login-line-break");
+                let mut runner = FakeRunner::succeeding();
+                let item = LoginItem {
+                    exe: exe.to_string(),
+                    cache_dir: cache_dir.map(str::to_string),
+                    home: home.path.clone(),
+                };
+
+                let error = install(&mut runner, platform, &item, DaemonState::Stopped)
+                    .unwrap_err()
+                    .to_string();
+
+                assert!(error.contains("line break"), "{platform:?}: {error}");
+                assert!(runner.calls.is_empty(), "{platform:?}: {:?}", runner.calls);
+                assert_eq!(fs::read_dir(&home.path).unwrap().count(), 0);
+            }
+        }
     }
 }

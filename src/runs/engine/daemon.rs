@@ -27,8 +27,6 @@ struct DaemonInfo {
 /// SIGINT or a shutdown request; pueue then removes the socket and the pid
 /// file and exits the process itself, so this returns only on an error.
 pub(crate) async fn run_daemon() -> Result<()> {
-    #[cfg(windows)]
-    leave_own_console();
     let paths = RunsPaths::resolve();
     create_runs_dir(&paths)?;
     if let Ok(mut engine) = Engine::connect(&paths).await
@@ -49,6 +47,8 @@ pub(crate) async fn run_daemon() -> Result<()> {
         })?;
     let settings = build_settings(&paths)?;
     log_to_daemon_log(&paths)?;
+    #[cfg(windows)]
+    leave_own_console();
     let mut log = start_daemon_log(&paths, &settings)?;
     let before_restart = match runs_before_restore(&paths) {
         Ok(runs) => Some(runs),
@@ -97,6 +97,8 @@ pub(crate) async fn run_daemon() -> Result<()> {
 /// its own; with no other process attached it lets the console go, which
 /// closes the window. Started from a shell it shares the shell's console and
 /// keeps it, and `spawn_daemon` starts it with no console at all.
+/// Called once stderr points at the daemon log, so a startup error before
+/// then still reaches the console.
 #[cfg(windows)]
 fn leave_own_console() {
     use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
@@ -104,8 +106,8 @@ fn leave_own_console() {
     // SAFETY: the buffer outlives the call and its length is the one passed.
     let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) };
     if count == 1 {
-        // SAFETY: FreeConsole takes no arguments, and stderr is pointed at
-        // the daemon log once the daemon starts.
+        // SAFETY: FreeConsole takes no arguments, and stderr already points
+        // at the daemon log.
         unsafe { FreeConsole() };
     }
 }
