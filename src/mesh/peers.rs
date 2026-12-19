@@ -480,9 +480,9 @@ impl PeerTable {
     }
 
     /// Route facts from an announce the peer sent as a path response: everything `observe`
-    /// would set except `last_seen`, which only a plain announce may move. A destination
-    /// without a row is not refreshed; its first announce files normally. The response
-    /// counts as presence at `now`.
+    /// would set except `last_seen`, which this path never moves. A destination without a
+    /// row is not refreshed; its first announce files normally. The response counts as
+    /// presence at `now`.
     pub(crate) fn refresh_route(&self, sighting: PeerSighting, now: SystemTime) -> bool {
         let mut peers = self.inner.lock();
         let Some(record) = peers.get_mut(&sighting.destination_hash) else {

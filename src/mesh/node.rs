@@ -15082,16 +15082,17 @@ mod tests {
             self.peers.get(&self.destination).unwrap()
         }
 
-        /// Sends a fresh plain announce emitted `secs` past `heard` for each pair, and
-        /// waits until the last pair's `hops` are filed. The receiver handles one announce
-        /// at a time, so every earlier one has then run to its end, `note_return` included.
-        async fn announce(&self, emissions: [(u64, u8); 2]) {
+        /// Sends a fresh announce emitted `secs` past `heard` for each pair, as a path
+        /// response when `is_path_response`, and waits until the last pair's `hops` are
+        /// filed. The receiver handles one announce at a time, so every earlier one has
+        /// then run to its end, `note_return` included.
+        async fn announce(&self, emissions: [(u64, u8); 2], is_path_response: bool) {
             for (secs, hops) in emissions {
                 let mut event = self.heard.clone();
                 event.emitted = self.heard.emitted + secs;
                 event.random_blob[5..].copy_from_slice(&event.emitted.to_be_bytes()[3..]);
                 event.hops = hops;
-                event.is_path_response = false;
+                event.is_path_response = is_path_response;
                 assert!(self.announces.send(event).is_ok());
             }
             let last_hops = emissions[1].1;
@@ -15102,15 +15103,14 @@ mod tests {
         }
     }
 
-    /// `receive_announces` names a return only when the announce lifted the mark: a fresh
-    /// plain announce made before the farewell, though delivered after it, keeps the row
-    /// left and tells the surface nothing, while one made after it lifts the mark and is
-    /// named once.
+    /// A runtime on a stub peer with a `ReturnCounter` attached as its peer surface, and
+    /// the stub's announce as its transport heard it.
     #[cfg(unix)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_announce_made_before_the_farewell_names_no_return() {
-        let stub = PeerStub::listen("node-return-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
-        let started = started_runtime_on("node-return", stub.port()).await;
+    async fn hear_with_return_counter(
+        tag: &str,
+    ) -> (PeerStub, StartedRuntime, Arc<ReturnCounter>, AnnounceEvent) {
+        let stub = PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on(tag, stub.port()).await;
         let runtime = started.runtime.clone();
         let counter = Arc::new(ReturnCounter::default());
         let surface: Arc<dyn PeerSurface> = counter.clone();
@@ -15141,11 +15141,23 @@ mod tests {
                 break event;
             }
         };
+        (stub, started, counter, heard)
+    }
+
+    /// `receive_announces` names a return only when the announce lifted the mark: a fresh
+    /// plain announce made before the farewell, though delivered after it, keeps the row
+    /// left and tells the surface nothing, while one made after it lifts the mark and is
+    /// named once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_announce_made_before_the_farewell_names_no_return() {
+        let (stub, started, counter, heard) = hear_with_return_counter("node-return").await;
+        let runtime = started.runtime.clone();
 
         let before =
             LeftReceiver::start("node-return-before", &runtime, &heard, &stub.identity_hex()).await;
         let last_seen = before.row().last_seen;
-        before.announce([(15, 5), (18, 6)]).await;
+        before.announce([(15, 5), (18, 6)], false).await;
         let row = before.row();
         assert!(
             row.left_at.is_some(),
@@ -15156,7 +15168,53 @@ mod tests {
 
         let after =
             LeftReceiver::start("node-return-after", &runtime, &heard, &stub.identity_hex()).await;
-        after.announce([(30, 5), (31, 6)]).await;
+        after.announce([(30, 5), (31, 6)], false).await;
+        assert_eq!(after.row().left_at, None);
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            1,
+            "the return is named once"
+        );
+
+        runtime.shutdown().await.unwrap();
+        stub.stop().await;
+    }
+
+    /// A path response names a return as a plain announce does once it lifts the mark: one
+    /// no newer than the latest announce, or newer but made before the farewell, keeps the
+    /// row left and tells the surface nothing, while one newer than the latest announce and
+    /// made after the farewell lifts the mark and is named once.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_path_response_names_a_return_only_when_it_lifts_the_mark() {
+        let (stub, started, counter, heard) = hear_with_return_counter("node-path-return").await;
+        let runtime = started.runtime.clone();
+
+        let before = LeftReceiver::start(
+            "node-path-return-before",
+            &runtime,
+            &heard,
+            &stub.identity_hex(),
+        )
+        .await;
+        let last_seen = before.row().last_seen;
+        before.announce([(0, 5), (18, 6)], true).await;
+        let row = before.row();
+        assert!(
+            row.left_at.is_some(),
+            "neither path response lifts the mark"
+        );
+        assert_eq!(row.last_seen, last_seen);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0, "no return is named");
+
+        let after = LeftReceiver::start(
+            "node-path-return-after",
+            &runtime,
+            &heard,
+            &stub.identity_hex(),
+        )
+        .await;
+        after.announce([(30, 5), (31, 6)], true).await;
         assert_eq!(after.row().left_at, None);
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
