@@ -1424,18 +1424,42 @@ mod tests {
         assert_eq!(printed(&paths, false, "--help").await, bare);
         let help = help_text();
         let lines: Vec<&str> = help.lines().skip(1).collect();
-        assert_eq!(lines.len(), VERBS.len(), "{help}");
-        let runs = runs_command();
-        for (line, row) in lines.iter().zip(VERBS) {
-            let named = format!("  .runs {} ", row.words);
-            assert!(line.starts_with(&named), "{line}");
-            assert!(line.ends_with(&verb_about(runs, row)), "{line}");
+        let expected = [
+            "help",
+            "list",
+            "show",
+            "log",
+            "follow",
+            "wait",
+            "start",
+            "pause",
+            "kill",
+            "rerun",
+            "remove",
+            "stash",
+            "enqueue",
+            "clean",
+            "groups",
+            "group add",
+            "group remove",
+            "group parallel",
+            "submit",
+        ];
+        assert_eq!(lines.len(), expected.len(), "{help}");
+        for (line, words) in lines.iter().zip(expected) {
+            assert!(line.starts_with(&format!("  .runs {words} ")), "{line}");
         }
-        assert!(
-            lines[1].starts_with("  .runs list ") && lines[1].ends_with("  List the runs by group"),
-            "{help}"
-        );
-        assert!(lines[0].ends_with("  List the .runs commands"), "{help}");
+        for (at, about) in [
+            (0, "List the .runs commands"),
+            (1, "List the runs by group"),
+            (3, "Print a run's log"),
+            (
+                8,
+                "Stop runs, or every run of --group, with SIGTERM and then SIGKILL after a grace period",
+            ),
+        ] {
+            assert!(lines[at].ends_with(&format!("  {about}")), "{help}");
+        }
     }
 
     #[tokio::test]
@@ -1485,6 +1509,13 @@ mod tests {
             printed(&no_daemon(), false, "show abc").await,
             [err("Usage: .runs show [OPTIONS] <ID>")]
         );
+        for line in ["kill --bogus", "kill abc"] {
+            assert_eq!(
+                printed(&no_daemon(), false, line).await,
+                [err("Usage: .runs kill [OPTIONS] [ID]...")],
+                "{line}"
+            );
+        }
     }
 
     #[tokio::test]
