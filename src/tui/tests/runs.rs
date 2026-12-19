@@ -6,6 +6,7 @@ use crate::runs::engine::test_daemon::TestDaemon;
 use crate::runs::model::test_support::record;
 use crate::runs::model::{GroupStatus, RunGroup, RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
+use crate::runs::submit::SubmitRequest;
 use crate::tui::runs::{BoxFuture, Pane, RunsBackend, RunsFeed, RunsMsg, RunsOutcome, runs_key};
 use chrono::{DateTime, Local, TimeZone, Utc};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -396,17 +397,17 @@ fn the_actions_menus_and_the_kill_confirm_frame() {
     for text in [
         "Group reviews",
         "parallel 3",
-        ".runs pause --run-group reviews",
+        ".runs pause --group reviews",
         "Parallel 3 -> 4",
         ".runs group parallel reviews 4",
         "Parallel 3 -> 2",
-        ".runs clean --run-group reviews",
+        ".runs clean --group reviews",
         ".runs group add <name>",
         "Remove group (only when empty)",
     ] {
         assert!(menu.contains(text), "{text:?} in\n{menu}");
     }
-    assert!(!menu.contains("--group "), "{menu}");
+    assert!(!menu.contains("--run-group"), "{menu}");
     insta::assert_snapshot!("runs_group_menu_120x36", menu);
 }
 
@@ -564,7 +565,7 @@ fn c_quotes_a_group_name_with_a_space() {
     harness.press(KeyCode::Char('c'));
     assert_eq!(
         harness.app.composer_text(),
-        ".runs pause --run-group 'pr reviews'"
+        ".runs pause --group 'pr reviews'"
     );
 
     let mut harness = spaced();
@@ -1464,7 +1465,7 @@ fn n_opens_the_new_run_box_prefilled_with_the_group_agent_and_model() {
     harness.press(KeyCode::Char('n'));
     assert_eq!(
         harness.app.runs.new_run_text(),
-        Some("--run-group reviews -a pr-reviewer -m claude:claude-sonnet-5-5 ")
+        Some("--group reviews -a pr-reviewer -m claude:claude-sonnet-5-5 ")
     );
     harness.type_text(REVIEW_ARGS);
     insta::assert_snapshot!("runs_new_run_120x36", harness.draw());
@@ -1503,6 +1504,9 @@ fn a_pasted_or_edited_submit_line_loses_its_prefix() {
 
     for (edited, kept) in [
         ("coyote --run --run-label y go\n", "--run-label y go"),
+        ("coyote runs submit -a x \"p\"", "-a x \"p\""),
+        ("  coyote runs submit\n--group g hi\n", "--group g hi"),
+        ("coyote runs submitted", "coyote runs submitted"),
         (".runs submit\n-a x\nhi\n", "-a x hi"),
         ("coyote --run-label y go", "coyote --run-label y go"),
     ] {
@@ -1569,6 +1573,25 @@ fn a_parse_error_shows_under_the_box_and_keeps_the_text() {
 }
 
 #[test]
+fn an_empty_box_asks_for_a_prompt() {
+    let mut harness = new_run_box();
+    clear_new_run_box(&mut harness);
+    harness.press(KeyCode::Enter);
+    assert_eq!(
+        harness.app.runs.new_run_error(),
+        Some("--run requires a prompt argument; REPL mode is not supported")
+    );
+}
+
+/// Erases the `-m openai:test-model ` prefill `new_run_box` opens with.
+fn clear_new_run_box(harness: &mut Harness) {
+    for _ in 0.."-m openai:test-model ".len() {
+        harness.press(KeyCode::Backspace);
+    }
+    assert_eq!(harness.app.runs.new_run_text(), Some(""));
+}
+
+#[test]
 fn tab_completes_a_flag_in_the_new_run_box() {
     let mut harness = new_run_box();
     harness.type_text("--run-gr");
@@ -1576,6 +1599,15 @@ fn tab_completes_a_flag_in_the_new_run_box() {
     assert_eq!(
         harness.app.runs.new_run_text(),
         Some("-m openai:test-model --run-group ")
+    );
+
+    let mut harness = new_run_box();
+    harness.press(KeyCode::Home);
+    harness.type_text("--gr");
+    harness.press(KeyCode::Tab);
+    assert_eq!(
+        harness.app.runs.new_run_text(),
+        Some("--group -m openai:test-model ")
     );
 }
 
@@ -1641,6 +1673,80 @@ async fn a_submit_closes_the_box_and_highlights_the_new_run() {
     });
     assert_eq!(harness.app.runs.highlighted(), Some(RunId(58)));
     insta::assert_snapshot!("runs_new_run_queued_120x36", harness.draw());
+}
+
+/// The request the feed hands the backend after `edit` changes the
+/// new-run box opened by `new_run_box` and Enter submits it.
+async fn queued_from_box(edit: impl FnOnce(&mut Harness)) -> SubmitRequest {
+    let backend = Arc::new(FakeBackend {
+        snapshot: dashboard(),
+        queued: Some(RunId(58)),
+        ..FakeBackend::default()
+    });
+    let mut harness = new_run_box();
+    let mut rx = with_feed(&mut harness, &backend);
+    edit(&mut harness);
+    harness.press(KeyCode::Enter);
+    assert_eq!(harness.app.runs.new_run_error(), None);
+
+    let result = next_submit_result(&mut rx).await;
+    assert!(
+        matches!(result, RunsMsg::Submitted(RunId(58))),
+        "{result:?}"
+    );
+    let mut actions = std::mem::take(&mut *backend.actions.lock());
+    assert_eq!(actions.len(), 1, "expected one action");
+    match actions.pop() {
+        Some(RunsAction::Submit(request)) => *request,
+        _ => panic!("expected a submit"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pasted_runs_submit_line_queues_its_invocation() {
+    let request = queued_from_box(|harness| {
+        clear_new_run_box(harness);
+        harness.app.handle_input(TermInput::Paste(
+            "coyote runs submit -a x \"p\"".to_string(),
+        ));
+        assert_eq!(harness.app.runs.new_run_text(), Some("-a x \"p\""));
+    })
+    .await;
+    assert_eq!(request.prompt.as_deref(), Some("p"));
+    assert_eq!(request.agent.as_deref(), Some("x"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_typed_before_the_invocation_queues_into_it() {
+    let request = queued_from_box(|harness| {
+        harness.press(KeyCode::Home);
+        harness.type_text("--group reviews ");
+        harness.press(KeyCode::End);
+        harness.type_text("hi");
+    })
+    .await;
+    assert_eq!(request.group, "reviews");
+    assert_eq!(request.prompt.as_deref(), Some("hi"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn flat_run_flags_still_queue_from_the_box() {
+    let grouped = queued_from_box(|harness| harness.type_text("--run-group reviews go")).await;
+    assert_eq!(grouped.group, "reviews");
+    assert_eq!(grouped.prompt.as_deref(), Some("go"));
+
+    let labelled = queued_from_box(|harness| {
+        harness.app.handle_input(TermInput::Paste(
+            "coyote --run --run-label y go".to_string(),
+        ));
+        assert_eq!(
+            harness.app.runs.new_run_text(),
+            Some("-m openai:test-model --run-label y go")
+        );
+    })
+    .await;
+    assert_eq!(labelled.label.as_deref(), Some("y"));
+    assert_eq!(labelled.prompt.as_deref(), Some("go"));
 }
 
 /// A snapshot read before the submit landed does not take the highlight
