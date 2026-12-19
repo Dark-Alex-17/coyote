@@ -37129,8 +37129,8 @@ mod tests {
         let NodeType::Llm(search_oss) = &graph.nodes["search_oss"].node_type else {
             panic!("search_oss must be an llm node");
         };
-        // Assembled at run time so this file itself never carries the old
-        // server names: the acceptance check is a repo-wide grep for them.
+        // Assembled at run time so a repo-wide search for the old server
+        // names never matches this file.
         let server = "github";
         let old_name = format!("personal-{server}");
         let tools = search_oss.tools.clone().unwrap_or_default();
