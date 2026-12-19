@@ -37103,21 +37103,29 @@ mod tests {
     }
 
     /// The librarian's OSS branch finds repos with web search and reads
-    /// them with `git_command`: only ddg-search is bound as an MCP server,
-    /// `search_oss` carries the search and git tools and names the clone
-    /// and `git -C` steps, and `auto_confirm` defaults on so the git tool
-    /// never blocks on a confirmation. No GitHub MCP name survives in the
-    /// graph or the README, whose routing prose and mermaid describe the
-    /// fail-closed paths.
+    /// them with its own structured git tools from `tools.sh`, never the
+    /// free-form `git_command`, because `auto_confirm` defaults on and the
+    /// tool arguments come from untrusted web content. Only ddg-search is
+    /// bound as an MCP server, `search_oss` names the clone and `git -C`
+    /// steps the tools run, and `tools.sh` pins git to https without eval
+    /// and rejects any repo that is not a plain `owner/name` before git runs.
+    /// No GitHub MCP name survives in the graph or the README, whose
+    /// routing prose and mermaid describe the fail-closed paths.
     #[test]
-    fn usage_probe_librarian_search_oss_uses_web_search_and_git_command_and_fail_closed_routing() {
+    fn usage_probe_librarian_search_oss_uses_structured_git_tools_and_fail_closed_routing() {
         use crate::graph::NodeType;
 
         const GRAPH_YAML: &str = include_str!("../../assets/agents/librarian/graph.yaml");
         const README: &str = include_str!("../../assets/agents/librarian/README.md");
+        const TOOLS_SH: &str = include_str!("../../assets/agents/librarian/tools.sh");
 
         let graph = load_bundled_graph("librarian");
         assert_eq!(graph.mcp_servers, ["ddg-search"]);
+        assert!(
+            !graph.global_tools.iter().any(|t| t == "git_command.sh"),
+            "{:?}",
+            graph.global_tools
+        );
         let NodeType::Llm(search_oss) = &graph.nodes["search_oss"].node_type else {
             panic!("search_oss must be an llm node");
         };
@@ -37126,9 +37134,16 @@ mod tests {
         let server = "github";
         let old_name = format!("personal-{server}");
         let tools = search_oss.tools.clone().unwrap_or_default();
-        for tool in ["git_command", "web_search_coyote"] {
+        for tool in [
+            "web_search_coyote",
+            "oss_repo_exists",
+            "oss_clone",
+            "oss_grep",
+            "oss_log",
+        ] {
             assert!(tools.iter().any(|t| t == tool), "{tools:?}");
         }
+        assert!(!tools.iter().any(|t| t == "git_command"), "{tools:?}");
         assert!(!tools.iter().any(|t| t.contains(server)), "{tools:?}");
         let instructions = search_oss.instructions.as_deref().unwrap_or_default();
         for step in ["git clone", "git -C"] {
@@ -37143,6 +37158,45 @@ mod tests {
             .find(|v| v.name == "auto_confirm")
             .expect("librarian must declare auto_confirm");
         assert_eq!(auto_confirm.default.as_deref(), Some("1"));
+        for function in [
+            "oss_repo_exists()",
+            "oss_clone()",
+            "oss_grep()",
+            "oss_log()",
+        ] {
+            assert!(
+                TOOLS_SH.contains(function),
+                "tools.sh must define {function}"
+            );
+        }
+        assert!(TOOLS_SH.contains("GIT_ALLOW_PROTOCOL=https"));
+        assert!(!TOOLS_SH.contains("eval"), "tools.sh must not eval");
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        for repo in [
+            "--upload-pack=touch /tmp/x",
+            "ext::sh -c id",
+            "a/b;id",
+            "a/b/c",
+            "../etc",
+            "-x/y",
+            "a/.git",
+        ] {
+            let out = Command::new(&bash)
+                .arg("-c")
+                .arg("source \"$0\"; oss_repo_exists")
+                .arg(&tools_path)
+                .env("argc_repo", repo)
+                .output()
+                .expect("bash runs tools.sh");
+            assert!(!out.status.success(), "oss_repo_exists accepted {repo:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("error: repo"),
+                "oss_repo_exists must reject {repo:?} before git runs: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
         let mcp_needles = ["search", "describe", "invoke"]
             .map(|verb| format!("mcp_{verb}_{server}"))
@@ -37159,7 +37213,7 @@ mod tests {
         for needle in [
             "synthesize -.->|\"fallback\"| end_failure",
             "final_format -->|\"empty\"| end_failure",
-            "git_command",
+            "oss_clone",
         ] {
             assert!(
                 README.contains(needle),

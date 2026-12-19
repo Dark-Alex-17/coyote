@@ -1,8 +1,8 @@
 name: librarian
 description: |
   External-reference research agent. Triages the topic to extract hints,
-  fans out to doc search (ddg-search) and OSS search (web search +
-  git_command) in parallel, synthesizes findings with citations, then
+  fans out to doc search (ddg-search) and OSS search (web search + git)
+  in parallel, synthesizes findings with citations, then
   trims narrative preamble. The "external grep" sibling of explore (which
   handles internal/codebase grep). Designed to be fanned out 1-3 in parallel by
   sisyphus alongside explore when unfamiliar libraries/APIs/frameworks are
@@ -16,7 +16,6 @@ global_tools:
   - web_search_coyote.sh
   - fetch_url_via_curl.sh
   - search_arxiv.sh
-  - git_command.sh
 
 mcp_servers:
   - ddg-search
@@ -215,7 +214,7 @@ nodes:
   search_oss:
     id: search_oss
     type: llm
-    description: Find production OSS examples relevant to the topic via web search and read them with git_command (2-3 standard depth, 4-8 deep).
+    description: Find production OSS examples relevant to the topic via web search and read them with read-only git tools (2-3 standard depth, 4-8 deep).
     skills_enabled: true
     enabled_skills:
       - ai-slop-remover
@@ -223,7 +222,8 @@ nodes:
       You are a research librarian's OSS specialist. Your only job: find
       2-3 PRODUCTION OSS code examples (1000+ stars, not tutorials/demos)
       that demonstrate the research topic in real-world usage, using web
-      search to find repositories and `git_command` to read them.
+      search to find repositories and the read-only oss_* git tools to
+      read them.
 
       Workflow:
         1. Find candidate production repositories with `web_search_coyote`
@@ -232,28 +232,20 @@ nodes:
            language_ecosystem hint as the language.
         2. For each candidate: confirm it is a production codebase, not a
            tutorial repo, learning project, or skeleton template.
-        3. Confirm the repository exists:
-             git ls-remote https://github.com/<owner>/<name> HEAD
-        4. Shallow-clone it into a literal path under /tmp/coyote-librarian:
-             git clone --depth 1 --single-branch https://github.com/<owner>/<name> /tmp/coyote-librarian/<owner>-<name>
-        5. Find the file that demonstrates the pattern, and the commit to
-           cite it at:
-             git -C /tmp/coyote-librarian/<owner>-<name> grep -n <pattern>
-             git -C /tmp/coyote-librarian/<owner>-<name> log -n 5 --format=%H
+        3. Confirm the repository exists with `oss_repo_exists`, which runs
+           `git ls-remote https://github.com/<owner>/<name> HEAD`.
+        4. Shallow-clone it with `oss_clone`, which runs
+           `git clone --depth 1 --single-branch` into
+           /tmp/coyote-librarian/<owner>-<name> and reuses an earlier
+           clone of the same repo.
+        5. Find the file that demonstrates the pattern with `oss_grep`,
+           which runs `git -C <clone> grep -n -e <pattern>`, and the commit
+           to cite it at with `oss_log`, which runs
+           `git -C <clone> log -n 5 --format=%H`.
         6. Output 2-3 OSS source blocks.
 
-      ## git_command rules
-
-      Every `git_command` call is exactly one git invocation. Shell
-      metacharacters (; & | < > ( ) $ `) are rejected outside single
-      quotes, so:
-        - Replace every `<owner>`, `<name>` and `<pattern>` placeholder
-          with the literal value; never use variables, pipes, `&&` or
-          redirects.
-        - Quote a grep pattern in single quotes when it contains spaces
-          or metacharacters.
-        - If a clone already exists at the target path, reuse it instead
-          of cloning again.
+      Every oss_* tool takes `repo` as `owner/name` (e.g. `rust-lang/log`).
+      `oss_grep` takes `pattern` as a basic regular expression.
 
       ## Search budget and fail-fast rules
 
@@ -285,7 +277,7 @@ nodes:
 
         REPO: ...
 
-      `<ref>` is the commit hash from the `git -C ... log` call in step 5.
+      `<ref>` is a commit hash from the `oss_log` call in step 5.
       Write `stars: unknown` when no source you read states the star count.
 
       Output 2-3 blocks (standard depth) or 4-8 (deep). The URL should
@@ -302,11 +294,14 @@ nodes:
 
       Use web_search_coyote or the ddg-search tool to find 2-3 production
       OSS examples in {{language_ecosystem}} repositories, then read them
-      with git_command.
+      with oss_repo_exists, oss_clone, oss_grep and oss_log.
     tools:
       - web_search_coyote
       - mcp:ddg-search
-      - git_command
+      - oss_repo_exists
+      - oss_clone
+      - oss_grep
+      - oss_log
     max_attempts: 2
     max_iterations: 30
     state_updates:
