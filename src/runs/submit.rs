@@ -1169,6 +1169,16 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_submit_option_after_the_invocation_is_prompt_text() {
+        let args = strings(&["-m", "x", "--group", "g", "hi"]);
+        let request = SubmitRequest::from_submit_args(&args).unwrap();
+
+        assert_eq!(request.group, "default");
+        assert_eq!(request.prompt.as_deref(), Some("--group g hi"));
+        assert_eq!(request.argv, args);
+    }
+
     /// The request `from_cli` builds for `coyote <args>`, short of reading
     /// stdin and the working directory.
     fn desugared_request(args: &[&str]) -> SubmitRequest {

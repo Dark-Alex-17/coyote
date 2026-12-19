@@ -1749,6 +1749,17 @@ async fn flat_run_flags_still_queue_from_the_box() {
     assert_eq!(labelled.prompt.as_deref(), Some("go"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_group_typed_after_the_invocation_is_prompt_text() {
+    let request = queued_from_box(|harness| {
+        clear_new_run_box(harness);
+        harness.type_text("-m openai:test-model --group reviews hi");
+    })
+    .await;
+    assert_eq!(request.group, "default");
+    assert_eq!(request.prompt.as_deref(), Some("--group reviews hi"));
+}
+
 /// A snapshot read before the submit landed does not take the highlight
 /// off the run just queued.
 #[test]
