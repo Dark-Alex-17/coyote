@@ -6608,4 +6608,96 @@ last_run:
 
         assert_eq!(session.name(), "my-fork");
     }
+
+    fn saved_ago(path: &Path, contents: &str, secs: u64) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A workspace session shadows the global one of the same name, and a
+    /// file that is not YAML lists like any other, as none is read.
+    #[test]
+    #[serial]
+    fn saved_session_files_lists_both_scopes_newest_first() {
+        let _guard = crate::testing::TestConfigDirGuard::new("saved-session-files");
+        let (workspace, global) = session_scope_dirs(Some("writer"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        saved_ago(&global.join("old.yaml"), "messages: []\n", 3 * 86_400);
+        saved_ago(&global.join("shared.yaml"), "messages: []\n", 2 * 86_400);
+        saved_ago(&global.join("torn.yaml"), "messages: [unclosed\n", 3_600);
+        saved_ago(&workspace.join("shared.yaml"), "messages: []\n", 0);
+
+        let files = saved_session_files("writer");
+
+        let listed: Vec<(&str, &Path)> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.path.as_path()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("shared", workspace.join("shared.yaml").as_path()),
+                ("torn", global.join("torn.yaml").as_path()),
+                ("old", global.join("old.yaml").as_path()),
+            ]
+        );
+        assert!(files.iter().all(|file| file.modified.is_some()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn saved_session_files_lists_a_named_pipe_without_opening_it() {
+        let _guard = crate::testing::TestConfigDirGuard::new("saved-session-pipe");
+        let global = paths::agent_sessions_dir("writer");
+        std::fs::create_dir_all(&global).unwrap();
+        let pipe = global.join("pipe.yaml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        let files = saved_session_files("writer");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "pipe");
+        assert_eq!(files[0].path, pipe);
+        assert!(files[0].modified.is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn read_session_summary_counts_messages_and_reads_agent_variables() {
+        let guard = crate::testing::TestConfigDirGuard::new("session-summary");
+        let path = guard.path.join("session.yaml");
+
+        std::fs::write(
+            &path,
+            "agent_variables:\n  audience: devs\n\
+             messages:\n  - role: user\n    content: a\n  - role: assistant\n    content: b\n",
+        )
+        .unwrap();
+        let summary = read_session_summary(&path).unwrap();
+        assert_eq!(summary.messages, 2);
+        assert_eq!(
+            summary.agent_variables.get("audience").map(String::as_str),
+            Some("devs")
+        );
+
+        std::fs::write(&path, "model: dryrun:dry-model\n").unwrap();
+        let summary = read_session_summary(&path).unwrap();
+        assert_eq!(summary.messages, 0);
+        assert!(summary.agent_variables.is_empty());
+
+        std::fs::write(&path, "messages: [unclosed\n").unwrap();
+        assert!(read_session_summary(&path).is_none());
+        assert!(read_session_summary(&guard.path.join("missing.yaml")).is_none());
+    }
 }

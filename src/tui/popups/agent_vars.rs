@@ -524,16 +524,15 @@ fn draw_form(form: &FormState, boxed: &Boxed, upper: Rect, buf: &mut Buffer, the
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode, paths};
+    use crate::config::paths;
     use crate::testing::TestConfigDirGuard;
-    use crate::tui::popups::agents::tests::read_back;
+    use crate::tui::popups::agents::tests::{load_within_timeout, read_back};
     use crossterm::event::KeyEvent;
     use indexmap::IndexMap;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use serial_test::serial;
     use std::fs;
-    use std::sync::Arc;
 
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
@@ -835,7 +834,6 @@ mod tests {
     }
 
     async fn loaded(agent: &str, session: Option<&str>) -> State {
-        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
         let target = StartTarget {
             agent: agent.to_string(),
             session: session.map(str::to_string),
@@ -844,7 +842,10 @@ mod tests {
             filter: Some(target.to_filter()),
         });
         let filter = state.load_filter();
-        state.set_data(load(&ctx, filter.as_deref()).await.unwrap());
+        let data =
+            load_within_timeout(move |ctx| async move { load(&ctx, filter.as_deref()).await })
+                .await;
+        state.set_data(data);
         state
     }
 
@@ -896,5 +897,48 @@ mod tests {
         assert!(wide.contains("The session file can't be read."), "{wide}");
         assert!(!wide.contains("The session has none."), "{wide}");
         assert!(!wide.contains("0 messages"), "{wide}");
+    }
+
+    /// Twenty other agents whose definitions do not parse and whose saved
+    /// sessions are named pipes, and pipes among writer's own sessions: the
+    /// start form and the resume view load all the same, as each opens
+    /// writer's definition and at most the session it resumes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_load_opens_no_other_agent_or_session() {
+        use crate::tui::popups::agents::tests::mkfifo;
+
+        let _guard = TestConfigDirGuard::new("agent-vars-pipes");
+        agents_on_disk();
+        for n in 0..20 {
+            let agent = format!("agent-{n:02}");
+            let sessions = paths::agent_sessions_dir(&agent);
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(paths::agent_config_file(&agent), "variables: [unclosed\n").unwrap();
+            for pipe in 0..10 {
+                mkfifo(&sessions.join(format!("pipe-{pipe}.yaml")));
+            }
+        }
+        for pipe in 0..10 {
+            mkfifo(&paths::agent_sessions_dir("writer").join(format!("pipe-{pipe}.yaml")));
+        }
+
+        let start = loaded("writer", None).await;
+        let Mode::Start(form) = &start.mode else {
+            panic!("the form is not open");
+        };
+        let names: Vec<&str> = form
+            .variables
+            .iter()
+            .map(|declared| declared.name.as_str())
+            .collect();
+        assert_eq!(names, ["audience"]);
+
+        let resume = loaded("writer", Some("good")).await;
+        assert!(matches!(resume.mode, Mode::Resume(_)));
+        let wide = draw(&resume, 120, 36);
+        assert!(wide.contains("good · now · 2 messages"), "{wide}"); // debris-exempt: the note's separators
+        assert!(wide.contains("devs"), "{wide}");
     }
 }

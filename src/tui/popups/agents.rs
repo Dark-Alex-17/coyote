@@ -1534,6 +1534,43 @@ pub(super) mod tests {
             .unwrap();
     }
 
+    /// A named pipe at `path`. Opening it blocks until a writer opens it,
+    /// which none does, so a load that paints beside one never opened it.
+    #[cfg(unix)]
+    pub(crate) fn mkfifo(path: &std::path::Path) {
+        let status = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo {}", path.display());
+    }
+
+    /// Runs `load` on a thread and runtime of its own and waits ten seconds
+    /// for it, so a load stuck opening a named pipe fails the test rather
+    /// than hanging it. The stuck thread is left behind.
+    pub(crate) async fn load_within_timeout<T, F>(
+        load: impl FnOnce(RequestContext) -> F + Send + 'static,
+    ) -> T
+    where
+        T: Send + 'static,
+        F: Future<Output = anyhow::Result<T>>,
+    {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let _ = sender.send(runtime.block_on(load(ctx)));
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), receiver)
+            .await
+            .expect("the load did not finish within 10 s")
+            .expect("the load panicked")
+            .unwrap()
+    }
+
     /// Agent `writer` with four saved sessions, one of them not YAML and
     /// one not text, and agent `triage`, defined by a graph.yaml, with none.
     fn agents_on_disk() {
@@ -1701,5 +1738,69 @@ pub(super) mod tests {
         assert!(state.chooser.is_none());
         state.on_key(PopupKey::Enter, &WIDE);
         assert_eq!(chooser_notes(&state), pending);
+    }
+
+    /// Twenty agents whose every saved session is a named pipe, beside a
+    /// session that is not YAML and one nobody may read: the list loads and
+    /// shows each session by name and age, as it opens no session file.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn load_lists_every_session_without_opening_one() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = TestConfigDirGuard::new("agents-popup-pipes");
+        let agents: Vec<String> = (0..20).map(|n| format!("agent-{n:02}")).collect();
+        let pipes: Vec<String> = (0..10).map(|n| format!("pipe-{n}")).collect();
+        for agent in &agents {
+            fs::create_dir_all(paths::agent_sessions_dir(agent)).unwrap();
+            fs::write(
+                paths::agent_config_file(agent),
+                format!("name: {agent}\ndescription: Agent {agent}\ninstructions: hi\n"),
+            )
+            .unwrap();
+            for pipe in &pipes {
+                mkfifo(&paths::agent_sessions_dir(agent).join(format!("{pipe}.yaml")));
+            }
+        }
+        let first = paths::agent_sessions_dir(&agents[0]);
+        saved_ago(
+            &first.join("torn.yaml"),
+            b"messages: [unclosed\n",
+            2 * 86_400,
+        );
+        let locked = first.join("locked.yaml");
+        saved_ago(&locked, b"messages: []\n", 3 * 86_400);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let data = load_within_timeout(|ctx| async move { load(&ctx).await }).await;
+
+        let names: Vec<&str> = data
+            .agents
+            .iter()
+            .map(|agent| agent.name.as_str())
+            .collect();
+        assert_eq!(names, agents);
+        for agent in &data.agents {
+            let mut listed: Vec<&str> = agent
+                .sessions
+                .iter()
+                .filter(|session| session.name.starts_with("pipe-"))
+                .map(|session| session.name.as_str())
+                .collect();
+            listed.sort_unstable();
+            assert_eq!(listed, pipes, "{}", agent.name);
+            assert!(
+                agent.sessions.iter().all(|session| session.age.is_some()),
+                "{}: {:?}",
+                agent.name,
+                notes(&agent.sessions)
+            );
+        }
+        let first = notes(&data.agents[0].sessions);
+        assert_eq!(
+            first[10..],
+            [("torn", "2d".to_string()), ("locked", "3d".to_string())]
+        );
     }
 }

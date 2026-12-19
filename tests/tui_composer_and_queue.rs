@@ -3058,7 +3058,9 @@ mod editor_status_history_reset_and_bare_agent {
         // the chooser first paints.
         let at = repaint_until(&mut pty, ROWS, COLS, |f| {
             let flat = squeezed(f);
-            flat.contains("Resumeasavedsession") && flat.contains("1message")
+            flat.contains("Resumeasavedsession")
+                && flat.contains("3messages")
+                && flat.contains("1message")
         });
         let grid = screen_after(pty.raw(), at, ROWS, COLS);
         let frame = grid.join("\n");
