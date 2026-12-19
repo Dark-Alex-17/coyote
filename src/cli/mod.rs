@@ -5,9 +5,10 @@ pub mod json_output;
 use crate::cli::commands::CommandGroup;
 pub(crate) use crate::cli::commands::add_prompt_quoting_tip;
 use crate::cli::completer::{
-    ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
-    model_completer, oauth_client_completer, rag_completer, role_completer, run_group_completer,
-    run_id_completer, secrets_completer, session_completer, unfinished_run_id_completer,
+    ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_any_server_completer,
+    mcp_server_completer, model_completer, oauth_client_completer, rag_completer, role_completer,
+    run_group_completer, run_id_completer, secrets_completer, session_completer,
+    unfinished_run_id_completer,
 };
 use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
@@ -558,13 +559,13 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", help_heading = "MCP Servers")]
     pub mcp_add: Option<String>,
     /// Remove an MCP server by name
-    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_server_completer))]
+    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_any_server_completer))]
     pub mcp_remove: Option<String>,
     /// List all configured MCP servers (user + workspace scopes)
     #[arg(long, help_heading = "MCP Servers")]
     pub mcp_list: bool,
     /// Show the JSON config for one MCP server
-    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_server_completer))]
+    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_any_server_completer))]
     pub mcp_get: Option<String>,
     /// Transport for --mcp-add: stdio (default when `--` present), http, or sse
     #[arg(
