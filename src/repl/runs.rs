@@ -15,6 +15,7 @@ use clap::{Arg, Command, CommandFactory, Parser};
 use clap_complete::{ArgValueCompleter, CompletionCandidate};
 use is_terminal::IsTerminal;
 use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
 use tokio::runtime::Handle;
 
 /// The last line of every `.runs` command's output in the TUI.
@@ -154,14 +155,21 @@ pub(crate) fn command_line(verb: Verb, target: &str) -> String {
     line.trim_end().to_string()
 }
 
-/// The `coyote runs` command, built from the root so each verb's usage names
-/// it `coyote runs <words>`; an unbuilt verb knows only its own name.
-fn runs_command() -> Command {
-    let mut command = Cli::command();
-    command.build();
-    command
+/// The `coyote` command, built once: building is what lets each verb's usage
+/// name it `coyote runs <words>` (an unbuilt verb knows only its own name)
+/// and what hands the root's settings down to the subcommands.
+fn root_command() -> &'static Command {
+    static ROOT: OnceLock<Command> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        let mut command = Cli::command();
+        command.build();
+        command
+    })
+}
+
+fn runs_command() -> &'static Command {
+    root_command()
         .find_subcommand("runs")
-        .cloned()
         .expect("coyote has a runs command")
 }
 
@@ -193,7 +201,7 @@ fn usage_line(row: &VerbRow) -> String {
     if row.verb == Verb::Help {
         return format!("Usage: {}", command_line(Verb::Help, ""));
     }
-    verb_text(&runs_command(), row, Command::render_usage)
+    verb_text(runs_command(), row, Command::render_usage)
 }
 
 /// `Usage: .runs <help|show|...>`, each first word once.
@@ -212,7 +220,7 @@ fn help_text() -> String {
     let runs = runs_command();
     let rows: Vec<(String, String)> = VERBS
         .iter()
-        .map(|row| (command_line(row.verb, ""), verb_about(&runs, row)))
+        .map(|row| (command_line(row.verb, ""), verb_about(runs, row)))
         .collect();
     let width = rows.iter().map(|(line, _)| line.len()).max().unwrap_or(0);
     let mut text =
@@ -228,7 +236,7 @@ fn verb_help(row: &VerbRow) -> String {
     if row.verb == Verb::Help {
         return format!("{}\n  {HELP_ABOUT}", usage_line(row));
     }
-    verb_text(&runs_command(), row, Command::render_help)
+    verb_text(runs_command(), row, Command::render_help)
         .trim_end()
         .to_string()
 }
@@ -367,13 +375,10 @@ pub(crate) fn completions(args: &[&str]) -> Vec<(String, Option<String>)> {
         return Vec::new();
     }
     // Built from the root, whose settings the subcommands take on, such as
-    // having no help subcommand beside the `help` verb.
-    let mut command = Cli::command();
-    command.build();
-    let mut runs = command
-        .find_subcommand("runs")
-        .cloned()
-        .expect("coyote has a runs command");
+    // having no help subcommand beside the `help` verb. Completing needs
+    // mutable commands, hence the clones.
+    let mut command = root_command().clone();
+    let mut runs = runs_command().clone();
     if row.verb == Verb::Submit {
         return submit_completions(&mut command, &mut runs, row, rest, typed);
     }
@@ -559,7 +564,7 @@ fn verb_words(typed: &[String]) -> Vec<(String, Option<String>)> {
             continue;
         }
         let description = if words.len() == typed.len() + 1 {
-            verb_about(&runs, row)
+            verb_about(runs, row)
         } else {
             let prefix = &words[..=typed.len()];
             let followers: Vec<&str> = VERBS
@@ -1424,7 +1429,7 @@ mod tests {
         for (line, row) in lines.iter().zip(VERBS) {
             let named = format!("  .runs {} ", row.words);
             assert!(line.starts_with(&named), "{line}");
-            assert!(line.ends_with(&verb_about(&runs, row)), "{line}");
+            assert!(line.ends_with(&verb_about(runs, row)), "{line}");
         }
         assert!(
             lines[1].starts_with("  .runs list ") && lines[1].ends_with("  List the runs by group"),
@@ -1642,7 +1647,7 @@ mod tests {
         let mut expected: Vec<(String, Option<String>)> = VERBS
             .iter()
             .filter(|row| !row.words.contains(' '))
-            .map(|verb| row(&format!("{} ", verb.words), &verb_about(&runs, verb)))
+            .map(|verb| row(&format!("{} ", verb.words), &verb_about(runs, verb)))
             .collect();
         let group_at = VERBS
             .iter()
