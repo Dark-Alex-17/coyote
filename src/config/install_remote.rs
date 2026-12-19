@@ -2180,17 +2180,20 @@ fn record_written_file(
 }
 
 fn provenance_path(dst: &Path) -> String {
-    let rel = match dst.strip_prefix(paths::config_dir()) {
-        Ok(rel) => rel,
-        Err(_) => {
-            log::warn!(
-                "bundle file {} lies outside the config dir (an asset dir override?); \
-                 it will not be uninstallable and drift checks may misreport it",
-                dst.display()
-            );
-            dst
-        }
-    };
+    if !dst.starts_with(paths::config_dir()) {
+        log::warn!(
+            "bundle file {} lies outside the config dir (an asset dir override?); \
+             it will not be uninstallable and drift checks may misreport it",
+            dst.display()
+        );
+    }
+    config_relative_key(dst)
+}
+
+/// The config-dir-relative, `/`-separated form of `dst`, or its absolute path
+/// when it lies outside the config dir.
+pub(crate) fn config_relative_key(dst: &Path) -> String {
+    let rel = dst.strip_prefix(paths::config_dir()).unwrap_or(dst);
     rel.to_string_lossy().replace('\\', "/")
 }
 
@@ -2698,6 +2701,26 @@ mod tests {
         assert!(!is_safe_relative_path("con/a.yaml"));
         assert!(!is_safe_relative_path("macros/COM1.txt"));
         assert!(!is_safe_relative_path("macros/lpt9"));
+    }
+
+    #[test]
+    #[serial]
+    fn config_relative_key_strips_the_config_dir() {
+        let guard = crate::testing::TestConfigDirGuard::new("relative-key");
+
+        let key = config_relative_key(&guard.path.join("hooks").join("x.sh"));
+
+        assert_eq!(key, "hooks/x.sh");
+    }
+
+    #[test]
+    #[serial]
+    fn config_relative_key_keeps_a_path_outside_the_config_dir() {
+        let _guard = crate::testing::TestConfigDirGuard::new("relative-key-outside");
+
+        let key = config_relative_key(Path::new("/elsewhere/hooks/x.sh"));
+
+        assert_eq!(key, "/elsewhere/hooks/x.sh");
     }
 
     #[test]

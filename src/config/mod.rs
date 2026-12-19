@@ -8,6 +8,7 @@ pub(crate) mod child_sessions;
 mod command_prefix;
 mod config_edit;
 pub(crate) mod conflict;
+mod conflict_choices;
 mod cost_report;
 pub(crate) mod envoy;
 #[cfg(test)]

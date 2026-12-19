@@ -8,6 +8,7 @@
 use crate::prompt::{Prompter, can_ask, require_human, select_closed};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::Path;
 
@@ -28,7 +29,8 @@ pub(crate) enum StickyMode {
     ReplaceAll,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum ConflictAction {
     Keep,
     Replace,
