@@ -1,19 +1,29 @@
+mod commands;
 mod completer;
 pub mod json_output;
 
+use crate::cli::commands::CommandGroup;
+pub(crate) use crate::cli::commands::add_prompt_quoting_tip;
 use crate::cli::completer::{
     ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
-    model_completer, rag_completer, role_completer, secrets_completer, session_completer,
+    model_completer, oauth_client_completer, rag_completer, role_completer, run_group_completer,
+    run_id_completer, secrets_completer, session_completer, unfinished_run_id_completer,
 };
+use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
 use anyhow::{Context, Result};
 use clap::{ArgGroup, ValueHint};
-use clap::{Parser, crate_authors, crate_description, crate_version};
+use clap::{CommandFactory, Parser, crate_authors, crate_description, crate_version};
 use clap_complete::ArgValueCompleter;
 use is_terminal::IsTerminal;
 use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::io::{Read, stdin};
 use std::path::PathBuf;
+
+/// The help heading of every runs flag. Submitting reads it to tell the run
+/// flags apart from the rest of the invocation.
+pub(crate) const RUNS_HELP_HEADING: &str = "Runs";
 
 #[derive(clap::ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpTransportArg {
@@ -36,6 +46,8 @@ pub enum McpScopeArg {
 	author = crate_authors!(),
 	version = crate_version!(),
 	about = crate_description!(),
+	args_conflicts_with_subcommands = true,
+	disable_help_subcommand = true,
 	help_template = "\
 {before-help}{name} {version}
 {author-with-newline}
@@ -50,6 +62,28 @@ pub enum McpScopeArg {
 			.multiple(false)
 	),
 	group(
+		ArgGroup::new("runs-action")
+			.args([
+				"run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
+				"run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
+				"run_stash", "run_enqueue", "run_clean", "run_group_add", "run_group_remove",
+			])
+			.multiple(false)
+	),
+	group(
+		ArgGroup::new("run-group-action")
+			.args([
+				"run", "list_runs", "run_wait", "run_start", "run_pause", "run_kill", "run_clean",
+				"run_parallel",
+			])
+			.multiple(true)
+	),
+	group(
+		ArgGroup::new("run-parallel-target")
+			.args(["run_group_add", "run_group"])
+			.multiple(false)
+	),
+	group(
 		ArgGroup::new("ui-mode")
 			.args(["tui", "repl"])
 			.multiple(false)
@@ -57,6 +91,12 @@ pub enum McpScopeArg {
 	),
 )]
 pub struct Cli {
+    #[command(subcommand)]
+    command: Option<CommandGroup>,
+    /// The flat arguments a subcommand was translated to, without the program name.
+    #[arg(skip)]
+    pub(crate) desugared_args: Option<Vec<String>>,
+
     /// Input text
     #[arg(allow_hyphen_values = true)]
     text: Vec<String>,
@@ -102,11 +142,9 @@ pub struct Cli {
         ]
     )]
     pub json: bool,
-    /// Disable loading workspace MCP servers from .coyote/mcp.json, .coyote/.mcp.json, or .mcp.json
-    #[arg(long)]
+    #[arg(long, help = no_workspace_mcp_help())]
     pub no_workspace_mcp: bool,
-    /// Disable loading workspace macros from .coyote/macros
-    #[arg(long)]
+    #[arg(long, help = no_workspace_macros_help())]
     pub no_workspace_macros: bool,
     /// Disable memory for this invocation
     #[arg(long)]
@@ -150,7 +188,7 @@ pub struct Cli {
             "init_memory", "text", "file", "execute", "code", "dry_run",
             "completions", "tail_logs", "generate_models", "update", "list_bundles", "headless",
             "info", "list_models", "list_roles", "list_sessions", "list_agents", "list_rags",
-            "list_macros", "list_skills", "list_secrets", "sync_models", "install",
+            "list_macros", "list_skills", "list_secrets", "list_run_groups", "sync_models", "install",
             "install_builtins", "update_bundle", "uninstall", "mcp_add", "mcp_remove", "mcp_list",
             "mcp_get", "rag", "rebuild_rag", "macro_name", "skill", "build_tools",
             "init_instructions", "acp_server",
@@ -160,7 +198,12 @@ pub struct Cli {
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
             "disable_log_colors", "mcp_command", "tui", "repl", "json",
-            "add_client",
+            "add_client", "runs_daemon", "runs_exec", "runs_child_of",
+            "run", "run_group", "run_label", "run_after", "run_delay", "run_stashed",
+            "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
+            "run_show", "run_log", "run_lines", "run_follow", "run_wait", "run_start",
+            "run_pause", "run_kill", "run_rerun", "run_remove", "run_stash", "run_enqueue",
+            "run_clean", "run_group_add", "run_group_remove", "run_parallel",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -221,6 +264,159 @@ pub struct Cli {
     /// List installed bundles and their drift status
     #[arg(long, help_heading = "List & Discovery")]
     pub list_bundles: bool,
+
+    /// List the runs by group; --run-group filters, --run-all includes old finished runs
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub list_runs: bool,
+    /// List the run groups with their limits and run counts
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub list_run_groups: bool,
+    /// Queue this invocation as a run instead of executing it
+    #[arg(
+        long,
+        conflicts_with_all = ["headless", "acp_server", "tui", "repl"],
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run: bool,
+    /// Group to submit to, or to list or act on (default: default)
+    #[arg(
+        long,
+        value_name = "NAME",
+        requires = "run-group-action",
+        help_heading = RUNS_HELP_HEADING,
+        add = ArgValueCompleter::new(run_group_completer)
+    )]
+    pub run_group: Option<String>,
+    /// Free-text label for the run
+    #[arg(
+        long,
+        value_name = "TEXT",
+        allow_hyphen_values = true,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_label: Option<String>,
+    /// Start the run only after these runs succeed
+    #[arg(
+        long,
+        value_name = "ID[,ID...]",
+        value_delimiter = ',',
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING,
+        add = ArgValueCompleter::new(run_id_completer)
+    )]
+    pub run_after: Vec<u64>,
+    /// Hold the run until then: 10m, 2h, 22:00 or 2026-12-15T09:00
+    #[arg(
+        long,
+        value_name = "DURATION|TIME",
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_delay: Option<String>,
+    /// Submit the run held; it starts only after --run-enqueue
+    #[arg(long, requires = "run", help_heading = RUNS_HELP_HEADING)]
+    pub run_stashed: bool,
+    /// Start the run now, past its group's parallel limit
+    #[arg(
+        long,
+        requires = "run",
+        conflicts_with = "run_stashed",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_immediate: bool,
+    /// Extra env for the run (repeatable); VALUE may be cmd:<shell> or vault:<NAME>, resolved when the run starts
+    #[arg(
+        long,
+        value_name = "KEY=VALUE",
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_env: Vec<String>,
+    /// Working directory of the run (default: the current directory)
+    #[arg(
+        long,
+        value_name = "DIR",
+        value_hint = ValueHint::DirPath,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_cwd: Option<PathBuf>,
+    /// Higher starts first within the group (default 0)
+    #[arg(
+        long,
+        value_name = "N",
+        allow_negative_numbers = true,
+        requires = "run",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_priority: Option<i32>,
+    /// With --list-runs, include every finished run
+    #[arg(long, requires = "list_runs", help_heading = RUNS_HELP_HEADING)]
+    pub run_all: bool,
+    /// Show everything about one run
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
+    pub run_show: Option<u64>,
+    /// Print a run's log
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
+    pub run_log: Option<u64>,
+    /// With --run-log, print only the last N lines
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "run_log",
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_lines: Option<usize>,
+    /// Stream a run's log until it ends; Ctrl+C detaches and never kills
+    #[arg(long, value_name = "ID", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
+    pub run_follow: Option<u64>,
+    /// Wait until these runs, or the whole --run-group, finish; exit 1 if any did not succeed
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_wait: Option<Vec<u64>>,
+    /// Resume paused runs and start queued ones; with --run-group, resume the group
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_start: Option<Vec<u64>>,
+    /// Freeze runs; with --run-group, stop the group starting new runs
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_pause: Option<Vec<u64>>,
+    /// Stop runs, or every run of --run-group, with SIGTERM and then SIGKILL after a grace period
+    #[arg(long, value_name = "ID", num_args = 0.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_kill: Option<Vec<u64>>,
+    /// Queue a fresh copy of each run
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
+    pub run_rerun: Vec<u64>,
+    /// Delete runs that are not running, with their logs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_id_completer))]
+    pub run_remove: Vec<u64>,
+    /// Hold queued runs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_stash: Vec<u64>,
+    /// Release held or delayed runs
+    #[arg(long, value_name = "ID", num_args = 1.., value_delimiter = ',', help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(unfinished_run_id_completer))]
+    pub run_enqueue: Vec<u64>,
+    /// Remove finished runs, of --run-group only when given
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub run_clean: bool,
+    /// Create a run group (--run-parallel sets its limit, default 1)
+    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING)]
+    pub run_group_add: Option<String>,
+    /// Delete an empty run group
+    #[arg(long, value_name = "NAME", help_heading = RUNS_HELP_HEADING, add = ArgValueCompleter::new(run_group_completer))]
+    pub run_group_remove: Option<String>,
+    /// How many runs of --run-group start at once
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "run-parallel-target",
+        conflicts_with_all = [
+            "run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
+            "run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
+            "run_stash", "run_enqueue", "run_clean", "run_group_remove",
+        ],
+        help_heading = RUNS_HELP_HEADING
+    )]
+    pub run_parallel: Option<usize>,
 
     /// Install assets from a remote git repository (a URL or <owner>/<repo> shorthand, optionally suffixed with #<ref>), or update an already-installed bundle by name
     #[arg(
@@ -305,6 +501,15 @@ pub struct Cli {
         default_missing_value = "models.yaml"
     )]
     pub generate_models: Option<PathBuf>,
+    /// Serve the runs queue; main handles it before parsing, as the first argument only
+    #[arg(long, hide = true)]
+    pub runs_daemon: bool,
+    /// Run one queued run as the wrapper of its child; main handles it before parsing, as the first argument only
+    #[arg(long, hide = true)]
+    pub runs_exec: bool,
+    /// Marks the process as the child of the queued run with this id
+    #[arg(long, hide = true, value_name = "ID")]
+    pub runs_child_of: Option<u64>,
     /// Update Coyote to the latest release, or to a specific version
     #[arg(long, value_name = "VERSION", help_heading = "Installation & Updates")]
     pub update: Option<Option<String>>,
@@ -341,7 +546,8 @@ pub struct Cli {
         long,
         exclusive = true,
         value_name = "CLIENT_NAME",
-        help_heading = "Authentication"
+        help_heading = "Authentication",
+        add = ArgValueCompleter::new(oauth_client_completer)
     )]
     pub authenticate: Option<Option<String>>,
     /// Authenticate with an OAuth-protected remote MCP server (e.g., --auth-mcp server_name)
@@ -371,8 +577,13 @@ pub struct Cli {
     /// URL for http/sse MCP server (used with --mcp-add)
     #[arg(long, value_name = "URL", help_heading = "MCP Servers")]
     pub url: Option<String>,
-    /// Scope for MCP config: user (~/.config/coyote/mcp.json) or workspace (./.coyote/mcp.json). Default: user
-    #[arg(long, value_enum, value_name = "SCOPE", help_heading = "MCP Servers")]
+    #[arg(
+        long,
+        value_enum,
+        value_name = "SCOPE",
+        help_heading = "MCP Servers",
+        help = mcp_scope_help()
+    )]
     pub scope: Option<McpScopeArg>,
     /// Environment variable for stdio MCP server (repeatable): --env KEY=VALUE
     #[arg(long, value_name = "KEY=VALUE", help_heading = "MCP Servers")]
@@ -454,6 +665,85 @@ pub struct Cli {
     pub mcp_command: Vec<String>,
 }
 
+fn no_workspace_mcp_help() -> String {
+    let dir = paths::workspace_config_dir_name();
+    format!(
+        "Disable loading workspace MCP servers from {dir}/mcp.json, {dir}/.mcp.json, or .mcp.json"
+    )
+}
+
+fn no_workspace_macros_help() -> String {
+    format!(
+        "Disable loading workspace macros from {}/macros",
+        paths::workspace_config_dir_name()
+    )
+}
+
+fn mcp_scope_help() -> String {
+    format!(
+        "Scope for MCP config: user (~/.config/coyote/mcp.json) or workspace ({}/mcp.json). Default: user",
+        paths::workspace_config_dir_name()
+    )
+}
+
+/// The REPL's `.mcp add` line, without the stdio command after `--`. Its
+/// flags are the `--mcp-add` flags of the same names, except `--force`
+/// for `--mcp-force`.
+#[derive(Parser, Debug)]
+#[command(
+    name = ".mcp add",
+    no_binary_name = true,
+    disable_help_flag = true,
+    override_usage = ".mcp add <name> [--transport <stdio|http|sse>] [--url <url>] \
+                      [--scope <user|workspace>] [--env <KEY=VALUE>]... [--header <'Name: Value'>]... \
+                      [--cwd <path>] [--client-id <id>] [--client-secret <secret>] \
+                      [--callback-port <port>] [--redirect-host <host>] [--force] \
+                      [-- <cmd> [args]...]"
+)]
+pub struct McpAddLine {
+    pub name: String,
+    #[arg(long, value_enum)]
+    pub transport: Option<McpTransportArg>,
+    #[arg(long)]
+    pub url: Option<String>,
+    #[arg(long, value_enum)]
+    pub scope: Option<McpScopeArg>,
+    #[arg(long)]
+    pub env: Vec<String>,
+    #[arg(long)]
+    pub header: Vec<String>,
+    #[arg(long)]
+    pub cwd: Option<String>,
+    #[arg(long)]
+    pub client_id: Option<String>,
+    #[arg(long)]
+    pub client_secret: Option<String>,
+    #[arg(long)]
+    pub callback_port: Option<u16>,
+    #[arg(long)]
+    pub redirect_host: Option<String>,
+    #[arg(long)]
+    pub force: bool,
+}
+
+impl McpAddLine {
+    pub fn usage() -> String {
+        Self::command().render_usage().to_string()
+    }
+
+    /// Parses the words before `--`; an error is clap's one-line reason.
+    pub fn parse_words(words: &[String]) -> Result<Self, String> {
+        Self::try_parse_from(words).map_err(|err| {
+            if err.kind() == clap::error::ErrorKind::MissingRequiredArgument {
+                return "missing server name".to_string();
+            }
+            let rendered = err.to_string();
+            let reason = rendered.lines().next().unwrap_or_default();
+            reason.trim_start_matches("error: ").to_string()
+        })
+    }
+}
+
 impl Cli {
     pub fn skills(&self) -> Vec<String> {
         let mut seen = HashSet::new();
@@ -465,6 +755,36 @@ impl Cli {
         }
 
         out
+    }
+
+    /// The prompt as typed, without anything read from stdin.
+    pub(crate) fn prompt_args(&self) -> &[String] {
+        &self.text
+    }
+
+    /// `desugar_command_as` for callers with no command line of their own,
+    /// such as the REPL: help and errors name the binary `coyote`.
+    pub(crate) fn desugar_command(self) -> Result<Cli, clap::Error> {
+        self.desugar_command_as(OsStr::new("coyote"))
+    }
+
+    /// Re-parses a subcommand as the flat flags it stands for, so every flag
+    /// rule and handler applies to it unchanged. `program` is the argv[0] of
+    /// the first parse: clap names the binary after it in help and errors.
+    pub(crate) fn desugar_command_as(self, program: &OsStr) -> Result<Cli, clap::Error> {
+        let Some(command) = &self.command else {
+            return Ok(self);
+        };
+        let flat_args = command.flat_args();
+        let mut cli = Cli::try_parse_from(
+            std::iter::once(program.to_os_string()).chain(flat_args.iter().map(OsString::from)),
+        )?;
+        if matches!(command, CommandGroup::Runs(_)) {
+            commands::refuse_queued_sandbox(&cli, program)?;
+        }
+        cli.desugared_args = Some(flat_args);
+
+        Ok(cli)
     }
 
     pub fn text(&self) -> Result<Option<String>> {
@@ -511,12 +831,64 @@ impl Cli {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser;
+    use clap::{CommandFactory, Parser};
 
     fn parse(args: &[&str]) -> Cli {
         let mut full_args = vec!["coyote"];
         full_args.extend_from_slice(args);
         Cli::try_parse_from(full_args).unwrap()
+    }
+
+    fn desugar(args: &[&str]) -> Cli {
+        parse(args).desugar_command().unwrap()
+    }
+
+    #[test]
+    fn the_command_definition_passes_clap_debug_asserts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn help_as_the_first_word_is_a_prompt() {
+        let cli = parse(&["help", "me", "out"]);
+        assert!(cli.command.is_none());
+        assert_eq!(cli.prompt_args(), ["help", "me", "out"]);
+
+        let help = Cli::command().render_help().to_string();
+        assert!(
+            !help
+                .lines()
+                .any(|line| line.trim_start().starts_with("help ")),
+            "{help}"
+        );
+    }
+
+    #[test]
+    fn a_command_word_after_another_argument_or_inside_one_token_is_a_prompt() {
+        let words = parse(&["hello", "world"]);
+        assert_eq!(words.prompt_args(), ["hello", "world"]);
+
+        let after_flag = parse(&["-m", "x", "vault", "is", "cool"]);
+        assert!(after_flag.command.is_none());
+        assert_eq!(after_flag.prompt_args(), ["vault", "is", "cool"]);
+
+        let quoted = parse(&["vault is cool"]);
+        assert!(quoted.command.is_none());
+        assert_eq!(quoted.prompt_args(), ["vault is cool"]);
+    }
+
+    #[test]
+    fn without_a_subcommand_desugaring_changes_nothing() {
+        let cli = desugar(&["-m", "x", "hello"]);
+        assert_eq!(cli.model.as_deref(), Some("x"));
+        assert_eq!(cli.prompt_args(), ["hello"]);
+        assert!(cli.desugared_args.is_none());
+    }
+
+    #[test]
+    fn a_secret_name_starting_with_a_dash_survives_desugaring() {
+        let desugared = desugar(&["vault", "get", "--", "-x"]);
+        assert_eq!(desugared.get_secret.as_deref(), Some("-x"));
     }
 
     #[test]
@@ -612,6 +984,14 @@ mod tests {
         assert!(parse(&["--list-macros"]).list_macros);
         assert!(parse(&["--list-skills"]).list_skills);
         assert!(parse(&["--list-bundles"]).list_bundles);
+        assert!(parse(&["--list-run-groups"]).list_run_groups);
+    }
+
+    #[test]
+    fn list_run_groups_takes_json() {
+        let cli = parse(&["--list-run-groups", "--json"]);
+        assert!(cli.list_run_groups);
+        assert!(cli.json);
     }
 
     #[test]
@@ -1283,6 +1663,49 @@ mod tests {
     #[test]
     fn parse_mcp_action_group_is_exclusive() {
         assert!(Cli::try_parse_from(["coyote", "--mcp-list", "--mcp-get", "foo"]).is_err());
+    }
+
+    #[test]
+    fn every_mcp_add_line_flag_is_a_cli_flag_of_the_same_name() {
+        let cli = Cli::command();
+        let line = McpAddLine::command();
+        let longs: Vec<&str> = line.get_arguments().filter_map(|a| a.get_long()).collect();
+        assert!(longs.contains(&"force"), "{longs:?}");
+        for long in longs {
+            let cli_long = if long == "force" { "mcp-force" } else { long };
+            assert!(
+                cli.get_arguments().any(|a| a.get_long() == Some(cli_long)),
+                "--{long} has no --{cli_long} on the command line"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_add_line_parses_without_a_binary_name() {
+        let words: Vec<String> = ["notes", "--scope", "workspace", "--env", "A=1", "--force"]
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        let line = McpAddLine::parse_words(&words).unwrap();
+        assert_eq!(line.name, "notes");
+        assert_eq!(line.scope, Some(McpScopeArg::Workspace));
+        assert_eq!(line.env, vec!["A=1"]);
+        assert!(line.force);
+
+        let words = vec!["notes".to_string(), "--mcp-force".to_string()];
+        assert_eq!(
+            McpAddLine::parse_words(&words).unwrap_err(),
+            "unexpected argument '--mcp-force' found"
+        );
+    }
+
+    #[test]
+    fn mcp_add_line_without_a_name_says_the_name_is_missing() {
+        let words = vec!["--force".to_string()];
+        assert_eq!(
+            McpAddLine::parse_words(&words).unwrap_err(),
+            "missing server name"
+        );
     }
 
     #[test]

@@ -1,0 +1,24 @@
+---
+source: src/tui/tests/mod.rs
+expression: frame
+---
+"                                        "
+" ┌Notifications───────────── 2 unread ┐ "
+" │▸● ⚑ Jo / desk: Wants to messa… now │ "
+" │   ✓ job_4f2a: cargo test --al… now │ "
+" │   ✉ Sam / build-bot: Can you … now │ "
+" │   ↩ Lee / laptop: Answered yo… now │ "
+" │   ⟳ Fetched 2 messages that a… now │ "
+" │                                    │ "
+" │                                    │ "
+" │                                    │ "
+" └j/k  Enter open  d/D  Esc close─────┘ "
+"                                        "
+"────────────────────────────────────────"
+"                                        "
+"───────────────────────────── your turn "
+" Type a prompt or a .command; Enter send"
+"                                        "
+"                                        "
+"────────────────────────────────────────"
+"openai:test-model . no session . agents "

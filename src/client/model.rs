@@ -170,30 +170,16 @@ impl Model {
                     max_output_tokens,
                     input_price,
                     output_price,
-                    supports_vision,
-                    supports_function_calling,
-                    reasoning_levels,
                     ..
                 } = &self.data;
                 let max_input_tokens = stringify_option_value(max_input_tokens);
                 let max_output_tokens = stringify_option_value(max_output_tokens);
                 let input_price = stringify_option_value(input_price);
                 let output_price = stringify_option_value(output_price);
-                let mut capabilities = vec![];
-                if *supports_vision {
-                    capabilities.push('👁');
-                };
-                if *supports_function_calling {
-                    capabilities.push('⚒');
-                };
-                if !reasoning_levels.is_empty() {
-                    capabilities.push('🧠');
-                };
-                let capabilities: String = capabilities
-                    .into_iter()
-                    .map(|v| format!("{v} "))
-                    .collect::<Vec<String>>()
-                    .join("");
+                let mut capabilities = self.capability_glyphs();
+                if !capabilities.is_empty() {
+                    capabilities.push(' ');
+                }
                 format!(
                     "{max_input_tokens:>8} / {max_output_tokens:>8}  |  {input_price:>6} / {output_price:>6}  {capabilities:>6}"
                 )
@@ -214,6 +200,32 @@ impl Model {
         }
     }
 
+    /// What the model can take or do, space-separated: an eye for images,
+    /// hammer and pick for tool calls, a brain for reasoning.
+    pub fn capability_glyphs(&self) -> String {
+        let ModelData {
+            supports_vision,
+            supports_function_calling,
+            reasoning_levels,
+            ..
+        } = &self.data;
+        let mut glyphs = vec![];
+        if *supports_vision {
+            glyphs.push('👁');
+        }
+        if *supports_function_calling {
+            glyphs.push('⚒');
+        }
+        if !reasoning_levels.is_empty() {
+            glyphs.push('🧠');
+        }
+        glyphs
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     pub fn patch(&self) -> Option<&Value> {
         self.data.patch.as_ref()
     }
@@ -226,20 +238,31 @@ impl Model {
         self.data.max_output_tokens
     }
 
-    pub fn input_price(&self) -> Option<f64> {
-        self.data.input_price
-    }
-
-    pub fn output_price(&self) -> Option<f64> {
-        self.data.output_price
-    }
-
-    pub fn cache_read_price(&self) -> Option<f64> {
-        self.data.cache_read_price
-    }
-
-    pub fn cache_write_price(&self) -> Option<f64> {
-        self.data.cache_write_price
+    /// The prices a request with `prompt_tokens` prompt-side tokens is billed
+    /// at: the highest tier whose threshold it exceeds moves the whole request
+    /// to that tier, and a price the tier leaves `None` inherits the base price.
+    pub fn prices_for(&self, prompt_tokens: u64) -> ModelPrices {
+        let base = ModelPrices {
+            input: self.data.input_price,
+            output: self.data.output_price,
+            cache_read: self.data.cache_read_price,
+            cache_write: self.data.cache_write_price,
+        };
+        let Some(tier) = self
+            .data
+            .price_tiers
+            .iter()
+            .filter(|tier| prompt_tokens > tier.above_input_tokens)
+            .max_by_key(|tier| tier.above_input_tokens)
+        else {
+            return base;
+        };
+        ModelPrices {
+            input: tier.input_price.or(base.input),
+            output: tier.output_price.or(base.output),
+            cache_read: tier.cache_read_price.or(base.cache_read),
+            cache_write: tier.cache_write_price.or(base.cache_write),
+        }
     }
 
     pub fn supports_function_calling(&self) -> bool {
@@ -288,6 +311,29 @@ impl Model {
             "bedrock" => !name.contains("mistral."),
             _ => true,
         }
+    }
+
+    /// Whether a message typed mid-turn is answered by a request that forbids
+    /// tool calls for one response (tool_choice none) while tools stay
+    /// declared. Only Claude through Anthropic's Messages API (the claude
+    /// provider and Vertex AI's Claude models), which often answers such a
+    /// message only in hidden thinking.
+    pub fn forces_mid_turn_reply(&self) -> bool {
+        match self.provider() {
+            "claude" => true,
+            "vertexai" => {
+                ModelCategory::from_str(self.real_name()).ok() == Some(ModelCategory::Claude)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a message typed mid-turn that the model left unanswered is
+    /// repeated to it on the next rounds. Only Claude on Bedrock, which shares
+    /// the hidden-thinking habit but whose Converse API cannot forbid tool
+    /// calls for one response.
+    pub fn reminds_unanswered_mid_turn_messages(&self) -> bool {
+        self.provider() == "bedrock" && super::bedrock::is_anthropic_model(self)
     }
 
     pub fn system_prompt_prefix(&self) -> Option<&str> {
@@ -408,6 +454,8 @@ pub struct ModelData {
     pub cache_read_price: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub price_tiers: Vec<PriceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub patch: Option<Value>,
 
@@ -457,6 +505,31 @@ impl ModelData {
     }
 }
 
+/// Long-context pricing: a request whose prompt-side tokens exceed
+/// `above_input_tokens` is billed entirely at this tier's prices. A price left
+/// `None` inherits the model's base price.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PriceTier {
+    pub above_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_price: Option<f64>,
+}
+
+/// USD per 1M tokens for each bucket, as resolved by [`Model::prices_for`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPrices {
+    pub input: Option<f64>,
+    pub output: Option<f64>,
+    pub cache_read: Option<f64>,
+    pub cache_write: Option<f64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderModels {
     pub provider: String,
@@ -480,6 +553,8 @@ pub fn tool_result_tokens(result: &ToolResult) -> usize {
         user_messages: vec![],
         user_images: vec![],
         user_message_images: vec![],
+        forced_reply: result.forced_reply.clone(),
+        unanswered_user_messages: vec![],
     };
     let text_tokens = serde_json::to_string(&without_attachments)
         .map(|v| estimate_token_length(&v))
@@ -494,7 +569,9 @@ pub fn tool_result_tokens(result: &ToolResult) -> usize {
 /// refuses user content after tool results.
 pub fn log_dropped_user_turn(model: &Model, tool_results: &[ToolResult]) {
     let images: usize = tool_results.iter().map(|r| r.attachments.len()).sum();
-    let user_text = tool_results.iter().any(|r| !r.user_messages.is_empty());
+    let user_text = tool_results
+        .iter()
+        .any(|r| !r.user_messages.is_empty() || !r.unanswered_user_messages.is_empty());
     if images > 0 || user_text {
         debug!(
             "dropping trailing user message for '{}': {images} image(s), user text: {user_text}",
@@ -638,6 +715,28 @@ mod tests {
     }
 
     #[test]
+    fn chat_description_lists_limits_prices_and_capabilities() {
+        let mut model = Model::new("gemini", "gemini-2.5-flash");
+        model.data.max_input_tokens = Some(1_048_576);
+        model.data.max_output_tokens = Some(65_536);
+        model.data.input_price = Some(0.3);
+        model.data.output_price = Some(2.5);
+        model.data.supports_vision = true;
+        model.data.supports_function_calling = true;
+        model.data.reasoning_levels = vec!["low".to_string(), "high".to_string()];
+        assert_eq!(
+            model.description(),
+            " 1048576 /    65536  |     0.3 /    2.5  👁 ⚒ 🧠 "
+        );
+
+        let bare = Model::new("gemini", "gemini-unknown");
+        assert_eq!(
+            bare.description(),
+            "       - /        -  |       - /      -        "
+        );
+    }
+
+    #[test]
     fn model_data_accepts_default_reasoning_level_alias() {
         let yaml = r#"
 name: gpt-5.6-luna
@@ -774,6 +873,38 @@ reasoning_levels: [none, low, medium, high]
     fn model_data_reads_no_user_after_tool() {
         let data: ModelData = serde_yaml::from_str("name: x\nno_user_after_tool: true\n").unwrap();
         assert!(data.no_user_after_tool);
+    }
+
+    #[test]
+    fn mid_turn_reply_is_forced_only_for_claude_through_anthropics_api() {
+        assert!(Model::new("claude", "claude-sonnet-4-5").forces_mid_turn_reply());
+        assert!(Model::new("vertexai", "claude-sonnet-4-5@20250929").forces_mid_turn_reply());
+        assert!(!Model::new("vertexai", "gemini-2.5-pro").forces_mid_turn_reply());
+        assert!(!Model::new("vertexai", "mistral-large").forces_mid_turn_reply());
+        assert!(!Model::new("openai", "gpt-4o").forces_mid_turn_reply());
+        assert!(!Model::new("openai-compatible", "claude-sonnet-4-5").forces_mid_turn_reply());
+        assert!(!Model::new("gemini", "gemini-2.5-pro").forces_mid_turn_reply());
+        assert!(!Model::new("cohere", "command-r").forces_mid_turn_reply());
+        assert!(
+            !Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0")
+                .forces_mid_turn_reply()
+        );
+    }
+
+    #[test]
+    fn unanswered_mid_turn_messages_are_repeated_only_to_claude_on_bedrock() {
+        for name in [
+            "anthropic.claude-sonnet-4-5-20250929-v1:0",
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        ] {
+            assert!(Model::new("bedrock", name).reminds_unanswered_mid_turn_messages());
+        }
+        assert!(
+            !Model::new("bedrock", "mistral.mistral-large-2402-v1:0")
+                .reminds_unanswered_mid_turn_messages()
+        );
+        assert!(!Model::new("claude", "claude-sonnet-4-5").reminds_unanswered_mid_turn_messages());
+        assert!(!Model::new("openai", "gpt-4o").reminds_unanswered_mid_turn_messages());
     }
 
     #[test]

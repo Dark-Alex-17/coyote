@@ -275,7 +275,8 @@ fn ids(page: &Value) -> Vec<&str> {
 }
 
 /// Every path under `root` with its bytes (directories map to `None`), so
-/// two snapshots compare by both the entry set and the file contents.
+/// two snapshots compare by both the entry set and the file contents. The
+/// top-level `usage/` ledger is left out: it is append-only measurement.
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(dir: &Path, root: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -284,6 +285,9 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
         for entry in entries.flatten() {
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if relative == Path::new("usage") {
+                continue;
+            }
             if path.is_dir() {
                 out.insert(relative, None);
                 walk(&path, root, out);
@@ -434,16 +438,14 @@ fn list_sessions_through_the_binary_lists_a_saved_sessions_children_read_only() 
     let session = session_file(&dir);
     let mut text = fs::read_to_string(&session).unwrap();
     assert!(!text.contains("uid:"), "a plain turn mints no uid: {text}");
-    // The minted file carries the knob it was saved under; a session that
-    // says `save_session: true` flushes after every turn (and a flush
-    // records the parent in the child root under its lock). Dropping the
-    // line leaves the knob to the config, which the turns below set off,
-    // so nothing but the listing can reach the root.
+    // The minted file leaves the knob to the config, which the turns below
+    // set off, so no per-turn flush (which records the parent in the child
+    // root under its lock) runs and nothing but the listing can reach the
+    // root.
     assert!(
-        text.contains("save_session: true\n"),
-        "run 0 saved the session under save_session: true: {text}"
+        !text.contains("save_session"),
+        "run 0 wrote the config's save_session into the session: {text}"
     );
-    text = text.replace("save_session: true\n", "");
     text.push_str(&format!("uid: {UID}\n"));
     fs::write(&session, text).unwrap();
 

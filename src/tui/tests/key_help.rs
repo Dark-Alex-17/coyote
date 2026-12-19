@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::CommandPrefix;
+use crate::tui::keys::{HelpContext, KEY_HELP};
 
 /// A row only the key help shows.
 const HELP_MARK: &str = "Suspend to the shell";
@@ -36,7 +37,7 @@ fn assert_help_closed(harness: &mut Harness, by: &str) {
 fn help_pages(harness: &mut Harness) -> Vec<String> {
     let mut pages = vec![harness.draw()];
     while !squeezed(pages.last().unwrap()).contains(&squeezed(LAST_HELP_ROW)) {
-        assert!(pages.len() < 40, "the key help never reached its end");
+        assert!(pages.len() < 60, "the key help never reached its end");
         harness.press(KeyCode::PageDown);
         let page = harness.draw();
         let stuck = page == *pages.last().unwrap();
@@ -301,9 +302,10 @@ fn the_palette_does_not_offer_dot_keys() {
 fn the_idle_hint_names_the_key_help_and_the_chords() {
     let mut harness = Harness::standalone(80, 24);
     let frame = harness.draw();
+    let hint = fitted(IDLE_STATUS_WITH_HELP, 80);
     assert!(
-        frame.contains(IDLE_STATUS_WITH_HELP),
-        "the idle status row lacks `{IDLE_STATUS_WITH_HELP}`:\n{frame}"
+        frame.contains(&hint),
+        "the idle status row lacks `{hint}`:\n{frame}"
     );
     if let Some(named) = names_a_function_key(&frame) {
         panic!("the idle screen names {named}:\n{frame}");
@@ -386,7 +388,289 @@ fn the_key_help_lists_the_terminal_selection_and_the_copy_and_diagram_chords() {
     harness.press(KeyCode::Esc);
     let frame = harness.draw();
     assert!(
-        frame.contains(IDLE_STATUS_WITH_HELP),
+        frame.contains(&fitted(IDLE_STATUS_WITH_HELP, 80)),
         "Esc did not close the key help:\n{frame}"
     );
+}
+
+fn open_popup_id(harness: &Harness) -> Option<PopupId> {
+    match &harness.app.overlay {
+        Some(Overlay::Popup(popup) | Overlay::SignIn(popup)) => Some(popup.id()),
+        _ => None,
+    }
+}
+
+fn status(harness: &Harness) -> String {
+    harness
+        .app
+        .status_text(120)
+        .map(|line| line.to_string())
+        .unwrap_or_default()
+}
+
+/// The key help opened over the pop-up in `harness` has a `section` row
+/// for `keys` that does `does`, and the help shows it.
+fn assert_help_lists(harness: &mut Harness, section: HelpContext, keys: &str, does: &str) {
+    assert!(
+        KEY_HELP
+            .iter()
+            .any(|row| row.context == section && row.keys == keys && row.does == does),
+        "no {} row for {keys}: {does:?}",
+        section.title()
+    );
+    assert!(harness.app.help_mut().is_some(), "the key help is not open");
+    let help = squeezed(&help_pages(harness).join("\n"));
+    assert!(
+        help.contains(&squeezed(&format!("{keys} {does}"))),
+        "the key help does not show {keys}: {does:?}:\n{help}"
+    );
+}
+
+/// `?` over the Clients and Vault pop-ups opens a help that lists their
+/// `c`.
+#[test]
+fn the_key_help_over_clients_and_vault_lists_c() {
+    for (id, section, does) in [
+        (
+            PopupId::Clients,
+            HelpContext::ClientsPopup,
+            "Put the sign-in line in the composer",
+        ),
+        (
+            PopupId::Vault,
+            HelpContext::VaultPopup,
+            "Put the update line in the composer",
+        ),
+    ] {
+        let mut harness = Harness::with_control(120, 40);
+        harness.app.open_popup(id, None);
+        assert_eq!(
+            harness.app.key_context().overlay,
+            Some(OverlayKind::Popup(PopupPane::List)),
+            "{id:?}"
+        );
+        harness.press(KeyCode::Char('?'));
+        assert_help_lists(&mut harness, section, "c", does);
+    }
+}
+
+/// The agent-variables form names Ctrl+S as its start key and the resume
+/// view names Enter as its resume key; the key help for the pane each
+/// one is says so.
+#[test]
+#[serial]
+fn the_key_help_names_the_agent_variables_start_and_resume_keys() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("key-help-agent-vars");
+        let agent = crate::config::paths::agent_config_file("writer");
+        std::fs::create_dir_all(agent.parent().unwrap()).unwrap();
+        std::fs::write(
+            &agent,
+            "name: writer\ninstructions: hi\nvariables:\n  - name: audience\n    description: who reads it\n",
+        )
+        .unwrap();
+        let sessions = crate::config::paths::agent_sessions_dir("writer");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(
+            sessions.join("launch.yaml"),
+            "model: dryrun:dry-model\nmessages: []\nagent_variables:\n  audience: developers\n",
+        )
+        .unwrap();
+
+        // The agents pop-up opens this one filtered on the agent, or on
+        // the agent and a saved session split by a line break.
+        let cases = [
+            (
+                "writer",
+                PopupPane::Form,
+                "Ctrl+S start",
+                HelpContext::PopupForm,
+                "Ctrl+S",
+                "Save, or start the agent from its variables",
+            ),
+            (
+                "writer\nlaunch",
+                PopupPane::Dialog,
+                "Enter resume",
+                HelpContext::PopupDialog,
+                "Enter",
+                "Confirm the choice, or resume the saved session",
+            ),
+        ];
+        for (filter, pane, hint, section, keys, does) in cases {
+            let mut harness = Harness::with_control(120, 40);
+            harness
+                .app
+                .open_popup(PopupId::AgentVars, Some(filter.to_string()));
+            run_control_requests(&mut harness).await;
+            assert_eq!(
+                harness.app.key_context().overlay,
+                Some(OverlayKind::Popup(pane)),
+                "{filter:?}"
+            );
+            assert!(
+                status(&harness).contains(hint),
+                "{filter:?}: {}",
+                status(&harness)
+            );
+            if pane == PopupPane::Form {
+                // `?` types into a form field, so the help is opened the
+                // way `?` opens it over any other pane.
+                harness.app.push_overlay(Overlay::Help(Help::default()));
+            } else {
+                harness.press(KeyCode::Char('?'));
+            }
+            assert_help_lists(&mut harness, section, keys, does);
+        }
+    });
+}
+
+/// Alt+O then each letter the leader row names opens that area's pop-up,
+/// and neither key reaches the draft.
+#[test]
+fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
+    let areas = [
+        ('a', PopupId::Agents),
+        ('s', PopupId::Sessions),
+        ('o', PopupId::Models),
+        ('r', PopupId::Roles),
+        ('g', PopupId::Rags),
+        ('t', PopupId::Tools),
+        ('k', PopupId::Skills),
+        ('m', PopupId::Mcp),
+        ('v', PopupId::Vault),
+        ('c', PopupId::Clients),
+    ];
+    for (letter, area) in areas {
+        assert!(
+            LEADER_STATUS
+                .split("  ")
+                .any(|entry| entry.starts_with(&format!("{letter} "))),
+            "{letter}: {LEADER_STATUS}"
+        );
+        let mut harness = Harness::with_control(80, 24);
+        harness.type_text("draft");
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_eq!(status(&harness), LEADER_STATUS);
+        assert_eq!(harness.press(KeyCode::Char(letter)), None);
+        assert_eq!(open_popup_id(&harness), Some(area), "{letter}");
+        assert_eq!(harness.app.composer_text(), "draft", "{letter}");
+    }
+}
+
+/// Alt+O twice reopens the area pop-up opened last, not a pop-up opened
+/// over it; with none opened yet it opens nothing.
+#[test]
+fn alt_o_twice_reopens_the_last_area_popup() {
+    let mut harness = Harness::with_control(80, 24);
+    let alt_o = alt(KeyCode::Char('o'));
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), None);
+    assert_eq!(status(&harness), IDLE_STATUS_WITH_HELP);
+
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('m'));
+    harness.app.open_popup(PopupId::McpAdd, None);
+    harness.app.close_popups();
+    assert_eq!(open_popup_id(&harness), None);
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Mcp));
+
+    harness.press(KeyCode::Esc);
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('t'));
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
+    harness.press(KeyCode::Esc);
+    harness.app.handle_key(alt_o);
+    harness.app.handle_key(alt_o);
+    assert_eq!(open_popup_id(&harness), Some(PopupId::Tools));
+}
+
+/// Esc backs out of the leader and does nothing else: the turn runs on
+/// and the draft is kept.
+#[test]
+fn esc_backs_out_of_the_leader_with_no_side_effect() {
+    let alt_o = alt(KeyCode::Char('o'));
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.begin_turn("work", false);
+    harness.app.handle_key(alt_o);
+    assert_eq!(harness.press(KeyCode::Esc), None);
+    assert!(harness.app.turn.is_some(), "Esc interrupted the turn");
+    assert!(!status(&harness).contains("Esc cancel"));
+
+    let mut harness = Harness::standalone(80, 24);
+    harness.type_text("draft");
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Esc);
+    assert_eq!(harness.app.composer_text(), "draft");
+    assert_eq!(status(&harness), IDLE_STATUS);
+
+    // A key that picks nothing backs out too, and is not typed.
+    harness.app.handle_key(alt_o);
+    harness.press(KeyCode::Char('x'));
+    assert_eq!(harness.app.composer_text(), "draft");
+    assert_eq!(open_popup_id(&harness), None);
+    harness.press(KeyCode::Char('x'));
+    assert_eq!(harness.app.composer_text(), "draftx");
+}
+
+/// A question that arrives between Alt+O and the next key takes that key:
+/// a letter opens no pop-up and Esc cancels the question.
+#[test]
+fn a_question_after_alt_o_takes_the_next_key() {
+    let alt_o = alt(KeyCode::Char('o'));
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    assert!(!status(&harness).contains("Esc cancel"));
+    harness.press(KeyCode::Char('m'));
+    assert_eq!(open_popup_id(&harness), None);
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt_o);
+    let asker = ask_on_a_thread(&mut harness, confirm_request(None));
+    harness.press(KeyCode::Esc);
+    assert_eq!(asker.join().unwrap().unwrap(), PromptAnswer::Cancelled);
+}
+
+/// An open pop-up's own hint replaces the idle chords it takes.
+#[test]
+fn an_open_popup_names_its_own_keys_on_the_status_row() {
+    let mut harness = Harness::with_control(80, 24);
+    harness.app.open_popup(PopupId::Tools, None);
+    let frame = harness.draw();
+    assert!(!frame.contains("Alt+T = tasks"), "{frame}");
+    let hint = match &harness.app.overlay {
+        Some(Overlay::Popup(popup)) => popup.hint(80),
+        _ => panic!("no pop-up open"),
+    };
+    assert_eq!(status(&harness), hint);
+}
+
+/// Alt+O inside a pop-up does nothing: the pop-up stays open on the same
+/// pane with its own hint on the status row, nothing is typed, and a
+/// letter after it opens no other pop-up.
+#[test]
+fn alt_o_inside_a_popup_does_nothing() {
+    for id in [PopupId::Tools, PopupId::McpAdd, PopupId::SignIn] {
+        let mut harness = Harness::with_control(80, 24);
+        harness.type_text("draft");
+        harness.app.open_popup(id, None);
+        let pane = harness.app.key_context().overlay;
+        let hint = status(&harness);
+
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_eq!(open_popup_id(&harness), Some(id));
+        assert_eq!(harness.app.key_context().overlay, pane, "{id:?}");
+        assert_eq!(status(&harness), hint, "{id:?}");
+        assert_ne!(status(&harness), LEADER_STATUS, "{id:?}");
+
+        harness.press(KeyCode::Char('m'));
+        assert_eq!(open_popup_id(&harness), Some(id), "{id:?}");
+        assert_eq!(harness.app.composer_text(), "draft", "{id:?}");
+    }
 }

@@ -1,3 +1,4 @@
+mod references;
 mod utils;
 
 use std::env;
@@ -6,6 +7,7 @@ use std::path::PathBuf;
 
 use crate::config::paths;
 use crate::sandbox::SANDBOX_ENV_FLAG;
+pub(crate) use references::{Owner, Place, Reference, references};
 pub(crate) use utils::MissingSecretSentinels;
 pub use utils::create_vault_password_file;
 pub use utils::interpolate_secrets;
@@ -24,11 +26,38 @@ use gman::providers::SupportedProvider;
 use gman::providers::local::LocalProvider;
 use log::warn;
 use serde_yaml::Value;
+use std::cell::RefCell;
 use std::sync::{Arc, LazyLock};
 use tokio::runtime::Handle;
 use uuid::Uuid;
 
 pub static SECRET_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{\{([^{}]+)}}").unwrap());
+
+tokio::task_local! {
+    static NOTICES: RefCell<Vec<String>>;
+}
+
+/// Runs `fut` with the lines the vault would print collected instead,
+/// for a caller with no terminal of its own, such as a detached job.
+/// Tokio task locals do not cross `tokio::spawn`, so only vault calls
+/// made on `fut`'s own task are collected.
+pub(crate) async fn collecting_notices<F: Future>(fut: F) -> (F::Output, Vec<String>) {
+    NOTICES
+        .scope(RefCell::new(Vec::new()), async {
+            let output = fut.await;
+            (output, NOTICES.with(RefCell::take))
+        })
+        .await
+}
+
+fn announce(line: &str) {
+    if NOTICES
+        .try_with(|notices| notices.borrow_mut().push(line.to_string()))
+        .is_err()
+    {
+        println!("{line}");
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct Vault {
@@ -97,6 +126,14 @@ impl Vault {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn sandboxed() -> Self {
+        Self {
+            sandbox_mode: true,
+            ..Self::default()
+        }
+    }
+
     pub fn init(config: &AppConfig) -> Result<Self> {
         let mut vault = Self::init_lenient(config);
         if !vault.sandbox_mode
@@ -155,6 +192,18 @@ impl Vault {
         }
     }
 
+    /// What the secrets are kept in, as a user would name it.
+    pub(crate) fn provider_label(&self) -> &'static str {
+        match &self.provider {
+            SupportedProvider::Local { .. } => "local vault",
+            SupportedProvider::AwsSecretsManager { .. } => "AWS Secrets Manager",
+            SupportedProvider::GcpSecretManager { .. } => "GCP Secret Manager",
+            SupportedProvider::AzureKeyVault { .. } => "Azure Key Vault",
+            SupportedProvider::Gopass { .. } => "gopass",
+            SupportedProvider::OnePassword { .. } => "1Password",
+        }
+    }
+
     /// The secret's value, masked, re-asked until it is non-empty.
     fn ask_secret_value(prompter: &dyn Prompter) -> Result<String> {
         let label = "Enter the secret value:";
@@ -181,7 +230,7 @@ impl Vault {
         require_human(prompter, format_args!("add secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
         self.set_secret_value(secret_name, &secret_value)?;
-        println!("✓ Secret '{secret_name}' added to the vault.");
+        announce(&format!("✓ Secret '{secret_name}' added to the vault.")); // debris-exempt: the vault's existing output
 
         Ok(())
     }
@@ -228,19 +277,38 @@ impl Vault {
         }
         require_human(prompter, format_args!("update secret '{secret_name}'"), ".")?;
         let secret_value = Self::ask_secret_value(prompter)?;
+        self.update_secret_value(secret_name, &secret_value)?;
+        announce(&format!("✓ Secret '{secret_name}' updated in the vault.")); // debris-exempt: the vault's existing output
+
+        Ok(())
+    }
+
+    /// [`Self::update_secret`] with a value the caller already holds.
+    /// Unlike [`Self::set_secret_value`] it replaces a value the vault
+    /// already has.
+    pub(crate) fn update_secret_value(&self, secret_name: &str, secret_value: &str) -> Result<()> {
+        if self.sandbox_mode {
+            bail!(
+                "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
+            );
+        }
         let h = Handle::current();
         tokio::task::block_in_place(|| {
-            h.block_on(
-                self.provider_ref()
-                    .update_secret(secret_name, &secret_value),
-            )
+            h.block_on(self.provider_ref().update_secret(secret_name, secret_value))
         })?;
-        println!("✓ Secret '{secret_name}' updated in the vault.");
 
         Ok(())
     }
 
     pub fn delete_secret(&self, secret_name: &str) -> Result<()> {
+        self.delete_secret_value(secret_name)?;
+        println!("✓ Secret '{secret_name}' deleted from the vault.");
+
+        Ok(())
+    }
+
+    /// [`Self::delete_secret`] without its printed line.
+    pub(crate) fn delete_secret_value(&self, secret_name: &str) -> Result<()> {
         if self.sandbox_mode {
             bail!(
                 "Vault management is disabled in sandbox mode. Use `coyote --add-secret` on your host."
@@ -248,7 +316,6 @@ impl Vault {
         }
         let h = Handle::current();
         tokio::task::block_in_place(|| h.block_on(self.provider_ref().delete_secret(secret_name)))?;
-        println!("✓ Secret '{secret_name}' deleted from the vault.");
 
         Ok(())
     }
@@ -521,6 +588,37 @@ mod tests {
         assert!(!store.has_secrets_file());
     }
 
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn collected_notices_are_not_printed_and_uncollected_ones_still_are() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let store = TempLocalVault::new("notices");
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Text("first".to_string()),
+            PromptAnswer::Text("second".to_string()),
+        ]);
+        let (saved, mut reader) = crate::testing::capture_stdout();
+
+        let (added, notices) =
+            collecting_notices(async { store.vault.add_secret("collected", &prompter) }).await;
+        added.unwrap();
+        store.vault.add_secret("printed", &prompter).unwrap();
+
+        drop(saved);
+        let out = crate::testing::read_all(&mut reader);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(
+            notices[0].ends_with("Secret 'collected' added to the vault."),
+            "{notices:?}"
+        );
+        assert!(!out.contains("'collected'"), "{out:?}");
+        assert!(
+            out.contains("Secret 'printed' added to the vault."),
+            "{out:?}"
+        );
+    }
+
     #[test]
     fn secret_re_matches_double_braces() {
         let captures = SECRET_RE.captures("{{MY_SECRET}}").unwrap().unwrap();
@@ -571,10 +669,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     #[serial]
     async fn setting_a_value_is_refused_in_sandbox() {
-        let vault = Vault {
-            sandbox_mode: true,
-            ..Vault::default()
-        };
+        let vault = Vault::sandboxed();
 
         let err = vault.set_secret_value("direct", "s3cret").unwrap_err();
 
@@ -583,6 +678,26 @@ mod tests {
                 .contains("Vault management is disabled in sandbox mode"),
             "{err}"
         );
+        let err = vault.update_secret_value("direct", "s3cret").unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("Vault management is disabled in sandbox mode"),
+            "{err}"
+        );
+    }
+
+    /// Setting a name the vault already has is refused; updating it
+    /// replaces the value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_value_updated_directly_replaces_the_old_one() {
+        let store = TempLocalVault::new("update-value");
+        store.vault.set_secret_value("direct", "first").unwrap();
+
+        assert!(store.vault.set_secret_value("direct", "second").is_err());
+        store.vault.update_secret_value("direct", "second").unwrap();
+
+        assert_eq!(store.vault.get_secret("direct", false).unwrap(), "second");
     }
 
     #[test]

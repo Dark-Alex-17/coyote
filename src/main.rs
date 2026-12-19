@@ -6,12 +6,16 @@ mod events;
 mod function;
 mod graph;
 mod hooks;
+#[cfg(test)]
+mod hygiene_pins;
 mod rag;
 mod render;
 mod repl;
+mod runs;
 #[macro_use]
 mod utils;
 mod mcp;
+mod mesh;
 mod parsers;
 mod prompt;
 mod sandbox;
@@ -34,15 +38,17 @@ use crate::client::{
 use crate::config::add_client::add_client_cli;
 use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
-    Agent, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input, MemoryScope,
-    RenderMode, RequestContext, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode, ensure_parent_exists,
-    install_builtins, list_agents, load_env_file, macro_execute, maybe_spawn_models_refresh,
-    sync_models,
+    Agent, AgentListing, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input,
+    MemoryScope, RenderMode, RequestContext, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode,
+    cleanup_envoy_dir, ensure_parent_exists, install_builtins, list_agents_for_humans,
+    load_env_file, macro_execute, maybe_spawn_models_refresh, publish_mesh_snapshot,
+    register_envoy_source, sync_models,
 };
 use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
 use crate::graph::llm::CompletionFuture;
 use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
+use crate::mesh::snapshot::TurnState;
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
 use crate::repl::{EXIT_HOOK_DRAIN_TIMEOUT, Repl, TurnBracket, sweep_stale_pasted_images};
@@ -63,7 +69,7 @@ use log4rs::append::rolling_file::policy::compound::trigger::size::SizeTrigger;
 use log4rs::config::{Appender, Logger, Root};
 use log4rs::encode::pattern::PatternEncoder;
 use oauth::OAuthProvider;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -74,6 +80,14 @@ const MAIN_STACK_SIZE: usize = 16 * 1024 * 1024;
 /// The name of the thread `main` hands the runtime to; the UI's panic
 /// echo recognises the main thread by it.
 pub(crate) const MAIN_THREAD_NAME: &str = "main";
+/// Recognised before clap parses, so the daemon starts without the CLI's
+/// completion and config setup.
+const RUNS_DAEMON_FLAG: &str = "--runs-daemon";
+const RUNS_EXEC_FLAG: &str = "--runs-exec";
+
+fn first_arg_is(flag: &str) -> bool {
+    env::args_os().nth(1).as_deref() == Some(OsStr::new(flag))
+}
 
 /// Bootstraps the async entry point on a dedicated thread with an explicit
 /// large stack instead of `#[tokio::main]`, which would poll the root
@@ -87,6 +101,15 @@ pub(crate) const MAIN_THREAD_NAME: &str = "main";
 /// thread without re-invoking the panic hook, keeping panic output and the
 /// exit code identical to the direct arrangement.
 fn main() -> Result<()> {
+    rustls::crypto::aws_lc_rs::default_provider()
+        .install_default()
+        .expect("no rustls crypto provider is installed before main");
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        // SAFETY: no other thread exists yet; the runtime is built below.
+        // The daemon's tracing layer reads it to keep colour codes out of
+        // its log file.
+        unsafe { env::set_var("NO_COLOR", "1") };
+    }
     std::thread::Builder::new()
         .name(MAIN_THREAD_NAME.into())
         .stack_size(MAIN_STACK_SIZE)
@@ -105,7 +128,15 @@ fn main() -> Result<()> {
 
 async fn async_main() -> Result<()> {
     load_env_file()?;
+    if first_arg_is(RUNS_DAEMON_FLAG) {
+        return runs::engine::daemon::run_daemon().await;
+    }
+    if first_arg_is(RUNS_EXEC_FLAG) {
+        let code = runs::exec::run_exec().await?;
+        process::exit(code);
+    }
     CompleteEnv::with_factory(Cli::command).complete();
+    register_envoy_source();
 
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(invocation) = sandbox::split_sandbox_args(&raw_args)? {
@@ -119,8 +150,25 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let cli = Cli::parse();
+    let program = env::args_os()
+        .next()
+        .unwrap_or_else(|| OsString::from("coyote"));
+    let cli = Cli::try_parse()
+        .and_then(|cli| cli.desugar_command_as(&program))
+        .unwrap_or_else(|mut err| {
+            cli::add_prompt_quoting_tip(&mut err, raw_args.first().map(OsString::as_os_str));
+            err.exit()
+        });
     reject_unsplit_sandbox(&cli)?;
+    if cli.runs_daemon {
+        bail!("{RUNS_DAEMON_FLAG} must be the first argument");
+    }
+    if cli.runs_exec {
+        bail!("{RUNS_EXEC_FLAG} must be the first argument");
+    }
+    if let Some(id) = cli.runs_child_of {
+        runs::exec::mark_run_child(id);
+    }
 
     if cli.dangerously_skip_permissions {
         unsafe {
@@ -136,6 +184,15 @@ async fn async_main() -> Result<()> {
 
     if cli.tail_logs {
         tail_logs(cli.disable_log_colors).await;
+        return Ok(());
+    }
+
+    if let Some(code) = runs::cli::handle(&cli).await {
+        if code != 0 {
+            let _ = io::stdout().flush();
+            let _ = io::stderr().flush();
+            process::exit(code);
+        }
         return Ok(());
     }
 
@@ -266,8 +323,10 @@ async fn async_main() -> Result<()> {
 
     if let Err(err) = run(ctx, cli, text, abort_signal).await {
         render_error(err);
+        cleanup_envoy_dir();
         process::exit(1);
     }
+    cleanup_envoy_dir();
     Ok(())
 }
 
@@ -371,7 +430,14 @@ async fn run_cli_flag(
         let prompter = InquirePrompter::new(Arc::default());
         let (client_name, provider) =
             resolve_oauth_client(client_arg.as_deref(), &app_config.clients, &prompter)?;
-        oauth::run_oauth_flow(&*provider, &client_name, &prompter, &Origin::detached()).await?;
+        oauth::run_oauth_flow(
+            &*provider,
+            &client_name,
+            &prompter,
+            &Origin::detached(),
+            &create_abort_signal(),
+        )
+        .await?;
         return Ok(true);
     }
 
@@ -403,11 +469,10 @@ async fn run_cli_flag(
         mcp::oauth::run_mcp_oauth_flow(
             server_name,
             url,
-            spec.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
-            spec.oauth.as_ref().and_then(|o| o.callback_port),
-            spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref()),
+            spec.oauth.as_ref(),
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await?;
         println!("Authentication saved. '{server_name}' is now available for use.");
@@ -455,15 +520,6 @@ async fn run_cli_flag(
     Ok(false)
 }
 
-fn update_app_config(ctx: &mut RequestContext, update: impl FnOnce(&mut AppConfig)) {
-    let mut app_config = (*ctx.app.config).clone();
-    update(&mut app_config);
-
-    let mut app_state = (*ctx.app).clone();
-    app_state.config = Arc::new(app_config);
-    ctx.app = Arc::new(app_state);
-}
-
 async fn run(
     mut ctx: RequestContext,
     cli: Cli,
@@ -490,7 +546,11 @@ async fn run(
         return Ok(());
     }
     if cli.list_agents {
-        let agents = list_agents().join("\n");
+        let agents = list_agents_for_humans()
+            .iter()
+            .map(AgentListing::list_line)
+            .collect::<Vec<_>>()
+            .join("\n");
         println!("{agents}");
         return Ok(());
     }
@@ -531,7 +591,7 @@ async fn run(
     }
 
     if cli.dry_run {
-        update_app_config(&mut ctx, |app| app.dry_run = true);
+        ctx.update_app_config(|app| app.dry_run = true);
     }
 
     if let Some(agent) = &cli.agent {
@@ -613,20 +673,20 @@ async fn run(
         ctx.set_model_on_role_like(app.as_ref(), model_id)?;
     }
     if cli.no_stream {
-        update_app_config(&mut ctx, |app| app.stream = false);
+        ctx.update_app_config(|app| app.stream = false);
     }
     if cli.raw_markdown {
-        update_app_config(&mut ctx, |app| app.raw_markdown = true);
+        ctx.update_app_config(|app| app.raw_markdown = true);
     }
     if cli.no_memory {
-        update_app_config(&mut ctx, |app| app.memory = Some(false));
+        ctx.update_app_config(|app| app.memory = Some(false));
     }
     if cli.no_workspace_instructions {
-        update_app_config(&mut ctx, |app| app.workspace_instructions = Some(false));
+        ctx.update_app_config(|app| app.workspace_instructions = Some(false));
     }
     if !cli.workspace_instructions_file.is_empty() {
         let files = cli.workspace_instructions_file.clone();
-        update_app_config(&mut ctx, |app| {
+        ctx.update_app_config(|app| {
             app.workspace_instructions_files = Some(files);
         });
     }
@@ -703,8 +763,10 @@ async fn run(
     }
     if let Some(name) = &cli.macro_name {
         ctx.top_level_agent_started();
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
         let result = macro_execute(&mut ctx, name, text.as_deref(), abort_signal.clone()).await;
         ctx.cancel_background_tasks();
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
         hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
         return result;
@@ -713,11 +775,13 @@ async fn run(
         // Dispatch committed: open the top-level agent bracket only now,
         // past every inspection-flag early return above.
         ctx.top_level_agent_started();
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
         let result = async {
             let input = create_input(&ctx, text, &cli.file, abort_signal.clone()).await?;
             shell_execute(&mut ctx, &SHELL, input, abort_signal.clone()).await
         }
         .await;
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
         hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
         return result;
@@ -745,16 +809,17 @@ async fn run(
     // arm closes the bracket below; the REPL closes it at teardown (or on
     // an interactive agent switch).
     ctx.top_level_agent_started();
+    let run_stats = ctx.begin_run_stats();
     match is_repl {
         false => {
             let json_report = json_output();
             if json_report {
                 ctx.render_mode = RenderMode::Silent;
             }
-            let run_stats = json_report.then(|| ctx.begin_run_stats());
             let started_at = Instant::now();
             let model = ctx.current_model().id();
             let session_id = ctx.session.as_ref().map(|s| s.name().to_string());
+            publish_mesh_snapshot(&ctx, TurnState::working_now());
             let result = async {
                 let mut input = create_input(&ctx, text, &cli.file, abort_signal.clone()).await?;
                 input.use_embeddings(abort_signal.clone()).await?;
@@ -762,11 +827,13 @@ async fn run(
             }
             .await;
             let elapsed = started_at.elapsed();
+            publish_mesh_snapshot(&ctx, TurnState::idle_now());
             ctx.top_level_agent_finished(result.as_ref().err(), Some(&abort_signal));
             hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-            if let Some(stats) = run_stats {
-                cli::json_output::emit(&result, model, session_id, &stats, elapsed);
+            if json_report {
+                cli::json_output::emit(&result, model, session_id, &run_stats, elapsed);
             }
+            runs::exec::write_run_usage(&run_stats.snapshot());
             result.map(|_| ())
         }
         true => {
@@ -896,6 +963,10 @@ async fn shell_execute(
                     }
                     ctx.top_level_agent_finished(None, None);
                     hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
+                    // A process::exit reachable after bootstrap (the TUI's give-up
+                    // exit is the other); kept here so a reorder of run() cannot
+                    // leak the dir.
+                    cleanup_envoy_dir();
                     process::exit(code);
                 }
                 'r' => {
@@ -1025,7 +1096,7 @@ fn setup_logger(console_to_stderr: bool) -> Result<Option<PathBuf>> {
                 .into_owned();
             let trigger = SizeTrigger::new(10 * 1024 * 1024);
             let roller = FixedWindowRoller::builder()
-                .build(&archive_pattern, 5)
+                .build(&archive_pattern, paths::LOG_ARCHIVE_COUNT)
                 .unwrap();
             let policy = CompoundPolicy::new(Box::new(trigger), Box::new(roller));
 
@@ -1096,8 +1167,8 @@ fn init_console_logger(
 /// OAuth-capable one, or a pick between several. The pick, and the
 /// no-terminal refusal naming `--authenticate <CLIENT_NAME>` as its
 /// remedy, is reached from the CLI alone: the REPL's `.authenticate`
-/// always names the current model's client, so under it `explicit` is
-/// never `None`.
+/// names either the client it was given or the current model's, so under
+/// it `explicit` is never `None`.
 fn resolve_oauth_client(
     explicit: Option<&str>,
     clients: &[ClientConfig],

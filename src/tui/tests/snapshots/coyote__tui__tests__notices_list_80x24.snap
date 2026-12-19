@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/mod.rs
+expression: frame
+---
+"                                                                                "
+" ┌Notifications──────────────────────────────────────── 2 unread . 1 need you ┐ "
+" │▸● ⚑ Contact request  Jo / desk: Wants to message you.                  now │ "
+" │   ✓ Job finished     job_4f2a: cargo test --all finished               now │ "
+" │   ✉ Message          Sam / build-bot: Can you look at the CI failure … now │ "
+" │   ↩ Reply            Lee / laptop: Answered your question about the r… now │ "
+" │   ⟳ Mail sync        Fetched 2 messages that arrived while you were a… now │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" └j/k move  Enter open  d dismiss  D dismiss all  q/Esc close─────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

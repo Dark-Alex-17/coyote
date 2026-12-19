@@ -5,15 +5,18 @@ mod half_page;
 mod image_paste;
 mod key_help;
 mod lend;
+mod mesh_host;
 mod modal;
 mod mouse_and_copy;
+mod notices;
 mod rewind;
 mod rich_blocks;
 mod run_loop;
+mod runs;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
-use crate::config::{AppState, Input, Session, SessionScope, WorkingMode};
+use crate::config::{AppState, Input, RoleLike, Session, SessionScope, WorkingMode};
 use crate::events::{Event, EventSink, Origin};
 use crate::prompt::{PromptRequest, Prompter};
 use crate::repl::EXIT_CANCEL_WAIT;
@@ -24,8 +27,9 @@ use crate::tui::control::{
     TurnOutcome, late_output, spawn_control_request, spawn_turn, spawn_work,
 };
 use crate::tui::events::SystemClock;
+use crate::tui::notices::{TOAST_FADE, TOAST_SHOW};
 use crate::tui::queued::{carry_over, reconcile_queue, take_user_messages};
-use crate::tui::run_now::CommandOutput;
+use crate::tui::run_now::{CommandOutput, run_now};
 use crate::tui::sink::{TuiPrompter, TuiSink};
 use crate::utils::SPINNER_FRAMES;
 use crate::utils::create_abort_signal;
@@ -147,6 +151,13 @@ impl Harness {
             ..FooterInfo::default()
         };
         Self::new(width, height, plain_config(), footer)
+    }
+
+    /// A standalone harness with the control context a pop-up loads from.
+    fn with_control(width: u16, height: u16) -> Self {
+        let mut harness = Self::standalone(width, height);
+        harness.app.control = Some(Arc::new(chat_ctx()));
+        harness
     }
 
     fn for_ctx(ctx: &RequestContext) -> Self {
@@ -430,6 +441,7 @@ fn the_footer_shows_the_session_usage_once_the_context_is_back() {
     let mut ctx = chat_ctx();
     let mut session = Session::default();
     session.set_name("usage-x7x".to_string());
+    session.set_model(ctx.model.clone());
     session.accumulate_cost(0.0123);
     ctx.session = Some(session);
     let mut harness = Harness::for_ctx(&ctx);
@@ -508,7 +520,7 @@ fn a_dry_run_turn_streams_into_the_transcript() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("hello", false);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), tx);
+        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), None, tx);
 
         let mut first_delta = None;
         let (mut returned, outcome) = loop {
@@ -574,7 +586,7 @@ fn a_command_turn_becomes_one_preformatted_cell() {
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".info", true);
         let (mut returned, outcome) =
-            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), tx)
+            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), None, tx)
                 .await
                 .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -651,7 +663,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child() {
         let mut harness = Harness::for_ctx(&ctx);
         let line = "!printf 'bang-first\\nbang-second\\n'";
         harness.app.begin_turn(line, true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -731,7 +743,7 @@ fn a_silent_bang_line_is_not_foldable_child() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("!true", true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -776,7 +788,7 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
             "!printf 'bang-abort-%s\\n' $((6*7)); touch '{}'; sleep 30",
             started.display()
         );
-        let turn = spawn_turn(ctx, abort.clone(), line, tx);
+        let turn = spawn_turn(ctx, abort.clone(), line, None, tx);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -825,7 +837,7 @@ fn the_info_listing_keeps_its_rows_in_the_command_cell() {
     // Tall enough to hold the whole listing, so no row scrolls off.
     let mut harness = Harness::new(
         100,
-        80,
+        140,
         Arc::clone(&ctx.app.config),
         FooterInfo::from_ctx(&ctx),
     );
@@ -870,6 +882,262 @@ fn command_output_keeps_its_columns_and_clips() {
     insta::assert_snapshot!("info_command_cell_100x30", &rendered);
     assert!(rendered.contains("\"model                         openai:test-model"));
     assert_eq!(duplicated_adjacent_rows(&rendered), 0);
+}
+
+const TODO_TIP: &str = "Tip: Alt+X opens the todo pop-up.";
+
+fn todo_ctx(auto_continue: bool) -> RequestContext {
+    let mut ctx = chat_ctx();
+    ctx.update_app_config(|app| app.auto_continue = auto_continue);
+    ctx
+}
+
+fn last_command_hint(harness: &Harness) -> Option<String> {
+    match harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .rev()
+        .find_map(|cell| match cell {
+            Cell::Command { hint, .. } => Some(hint),
+            _ => None,
+        }) {
+        Some(hint) => hint.clone(),
+        None => panic!("no Command cell"),
+    }
+}
+
+fn assert_nothing_opened(harness: &Harness) {
+    assert!(harness.app.overlay.is_none(), "the tip opened a layer");
+    assert!(
+        harness.app.overlay_stack.is_empty(),
+        "the tip stacked a layer"
+    );
+    assert!(!harness.app.todo.visible(), "the tip showed the todo panel");
+}
+
+/// A `.info todo` that succeeds, the empty list included, ends its cell
+/// with a dim tip naming the key for the todo pop-up; the output itself
+/// is the listing as printed.
+#[test]
+#[serial]
+fn a_successful_info_todo_ends_with_a_tip_naming_the_pop_up_key() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint");
+    let listing = todo_ctx(true).todo_info().unwrap();
+    assert_eq!(listing, "No todos in the running list.\n");
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: listing.clone(),
+            ..TurnOutcome::default()
+        },
+    );
+    let Some(Cell::Command { output, hint, .. }) = harness.app.transcript.cells().last() else {
+        panic!("the command turn left no Command cell");
+    };
+    assert_eq!(output, &listing);
+    assert_eq!(hint.as_deref(), Some(TODO_TIP));
+    assert_nothing_opened(&harness);
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_shown_100x30", &rendered);
+    assert!(rendered.contains(TODO_TIP), "{rendered}");
+}
+
+/// A `.info todo` turn whose request reached the model, as a macro of
+/// that name sending a prompt would, gets no tip.
+#[test]
+fn a_command_turn_whose_request_reached_the_model_gets_no_tip() {
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("a reply".to_string()));
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: "No todos in the running list.\n".to_string(),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    assert!(rendered.contains("a reply"), "{rendered}");
+    assert!(!rendered.contains("Tip:"), "{rendered}");
+}
+
+/// A `.info todo` that fails, as it does while auto-continuation is off,
+/// shows its error and no tip.
+#[test]
+#[serial]
+fn a_failed_info_todo_shows_no_tip() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-error");
+    let error = todo_ctx(false).todo_info().unwrap_err();
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            error: Some(crate::utils::pretty_error(&error)),
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_absent_after_error_100x30", &rendered);
+    assert!(
+        rendered.contains("Auto-continuation is disabled"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Tip:"), "{rendered}");
+}
+
+/// With `tui_command_hints: false` a successful `.info todo` shows its
+/// listing alone.
+#[test]
+#[serial]
+fn no_tip_follows_info_todo_while_command_hints_are_off() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-off");
+    let listing = todo_ctx(true).todo_info().unwrap();
+    let config = Arc::new(AppConfig {
+        tui_command_hints: false,
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut harness = Harness::new(100, 30, config, footer);
+    harness.app.begin_turn(".info todo", true);
+    harness.app.end_turn(
+        true,
+        &TurnOutcome {
+            captured: listing,
+            ..TurnOutcome::default()
+        },
+    );
+    assert_eq!(last_command_hint(&harness), None);
+    let rendered = harness.draw();
+    insta::assert_snapshot!("info_todo_hint_absent_when_setting_off_100x30", &rendered);
+    assert!(
+        rendered.contains("No todos in the running list."),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("Tip:"), "{rendered}");
+}
+
+/// `.info todo` run beside a turn gets the tip when the real command
+/// succeeds, and none when it fails, prints and fails, or is a deferred
+/// setting.
+#[test]
+#[serial]
+fn info_todo_run_beside_a_turn_gets_the_tip_only_when_it_succeeds() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-beside");
+    let (ok, failed) = run_async(async {
+        let mut on = todo_ctx(true);
+        let ok = run_now(&mut on, ".info todo", create_abort_signal()).await;
+        let mut off = todo_ctx(false);
+        let failed = run_now(&mut off, ".info todo", create_abort_signal()).await;
+        (ok.unwrap(), failed.unwrap_err().to_string())
+    });
+    assert_eq!(
+        ok,
+        CommandOutput::Text("No todos in the running list.\n".to_string())
+    );
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn("explain", false);
+    let mut ran = |result: Result<CommandOutput, String>| {
+        harness.app.handle_msg(UiMsg::CommandRan {
+            line: ".info todo".to_string(),
+            result,
+        });
+        assert_nothing_opened(&harness);
+        last_command_hint(&harness)
+    };
+    assert_eq!(ran(Ok(ok)).as_deref(), Some(TODO_TIP));
+    assert_eq!(ran(Err(failed)), None);
+    assert_eq!(
+        ran(Ok(CommandOutput::Failed {
+            text: "partial\n".to_string(),
+            error: "boom".to_string(),
+        })),
+        None
+    );
+    assert_eq!(ran(Ok(CommandOutput::Deferred)), None);
+}
+
+/// The tip goes by the active prefix: `/info todo` under the slash
+/// prefix gets it, and `.info todo` with a word after it does not.
+#[test]
+fn the_tip_needs_exactly_info_todo_under_the_active_prefix() {
+    let slash = Arc::new(AppConfig {
+        command_prefix: crate::config::CommandPrefix::Slash,
+        ..(*plain_config()).clone()
+    });
+    for (config, line, tip) in [
+        (slash, "/info todo", Some(TODO_TIP)),
+        (plain_config(), ".info todo extra", None),
+    ] {
+        let mut harness = Harness::new(100, 30, config, FooterInfo::default());
+        harness.app.begin_turn(line, true);
+        harness.app.end_turn(
+            true,
+            &TurnOutcome {
+                captured: "No todos in the running list.\n".to_string(),
+                ..TurnOutcome::default()
+            },
+        );
+        assert_eq!(last_command_hint(&harness).as_deref(), tip, "{line}");
+    }
+}
+
+/// The REPL prints `.info todo` as the listing alone.
+#[test]
+#[serial]
+fn the_repl_prints_info_todo_without_a_tip() {
+    let _guard = TestConfigDirGuard::new("repl-info-todo-no-hint");
+    let printed = run_async(async {
+        let ctx = todo_ctx(true);
+        crate::repl::info_output(&ctx, Some("todo")).await.unwrap()
+    });
+    assert_eq!(printed, "No todos in the running list.\n");
+    assert!(!printed.contains("Tip:"));
+}
+
+/// The tip lives on the cell only: neither the command's output nor the
+/// messages the next prompt sends the model, the session's included,
+/// carry it.
+#[test]
+#[serial]
+fn the_tip_never_reaches_the_model() {
+    let _guard = TestConfigDirGuard::new("tui-info-todo-hint-model");
+    let mut ctx = todo_ctx(true);
+    let mut session = Session::default();
+    session.set_model(ctx.model.clone());
+    ctx.session = Some(session);
+    let output = run_async(async {
+        run_now(&mut ctx, ".info todo", create_abort_signal())
+            .await
+            .unwrap()
+    });
+    let mut harness = Harness::standalone(100, 30);
+    harness.app.begin_turn("explain", false);
+    harness.app.handle_msg(UiMsg::CommandRan {
+        line: ".info todo".to_string(),
+        result: Ok(output),
+    });
+    assert!(harness.draw().contains(TODO_TIP));
+    let Some(Cell::Command { output, .. }) = harness.app.transcript.cells().last() else {
+        panic!("no Command cell");
+    };
+    assert!(!output.contains("Tip:"), "{output}");
+
+    let input = Input::from_str(&ctx, "what is left to do?", None).unwrap();
+    let messages = serde_json::to_string(&input.build_messages().unwrap()).unwrap();
+    assert!(!messages.contains("Tip:"), "{messages}");
+    assert!(!messages.contains("Alt+X"), "{messages}");
 }
 
 /// The fold a `!` line's cell starts in once its turn ends: open while
@@ -951,6 +1219,7 @@ fn exit_session_asks_to_save_through_the_modal() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut session = Session::default();
         session.set_name("tui-exit-x7x".to_string());
+        session.set_model(ctx.model.clone());
         session.set_save_session(None);
         session.mark_dirty();
         ctx.session = Some(session);
@@ -958,7 +1227,13 @@ fn exit_session_asks_to_save_through_the_modal() {
         assert!(sessions_dir.starts_with(&guard.path));
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".exit session", true);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), ".exit session".to_string(), tx);
+        let mut handle = spawn_turn(
+            ctx,
+            create_abort_signal(),
+            ".exit session".to_string(),
+            None,
+            tx,
+        );
 
         loop {
             tokio::select! {
@@ -1425,6 +1700,254 @@ fn a_cut_reply_carries_its_open_fence_and_takes_its_final_text_whole() {
     );
 }
 
+/// Reasoning a reply opens with shows as a folded `Thinking` row, mid
+/// turn and once the reply is done, with the answer always on screen;
+/// with `auto_expand_thinking` on the row starts open on the reasoning.
+#[test]
+fn reasoning_starts_folded_unless_auto_expand_thinking_is_on() {
+    for open in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: open,
+            ..(*plain_config()).clone()
+        });
+        let footer = FooterInfo {
+            model: "openai:test-model".to_string(),
+            ..FooterInfo::default()
+        };
+        let mut harness = Harness::new(80, 24, config, footer);
+        let header = if open {
+            format!("{}Thinking", cells::EXPANDED_ARROW)
+        } else {
+            format!("{}Thinking", cells::COLLAPSED_ARROW)
+        };
+        harness.app.begin_turn("think", false);
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("<think>weighing w3k".to_string()));
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+
+        harness
+            .app
+            .handle_msg(UiMsg::TextDelta("</think>answer t2r".to_string()));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        assert!(frame.contains(&header), "{frame}");
+        assert!(frame.contains("answer t2r"), "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+    }
+}
+
+/// Thinking a provider reports apart from the reply (Claude's thinking
+/// blocks) folds above the reply the same way, streamed or whole, and a
+/// round that only thinks before calling a tool keeps its fold above the
+/// tool row.
+#[test]
+fn thinking_reported_apart_from_the_reply_folds_above_it() {
+    for (open, streamed) in [(false, true), (true, true), (false, false), (true, false)] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: open,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        let header = if open {
+            format!("{}Thinking", cells::EXPANDED_ARROW)
+        } else {
+            format!("{}Thinking", cells::COLLAPSED_ARROW)
+        };
+        harness.app.begin_turn("think", false);
+        harness
+            .app
+            .handle_msg(UiMsg::ThinkingText("planning p7q".to_string()));
+        narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+        harness
+            .app
+            .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+        if streamed {
+            harness
+                .app
+                .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+            harness.app.handle_msg(UiMsg::StreamDone);
+        } else {
+            harness
+                .app
+                .handle_msg(UiMsg::AssistantText("answer t2r".to_string()));
+        }
+        harness.app.end_turn(false, &TurnOutcome::default());
+
+        let cells: Vec<String> = harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Assistant { source, .. } => Some(source.clone()),
+                Cell::Tool { name, .. } => Some(format!("tool {name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "<think>planning p7q</think>\n\n",
+                "tool fs_read",
+                "<think>weighing w3k</think>\n\nanswer t2r"
+            ],
+            "streamed: {streamed}"
+        );
+        let frame = harness.draw();
+        assert_eq!(frame.matches(&header).count(), 2, "{frame}");
+        assert!(frame.contains("answer t2r"), "{frame}");
+        assert_eq!(frame.contains("planning p7q"), open, "{frame}");
+        assert_eq!(frame.contains("weighing w3k"), open, "{frame}");
+        assert!(!frame.contains("<think>"), "{frame}");
+    }
+}
+
+/// A streamed reply whose whole text arrives afterwards without the
+/// reasoning keeps the one fold the stream opened above it.
+#[test]
+fn thinking_streamed_ahead_of_a_whole_reply_keeps_its_fold() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    harness.app.begin_turn("think", false);
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::AssistantText("answer t2r".to_string()));
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let cells: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cells, ["<think>weighing w3k</think>\n\nanswer t2r"]);
+    let frame = harness.draw();
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+}
+
+/// Thinking reported apart from a whole reply that opens with its own
+/// think span merges with it into one fold, the reported part first.
+#[test]
+fn thinking_reported_apart_merges_with_the_replys_own_think_span() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    harness.app.begin_turn("think", false);
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    harness.app.handle_msg(UiMsg::AssistantText(
+        "<think>checking c5m</think>answer t2r".to_string(),
+    ));
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let cells: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, .. } => Some(source.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        cells,
+        ["<think>weighing w3k\n\nchecking c5m</think>\n\nanswer t2r"]
+    );
+    let frame = harness.draw();
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+    assert!(!frame.contains("<think>"), "{frame}");
+}
+
+/// A reply that carries its reasoning as a `<think>` span (OpenAI chat and
+/// compatible providers) gets one fold: the thinking phase around it adds
+/// no second one.
+#[test]
+fn a_think_span_reply_folds_once() {
+    let mut harness = Harness::new(80, 24, plain_config(), FooterInfo::default());
+    harness.app.begin_turn("think", false);
+    harness.app.handle_msg(UiMsg::ThinkingStarted);
+    harness.app.handle_msg(UiMsg::TextDelta(
+        "<think>\nweighing w3k\n</think>\n\n".to_string(),
+    ));
+    harness.app.handle_msg(UiMsg::ThinkingStopped);
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("answer t2r".to_string()));
+    harness.app.handle_msg(UiMsg::StreamDone);
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let replies = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter(|cell| matches!(cell, Cell::Assistant { .. }))
+        .count();
+    assert_eq!(replies, 1);
+    let frame = harness.draw();
+    let header = format!("{}Thinking", cells::COLLAPSED_ARROW);
+    assert_eq!(frame.matches(&header).count(), 1, "{frame}");
+    assert!(frame.contains("answer t2r"), "{frame}");
+}
+
+/// An open `Thinking` fold draws the reasoning in the faded style, the
+/// theme's faded colour or, under `NO_COLOR`, dimmed; the answer is not.
+#[test]
+fn open_reasoning_is_faded_and_the_answer_is_not() {
+    for no_color in [false, true] {
+        let config = Arc::new(AppConfig {
+            auto_expand_thinking: true,
+            ..(*plain_config()).clone()
+        });
+        let mut harness = Harness::new(80, 24, config, FooterInfo::default());
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn("think", false);
+        harness.app.handle_msg(UiMsg::TextDelta(
+            "<think>weighing w3k</think>answer t2r".to_string(),
+        ));
+        harness.app.handle_msg(UiMsg::StreamDone);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        let faded = harness.app.theme.faded;
+        let cell_at = |needle: &str| {
+            let (y, x) = (0..24)
+                .find_map(|y| {
+                    let text = row_text(&harness, y);
+                    let x = text.find(needle)?;
+                    Some((y, text[..x].chars().count() as u16))
+                })
+                .unwrap_or_else(|| panic!("no {needle:?} in {frame}"));
+            harness.terminal.backend().buffer()[(x, y)].clone()
+        };
+        let reasoning = cell_at("weighing w3k");
+        let answer = cell_at("answer t2r");
+        if no_color {
+            assert!(reasoning.modifier.contains(Modifier::DIM), "{frame}");
+        } else {
+            assert_eq!(Some(reasoning.fg), faded.fg, "{frame}");
+            assert_ne!(Some(answer.fg), faded.fg, "{frame}");
+        }
+        assert!(!answer.modifier.contains(Modifier::DIM), "{frame}");
+    }
+}
+
 /// A setting typed during a turn goes to the loop like a reading
 /// command, leaving nothing pending; once checked it says when it takes
 /// effect, and a bad one gets the error an idle `.set` would.
@@ -1654,7 +2177,7 @@ fn esc_during_a_turn_keeps_the_queued_lines_to_send_next() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert!(palette(&harness).is_some());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
@@ -1676,7 +2199,7 @@ fn ctrl_c_during_a_turn_drops_the_queued_lines_with_a_notice() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
     assert_eq!(
@@ -2188,9 +2711,20 @@ fn a_running_job_row_animates_while_idle() {
 
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
+    harness.draw();
+    harness.app.frame_drawn();
+    // The job's toast still asks for the frames that fade and close it.
+    assert_eq!(
+        harness.app.frames.due_at(),
+        Some(harness.clock.now() + TOAST_SHOW - TOAST_FADE)
+    );
+    // The toast would cover the row, so it is let run out first.
+    harness.clock.advance(TOAST_SHOW);
     let frame = harness.draw();
     assert!(frame.contains("job_1a2b3c4d  done"), "{frame}");
     harness.app.frame_drawn();
@@ -2360,12 +2894,24 @@ fn a_child_agents_thinking_never_drives_the_status_row() {
     sink.on_event(&Event::ThinkingStarted {
         origin: child.clone(),
     });
+    sink.on_event(&Event::ThinkingText {
+        text: "a child's reasoning".into(),
+        origin: child.clone(),
+    });
     sink.on_event(&Event::ThinkingStopped { origin: child });
     assert!(rx.try_recv().is_err(), "a child's thinking reached the UI");
     sink.on_event(&Event::ThinkingStarted {
         origin: Origin::detached(),
     });
     assert!(matches!(rx.try_recv(), Ok(UiMsg::ThinkingStarted)));
+    sink.on_event(&Event::ThinkingText {
+        text: "the root's reasoning".into(),
+        origin: Origin::detached(),
+    });
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UiMsg::ThinkingText(text)) if text == "the root's reasoning"
+    ));
 }
 
 /// Emitters paint notices for the REPL (`error_text`, a leading
@@ -2564,7 +3110,7 @@ fn chrome_styles(no_color: bool) -> Vec<(&'static str, (Color, Modifier))> {
     harness.app.todo.set("ship it".to_string(), todo_items());
     harness.app.todo.toggle();
     let idle = harness.draw();
-    let rule_row = screen_row(&harness, IDLE_STATUS_WITH_HELP) - 1;
+    let rule_row = screen_row(&harness, &fitted(IDLE_STATUS_WITH_HELP, 80)) - 1;
     assert!(
         row_text(&harness, rule_row) == ratatui::symbols::line::HORIZONTAL.repeat(80),
         "{idle}"
@@ -2759,6 +3305,104 @@ fn a_narration_names_its_row_from_its_call_not_its_line() {
     ));
 }
 
+/// What the model writes in a round that also calls tools stays on
+/// screen as its own reply above that round's tool rows, once, whether
+/// the round streamed or came back whole, and the final reply follows.
+#[test]
+fn a_tool_rounds_text_stays_above_its_tool_rows_once() {
+    for streamed in [true, false] {
+        let mut harness = Harness::standalone(80, 24);
+        harness.app.begin_turn("look around", false);
+        let reply = |harness: &mut Harness, text: &str| {
+            if streamed {
+                harness.app.handle_msg(UiMsg::TextDelta(text.to_string()));
+                harness.app.handle_msg(UiMsg::StreamDone);
+            } else {
+                harness
+                    .app
+                    .handle_msg(UiMsg::AssistantText(text.to_string()));
+            }
+        };
+        reply(&mut harness, "Let me check the file i9n.");
+        narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+        start_tool(&mut harness, "call-1", "fs_read", None);
+        tool_output(&mut harness, "call-1", "contents\n");
+        finish_tool(&mut harness, "call-1", true, None);
+        reply(&mut harness, "All done f4l.");
+        harness.app.end_turn(false, &TurnOutcome::default());
+
+        let kinds: Vec<String> = harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Assistant { source, .. } => Some(source.clone()),
+                Cell::Tool { name, .. } => Some(format!("tool {name}")),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "Let me check the file i9n.",
+                "tool fs_read",
+                "All done f4l."
+            ],
+            "streamed: {streamed}"
+        );
+        let frame = harness.draw();
+        assert_eq!(
+            frame.matches("Let me check the file i9n.").count(),
+            1,
+            "{frame}"
+        );
+        assert!(frame.contains("All done f4l."), "{frame}");
+    }
+}
+
+/// A tool that starts while the round's reply is still streaming ends
+/// that reply where it is: the reply, then the thinking staged after it,
+/// then the tool row, and what streams next lands below the row.
+#[test]
+fn a_tool_starting_mid_stream_closes_the_reply_above_its_row() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.begin_turn("look around", false);
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("Let me check i9n.".to_string()));
+    harness
+        .app
+        .handle_msg(UiMsg::ThinkingText("weighing w3k".to_string()));
+    narrate(&mut harness, "call-1", "Call fs_read {\"path\":\"a\"}");
+    harness
+        .app
+        .handle_msg(UiMsg::TextDelta("All done f4l.".to_string()));
+    harness.app.handle_msg(UiMsg::StreamDone);
+    harness.app.end_turn(false, &TurnOutcome::default());
+
+    let kinds: Vec<String> = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .filter_map(|cell| match cell {
+            Cell::Assistant { source, done, .. } => Some(format!("{source} done: {done}")),
+            Cell::Tool { name, .. } => Some(format!("tool {name}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "Let me check i9n. done: true",
+            "<think>weighing w3k</think>\n\n done: true",
+            "tool fs_read",
+            "All done f4l. done: true"
+        ]
+    );
+}
+
 /// Sends what the sink sends for a tool's start hook: the status
 /// row's name first, then the row's own message.
 fn start_tool(harness: &mut Harness, call_id: &str, name: &str, args: Option<Value>) {
@@ -2827,6 +3471,24 @@ fn screen_row(harness: &Harness, prefix: &str) -> u16 {
         }
     }
     panic!("no row starts with {prefix:?}:\n{buffer:?}");
+}
+
+/// The leading entries of an idle status row that fit in `width`
+/// columns whole, as the status row draws them.
+fn fitted(status: &str, width: usize) -> String {
+    let mut row = String::new();
+    for entry in status.split("  ") {
+        let next = if row.is_empty() {
+            entry.to_string()
+        } else {
+            format!("{row}  {entry}")
+        };
+        if next.width() > width {
+            break;
+        }
+        row = next;
+    }
+    row
 }
 
 /// The modifiers on the first cell of the first screen row that
@@ -3096,8 +3758,10 @@ fn a_job_takes_its_start_calls_row_and_folds_the_checks_in() {
     finish_tool(&mut harness, "call-2", true, None);
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
     harness.app.end_turn(false, &TurnOutcome::default());
 
@@ -3112,6 +3776,9 @@ fn a_job_takes_its_start_calls_row_and_folds_the_checks_in() {
     assert_eq!(row.calls[0].tail.lines, ["started"]);
     assert_eq!(row.calls[1].tail.lines, ["still running"]);
 
+    // The job's toast would cover the row, so it is let run out first.
+    harness.render();
+    harness.clock.advance(TOAST_SHOW);
     let frame = harness.draw();
     insta::assert_snapshot!("job_row_80x24", &frame);
     assert!(
@@ -3523,8 +4190,10 @@ fn anonymous_tool_output_never_joins_a_finished_job_row() {
     });
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_1a2b3c4d".to_string(),
+        tool: "execute_command".to_string(),
         ok: true,
         error: None,
+        root: true,
     });
     harness.app.handle_msg(UiMsg::ToolOutput {
         call_id: None,
@@ -3548,7 +4217,7 @@ fn anonymous_tool_output_never_joins_a_finished_job_row() {
 }
 
 #[test]
-fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
+fn an_end_for_an_unknown_job_or_agent_leaves_the_transcript_and_roster_unchanged() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("background", false);
     harness.app.handle_msg(UiMsg::JobStarted {
@@ -3564,8 +4233,10 @@ fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
     });
     harness.app.handle_msg(UiMsg::JobFinished {
         job_id: "job_other".to_string(),
+        tool: "execute_command".to_string(),
         ok: false,
         error: Some("boom".to_string()),
+        root: true,
     });
     harness.app.handle_msg(UiMsg::AgentFinished {
         agent_id: "agent_other".to_string(),
@@ -3593,6 +4264,7 @@ fn an_end_for_an_unknown_job_or_agent_changes_nothing() {
             ..
         }
     ));
+    assert_eq!(harness.app.notices.store().unread(), 1);
 
     harness.app.handle_msg(UiMsg::JobCancelled {
         job_id: "job_1a2b3c4d".to_string(),
@@ -3698,28 +4370,21 @@ fn a_scrolled_view_offers_the_way_back_before_anything_new_arrives() {
     assert!(!harness.draw().contains("End = follow"));
 }
 
-/// Shift+G is the keyboard's other way back to the bottom, but only
-/// while the composer is empty: with a draft the letter is typing,
-/// and the view stays where it is.
+/// Shift+G is a letter in the composer, so a sentence can start with
+/// it: typed even from an empty composer, with the view left scrolled.
+/// Only the transcript view reads g and G as jumps.
 #[test]
-fn shift_g_follows_the_bottom_only_from_an_empty_composer() {
+fn shift_g_is_typed_and_leaves_a_scrolled_view_alone() {
     let mut harness = Harness::standalone(80, 24);
     fill_the_view(&mut harness);
     let shift_g = KeyEvent::new(KeyCode::Char('G'), KeyModifiers::SHIFT);
 
     harness.press(KeyCode::PageUp);
-    harness.type_text("draft");
+    assert!(harness.app.composer.is_empty());
     assert!(harness.app.handle_key(shift_g).is_none());
     assert!(harness.app.transcript.scrolled());
-    assert_eq!(harness.app.composer.lines(), ["draftG"]);
+    assert_eq!(harness.app.composer.lines(), ["G"]);
     assert!(harness.draw().contains("End = follow"));
-
-    harness.app.handle_key(ctrl(KeyCode::Char('c')));
-    assert!(harness.app.composer.is_empty());
-    assert!(harness.app.handle_key(shift_g).is_none());
-    assert!(!harness.app.transcript.scrolled());
-    assert!(harness.app.composer.is_empty());
-    assert!(!harness.draw().contains("End = follow"));
 }
 
 /// Every custom widget draws only inside the buffer it is given, so
@@ -4470,12 +5135,55 @@ fn leaving_a_session_repaints_in_the_next_frame() {
     assert!(frame.contains(" left session coyote-tui saved "), "{frame}");
 }
 
+/// The footer names the model the next turn is sent to: an agent's own
+/// model, carried into the session it seats, not the config default.
+#[test]
+fn footer_shows_the_agents_model_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+
+    let app = Arc::clone(&ctx.app.config);
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    assert_eq!(FooterInfo::from_ctx(&ctx).model, "openai:agent-model");
+}
+
+#[test]
+fn footer_follows_a_model_switch_under_an_agent_with_and_without_its_session() {
+    let mut ctx = chat_ctx();
+    let mut agent = active_agent("sisyphus");
+    agent.set_model(Model::new("openai", "agent-model"));
+    ctx.agent = Some(agent);
+    let app = Arc::clone(&ctx.app.config);
+
+    ctx.set_model_on_role_like(&app, "test-seeded:switched-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:switched-model"
+    );
+
+    ctx.session = Some(Session::new_from_ctx(&ctx, &app, "temp").unwrap());
+    ctx.set_model_on_role_like(&app, "test-seeded:session-model")
+        .unwrap();
+    assert_eq!(
+        FooterInfo::from_ctx(&ctx).model,
+        "test-seeded:session-model"
+    );
+}
+
 /// An agent's session left saved: the rule keeps the agent alone and the
 /// fresh view holds only the divider.
 fn context_label_frame(width: u16, height: u16, no_color: bool) -> (Harness, String) {
     let mut ctx = chat_ctx();
-    ctx.agent = Some(active_agent("architect"));
-    ctx.session = Some(session_named("coyote-tui"));
+    let mut agent = active_agent("architect");
+    agent.set_model(ctx.model.clone());
+    ctx.agent = Some(agent);
+    let mut session = session_named("coyote-tui");
+    session.set_model(ctx.model.clone());
+    ctx.session = Some(session);
     let mut harness = Harness::new(
         width,
         height,
@@ -4975,7 +5683,7 @@ fn enter_with_no_highlight_submits_the_line() {
 fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("explain", false);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(
         palette(&harness).map(|palette| palette.highlight),
         Some(None)
@@ -4984,12 +5692,25 @@ fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     assert_eq!(
         harness.app.queued,
         vec![QueuedLine {
-            text: ".agent".to_string(),
+            text: ".macro".to_string(),
             images: Vec::new(),
             command: true
         }]
     );
     assert!(palette(&harness).is_none());
+    assert!(harness.app.composer.is_empty());
+}
+
+/// A bare `.agent` mid-turn opens the Agents pop-up rather than waiting
+/// behind the turn.
+#[test]
+fn a_bare_agent_mid_turn_opens_its_popup_instead_of_queueing() {
+    let mut harness = Harness::with_control(80, 24);
+    harness.app.begin_turn("explain", false);
+    harness.type_text(".agent");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert_eq!(harness.app.top_popup(), Some(PopupId::Agents));
+    assert!(harness.app.queued.is_empty());
     assert!(harness.app.composer.is_empty());
 }
 
@@ -5266,6 +5987,75 @@ fn up_and_down_on_a_single_line_walk_the_history_around_the_draft() {
     assert_eq!(harness.app.composer_text(), "draft");
     harness.press(KeyCode::Up);
     assert_eq!(harness.app.composer_text(), "second");
+}
+
+/// A recalled multi-line entry is walked through a line at a time: Up
+/// from its end climbs to its top line before stepping older, and Down
+/// back into it lands on that top line and descends before stepping
+/// newer, to the draft.
+#[test]
+fn up_and_down_walk_through_a_multi_line_entry_before_leaving_it() {
+    let mut harness = Harness::standalone(80, 24);
+    for line in ["first", "two\nlines"] {
+        harness.app.history.push(line);
+    }
+    harness.type_text("draft");
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "two\nlines", "Up moved a line");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.press(KeyCode::Up);
+    assert_eq!(harness.app.composer_text(), "first");
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.press(KeyCode::Down);
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Down moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.press(KeyCode::Down);
+    assert_eq!(harness.app.composer_text(), "draft");
+}
+
+/// Ctrl+P and Ctrl+N walk a recalled multi-line entry the way Up and
+/// Down do: a line at a time inside it, and on to the neighbouring entry
+/// from its first or last line.
+#[test]
+fn ctrl_p_and_ctrl_n_walk_through_a_multi_line_entry_before_leaving_it() {
+    let mut harness = Harness::standalone(80, 24);
+    for line in ["first", "two\nlines"] {
+        harness.app.history.push(line);
+    }
+    harness.type_text("draft");
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Ctrl+P moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('p')));
+    assert_eq!(harness.app.composer_text(), "first");
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(harness.app.composer_text(), "two\nlines");
+    assert!(harness.app.composer.cursor_on_first_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(
+        harness.app.composer_text(),
+        "two\nlines",
+        "Ctrl+N moved a line"
+    );
+    assert!(harness.app.composer.cursor_on_last_line());
+    harness.app.handle_key(ctrl(KeyCode::Char('n')));
+    assert_eq!(harness.app.composer_text(), "draft");
 }
 
 /// A recalled command line is not an edit: the palette stays shut so
@@ -6308,7 +7098,7 @@ fn the_rule_gives_its_row_to_a_confirm_on_a_five_row_frame() {
 
     let mut harness = Harness::standalone(80, 24);
     let rendered = harness.draw();
-    let status_row = screen_row(&harness, IDLE_STATUS_WITH_HELP);
+    let status_row = screen_row(&harness, &fitted(IDLE_STATUS_WITH_HELP, 80));
     assert_eq!(
         row_text(&harness, status_row - 1),
         rule.repeat(80),
@@ -6742,7 +7532,7 @@ fn a_question_closes_the_pager() {
 #[test]
 fn question_mark_opens_the_key_help_and_esc_closes_it() {
     let mut harness = Harness::standalone(80, 24);
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
     assert_eq!(harness.press(KeyCode::Char('?')), None);
     let frame = harness.draw();
     assert!(frame.contains("Keys"), "{frame}");
@@ -6755,14 +7545,16 @@ fn question_mark_opens_the_key_help_and_esc_closes_it() {
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert!(harness.app.help_mut().is_none());
     assert_eq!(harness.app.composer_text(), "");
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
 
     harness.type_text("why?");
     assert!(harness.app.help_mut().is_none());
     assert_eq!(harness.app.composer_text(), "why?");
 }
 
-/// Each chord either status row names is a key the help lists.
+/// Each chord either status row names is a key the help lists, and the
+/// todo entry names the key the help binds to the todo pop-up, as the
+/// `.info todo` tip does.
 #[test]
 fn the_idle_status_names_only_keys_the_help_lists() {
     let chords = |status: &'static str| -> Vec<&'static str> {
@@ -6771,11 +7563,25 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Ctrl+X"]);
+    assert_eq!(
+        chords(IDLE_STATUS),
+        ["Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
+    );
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Ctrl+X"]
+        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
     );
+    for status in [IDLE_STATUS, IDLE_STATUS_WITH_HELP] {
+        let todo = status
+            .split("  ")
+            .find_map(|entry| entry.strip_suffix(" = todo"))
+            .expect(status);
+        assert_eq!(
+            Some(todo),
+            keys::composer_keys(&keys::Action::ToggleTodoPopup),
+            "{status}"
+        );
+    }
     for chord in chords(IDLE_STATUS_WITH_HELP) {
         assert!(
             keys::KEY_HELP
@@ -6792,7 +7598,7 @@ fn the_idle_status_names_only_keys_the_help_lists() {
 fn the_idle_status_drops_the_help_key_where_it_types() {
     let status = |harness: &Harness| harness.app.status_text(80).map(|line| line.to_string());
     let mut harness = Harness::standalone(80, 24);
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS_WITH_HELP));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
     harness.type_text("draft");
     assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
     let frame = harness.draw();
@@ -6804,7 +7610,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
     assert!(matches!(harness.app.view, View::HistorySearch(_)));
     assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
     harness.press(KeyCode::Esc);
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS_WITH_HELP));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
 }
 
 /// A frame too narrow for the whole idle hint drops whole entries from
@@ -6813,7 +7619,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
 fn the_idle_status_never_ends_in_a_cut_hint() {
     let harness = Harness::standalone(80, 24);
     let entries: Vec<&str> = IDLE_STATUS_WITH_HELP.split("  ").collect();
-    for width in 30..=60u16 {
+    for width in 30..=80u16 {
         let row = harness
             .app
             .status_text(width)
@@ -6827,6 +7633,51 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
             next == 0 || row.len() + next > usize::from(width),
             "{width}: {row:?} leaves room for the next hint"
         );
+    }
+}
+
+/// After Alt+O the row names every area's letter with its label where it
+/// fits, and the letters alone wherever the labelled row does not fit, with
+/// the reopen and cancel keys still on it; narrower still, whole entries drop
+/// from the right.
+#[test]
+fn the_leader_row_keeps_every_entry_at_80_columns_and_never_cuts_one() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt(KeyCode::Char('o')));
+    let row = |width: u16| {
+        harness
+            .app
+            .status_text(width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(row(120), LEADER_STATUS);
+    assert_eq!(row(80), LEADER_STATUS_COMPACT);
+    let compact: Vec<&str> = LEADER_STATUS_COMPACT.split("  ").collect();
+    assert_eq!(compact.len(), LEADER_STATUS.split("  ").count());
+    assert!(compact.contains(&"Alt+O last") && compact.contains(&"Esc cancel"));
+    for width in 30..=120u16 {
+        let row = row(width);
+        assert!(row.len() <= usize::from(width), "{width}: {row:?}");
+        let kept: Vec<&str> = row.split("  ").collect();
+        let full: Vec<&str> = LEADER_STATUS.split("  ").collect();
+        assert!(
+            kept == full || kept == compact[..kept.len()],
+            "{width}: {row:?} cuts an entry"
+        );
+    }
+}
+
+/// The wide idle row ends in the pop-ups chord, which 80 columns have no
+/// room for, and after Alt+O the row lists each area's letter instead.
+#[test]
+fn the_idle_and_leader_rows_wide_and_narrow() {
+    for (width, height) in [(120, 36), (80, 24)] {
+        let mut harness = Harness::standalone(width, height);
+        harness.app.set_theme(Theme::fallback(true));
+        assert_welcome_snapshot(&format!("idle_row_{width}x{height}"), &harness.draw());
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_welcome_snapshot(&format!("leader_row_{width}x{height}"), &harness.draw());
     }
 }
 
@@ -6844,11 +7695,11 @@ fn the_first_working_frame_rewrites_the_idle_hint_whole() {
             harness.type_text(draft);
             let idle = harness.draw();
             let hint = if draft.is_empty() {
-                IDLE_STATUS_WITH_HELP
+                fitted(IDLE_STATUS_WITH_HELP, 80)
             } else {
-                IDLE_STATUS
+                IDLE_STATUS.to_string()
             };
-            assert!(idle.contains(hint), "{idle}");
+            assert!(idle.contains(&hint), "{idle}");
             let before = harness.terminal.backend().buffer().clone();
             harness.app.begin_turn("work", false);
             let working = harness.draw();
@@ -7328,6 +8179,34 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
     assert!(harness.draw().contains("Esc to interrupt"));
 }
 
+/// An area pop-up or the sign-in pop-up opened over a running turn takes
+/// Esc, so the status row keeps the turn but stops offering the interrupt
+/// until the pop-up closes.
+#[test]
+fn a_popup_over_a_turn_hides_esc_to_interrupt_until_it_closes() {
+    for id in [PopupId::Tools, PopupId::SignIn] {
+        let mut harness = Harness::with_control(80, 24);
+        harness.app.begin_turn("work", false);
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+        harness.app.open_popup(id, None);
+        assert!(
+            matches!(
+                (&harness.app.overlay, id),
+                (Some(Overlay::Popup(_)), PopupId::Tools)
+                    | (Some(Overlay::SignIn(_)), PopupId::SignIn)
+            ),
+            "{id:?}"
+        );
+        let frame = harness.draw();
+        assert!(frame.contains("Working . 0s"), "{id:?}: {frame}");
+        assert!(!frame.contains("Esc to interrupt"), "{id:?}: {frame}");
+        harness.app.close_popups();
+        assert!(harness.app.overlay.is_none(), "{id:?}");
+        assert!(harness.app.turn.is_some(), "{id:?}");
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+    }
+}
+
 /// `q` and Alt+Q close the tasks pop-up opened over a draft: the draft is
 /// left as it was and the next q reaches the composer.
 #[test]
@@ -7617,7 +8496,7 @@ fn opening_the_pager_closes_the_key_help() {
     assert!(!frame.contains("Suspend to the shell"), "{frame}");
     harness.press(KeyCode::Char('q'));
     assert!(harness.app.pager().is_none());
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
 }
 
 /// A question arriving under the key help closes it, as it closes

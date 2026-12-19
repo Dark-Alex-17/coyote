@@ -101,6 +101,23 @@ fn a_drag_over_tool_output_copies_it_without_the_indent() {
     assert_eq!(harness.app.composer_text(), "");
 }
 
+/// A drag over a reply's open reasoning copies the header and the
+/// reasoning without the fold arrow or the indent, as over a tool row.
+#[test]
+fn a_drag_over_open_reasoning_copies_it_without_the_arrow_or_indent() {
+    let mut harness = Harness::standalone(80, 24);
+    replied(&mut harness, "<think>\nweighing it\n</think>\n\nthe answer");
+    harness.app.handle_key(ctrl(KeyCode::Up));
+    harness.press(KeyCode::Enter);
+    harness.draw();
+    let header = row_with(&harness, "Thinking");
+    let body = row_with(&harness, "weighing it");
+    assert_eq!(
+        left_drag(&mut harness, (0, header), (9, body)),
+        selected("Thinking\nweighing")
+    );
+}
+
 /// A draft in the composer, drawn, with the row its first line sits on.
 fn drafted(harness: &mut Harness, draft: &str) -> u16 {
     harness.app.set_composer_text(draft);

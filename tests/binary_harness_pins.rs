@@ -45,8 +45,9 @@ const BARE_SPAWNS: [&str; 2] = [
     concat!("env!(\"CARGO_BIN_", "EXE_"),
     concat!("Pty::", "spawn("),
 ];
-const HARNESS_USERS: [&str; 9] = [
+const HARNESS_USERS: [&str; 10] = [
     "editor_setting_usage.rs",
+    "mesh_autostart_tui.rs",
     "theme_setting_usage.rs",
     "tui_composer_and_queue.rs",
     "tui_lifecycle_and_signals.rs",
@@ -58,8 +59,8 @@ const HARNESS_USERS: [&str; 9] = [
 ];
 // Files that spawn the binary outside the shared harness's import: 16
 // self-contained suites plus the shared harness itself.
-// Files with no spawn and no dir pin at all are skipped before they are
-// counted, so this is the number of spawning files, not of files scanned.
+// Files with no spawn are skipped before they are counted, so this is the
+// number of spawning files, not of files scanned.
 // A floor rather than an exact count, so adding a suite does not require
 // touching this pin.
 const SELF_CONTAINED_FLOOR: usize = 17;
@@ -162,7 +163,9 @@ fn violations(name: &str, source: &str) -> Vec<String> {
         out.push("is listed in HARNESS_USERS but does not import the shared harness".to_string());
     }
     let [spawn_sites, config_sites, cache_sites] = site_counts(source);
-    if spawn_sites == 0 && config_sites == 0 && cache_sites == 0 {
+    // A file that never spawns the binary is not one of its harnesses: a script
+    // harness may hand the script under test its own config dir.
+    if spawn_sites == 0 {
         return out;
     }
     if spawn_sites != config_sites || config_sites != cache_sites {
@@ -187,7 +190,7 @@ fn harness_users_spawn_only_through_the_harness_and_every_other_spawn_pins_both_
                 .into_iter()
                 .map(|violation| format!("{}: {violation}", path.display())),
         );
-        if !uses_harness(&source) && site_counts(&source).iter().any(|&n| n > 0) {
+        if !uses_harness(&source) && site_counts(&source)[0] > 0 {
             self_contained.push(name);
         }
     }
@@ -431,6 +434,24 @@ fn the_harness_pty_slot_count_equals_the_nextest_pty_group_cap() {
         table_lines(&nextest, "[test-groups]").contains(&group.as_str()),
         ".config/nextest.toml [test-groups] must set `{group}` to match PTY_SLOTS in \
          tests/common/pty.rs"
+    );
+}
+
+/// The local vault resolves under `XDG_CONFIG_HOME` before `HOME`, so a
+/// shared environment that left it inherited would give every test on a
+/// runner exporting it the same vault file.
+#[test]
+fn the_shared_environment_keeps_xdg_config_home_under_the_test_dir() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let harness = read(&root.join(format!("tests/common/{HARNESS}.rs")));
+    let base_env = harness
+        .split("pub fn base_env(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .unwrap_or_else(|| panic!("tests/common/{HARNESS}.rs defines `pub fn base_env(`"));
+    assert!(
+        base_env.contains(".env(\"XDG_CONFIG_HOME\", dir.join("),
+        "base_env in tests/common/{HARNESS}.rs must set XDG_CONFIG_HOME under the test dir"
     );
 }
 

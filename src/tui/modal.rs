@@ -297,7 +297,8 @@ impl PendingPrompt {
             .join("\n")
     }
 
-    /// The help as one paragraph, however its lines were broken; empty
+    /// The help with its line breaks kept and its blank lines gone, so a
+    /// printed preview keeps its rows and no row is left empty; empty
     /// when there is none.
     pub(super) fn help_text(&self) -> String {
         self.req
@@ -306,10 +307,10 @@ impl PendingPrompt {
             .map(|help| {
                 render::plain_text(help)
                     .lines()
-                    .map(str::trim)
-                    .filter(|line| !line.is_empty())
+                    .map(str::trim_end)
+                    .filter(|line| !line.trim().is_empty())
                     .collect::<Vec<_>>()
-                    .join(" ")
+                    .join("\n")
             })
             .unwrap_or_default()
     }

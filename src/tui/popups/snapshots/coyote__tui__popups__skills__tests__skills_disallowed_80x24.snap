@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/skills.rs
+expression: folded
+---
+"                                                                                "
+" ┌ Skills ────────────────────────────────────────────────── .skill · Alt+O k ┐ "
+" │ release-notes                                                 ⊘ not loaded │ "
+" │ ~/.config/coyote/skills/release-notes/SKILL.md (global)                   ┃│ "
+" │                                                                           ┃│ "
+" │ Description                                                               ┃│ "
+" │ Draft release notes from the changelog                                    ┃│ "
+" │                                                                           ││ "
+" │ Loading it grants                                                         ││ "
+" │ ────────────────────────────────────────────────────────────────────────── │ "
+" │ Enter    load: not enabled in this context                                 │ "
+" │ e        edit (.edit skill release-notes)                                  │ "
+" │ n        new skill (name, then $EDITOR)                                    │ "
+" │ D        delete (.delete skill)                                            │ "
+" └ Enter load/unload  Esc back  ? keys ───────────────────────────────────────┘ "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
