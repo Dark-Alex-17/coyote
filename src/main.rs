@@ -42,6 +42,9 @@ use crate::config::{
 use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
 use crate::graph::llm::CompletionFuture;
+use crate::mcp::oauth::{
+    McpTokenStatus, ProxyTokenStatus, is_safe_mcp_server_name, mcp_token_for_proxy,
+};
 use crate::mcp::{McpMissingSecrets, McpServer, load_mcp_servers};
 use crate::prompt::{InquirePrompter, Prompter};
 use crate::render::{prompt_theme, render_error};
@@ -121,6 +124,10 @@ async fn async_main() -> Result<()> {
 
     let cli = Cli::parse();
     reject_unsplit_sandbox(&cli)?;
+
+    if let Some(server) = cli.mcp_oauth_token.as_deref() {
+        return print_mcp_oauth_token(server).await;
+    }
 
     if cli.dangerously_skip_permissions {
         unsafe {
@@ -992,6 +999,46 @@ fn reject_unsplit_sandbox(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+/// sbx's credential command captures stdout as the bearer token, so nothing
+/// else may be written there.
+async fn print_mcp_oauth_token(server: &str) -> Result<()> {
+    let token = resolve_mcp_oauth_token(server).await?;
+    io::stdout().write_all(token.as_bytes())?;
+    io::stdout().flush()?;
+    Ok(())
+}
+
+async fn resolve_mcp_oauth_token(server: &str) -> Result<String> {
+    if env::var_os(sandbox::SANDBOX_ENV_FLAG).is_some() {
+        bail!(
+            "Refusing to print an MCP OAuth token: ${} is set, and this command runs on the host only",
+            sandbox::SANDBOX_ENV_FLAG
+        );
+    }
+
+    if !is_safe_mcp_server_name(server) {
+        bail!("Invalid MCP server name '{server}': it must not contain '/', '\\' or '..'");
+    }
+
+    match mcp_token_for_proxy(server).await {
+        ProxyTokenStatus::Fresh(token) => Ok(token),
+        ProxyTokenStatus::Stale(token) => {
+            eprintln!(
+                "Warning: refreshing the OAuth token for MCP server '{server}' failed; serving the current token. Run `coyote --auth-mcp {server}` to re-authenticate"
+            );
+            Ok(token)
+        }
+        ProxyTokenStatus::Unavailable(McpTokenStatus::NotAuthenticated) => bail!(
+            "MCP server '{server}' has no stored OAuth token; run `coyote --auth-mcp {server}`"
+        ),
+        ProxyTokenStatus::Unavailable(McpTokenStatus::RefreshFailed | McpTokenStatus::Token(_)) => {
+            bail!(
+                "Failed to refresh the OAuth token for MCP server '{server}'; run `coyote --auth-mcp {server}`"
+            )
+        }
+    }
+}
+
 fn setup_logger(console_to_stderr: bool) -> Result<Option<PathBuf>> {
     let (log_level, log_path) = paths::log_config()?;
     if log_level == LevelFilter::Off {
@@ -1334,5 +1381,112 @@ mod tests {
 
         let err = auth_mcp_server_spec(AUTH_MCP_CONFIG, &store.vault, "ghost").unwrap_err();
         assert_eq!(err.to_string(), "MCP server 'ghost' not found in mcp.json");
+    }
+
+    fn write_mcp_token_expiring_in(server: &str, secs: i64) {
+        fs::create_dir_all(paths::oauth_tokens_dir()).unwrap();
+        let expires_at = chrono::Utc::now().timestamp() + secs;
+        fs::write(
+            paths::token_file(&format!("mcp_{server}")),
+            format!(r#"{{"access_token":"tok-{server}","expires_at":{expires_at}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn resolve_mcp_oauth_token_blocking(server: &str) -> Result<String> {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(resolve_mcp_oauth_token(server))
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_returns_a_token_with_ample_time_left() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("print-ample", 3600);
+
+            let token = resolve_mcp_oauth_token_blocking("print-ample").unwrap();
+
+            assert_eq!(token, "tok-print-ample");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_serves_the_current_token_when_refresh_fails_outside_the_sbx_window() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("print-fallback", 400);
+
+            let token = resolve_mcp_oauth_token_blocking("print-fallback").unwrap();
+
+            assert_eq!(token, "tok-print-fallback");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_fails_when_refresh_fails_inside_the_sbx_window() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("print-expiring", 100);
+
+            let err = resolve_mcp_oauth_token_blocking("print-expiring")
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("coyote --auth-mcp print-expiring"), "{err}");
+            assert!(!err.contains("tok-print-expiring"), "{err}");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_names_the_auth_command_when_no_token_is_stored() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            let err = resolve_mcp_oauth_token_blocking("print-missing")
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("coyote --auth-mcp print-missing"), "{err}");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_refuses_inside_a_sandbox() {
+        let _sandbox = crate::testing::EnvVarGuard::set(crate::sandbox::SANDBOX_ENV_FLAG, "1");
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("print-sandboxed", 3600);
+
+            let err = resolve_mcp_oauth_token_blocking("print-sandboxed")
+                .unwrap_err()
+                .to_string();
+
+            assert!(err.contains("host only"), "{err}");
+            assert!(!err.contains("tok-print-sandboxed"), "{err}");
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn mcp_oauth_token_rejects_a_server_name_that_could_leave_the_token_dir() {
+        let _sandbox = crate::testing::EnvVarGuard::unset(crate::sandbox::SANDBOX_ENV_FLAG);
+        crate::mcp::oauth::test_support::with_temp_cache(|| {
+            write_mcp_token_expiring_in("dots..name", 3600);
+
+            for server in ["../oauth/mcp_x", "a/b", "a\\b", "dots..name"] {
+                let err = resolve_mcp_oauth_token_blocking(server)
+                    .unwrap_err()
+                    .to_string();
+
+                assert!(err.contains("Invalid MCP server name"), "{err}");
+                assert!(!err.contains("tok-dots..name"), "{err}");
+            }
+        });
     }
 }
