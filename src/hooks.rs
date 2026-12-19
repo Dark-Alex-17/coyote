@@ -3,6 +3,7 @@ use crate::config::{
     RequestContext, builtin_manifest, ensure_parent_exists, paths, set_executable_bit_if_script,
 };
 use crate::events::{AgentOutcome, Event, Origin};
+use crate::function::user_interaction::{USER_FUNCTION_PREFIX, UserInteractionRoute};
 use crate::function::write_file_atomic;
 use crate::prompt::Prompter;
 
@@ -401,6 +402,7 @@ impl RagSyncHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         let mut envs = vec![
             ("COYOTE_RAG_NAME", rag_name.to_string()),
@@ -466,6 +468,7 @@ impl McpServerHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         publish_hook_event(event, &base_envs, extras, None, self.origin.clone());
         if resolved.is_empty() {
@@ -506,6 +509,7 @@ impl SessionDeletedHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         let mut extras = self.role_extras.clone();
         extras.push(("COYOTE_SESSION_PATH", session_path.display().to_string()));
@@ -567,14 +571,9 @@ pub(crate) fn fire_run_hook(
     payload: String,
     on_failure: HookFailureSink,
 ) {
-    let base_envs = event_envs(event, None, None);
-    publish_hook_event(
-        event,
-        &base_envs,
-        extras,
-        Some(payload.clone()),
-        Origin::detached(),
-    );
+    let origin = Origin::detached();
+    let base_envs = event_envs(event, None, None, &origin);
+    publish_hook_event(event, &base_envs, extras, Some(payload.clone()), origin);
     let resolved = resolve_global_hooks(event, global_hooks);
     if resolved.is_empty() {
         return;
@@ -712,8 +711,9 @@ pub fn fire(
     payload: Option<String>,
 ) {
     let resolved = ctx.resolved_hooks(event);
-    let base = base_envs(event, ctx);
-    publish_hook_event(event, &base, extras, payload.clone(), Origin::from(ctx));
+    let origin = Origin::from(ctx);
+    let base = base_envs(event, ctx, &origin);
+    publish_hook_event(event, &base, extras, payload.clone(), origin);
     if resolved.is_empty() {
         return;
     }
@@ -742,7 +742,7 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
             args,
         } => (
             HookEvent::ToolStarted,
-            tool_extras(name, call_id),
+            tool_extras(name, call_id, origin),
             Some(args.clone()),
             origin,
         ),
@@ -754,7 +754,7 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
             duration_ms,
             error,
         } => {
-            let mut extras = tool_extras(name, call_id);
+            let mut extras = tool_extras(name, call_id, origin);
             if let Some(error) = error {
                 extras.push(("COYOTE_TOOL_ERROR", error.clone()));
             }
@@ -869,11 +869,20 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
     })
 }
 
-fn tool_extras(name: &str, call_id: &str) -> Vec<(&'static str, String)> {
-    vec![
+fn tool_extras(name: &str, call_id: &str, origin: &Origin) -> Vec<(&'static str, String)> {
+    let mut extras = vec![
         ("COYOTE_TOOL_NAME", name.to_string()),
         ("COYOTE_TOOL_CALL_ID", call_id.to_string()),
-    ]
+    ];
+    if name.starts_with(USER_FUNCTION_PREFIX) {
+        extras.push((
+            UserInteractionRoute::ENV,
+            UserInteractionRoute::at_depth(origin.depth)
+                .as_str()
+                .to_string(),
+        ));
+    }
+    extras
 }
 
 fn job_extras(job_id: &str, tool: &str) -> Vec<(&'static str, String)> {
@@ -915,7 +924,7 @@ pub fn emit(ctx: &RequestContext, event: Event) {
         return;
     };
     let resolved = ctx.resolved_hooks(spec.event);
-    let base = base_envs(spec.event, ctx);
+    let base = base_envs(spec.event, ctx, &spec.origin);
     dispatch(spec, event, resolved, base);
 }
 
@@ -933,7 +942,7 @@ pub(crate) fn emit_resolved(
         crate::events::bus().publish(event);
         return;
     };
-    let base = base_envs_parts(spec.event, session_name, agent_name);
+    let base = base_envs_parts(spec.event, session_name, agent_name, &spec.origin);
     dispatch(spec, event, resolved, base);
 }
 
@@ -1111,11 +1120,12 @@ pub async fn drain_pending(timeout: Duration) {
     }
 }
 
-fn base_envs(event: HookEvent, ctx: &RequestContext) -> Vec<(String, String)> {
+fn base_envs(event: HookEvent, ctx: &RequestContext, origin: &Origin) -> Vec<(String, String)> {
     base_envs_parts(
         event,
         ctx.session.as_ref().map(|session| session.name()),
         ctx.agent.as_ref().map(|agent| agent.name()),
+        origin,
     )
 }
 
@@ -1123,8 +1133,9 @@ pub(crate) fn base_envs_parts(
     event: HookEvent,
     session_name: Option<&str>,
     agent_name: Option<&str>,
+    origin: &Origin,
 ) -> Vec<(String, String)> {
-    let mut envs = event_envs(event, session_name, agent_name);
+    let mut envs = event_envs(event, session_name, agent_name, origin);
     envs.extend(RUN_ENV_NAMES.iter().filter_map(|name| {
         let value = std::env::var(name).ok()?;
         Some((name.to_string(), value))
@@ -1140,6 +1151,7 @@ fn event_envs(
     event: HookEvent,
     session_name: Option<&str>,
     agent_name: Option<&str>,
+    origin: &Origin,
 ) -> Vec<(String, String)> {
     let mut envs = vec![
         ("COYOTE_EVENT".to_string(), event.as_str().to_string()),
@@ -1150,6 +1162,11 @@ fn event_envs(
         (
             "COYOTE_EVENT_TIMESTAMP".to_string(),
             Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        ),
+        ("COYOTE_AGENT_DEPTH".to_string(), origin.depth.to_string()),
+        (
+            "COYOTE_IS_SUBAGENT".to_string(),
+            (origin.depth > 0).to_string(),
         ),
     ];
     if let Some(name) = session_name {
@@ -3570,7 +3587,12 @@ mod tests {
 
     #[test]
     fn base_envs_parts_reflects_session_and_agent() {
-        let envs = base_envs_parts(HookEvent::TurnStarted, Some("sess-1"), Some("helper"));
+        let envs = base_envs_parts(
+            HookEvent::TurnStarted,
+            Some("sess-1"),
+            Some("helper"),
+            &Origin::detached(),
+        );
         let find = |key: &str| {
             envs.iter()
                 .find(|(k, _)| k == key)
@@ -3582,7 +3604,7 @@ mod tests {
         let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
         assert_eq!(parsed.offset().local_minus_utc(), 0);
 
-        let envs = base_envs_parts(HookEvent::TurnStarted, None, None);
+        let envs = base_envs_parts(HookEvent::TurnStarted, None, None, &Origin::detached());
         assert!(
             envs.iter()
                 .all(|(key, _)| key != "COYOTE_SESSION_ID" && key != "COYOTE_AGENT_NAME")
@@ -3603,7 +3625,12 @@ mod tests {
             let _label = testing::EnvVarGuard::set("COYOTE_RUN_LABEL", "nightly");
 
             assert_eq!(
-                run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)),
+                run_envs(base_envs_parts(
+                    HookEvent::ToolStarted,
+                    None,
+                    None,
+                    &Origin::detached()
+                )),
                 [
                     ("COYOTE_RUN_ID".to_string(), "52".to_string()),
                     ("COYOTE_RUN_GROUP".to_string(), "reviews".to_string()),
@@ -3615,7 +3642,15 @@ mod tests {
         let _id = testing::EnvVarGuard::unset("COYOTE_RUN_ID");
         let _group = testing::EnvVarGuard::unset("COYOTE_RUN_GROUP");
         let _label = testing::EnvVarGuard::unset("COYOTE_RUN_LABEL");
-        assert!(run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)).is_empty());
+        assert!(
+            run_envs(base_envs_parts(
+                HookEvent::ToolStarted,
+                None,
+                None,
+                &Origin::detached()
+            ))
+            .is_empty()
+        );
     }
 
     #[test]
@@ -3657,6 +3692,8 @@ mod tests {
         assert_eq!(capture.envs["COYOTE_EVENT"], "run.completed");
         assert_eq!(capture.envs["COYOTE_RUN_ID"], "52");
         assert_eq!(capture.envs["COYOTE_RUN_GROUP"], "");
+        assert_eq!(capture.envs["COYOTE_AGENT_DEPTH"], "0");
+        assert_eq!(capture.envs["COYOTE_IS_SUBAGENT"], "false");
         assert!(!capture.envs.contains_key("COYOTE_SESSION_ID"));
         assert!(!capture.envs.contains_key("COYOTE_AGENT_NAME"));
         assert_eq!(capture.payload.as_deref(), Some(r#"{"id":52}"#));
@@ -3682,6 +3719,109 @@ mod tests {
             })
             .collect();
         assert_eq!(run_ids, [vec!["52".to_string()]]);
+    }
+
+    #[test]
+    #[serial]
+    fn every_hook_carries_the_agent_depth_and_whether_it_is_a_subagent() {
+        let _sink = test_sink::install();
+        let mut hooks = hooks_map("tool.started", &[("depth-tool-v7k", "true")]);
+        hooks.extend(hooks_map("escalation.raised", &[("depth-esc-v7k", "true")]));
+        let mut ctx = ctx_with_global_hooks(hooks);
+
+        for (depth, expected_depth, expected_subagent) in [(0, "0", "false"), (2, "2", "true")] {
+            ctx.current_depth = depth;
+            test_sink::drain();
+            emit(
+                &ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(&ctx),
+                    name: "fs_cat".to_string(),
+                    call_id: "depth-call-v7k".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            fire(HookEvent::EscalationRaised, &ctx, &[], None);
+
+            let captures = test_sink::drain();
+            for name in ["depth-tool-v7k", "depth-esc-v7k"] {
+                let capture = captures
+                    .iter()
+                    .find(|capture| capture.hook_name == name)
+                    .unwrap_or_else(|| panic!("{name} did not fire: {captures:?}"));
+                assert_eq!(capture.envs["COYOTE_AGENT_DEPTH"], expected_depth, "{name}");
+                assert_eq!(
+                    capture.envs["COYOTE_IS_SUBAGENT"], expected_subagent,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn user_tool_hooks_carry_the_route_that_answers_the_call() {
+        let _sink = test_sink::install();
+        let mut hooks = hooks_map("tool.started", &[("route-v7k", "true")]);
+        hooks.extend(hooks_map("tool.completed", &[("route-v7k", "true")]));
+        hooks.extend(hooks_map("tool.failed", &[("route-v7k", "true")]));
+        let mut ctx = ctx_with_global_hooks(hooks);
+        let routes = |ctx: &RequestContext, name: &str| -> Vec<Option<String>> {
+            test_sink::drain();
+            let finished = |duration_ms, error: Option<&str>| Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: name.to_string(),
+                call_id: "route-call-v7k".to_string(),
+                args: None,
+                duration_ms,
+                error: error.map(str::to_string),
+            };
+            emit(
+                ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(ctx),
+                    name: name.to_string(),
+                    call_id: "route-call-v7k".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            emit(ctx, finished(Some(1), None));
+            emit(ctx, finished(None, Some("boom")));
+            let captures: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "route-v7k")
+                .collect();
+            let events: Vec<_> = captures.iter().map(|capture| capture.event).collect();
+            assert_eq!(
+                events,
+                [
+                    HookEvent::ToolStarted,
+                    HookEvent::ToolCompleted,
+                    HookEvent::ToolFailed
+                ]
+            );
+            captures
+                .iter()
+                .map(|capture| capture.envs.get(UserInteractionRoute::ENV).cloned())
+                .collect()
+        };
+        let every = |route: &str| vec![Some(route.to_string()); 3];
+        let _acp_off = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let _headless_off = testing::AtomicFlagGuard::set(&utils::HEADLESS, false);
+
+        assert_eq!(routes(&ctx, "user__select"), every("human"));
+        assert_eq!(routes(&ctx, "fs_cat"), vec![None; 3]);
+
+        ctx.current_depth = 1;
+        assert_eq!(routes(&ctx, "user__select"), every("parent"));
+
+        let headless_on = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+        assert_eq!(routes(&ctx, "user__select"), every("headless"));
+
+        let _acp_on = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, true);
+        assert_eq!(routes(&ctx, "user__select"), every("acp"));
+        drop(headless_on);
+        assert_eq!(routes(&ctx, "user__select"), every("acp"));
     }
 
     #[tokio::test]

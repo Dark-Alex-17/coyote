@@ -141,32 +141,64 @@ pub async fn handle_user_tool(
             .unwrap_or(cmd_name),
     )?;
 
-    if ACP_SERVER.load(Ordering::SeqCst) {
-        let result = headless_value(ctx, headless_request(ctx, action, args))?;
-        queue_acp_permission(json!({
-            "action": action.name(),
-            "question": result["question"],
-            "options": result["options"],
-        }));
+    match UserInteractionRoute::at_depth(ctx.current_depth) {
+        UserInteractionRoute::Acp => {
+            let result = headless_value(ctx, headless_request(ctx, action, args))?;
+            queue_acp_permission(json!({
+                "action": action.name(),
+                "question": result["question"],
+                "options": result["options"],
+            }));
 
-        return Ok(result);
+            Ok(result)
+        }
+        UserInteractionRoute::Headless => {
+            emit_headless_default(
+                None,
+                &format!("{USER_FUNCTION_PREFIX}{}", action.name()),
+                None,
+            );
+            headless_value(ctx, headless_request(ctx, action, args))
+        }
+        UserInteractionRoute::Human => handle_direct(ctx, action, args),
+        UserInteractionRoute::Parent => handle_escalated(ctx, action, args).await,
+    }
+}
+
+/// Who answers a `user__*` call, exported to tool hooks as `ENV` so a hook
+/// sees the same decision `handle_user_tool` dispatches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserInteractionRoute {
+    Acp,
+    Headless,
+    Human,
+    Parent,
+}
+
+impl UserInteractionRoute {
+    pub(crate) const ENV: &'static str = "COYOTE_USER_INTERACTION_ROUTE";
+
+    /// ACP is checked before `HEADLESS` because an ACP server sets both and
+    /// relays questions to its client instead of answering with defaults.
+    pub(crate) fn at_depth(depth: usize) -> Self {
+        if ACP_SERVER.load(Ordering::SeqCst) {
+            Self::Acp
+        } else if HEADLESS.load(Ordering::SeqCst) {
+            Self::Headless
+        } else if depth == 0 {
+            Self::Human
+        } else {
+            Self::Parent
+        }
     }
 
-    if HEADLESS.load(Ordering::SeqCst) {
-        emit_headless_default(
-            None,
-            &format!("{USER_FUNCTION_PREFIX}{}", action.name()),
-            None,
-        );
-        return headless_value(ctx, headless_request(ctx, action, args));
-    }
-
-    let depth = ctx.current_depth;
-
-    if depth == 0 {
-        handle_direct(ctx, action, args)
-    } else {
-        handle_escalated(ctx, action, args).await
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Headless => "headless",
+            Self::Human => "human",
+            Self::Parent => "parent",
+        }
     }
 }
 
