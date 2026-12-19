@@ -223,8 +223,13 @@ pub(crate) enum PopupDetail {
     AgentVars(agent_vars::Detail),
 }
 
-/// Reads what pop-up `id` lists off the UI thread.
-pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<PopupData> {
+/// Reads what pop-up `id` lists off the UI thread; `filter` is what its
+/// `Popup::load_filter` gave.
+pub(crate) async fn load(
+    id: PopupId,
+    ctx: &RequestContext,
+    filter: Option<&str>,
+) -> anyhow::Result<PopupData> {
     Ok(match id {
         PopupId::Mcp => PopupData::Mcp(mcp::load(ctx).await?),
         PopupId::Tools => PopupData::Tools(tools::load(ctx).await?),
@@ -239,7 +244,7 @@ pub(crate) async fn load(id: PopupId, ctx: &RequestContext) -> anyhow::Result<Po
         PopupId::SignIn => PopupData::SignIn(sign_in::load(ctx).await?),
         PopupId::McpAdd => PopupData::McpAdd(mcp_add::load(ctx).await?),
         PopupId::ClientAdd => PopupData::ClientAdd(client_add::load(ctx).await?),
-        PopupId::AgentVars => PopupData::AgentVars(agent_vars::load(ctx).await?),
+        PopupId::AgentVars => PopupData::AgentVars(agent_vars::load(ctx, filter).await?),
     })
 }
 
@@ -321,6 +326,16 @@ impl Popup {
             Popup::McpAdd(_) => PopupId::McpAdd,
             Popup::ClientAdd(_) => PopupId::ClientAdd,
             Popup::AgentVars(_) => PopupId::AgentVars,
+        }
+    }
+
+    /// What the load of this pop-up's data reads beyond the context: the
+    /// agent and session the variables pop-up opened for, so only that
+    /// agent is read.
+    pub(crate) fn load_filter(&self) -> Option<String> {
+        match self {
+            Popup::AgentVars(state) => state.load_filter(),
+            _ => None,
         }
     }
 
