@@ -350,6 +350,24 @@ fn sandbox_refusal_precedes_the_token_lookup() {
 }
 
 #[test]
+fn malformed_token_file_fails_with_remedy_and_empty_stdout() {
+    let env = Env::new("malformed");
+    fs::write(
+        env.cache().join("oauth").join("mcp_demo_oauth_tokens.json"),
+        "{not json",
+    )
+    .unwrap();
+    let out = env.run(&[FLAG, "demo"], &[]);
+    let stderr = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "stderr: {stderr}");
+    assert!(out.stdout.is_empty(), "stdout: {}", text(&out.stdout));
+    assert!(
+        stderr.contains("coyote --auth-mcp demo"),
+        "stderr lacks remedy: {stderr}"
+    );
+}
+
+#[test]
 fn flag_is_exclusive_and_requires_a_value() {
     let env = Env::new("clap");
     env.store_token("demo", "tok-abc", Some("r"), 3600);
@@ -357,6 +375,7 @@ fn flag_is_exclusive_and_requires_a_value() {
         vec![FLAG, "demo", "--model", "m"],
         vec![FLAG, "demo", "--list-secrets"],
         vec!["--list-secrets", FLAG, "demo"],
+        vec![FLAG, "demo", "hello"],
         vec![FLAG],
     ] {
         let out = env.run(&args, &[]);
