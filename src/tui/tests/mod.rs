@@ -153,6 +153,13 @@ impl Harness {
         Self::new(width, height, plain_config(), footer)
     }
 
+    /// A standalone harness with the control context a pop-up loads from.
+    fn with_control(width: u16, height: u16) -> Self {
+        let mut harness = Self::standalone(width, height);
+        harness.app.control = Some(Arc::new(chat_ctx()));
+        harness
+    }
+
     fn for_ctx(ctx: &RequestContext) -> Self {
         Self::new(
             80,
@@ -513,7 +520,7 @@ fn a_dry_run_turn_streams_into_the_transcript() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("hello", false);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), tx);
+        let mut handle = spawn_turn(ctx, create_abort_signal(), "hello".to_string(), None, tx);
 
         let mut first_delta = None;
         let (mut returned, outcome) = loop {
@@ -579,7 +586,7 @@ fn a_command_turn_becomes_one_preformatted_cell() {
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".info", true);
         let (mut returned, outcome) =
-            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), tx)
+            spawn_turn(ctx, create_abort_signal(), ".info".to_string(), None, tx)
                 .await
                 .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -656,7 +663,7 @@ fn a_bang_line_shows_its_output_under_its_echo_row_without_a_lend_child() {
         let mut harness = Harness::for_ctx(&ctx);
         let line = "!printf 'bang-first\\nbang-second\\n'";
         harness.app.begin_turn(line, true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), line.to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -736,7 +743,7 @@ fn a_silent_bang_line_is_not_foldable_child() {
         let (tx, mut rx) = seat_tui(&mut ctx);
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn("!true", true);
-        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), tx)
+        let (_, outcome) = spawn_turn(ctx, create_abort_signal(), "!true".to_string(), None, tx)
             .await
             .unwrap();
         while let Ok(msg) = rx.try_recv() {
@@ -781,7 +788,7 @@ fn an_aborted_bang_line_ends_its_turn_promptly() {
             "!printf 'bang-abort-%s\\n' $((6*7)); touch '{}'; sleep 30",
             started.display()
         );
-        let turn = spawn_turn(ctx, abort.clone(), line, tx);
+        let turn = spawn_turn(ctx, abort.clone(), line, None, tx);
         tokio::time::timeout(Duration::from_secs(5), async {
             while !started.exists() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1220,7 +1227,13 @@ fn exit_session_asks_to_save_through_the_modal() {
         assert!(sessions_dir.starts_with(&guard.path));
         let mut harness = Harness::for_ctx(&ctx);
         harness.app.begin_turn(".exit session", true);
-        let mut handle = spawn_turn(ctx, create_abort_signal(), ".exit session".to_string(), tx);
+        let mut handle = spawn_turn(
+            ctx,
+            create_abort_signal(),
+            ".exit session".to_string(),
+            None,
+            tx,
+        );
 
         loop {
             tokio::select! {
@@ -2164,7 +2177,7 @@ fn esc_during_a_turn_keeps_the_queued_lines_to_send_next() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert!(palette(&harness).is_some());
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
@@ -2186,7 +2199,7 @@ fn ctrl_c_during_a_turn_drops_the_queued_lines_with_a_notice() {
     harness.app.begin_turn("explain", false);
     harness.type_text("later");
     harness.press(KeyCode::Enter);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(harness.press(KeyCode::Enter), None);
     assert_eq!(harness.app.queued.len(), 2);
     assert_eq!(
@@ -3097,7 +3110,7 @@ fn chrome_styles(no_color: bool) -> Vec<(&'static str, (Color, Modifier))> {
     harness.app.todo.set("ship it".to_string(), todo_items());
     harness.app.todo.toggle();
     let idle = harness.draw();
-    let rule_row = screen_row(&harness, IDLE_STATUS_WITH_HELP) - 1;
+    let rule_row = screen_row(&harness, &fitted(IDLE_STATUS_WITH_HELP, 80)) - 1;
     assert!(
         row_text(&harness, rule_row) == ratatui::symbols::line::HORIZONTAL.repeat(80),
         "{idle}"
@@ -3458,6 +3471,24 @@ fn screen_row(harness: &Harness, prefix: &str) -> u16 {
         }
     }
     panic!("no row starts with {prefix:?}:\n{buffer:?}");
+}
+
+/// The leading entries of an idle status row that fit in `width`
+/// columns whole, as the status row draws them.
+fn fitted(status: &str, width: usize) -> String {
+    let mut row = String::new();
+    for entry in status.split("  ") {
+        let next = if row.is_empty() {
+            entry.to_string()
+        } else {
+            format!("{row}  {entry}")
+        };
+        if next.width() > width {
+            break;
+        }
+        row = next;
+    }
+    row
 }
 
 /// The modifiers on the first cell of the first screen row that
@@ -5652,7 +5683,7 @@ fn enter_with_no_highlight_submits_the_line() {
 fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.begin_turn("explain", false);
-    harness.type_text(".agent");
+    harness.type_text(".macro");
     assert_eq!(
         palette(&harness).map(|palette| palette.highlight),
         Some(None)
@@ -5661,12 +5692,25 @@ fn enter_with_the_palette_open_and_no_highlight_queues_the_command_mid_turn() {
     assert_eq!(
         harness.app.queued,
         vec![QueuedLine {
-            text: ".agent".to_string(),
+            text: ".macro".to_string(),
             images: Vec::new(),
             command: true
         }]
     );
     assert!(palette(&harness).is_none());
+    assert!(harness.app.composer.is_empty());
+}
+
+/// A bare `.agent` mid-turn opens the Agents pop-up rather than waiting
+/// behind the turn.
+#[test]
+fn a_bare_agent_mid_turn_opens_its_popup_instead_of_queueing() {
+    let mut harness = Harness::with_control(80, 24);
+    harness.app.begin_turn("explain", false);
+    harness.type_text(".agent");
+    assert_eq!(harness.press(KeyCode::Enter), None);
+    assert_eq!(harness.app.top_popup(), Some(PopupId::Agents));
+    assert!(harness.app.queued.is_empty());
     assert!(harness.app.composer.is_empty());
 }
 
@@ -7054,7 +7098,7 @@ fn the_rule_gives_its_row_to_a_confirm_on_a_five_row_frame() {
 
     let mut harness = Harness::standalone(80, 24);
     let rendered = harness.draw();
-    let status_row = screen_row(&harness, IDLE_STATUS_WITH_HELP);
+    let status_row = screen_row(&harness, &fitted(IDLE_STATUS_WITH_HELP, 80));
     assert_eq!(
         row_text(&harness, status_row - 1),
         rule.repeat(80),
@@ -7488,7 +7532,7 @@ fn a_question_closes_the_pager() {
 #[test]
 fn question_mark_opens_the_key_help_and_esc_closes_it() {
     let mut harness = Harness::standalone(80, 24);
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
     assert_eq!(harness.press(KeyCode::Char('?')), None);
     let frame = harness.draw();
     assert!(frame.contains("Keys"), "{frame}");
@@ -7501,7 +7545,7 @@ fn question_mark_opens_the_key_help_and_esc_closes_it() {
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert!(harness.app.help_mut().is_none());
     assert_eq!(harness.app.composer_text(), "");
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
 
     harness.type_text("why?");
     assert!(harness.app.help_mut().is_none());
@@ -7519,10 +7563,13 @@ fn the_idle_status_names_only_keys_the_help_lists() {
             .map(|entry| entry.split_once(" = ").expect(entry).0)
             .collect()
     };
-    assert_eq!(chords(IDLE_STATUS), ["Alt+T", "Alt+S", "Alt+R", "Alt+X"]);
+    assert_eq!(
+        chords(IDLE_STATUS),
+        ["Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
+    );
     assert_eq!(
         chords(IDLE_STATUS_WITH_HELP),
-        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X"]
+        ["?", "Alt+T", "Alt+S", "Alt+R", "Alt+X", "Alt+O"]
     );
     for status in [IDLE_STATUS, IDLE_STATUS_WITH_HELP] {
         let todo = status
@@ -7551,7 +7598,7 @@ fn the_idle_status_names_only_keys_the_help_lists() {
 fn the_idle_status_drops_the_help_key_where_it_types() {
     let status = |harness: &Harness| harness.app.status_text(80).map(|line| line.to_string());
     let mut harness = Harness::standalone(80, 24);
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS_WITH_HELP));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
     harness.type_text("draft");
     assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
     let frame = harness.draw();
@@ -7563,7 +7610,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
     assert!(matches!(harness.app.view, View::HistorySearch(_)));
     assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS));
     harness.press(KeyCode::Esc);
-    assert_eq!(status(&harness).as_deref(), Some(IDLE_STATUS_WITH_HELP));
+    assert_eq!(status(&harness), Some(fitted(IDLE_STATUS_WITH_HELP, 80)));
 }
 
 /// A frame too narrow for the whole idle hint drops whole entries from
@@ -7572,7 +7619,7 @@ fn the_idle_status_drops_the_help_key_where_it_types() {
 fn the_idle_status_never_ends_in_a_cut_hint() {
     let harness = Harness::standalone(80, 24);
     let entries: Vec<&str> = IDLE_STATUS_WITH_HELP.split("  ").collect();
-    for width in 30..=60u16 {
+    for width in 30..=80u16 {
         let row = harness
             .app
             .status_text(width)
@@ -7586,6 +7633,51 @@ fn the_idle_status_never_ends_in_a_cut_hint() {
             next == 0 || row.len() + next > usize::from(width),
             "{width}: {row:?} leaves room for the next hint"
         );
+    }
+}
+
+/// After Alt+O the row names every area's letter with its label where it
+/// fits, and the letters alone wherever the labelled row does not fit, with
+/// the reopen and cancel keys still on it; narrower still, whole entries drop
+/// from the right.
+#[test]
+fn the_leader_row_keeps_every_entry_at_80_columns_and_never_cuts_one() {
+    let mut harness = Harness::standalone(80, 24);
+    harness.app.handle_key(alt(KeyCode::Char('o')));
+    let row = |width: u16| {
+        harness
+            .app
+            .status_text(width)
+            .map(|line| line.to_string())
+            .unwrap_or_default()
+    };
+    assert_eq!(row(120), LEADER_STATUS);
+    assert_eq!(row(80), LEADER_STATUS_COMPACT);
+    let compact: Vec<&str> = LEADER_STATUS_COMPACT.split("  ").collect();
+    assert_eq!(compact.len(), LEADER_STATUS.split("  ").count());
+    assert!(compact.contains(&"Alt+O last") && compact.contains(&"Esc cancel"));
+    for width in 30..=120u16 {
+        let row = row(width);
+        assert!(row.len() <= usize::from(width), "{width}: {row:?}");
+        let kept: Vec<&str> = row.split("  ").collect();
+        let full: Vec<&str> = LEADER_STATUS.split("  ").collect();
+        assert!(
+            kept == full || kept == compact[..kept.len()],
+            "{width}: {row:?} cuts an entry"
+        );
+    }
+}
+
+/// The wide idle row ends in the pop-ups chord, which 80 columns have no
+/// room for, and after Alt+O the row lists each area's letter instead.
+#[test]
+fn the_idle_and_leader_rows_wide_and_narrow() {
+    for (width, height) in [(120, 36), (80, 24)] {
+        let mut harness = Harness::standalone(width, height);
+        harness.app.set_theme(Theme::fallback(true));
+        assert_welcome_snapshot(&format!("idle_row_{width}x{height}"), &harness.draw());
+        assert_eq!(harness.app.handle_key(alt(KeyCode::Char('o'))), None);
+        assert_welcome_snapshot(&format!("leader_row_{width}x{height}"), &harness.draw());
     }
 }
 
@@ -7603,11 +7695,11 @@ fn the_first_working_frame_rewrites_the_idle_hint_whole() {
             harness.type_text(draft);
             let idle = harness.draw();
             let hint = if draft.is_empty() {
-                IDLE_STATUS_WITH_HELP
+                fitted(IDLE_STATUS_WITH_HELP, 80)
             } else {
-                IDLE_STATUS
+                IDLE_STATUS.to_string()
             };
-            assert!(idle.contains(hint), "{idle}");
+            assert!(idle.contains(&hint), "{idle}");
             let before = harness.terminal.backend().buffer().clone();
             harness.app.begin_turn("work", false);
             let working = harness.draw();
@@ -8087,6 +8179,34 @@ fn esc_closes_the_tasks_popup_and_the_status_row_offers_no_interrupt_under_it() 
     assert!(harness.draw().contains("Esc to interrupt"));
 }
 
+/// An area pop-up or the sign-in pop-up opened over a running turn takes
+/// Esc, so the status row keeps the turn but stops offering the interrupt
+/// until the pop-up closes.
+#[test]
+fn a_popup_over_a_turn_hides_esc_to_interrupt_until_it_closes() {
+    for id in [PopupId::Tools, PopupId::SignIn] {
+        let mut harness = Harness::with_control(80, 24);
+        harness.app.begin_turn("work", false);
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+        harness.app.open_popup(id, None);
+        assert!(
+            matches!(
+                (&harness.app.overlay, id),
+                (Some(Overlay::Popup(_)), PopupId::Tools)
+                    | (Some(Overlay::SignIn(_)), PopupId::SignIn)
+            ),
+            "{id:?}"
+        );
+        let frame = harness.draw();
+        assert!(frame.contains("Working . 0s"), "{id:?}: {frame}");
+        assert!(!frame.contains("Esc to interrupt"), "{id:?}: {frame}");
+        harness.app.close_popups();
+        assert!(harness.app.overlay.is_none(), "{id:?}");
+        assert!(harness.app.turn.is_some(), "{id:?}");
+        assert!(harness.draw().contains("Esc to interrupt"), "{id:?}");
+    }
+}
+
 /// `q` and Alt+Q close the tasks pop-up opened over a draft: the draft is
 /// left as it was and the next q reaches the composer.
 #[test]
@@ -8376,7 +8496,7 @@ fn opening_the_pager_closes_the_key_help() {
     assert!(!frame.contains("Suspend to the shell"), "{frame}");
     harness.press(KeyCode::Char('q'));
     assert!(harness.app.pager().is_none());
-    assert!(harness.draw().contains(IDLE_STATUS_WITH_HELP));
+    assert!(harness.draw().contains(&fitted(IDLE_STATUS_WITH_HELP, 80)));
 }
 
 /// A question arriving under the key help closes it, as it closes

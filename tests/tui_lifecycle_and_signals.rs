@@ -790,8 +790,7 @@ mod binary_lifecycle {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         // A dry-run turn records nothing, so a session setting dirties it.
         pty.send(b".set skills_enabled false\r").unwrap();
         pty.read_for(Duration::from_millis(800));
@@ -930,8 +929,7 @@ mod binary_lifecycle {
 
         let transcript = pty.wait_for("no session", PTY_DEADLINE).unwrap();
         let pid = child_pid(&transcript);
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         pty.send(b".set skills_enabled false\r").unwrap();
         pty.read_for(Duration::from_millis(800));
         pty.send(b".exit session\r").unwrap();
@@ -1766,8 +1764,7 @@ mod suspend_and_signals {
         let mut pty = spawn_tui(&dir, &[]);
 
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(&mut pty, ".session");
         // A dry-run turn records nothing, so a session setting dirties it.
         pty.send(b".set skills_enabled false\r").unwrap();
         pty.read_for(Duration::from_millis(800));
@@ -2818,8 +2815,7 @@ mod interrupt_and_paste {
     /// was sent, with the interrupted cell already on screen.
     fn interrupt_a_held_stream(pty: &mut Pty, head: &str) -> usize {
         pty.wait_for("no session", PTY_DEADLINE).unwrap();
-        pty.send(b".session\r").unwrap();
-        pty.wait_for("temp", PTY_DEADLINE).unwrap();
+        start_temporary_session(pty, ".session");
         pty.read_for(Duration::from_millis(500));
         pty.send(b"stream and hold\r").unwrap();
         let started = Instant::now();

@@ -430,7 +430,14 @@ async fn run_cli_flag(
         let prompter = InquirePrompter::new(Arc::default());
         let (client_name, provider) =
             resolve_oauth_client(client_arg.as_deref(), &app_config.clients, &prompter)?;
-        oauth::run_oauth_flow(&*provider, &client_name, &prompter, &Origin::detached()).await?;
+        oauth::run_oauth_flow(
+            &*provider,
+            &client_name,
+            &prompter,
+            &Origin::detached(),
+            &create_abort_signal(),
+        )
+        .await?;
         return Ok(true);
     }
 
@@ -462,11 +469,10 @@ async fn run_cli_flag(
         mcp::oauth::run_mcp_oauth_flow(
             server_name,
             url,
-            spec.oauth.as_ref().and_then(|o| o.client_id.as_deref()),
-            spec.oauth.as_ref().and_then(|o| o.callback_port),
-            spec.oauth.as_ref().and_then(|o| o.redirect_host.as_deref()),
+            spec.oauth.as_ref(),
             &prompter,
             &Origin::detached(),
+            &create_abort_signal(),
         )
         .await?;
         println!("Authentication saved. '{server_name}' is now available for use.");

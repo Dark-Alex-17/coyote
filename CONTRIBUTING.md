@@ -134,7 +134,7 @@ reviewer once with `cargo install cargo-insta` and use `cargo insta review`) and
 commit a `.snap.new` or a `.pending-snap`.
 
 ### Recording the docs media
-The TUI screenshots and gifs in the wiki and the README hero image are recorded by one script:
+The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
 
 ```shell
 scripts/record-demos/record.sh --wiki ../coyote.wiki          # every tape
@@ -179,7 +179,9 @@ whichever is in the way, and once no recording is running you can delete it. The
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image
 folder, not the page name: `agents--todo-system` is shown on the TODO System page, and `sessions--sessions` on both the
-Sessions and REPL pages. Every other tape writes to `images/tui/`. The wiki lint suites run with
+Sessions and REPL pages. A tape named `<area>--<name>--repl`, such as `runs--new-run--repl`, films the REPL twin of
+`<area>--<name>` with `coyote-demo --repl` and writes `images/<area>/<file>`, with no `tui-` prefix. Every other tape
+writes to `images/tui/`. The wiki lint suites run with
 `env COYOTE_WIKI_DIR=<wiki dir> cargo test --test tui_wiki_docs`, and the check that the TUI page's Keys table matches
 the key help runs with `env COYOTE_WIKI_DIR=<wiki dir> cargo test --bin coyote keys::`. The recording setup itself (every
 tape has a scenario, the README hero, the leak checks in `scripts/record-demos/leak_scan.sh`, and every recorded image is

@@ -80,6 +80,20 @@ pub(crate) fn append_client(src: &str, client: &serde_json::Value) -> Result<Str
     Ok(doc.to_string())
 }
 
+/// Removes the client [`entry_name`] calls `name`, with the comment lines
+/// directly above it. Removing the only client leaves `clients: []`.
+pub(crate) fn remove_client(src: &str, name: &str) -> Result<String> {
+    let index = ConfigView::parse(src)?
+        .clients()
+        .iter()
+        .position(|entry| entry_name(entry) == Some(name))
+        .ok_or_else(|| anyhow!("config.yaml has no client named '{name}'"))?;
+    let mut doc = parse(src)?;
+    doc.remove(&format!("{CLIENTS_FIELD}[{index}]"))
+        .with_context(|| format!("cannot remove client '{name}' from config.yaml"))?;
+    Ok(doc.to_string())
+}
+
 pub(crate) fn set_default_model(src: &str, id: &str) -> Result<String> {
     let mut doc = parse(src)?;
     let model = Value::String(id.to_string());
@@ -131,6 +145,33 @@ pub(crate) fn verify_edit(
     }
     if after.rest != before.rest {
         bail!("the edit changed keys other than `{CLIENTS_FIELD}` and `{MODEL_FIELD}`");
+    }
+    Ok(())
+}
+
+/// The [`verify_edit`] of [`remove_client`]: `edited` must hold the clients
+/// of `original` minus the one named `name`, and nothing else may differ.
+pub(crate) fn verify_remove(original: &str, edited: &str, name: &str) -> Result<()> {
+    let before = ConfigView::parse(original)?;
+    let after = ConfigView::parse(edited)?;
+
+    let expected: Vec<serde_yaml::Value> = before
+        .clients()
+        .iter()
+        .filter(|entry| entry_name(entry) != Some(name))
+        .cloned()
+        .collect();
+    if expected.len() + 1 != before.clients().len() {
+        bail!("config.yaml does not hold exactly one client named '{name}'");
+    }
+    if after.clients() != expected {
+        bail!("the edit changed clients other than '{name}' in config.yaml");
+    }
+    if after.model != before.model {
+        bail!("the edit changed `{MODEL_FIELD}` in config.yaml unexpectedly");
+    }
+    if after.rest != before.rest {
+        bail!("the edit changed keys other than `{CLIENTS_FIELD}`");
     }
     Ok(())
 }
@@ -526,6 +567,92 @@ mod tests {
         assert!(verify_edit(src, &other_changed, Some(&client), None).is_err());
     }
 
+    const THREE_CLIENTS: &str = "\
+# header
+model: openai:gpt-4o
+clients:
+# the main one
+- type: openai
+  api_key: '{{OPENAI_API_KEY}}'
+# groq for speed
+- type: openai-compatible
+  name: groq
+  api_base: https://api.groq.com/openai/v1
+  models:
+  - name: llama-3.3-70b
+# local box
+- type: ollama
+  api_base: http://localhost:11434 # default port
+# trailing
+save: true
+";
+
+    #[test]
+    fn remove_the_middle_client_cuts_only_its_lines() {
+        let edited = remove_client(THREE_CLIENTS, "groq").unwrap();
+        verify_remove(THREE_CLIENTS, &edited, "groq").unwrap();
+
+        assert_eq!(
+            edited,
+            "\
+# header
+model: openai:gpt-4o
+clients:
+# the main one
+- type: openai
+  api_key: '{{OPENAI_API_KEY}}'
+# local box
+- type: ollama
+  api_base: http://localhost:11434 # default port
+# trailing
+save: true
+"
+        );
+    }
+
+    #[test]
+    fn remove_the_first_and_last_clients() {
+        let edited = remove_client(THREE_CLIENTS, "openai").unwrap();
+        verify_remove(THREE_CLIENTS, &edited, "openai").unwrap();
+        assert_eq!(client_names_from_str(&edited).unwrap(), ["groq", "ollama"]);
+        assert!(edited.starts_with("# header\nmodel: openai:gpt-4o\nclients:\n"));
+
+        let edited = remove_client(THREE_CLIENTS, "ollama").unwrap();
+        verify_remove(THREE_CLIENTS, &edited, "ollama").unwrap();
+        assert_eq!(client_names_from_str(&edited).unwrap(), ["openai", "groq"]);
+        assert!(edited.ends_with("# trailing\nsave: true\n"), "{edited}");
+    }
+
+    #[test]
+    fn remove_the_only_client_leaves_an_empty_list() {
+        let src = "model: a\nclients:\n- type: openai\n  api_key: x\nsave: true\n";
+        let edited = remove_client(src, "openai").unwrap();
+        verify_remove(src, &edited, "openai").unwrap();
+        assert!(client_names_from_str(&edited).unwrap().is_empty());
+        assert!(edited.starts_with("model: a\nclients:"), "{edited}");
+        assert!(edited.ends_with("save: true\n"), "{edited}");
+    }
+
+    #[test]
+    fn remove_an_unknown_client_is_rejected() {
+        let err = remove_client(THREE_CLIENTS, "claude").unwrap_err();
+        assert_eq!(err.to_string(), "config.yaml has no client named 'claude'");
+    }
+
+    #[test]
+    fn verify_remove_rejects_changes_beyond_the_removed_client() {
+        let edited = remove_client(THREE_CLIENTS, "groq").unwrap();
+
+        assert!(verify_remove(THREE_CLIENTS, &edited, "openai").is_err());
+        assert!(verify_remove(THREE_CLIENTS, THREE_CLIENTS, "groq").is_err());
+        let model_changed = edited.replace("model: openai:gpt-4o", "model: b");
+        assert!(verify_remove(THREE_CLIENTS, &model_changed, "groq").is_err());
+        let other_changed = edited.replace("save: true", "save: false");
+        assert!(verify_remove(THREE_CLIENTS, &other_changed, "groq").is_err());
+        let client_changed = edited.replace("11434", "11435");
+        assert!(verify_remove(THREE_CLIENTS, &client_changed, "groq").is_err());
+    }
+
     #[test]
     fn rejected_files_return_errors_and_nothing_is_written() {
         for src in [
@@ -540,6 +667,7 @@ mod tests {
             assert!(parse_check(src).is_err(), "{src}");
             assert!(append_client(src, &new_client()).is_err(), "{src}");
             assert!(set_default_model(src, "openai:gpt-4o").is_err(), "{src}");
+            assert!(remove_client(src, "openai").is_err(), "{src}");
             assert_eq!(fs::read_to_string(&path).unwrap(), src);
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 

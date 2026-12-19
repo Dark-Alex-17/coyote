@@ -19,7 +19,7 @@ expression: frame
 "                                                                                "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
-"Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo                      "
+"Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage      "
 "───────────────────────────────────────────────────────────────────── your turn "
 ".info tools                                                                     "
 "                                                                                "

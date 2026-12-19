@@ -37,4 +37,4 @@ expression: details
 "                                                                                                                        "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-"openai:test-model . no session . agents 0 . jobs 0 . runs 3 ⠋ 1 ⏸ 2 ◦                                                   "
+"openai:test-model . no session . agents 0 . jobs 0 . runs ⠋3 ⏸1 ◦2                                                      "
