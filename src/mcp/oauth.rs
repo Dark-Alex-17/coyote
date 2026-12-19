@@ -31,13 +31,12 @@ const REFRESH_FAILURE_BACKOFF: Duration = Duration::from_secs(60);
 
 /// The CLI flag sbx's credential command invokes on the host. The clap field
 /// and the sandbox command builder both spell it through this constant.
-#[expect(dead_code)] // TASK-1237
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1240
 pub(crate) const MCP_OAUTH_TOKEN_FLAG: &str = "--mcp-oauth-token";
 
 /// How long the host token command keeps a token valid beyond the moment it
 /// prints it. Must stay above `SBX_MCP_OAUTH_REFRESH`, or sbx could serve a
 /// cached token that has already expired.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1237
 pub(crate) const MCP_OAUTH_MIN_VALIDITY: Duration = Duration::from_secs(600);
 
 /// How long sbx caches the token command's output (its `--refresh` option).
@@ -334,7 +333,6 @@ pub async fn load_or_refresh_mcp_token(server_name: &str) -> McpTokenStatus {
 /// Like `load_or_refresh_mcp_token`, but a stored token with less than
 /// `min_validity` left is refreshed first, so the caller can hand it to a
 /// consumer that caches it for up to that long.
-#[cfg_attr(not(test), expect(dead_code))] // TASK-1237
 pub(crate) async fn load_or_refresh_mcp_token_valid_for(
     server_name: &str,
     min_validity: Duration,
