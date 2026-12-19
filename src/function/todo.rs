@@ -1,4 +1,5 @@
 use super::{FunctionDeclaration, JsonSchema};
+use crate::config::todo_state::TodoState;
 use crate::config::{Agent, RequestContext};
 
 use anyhow::{Result, bail};
@@ -153,7 +154,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
     match action {
         "init" => {
             let goal = args.get("goal").and_then(Value::as_str).unwrap_or_default();
-            ctx.init_todo_list(goal);
+            ctx.edit_todos(|t| t.init(goal));
             Ok(json!({"status": "ok", "message": "Initialized new todo list"}))
         }
         "add" => {
@@ -161,7 +162,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             if task.is_empty() {
                 return Ok(json!({"error": "task description is required"}));
             }
-            let id = ctx.add_todo(task);
+            let id = ctx.edit_todos(|t| t.add(task));
             Ok(json!({"status": "ok", "id": id}))
         }
         "done" => {
@@ -174,7 +175,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
                 .map(|v| v as usize);
             match id {
                 Some(id) => {
-                    if ctx.mark_todo_done(id) {
+                    if ctx.edit_todos(|t| t.mark_done(id)) {
                         Ok(json!({"status": "ok", "message": format!("Marked todo {id} as done")}))
                     } else {
                         Ok(json!({"error": format!("Todo {id} not found")}))
@@ -192,7 +193,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             }
         }
         "clear" => {
-            ctx.clear_todo_list();
+            ctx.edit_todos(TodoState::clear);
             Ok(json!({"status": "ok", "message": "Todo list cleared"}))
         }
         "pause" => {
@@ -227,7 +228,7 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
                 return Ok(json!({"error": "reason is required"}));
             }
 
-            ctx.pause_auto_continue(&reason);
+            ctx.edit_todos(|t| t.pause(&reason));
 
             Ok(json!({
                 "status": "ok",

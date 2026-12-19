@@ -2067,7 +2067,7 @@ async fn dispatch_repl_line(
                     if ctx.todo().list().is_empty() {
                         println!("Todo list is already empty.");
                     } else {
-                        ctx.clear_todo_list();
+                        ctx.edit_todos(TodoState::clear);
                         println!("Todo list cleared.");
                     }
                 }
@@ -5266,10 +5266,10 @@ local_hello() {\n\
         write_graph_agent(&name, SESSION_BLOCK);
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &name).await;
-            ctx.init_todo_list("Ship feature");
-            ctx.add_todo("Write code");
+            ctx.edit_todos(|t| t.init("Ship feature"));
+            ctx.edit_todos(|t| t.add("Write code"));
             ctx.edit_todos(|t| t.set_continues(3));
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.pause("Which database?"));
             assert_eq!(
                 ctx.session.as_ref().unwrap().auto_continue_paused(),
                 Some("Which database?")
@@ -5288,16 +5288,16 @@ local_hello() {\n\
     /// Leaves an auto-continue that only a user turn can restart: paused,
     /// with the count at the max. Returns the continuation text the turn
     /// sends once both are cleared.
-    fn exhaust_and_pause_auto_continue(ctx: &mut RequestContext) -> String {
+    fn exhaust_and_pause_continues(ctx: &mut RequestContext) -> String {
         with_app_config(ctx, |config| {
             config.function_calling_support = true;
             config.auto_continue = true;
             config.max_auto_continues = 1;
         });
-        ctx.init_todo_list("Ship feature");
-        ctx.add_todo("Write code");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code"));
         ctx.edit_todos(|t| t.set_continues(1));
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.pause("Which database?"));
         format!(
             "{}\n\n{}",
             ctx.continue_policy().prompt,
@@ -5311,7 +5311,7 @@ local_hello() {\n\
         let _guard = crate::testing::TestConfigDirGuard::new("repl");
         run_async(async {
             let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
-            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+            let continuation = exhaust_and_pause_continues(&mut ctx);
 
             repl_command(&mut ctx, "hello").await.unwrap();
 
@@ -5357,7 +5357,7 @@ local_hello() {\n\
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &graph).await;
             ctx.edit_todos(|t| t.set_continues(3));
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.pause("Which database?"));
 
             repl_command(&mut ctx, ".run").await.unwrap();
 
@@ -5370,7 +5370,7 @@ local_hello() {\n\
                 .await
                 .unwrap();
             ctx.edit_todos(|t| t.set_continues(3));
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.pause("Which database?"));
 
             repl_command(&mut ctx, ".run x").await.unwrap_err();
 
@@ -7384,11 +7384,11 @@ local_hello() {\n\
                         return Ok((r#"{"decision":"chat"}"#.to_string(), vec![]));
                     }
                     if chat_calls == 1 {
-                        ctx.init_todo_list("finish the probe");
-                        ctx.add_todo("one more step");
+                        ctx.edit_todos(|t| t.init("finish the probe"));
+                        ctx.edit_todos(|t| t.add("one more step"));
                         return Ok(("working".to_string(), vec![]));
                     }
-                    ctx.mark_todo_done(1);
+                    ctx.edit_todos(|t| t.mark_done(1));
                     Ok(("done".to_string(), vec![]))
                 })
             });
@@ -7569,8 +7569,8 @@ local_hello() {\n\
                     with_app_config(ctx, |config| {
                         config.enabled_skills = Some(vec!["not-installed".to_string()]);
                     });
-                    ctx.init_todo_list("keep going");
-                    ctx.add_todo("one more step");
+                    ctx.edit_todos(|t| t.init("keep going"));
+                    ctx.edit_todos(|t| t.add("one more step"));
                     Ok(("working".to_string(), vec![]))
                 })
             });
@@ -12280,9 +12280,9 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_paused_with_incomplete_todos() {
         let mut ctx = banner_ctx();
-        ctx.add_todo("write code");
-        ctx.add_todo("run tests");
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.add("write code"));
+        ctx.edit_todos(|t| t.add("run tests"));
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         let text = pause_banner_text(&ctx).unwrap();
         assert!(text.contains("Which database?"), "{text}");
@@ -12292,9 +12292,9 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_all_todos_complete() {
         let mut ctx = banner_ctx();
-        let id = ctx.add_todo("write code");
-        ctx.mark_todo_done(id);
-        ctx.pause_auto_continue("Which database?");
+        let id = ctx.edit_todos(|t| t.add("write code"));
+        ctx.edit_todos(|t| t.mark_done(id));
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         assert_eq!(pause_banner_text(&ctx), None);
     }
@@ -12302,7 +12302,7 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_unpaused() {
         let mut ctx = banner_ctx();
-        ctx.add_todo("write code");
+        ctx.edit_todos(|t| t.add("write code"));
 
         assert_eq!(pause_banner_text(&ctx), None);
     }
@@ -15035,7 +15035,7 @@ local_hello() {\n\
         let line = format!("what is in {shot}");
         run_async(async {
             let mut ctx = image_ctx(true);
-            let continuation = exhaust_and_pause_auto_continue(&mut ctx);
+            let continuation = exhaust_and_pause_continues(&mut ctx);
 
             repl_line(&mut ctx, &line, CommandPrefix::Dot)
                 .await

@@ -10464,14 +10464,14 @@ mod tests {
         assert!(ctx.todo().list().has_incomplete());
 
         // The next real user message lifts the pause.
-        ctx.resume_auto_continue();
+        ctx.edit_todos(|t| t.resume());
         assert!(ctx.todo().paused().is_none());
 
         // Re-initializing or clearing the list also lifts a stale pause.
-        ctx.pause_auto_continue("stale");
+        ctx.edit_todos(|t| t.pause("stale"));
         run_async(call_with_args("todo__init", json!({"goal": "new"})).eval(&mut ctx)).unwrap();
         assert!(ctx.todo().paused().is_none());
-        ctx.pause_auto_continue("stale again");
+        ctx.edit_todos(|t| t.pause("stale again"));
         run_async(call_with_args("todo__clear", json!({})).eval(&mut ctx)).unwrap();
         assert!(ctx.todo().paused().is_none());
     }

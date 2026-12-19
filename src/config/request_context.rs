@@ -2202,31 +2202,6 @@ impl RequestContext {
         out
     }
 
-    pub fn init_todo_list(&mut self, goal: &str) {
-        self.edit_todos(|t| t.init(goal));
-    }
-
-    pub fn add_todo(&mut self, task: &str) -> usize {
-        self.edit_todos(|t| t.add(task))
-    }
-
-    pub fn mark_todo_done(&mut self, id: usize) -> bool {
-        self.edit_todos(|t| t.mark_done(id))
-    }
-
-    pub fn clear_todo_list(&mut self) {
-        self.edit_todos(TodoState::clear);
-    }
-
-    pub fn pause_auto_continue(&mut self, reason: &str) {
-        self.edit_todos(|t| t.pause(reason));
-    }
-
-    #[cfg(test)]
-    pub fn resume_auto_continue(&mut self) {
-        self.edit_todos(TodoState::resume);
-    }
-
     /// Eagerly mirrors todo state into the session copy so every save path
     /// (`.save session`, exit-time dirty save, flush) serializes the current
     /// state without each needing its own sync step.
@@ -19329,7 +19304,7 @@ mod tests {
         assert!(ctx.last_message.as_ref().unwrap().continuous);
         ctx.set_last_graph_branch(graph::route::Branch::Chat, false);
         ctx.graph_chat_fc_warned = true;
-        ctx.init_todo_list("Ship feature");
+        ctx.edit_todos(|t| t.init("Ship feature"));
         ctx.edit_todos(|t| t.pause("Which database?"));
 
         let err = ctx.exit_session().unwrap_err();
@@ -21791,11 +21766,11 @@ mod tests {
     fn todo_info_renders_running_list() {
         let mut ctx = create_test_ctx();
         ctx.update_app_config(|app| app.auto_continue = true);
-        ctx.init_todo_list("Map Labs");
-        ctx.add_todo("Discover columns");
-        ctx.add_todo("Write report");
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns"));
+        ctx.edit_todos(|t| t.add("Write report"));
 
-        ctx.mark_todo_done(1);
+        ctx.edit_todos(|t| t.mark_done(1));
 
         let info = ctx.todo_info().unwrap();
         assert!(
@@ -23151,7 +23126,7 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("ws-exit"), utils::create_abort_signal())).unwrap();
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("persist me");
+        ctx.edit_todos(|t| t.init("persist me"));
 
         ctx.exit_session().unwrap();
 
@@ -26944,7 +26919,7 @@ mod tests {
             SessionScope::Workspace
         );
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("agent persist");
+        ctx.edit_todos(|t| t.init("agent persist"));
 
         ctx.exit_agent_session().unwrap();
 
@@ -27133,7 +27108,7 @@ mod tests {
 
         run_async(ctx.use_session(&app, None, utils::create_abort_signal())).unwrap();
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("temp global");
+        ctx.edit_todos(|t| t.init("temp global"));
         ctx.exit_session().unwrap();
 
         let workspace_temp = ctx.session_file_for(TEMP_SESSION_NAME, SessionScope::Workspace);
@@ -28293,8 +28268,8 @@ mod tests {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
 
-        ctx.init_todo_list("Ship feature");
-        let id = ctx.add_todo("Write code");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        let id = ctx.edit_todos(|t| t.add("Write code"));
         {
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.todo_list().goal, "Ship feature");
@@ -28302,16 +28277,16 @@ mod tests {
             assert!(session.dirty());
         }
 
-        ctx.mark_todo_done(id);
+        ctx.edit_todos(|t| t.mark_done(id));
         assert!(ctx.session.as_ref().unwrap().todo_list().todos[0].done);
 
-        ctx.pause_auto_continue("Need credentials");
+        ctx.edit_todos(|t| t.pause("Need credentials"));
         assert_eq!(
             ctx.session.as_ref().unwrap().auto_continue_paused(),
             Some("Need credentials")
         );
 
-        ctx.resume_auto_continue();
+        ctx.edit_todos(TodoState::resume);
         assert!(
             ctx.session
                 .as_ref()
@@ -28320,7 +28295,7 @@ mod tests {
                 .is_none()
         );
 
-        ctx.clear_todo_list();
+        ctx.edit_todos(TodoState::clear);
         assert!(ctx.session.as_ref().unwrap().todo_list().is_default());
     }
 
@@ -28329,8 +28304,8 @@ mod tests {
     fn use_session_adopts_persisted_todo_state() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("stale goal");
-        ctx.pause_auto_continue("stale question");
+        ctx.edit_todos(|t| t.init("stale goal"));
+        ctx.edit_todos(|t| t.pause("stale question"));
         write_paused_todo_session(&ctx, "with-todos");
         let app = ctx.app.config.clone();
 
@@ -28347,9 +28322,9 @@ mod tests {
         const PROBE: &str = "switch-probe-x7x";
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("Ship feature");
-        ctx.add_todo(PROBE);
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add(PROBE));
+        ctx.edit_todos(|t| t.pause("Which database?"));
         let session_path = ctx.session_file("same-todos");
         ensure_parent_exists(&session_path).unwrap();
         write(
@@ -28373,9 +28348,9 @@ mod tests {
     fn use_session_without_todo_state_resets_ctx() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("stale goal");
-        ctx.add_todo("stale task");
-        ctx.pause_auto_continue("stale question");
+        ctx.edit_todos(|t| t.init("stale goal"));
+        ctx.edit_todos(|t| t.add("stale task"));
+        ctx.edit_todos(|t| t.pause("stale question"));
         let session_path = ctx.session_file("plain");
         ensure_parent_exists(&session_path).unwrap();
         write(
@@ -28396,9 +28371,9 @@ mod tests {
     fn use_session_new_session_carries_in_flight_todo_state() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("Ship feature");
-        ctx.add_todo("Write code");
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code"));
+        ctx.edit_todos(|t| t.pause("Which database?"));
         let app = ctx.app.config.clone();
 
         run_async(ctx.use_session(&app, Some("mid-task"), utils::create_abort_signal())).unwrap();
@@ -28421,7 +28396,7 @@ mod tests {
         assert_eq!(ctx.todo().paused(), Some("Which database?"));
         assert!(ctx.todo().list().has_incomplete());
 
-        ctx.resume_auto_continue();
+        ctx.edit_todos(TodoState::resume);
 
         assert!(ctx.todo().paused().is_none());
         assert!(
@@ -33444,9 +33419,9 @@ mod tests {
         let mut ctx = create_test_ctx();
         // No session attached: use_agent bails on an existing one, so the
         // pre-agent state only ever lives on the bare ctx.
-        ctx.init_todo_list("pre-agent goal");
-        ctx.add_todo("pre-agent task");
-        ctx.pause_auto_continue("pre-agent question");
+        ctx.edit_todos(|t| t.init("pre-agent goal"));
+        ctx.edit_todos(|t| t.add("pre-agent task"));
+        ctx.edit_todos(|t| t.pause("pre-agent question"));
 
         let app = ctx.app.config.clone();
         let agent_name = format!(

@@ -5708,7 +5708,7 @@ last_run:
     fn session_new_from_ctx_with_in_flight_todo_state_is_dirty() {
         let app_config = Arc::new(AppConfig::default());
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        ctx.init_todo_list("Ship feature");
+        ctx.edit_todos(|t| t.init("Ship feature"));
 
         let session = Session::new_from_ctx(&ctx, &app_config, "mid-task").unwrap();
 

@@ -14900,8 +14900,8 @@ mod tests {
     #[test]
     fn todo_continuation_fires_for_child_with_incomplete_todos() {
         let mut ctx = auto_continue_ctx();
-        ctx.init_todo_list("ship feature");
-        ctx.add_todo("build the thing");
+        ctx.edit_todos(|t| t.init("ship feature"));
+        ctx.edit_todos(|t| t.add("build the thing"));
 
         let prompt = todo_continuation_prompt(&mut ctx).expect("child should auto-continue");
 
@@ -14914,17 +14914,17 @@ mod tests {
     fn todo_continuation_stops_when_done_paused_capped_or_disabled() {
         // All todos complete → run may end.
         let mut ctx = auto_continue_ctx();
-        ctx.init_todo_list("ship feature");
-        let id = ctx.add_todo("build the thing");
-        ctx.mark_todo_done(id);
+        ctx.edit_todos(|t| t.init("ship feature"));
+        let id = ctx.edit_todos(|t| t.add("build the thing"));
+        ctx.edit_todos(|t| t.mark_done(id));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
 
         // Defense-in-depth: children cannot call todo__pause, but a set flag
         // must still stop the continuation loop.
-        ctx.add_todo("deploy the thing");
-        ctx.pause_auto_continue("blocked on credentials");
+        ctx.edit_todos(|t| t.add("deploy the thing"));
+        ctx.edit_todos(|t| t.pause("blocked on credentials"));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
-        ctx.resume_auto_continue();
+        ctx.edit_todos(|t| t.resume());
         assert!(todo_continuation_prompt(&mut ctx).is_some());
 
         // Continuation cap reached → run may end.
@@ -14934,8 +14934,8 @@ mod tests {
 
         // Auto-continue disabled → run may end even with incomplete todos.
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-        ctx.init_todo_list("ship feature");
-        ctx.add_todo("build the thing");
+        ctx.edit_todos(|t| t.init("ship feature"));
+        ctx.edit_todos(|t| t.add("build the thing"));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
     }
 

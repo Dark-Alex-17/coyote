@@ -1873,7 +1873,7 @@ mod tests {
 
             {
                 let mut turn = ctx.write();
-                turn.mark_todo_done(1);
+                turn.edit_todos(|t| t.mark_done(1));
                 driver.maybe_refresh_in_turn(
                     &turn,
                     after_interval + Duration::from_secs(1),
@@ -2031,7 +2031,7 @@ mod tests {
 
                 mesh_progress_point(&ctx);
                 assert!(hook.driver.lock().task.is_none(), "nothing changed yet");
-                ctx.mark_todo_done(1);
+                ctx.edit_todos(|t| t.mark_done(1));
                 mesh_progress_point(&ctx);
                 assert!(
                     ctx.app.mesh.pending_progress_for_tests().is_some(),
