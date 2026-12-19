@@ -18,8 +18,10 @@ use crate::utils::{image_marker, is_url, sha256};
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{OpenOptions, read_to_string, remove_file, rename};
@@ -27,6 +29,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 static RE_AUTONAME_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{8}T\d{6}-").unwrap());
@@ -361,6 +364,67 @@ pub fn merged_session_names(workspace_dir: &Path, global_dir: &Path) -> Vec<Stri
         .collect();
     names.sort_unstable();
     names
+}
+
+/// A saved session file as its directory lists it, the file left unread.
+#[derive(Debug, Clone)]
+pub struct SavedSessionFile {
+    /// The name `.agent <agent> <session>` resumes it by.
+    pub name: String,
+    pub path: PathBuf,
+    pub modified: Option<SystemTime>,
+}
+
+/// Agent `agent`'s saved sessions in both scopes, as `labeled_session_names`
+/// finds them, newest first. Only directory metadata is read, so a listing
+/// stays quick however large the session files grow.
+pub fn saved_session_files(agent: &str) -> Vec<SavedSessionFile> {
+    let (workspace, global) = session_scope_dirs(Some(agent));
+    let mut files: Vec<SavedSessionFile> = labeled_session_names(&workspace, &global)
+        .into_iter()
+        .map(|(name, scope)| {
+            let dir = match scope {
+                SessionScope::Workspace => &workspace,
+                SessionScope::Global => &global,
+            };
+            let path = dir.join(format!("{name}.yaml"));
+            SavedSessionFile {
+                modified: std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok(),
+                name,
+                path,
+            }
+        })
+        .collect();
+    files.sort_by_key(|file| Reverse(file.modified));
+    files
+}
+
+/// What a listing shows of one saved session's contents.
+#[derive(Debug, Default)]
+pub struct SessionSummary {
+    pub messages: usize,
+    pub agent_variables: AgentVariables,
+}
+
+#[derive(Deserialize)]
+struct SessionSummaryFile {
+    #[serde(default)]
+    messages: Vec<IgnoredAny>,
+    #[serde(default)]
+    agent_variables: AgentVariables,
+}
+
+/// The summary of the session file at `path`, `None` when it can't be read
+/// or parsed.
+pub fn read_session_summary(path: &Path) -> Option<SessionSummary> {
+    let contents = read_to_string(path).ok()?;
+    let file: SessionSummaryFile = serde_yaml::from_str(&contents).ok()?;
+    Some(SessionSummary {
+        messages: file.messages.len(),
+        agent_variables: file.agent_variables,
+    })
 }
 
 /// A session an exit left on disk, named the way the command line resumes

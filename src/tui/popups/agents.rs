@@ -9,7 +9,9 @@ use super::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
 use super::kit::{Banner, BannerKind};
 use super::run::result_banner;
 use super::{OpenOpts, PopupCx, PopupId, PopupKey, PopupOutcome, RunResult};
-use crate::config::{RequestContext, StateFlags, live_prefix};
+use crate::config::{
+    RequestContext, StateFlags, live_prefix, read_session_summary, saved_session_files,
+};
 use crate::repl::command_allowed;
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -24,6 +26,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::time::SystemTime;
 use unicode_width::UnicodeWidthStr;
 
@@ -105,19 +108,21 @@ struct SessionEntry {
     name: String,
     /// How long ago it was saved, `None` when that can't be read.
     age: Option<String>,
-    messages: usize,
+    /// `None` until the chooser's detail load counts them.
+    messages: Option<usize>,
 }
 
 impl SessionEntry {
     fn note(&self) -> String {
-        let messages = match self.messages {
+        let messages = self.messages.map(|count| match count {
             1 => "1 message".to_string(),
             count => format!("{count} messages"),
-        };
-        match &self.age {
-            Some(age) => format!("{age} · {messages}"), // debris-exempt: the dot is the note's separator
-            None => messages,
-        }
+        });
+        let note: Vec<&str> = [self.age.as_deref(), messages.as_deref()]
+            .into_iter()
+            .flatten()
+            .collect();
+        note.join(" · ") // debris-exempt: the dot is the note's separator
     }
 }
 
@@ -158,8 +163,11 @@ impl StartTarget {
     }
 }
 
+/// The message count of each of an agent's saved sessions, by session name.
 #[derive(Debug, Default)]
-pub(crate) struct Detail {}
+pub(crate) struct Detail {
+    messages: HashMap<String, usize>,
+}
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     let now = SystemTime::now();
@@ -194,7 +202,7 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
                         age(i64::try_from(secs).unwrap_or(i64::MAX), 0)
                     }),
                     name: session.name,
-                    messages: session.messages,
+                    messages: None,
                 })
                 .collect(),
         })
@@ -206,8 +214,22 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     })
 }
 
-pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
-    Ok(Detail::default())
+/// Counts the messages of each of agent `key`'s saved sessions, which the
+/// list leaves uncounted so it never reads a session file. One that does
+/// not read counts none.
+pub(crate) async fn load_detail(_ctx: &RequestContext, key: &str) -> anyhow::Result<Detail> {
+    let agent = key.to_string();
+    let messages = tokio::task::spawn_blocking(move || {
+        saved_session_files(&agent)
+            .into_iter()
+            .map(|file| {
+                let count = read_session_summary(&file.path).map_or(0, |summary| summary.messages);
+                (file.name, count)
+            })
+            .collect()
+    })
+    .await?;
+    Ok(Detail { messages })
 }
 
 /// Why `.agent` is refused under `flags`, if it is. The yes or no comes
@@ -393,12 +415,24 @@ impl State {
         self.data = Some(Box::new(data));
     }
 
-    pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
+    /// Fills in the chooser's message counts. A detail for another agent,
+    /// or one landing after the chooser closed, is dropped.
+    pub(crate) fn set_detail(&mut self, key: &str, detail: Detail) {
+        let Some(chooser) = self.chooser.as_mut().filter(|chooser| chooser.agent == key) else {
+            return;
+        };
+        for session in &mut chooser.sessions {
+            if let Some(&count) = detail.messages.get(&session.name) {
+                session.messages = Some(count);
+            }
+        }
+    }
 
     /// Enter starts the highlighted agent, through the chooser when it has
-    /// saved sessions, unless `.agent` is refused here; `c` puts its line in
-    /// the composer, and `i`, `E` and `x` act on the running agent. While
-    /// the filter or the chooser has the keys they go to it.
+    /// saved sessions, whose message counts it then loads, unless `.agent`
+    /// is refused here; `c` puts its line in the composer, and `i`, `E` and
+    /// `x` act on the running agent. While the filter or the chooser has
+    /// the keys they go to it.
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         self.banner = None;
         self.width = cx.width;
@@ -429,7 +463,7 @@ impl State {
                         sessions: agent.sessions.clone(),
                         selected: 0,
                     });
-                    PopupOutcome::None
+                    PopupOutcome::LoadDetail(agent.name.clone())
                 }
                 Some(agent) => start(&agent.name, agent.has_variables(), None)
                     .unwrap_or_else(|warning| self.warn(warning)),
@@ -891,7 +925,7 @@ pub(super) mod tests {
         SessionEntry {
             name: name.to_string(),
             age: Some(age.to_string()),
-            messages,
+            messages: Some(messages),
         }
     }
 
@@ -1160,7 +1194,7 @@ pub(super) mod tests {
         highlight(&mut state, "writer");
         assert!(matches!(
             state.on_key(PopupKey::Enter, &WIDE),
-            PopupOutcome::None
+            PopupOutcome::LoadDetail(agent) if agent == "writer"
         ));
         assert_eq!(state.hint(120), CHOOSER_HINT);
         assert_eq!(
@@ -1241,7 +1275,7 @@ pub(super) mod tests {
         highlight(&mut state, "coder");
         assert!(matches!(
             state.on_key(PopupKey::Enter, &WIDE),
-            PopupOutcome::None
+            PopupOutcome::LoadDetail(agent) if agent == "coder"
         ));
         assert_eq!(state.pane(), PopupPane::Dialog);
         assert_eq!(left(state.on_key(PopupKey::Enter, &WIDE)), ".agent coder");
@@ -1489,14 +1523,21 @@ pub(super) mod tests {
         assert_eq!(state.hint(40), LIST_HINTS[1]);
     }
 
-    /// `load` reads each agent's config.yaml or graph.yaml and its saved
-    /// sessions, newest first with their message counts.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    #[serial]
-    async fn load_reads_each_agent_and_its_saved_sessions() {
-        let guard = TestConfigDirGuard::new("agents-popup-load");
+    /// Writes `contents` to `path`, last modified `secs` ago.
+    fn saved_ago(path: &std::path::Path, contents: &[u8], secs: u64) {
+        fs::write(path, contents).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// Agent `writer` with four saved sessions, one of them not YAML and
+    /// one not text, and agent `triage`, defined by a graph.yaml, with none.
+    fn agents_on_disk() {
         let dir = paths::agents_data_dir();
-        assert!(dir.starts_with(&guard.path));
         fs::create_dir_all(dir.join("writer")).unwrap();
         fs::write(
             paths::agent_config_file("writer"),
@@ -1508,29 +1549,61 @@ pub(super) mod tests {
         .unwrap();
         let sessions = paths::agent_sessions_dir("writer");
         fs::create_dir_all(&sessions).unwrap();
-        fs::write(
-            sessions.join("old.yaml"),
-            "model: dryrun:dry-model\nmessages:\n  - role: user\n    content: a\n",
-        )
-        .unwrap();
-        let old = fs::File::options()
-            .write(true)
-            .open(sessions.join("old.yaml"))
-            .unwrap();
-        old.set_modified(SystemTime::now() - std::time::Duration::from_secs(3 * 86_400))
-            .unwrap();
-        fs::write(
-            sessions.join("new.yaml"),
-            "model: dryrun:dry-model\nmessages:\n  - role: user\n    content: a\n\
+        saved_ago(
+            &sessions.join("old.yaml"),
+            b"model: dryrun:dry-model\nmessages:\n  - role: user\n    content: a\n",
+            3 * 86_400,
+        );
+        saved_ago(
+            &sessions.join("new.yaml"),
+            b"model: dryrun:dry-model\nmessages:\n  - role: user\n    content: a\n\
              \x20 - role: assistant\n    content: b\n",
-        )
-        .unwrap();
+            0,
+        );
+        saved_ago(
+            &sessions.join("broken.yaml"),
+            b"messages: [unclosed\n",
+            3_600,
+        );
+        saved_ago(
+            &sessions.join("garbled.yaml"),
+            &[0xff, 0xfe, 0x00],
+            2 * 86_400,
+        );
         fs::create_dir_all(dir.join("triage")).unwrap();
         fs::write(
             paths::agent_graph_file("triage"),
             "description: Sorts issues\nconversation_starters:\n  - Sort these\n",
         )
         .unwrap();
+    }
+
+    fn notes(sessions: &[SessionEntry]) -> Vec<(&str, String)> {
+        sessions
+            .iter()
+            .map(|session| (session.name.as_str(), session.note()))
+            .collect()
+    }
+
+    fn chooser_notes(state: &State) -> Vec<(&str, String)> {
+        notes(
+            &state
+                .chooser
+                .as_ref()
+                .expect("the chooser is open")
+                .sessions,
+        )
+    }
+
+    /// `load` reads each agent's config.yaml or graph.yaml and lists its
+    /// saved sessions newest first, by name and age alone: a session file
+    /// that does not read or parse is listed all the same, as none is read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn load_reads_each_agent_and_its_saved_sessions() {
+        let guard = TestConfigDirGuard::new("agents-popup-load");
+        assert!(paths::agents_data_dir().starts_with(&guard.path));
+        agents_on_disk();
         let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
 
         let data = load(&ctx).await.unwrap();
@@ -1556,16 +1629,13 @@ pub(super) mod tests {
             .collect();
         assert_eq!(variables, [("audience", None), ("tone", Some("friendly"))]);
         assert_eq!(definition.starters, ["Draft a post"]);
-        let notes: Vec<(&str, String)> = writer
-            .sessions
-            .iter()
-            .map(|session| (session.name.as_str(), session.note()))
-            .collect();
         assert_eq!(
-            notes,
+            notes(&writer.sessions),
             [
-                ("new", "now · 2 messages".to_string()),
-                ("old", "3d · 1 message".to_string())
+                ("new", "now".to_string()),
+                ("broken", "1h".to_string()),
+                ("garbled", "2d".to_string()),
+                ("old", "3d".to_string()),
             ]
         );
         let triage = data.agent(Some("triage")).unwrap();
@@ -1582,5 +1652,54 @@ pub(super) mod tests {
         );
         assert!(data.running.is_none());
         assert!(data.start_refusal.is_none());
+    }
+
+    /// The chooser shows each session's age until its detail load counts
+    /// the messages; a detail for another agent, or one landing after the
+    /// chooser closed, changes nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_chooser_counts_the_messages_of_the_agent_it_opened_for() {
+        let _guard = TestConfigDirGuard::new("agents-popup-detail");
+        agents_on_disk();
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+        let mut state = loaded(load(&ctx).await.unwrap());
+        highlight(&mut state, "writer");
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &WIDE),
+            PopupOutcome::LoadDetail(agent) if agent == "writer"
+        ));
+        let pending = [
+            ("new", "now".to_string()),
+            ("broken", "1h".to_string()),
+            ("garbled", "2d".to_string()),
+            ("old", "3d".to_string()),
+        ];
+        assert_eq!(chooser_notes(&state), pending);
+
+        state.set_detail(
+            "triage",
+            Detail {
+                messages: HashMap::from([("new".to_string(), 99)]),
+            },
+        );
+        assert_eq!(chooser_notes(&state), pending);
+
+        state.set_detail("writer", load_detail(&ctx, "writer").await.unwrap());
+        assert_eq!(
+            chooser_notes(&state),
+            [
+                ("new", "now · 2 messages".to_string()), // debris-exempt: the note's separator
+                ("broken", "1h · 0 messages".to_string()), // debris-exempt: the note's separator
+                ("garbled", "2d · 0 messages".to_string()), // debris-exempt: the note's separator
+                ("old", "3d · 1 message".to_string()),   // debris-exempt: the note's separator
+            ]
+        );
+
+        state.on_key(PopupKey::Esc, &WIDE);
+        state.set_detail("writer", load_detail(&ctx, "writer").await.unwrap());
+        assert!(state.chooser.is_none());
+        state.on_key(PopupKey::Enter, &WIDE);
+        assert_eq!(chooser_notes(&state), pending);
     }
 }

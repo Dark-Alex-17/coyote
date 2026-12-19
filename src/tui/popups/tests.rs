@@ -147,7 +147,11 @@ fn mcp_loaded(generation: u64, result: Result<(), &str>) -> UiMsg {
 }
 
 fn load(id: PopupId, generation: u64) -> ControlRequest {
-    ControlRequest::LoadPopup { id, generation }
+    ControlRequest::LoadPopup {
+        id,
+        filter: None,
+        generation,
+    }
 }
 
 fn screen(app: &mut App, width: u16, height: u16) -> Vec<String> {
@@ -688,6 +692,26 @@ fn a_stale_load_that_lands_last_is_dropped() {
     app.handle_msg(mcp_loaded(1, Err("too slow")));
     assert_eq!(app.popup_deliveries, [(PopupId::Mcp, 2)]);
     assert!(notices(&app).is_empty(), "{:?}", notices(&app));
+}
+
+/// The agent start form's load carries the agent and session it opened
+/// for, so only that agent is read; another pop-up's load carries none.
+#[test]
+fn the_start_form_load_carries_the_agent_it_opened_for() {
+    let mut app = app();
+    app.open_popup(PopupId::Mcp, Some("filesystem".to_string()));
+    app.open_popup(PopupId::AgentVars, Some("writer\nlaunch-blog".to_string()));
+    assert_eq!(
+        app.take_control_requests(),
+        [
+            load(PopupId::Mcp, 1),
+            ControlRequest::LoadPopup {
+                id: PopupId::AgentVars,
+                filter: Some("writer\nlaunch-blog".to_string()),
+                generation: 2,
+            },
+        ]
+    );
 }
 
 /// A sub-pop-up's load does not make its opener's stale, and data for a
