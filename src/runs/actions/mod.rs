@@ -5,6 +5,7 @@ mod control;
 mod groups;
 mod list;
 mod log;
+mod login;
 
 use super::engine::{AddSpec, Engine};
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
@@ -74,6 +75,8 @@ pub(crate) enum RunsAction {
         parallel: usize,
     },
     Submit(Box<SubmitRequest>),
+    InstallDaemon,
+    UninstallDaemon,
 }
 
 impl RunsAction {
@@ -136,6 +139,10 @@ impl RunsAction {
             }
         } else if let Some(name) = &cli.run_group_remove {
             Self::GroupRemove(name.clone())
+        } else if cli.install_daemon {
+            Self::InstallDaemon
+        } else if cli.uninstall_daemon {
+            Self::UninstallDaemon
         } else if let (Some(parallel), Some(group)) = (cli.run_parallel, &cli.run_group) {
             Self::Parallel {
                 group: group.clone(),
@@ -236,15 +243,20 @@ impl ActionReport {
 }
 
 /// Connects to the daemon, starting it when needed, and performs `action`.
-/// An error is a failure to reach or ask the daemon; what the action
-/// refuses is in the report.
+/// An error is a failure to reach or ask the daemon, or to install or
+/// remove the login item; what the action refuses is in the report.
 pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<ActionReport> {
-    if let RunsAction::Submit(request) = action {
-        return submit(paths, *request).await;
+    match action {
+        RunsAction::Submit(request) => return submit(paths, *request).await,
+        RunsAction::InstallDaemon => return login::install(paths).await,
+        RunsAction::UninstallDaemon => return login::uninstall(paths).await,
+        _ => {}
     }
     let engine = &mut Engine::connect_or_start(paths).await?;
     match action {
-        RunsAction::Submit(_) => unreachable!("submitted above"),
+        RunsAction::Submit(_) | RunsAction::InstallDaemon | RunsAction::UninstallDaemon => {
+            unreachable!("performed above")
+        }
         RunsAction::Groups => Ok(ActionReport {
             outcomes: Vec::new(),
             data: Some(ReportData::Groups(engine.groups().await?)),
@@ -685,12 +697,22 @@ mod tests {
             action(&["--run-group", "reviews", "--run-parallel", "3"]),
             Some(RunsAction::Parallel { group, parallel: 3 }) if group == "reviews"
         ));
+        assert!(matches!(
+            action(&["--install-daemon"]),
+            Some(RunsAction::InstallDaemon)
+        ));
+        assert!(matches!(
+            action(&["--uninstall-daemon"]),
+            Some(RunsAction::UninstallDaemon)
+        ));
     }
 
     #[test]
     fn two_actions_together_are_rejected() {
         for args in [
             &["coyote", "--run-kill", "1", "--run-remove", "2"][..],
+            &["coyote", "--install-daemon", "--uninstall-daemon"],
+            &["coyote", "--install-daemon", "--run-clean"],
             &["coyote", "--list-runs", "--run-show", "1"],
             &["coyote", "--run", "--list-run-groups", "x"],
             &[

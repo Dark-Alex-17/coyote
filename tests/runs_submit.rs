@@ -20,7 +20,7 @@ use serde_json::Value;
 const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 const RUN_DEADLINE: Duration = Duration::from_secs(120);
 const POLL: Duration = Duration::from_millis(50);
-const RUNS_FLAGS: [&str; 29] = [
+const RUNS_FLAGS: [&str; 31] = [
     "--run",
     "--run-group",
     "--run-label",
@@ -50,6 +50,8 @@ const RUNS_FLAGS: [&str; 29] = [
     "--run-group-add",
     "--run-group-remove",
     "--run-parallel",
+    "--install-daemon",
+    "--uninstall-daemon",
 ];
 
 /// `coyote <args>` in `sandbox`, with `stdin` piped in (nothing when

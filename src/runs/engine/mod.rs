@@ -213,7 +213,7 @@ impl Engine {
             .await
     }
 
-    async fn has_active_runs(&mut self) -> Result<bool> {
+    pub(crate) async fn has_active_runs(&mut self) -> Result<bool> {
         Ok(self
             .state()
             .await?

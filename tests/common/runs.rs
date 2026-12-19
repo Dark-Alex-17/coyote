@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System};
 
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
+pub const BINARY: &str = env!("CARGO_BIN_EXE_coyote");
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
 /// Longer than the client's own minute-long wait for the autostart lock, so
 /// a client that gives up reports why before the harness kills it.
@@ -63,8 +64,13 @@ impl RunsSandbox {
     /// The built binary with every inherited `COYOTE_*` variable dropped
     /// and the config, cache and home dirs pointed into this sandbox.
     pub fn command(&self) -> Command {
+        self.command_running(Path::new(BINARY))
+    }
+
+    /// `command`, but running `program`, such as a copy of the binary.
+    pub fn command_running(&self, program: &Path) -> Command {
         let home = self.root.join("home");
-        let mut command = Command::new(env!("CARGO_BIN_EXE_coyote"));
+        let mut command = Command::new(program);
         for (key, _) in env::vars_os() {
             if key.to_string_lossy().starts_with("COYOTE_") {
                 command.env_remove(key);

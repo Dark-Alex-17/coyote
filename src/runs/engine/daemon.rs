@@ -47,6 +47,8 @@ pub(crate) async fn run_daemon() -> Result<()> {
         })?;
     let settings = build_settings(&paths)?;
     log_to_daemon_log(&paths)?;
+    #[cfg(windows)]
+    leave_own_console();
     let mut log = start_daemon_log(&paths, &settings)?;
     let before_restart = match runs_before_restore(&paths) {
         Ok(runs) => Some(runs),
@@ -89,6 +91,25 @@ pub(crate) async fn run_daemon() -> Result<()> {
     pueue::daemon::run(Some(settings_file), None, false)
         .await
         .map_err(|error| anyhow!("The runs daemon stopped: {error:#}"))
+}
+
+/// Started at logon from the Run key, the daemon gets a console window of
+/// its own; with no other process attached it lets the console go, which
+/// closes the window. Started from a shell it shares the shell's console and
+/// keeps it, and `spawn_daemon` starts it with no console at all.
+/// Called once stderr points at the daemon log, so a startup error before
+/// then still reaches the console.
+#[cfg(windows)]
+fn leave_own_console() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    let mut attached = [0u32; 2];
+    // SAFETY: the buffer outlives the call and its length is the one passed.
+    let count = unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) };
+    if count == 1 {
+        // SAFETY: FreeConsole takes no arguments, and stderr already points
+        // at the daemon log.
+        unsafe { FreeConsole() };
+    }
 }
 
 /// Opens the daemon log for the watcher, after a line naming the daemon

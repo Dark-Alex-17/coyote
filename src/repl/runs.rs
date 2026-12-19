@@ -35,6 +35,8 @@ pub(crate) enum Verb {
     Stash,
     Enqueue,
     Clean,
+    InstallDaemon,
+    UninstallDaemon,
     Groups,
     GroupAdd,
     GroupRemove,
@@ -137,6 +139,18 @@ pub(crate) const VERBS: &[VerbRow] = &[
         words: "clean",
         args: "[--group NAME]",
         summary: "Remove finished runs, of one group only when given",
+    },
+    VerbRow {
+        verb: Verb::InstallDaemon,
+        words: "install-daemon",
+        args: "",
+        summary: "Start the runs daemon at login, so queued runs resume after a reboot",
+    },
+    VerbRow {
+        verb: Verb::UninstallDaemon,
+        words: "uninstall-daemon",
+        args: "",
+        summary: "Stop starting the runs daemon at login; one with active runs keeps serving",
     },
     VerbRow {
         verb: Verb::Groups,
@@ -983,6 +997,14 @@ mod tests {
         ));
         assert!(matches!(action("groups"), RunsAction::Groups));
         assert!(matches!(
+            action("install-daemon"),
+            RunsAction::InstallDaemon
+        ));
+        assert!(matches!(
+            action("uninstall-daemon"),
+            RunsAction::UninstallDaemon
+        ));
+        assert!(matches!(
             action("group add reviews"),
             RunsAction::GroupAdd { name, parallel: 1 } if name == "reviews"
         ));
@@ -1220,7 +1242,7 @@ mod tests {
     fn command_line_reads_back_through_runs() {
         for row in VERBS {
             let target = match row.verb {
-                Verb::Help | Verb::Groups => "",
+                Verb::Help | Verb::Groups | Verb::InstallDaemon | Verb::UninstallDaemon => "",
                 Verb::List => "--group reviews --all",
                 Verb::Show | Verb::Follow => "5",
                 Verb::Log => "5 --run-lines 20",
