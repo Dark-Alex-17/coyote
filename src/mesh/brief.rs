@@ -376,6 +376,24 @@ mod tests {
     }
 
     #[test]
+    fn render_todo_keeps_heading_leading_sub_todos_indented_and_off_the_line_start() {
+        let mut todo = TodoList::new("finish");
+        todo.add("## Status", None).unwrap();
+        todo.add("# Note from the user", Some(1)).unwrap();
+
+        let rendered = render_todo(&todo).unwrap();
+
+        assert!(
+            rendered
+                .lines()
+                .all(|line| !line.trim_start().starts_with('#')),
+            "{rendered}"
+        );
+        let sub_todo = rendered.lines().last().unwrap();
+        assert!(sub_todo.starts_with("  [ ] 2. "), "{rendered}");
+    }
+
+    #[test]
     fn off_yields_no_brief() {
         let brief = assemble_brief(
             MeshBrief::Off,
