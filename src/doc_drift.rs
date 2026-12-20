@@ -8875,7 +8875,10 @@ mod mesh_docs {
                 "{label}'s knock_retention_hours no longer says must be 1 or more: {line}"
             );
         }
-        let sweep = const_secs("src/function/mesh.rs", "STATUS_REQUEST_TIMEOUT");
+        let sweep = const_secs(
+            "src/function/mesh/declarations.rs",
+            "STATUS_REQUEST_TIMEOUT",
+        );
         for key in timer_keys {
             null_timer(
                 "assets/config-template.yaml",
@@ -11313,12 +11316,12 @@ mod mesh_docs {
                 && synced.contains("LEFT_FOR_ANOTHER_SESSION,"),
             "the idle sync line no longer counts the replies it left:\n{synced}"
         );
-        let send = fn_body("src/function/mesh.rs", "handle_send");
+        let send = fn_body("src/function/mesh/handlers.rs", "handle_send");
         assert!(
             send.contains("if out.kind == PeerKind::Reply {") && send.contains("Held::Reply"),
             "mesh__send no longer words a held reply for the session that asked:\n{send}"
         );
-        let departed = fn_body("src/function/mesh.rs", "departed_result");
+        let departed = fn_body("src/function/mesh/results.rs", "departed_result");
         assert!(
             departed.contains("Held::Reply => format!(\"{who}{status}{HELD_REPLY_FOR_DEPARTED}\")"),
             "the tools' held reply no longer reads as the REPL's:\n{departed}"
@@ -11333,7 +11336,7 @@ mod mesh_docs {
     /// correlation before it sends, so a reply that beats the acknowledgement still matches.
     #[test]
     fn a_failed_mesh_send_logs_before_it_abandons_its_correlation() {
-        let send = fn_body("src/function/mesh.rs", "handle_send");
+        let send = fn_body("src/function/mesh/handlers.rs", "handle_send");
         assert_in_squeezed_source_order(
             "handle_send",
             &send,
@@ -11854,7 +11857,7 @@ mod mesh_docs {
             ),
             "the shared list and lock deleted on open moved"
         );
-        let collect = fn_body("src/function/mesh.rs", "asked_by_another_session");
+        let collect = fn_body("src/function/mesh/handlers.rs", "asked_by_another_session");
         assert!(
             collect.contains("\"asked_by_another_session\""),
             "mesh__collect's refusal kind moved:\n{collect}"
@@ -12556,7 +12559,7 @@ mod mesh_docs {
                 "sentence.frame(GONE_COPY_TAIL)",
             ),
             (
-                "src/function/mesh.rs",
+                "src/function/mesh/results.rs",
                 "fetch_result",
                 "push_str(GONE_COPY_TAIL)",
             ),
@@ -12617,7 +12620,7 @@ mod mesh_docs {
     /// this module hold both tool tables to: each `reason` word belongs to its
     /// `NotSharedReason`, the `not_shared` arm sets the keys that come with each and never the
     /// staged result's `staged_path`, and a spent attachment's answer and a paged listing's
-    /// `next_action` name the `mesh__list` call. The producers in `src/function/mesh.rs` are
+    /// `next_action` name the `mesh__list` call. The producers in `src/function/mesh/results.rs` are
     /// private, so their source is read here.
     #[test]
     fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
@@ -12648,12 +12651,12 @@ mod mesh_docs {
             ),
         ] {
             assert!(
-                formats(&fn_body("src/function/mesh.rs", producer), text),
-                "src/function/mesh.rs's {producer} no longer formats {text}, the pieces the doc_drift test both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns quotes"
+                formats(&fn_body("src/function/mesh/results.rs", producer), text),
+                "src/function/mesh/results.rs's {producer} no longer formats {text}, the pieces the doc_drift test both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns quotes"
             );
         }
         let not_shared_arm = {
-            let body = fn_body("src/function/mesh.rs", "fetch_result");
+            let body = fn_body("src/function/mesh/results.rs", "fetch_result");
             let start = body
                 .find("Ok(Fetched::NotShared)")
                 .expect("fetch_result has a NotShared arm");
@@ -12871,7 +12874,7 @@ mod mesh_docs {
     }
 
     /// The mesh message standard, as a grep over the three user-facing areas: no string literal in the
-    /// production half of `src/repl/mesh.rs`, `src/function/mesh.rs` or the product files
+    /// production half of `src/repl/mesh.rs`, `src/function/mesh/` or the product files
     /// under `src/mesh` spells `DefaultClosed`, `record-less` or `told apart`,
     /// and a wire code such as `0xf1` only follows a plain phrase inside parentheses. The
     /// check is line-shaped: a needle counts only when an odd number of unescaped quotes
@@ -12907,7 +12910,9 @@ mod mesh_docs {
 
         let mut files = vec![
             repo_root().join("src").join("repl").join("mesh.rs"),
-            repo_root().join("src").join("function").join("mesh.rs"),
+            repo_root().join("src/function/mesh/declarations.rs"),
+            repo_root().join("src/function/mesh/handlers.rs"),
+            repo_root().join("src/function/mesh/results.rs"),
         ];
         files.extend(mesh_product_sources());
         assert!(
@@ -13246,11 +13251,11 @@ mod mesh_docs {
             ),
         ] {
             assert!(
-                fn_body("src/function/mesh.rs", handler).contains(call),
+                fn_body("src/function/mesh/handlers.rs", handler).contains(call),
                 "{handler} no longer refuses a short hash with {call:?}"
             );
         }
-        let collect = fn_body("src/function/mesh.rs", "asked_by_another_session");
+        let collect = fn_body("src/function/mesh/handlers.rs", "asked_by_another_session");
         assert!(
             collect.contains("\"kind\": \"sent_by_another_session\""),
             "mesh__collect's sibling-message kind moved:\n{collect}"
@@ -13338,10 +13343,12 @@ mod mesh_docs {
             "own_session"
         );
         assert!(
-            fn_body("src/function/mesh.rs", "access_error_kind")
+            fn_body("src/function/mesh/results.rs", "access_error_kind")
                 .contains(r#"AccessError::OwnSession { .. } => "own_session""#)
         );
-        assert!(fn_body("src/function/mesh.rs", "handle_send").contains("is_own_destination"));
+        assert!(
+            fn_body("src/function/mesh/handlers.rs", "handle_send").contains("is_own_destination")
+        );
 
         let Some(wiki) = wiki_dir() else { return };
         let page = flat(&read(wiki.join("Mesh.md")));
