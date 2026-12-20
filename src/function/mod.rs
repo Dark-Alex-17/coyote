@@ -5073,6 +5073,75 @@ mod tests {
         );
     }
 
+    /// Every kind of entry in one batch: a slot note, queued mesh events past the cap, a
+    /// supervisor event and a user message. The mesh entries and the drop summary come
+    /// first, then the rest in queue order.
+    #[test]
+    fn eval_tool_calls_pins_the_system_notifications_the_model_reads() {
+        let mut ctx = ctx_with_registered_job("job_p1");
+        ctx.declared_function_names
+            .insert("mesh__check_inbox".into());
+        ctx.app
+            .mesh
+            .deliver_peer(crate::mesh::test_support::peer_message(
+                crate::mesh::message::PeerKind::Message,
+                "m1",
+                None,
+            ));
+        ctx.notification_queue
+            .push(job_notification("job_p1", "execute_command", true));
+        ctx.notification_queue
+            .push(SystemNotification::user_message("keep going"));
+        for i in 0..65 {
+            ctx.notification_queue.push_mesh(mesh_notification(
+                "mesh_message",
+                &format!("q{i}"),
+                "peer",
+                true,
+                "read it".into(),
+            ));
+        }
+
+        let calls = vec![call("unknown_tool", Some("id-1"))];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let last = &results[0];
+        let mut expected: Vec<String> = (2..65)
+            .map(|i| {
+                format!(
+                    r#"{{"event":"mesh_message","id":"q{i}","tool_or_agent":"peer","status":"success","next_action":"read it","channel":"mesh"}}"#
+                )
+            })
+            .collect();
+        expected.extend([
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh"}"#.to_string(),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"2 older mesh events were dropped before this drain","channel":"mesh"}"#.to_string(),
+            r#"{"event":"job_completed","id":"job_p1","tool_or_agent":"execute_command","status":"success","next_action":"job__collect --id job_p1 for output","channel":"supervisor"}"#.to_string(),
+            r#"{"event":"user_message","text":"keep going"}"#.to_string(),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&last.output["system_notifications"]).unwrap(),
+            format!("[{}]", expected.join(","))
+        );
+        assert_eq!(
+            last.output["notification_instruction"],
+            "Background tasks have finished; collect each result with its next_action command. \
+             Mesh entries: mesh__collect --id <id> for a peer's reply to your question, \
+             mesh__check_inbox for new peer messages, asks or bulletins. An entry with `count` \
+             stands for that many identical notifications (same event, id, reporting tool and \
+             next_action). The user sent you a message while you were working (its text is in \
+             system_notifications). Reply to it in text now, before any other tool call. Write \
+             the reply as its own text block before the next tool call; your thinking is not \
+             shown to the user, so a reply written in thinking never reaches them. Replying does \
+             not end your turn: after the reply, carry on with the work. If your next response \
+             cannot call tools, use it for the reply only; the work resumes after it."
+        );
+        assert_eq!(last.user_messages, ["keep going"]);
+        assert_eq!(last.user_message_images, [Vec::<String>::new()]);
+        assert!(ctx.app.mesh.take_model_notes().is_empty());
+        assert!(ctx.notification_queue.drain().is_empty());
+    }
+
     fn vision_ctx(supports_vision: bool) -> RequestContext {
         use crate::client::{Model, ModelData};
 

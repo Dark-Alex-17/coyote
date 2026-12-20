@@ -814,6 +814,75 @@ mod tests {
         }
     }
 
+    fn wire(event: &SystemNotification) -> String {
+        serde_json::to_string(&event.to_value()).unwrap()
+    }
+
+    #[test]
+    fn task_events_serialise_byte_for_byte() {
+        assert_eq!(
+            wire(&job_notification("job_a1b2", "execute_command", false)),
+            r#"{"event":"job_failed","id":"job_a1b2","tool_or_agent":"execute_command","status":"failed","next_action":"job__collect --id job_a1b2 for output","channel":"supervisor"}"#
+        );
+        assert_eq!(
+            wire(&agent_notification("agent_explore_a1b2", "explore", true)),
+            r#"{"event":"agent_completed","id":"agent_explore_a1b2","tool_or_agent":"explore","status":"success","next_action":"agent__collect --id agent_explore_a1b2 for output","channel":"supervisor"}"#
+        );
+        let mesh = mesh_notification(
+            "peer_message",
+            "peer:abababab",
+            "mesh",
+            true,
+            "mesh__check_inbox".into(),
+        );
+        assert_eq!(
+            wire(&mesh),
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh"}"#
+        );
+        assert_eq!(
+            wire(&mesh.with_count(3)),
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh","count":3}"#
+        );
+        assert_eq!(
+            wire(&mesh_notification(
+                "mesh_agent_failed",
+                "id",
+                "envoy",
+                false,
+                String::new()
+            )),
+            r#"{"event":"mesh_agent_failed","id":"id","tool_or_agent":"envoy","status":"failed","next_action":"","channel":"mesh"}"#
+        );
+    }
+
+    #[test]
+    fn drop_summaries_serialise_byte_for_byte() {
+        let summary_after = |pushed: usize| {
+            let queue = NotificationQueue::new();
+            for i in 0..pushed {
+                queue.push_mesh(mesh_event(i));
+            }
+            wire(queue.drain().last().unwrap())
+        };
+        assert_eq!(
+            summary_after(65),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"1 older mesh event was dropped before this drain","channel":"mesh"}"#
+        );
+        assert_eq!(
+            summary_after(67),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"3 older mesh events were dropped before this drain","channel":"mesh"}"#
+        );
+
+        let slot = crate::mesh::message::ModelNotes::default();
+        for i in 0..66 {
+            slot.push(mesh_event(i));
+        }
+        assert_eq!(
+            wire(slot.take().last().unwrap()),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"mesh-slot","status":"success","next_action":"2 older mesh events were dropped before this tool batch","channel":"mesh"}"#
+        );
+    }
+
     #[test]
     fn user_message_shape() {
         let event = SystemNotification::user_message("keep going");
