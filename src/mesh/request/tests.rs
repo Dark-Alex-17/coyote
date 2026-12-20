@@ -4656,7 +4656,6 @@ pub(crate) mod network {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 holder_seen,
             );
@@ -4768,7 +4767,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             holder_seen,
         );
@@ -4881,7 +4879,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             holder_seen,
         );
@@ -7408,7 +7405,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -7673,7 +7669,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -7750,7 +7745,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -7864,7 +7858,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -8507,7 +8500,6 @@ pub(crate) mod network {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             SystemTime::now(),
         );

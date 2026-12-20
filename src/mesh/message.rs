@@ -54,7 +54,7 @@ use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2481,7 +2481,7 @@ mod farewell_audience_tests {
             display_name: None,
             protocol_version: 1,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: last_seen,
             last_seen,
             left_at: None,
@@ -3378,7 +3378,7 @@ impl MeshRuntime {
         Some(
             trusted
                 .into_iter()
-                .filter(|(_, hash)| routed.contains(hash))
+                .filter(|(_, hash)| routed.contains_key(hash))
                 .map(|(peer, _)| peer)
                 .collect(),
         )
@@ -3759,12 +3759,12 @@ impl MeshRuntime {
         self.peers().get(&destination)?.verified_destination()
     }
 
-    /// Which of `wanted` hold a path, from one `Routes::routed` read; none once the node
-    /// has stopped.
-    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
+    /// Which of `wanted` hold a path, each with its hop count, from one `Routes::routed`
+    /// read; none once the node has stopped.
+    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashMap<AddressHash, u8> {
         match self.transport_handle().await {
             Some(transport) => self.routes(&transport).routed(wanted).await,
-            None => HashSet::new(),
+            None => HashMap::new(),
         }
     }
 
@@ -3776,7 +3776,7 @@ impl MeshRuntime {
         else {
             return false;
         };
-        self.routed(&[hash]).await.contains(&hash)
+        self.routed(&[hash]).await.contains_key(&hash)
     }
 
     /// Whether a path to `destination_hex` was heard after `since`, from one
@@ -3831,7 +3831,7 @@ mod left_mesh_hint_tests {
             display_name: None,
             protocol_version: 1,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: now - ago,
             last_seen: now - ago,
             left_at: None,
@@ -7569,7 +7569,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -8132,7 +8131,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Bob".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             now,
         );
@@ -12192,7 +12190,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );

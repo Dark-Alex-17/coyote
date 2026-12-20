@@ -6305,7 +6305,7 @@ fn both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns() {
 /// `label: ...` unless `text` quotes the destination completion row and then every
 /// `TRUST_LABELS` word after it, in the code's order.
 fn tab_note_label_hits(label: &str, text: &str) -> Vec<String> {
-    let row = "`<user> / <session> . <dest8> . <trust> . <hops> hops . heard <age>`";
+    let row = "`<user> / <session> . <dest8> . <trust> . heard <age>`";
     let Some(mut at) = text.find(row) else {
         return vec![format!("{label}: does not quote the row {row}")];
     };
@@ -6326,7 +6326,7 @@ fn tab_note_label_hits(label: &str, text: &str) -> Vec<String> {
 /// order `TRUST_LABELS` holds them.
 #[test]
 fn the_tab_note_lists_the_trust_labels_in_the_codes_order() {
-    let row = "`<user> / <session> . <dest8> . <trust> . <hops> hops . heard <age>`";
+    let row = "`<user> / <session> . <dest8> . <trust> . heard <age>`";
     let listed = TRUST_LABELS.map(|trust| format!("`{trust}`"));
     let fixture = format!("{row}, {}", listed.join(", "));
     assert_eq!(
@@ -12417,7 +12417,7 @@ mod mesh_docs {
     fn the_commands_page_quotes_the_destination_completion_row_as_the_completer_renders_it() {
         let literals =
             string_literals(&fn_body("src/config/request_context.rs", "destination_row"));
-        for needle in [" . ", " hops . heard ", "heard never"] {
+        for needle in [" . ", "heard {age}", "heard never"] {
             assert!(
                 literals.iter().any(|literal| literal.contains(needle)),
                 "destination_row's literals no longer carry {needle:?}: {literals:?}"
@@ -12472,7 +12472,7 @@ mod mesh_docs {
         let label = "Mesh-Commands.md";
         let page = read(wiki.join(label));
         let commands = flat(&page);
-        let row = "`<user> / <session> . <dest8> . <trust> . <hops> hops . heard <age>`";
+        let row = "`<user> / <session> . <dest8> . <trust> . heard <age>`";
         let row_at = commands
             .find(row)
             .unwrap_or_else(|| panic!("{label}'s TAB note does not quote the row {row}"));

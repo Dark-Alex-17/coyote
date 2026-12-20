@@ -375,27 +375,32 @@ impl Routes<'_> {
         }
     }
 
-    /// Which of `wanted` rnsd holds a live path to, from one read of its path table;
-    /// `None` when rnsd is unknown or could not be read. Unlike `facts()`, a row over an
-    /// interface rnsd reads offline or that changed since is not held suspect: a listing
-    /// reports a known route, and the link path recovers a suspect one.
-    pub(crate) async fn rnsd_holds(&self, wanted: &[AddressHash]) -> Option<HashSet<AddressHash>> {
+    /// Which of `wanted` rnsd holds a live path to, each with its hop count, from one read
+    /// of its path table; `None` when rnsd is unknown or could not be read. Unlike
+    /// `facts()`, a row over an interface rnsd reads offline or that changed since is not
+    /// held suspect: a listing reports a known route, and the link path recovers a
+    /// suspect one.
+    pub(crate) async fn rnsd_holds(
+        &self,
+        wanted: &[AddressHash],
+    ) -> Option<HashMap<AddressHash, u8>> {
         let rows = self.rnsd_rows().await?;
         let wanted: HashSet<&AddressHash> = wanted.iter().collect();
         // A row whose timestamp is zero was dropped and not culled yet.
         Some(
             rows.into_iter()
                 .filter(|row| row.timestamp > 0.0 && wanted.contains(&row.hash))
-                .map(|row| row.hash)
+                .map(|row| (row.hash, row.hops))
                 .collect(),
         )
     }
 
-    /// Which of `wanted` hold a path: rnsd's answer from one read of its path table, or
-    /// this node's own paths when rnsd is unknown or could not be read.
-    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
+    /// Which of `wanted` hold a path, each with its hop count: rnsd's answer from one
+    /// read of its path table, or this node's own paths when rnsd is unknown or could not
+    /// be read.
+    pub(crate) async fn routed(&self, wanted: &[AddressHash]) -> HashMap<AddressHash, u8> {
         if wanted.is_empty() {
-            return HashSet::new();
+            return HashMap::new();
         }
         match self.rnsd_holds(wanted).await {
             Some(held) => held,
@@ -410,17 +415,18 @@ impl Routes<'_> {
         wanted: &[AddressHash],
         deadline: tokio::time::Instant,
     ) -> HashSet<AddressHash> {
-        match tokio::time::timeout_at(deadline, self.rnsd_holds(wanted)).await {
+        let held = match tokio::time::timeout_at(deadline, self.rnsd_holds(wanted)).await {
             Ok(Some(held)) => held,
             Ok(None) | Err(_) => self.own_paths(wanted).await,
-        }
+        };
+        held.into_keys().collect()
     }
 
-    async fn own_paths(&self, wanted: &[AddressHash]) -> HashSet<AddressHash> {
-        let mut own = HashSet::new();
+    async fn own_paths(&self, wanted: &[AddressHash]) -> HashMap<AddressHash, u8> {
+        let mut own = HashMap::new();
         for hash in wanted {
-            if self.transport.has_path(hash).await {
-                own.insert(*hash);
+            if let Some(path) = self.transport.path_interface(hash).await {
+                own.insert(*hash, path.hops);
             }
         }
         own
@@ -905,8 +911,8 @@ mod rnsd_tests {
     }
 
     /// One path table read answers which of the wanted destinations rnsd holds a live row
-    /// for: an unwanted row and a dropped one (timestamp zero) are left out, and a table
-    /// that cannot be read, or no rnsd at all, answers nothing.
+    /// for, with the row's hop count: an unwanted row and a dropped one (timestamp zero)
+    /// are left out, and a table that cannot be read, or no rnsd at all, answers nothing.
     #[tokio::test]
     async fn rnsd_holds_answers_the_wanted_live_rows_from_one_read() {
         let tmp = TempDir::new("routes-rnsd-holds");
@@ -916,17 +922,21 @@ mod rnsd_tests {
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs_f64();
-        let row = |destination: AddressHash, timestamp: f64| {
+        let row = |destination: AddressHash, timestamp: f64, hops: u8| {
             map(vec![
                 ("hash", Value::Binary(destination.as_slice().to_vec())),
                 ("timestamp", Value::F64(timestamp)),
                 ("via", Value::Binary(vec![0x11; 16])),
-                ("hops", Value::from(1)),
+                ("hops", Value::from(hops)),
                 ("expires", Value::F64(now + 604_800.0)),
                 ("interface", Value::from(TEAM_RELAY)),
             ])
         };
-        let table = Value::Array(vec![row(live, now), row(dropped, 0.0), row(unwanted, now)]);
+        let table = Value::Array(vec![
+            row(live, now, 3),
+            row(dropped, 0.0, 1),
+            row(unwanted, now, 1),
+        ]);
         let rnsd = FakeRnsd::start(move |(verb, what)| match (verb.as_str(), what.as_str()) {
             ("get", "path_table") => table.clone(),
             other => panic!("unexpected request {other:?}"),
@@ -945,7 +955,7 @@ mod rnsd_tests {
 
         assert_eq!(
             routes.rnsd_holds(&[live, dropped, absent]).await,
-            Some(HashSet::from([live]))
+            Some(HashMap::from([(live, 3)]))
         );
         assert_eq!(
             rnsd.asked(),
@@ -962,8 +972,9 @@ mod rnsd_tests {
         assert_eq!(routes.rnsd_holds(&[live]).await, None);
     }
 
-    /// `routed` answers from this node's own paths only when rnsd is unknown or cannot be
-    /// read; rnsd's answer, once read, wins both ways. Nothing wanted reads nothing.
+    /// `routed` answers from this node's own paths, with their hop counts, only when rnsd
+    /// is unknown or cannot be read; rnsd's answer, once read, wins both ways, hop counts
+    /// included. Nothing wanted reads nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn routed_takes_rnsds_answer_when_read_and_this_nodes_own_paths_otherwise() {
         use crate::mesh::test_support::{Connector, FakeNode};
@@ -976,6 +987,7 @@ mod rnsd_tests {
         shared.announce().await;
         connector.learn(&own).await;
         assert!(connector.transport.has_path(&own).await);
+        let own_hops = connector.transport.path_interface(&own).await.unwrap().hops;
         let rnsd_only = AddressHash::new_from_hex_string(&"b1".repeat(16)).unwrap();
 
         let transitions = InterfaceTransitions::default();
@@ -986,13 +998,19 @@ mod rnsd_tests {
             transitions: &transitions,
             book: &book,
         };
-        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+        assert_eq!(
+            routes.routed(&[own, rnsd_only]).await,
+            HashMap::from([(own, own_hops)])
+        );
 
         let garbled_tmp = TempDir::new("routes-routed-garbled");
         let garbled = FakeRnsd::start(|_| Value::from("not a table")).await;
         let garbled_reader = garbled.reader(&garbled_tmp);
         routes.rnsd = Some(&garbled_reader);
-        assert_eq!(routes.routed(&[own, rnsd_only]).await, HashSet::from([own]));
+        assert_eq!(
+            routes.routed(&[own, rnsd_only]).await,
+            HashMap::from([(own, own_hops)])
+        );
 
         let tmp = TempDir::new("routes-routed-held");
         let rnsd = FakeRnsd::holding(vec![rnsd_only]).await;
@@ -1000,7 +1018,7 @@ mod rnsd_tests {
         routes.rnsd = Some(&reader);
         assert_eq!(
             routes.routed(&[own, rnsd_only]).await,
-            HashSet::from([rnsd_only])
+            HashMap::from([(rnsd_only, 1)])
         );
 
         let reads = rnsd.path_table_reads();

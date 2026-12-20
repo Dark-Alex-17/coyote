@@ -1861,7 +1861,6 @@ fn judge_presence_origin(
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         },
         heard,
     );

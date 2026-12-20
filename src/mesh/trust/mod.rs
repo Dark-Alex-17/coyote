@@ -2690,7 +2690,6 @@ mod tests {
             public_key: None,
             display_name: Some("Bob".to_string()),
             protocol_version: 1,
-            hops: 1,
         }
     }
 
@@ -6326,7 +6325,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Mallory".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             t_epoch(4_000),
         );

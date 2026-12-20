@@ -5,7 +5,7 @@ use crate::mesh::peers::PeerRecord;
 use crate::mesh::trust::{TrustStore, Verdict, row_derives, same_hash, trust_label};
 
 use rns_transport::hash::AddressHash;
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 /// What both peer listings read about a heard row; reachability is derived here only.
 pub(crate) struct PeerFacts {
@@ -14,7 +14,9 @@ pub(crate) struct PeerFacts {
     pub(crate) claimed_only: bool,
     pub(crate) trust_label: &'static str,
     pub(crate) reachable: bool,
-    path_known: bool,
+    /// The hop count of the path held to the row, from the listing's one read; `None`
+    /// when no path is held.
+    pub(crate) hops: Option<u8>,
     grant: Verdict,
 }
 
@@ -31,7 +33,7 @@ impl PeerFacts {
         peer: &PeerRecord,
         sessions: &Sessions,
         trust: &TrustStore,
-        routed: &HashSet<AddressHash>,
+        routed: &HashMap<AddressHash, u8>,
     ) -> Self {
         let destination = &peer.destination_hash;
         let grant = trust.authorize(&peer.identity_hash, destination);
@@ -40,20 +42,20 @@ impl PeerFacts {
             && !sessions.running.contains_key(destination)
             && sessions.gone.contains_key(destination);
         let left = peer.left_at.is_some();
-        let path_known = listed_destination(peer).is_some_and(|hash| routed.contains(&hash));
+        let hops = listed_destination(peer).and_then(|hash| routed.get(&hash).copied());
         Self {
             left,
             own_gone,
             claimed_only: !row_derives(peer),
             trust_label: trust_label(grant, standing),
-            reachable: path_known && !own_gone && !left,
-            path_known,
+            reachable: hops.is_some() && !own_gone && !left,
+            hops,
             grant,
         }
     }
 
     pub(crate) fn path_known(&self) -> bool {
-        self.path_known
+        self.hops.is_some()
     }
 
     pub(crate) fn grant(&self) -> Verdict {
