@@ -756,7 +756,7 @@ async fn run_verb(
         bail!("{}", unknown_command_error(group, verb));
     };
     if rest == Some("--help") {
-        out_text(&render_verb_help(group, verb));
+        MeshOutput.usage(group, verb);
         return Ok(());
     }
     match spec.id {
@@ -765,7 +765,7 @@ async fn run_verb(
         Verb::Status => status(ctx, rest).await,
         Verb::Session => match split_verb(rest) {
             None | Some(("name", Some("--help"))) => {
-                out_text(&render_verb_help("", "session"));
+                MeshOutput.usage("", "session");
                 Ok(())
             }
             Some(("name", rest)) => session_name(ctx, rest),
@@ -1196,7 +1196,7 @@ fn knocks(ctx: &RequestContext) -> Result<()> {
     let now = SystemTime::now();
     let records = runtime.pending_knocks(now)?;
     let dropped = runtime.dropped_knocks(Instant::now());
-    out_path_text(&render_knocks(&runtime.namer(), &records, now, &dropped).render(live_prefix()));
+    MeshOutput.say(render_knocks(&runtime.namer(), &records, now, &dropped));
     Ok(())
 }
 
@@ -1219,14 +1219,14 @@ fn show_config(ctx: &RequestContext) {
             ));
         }
         None => {
-            out_path_text(&NoticeText::from(NODE_OFF_LINE).render(live_prefix()));
+            MeshOutput.say(NODE_OFF_LINE);
             rows.push((
                 "reach".to_string(),
                 reach_line(&reach_facts_of_config(&ctx.app.config.mesh)),
             ));
         }
     }
-    out_path_text(&NoticeText::from(render_info_table(rows)).render(live_prefix()));
+    MeshOutput.say(render_info_table(rows));
 }
 
 /// What `.mesh people name` and `.mesh people info` act on: a user, or one session of
@@ -1432,7 +1432,7 @@ fn write_name(
             .peer(now)
             .frame("."),
     };
-    out_path_text(&text.render(live_prefix()));
+    MeshOutput.say(text);
     Ok(())
 }
 
@@ -1493,7 +1493,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
 
 async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_path_text(&NoticeText::from(render_verb_help("people", "info")).render(live_prefix()));
+        MeshOutput.usage("people", "info");
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -1501,9 +1501,7 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     if !token.contains('/')
         && let Ok(PeopleSubject::User(identity)) = people_subject(ctx, &runtime, token)
     {
-        out_path_text(
-            &render_user_detail(&runtime, &identity, SystemTime::now()).render(live_prefix()),
-        );
+        MeshOutput.say(render_user_detail(&runtime, &identity, SystemTime::now()));
         return Ok(());
     }
     let destination = destination_hash(ctx, token)?;
@@ -1554,8 +1552,8 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
         store.authorize(&identity, &destination),
         store.identity_standing(&identity),
     );
-    out_path_text(
-        &NoticeText::from("who: ")
+    MeshOutput.say(
+        NoticeText::from("who: ")
             .peer(
                 // Named by the identity the row proves, never the one it only claims.
                 runtime.who_at(&destination).to_string(),
@@ -1569,15 +1567,11 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
                 &knock,
                 trust,
                 now,
-            ))
-            .render(live_prefix()),
+            )),
     );
     if matches!(knock, KnockLookup::Unreadable) {
-        err_path_text(
-            &NoticeText::from(
-                "The list of requests to be trusted could not be read, so whether this session asked is unknown; `.mesh access requests` reports the error.",
-            )
-            .render(live_prefix()),
+        MeshOutput.warn(
+            "The list of requests to be trusted could not be read, so whether this session asked is unknown; `.mesh access requests` reports the error.",
         );
     }
     Ok(())
@@ -1611,7 +1605,7 @@ async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             ctx.app.mesh.set_objective_override(None);
             out_text("Objective override cleared; the card shows the session's own objective.");
         }
-        StatusArg::Fetch(_) | StatusArg::Help => out_text(&render_verb_help("", "status")),
+        StatusArg::Fetch(_) | StatusArg::Help => MeshOutput.usage("", "status"),
     }
     Ok(())
 }
@@ -1627,7 +1621,7 @@ async fn peer_status(
     rest: Option<&str>,
 ) -> Result<()> {
     let StatusArg::Fetch(token) = classify_status(rest) else {
-        out_text(&render_verb_help("people", "status"));
+        MeshOutput.usage("people", "status");
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -1744,7 +1738,7 @@ fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
                 ".mesh envoy brief has no '{word}' argument. Set the note with `.mesh envoy brief note \"text\"` and remove it with `.mesh envoy brief note clear`."
             ))
         ),
-        BriefArg::Help => out_text(&render_verb_help("envoy", "brief")),
+        BriefArg::Help => MeshOutput.usage("envoy", "brief"),
     }
     Ok(())
 }
@@ -2178,18 +2172,15 @@ fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
             InboundKind::Question => escalated.push(QuestionRow::inbound(record, name, now)),
         }
     }
-    out_path_text(
-        &render_pending(
-            list,
-            &asked,
-            &escalated,
-            &access,
-            now,
-            terminal_width(),
-            !*NO_COLOR,
-        )
-        .render(live_prefix()),
-    );
+    MeshOutput.say(render_pending(
+        list,
+        &asked,
+        &escalated,
+        &access,
+        now,
+        terminal_width(),
+        !*NO_COLOR,
+    ));
     Ok(())
 }
 
@@ -2212,7 +2203,7 @@ enum Answering {
 async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -> Result<()> {
     let (group, verb) = wanted.command();
     let Some(rest) = rest.map(str::trim).filter(|rest| !rest.is_empty()) else {
-        out_text(&render_verb_help(group, verb));
+        MeshOutput.usage(group, verb);
         return Ok(());
     };
     let (id, rest) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -2282,16 +2273,19 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
     };
     let attachment = prepared_attachment(ctx, attach, &runtime)?;
     if let Some(row) = &row {
-        out_path_text(
-            &render_question_block(row, now, terminal_width(), !*NO_COLOR).render(live_prefix()),
-        );
+        MeshOutput.say(render_question_block(
+            row,
+            now,
+            terminal_width(),
+            !*NO_COLOR,
+        ));
     }
     let text = match given {
         Some(text) => text.to_string(),
         None => match prompt_answer_text(wanted, id)? {
             Some(text) => text,
             None => {
-                out_path_text(&nothing_sent(wanted, id).render(live_prefix()));
+                MeshOutput.say(nothing_sent(wanted, id));
                 return Ok(());
             }
         },
@@ -2301,7 +2295,7 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
     let first_contact = false;
     match answering {
         Answering::Peer(destination) => {
-            out_path_text(&sending_notice(&who, &destination).render(live_prefix()));
+            MeshOutput.say(sending_notice(&who, &destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, &destination));
             }
@@ -2315,11 +2309,11 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 }
                 None => ctx.app.mesh.answer_inbound(id, &text).await?,
             }
-            out_path_text(&answered_line(id).render(live_prefix()));
+            MeshOutput.say(answered_line(id));
         }
         Answering::OwnQuestion(correlation) => {
             let destination = &correlation.record.peer_destination;
-            out_path_text(&follow_up_notice(&who, destination).render(live_prefix()));
+            MeshOutput.say(follow_up_notice(&who, destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, destination));
             }
@@ -2334,14 +2328,17 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 .send_peer_lending_reference(destination, &out, first_contact)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
-            out_path_text(
-                &own_reply_sent_line(&outcome, destination, &who, id, SystemTime::now())
-                    .render(live_prefix()),
-            );
+            MeshOutput.say(own_reply_sent_line(
+                &outcome,
+                destination,
+                &who,
+                id,
+                SystemTime::now(),
+            ));
         }
         Answering::ClosedThread(sent) => {
             let destination = &sent.destination;
-            out_path_text(&follow_up_notice(&who, destination).render(live_prefix()));
+            MeshOutput.say(follow_up_notice(&who, destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, destination));
             }
@@ -2385,16 +2382,13 @@ async fn answer(ctx: &RequestContext, wanted: AnswerRoute, rest: Option<&str>) -
                 Ok(outcome) => outcome,
                 Err(err) => return Err(quoted_send_failure(err, &who)),
             };
-            out_path_text(
-                &thread_follow_up_line(
-                    &outcome,
-                    destination,
-                    &who,
-                    &sent.thread,
-                    SystemTime::now(),
-                )
-                .render(live_prefix()),
-            );
+            MeshOutput.say(thread_follow_up_line(
+                &outcome,
+                destination,
+                &who,
+                &sent.thread,
+                SystemTime::now(),
+            ));
         }
     }
     Ok(())
@@ -2601,7 +2595,7 @@ fn outbound_answer(
 /// closes every open question at once and leaves access requests to `files grant`/`files refuse`.
 async fn dismiss(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest.map(str::trim).filter(|rest| !rest.is_empty()) else {
-        out_text(&render_verb_help("envoy", "dismiss"));
+        MeshOutput.usage("envoy", "dismiss");
         return Ok(());
     };
     let args = parse_mutation_args(rest, "envoy", "dismiss")?;
@@ -2644,23 +2638,18 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
         .app
         .mesh
         .who(&record.peer_identity, &record.peer_destination);
-    out_path_text(
-        &render_question_block(
-            &QuestionRow::inbound(&record, name.clone(), now),
-            now,
-            terminal_width(),
-            !*NO_COLOR,
-        )
-        .render(live_prefix()),
-    );
+    MeshOutput.say(render_question_block(
+        &QuestionRow::inbound(&record, name.clone(), now),
+        now,
+        terminal_width(),
+        !*NO_COLOR,
+    ));
     if silent {
         ctx.app.mesh.dismiss_inbound(id, true).await?;
         out_path_text(&dismissed_line(id, &name, silent).render(live_prefix()));
         return Ok(());
     }
-    out_path_text(
-        &NoticeText::from(declining_notice(&record.peer_destination)).render(live_prefix()),
-    );
+    MeshOutput.say(declining_notice(&record.peer_destination));
     result_follows();
     ctx.app.mesh.dismiss_inbound(id, false).await?;
     out_path_text(&dismissed_line(id, &name, silent).render(live_prefix()));
@@ -2707,11 +2696,8 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     .filter(|record| record.kind == InboundKind::Question)
     .collect();
     if questions.is_empty() {
-        out_path_text(
-            &NoticeText::from(
-                "No open questions to dismiss; `.mesh envoy questions` lists what you know about.",
-            )
-            .render(live_prefix()),
+        MeshOutput.say(
+            "No open questions to dismiss; `.mesh envoy questions` lists what you know about.",
         );
         return Ok(());
     }
@@ -2734,7 +2720,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         .collect();
     if dry_run {
         lines.push(NoticeText::from(DRY_RUN_NOTHING_CHANGED));
-        out_path_text(&joined_text(lines, "\n").render(live_prefix()));
+        MeshOutput.say(joined_text(lines, "\n"));
         return Ok(());
     }
     let rows = joined_text(lines, "\n").render(live_prefix());
@@ -2747,17 +2733,14 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         format!("{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.")
     };
     if !confirm_preview_or_flag(ctx.prompter.as_ref(), &rows, &question, "--yes", yes)? {
-        out_path_text(&NoticeText::from(NOTHING_CHANGED).render(live_prefix()));
+        MeshOutput.say(NOTHING_CHANGED);
         return Ok(());
     }
     if !silent {
-        out_path_text(
-            &NoticeText::from(format!(
-                "{DECLINING_LEAD}{}{DECLINING_TAIL}",
-                plural(count, "asker", "askers")
-            ))
-            .render(live_prefix()),
-        );
+        MeshOutput.say(format!(
+            "{DECLINING_LEAD}{}{DECLINING_TAIL}",
+            plural(count, "asker", "askers")
+        ));
         result_follows();
     }
     let mut dismissed = 0;
@@ -2779,7 +2762,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
             }
         }
     }
-    out_path_text(&dismiss_all_summary(dismissed, &held, &stayed, silent).render(live_prefix()));
+    MeshOutput.say(dismiss_all_summary(dismissed, &held, &stayed, silent));
     Ok(())
 }
 
@@ -3008,24 +2991,18 @@ async fn message(
     rest: Option<&str>,
 ) -> Result<()> {
     let Some(rest) = rest else {
-        out_path_text(
-            &NoticeText::from(render_verb_help("messaging", "send")).render(live_prefix()),
-        );
+        MeshOutput.usage("messaging", "send");
         return Ok(());
     };
     let (yes_first, rest) = take_flag(rest, "--yes");
     let Some((target, rest)) = rest.split_once(char::is_whitespace) else {
-        out_path_text(
-            &NoticeText::from(render_verb_help("messaging", "send")).render(live_prefix()),
-        );
+        MeshOutput.usage("messaging", "send");
         return Ok(());
     };
     let destination = destination_hash(ctx, target)?;
     let (attach, rest) = take_attach(rest, "messaging", "send")?;
     let Some(outgoing) = parse_outgoing(&rest) else {
-        out_path_text(
-            &NoticeText::from(render_verb_help("messaging", "send")).render(live_prefix()),
-        );
+        MeshOutput.usage("messaging", "send");
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -3060,7 +3037,7 @@ async fn message(
         "--yes",
         yes_first || outgoing.yes,
     )? {
-        out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
+        MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
     let out = OutboundPeer::with_parts(
@@ -3103,10 +3080,13 @@ async fn message(
         Ok(outcome) => outcome,
         Err(err) => return Err(message_send_failure(err, &name, &destination, target)),
     };
-    out_path_text(
-        &sent_line(&outcome, &destination, &name, &who.user, SystemTime::now())
-            .render(live_prefix()),
-    );
+    MeshOutput.say(sent_line(
+        &outcome,
+        &destination,
+        &name,
+        &who.user,
+        SystemTime::now(),
+    ));
     Ok(())
 }
 
@@ -4420,7 +4400,7 @@ fn refuse_own_session(runtime: &MeshRuntime, destination: &str) -> Result<()> {
 
 async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(outgoing) = rest.and_then(parse_outgoing) else {
-        out_text(&render_verb_help("messaging", "broadcast"));
+        MeshOutput.usage("messaging", "broadcast");
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -4443,7 +4423,7 @@ async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             .who(runtime.identity_at(destination).as_deref(), destination)
             .to_string()
     };
-    out_path_text(&render_broadcast(&outcome, who).render(live_prefix()));
+    MeshOutput.say(render_broadcast(&outcome, who));
     Ok(())
 }
 
@@ -4529,12 +4509,12 @@ fn sync_outcome_text(outcome: Result<FetchReport, SyncError>) -> Result<String> 
 /// refused for a session you blocked or a user you blocked.
 async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_path_text(&NoticeText::from(render_verb_help("access", "ask")).render(live_prefix()));
+        MeshOutput.usage("access", "ask");
         return Ok(());
     };
     let args = parse_mutation_args(rest, "access", "ask")?;
     let Some(target) = args.positional.first() else {
-        out_path_text(&NoticeText::from(render_verb_help("access", "ask")).render(live_prefix()));
+        MeshOutput.usage("access", "ask");
         return Ok(());
     };
     let destination = destination_hash(ctx, target)?;
@@ -4576,7 +4556,7 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
         "--yes",
         args.yes,
     )? {
-        out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
+        MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
     let route = match route_to(&runtime, &destination, asked, abort_signal).await {
@@ -4590,27 +4570,26 @@ async fn knock(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
             return Err(session_led_or_plain(text, &name, &destination));
         }
         Err(Unrouted::Interrupted) => {
-            out_path_text(&NoticeText::from("Request interrupted.").render(live_prefix()));
+            MeshOutput.say("Request interrupted.");
             return Ok(());
         }
     };
-    out_path_text(
-        &NoticeText::default()
+    MeshOutput.say(
+        NoticeText::default()
             .frame(ASKING_LEAD)
             .peer(name.as_str())
-            .frame(KNOCK_PROGRESS_TAIL)
-            .render(live_prefix()),
+            .frame(KNOCK_PROGRESS_TAIL),
     );
     result_follows();
     let outcome = tokio::select! {
         outcome = runtime.knock(route, &intro) => outcome,
         _ = wait_user_interrupt(Some(abort_signal)) => {
-            out_path_text(&NoticeText::from("Request interrupted.").render(live_prefix()));
+            MeshOutput.say("Request interrupted.");
             return Ok(());
         }
     };
     match outcome {
-        Ok(outcome) => out_path_text(&knock_report(&name, &outcome).render(live_prefix())),
+        Ok(outcome) => MeshOutput.say(knock_report(&name, &outcome)),
         Err(err) => return Err(QuotingError::wrap(err.notice())),
     }
     Ok(())
@@ -4698,15 +4677,11 @@ async fn request(
     rest: Option<&str>,
 ) -> Result<()> {
     let Some(rest) = rest else {
-        out_path_text(
-            &NoticeText::from(render_verb_help("files", "request")).render(live_prefix()),
-        );
+        MeshOutput.usage("files", "request");
         return Ok(());
     };
     let Some(args) = parse_request_args(rest)? else {
-        out_path_text(
-            &NoticeText::from(render_verb_help("files", "request")).render(live_prefix()),
-        );
+        MeshOutput.usage("files", "request");
         return Ok(());
     };
     let destination = destination_hash(ctx, &args.destination)?;
@@ -4745,7 +4720,7 @@ async fn request(
         valid.paths.join(", ")
     );
     if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", args.yes)? {
-        out_path_text(&NoticeText::from("Nothing was sent.").render(live_prefix()));
+        MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
     send_request(
@@ -4791,21 +4766,16 @@ async fn send_request(
             return Err(session_led_or_plain(text, &who, destination));
         }
         Err(Unrouted::Interrupted) => {
-            out_path_text(
-                &NoticeText::from("Request interrupted; nothing was sent.").render(live_prefix()),
-            );
+            MeshOutput.say("Request interrupted; nothing was sent.");
             return Ok(());
         }
     };
     let d8 = short(destination);
-    out_path_text(
-        &NoticeText::from(format!(
-            "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
-            short(destination),
-            valid.paths.len()
-        ))
-        .render(live_prefix()),
-    );
+    MeshOutput.say(format!(
+        "{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}",
+        short(destination),
+        valid.paths.len()
+    ));
     result_follows();
     // The send runs as its own task so a late interrupt ends only the wait: the request
     // may already be with the peer, and the task still settles an inline answer (a grant
@@ -4830,10 +4800,9 @@ async fn send_request(
     let joined = tokio::select! {
         joined = &mut handle => joined,
         _ = wait_user_interrupt(Some(abort_signal)) => {
-            out_path_text(&NoticeText::from(format!(
+            MeshOutput.say(format!(
                 "Request interrupted; it may still reach {d8}. If it does, the decision arrives as an idle line; .mesh messaging inbox lists it."
-            ))
-            .render(live_prefix()));
+            ));
             return Ok(());
         }
     };
@@ -4970,11 +4939,11 @@ fn parse_request_args(rest: &str) -> Result<Option<RequestArgs>> {
 /// shares into the staging inbox and says where it landed. The bytes are never printed.
 async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_path_text(&NoticeText::from(render_verb_help("files", "fetch")).render(live_prefix()));
+        MeshOutput.usage("files", "fetch");
         return Ok(());
     };
     let Some(args) = parse_fetch_args(rest)? else {
-        out_path_text(&NoticeText::from(render_verb_help("files", "fetch")).render(live_prefix()));
+        MeshOutput.usage("files", "fetch");
         return Ok(());
     };
     let destination = destination_hash(ctx, &args.destination)?;
@@ -5045,11 +5014,8 @@ async fn fetch(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&s
                 hex_lower(&sha256),
                 path.display()
             ));
-            out_path_text(
-                &NoticeText::from(
-                    "The file is that session's; move it into the tree yourself if you want it there.",
-                )
-                .render(live_prefix()),
+            MeshOutput.say(
+                "The file is that session's; move it into the tree yourself if you want it there.",
             );
         }
         Ok(Fetched::NotModified { .. }) => out_path_text(&format!(
@@ -5327,7 +5293,7 @@ fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
 /// `mesh.envoy_memory.enabled` false, since the records may be on disk from when it was on.
 fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some((sub_verb, rest)) = split_verb(rest) else {
-        out_text(&render_verb_help("envoy", "memory"));
+        MeshOutput.usage("envoy", "memory");
         return Ok(());
     };
     if sub_verb != "forget" {
@@ -5351,7 +5317,7 @@ fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             .unwrap_or_default()
     };
     let Some(args) = parse_memory_forget_args(ctx, rest, &remembered_identities)? else {
-        out_text(&render_verb_help("envoy", "memory"));
+        MeshOutput.usage("envoy", "memory");
         return Ok(());
     };
     let remembered = EnvoySessions::remembered_everywhere(&cache_dir, config)?;
@@ -5869,13 +5835,13 @@ mod sync_ask_line_tests {
 
 async fn trust(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("access", "trust"));
+        MeshOutput.usage("access", "trust");
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
     let args = parse_mutation_args(rest, "access", "trust")?;
     let Some(arg) = classify_trust(reach, args)? else {
-        out_text(&render_verb_help("access", "trust"));
+        MeshOutput.usage("access", "trust");
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -6105,13 +6071,13 @@ fn prune(
 /// final line.
 fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("access", "revoke"));
+        MeshOutput.usage("access", "revoke");
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
     let args = parse_mutation_args(rest, "access", "revoke")?;
     let Some(arg) = classify_untrust(reach, args)? else {
-        out_text(&render_verb_help("access", "revoke"));
+        MeshOutput.usage("access", "revoke");
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -6394,13 +6360,13 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
 /// user's name is read before the sweep, since the sweep erases it.
 fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("access", "forget"));
+        MeshOutput.usage("access", "forget");
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
     let args = parse_mutation_args(rest, "access", "forget")?;
     let Some(ForgetArg { target, confirm }) = classify_forget(reach, args)? else {
-        out_text(&render_verb_help("access", "forget"));
+        MeshOutput.usage("access", "forget");
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -6556,13 +6522,13 @@ pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, n
 
 fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("access", "block"));
+        MeshOutput.usage("access", "block");
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
     let args = parse_mutation_args(rest, "access", "block")?;
     let Some(arg) = classify_block(reach, args, "block")? else {
-        out_text(&render_verb_help("access", "block"));
+        MeshOutput.usage("access", "block");
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -6720,13 +6686,13 @@ fn block_identity(
 
 fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("access", "unblock"));
+        MeshOutput.usage("access", "unblock");
         return Ok(());
     };
     let (reach, rest) = split_reach(rest);
     let args = parse_mutation_args(rest, "access", "unblock")?;
     let Some(arg) = classify_block(reach, args, "unblock")? else {
-        out_text(&render_verb_help("access", "unblock"));
+        MeshOutput.usage("access", "unblock");
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -6860,7 +6826,7 @@ fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 .frame(format!(
                     "\n{DRY_RUN_NOTHING_CHANGED} To rotate, run: .mesh config rotate-identity --confirm {expected}"
                 ));
-            out_path_text(&text.render(live_prefix()));
+            MeshOutput.say(text);
         }
         Some(token) if token != expected => bail!(
             "'{token}' is not the token for key {}; run .mesh config rotate-identity --confirm {expected}",
@@ -7005,12 +6971,12 @@ fn rotated_self_trust_text(new: &str, own_trust: SelfTrustRotation) -> String {
 /// global file may carry.
 fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("files", "allow"));
+        MeshOutput.usage("files", "allow");
         return Ok(());
     };
     let args = parse_mutation_args(rest, "files", "allow")?;
     let Some(args) = classify_share(args, "allow")? else {
-        out_text(&render_verb_help("files", "allow"));
+        MeshOutput.usage("files", "allow");
         return Ok(());
     };
     let ShareArgs {
@@ -7200,12 +7166,12 @@ fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
 /// in the pattern's place is the withdrawn peer verb's spelling and is sent to `access revoke`.
 fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("files", "deny"));
+        MeshOutput.usage("files", "deny");
         return Ok(());
     };
     let args = parse_mutation_args(rest, "files", "deny")?;
     let Some(args) = classify_share(args, "deny")? else {
-        out_text(&render_verb_help("files", "deny"));
+        MeshOutput.usage("files", "deny");
         return Ok(());
     };
     let ShareArgs {
@@ -7300,12 +7266,12 @@ fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
 /// it, both are named and the removal confirmed before either is edited.
 fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("files", "unshare"));
+        MeshOutput.usage("files", "unshare");
         return Ok(());
     };
     let args = parse_mutation_args(rest, "files", "unshare")?;
     let Some(args) = classify_share(args, "unshare")? else {
-        out_text(&render_verb_help("files", "unshare"));
+        MeshOutput.usage("files", "unshare");
         return Ok(());
     };
     let ShareArgs {
@@ -7566,10 +7532,8 @@ async fn list_remote(
             return Ok(());
         }
     };
-    out_path_text(
-        &NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)])
-            .render(live_prefix()),
-    );
+    let progress = NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)]);
+    MeshOutput.say(progress);
     result_follows();
     let outcome = tokio::select! {
         outcome = runtime.list_shares(route, prefix, cursor) => outcome,
@@ -7619,7 +7583,7 @@ async fn list_remote(
         Err(err) => return Err(quoted_fetch_failure(err, &who)),
     };
     let spelled = typed_session(token, &destination);
-    out_path_text(&listed_page(&page, &named, &spelled, prefix).render(live_prefix()));
+    MeshOutput.say(listed_page(&page, &named, &spelled, prefix));
     Ok(())
 }
 
@@ -7751,7 +7715,7 @@ fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
 /// begin with `-`.
 async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("files", "grant"));
+        MeshOutput.usage("files", "grant");
         return Ok(());
     };
     let (id, flags) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -7805,15 +7769,12 @@ async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             GrantKind::OneOff { ttl: args.for_ }
         }
     };
-    out_path_text(
-        &sending_notice(
-            &ctx.app
-                .mesh
-                .who(&record.peer_identity, &record.peer_destination),
-            &record.peer_destination,
-        )
-        .render(live_prefix()),
-    );
+    MeshOutput.say(sending_notice(
+        &ctx.app
+            .mesh
+            .who(&record.peer_identity, &record.peer_destination),
+        &record.peer_destination,
+    ));
     result_follows();
     let report = ctx
         .app
@@ -7840,7 +7801,7 @@ async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
 /// `.mesh files refuse <id>`: tells the peer no; nothing is written.
 async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
-        out_text(&render_verb_help("files", "refuse"));
+        MeshOutput.usage("files", "refuse");
         return Ok(());
     };
     let (id, flags) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
@@ -7852,15 +7813,12 @@ async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     ctx.app.mesh.sweep_expired_pending(now);
     let record = open_access_request(ctx, id, now)?;
     let id = &record.id;
-    out_path_text(
-        &sending_notice(
-            &ctx.app
-                .mesh
-                .who(&record.peer_identity, &record.peer_destination),
-            &record.peer_destination,
-        )
-        .render(live_prefix()),
-    );
+    MeshOutput.say(sending_notice(
+        &ctx.app
+            .mesh
+            .who(&record.peer_identity, &record.peer_destination),
+        &record.peer_destination,
+    ));
     result_follows();
     let report = ctx.app.mesh.access().refuse(id).await?;
     out_text(&format!(
@@ -11578,7 +11536,7 @@ fn mesh_table(header: &[&str]) -> comfy_table::Table {
 
 /// Prints `text` with its command hints in the live prefix, as the human types them.
 pub(crate) fn out_text(text: &str) {
-    out_path_text(&live_prefix().render_hints(text));
+    MeshOutput.say(text);
 }
 
 /// `out_text` that returns the text as printed, for a dialog that repeats it.
@@ -11589,7 +11547,7 @@ fn out_text_shown(text: &str) -> String {
 }
 
 pub(crate) fn err_text(text: &str) {
-    err_path_text(&live_prefix().render_hints(text));
+    MeshOutput.warn(text);
 }
 
 /// Prints `text` byte for byte, for lines that carry a path or a share pattern: a hint
@@ -11615,6 +11573,25 @@ pub(crate) fn err_path_text(text: &str) {
         eprintln!("{}", nu_ansi_term::Color::Yellow.paint(text));
     } else {
         eprintln!("{text}");
+    }
+}
+
+/// Prints `.mesh` output with its frame runs spelled in the live prefix; peer runs stay as
+/// the peer wrote them.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshOutput;
+
+impl MeshOutput {
+    pub(crate) fn say(self, text: impl Into<NoticeText>) {
+        out_path_text(&text.into().render(live_prefix()));
+    }
+
+    pub(crate) fn warn(self, text: impl Into<NoticeText>) {
+        err_path_text(&text.into().render(live_prefix()));
+    }
+
+    pub(crate) fn usage(self, group: &str, verb: &str) {
+        self.say(render_verb_help(group, verb));
     }
 }
 
@@ -22317,6 +22294,104 @@ mod tests {
                 let shown = out_text_shown("`.mesh access unblock session 1a2b3c4d` lifts it.");
                 assert_eq!(shown, "`/mesh access unblock session 1a2b3c4d` lifts it.");
                 assert_eq!(stdout_of_capture(), [shown]);
+            }
+
+            #[test]
+            #[serial]
+            fn a_mixed_notice_spells_its_frame_in_the_prefix_and_keeps_its_peer_run() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    let _capture = capture::install();
+                    MeshOutput.say(
+                        NoticeText::default()
+                            .frame("Run `.mesh people list` for ")
+                            .peer(".vault"),
+                    );
+                    assert_eq!(
+                        capture::lines(),
+                        [(
+                            capture::Stream::Out,
+                            format!("Run `{mesh} people list` for .vault")
+                        )],
+                        "{prefix}"
+                    );
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn plain_text_prints_the_same_as_its_notice() {
+                for (prefix, _, _) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    for text in [MESH_OFF, "Staged `.vault/key`.", ""] {
+                        let printed = {
+                            let _capture = capture::install();
+                            MeshOutput.say(text);
+                            capture::lines()
+                        };
+                        let noticed = {
+                            let _capture = capture::install();
+                            out_path_text(&NoticeText::from(text).render(live_prefix()));
+                            capture::lines()
+                        };
+                        assert_eq!(printed.len(), 1, "{prefix} {text:?}");
+                        assert_eq!(printed, noticed, "{prefix} {text:?}");
+                    }
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn verb_usage_prints_the_same_as_its_notice() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    for (group, verb) in [("files", "fetch"), ("access", "trust")] {
+                        let printed = {
+                            let _capture = capture::install();
+                            MeshOutput.usage(group, verb);
+                            capture::lines()
+                        };
+                        let noticed = {
+                            let _capture = capture::install();
+                            out_path_text(
+                                &NoticeText::from(render_verb_help(group, verb))
+                                    .render(live_prefix()),
+                            );
+                            capture::lines()
+                        };
+                        assert_eq!(printed, noticed, "{prefix} {group} {verb}");
+                        let [(capture::Stream::Out, usage)] = printed.as_slice() else {
+                            panic!("{prefix} {group} {verb}: {printed:?}");
+                        };
+                        assert!(
+                            usage.contains(&format!("{mesh} {group} {verb}")),
+                            "{prefix}: {usage}"
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn a_warn_notice_lands_on_stderr_in_the_prefix() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    let _capture = capture::install();
+                    MeshOutput.warn(
+                        NoticeText::default()
+                            .frame("Could not reach ")
+                            .peer(".vault")
+                            .frame("; `.mesh access trust` lets it in."),
+                    );
+                    assert_eq!(
+                        capture::lines(),
+                        [(
+                            capture::Stream::Err,
+                            format!("Could not reach .vault; `{mesh} access trust` lets it in.")
+                        )],
+                        "{prefix}"
+                    );
+                }
             }
 
             fn stdout_of_capture() -> Vec<String> {

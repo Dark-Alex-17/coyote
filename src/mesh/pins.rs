@@ -1158,13 +1158,13 @@ mod tests {
         use std::collections::BTreeMap;
 
         /// The functions that put mesh text on the terminal or render it for one, by
-        /// module: the free sinks of the REPL's mesh module, the prompt printer, the stderr
-        /// notifier, the span renderer every line those two print goes through, and the
-        /// REPL's two error printers. Each must call a renderer unless it is an unrendered
-        /// sink.
+        /// module: `MeshOutput::say` and `MeshOutput::warn` and the two path sinks of the
+        /// REPL's mesh module, the prompt printer, the stderr notifier, the span renderer
+        /// every line those two print goes through, and the REPL's two error printers. Each
+        /// must call a renderer unless it is an unrendered sink.
         const SINKS: [(Module, &str); 9] = [
-            (Module::ReplMesh, "out_text"),
-            (Module::ReplMesh, "err_text"),
+            (Module::ReplMesh, "say"),
+            (Module::ReplMesh, "warn"),
             (Module::ReplMesh, "out_path_text"),
             (Module::ReplMesh, "err_path_text"),
             (Module::ReplPrinter, "notify"),
@@ -1193,10 +1193,11 @@ mod tests {
             ),
         ];
 
-        const RENDERERS: [&str; 3] = [
+        const RENDERERS: [&str; 4] = [
             "render_hints",
             "render_notification_lines",
             "command_error_text",
+            ".render(live_prefix())",
         ];
 
         const PRINT_MACROS: [&str; 5] = [
@@ -1375,27 +1376,27 @@ mod tests {
                 ),
                 (
                     REPL,
-                    "pub(crate) fn err_text(text: &str) {\n    eprintln!(\"{text}\");\n}\n",
+                    "impl MeshOutput {\n    pub(crate) fn warn(self, text: &str) {\n        eprintln!(\"{text}\");\n    }\n}\n",
                     1,
                 ),
                 (
                     REPL,
-                    "pub(super) fn out_text(text: &str) {\n    println!(\"{text}\");\n}\n",
+                    "impl MeshOutput {\n    pub(super) fn say(self, text: &str) {\n        println!(\"{text}\");\n    }\n}\n",
                     1,
                 ),
                 (
                     REPL,
-                    "fn out_text(text: &str) {\n    // render_hints is not called here\n    println!(\"{text}\");\n}\n",
+                    "impl MeshOutput {\n    fn say(self, text: &str) {\n        // .render(live_prefix()) is not called here\n        println!(\"{text}\");\n    }\n}\n",
                     1,
                 ),
                 (
                     REPL,
-                    "fn out_text(text: &str) {\n    println!(\"{text}\"); // render_hints\n}\n",
+                    "impl MeshOutput {\n    fn say(self, text: &str) {\n        println!(\"{text}\"); // .render(live_prefix())\n    }\n}\n",
                     1,
                 ),
                 (
                     REPL,
-                    "fn out_text(text: &str) {\n    println!(\"{text}\");\n}\nfn after() {\n    println!(\"y\");\n}\n",
+                    "impl MeshOutput {\n    fn say(self, text: &str) {\n        println!(\"{text}\");\n    }\n}\nfn after() {\n    println!(\"y\");\n}\n",
                     2,
                 ),
                 (
@@ -1405,7 +1406,7 @@ mod tests {
                 ),
                 (
                     None,
-                    "impl Node {\n    fn out_text(&self) {\n        println!(\"x\");\n    }\n}\n",
+                    "impl Node {\n    fn say(&self) {\n        println!(\"x\");\n    }\n}\n",
                     1,
                 ),
             ] {
@@ -1415,11 +1416,11 @@ mod tests {
             for (module, green) in [
                 (
                     REPL,
-                    "pub(crate) fn out_text(text: &str) {\n    println!(\"{}\", live_prefix().render_hints(text));\n}\n",
+                    "impl MeshOutput {\n    pub(crate) fn say(self, text: impl Into<NoticeText>) {\n        println!(\"{}\", text.into().render(live_prefix()));\n    }\n}\n",
                 ),
                 (
                     REPL,
-                    "pub(super) fn err_text(text: &str) {\n    eprintln!(\"{}\", live_prefix().render_hints(text));\n}\n",
+                    "impl MeshOutput {\n    pub(super) fn warn(self, text: impl Into<NoticeText>) {\n        eprintln!(\"{}\", text.into().render(live_prefix()));\n    }\n}\n",
                 ),
                 (
                     REPL,
@@ -1529,7 +1530,7 @@ mod tests {
             );
             assert!(
                 hits.is_empty(),
-                "print mesh text through out_text or err_text, or out_path_text/err_path_text for a path:\n{}",
+                "print mesh text through MeshOutput::say or MeshOutput::warn, or out_path_text/err_path_text for a path:\n{}",
                 hits.join("\n")
             );
         }
