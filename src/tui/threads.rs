@@ -7,7 +7,7 @@
 use super::DIM;
 use super::bottom_pane::step_highlight;
 use super::fold;
-use super::help::MARGIN;
+use super::help::{MARGIN, fitting_hint};
 use super::render;
 use super::theme::Theme;
 use super::thread_tree::{ThreadNode, ThreadTree, popup_area, window_start};
@@ -19,7 +19,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Threads";
 const HINT: &str = "j/k move  h/l fold  Enter/o open  q/Esc back";
@@ -204,11 +203,7 @@ impl Widget for ThreadsPopup<'_> {
         if popup.height < 3 || popup.width < 3 {
             return;
         }
-        let hint = if HINT.width() + 2 <= usize::from(popup.width) {
-            HINT
-        } else {
-            SHORT_HINT
-        };
+        let hint = fitting_hint(popup.width, &[HINT, SHORT_HINT]);
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
             .title_bottom(Line::styled(hint, DIM));
