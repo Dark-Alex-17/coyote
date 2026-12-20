@@ -19,13 +19,13 @@ struct Member {
 }
 
 /// Checks the kits composed into one sandbox against each other: the base
-/// kit, every discovered kit and, last, the generated `coyote-mcp` kit. Each
-/// kit already passed its own validation; this catches what only the full
-/// set reveals and returns the first failure. For a duplicated credential
-/// `(service, phase)` or lifecycle file path the earliest member owns it, so
-/// a collision caused by the generated kit is reported against the kit that
-/// declared the entry first, naming the vault secret behind the colliding
-/// service id (`generated_secret_names`).
+/// kit, every discovered kit and, last, the generated launch mixin (handle
+/// `coyote-mcp`). Each kit already passed its own validation; this catches
+/// what only the full set reveals and returns the first failure. For a
+/// duplicated credential `(service, phase)` or lifecycle file path the
+/// earliest member owns it, so a collision caused by the generated kit is
+/// reported against the kit that declared the entry first, naming the vault
+/// secret behind the colliding service id (`generated_secret_names`).
 ///
 /// Not checked, by design: Dockerfile `ENV` conflicts between kits (sbx
 /// refuses those itself when it merges the composition, and a mixin kit

@@ -822,7 +822,9 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let order = [
         "ensure_sbx_installed()",
         "resolve_kit_path()",
-        "plan_mcp_mixin()",
+        "mesh::plan(",
+        "plan_generated_mixin(",
+        "launch_warnings(",
         "sandbox_exists(",
         "check_composition(",
         "Vault::init(",

@@ -229,10 +229,11 @@ pub(crate) fn override_failed_warning(
     plan: &MeshSandboxPlan,
     err: &anyhow::Error,
 ) -> String {
-    let (what, setting) = match plan.forward() {
-        Some(forward) => ("the mesh port", format!("mesh.rnsd.port: {}", forward.port)),
-        None => ("the mesh setting", "mesh.enabled: false".to_string()),
+    let what = match plan.forward() {
+        Some(_) => "the mesh port",
+        None => "the mesh setting",
     };
+    let setting = sandbox_setting(plan);
     format!(
         "Warning: could not write {what} into sandbox '{sandbox}'s copy of config.yaml \
          ({err:#}); Coyote in the sandbox will not reach the host rnsd. Set {setting} in \
@@ -246,16 +247,41 @@ pub(crate) fn override_failed_warning(
 pub(crate) fn config_file_elsewhere_warning(
     sandbox: &str,
     config_dir: &Path,
-    forward: MeshForward,
+    plan: &MeshSandboxPlan,
 ) -> String {
     format!(
         "Warning: COYOTE_CONFIG_FILE points outside the config dir, so sandbox '{sandbox}' \
          gets {}/config.yaml unchanged and Coyote in it will not reach the host rnsd. Set \
-         mesh.rnsd.port: {} in that file (or unset COYOTE_CONFIG_FILE), then re-create the \
+         {} in that file (or unset COYOTE_CONFIG_FILE), then re-create the \
          sandbox: sbx rm {sandbox}",
         config_dir.display(),
-        forward.port
+        sandbox_setting(plan)
     )
+}
+
+/// The warning when an override was wanted but the copy sent no config.yaml, because
+/// `config_dir` or its config.yaml was missing when the sandbox was created.
+pub(crate) fn no_config_yaml_warning(
+    sandbox: &str,
+    config_dir: &Path,
+    plan: &MeshSandboxPlan,
+) -> String {
+    format!(
+        "Warning: sandbox '{sandbox}' got no config.yaml from {}, so Coyote in it will not \
+         reach the host rnsd. Create {}/config.yaml with {} (or run coyote on the host to \
+         set it up), then re-create the sandbox: sbx rm {sandbox}",
+        config_dir.display(),
+        config_dir.display(),
+        sandbox_setting(plan)
+    )
+}
+
+/// The config.yaml line the sandbox's copy needs under a `Join` or `Skip` plan.
+fn sandbox_setting(plan: &MeshSandboxPlan) -> String {
+    match plan.forward() {
+        Some(forward) => format!("mesh.rnsd.port: {}", forward.port),
+        None => "mesh.enabled: false".to_string(),
+    }
 }
 
 /// Whether something accepts a TCP connection at `addr`; the production probe for
@@ -705,11 +731,8 @@ mod tests {
             "{skip_warning}"
         );
 
-        let elsewhere = config_file_elsewhere_warning(
-            SANDBOX,
-            Path::new("/home/me/.config/coyote"),
-            MeshForward { port: 4242 },
-        );
+        let config_dir = Path::new("/home/me/.config/coyote");
+        let elsewhere = config_file_elsewhere_warning(SANDBOX, config_dir, &join(4242));
         assert!(
             elsewhere.starts_with("Warning: COYOTE_CONFIG_FILE"),
             "{elsewhere}"
@@ -720,5 +743,38 @@ mod tests {
         );
         assert!(elsewhere.contains("mesh.rnsd.port: 4242"), "{elsewhere}");
         assert!(elsewhere.ends_with(&format!("sbx rm {SANDBOX}")));
+
+        let skip_elsewhere =
+            config_file_elsewhere_warning(SANDBOX, config_dir, &skip(SkipReason::PortZero));
+        assert!(
+            skip_elsewhere.contains("Set mesh.enabled: false in that file"),
+            "{skip_elsewhere}"
+        );
+    }
+
+    #[test]
+    fn the_no_config_yaml_warning_names_the_file_to_create() {
+        let config_dir = Path::new("/home/me/.config/coyote");
+
+        let join_warning = no_config_yaml_warning(SANDBOX, config_dir, &join(4242));
+        assert!(join_warning.starts_with("Warning: "), "{join_warning}");
+        assert!(
+            join_warning.contains(&format!("sandbox '{SANDBOX}' got no config.yaml")),
+            "{join_warning}"
+        );
+        assert!(
+            join_warning
+                .contains("Create /home/me/.config/coyote/config.yaml with mesh.rnsd.port: 4242"),
+            "{join_warning}"
+        );
+        assert!(join_warning.ends_with(&format!("sbx rm {SANDBOX}")));
+
+        let skip_warning =
+            no_config_yaml_warning(SANDBOX, config_dir, &skip(SkipReason::LinuxAbstractSocket));
+        assert!(
+            skip_warning.contains("config.yaml with mesh.enabled: false"),
+            "{skip_warning}"
+        );
+        assert!(skip_warning.ends_with(&format!("sbx rm {SANDBOX}")));
     }
 }

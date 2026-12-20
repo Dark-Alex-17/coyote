@@ -234,7 +234,7 @@ fn shipped_kit(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-/// Renders the shape `plan_mcp_mixin` produces for one remote MCP server
+/// Renders the shape `plan_generated_mixin` produces for one remote MCP server
 /// whose bearer token the proxy injects: a proxy-managed credential with an
 /// inject rule, and that rule's domain on the runtime allow list.
 fn render_mcp_kit(root: &Path) -> Result<(PathBuf, String)> {
