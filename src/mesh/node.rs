@@ -55,7 +55,7 @@ use crate::mesh::message::{
     SendError, SendOutcome, collect_next_action, from_received_body, is_farewell_as_kept,
     is_wire_id, unix_now,
 };
-use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
+use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source, write_lines};
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
     PeerChange, PeerRecord, PeerSighting, PeerTable,
@@ -5827,13 +5827,11 @@ impl MeshSlot {
         let rendered = note.render();
         match self.notifier.load_full() {
             Some(sink) => sink.notify(rendered),
-            None => {
-                use std::io::Write as _;
-                let mut stderr = std::io::stderr().lock();
-                for line in rendered.render_notification_lines(self.command_prefix.load()) {
-                    let _ = writeln!(stderr, "{line}");
-                }
-            }
+            None => write_lines(
+                &rendered,
+                self.command_prefix.load(),
+                &mut std::io::stderr().lock(),
+            ),
         }
     }
 
@@ -8733,6 +8731,20 @@ mod tests {
         let slot = MeshSlot::default();
         assert!(slot.notifier.load().is_none());
         slot.notify(Notification::new(Source::Mesh, "mesh is on"));
+    }
+
+    #[test]
+    fn slot_stderr_lines_spell_hints_in_a_prefix_set_after_the_slot_was_built() {
+        let slot = MeshSlot::default();
+        slot.command_prefix().store(CommandPrefix::Slash);
+        let rendered =
+            Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234").render();
+        let mut out = Vec::new();
+        write_lines(&rendered, slot.command_prefix.load(), &mut out);
+        assert_eq!(
+            out,
+            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+        );
     }
 
     #[test]
