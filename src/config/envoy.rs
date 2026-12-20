@@ -1531,6 +1531,23 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The sweep deletes on a dead verdict, so the live probe it gets must be
+    /// the one that answers alive on doubt.
+    #[cfg(unix)]
+    #[test]
+    fn the_materialize_sweep_probes_with_pid_maybe_alive() {
+        let source = include_str!("envoy.rs").replace("\r\n", "\n");
+        let production = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let calls: Vec<&str> = production
+            .match_indices("sweep_stale_envoy_dirs_in(&")
+            .map(|(at, _)| &production[at..at + production[at..].find(';').unwrap()])
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["sweep_stale_envoy_dirs_in(&root, SystemTime::now(), min_age, pid_maybe_alive)"]
+        );
+    }
+
     #[test]
     #[serial]
     fn init_leaves_the_user_agents_dir_untouched() {
