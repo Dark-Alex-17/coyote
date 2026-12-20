@@ -57,3 +57,20 @@ pub fn handle_envoy_refuse(ctx: &RequestContext, args: &Value) -> Result<Value> 
     slot.lock().get_or_insert_with(|| reason.to_string());
     Ok(Value::String(REFUSAL_RECORDED.to_string()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_declaration_takes_one_required_string_reason() {
+        let declaration = envoy_refuse_function_declaration();
+        assert_eq!(declaration.name, "envoy__refuse");
+        let parameters = declaration.parameters;
+        assert_eq!(parameters.required, Some(vec!["reason".to_string()]));
+        let properties = parameters.properties.expect("the schema has properties");
+        let names: Vec<&str> = properties.keys().map(String::as_str).collect();
+        assert_eq!(names, ["reason"]);
+        assert_eq!(properties["reason"].type_value.as_deref(), Some("string"));
+    }
+}

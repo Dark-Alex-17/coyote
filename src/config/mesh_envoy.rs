@@ -2968,6 +2968,110 @@ mod tests {
         source.remove_dir();
     }
 
+    /// A drive whose first job records a refusal and then never finishes, so the run is
+    /// cut off before its refusal is read; every later job answers `answer`.
+    fn refusing_then_stuck_drive(refused: Arc<AtomicBool>, answer: &'static str) -> EnvoyDrive {
+        drive_of(move |ctx, input, _| {
+            let refused = Arc::clone(&refused);
+            async move {
+                let mut ctx = ctx;
+                if input.text().contains("first") {
+                    call_refuse(&mut ctx, "stale reason").await;
+                    refused.store(true, Ordering::SeqCst);
+                    return std::future::pending::<Result<String>>().await;
+                }
+                Ok(answer.to_string())
+            }
+        })
+    }
+
+    /// The replies in the drained inbox, in order.
+    fn reply_contents(app: &AppState) -> Vec<String> {
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        envelopes
+            .iter()
+            .map(peer_of)
+            .filter(|message| message.kind == PeerKind::Reply)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// A run that refused and then hit the ceiling leaves its refusal unread; the next
+    /// job on the runner still gets its own answer.
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn a_refusal_in_a_timed_out_run_does_not_carry_over_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-timeout");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let refused = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            refusing_then_stuck_drive(Arc::clone(&refused), "the second answer"),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-1", "the first ask").message);
+        let started = tokio::time::Instant::now();
+        while !idle.has("envoy timed out") {
+            assert!(
+                started.elapsed() < Duration::from_secs(ENVOY_RUN_TIMEOUT_SECS * 4),
+                "the run never timed out: {:?}",
+                idle.texts()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(refused.load(Ordering::SeqCst));
+        assert_eq!(app.mesh.peer_inbox().len(), 1);
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-2", "the second ask").message);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 3
+        })
+        .await;
+        runner.stop().await;
+        assert_eq!(idle.count("envoy timed out"), 1, "{:?}", idle.texts());
+        assert_eq!(reply_contents(&app), ["the second answer"]);
+        source.remove_dir();
+    }
+
+    /// A run that refused and was then interrupted leaves its refusal unread; the next
+    /// job on the runner still gets its own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_refusal_in_an_interrupted_run_does_not_carry_over_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-interrupt");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let refused = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            refusing_then_stuck_drive(Arc::clone(&refused), "the second answer"),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-1", "the first ask").message);
+        wait_until("the first run to refuse", || refused.load(Ordering::SeqCst)).await;
+        runner.interrupt();
+        wait_until("the cut run to be recorded", || {
+            idle.has("envoy interrupted")
+        })
+        .await;
+        assert_eq!(app.mesh.peer_inbox().len(), 1);
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-2", "the second ask").message);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 3
+        })
+        .await;
+        runner.stop().await;
+        assert_eq!(idle.count("envoy interrupted"), 1, "{:?}", idle.texts());
+        assert_eq!(reply_contents(&app), ["the second answer"]);
+        source.remove_dir();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn an_escalation_with_no_wait_tells_the_human_files_the_question_and_ends_the_run() {
