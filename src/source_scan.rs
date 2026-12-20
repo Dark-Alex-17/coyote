@@ -1644,7 +1644,7 @@ mod tests {
         }
         let real = functions_named("without_verbatim_disk", &[&crate_path("src/mesh")])
             .expect("defined once under src/mesh");
-        assert!(real.path.ends_with("src/mesh/mod.rs"), "{real:?}");
+        assert!(real.path.ends_with("src/mesh/fsio.rs"), "{real:?}");
     }
 
     #[test]
