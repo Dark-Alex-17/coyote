@@ -157,8 +157,7 @@ fn item_lines(
     if rows.is_empty() {
         lines.extend(render::plain_lines("(no todos)", width, DIM));
     }
-    // A flat list draws no arrow column, so it reads as it did before
-    // sub-todos existed.
+    // A flat list draws no arrow column.
     let tree = rows.iter().any(|row| row.depth > 0 || row.descendants > 0);
     let mut ranges = Vec::with_capacity(rows.len());
     for row in rows {
