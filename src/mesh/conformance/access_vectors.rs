@@ -1592,12 +1592,12 @@ fn a_blank_run_is_escalated_unclassified() -> Result<(), String> {
         &message,
     )
     .map_err(|err| err.to_string())?;
-    same("then the escalation message", escalation.kind, PeerKind::Message)?;
     same(
-        "which carries no disposition",
-        escalation.disposition,
-        None,
-    )
+        "then the escalation message",
+        escalation.kind,
+        PeerKind::Message,
+    )?;
+    same("which carries no disposition", escalation.disposition, None)
 }
 
 fn a_decline_and_every_answerless_run_go_out_refused_with_no_retry_hint() -> Result<(), String> {

@@ -68,11 +68,11 @@ pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
 pub(crate) const ENVOY_ESCALATION_POLL: Duration = Duration::from_millis(100);
 /// How long `stop` waits for the worker before aborting it.
 pub(crate) const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
-/// The envoy's final text leads with this when it will not handle the request; the
-/// words after it are what the peer hears.
-pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";
-/// What the peer hears for a marker with no words after it.
+/// What the peer hears for an `envoy__refuse` call with a blank reason.
 pub(crate) const DECLINED_FALLBACK_TEXT: &str = "this session will not handle that request";
+/// Leads the owner's line for a run the runner escalated because it ended with no
+/// answer, refusal or question of its own.
+const UNCLASSIFIED_ESCALATION_PREFIX: &str = "the envoy could not classify this; ";
 /// What the peer hears when the provider refused to answer; the category stays local.
 pub(crate) const PROVIDER_REFUSAL_TEXT: &str = "the envoy declined to answer";
 /// What the peer hears when the envoy run outlived `ENVOY_RUN_TIMEOUT_SECS`.
@@ -260,8 +260,8 @@ fn envoy_parts_summary(message: &PeerMessage) -> String {
 
 pub(crate) enum EnvoyOutcome {
     Answered(String),
-    /// The envoy declined the request in its own words; a refusal that is not a
-    /// run-time limit.
+    /// The envoy refused the request through `envoy__refuse`, with its reason as the
+    /// words; a refusal that is not a run-time limit.
     Declined(String),
     /// The question was handed to the human; `cut_short` when the run ceiling or a
     /// shutdown ended the hold rather than the configured wait.
@@ -407,6 +407,9 @@ pub(crate) struct EnvoyRunner {
     /// Raised by the running job's model calls when a reply came with a provider
     /// refusal, and taken by its delivery.
     refused_after_output: Arc<AtomicBool>,
+    /// The reason the running job's `envoy__refuse` call recorded, taken when its run
+    /// ends.
+    refusal: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
     current_abort: Mutex<Option<AbortSignal>>,
     current_cancel: Mutex<Option<CancellationToken>>,
@@ -443,6 +446,7 @@ impl EnvoyRunner {
             held: Mutex::new(None),
             consumed_answer: Mutex::new(None),
             refused_after_output: Arc::new(AtomicBool::new(false)),
+            refusal: Arc::new(Mutex::new(None)),
             cancel: CancellationToken::new(),
             current_abort: Mutex::new(None),
             current_cancel: Mutex::new(None),
@@ -712,6 +716,7 @@ impl EnvoyRunner {
         let queue = Arc::new(EscalationQueue::new());
         ctx.escalation_queue = Some(Arc::clone(&queue));
         ctx.refused_after_output = Some(Arc::clone(&self.refused_after_output));
+        ctx.refusal = Some(Arc::clone(&self.refusal));
         ctx.self_agent_id = Some(terminal.agent_id.clone());
         ctx.ensure_supervisor_with_jobs_cap(Some(0));
 
@@ -803,8 +808,9 @@ impl EnvoyRunner {
     /// Runs the envoy to an outcome, watching for the run's deadline, a cancellation
     /// (`interrupt` or a shutdown) and the first escalation; the flag says whether the
     /// run escalated. A run cut off while a hold is or was open is still an escalation, so
-    /// the peer's correlation stays open for the human's answer. Whatever the outcome,
-    /// the run is charged to the sender's window before returning.
+    /// the peer's correlation stays open for the human's answer. A run that finishes
+    /// with no outcome of its own and never escalated is escalated here, with no hold.
+    /// Whatever the outcome, the run is charged to the sender's window before returning.
     async fn drive(
         self: &Arc<Self>,
         drive: &EnvoyDrive,
@@ -845,15 +851,40 @@ impl EnvoyRunner {
                         EnvoyOutcome::Interrupted
                     };
                 }
-                res = &mut run => break match res {
-                    // Once the owner's answer is taken it is the reply, so the model's
-                    // final text after it is not read for a decline.
-                    Ok(text) => match self.consumed_answer.lock().clone() {
-                        Some(answer) => EnvoyOutcome::Answered(answer),
-                        None => classify_answer(&text),
-                    },
-                    Err(err) => run_error_outcome(&err),
-                },
+                res = &mut run => {
+                    let refusal = self.refusal.lock().take();
+                    let text = match res {
+                        Ok(text) => text,
+                        Err(err) => break run_error_outcome(&err),
+                    };
+                    // Once the owner's answer is taken it is the reply, so a refusal or
+                    // the model's final text after it is not read.
+                    let answer = self.consumed_answer.lock().clone();
+                    if let Some(answer) = answer {
+                        break EnvoyOutcome::Answered(answer);
+                    }
+                    break match classify_run(refusal.as_deref(), &text) {
+                        RunClass::Answered(text) => EnvoyOutcome::Answered(text),
+                        RunClass::Declined(reason) => EnvoyOutcome::Declined(reason),
+                        // The question the run escalated is on file already.
+                        RunClass::Unclassified if escalated => {
+                            EnvoyOutcome::Escalated { cut_short: false }
+                        }
+                        RunClass::Unclassified => {
+                            escalated = true;
+                            let bound = NoticeBound {
+                                first: true,
+                                cancel: &cancel,
+                                remaining: ceiling.saturating_sub(started.elapsed()),
+                                session_thread: &session_thread,
+                            };
+                            match self.escalate(message, None, None, &mut hold_until, bound).await {
+                                Ok(()) => EnvoyOutcome::Escalated { cut_short: false },
+                                Err(err) => EnvoyOutcome::Failed(err),
+                            }
+                        }
+                    };
+                }
                 _ = &mut deadline => {
                     abort.set_ctrlc();
                     break if escalated {
@@ -887,8 +918,10 @@ impl EnvoyRunner {
                         let hold = (timeout_secs > 0).then(|| {
                             Duration::from_secs(timeout_secs).min(bound.remaining)
                         });
+                        let question = strip_tool_tag(&request.question);
+                        let held = hold.map(|hold| (request.reply_tx, hold));
                         if let Err(err) = self
-                            .escalate(message, request, hold, &mut hold_until, bound)
+                            .escalate(message, Some(question), held, &mut hold_until, bound)
                             .await
                         {
                             break EnvoyOutcome::Failed(err);
@@ -905,6 +938,9 @@ impl EnvoyRunner {
             }
         };
         self.held.lock().take();
+        // A run cut off before it finished leaves its refusal unread; the next job must
+        // not inherit it.
+        self.refusal.lock().take();
         self.debit(&message.source_identity, &usage, prompt_estimate, &outcome);
         (outcome, escalated)
     }
@@ -950,9 +986,11 @@ impl EnvoyRunner {
             .debit(identity, tokens, snapshot.cost_usd, Instant::now());
     }
 
-    /// Files the question, tells the human, holds the run open for the answer for `hold`
-    /// when the config allows a wait, and then tells the peer its question has gone to
-    /// the human. With no wait the request is dropped along with the run.
+    /// Files the question, tells the human, holds the run open for the answer when `hold`
+    /// carries the channel the answer goes back on and how long to wait, and then tells
+    /// the peer its question has gone to the human. `envoy_question` is the question the
+    /// envoy put through a `user__` tool; with none the run came to no outcome of its
+    /// own, so the human's line shows the peer's own words, marked as unclassified.
     ///
     /// The hold is taken before the question is filed, under the one lock `holds` and
     /// `answer` read, so a human who sees the question on file can always answer it
@@ -964,12 +1002,11 @@ impl EnvoyRunner {
     async fn escalate(
         &self,
         message: &PeerMessage,
-        request: EscalationRequest,
-        hold: Option<Duration>,
+        envoy_question: Option<&str>,
+        hold: Option<(oneshot::Sender<String>, Duration)>,
         hold_until: &mut Option<Pin<Box<Sleep>>>,
         bound: NoticeBound<'_>,
     ) -> Result<(), String> {
-        let question = strip_tool_tag(&request.question);
         // A full load: the notice send below can wait out the run's whole ceiling, too
         // long to hold a swap guard.
         let app = self.app.load_full();
@@ -990,7 +1027,8 @@ impl EnvoyRunner {
             thread: message.thread().to_string(),
             question: display_text(&message.content, PENDING_QUESTION_MAX_CHARS)
                 .unwrap_or_default(),
-            envoy_question: display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS)
+            envoy_question: envoy_question
+                .and_then(|question| display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS))
                 .unwrap_or_default(),
             received_at: Rfc3339::at(now),
             kind: InboundKind::Question,
@@ -998,16 +1036,17 @@ impl EnvoyRunner {
             reason: String::new(),
             session_thread: bound.session_thread.to_string(),
         };
-        let displaced = {
+        let (wait, displaced) = {
             let mut held = self.held.lock();
-            if hold.is_some() {
+            let wait = hold.map(|(reply_tx, wait)| {
                 *held = Some(HeldEscalation {
                     id: message.message_id.clone(),
-                    reply_tx: request.reply_tx,
+                    reply_tx,
                 });
-            }
+                wait
+            });
             match store.upsert(record, now) {
-                Ok(displaced) => displaced,
+                Ok(displaced) => (wait, displaced),
                 Err(err) => {
                     held.take();
                     warn!(
@@ -1021,17 +1060,22 @@ impl EnvoyRunner {
             }
         };
         app.mesh.announce_expired(displaced);
+        let who = app.mesh.sender(message);
+        let line = match envoy_question {
+            Some(question) => escalation_line(&who, question, &message.message_id),
+            None => unclassified_escalation_line(&who, &message.content, &message.message_id),
+        };
         app.mesh.push_idle_escalation(
             IdleNotify {
                 source: Source::Message,
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
-                text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
+                text: line,
                 model_note: None,
             },
             answer_command(&message.message_id),
         );
-        if let Some(hold) = hold {
-            *hold_until = Some(Box::pin(tokio::time::sleep(hold)));
+        if let Some(wait) = wait {
+            *hold_until = Some(Box::pin(tokio::time::sleep(wait)));
         }
         // The asker's correlation is one-shot: a second `escalated` reply to the same
         // question would be refused on the far side, so only the first is sent.
@@ -1531,6 +1575,18 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
     ))
 }
 
+/// `escalation_line` for a run the runner escalated because it came to no outcome of its
+/// own, behind a frame saying so in both the cut and the whole form.
+pub(crate) fn unclassified_escalation_line(
+    who: &str,
+    question: &str,
+    message_id: &str,
+) -> NoticeText {
+    NoticeText::default()
+        .frame(UNCLASSIFIED_ESCALATION_PREFIX)
+        .then(escalation_line(who, question, message_id))
+}
+
 /// The command that answers the escalated question `message_id`, with the
 /// answer left empty for the person to fill in. None when the id is not a
 /// plain token: the command is put in the composer for the person to send,
@@ -1618,21 +1674,30 @@ mod peer_text_prefix_tests {
     }
 }
 
-/// Reads the envoy's final text as its outcome: words after a leading `REFUSED:` are a
-/// decline, anything else is its answer, and blank text is a failure. The marker must
-/// lead, so a mention of it mid-sentence stays an answer. The text is cleaned the way
-/// peer-facing text is before the marker is looked for, so an invisible character
-/// ahead of it cannot turn a decline into an answer.
-pub(crate) fn classify_answer(text: &str) -> EnvoyOutcome {
-    let Some(clean) = display_text(text, PEER_CONTENT_MAX_CHARS) else {
-        return EnvoyOutcome::Failed("empty answer".into());
-    };
-    match clean.strip_prefix(REFUSAL_MARKER) {
-        Some(rest) if rest.trim().is_empty() => {
-            EnvoyOutcome::Declined(DECLINED_FALLBACK_TEXT.to_string())
-        }
-        Some(rest) => EnvoyOutcome::Declined(rest.trim_start().to_string()),
-        None => EnvoyOutcome::Answered(clean),
+/// What a run that finished on its own came to, before the owner's held answer, which
+/// wins over all of it, is weighed.
+pub(crate) enum RunClass {
+    Answered(String),
+    Declined(String),
+    /// No refusal and no text: the runner escalates the peer's own words.
+    Unclassified,
+}
+
+/// Reads a finished run from the reason its `envoy__refuse` call recorded and its final
+/// text, never deriving a refusal from the text. A recorded reason is the decline,
+/// whatever the text says, with the fixed sentence for a blank one; otherwise non-blank
+/// text is the answer word for word. Both are cleaned and capped the way reply content
+/// is.
+pub(crate) fn classify_run(refusal: Option<&str>, text: &str) -> RunClass {
+    if let Some(reason) = refusal {
+        return RunClass::Declined(
+            display_text(reason, PEER_CONTENT_MAX_CHARS)
+                .unwrap_or_else(|| DECLINED_FALLBACK_TEXT.to_string()),
+        );
+    }
+    match display_text(text, PEER_CONTENT_MAX_CHARS) {
+        Some(clean) => RunClass::Answered(clean),
+        None => RunClass::Unclassified,
     }
 }
 
@@ -8930,7 +8995,10 @@ mod tests {
             answered("\n\n  REFUSED:  ask via /access\n"),
             "REFUSED:  ask via /access"
         );
-        assert_eq!(answered("REFUSED:ask via /access"), "REFUSED:ask via /access");
+        assert_eq!(
+            answered("REFUSED:ask via /access"),
+            "REFUSED:ask via /access"
+        );
         assert_eq!(declined("\u{FEFF}ask via /access", ""), "ask via /access");
         assert_eq!(
             declined("\x1b[31mask via /access\x1b[0m", ""),

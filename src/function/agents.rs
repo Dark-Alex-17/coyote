@@ -18040,12 +18040,8 @@ mod tests {
         ctx.in_graph_llm_node = false;
 
         let err = run_async(
-            crate::function::ToolCall::new(
-                "envoy__refuse".into(),
-                json!({"reason": "no"}),
-                None,
-            )
-            .eval(&mut ctx),
+            crate::function::ToolCall::new("envoy__refuse".into(), json!({"reason": "no"}), None)
+                .eval(&mut ctx),
         )
         .unwrap_err();
         assert!(err.to_string().contains("Unexpected call"), "{err:#}");
