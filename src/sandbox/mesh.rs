@@ -8,6 +8,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde_yaml::{Mapping, Value};
 
+use super::mcp_credentials::{MixinExtras, StartupHook};
 use crate::config::MeshConfig;
 use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_PORT, RNSD_PORT_ZERO};
 
@@ -63,6 +64,28 @@ impl MeshForward {
     /// The sandbox network-policy entry that lets the forward reach the host.
     pub(crate) fn allow_entry(&self) -> String {
         format!("localhost:{}", self.port)
+    }
+
+    /// What the generated launch mixin needs to start the forward when the sandbox boots.
+    pub(crate) fn mixin_extras(&self) -> MixinExtras {
+        let port = self.port;
+        MixinExtras {
+            allow: vec![self.allow_entry()],
+            startup: vec![StartupHook {
+                command: format!(
+                    "socat TCP-LISTEN:{port},bind=127.0.0.1,fork,reuseaddr TCP:host.docker.internal:{port}"
+                ),
+                background: true,
+                description: format!(
+                    "Forward the sandbox's 127.0.0.1:{port} to the host rnsd shared instance"
+                ),
+            }],
+            description: vec![format!(
+                "Forwards the sandbox's 127.0.0.1:{port} to the host's rnsd shared instance on \
+                 host.docker.internal:{port} so Coyote in the sandbox joins the mesh as a client \
+                 of the host's rnsd."
+            )],
+        }
     }
 }
 
@@ -244,12 +267,70 @@ pub(crate) fn tcp_accepts(addr: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::BASE_KIT_HANDLE;
     use crate::config::mesh_config::MeshRnsd;
+    use crate::sandbox::kit::{self, CAP_CREDENTIAL, CAP_LIFECYCLE, CAP_NETWORK_POLICY, KitDir};
+    use crate::sandbox::mcp_credentials::{
+        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, render_mixin_yaml, secret_service_id,
+    };
+    use crate::sandbox::preflight;
     use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::PathBuf;
 
     const SANDBOX: &str = "coyote-test";
     const LINUX: bool = true;
     const NOT_LINUX: bool = false;
+    const MESH_SENTENCE: &str = "Forwards the sandbox's 127.0.0.1:37428 to the host's rnsd shared instance on host.docker.internal:37428 so Coyote in the sandbox joins the mesh as a client of the host's rnsd.";
+
+    struct TempRoot(PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let unique = crate::testing::unique_dir_suffix();
+            let root = std::env::temp_dir().join(format!("coyote-mesh-{label}-{unique}"));
+            fs::create_dir_all(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn generated_kit(root: &TempRoot, yaml: &str) -> KitDir {
+        let dir = root.0.join(MCP_MIXIN_NAME);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{MCP_MIXIN_NAME}.yaml")), yaml).unwrap();
+        kit::load(&dir).unwrap()
+    }
+
+    fn forward_lifecycle() -> Value {
+        yaml(&format!(
+            "type: {CAP_LIFECYCLE}\n\
+             config:\n  \
+               startup:\n    \
+                 - command: socat TCP-LISTEN:37428,bind=127.0.0.1,fork,reuseaddr TCP:host.docker.internal:37428\n      \
+                   background: true\n      \
+                   description: Forward the sandbox's 127.0.0.1:37428 to the host rnsd shared instance\n"
+        ))
+    }
+
+    fn vault_spec(secret_name: &str) -> CredentialSpec {
+        CredentialSpec {
+            source: CredentialSource::VaultSecret(secret_name.to_string()),
+            service_id: secret_service_id(secret_name),
+            env_var: "COYOTE_SECRET_MY_MCP_TOKEN".to_string(),
+            proxy_managed: true,
+            inject: vec![],
+            custom_hosts: vec![],
+            custom_allow_entries: vec![],
+            servers: vec!["s".to_string()],
+        }
+    }
 
     fn mesh(enabled: bool, port: Option<u16>) -> MeshConfig {
         MeshConfig {
@@ -462,6 +543,80 @@ mod tests {
     #[test]
     fn allow_entry_names_the_loopback_port() {
         assert_eq!(MeshForward { port: 4242 }.allow_entry(), "localhost:4242");
+    }
+
+    #[test]
+    fn mixin_extras_alone_render_a_mixin_with_only_the_forward() {
+        let root = TempRoot::new("extras-alone");
+        let extras = MeshForward { port: 37428 }.mixin_extras();
+
+        let yaml_text = render_mixin_yaml(&[], &[], &extras).unwrap();
+        let generated = generated_kit(&root, &yaml_text);
+
+        generated.check_mixin().unwrap();
+        let network_policy = yaml(&format!(
+            "type: {CAP_NETWORK_POLICY}\nconfig:\n  runtime:\n    allow:\n      - localhost:37428\n"
+        ));
+        assert_eq!(
+            generated.doc["capabilities"],
+            Value::Sequence(vec![network_policy, forward_lifecycle()]),
+            "{yaml_text}"
+        );
+        assert_eq!(generated.doc["description"], MESH_SENTENCE, "{yaml_text}");
+    }
+
+    #[test]
+    fn mixin_extras_join_the_mcp_parts_and_pass_preflight() {
+        let root = TempRoot::new("extras-mcp");
+        let secret_name = "my-mcp-token";
+        let server_allow = ["api.example.com".to_string()];
+        let specs = [vault_spec(secret_name)];
+        let mcp_only = render_mixin_yaml(&specs, &server_allow, &MixinExtras::default()).unwrap();
+        let mcp_only: Value = serde_yaml::from_str(&mcp_only).unwrap();
+
+        let yaml_text = render_mixin_yaml(
+            &specs,
+            &server_allow,
+            &MeshForward { port: 37428 }.mixin_extras(),
+        )
+        .unwrap();
+        let generated = generated_kit(&root, &yaml_text);
+
+        generated.check_mixin().unwrap();
+        let base = kit::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets/sbx-kit")
+                .join(BASE_KIT_HANDLE),
+        )
+        .unwrap();
+        let secret_names =
+            BTreeMap::from([(secret_service_id(secret_name), secret_name.to_string())]);
+        preflight::check(&base, &[], Some(&generated), &secret_names).unwrap();
+
+        let capabilities = generated.doc["capabilities"].as_sequence().unwrap();
+        let types: Vec<_> = capabilities.iter().map(kit::cap_type).collect();
+        assert_eq!(
+            types,
+            [
+                Some(CAP_NETWORK_POLICY),
+                Some(CAP_CREDENTIAL),
+                Some(CAP_LIFECYCLE)
+            ],
+            "{yaml_text}"
+        );
+        assert_eq!(
+            capabilities[0]["config"]["runtime"]["allow"],
+            yaml("- api.example.com\n- localhost:37428\n"),
+            "{yaml_text}"
+        );
+        assert_eq!(capabilities[1], mcp_only["capabilities"][1], "{yaml_text}");
+        assert_eq!(capabilities[2], forward_lifecycle(), "{yaml_text}");
+        let mcp_sentence = mcp_only["description"].as_str().unwrap();
+        assert_eq!(
+            generated.doc["description"],
+            format!("{mcp_sentence} {MESH_SENTENCE}"),
+            "{yaml_text}"
+        );
     }
 
     #[test]

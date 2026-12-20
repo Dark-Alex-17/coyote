@@ -17,6 +17,7 @@ use anyhow::{Context, Result, bail};
 use super::kit::{self, KitSummary};
 use super::mcp_credentials::{
     self, ApiKey, CredentialEntry, CredentialSource, CredentialSpec, InjectRule, MCP_MIXIN_NAME,
+    MixinExtras,
 };
 use super::mixins::DiscoveredKit;
 
@@ -253,7 +254,7 @@ fn render_mcp_kit(root: &Path) -> Result<(PathBuf, String)> {
         custom_allow_entries: Vec::new(),
         servers: vec!["live".to_string()],
     };
-    let yaml = mcp_credentials::render_mixin_yaml(&[spec], &[])?;
+    let yaml = mcp_credentials::render_mixin_yaml(&[spec], &[], &MixinExtras::default())?;
     let dir = root.join("kits").join(MCP_MIXIN_NAME);
     kit::install_kit_yaml(&dir, MCP_MIXIN_NAME, &yaml)?;
     Ok((dir, service_id))

@@ -192,7 +192,8 @@ mod tests {
     use crate::config::BASE_KIT_HANDLE;
     use crate::sandbox::kit::{KitSummary, SYNTAX_LINE};
     use crate::sandbox::mcp_credentials::{
-        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, render_mixin_yaml, secret_service_id,
+        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, MixinExtras, render_mixin_yaml,
+        secret_service_id,
     };
     use std::env;
     use std::fs;
@@ -289,7 +290,7 @@ mod tests {
             custom_allow_entries: vec![],
             servers: vec!["srv".to_string()],
         };
-        let yaml = render_mixin_yaml(&[spec], &[]).unwrap();
+        let yaml = render_mixin_yaml(&[spec], &[], &MixinExtras::default()).unwrap();
         kit::load(&kit_dir(root, MCP_MIXIN_NAME, &yaml)).unwrap()
     }
 

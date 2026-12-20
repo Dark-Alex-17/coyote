@@ -534,7 +534,11 @@ fn plan_mcp_mixin() -> Result<Option<McpMixinPlan>> {
         return Ok(None);
     }
 
-    let yaml = mcp_credentials::render_mixin_yaml(&credentials, &allow_entries)?;
+    let yaml = mcp_credentials::render_mixin_yaml(
+        &credentials,
+        &allow_entries,
+        &mcp_credentials::MixinExtras::default(),
+    )?;
     let secret_names = credentials
         .iter()
         .filter(|c| c.proxy_managed)
