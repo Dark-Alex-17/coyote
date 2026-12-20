@@ -313,3 +313,171 @@ fn a_narrow_panel_with_five_levels_draws() {
         harness.draw();
     }
 }
+
+/// Opens the reason box over `epsilon` (row 4, removed).
+fn reason_box_open(width: u16, height: u16) -> Harness {
+    let mut harness = tree_popup(width, height);
+    press_times(&mut harness, KeyCode::Char('j'), 4);
+    harness.press(KeyCode::Enter);
+    assert!(harness.draw().contains("superseded by the probe"));
+    harness
+}
+
+#[test]
+fn every_close_key_shuts_only_the_reason_box() {
+    let closers = [
+        ("Enter", KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+        ("Esc", KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+        ("q", KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        ("Ctrl+C", ctrl(KeyCode::Char('c'))),
+        ("Alt+X", alt(KeyCode::Char('x'))),
+        ("Alt+Q", alt(KeyCode::Char('q'))),
+    ];
+    for (name, key) in closers {
+        let mut harness = reason_box_open(80, 24);
+        harness.press_event(key);
+        let frame = harness.draw();
+        assert!(popup_open(&harness), "{name} closed the pop-up");
+        assert!(
+            !frame.contains("superseded by the probe"),
+            "{name} left the box open\n{frame}"
+        );
+        assert!(highlighted_row(&mut harness).contains("epsilon"), "{name}");
+    }
+}
+
+#[test]
+fn other_keys_under_the_reason_box_change_nothing() {
+    let mut harness = reason_box_open(80, 24);
+    let before = harness.draw();
+    for code in [
+        KeyCode::Char('j'),
+        KeyCode::Char('k'),
+        KeyCode::Char('h'),
+        KeyCode::Char('l'),
+        KeyCode::Char(' '),
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::PageDown,
+        KeyCode::End,
+        KeyCode::Home,
+    ] {
+        harness.press(code);
+        assert_eq!(harness.draw(), before, "{code:?} changed the screen");
+    }
+}
+
+#[test]
+fn an_update_that_restores_the_removed_todo_closes_its_box() {
+    let mut harness = reason_box_open(80, 24);
+    let mut items = tree_items();
+    items[4] = todo(5, "epsilon", None);
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("probe the tree", items)));
+    let frame = harness.draw();
+    assert!(!frame.contains("superseded by the probe"), "{frame}");
+    assert!(highlighted_row(&mut harness).contains("epsilon"));
+    harness.press(KeyCode::Esc);
+    assert!(!popup_open(&harness), "Esc met a box no longer drawn");
+}
+
+#[test]
+fn an_update_dropping_the_removed_todo_closes_its_box_and_moves_on() {
+    let mut harness = reason_box_open(80, 24);
+    let items: Vec<TodoItem> = tree_items()
+        .into_iter()
+        .filter(|item| item.id != 5 && item.id != 6)
+        .collect();
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("probe the tree", items)));
+    let frame = harness.draw();
+    assert!(!frame.contains("superseded by the probe"), "{frame}");
+    assert!(highlighted_row(&mut harness).contains("eta"), "{frame}");
+    harness.press(KeyCode::Esc);
+    assert!(!popup_open(&harness), "Esc met a box no longer drawn");
+}
+
+/// Keys follow the box still on screen until the next frame.
+#[test]
+fn esc_before_the_next_frame_closes_the_box_still_on_screen() {
+    let mut harness = reason_box_open(80, 24);
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("probe the tree", vec![])));
+    harness.press(KeyCode::Esc);
+    assert!(popup_open(&harness), "Esc closed the pop-up under the box");
+    let frame = harness.draw();
+    assert!(!frame.contains("superseded by the probe"), "{frame}");
+}
+
+#[test]
+fn an_empty_list_popup_takes_every_key_then_highlights_the_first_todo() {
+    let mut harness = open_popup(80, 24, todo_list("nothing yet", vec![]));
+    for code in [
+        KeyCode::Char('j'),
+        KeyCode::Char('k'),
+        KeyCode::Char('h'),
+        KeyCode::Char('l'),
+        KeyCode::Char(' '),
+        KeyCode::Enter,
+        KeyCode::PageDown,
+        KeyCode::End,
+        KeyCode::Home,
+    ] {
+        harness.press(code);
+        harness.draw();
+        assert!(popup_open(&harness), "{code:?} closed the empty pop-up");
+    }
+    assert_eq!(highlighted_row(&mut harness), "");
+    harness.app.handle_msg(UiMsg::TodoUpdated(todo_list(
+        "probe the tree",
+        tree_items(),
+    )));
+    assert!(highlighted_row(&mut harness).contains("alpha"));
+}
+
+#[test]
+fn reopening_the_popup_starts_on_the_first_row_again() {
+    let mut harness = tree_popup(80, 24);
+    press_times(&mut harness, KeyCode::Char('j'), 3);
+    assert!(highlighted_row(&mut harness).contains("delta"));
+    harness.press(KeyCode::Esc);
+    harness.draw();
+    assert!(!popup_open(&harness));
+    harness.app.handle_key(alt(KeyCode::Char('x')));
+    assert!(highlighted_row(&mut harness).contains("alpha"));
+}
+
+#[test]
+fn fold_keys_on_a_top_level_leaf_change_nothing() {
+    let mut harness = tree_popup(80, 24);
+    press_times(&mut harness, KeyCode::Char('j'), 6);
+    assert!(highlighted_row(&mut harness).contains("eta"));
+    let before = harness.draw();
+    for code in [KeyCode::Char('h'), KeyCode::Char('l'), KeyCode::Char(' ')] {
+        harness.press(code);
+        assert_eq!(harness.draw(), before, "{code:?} changed the screen");
+    }
+    // j past the last row stays on it.
+    harness.press(KeyCode::Char('j'));
+    assert_eq!(harness.draw(), before);
+}
+
+#[test]
+fn the_reason_box_draws_on_small_screens() {
+    for (width, height) in [(40, 20), (30, 12), (20, 8), (80, 6), (12, 5)] {
+        let mut harness = tree_popup(width, height);
+        press_times(&mut harness, KeyCode::Char('j'), 5);
+        harness.press(KeyCode::Enter);
+        let frame = harness.draw();
+        if (width, height) == (40, 20) {
+            assert!(frame.contains("Removed with todo 5"), "{frame}");
+            assert!(frame.contains("superseded"), "{frame}");
+        }
+        harness.press(KeyCode::Esc);
+        harness.draw();
+        assert!(popup_open(&harness), "{width}x{height}");
+    }
+}
