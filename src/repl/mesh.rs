@@ -16506,6 +16506,124 @@ mod tests {
     }
 
     #[test]
+    fn the_answer_prompt_refusal_names_each_routes_command() {
+        for (route, expected) in [
+            (
+                AnswerRoute::Outbound,
+                "`.mesh messaging follow-up m1` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh messaging follow-up m1 \"<text>\"`.",
+            ),
+            (
+                AnswerRoute::Unknown,
+                "`.mesh envoy answer m1` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh envoy answer m1 \"<text>\"`.",
+            ),
+        ] {
+            let err = prompt_answer_text_with(route, "m1", false, |_| {
+                panic!("the prompt must not run without a terminal")
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(err, expected, "{route:?}");
+        }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_scripted_non_terminal_refuses_the_confirm_without_asking() {
+        let _script = prompt_script::install_non_interactive();
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        let err = confirm_or_flag(&scripted, "Go?", "--yes", false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "Go? Standard input is not a terminal, so there is no prompt to answer; pass --yes to confirm."
+        );
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert!(confirm_or_flag(&scripted, "Go?", "--yes", true).unwrap());
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert!(scripted.requests().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_scripted_terminal_takes_each_confirm_answer() {
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        for answer in [true, false] {
+            let _script = prompt_script::install(&[answer]);
+            assert_eq!(
+                confirm_or_flag(&scripted, "Go?", "--yes", false).unwrap(),
+                answer
+            );
+            assert_eq!(prompt_script::prompts_asked(), 1);
+        }
+        let _script = prompt_script::install(&[]);
+        assert!(confirm_or_flag(&scripted, "Go?", "--yes", true).unwrap());
+        assert_eq!(prompt_script::prompts_asked(), 0);
+        assert!(scripted.requests().is_empty());
+    }
+
+    /// An installed script answers before the full-screen UI would ask its prompter.
+    #[test]
+    #[serial_test::serial]
+    fn a_scripted_terminal_answers_ahead_of_the_tui() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let _script = prompt_script::install(&[true]);
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        assert!(confirm_or_flag(&scripted, "Go?", "--yes", false).unwrap());
+        assert_eq!(prompt_script::prompts_asked(), 1);
+        assert!(scripted.requests().is_empty());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn a_scripted_non_terminal_refuses_the_answer_prompt_without_asking() {
+        let _script = prompt_script::install_non_interactive();
+        let err = prompt_answer_text(AnswerRoute::Outbound, "m1")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "`.mesh messaging follow-up m1` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh messaging follow-up m1 \"<text>\"`."
+        );
+        assert_eq!(prompt_script::prompts_asked(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn a_scripted_terminal_types_each_answer_text() {
+        let _script = prompt_script::install_text(&[Some("  typed  "), None, Some("  ")]);
+        assert_eq!(
+            prompt_answer_text(AnswerRoute::Inbound, "p1")
+                .unwrap()
+                .as_deref(),
+            Some("typed")
+        );
+        assert_eq!(
+            prompt_answer_text(AnswerRoute::Inbound, "p1").unwrap(),
+            None
+        );
+        assert_eq!(
+            prompt_answer_text(AnswerRoute::Inbound, "p1").unwrap(),
+            None
+        );
+        assert_eq!(prompt_script::prompts_asked(), 3);
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn under_the_tui_the_answer_prompt_is_refused_naming_the_one_line_form() {
+        let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+        let err = prompt_answer_text(AnswerRoute::Outbound, "m1")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            "`.mesh messaging follow-up m1` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh messaging follow-up m1 \"<text>\"`."
+        );
+    }
+
+    #[test]
     fn colour_needs_a_terminal_and_no_opt_out() {
         assert!(colour_allowed(true, false));
         assert!(!colour_allowed(true, true));
