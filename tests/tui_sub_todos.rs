@@ -436,3 +436,184 @@ fn list_todo_and_the_popup_show_removed_rows_with_their_reason() {
     pty.send(ESC).unwrap();
     finish(pty);
 }
+
+/// The screen rows a full repaint showing every marker leaves behind.
+fn screen_showing(pty: &mut Pty, markers: &[&str]) -> Vec<String> {
+    let (rows, cols) = pty.size().unwrap();
+    let at = repaint_showing(pty, rows, cols, markers);
+    screen_after(pty.raw(), at, rows, cols)
+}
+
+/// The one screen row that contains `needle`, trailing blanks trimmed.
+fn row_with<'a>(screen: &'a [String], needle: &str) -> &'a str {
+    let hits: Vec<&String> = screen.iter().filter(|r| r.contains(needle)).collect();
+    assert!(
+        !hits.is_empty(),
+        "no row with {needle:?} in\n{}",
+        screen.join("\n")
+    );
+    hits.last().unwrap().trim_end()
+}
+
+/// `.list todo` on a mixed tree: open and done rows keep their `[ ]`/`[x]`
+/// marks, removed rows are struck through, every row is indented 2 spaces
+/// per depth, a removed grandchild names the todo it went with, and the
+/// progress counts only live items. `.info todo` hides the removed subtree.
+/// In the pop-up, Enter on a removed descendant opens `Removed with todo N`.
+#[test]
+fn list_todo_renders_a_mixed_tree_with_indentation_and_info_hides_removed() {
+    let script = vec![
+        tool_call("todo__init", r#"{"goal": "mixed m5t"}"#),
+        tool_call("todo__add", r#"{"task": "alpha"}"#), // 1
+        tool_call("todo__add", r#"{"task": "beta", "parent": 1}"#), // 2
+        tool_call("todo__done", r#"{"id": 2}"#),
+        tool_call("todo__add", r#"{"task": "gamma"}"#), // 3
+        tool_call("todo__add", r#"{"task": "delta", "parent": 3}"#), // 4
+        tool_call("todo__add", r#"{"task": "eps", "parent": 4}"#), // 5
+        tool_call("todo__remove", r#"{"id": 3, "reason": "dropped r9w"}"#),
+    ];
+    let (mut pty, _fake, _guard) = run_script("sub-todos-mixed", script, "mixed checked q8z");
+    wait_for_squeezed_after(&mut pty, "mixed checked q8z", 0, "the final reply");
+    pty.read_for(HOTKEY_GAP);
+
+    pty.send(b".list todo\r").unwrap();
+    pty.read_for(Duration::from_millis(500));
+    let screen = screen_showing(
+        &mut pty,
+        &[
+            "**Goal:** mixed m5t",
+            "Progress: 1/2 completed",
+            "- [ ] 1. alpha",
+            "- [x] 2. beta",
+            "- ~~3. gamma~~ (removed: dropped r9w)",
+            "- ~~4. delta~~ (removed with todo 3)",
+            "- ~~5. eps~~ (removed with todo 3)",
+        ],
+    );
+    let indent = |needle: &str| {
+        let row = row_with(&screen, needle);
+        let at = row.find(needle).unwrap();
+        let dash = row[..at].rfind("- ").unwrap_or(at);
+        row[..dash].chars().rev().take_while(|c| *c == ' ').count()
+    };
+    let base = indent("1. alpha");
+    assert_eq!(indent("3. gamma"), base, "{}", screen.join("\n"));
+    assert_eq!(indent("2. beta"), base + 2, "{}", screen.join("\n"));
+    assert_eq!(indent("4. delta"), base + 2, "{}", screen.join("\n"));
+    assert_eq!(indent("5. eps"), base + 4, "{}", screen.join("\n"));
+
+    pty.send(b".info todo\r").unwrap();
+    pty.read_for(Duration::from_millis(500));
+    let (rows, cols) = pty.size().unwrap();
+    let at = repaint_showing(&mut pty, rows, cols, &["Goal: mixed m5t", "1/2"]);
+    let info = squeezed(&since(&pty, at));
+    // The .list output is still on screen above; .info's own block starts
+    // at its goal line and must not name the removed items.
+    let block = &info[info.rfind(&squeezed("Goal: mixed m5t")).unwrap()..];
+    assert!(block.contains(&squeezed("1. alpha")), "{block}");
+    assert!(block.contains(&squeezed("2. beta")), "{block}");
+    assert!(
+        !block.contains("gamma") && !block.contains("delta"),
+        "{block}"
+    );
+
+    pty.send(b"\x1bx").unwrap();
+    pty.read_for(HOTKEY_GAP);
+    frame_showing(
+        &mut pty,
+        &[
+            "\u{250c}Todo",
+            "[ ] alpha",
+            "[x] beta",
+            "[-] gamma",
+            "[-] delta",
+        ],
+        "the pop-up over the mixed tree",
+    );
+    // Down to gamma (row 3), then delta (row 4).
+    for _ in 0..3 {
+        pty.send(b"j").unwrap();
+        pty.read_for(Duration::from_millis(150));
+    }
+    pty.send(b"\r").unwrap();
+    pty.read_for(HOTKEY_GAP);
+    frame_showing(
+        &mut pty,
+        &["Removed with todo 3", "dropped r9w"],
+        "the reason box for a removed descendant",
+    );
+    pty.send(ESC).unwrap();
+    pty.read_for(HOTKEY_GAP);
+    pty.send(ESC).unwrap();
+    finish(pty);
+}
+
+/// Cold start: `.list todo` before any todo exists prints the empty
+/// message; `.list` with no argument names `todo` in its usage; with
+/// auto-continue off, `.list todo` fails with the same text as `.info todo`.
+#[test]
+fn list_todo_empty_usage_and_auto_continue_off() {
+    let dir = fresh_config_dir("sub-todos-list-empty");
+    let _guard = TempDirGuard(dir.clone());
+    let fake = FakeLlm::start(vec![Reply::Text("unused".to_string())]);
+    write_fake_llm_config_with(&dir, &fake, "auto_continue: true\nmax_auto_continues: 0\n");
+    let mut pty = spawn_tui(&dir, &[]);
+    pty.wait_for("no session", PTY_DEADLINE).unwrap();
+    let (rows, _) = pty.size().unwrap();
+    repaint(&mut pty, rows, 220);
+    pty.read_for(Duration::from_millis(300));
+
+    pty.send(b".list todo\r").unwrap();
+    wait_for_squeezed_after(
+        &mut pty,
+        "No todos in the running list.",
+        0,
+        "the empty list",
+    );
+
+    let from = pty.raw().len();
+    pty.send(b".list\r").unwrap();
+    pty.read_for(Duration::from_millis(500));
+    let usage = wait_for_squeezed_after(&mut pty, "Usage", from, "the .list usage");
+    let usage_line = usage
+        .lines()
+        .find(|l| l.contains("Usage"))
+        .unwrap_or_default()
+        .to_string();
+    assert!(usage_line.contains("todo"), "{usage}");
+    finish(pty);
+
+    let dir = fresh_config_dir("sub-todos-list-off");
+    let _guard = TempDirGuard(dir.clone());
+    let fake = FakeLlm::start(vec![Reply::Text("unused".to_string())]);
+    write_fake_llm_config_with(&dir, &fake, "auto_continue: false\n");
+    let mut pty = spawn_tui(&dir, &[]);
+    pty.wait_for("no session", PTY_DEADLINE).unwrap();
+    let (rows, _) = pty.size().unwrap();
+    repaint(&mut pty, rows, 220);
+    pty.read_for(Duration::from_millis(300));
+
+    let wanted = "Auto-continuation is disabled.";
+    // Wait for the end of the message so the whole text is on screen.
+    let end = "auto_continue true";
+    let from = pty.raw().len();
+    pty.send(b".info todo\r").unwrap();
+    wait_for_squeezed_after(&mut pty, end, from, "the .info todo error");
+    pty.read_for(Duration::from_millis(300));
+    let info = since(&pty, from);
+    let from = pty.raw().len();
+    pty.send(b".list todo\r").unwrap();
+    wait_for_squeezed_after(&mut pty, end, from, "the .list todo error");
+    pty.read_for(Duration::from_millis(300));
+    let list = since(&pty, from);
+    let tail = |s: &str| {
+        let flat = squeezed(s);
+        let at = flat.rfind(&squeezed(wanted)).unwrap();
+        let rest = &flat[at..];
+        let stop = rest.find(&squeezed(end)).unwrap() + squeezed(end).len();
+        rest[..stop].to_string()
+    };
+    assert_eq!(tail(&list), tail(&info), "\n.info:\n{info}\n.list:\n{list}");
+    assert!(!squeezed(&list).contains("Notodos"), "{list}");
+    finish(pty);
+}
