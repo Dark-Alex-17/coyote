@@ -442,8 +442,9 @@ pub struct ChatCompletionsOutput {
     pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
     /// Set when the provider stopped on a refusal after writing some of the reply. The
-    /// text is still returned as the answer; the non-streaming callers call
-    /// `RunUsage::record_refusal` for it and nothing else changes.
+    /// text is still returned as the answer; the callers call `RunUsage::record_refusal`
+    /// for it and nothing else changes. A stream reports the same case through
+    /// `SseHandler::refused_after_output`.
     pub refusal: Option<ProviderRefusal>,
 }
 
@@ -1240,6 +1241,7 @@ pub async fn call_chat_completions_streaming_to(
     let aborted_ctrld = handler.abort().aborted_ctrld();
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
 
     // Record usage before any early return: the provider bills an interrupted
     // call's input tokens (reported in message_start), so abort and error
@@ -1259,6 +1261,9 @@ pub async fn call_chat_completions_streaming_to(
         RunCallOutcome::Failed
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted_ctrld {
         hooks::fire(
@@ -1450,6 +1455,7 @@ pub async fn call_chat_completions_streaming_quiet(
 
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
     let (text, tool_calls, thinking, usage) = handler.take();
     let aborted = abort_signal.aborted();
     let (usage, estimate) = streamed_usage(
@@ -1465,6 +1471,9 @@ pub async fn call_chat_completions_streaming_quiet(
         succeeded_call(usage.as_ref(), client.model())
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted {
         hooks::fire(
