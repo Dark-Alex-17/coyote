@@ -55,7 +55,7 @@ use crate::mesh::message::{
     SendError, SendOutcome, collect_next_action, from_received_body, is_farewell_as_kept,
     is_wire_id, unix_now,
 };
-use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source};
+use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source, StderrNotifier};
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
     PeerChange, PeerRecord, PeerSighting, PeerTable,
@@ -5179,6 +5179,27 @@ pub(crate) struct TrackedSend<'a> {
     pub thread: Option<&'a str>,
 }
 
+/// Where a slot's human-facing lines go: `current`, which starts as `default`, the
+/// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
+/// sink and a test can tell it apart from an installed one by pointer.
+struct Notifier {
+    stderr: Arc<StderrNotifier>,
+    default: Arc<Arc<dyn NotificationSink>>,
+    current: ArcSwap<Arc<dyn NotificationSink>>,
+}
+
+impl Default for Notifier {
+    fn default() -> Self {
+        let stderr = Arc::new(StderrNotifier::new(LivePrefix::default()));
+        let default = Arc::new(Arc::clone(&stderr) as Arc<dyn NotificationSink>);
+        Self {
+            stderr,
+            current: ArcSwap::new(Arc::clone(&default)),
+            default,
+        }
+    }
+}
+
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
@@ -5202,9 +5223,10 @@ pub(crate) struct TrackedSend<'a> {
 ///
 /// The notifier slot is where lines meant for the person at the keyboard go, filled by
 /// whichever front end owns the terminal so mesh code never needs to know which one is
-/// running. The idle slot is where events that also concern the model go, filled by the
-/// interactive REPL's idle-time driver. Without one, `push_idle` keeps the human line and
-/// drops the model's copy, since a headless run has no transcript for it to reach.
+/// running, and holding a stderr sink until one does. The idle slot is where events that
+/// also concern the model go, filled by the interactive REPL's idle-time driver. Without
+/// one, `push_idle` keeps the human line and drops the model's copy, since a headless run
+/// has no transcript for it to reach.
 ///
 /// Peer messages land in `peer_inbox` for the model to read on its next `mesh__check_inbox`,
 /// with a note in `model_notes` so it knows to look; replies to questions this node asked
@@ -5235,9 +5257,9 @@ pub(crate) struct TrackedSend<'a> {
 /// filed and read by `is_from_self`; `stop` and `rekey` leave it alone, so an entry filed
 /// before a `.mesh off` or a re-key still reads as this node's.
 ///
-/// `command_prefix` is the session's configured prefix, kept in step with the config by
+/// `command_prefix()` is the session's configured prefix, kept in step with the config by
 /// whoever writes it, so every line printed for the human shows command hints the way
-/// the human types them.
+/// the human types them. The stderr sink holds it, so its lines follow it too.
 ///
 /// `last_progress_capture` is when a progress point inside a turn last captured a
 /// snapshot, and `digest_hook` is who may regenerate the digest after one; only the
@@ -5259,7 +5281,7 @@ pub(crate) struct MeshSlot {
     user_brief: ArcSwapOption<String>,
     brief: ArcSwapOption<Brief>,
     reassembly: parking_lot::Mutex<()>,
-    notifier: ArcSwapOption<Arc<dyn NotificationSink>>,
+    notifier: Notifier,
     idle: ArcSwapOption<Arc<dyn IdleSink>>,
     envoy: ArcSwapOption<Arc<dyn EnvoySink>>,
     envoy_bodies: parking_lot::Mutex<BodyDedup>,
@@ -5275,7 +5297,6 @@ pub(crate) struct MeshSlot {
     correlations: Correlations,
     model_notes: ModelNotes,
     inbound: parking_lot::Mutex<Option<Arc<InboundStore>>>,
-    command_prefix: LivePrefix,
     last_progress_capture: parking_lot::Mutex<Option<tokio::time::Instant>>,
     pending_progress: parking_lot::Mutex<Option<MeshSnapshot>>,
     trailing_armed: AtomicBool,
@@ -5312,7 +5333,7 @@ impl MeshSlot {
     }
 
     pub(crate) fn command_prefix(&self) -> &LivePrefix {
-        &self.command_prefix
+        self.notifier.stderr.prefix()
     }
 
     pub(crate) fn limits(&self) -> &Arc<PeerLimits> {
@@ -5788,18 +5809,22 @@ impl MeshSlot {
 
     /// Installs where human-facing lines go. The interactive host installs its sink at
     /// start-up: the REPL its prompt printer, the full-screen UI a sink that writes to
-    /// the log. Headless runs (`-e`, macros, the ACP server) install nothing.
+    /// the log. Headless runs (`-e`, macros, the ACP server) install nothing and keep the
+    /// slot's stderr sink.
     pub(crate) fn set_notifier(&self, sink: Arc<dyn NotificationSink>) {
-        self.notifier.store(Some(Arc::new(sink)));
+        self.notifier.current.store(Arc::new(sink));
     }
 
     /// The interactive host (the REPL or the full-screen UI) calls this once its loop
-    /// has exited, so a line notified during teardown falls back to stderr. For the
-    /// REPL that is because nobody drains its prompt printer any more; for the
-    /// full-screen UI it is so the wind-down lines reach the exit work's captured
-    /// stderr, printed on the restored terminal, instead of only the log.
+    /// has exited. It puts the slot's stderr sink back, so a line notified during
+    /// teardown goes to stderr. For the REPL that is because nobody drains its prompt
+    /// printer any more; for the full-screen UI it is so the wind-down lines reach the
+    /// exit work's captured stderr, printed on the restored terminal, instead of only
+    /// the log.
     pub(crate) fn clear_notifier(&self) {
-        self.notifier.store(None);
+        self.notifier
+            .current
+            .store(Arc::clone(&self.notifier.default));
     }
 
     /// Installs who regenerates the digest at progress points. The interactive host
@@ -5819,22 +5844,11 @@ impl MeshSlot {
         self.digest_hook.store(None);
     }
 
-    /// Renders once, then hands the lines to the installed sink. With no sink installed
-    /// they go to stderr, so headless modes still see them. A stderr that has gone away
-    /// (the parent of a headless run closed it) loses the line rather than panicking the
-    /// task that carried it.
+    /// Renders once, then hands the lines to the current sink: the one the interactive
+    /// host installed, or the slot's stderr sink, so headless modes still see them.
     pub(crate) fn notify(&self, note: Notification) {
         let rendered = note.render();
-        match self.notifier.load_full() {
-            Some(sink) => sink.notify(rendered),
-            None => {
-                use std::io::Write as _;
-                let mut stderr = std::io::stderr().lock();
-                for line in rendered.render_notification_lines(self.command_prefix.load()) {
-                    let _ = writeln!(stderr, "{line}");
-                }
-            }
-        }
+        self.notifier.current.load_full().notify(rendered);
     }
 
     pub(crate) fn set_idle(&self, sink: Arc<dyn IdleSink>) {
@@ -5898,7 +5912,7 @@ impl MeshSlot {
 
     #[cfg(test)]
     pub(crate) fn notifier_installed(&self) -> bool {
-        self.notifier.load().is_some()
+        !Arc::ptr_eq(&*self.notifier.current.load(), &self.notifier.default)
     }
 
     /// Hands an event to the idle-time driver. With no driver installed the human line
@@ -8270,6 +8284,7 @@ mod tests {
         PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
         from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
     };
+    use crate::mesh::notify::write_lines;
     use crate::mesh::peers::PEER_TTL;
     #[cfg(unix)]
     use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
@@ -8731,8 +8746,25 @@ mod tests {
     #[test]
     fn slot_without_a_notifier_falls_back_without_panicking() {
         let slot = MeshSlot::default();
-        assert!(slot.notifier.load().is_none());
+        assert!(!slot.notifier_installed());
         slot.notify(Notification::new(Source::Mesh, "mesh is on"));
+    }
+
+    #[test]
+    fn slot_stderr_lines_spell_hints_in_a_prefix_set_after_the_slot_was_built() {
+        let slot = MeshSlot::default();
+        slot.command_prefix().store(CommandPrefix::Slash);
+        let rendered =
+            Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234").render();
+        let mut out = Vec::new();
+        write_lines(
+            &rendered.render_notification_lines(slot.notifier.stderr.prefix().load()),
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+        );
     }
 
     #[test]
@@ -8781,9 +8813,10 @@ mod tests {
         let (slot, sink) = notified_slot();
         slot.notify(Notification::new(Source::Mesh, "before"));
         assert_eq!(sink.received().len(), 1);
+        assert!(slot.notifier_installed());
 
         slot.clear_notifier();
-        assert!(slot.notifier.load().is_none());
+        assert!(!slot.notifier_installed());
         slot.notify(Notification::new(Source::Mesh, "after"));
         assert_eq!(sink.received().len(), 1);
     }
