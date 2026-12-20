@@ -8,6 +8,7 @@
 
 use super::bottom_pane::{first_line, step_highlight};
 use super::fold;
+use super::help::fitting_hint;
 use super::theme::Theme;
 use super::thread_tree::{StatusClass, Tree, TreeItem, popup_area, window_start};
 use super::throbber::Tick;
@@ -24,7 +25,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use std::collections::HashSet;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Tasks";
 const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer  q/Esc = close";
@@ -432,15 +432,6 @@ pub(super) struct RosterPopup<'a> {
     pub(super) offset: FixedOffset,
 }
 
-/// The longest hint whose text fits between the corners of a pop-up
-/// `width` columns wide.
-fn hint(width: u16) -> &'static str {
-    [HINT, NARROW_HINT]
-        .into_iter()
-        .find(|hint| hint.width() + 2 <= usize::from(width))
-        .unwrap_or(SHORT_HINT)
-}
-
 impl Widget for RosterPopup<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(*buf.area());
@@ -448,7 +439,7 @@ impl Widget for RosterPopup<'_> {
         if popup.height < 3 || popup.width < 3 {
             return;
         }
-        let hint = hint(popup.width);
+        let hint = fitting_hint(popup.width, &[HINT, NARROW_HINT, SHORT_HINT]);
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
             .title_bottom(Line::styled(hint, DIM));

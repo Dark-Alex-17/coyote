@@ -5,15 +5,23 @@
 //! borders count the lines out of view above and below.
 //! Alt+X, or a click on the panel's title, opens the whole list in a
 //! pop-up laid out like the key help, every item wrapped rather than cut.
+//! Sub-todos sit indented under their parent in both; the pop-up's
+//! highlight folds them away, and Enter on a removed item says why.
 
-use super::help::{MARGIN, hint};
+use super::bottom_pane::step_highlight;
+use super::cells::{COLLAPSED_ARROW, EXPANDED_ARROW};
+use super::fold::{self, FoldTree};
+use super::help::{MARGIN, fitting_hint};
 use super::render;
 use super::theme::{DIM, Theme};
-use crate::config::todo::{TodoItem, TodoList};
+use crate::config::todo::{TodoItem, TodoList, TodoRow, TodoStatus, drop_descendants, tree_order};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
+use std::collections::HashSet;
+use std::ops::Range;
 
 /// Narrowest frame that keeps a transcript beside the panel; under it
 /// the panel takes the whole transcript area.
@@ -22,13 +30,21 @@ const PANEL_MIN_WIDTH: u16 = 20;
 const PANEL_MAX_WIDTH: u16 = 40;
 /// Columns of an item's `[ ] ` marker, which its wrapped lines are
 /// indented by.
-const MARKER_WIDTH: u16 = 4;
+const MARKER_WIDTH: usize = 4;
+/// Columns of the fold arrow in front of a tree's rows.
+const ARROW_WIDTH: usize = 2;
+/// Widest the removal-reason box grows inside the pop-up.
+const REASON_MAX_WIDTH: u16 = 50;
+
+const REVERSED: Style = Style::new().add_modifier(Modifier::REVERSED);
 
 #[derive(Default)]
 pub(super) struct TodoPanel {
     visible: bool,
     goal: String,
     items: Vec<TodoItem>,
+    /// Ids of folded todos, shared by the panel and the pop-up.
+    folds: HashSet<usize>,
     /// The first line shown, counted in the wrapped list.
     top: usize,
     /// Lines the last frame had room for, what a page moves by.
@@ -51,13 +67,27 @@ impl TodoPanel {
         self.visible
     }
 
+    /// A new goal is a new list, read from its top with no folds;
+    /// otherwise folds on ids that no longer exist are dropped (an empty
+    /// list drops them all, since ids restart after init or clear).
     pub(super) fn set(&mut self, list: TodoList) {
-        // A new goal is a new list, read from its top.
         if list.goal != self.goal {
             self.top = 0;
+            self.folds.clear();
+        } else {
+            self.folds
+                .retain(|id| list.todos.iter().any(|todo| todo.id == *id));
         }
         self.goal = list.goal;
         self.items = list.todos;
+    }
+
+    /// The rows both views draw: tree order with folded rows' descendants
+    /// dropped. The pop-up's highlight moves over the same rows.
+    fn visible_rows(&self) -> Vec<TodoRow<'_>> {
+        drop_descendants(tree_order(&self.items), |item| {
+            self.folds.contains(&item.id)
+        })
     }
 
     /// Moves the list by `delta` lines, down when positive, within what
@@ -108,40 +138,137 @@ impl TodoPanel {
     }
 }
 
-/// The goal and every item laid out at `width`, nothing cut: an item's
-/// text wraps under itself, clear of its marker.
-fn popup_lines(goal: &str, items: &[TodoItem], width: u16, theme: &Theme) -> Vec<Line<'static>> {
+/// The goal and every row laid out at `width`, nothing cut: a sub-todo
+/// sits `indent_step` columns further in than its parent, and an item's
+/// text wraps under itself, clear of its marker. Also returns the lines
+/// each row took, in row order.
+fn item_lines(
+    goal: &str,
+    rows: &[TodoRow<'_>],
+    folds: &HashSet<usize>,
+    width: u16,
+    indent_step: usize,
+    theme: &Theme,
+) -> (Vec<Line<'static>>, Vec<Range<usize>>) {
     let mut lines = Vec::new();
     if !goal.is_empty() {
         lines.extend(render::plain_lines(goal, width, theme.heading));
     }
-    if items.is_empty() {
+    if rows.is_empty() {
         lines.extend(render::plain_lines("(no todos)", width, DIM));
     }
-    let indent = " ".repeat(usize::from(MARKER_WIDTH));
-    for item in items {
-        let (mark, style) = if item.done {
-            ("[x] ", theme.todo_done)
-        } else {
-            ("[ ] ", theme.todo_open)
+    // A flat list draws no arrow column, so it reads as it did before
+    // sub-todos existed.
+    let tree = rows.iter().any(|row| row.depth > 0 || row.descendants > 0);
+    let mut ranges = Vec::with_capacity(rows.len());
+    for row in rows {
+        let item = row.item;
+        let (mark, style) = match item.status() {
+            TodoStatus::Removed => ("[-] ", theme.todo_removed),
+            TodoStatus::Done => ("[x] ", theme.todo_done),
+            TodoStatus::Pending => ("[ ] ", theme.todo_open),
         };
-        let text = render::plain_lines(&item.desc, width.saturating_sub(MARKER_WIDTH), style);
-        for (i, line) in text.into_iter().enumerate() {
-            let lead = if i == 0 {
-                Span::styled(mark, style)
-            } else {
-                Span::raw(indent.clone())
+        let folded = row.descendants > 0 && folds.contains(&item.id);
+        let gutter = if tree {
+            let arrow = match (row.descendants > 0, folded) {
+                (false, _) => "  ",
+                (true, true) => COLLAPSED_ARROW,
+                (true, false) => EXPANDED_ARROW,
             };
-            let mut spans = vec![lead];
+            format!("{}{arrow}", " ".repeat(row.depth * indent_step))
+        } else {
+            String::new()
+        };
+        let lead = if tree {
+            row.depth * indent_step + ARROW_WIDTH + MARKER_WIDTH
+        } else {
+            MARKER_WIDTH
+        };
+        let desc = if folded {
+            format!("{} (+{})", item.desc, row.descendants)
+        } else {
+            item.desc.clone()
+        };
+        let text_width = u16::try_from(usize::from(width).saturating_sub(lead)).unwrap_or(0);
+        let start = lines.len();
+        for (i, line) in render::plain_lines(&desc, text_width, style)
+            .into_iter()
+            .enumerate()
+        {
+            let mut spans = Vec::new();
+            if i > 0 {
+                spans.push(Span::raw(" ".repeat(lead)));
+            } else {
+                if !gutter.is_empty() {
+                    spans.push(Span::raw(gutter.clone()));
+                }
+                spans.push(Span::styled(mark, style));
+            }
             spans.extend(line.spans);
             lines.push(Line::from(spans));
         }
+        ranges.push(start..lines.len());
     }
-    lines
+    (lines, ranges)
 }
 
-/// Where the todo pop-up is scrolled to. The list itself is read from the
-/// panel at each frame, so an update shows while the pop-up is open.
+/// The full tree, rows addressed by index: the full rows rather than the
+/// visible ones, so unfolding a folded row finds its first child.
+struct TodoNav<'a>(Vec<TodoRow<'a>>);
+
+impl TodoNav<'_> {
+    fn position(&self, id: usize) -> Option<usize> {
+        self.0.iter().position(|row| row.item.id == id)
+    }
+}
+
+impl FoldTree for TodoNav<'_> {
+    type At = usize;
+    type Key = usize;
+
+    fn fold_key(&self, at: usize) -> usize {
+        self.0[at].item.id
+    }
+
+    /// The nearest earlier row with a smaller depth.
+    fn parent(&self, at: usize) -> Option<usize> {
+        let depth = self.0[at].depth;
+        (0..at).rev().find(|&i| self.0[i].depth < depth)
+    }
+
+    fn first_child(&self, at: usize) -> Option<usize> {
+        (self.0[at].descendants > 0).then_some(at + 1)
+    }
+}
+
+/// The hint for a pop-up `width` columns wide; Enter only does something
+/// on a removed row, so only then is it offered.
+fn popup_hint(width: u16, on_removed: bool) -> &'static str {
+    if on_removed {
+        fitting_hint(
+            width,
+            &[
+                "j/k move  h/l fold  Enter why removed  q/Esc close",
+                "Enter why removed  q/Esc close",
+                "Enter why removed",
+            ],
+        )
+    } else {
+        fitting_hint(
+            width,
+            &[
+                "j/k move  h/l fold  Space toggle  PgUp/Dn page  q/Esc close",
+                "j/k move  h/l fold  q/Esc close",
+                "q/Esc close",
+            ],
+        )
+    }
+}
+
+/// Where the todo pop-up is scrolled to and which item it highlights.
+/// The list itself is read from the panel at each frame, so an update
+/// shows while the pop-up is open; the highlight is reconciled with it
+/// lazily, at the next frame or key.
 #[derive(Debug, Default)]
 pub(super) struct TodoPopup {
     top: usize,
@@ -149,9 +276,111 @@ pub(super) struct TodoPopup {
     page: usize,
     /// The last frame's text length, which the scroll is clamped to.
     last_total: usize,
+    /// Highlighted todo id; None before the first resolve or for an
+    /// empty list.
+    selected: Option<usize>,
+    /// Visible-row index of the highlight, used when its id disappears.
+    selected_row: usize,
+    /// Set by highlight moves; the next frame scrolls just enough to
+    /// show the highlight.
+    pin: bool,
+    /// The removal-reason box is open over the highlighted row. Read for
+    /// key routing, so between an update and the next frame it can still
+    /// be true for a row that is gone; keys then follow the box on screen.
+    pub(super) reason_open: bool,
 }
 
 impl TodoPopup {
+    /// Re-resolves the highlight against the panel's current rows and
+    /// returns them: a still-visible id is kept; otherwise the row at
+    /// `selected_row` is taken, clamped to the last row (the first row
+    /// when nothing was selected yet). Closes the reason box when the
+    /// highlighted row is gone or no longer removed.
+    fn resolve<'p>(&mut self, panel: &'p TodoPanel) -> Vec<TodoRow<'p>> {
+        let rows = panel.visible_rows();
+        let at = self
+            .selected
+            .and_then(|id| rows.iter().position(|row| row.item.id == id))
+            .or_else(|| {
+                rows.len()
+                    .checked_sub(1)
+                    .map(|last| self.selected_row.min(last))
+            });
+        self.selected_row = at.unwrap_or(0);
+        self.selected = at.map(|at| rows[at].item.id);
+        if !at.is_some_and(|at| rows[at].item.is_removed()) {
+            self.reason_open = false;
+        }
+        rows
+    }
+
+    pub(super) fn move_highlight(&mut self, delta: i32, panel: &TodoPanel) {
+        let rows = self.resolve(panel);
+        if rows.is_empty() {
+            return;
+        }
+        let at = step_highlight(self.selected_row, delta, rows.len());
+        self.selected_row = at;
+        self.selected = Some(rows[at].item.id);
+        self.pin = true;
+    }
+
+    /// Folds the highlighted todo; one folded already, or with no
+    /// sub-todos, hands the highlight to its parent.
+    pub(super) fn fold_selected(&mut self, panel: &mut TodoPanel) {
+        self.resolve(panel);
+        let Some(id) = self.selected else {
+            return;
+        };
+        let nav = TodoNav(tree_order(&panel.items));
+        if let Some(at) = nav.position(id)
+            && let Some(parent) = fold::fold(&nav, &mut panel.folds, at)
+        {
+            self.selected = Some(nav.fold_key(parent));
+        }
+        self.pin = true;
+    }
+
+    /// Unfolds the highlighted todo; one already open hands the highlight
+    /// to its first sub-todo.
+    pub(super) fn unfold_selected(&mut self, panel: &mut TodoPanel) {
+        self.resolve(panel);
+        let Some(id) = self.selected else {
+            return;
+        };
+        let nav = TodoNav(tree_order(&panel.items));
+        if let Some(at) = nav.position(id)
+            && let Some(child) = fold::unfold(&nav, &mut panel.folds, at)
+        {
+            self.selected = Some(nav.fold_key(child));
+        }
+        self.pin = true;
+    }
+
+    pub(super) fn toggle_selected_fold(&mut self, panel: &mut TodoPanel) {
+        self.resolve(panel);
+        let Some(id) = self.selected else {
+            return;
+        };
+        let nav = TodoNav(tree_order(&panel.items));
+        if let Some(at) = nav.position(id) {
+            fold::toggle(&nav, &mut panel.folds, at);
+        }
+        self.pin = true;
+    }
+
+    /// Opens the reason box when the highlighted todo is removed.
+    pub(super) fn show_reason(&mut self, panel: &TodoPanel) {
+        let rows = self.resolve(panel);
+        self.reason_open = self
+            .selected
+            .is_some_and(|_| rows[self.selected_row].item.is_removed());
+    }
+
+    pub(super) fn close_reason(&mut self) {
+        self.reason_open = false;
+    }
+
     pub(super) fn scroll(&mut self, delta: i32) {
         let top = self
             .top
@@ -214,16 +443,35 @@ impl Widget for TodoPopupView<'_> {
         if area.is_empty() {
             return;
         }
+        let popup = self.popup;
+        let rows = popup.resolve(self.panel);
+        let highlighted = popup.selected.map(|_| rows[popup.selected_row].item);
+        let on_removed = highlighted.is_some_and(TodoItem::is_removed);
         let block = Block::bordered()
             .title(Span::styled("Todo", self.theme.heading))
-            .title_bottom(Line::styled(hint(area.width), DIM));
+            .title_bottom(Line::styled(popup_hint(area.width, on_removed), DIM));
         let inner = block.inner(area);
-        let text = popup_lines(&self.panel.goal, &self.panel.items, inner.width, self.theme);
+        let (text, ranges) = item_lines(
+            &self.panel.goal,
+            &rows,
+            &self.panel.folds,
+            inner.width,
+            2,
+            self.theme,
+        );
         let total = text.len();
-        let rows = usize::from(inner.height);
-        let popup = self.popup;
-        popup.page = rows.max(1);
+        let height = usize::from(inner.height);
+        let lit = popup.selected.map(|_| ranges[popup.selected_row].clone());
+        popup.page = height.max(1);
         popup.last_total = total;
+        if std::mem::take(&mut popup.pin)
+            && let Some(lit) = &lit
+        {
+            if lit.end > popup.top + height {
+                popup.top = lit.end - height;
+            }
+            popup.top = popup.top.min(lit.start);
+        }
         popup.top = popup.top.min(popup.bottom());
         Clear.render(area, buf);
         buf.set_style(area, self.theme.surface_raised);
@@ -232,13 +480,72 @@ impl Widget for TodoPopupView<'_> {
             return;
         }
         let start = popup.top;
-        let end = (start + rows).min(total);
+        let end = (start + height).min(total);
         let position = format!("{}-{end}/{total}", (start + 1).min(end));
         block
             .title(Line::styled(position, DIM).right_aligned())
             .render(area, buf);
-        let visible: Vec<Line<'static>> = text.into_iter().skip(start).take(rows).collect();
+        let visible: Vec<Line<'static>> = text.into_iter().skip(start).take(height).collect();
         Paragraph::new(visible).render(inner, buf);
+        if let Some(lit) = lit {
+            for line in lit.start.max(start)..lit.end.min(end) {
+                let y = inner.y + u16::try_from(line - start).unwrap_or(u16::MAX);
+                buf.set_style(
+                    Rect {
+                        y,
+                        height: 1,
+                        ..inner
+                    },
+                    REVERSED,
+                );
+            }
+        }
+        if popup.reason_open
+            && let Some(removal) = highlighted.and_then(|item| item.removed.as_ref())
+        {
+            let title = match removal.removed_with {
+                Some(ancestor) => format!("Removed with todo {ancestor}"),
+                None => "Removed".to_string(),
+            };
+            ReasonBox {
+                title,
+                reason: &removal.reason,
+                theme: self.theme,
+            }
+            .render(inner, buf);
+        }
+    }
+}
+
+/// Why a todo was removed, in a small box centred over the list.
+struct ReasonBox<'a> {
+    title: String,
+    reason: &'a str,
+    theme: &'a Theme,
+}
+
+impl Widget for ReasonBox<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let width = area.width.saturating_sub(4).min(REASON_MAX_WIDTH);
+        if width < 3 {
+            return;
+        }
+        let body = render::plain_lines(self.reason, width - 2, self.theme.todo_open);
+        let height = u16::try_from(body.len() + 2)
+            .unwrap_or(u16::MAX)
+            .min(area.height);
+        let boxed = Rect::new(
+            area.x + (area.width - width) / 2,
+            area.y + (area.height - height) / 2,
+            width,
+            height,
+        );
+        Clear.render(boxed, buf);
+        buf.set_style(boxed, self.theme.surface_raised);
+        let block = Block::bordered().title(Span::styled(self.title, self.theme.heading));
+        let inner = block.inner(boxed);
+        block.render(boxed, buf);
+        Paragraph::new(body).render(inner, buf);
     }
 }
 
@@ -261,29 +568,14 @@ impl Widget for TodoView<'_> {
             block.render(area, buf);
             return;
         }
-        let mut lines = Vec::new();
-        if !panel.goal.is_empty() {
-            lines.extend(render::plain_lines(
-                &panel.goal,
-                inner.width,
-                self.theme.heading,
-            ));
-        }
-        if panel.items.is_empty() {
-            lines.extend(render::plain_lines("(no todos)", inner.width, DIM));
-        }
-        for item in &panel.items {
-            let (mark, style) = if item.done {
-                ("x", self.theme.todo_done)
-            } else {
-                (" ", self.theme.todo_open)
-            };
-            lines.extend(render::plain_lines(
-                &format!("[{mark}] {}", item.desc),
-                inner.width,
-                style,
-            ));
-        }
+        let (lines, _) = item_lines(
+            &panel.goal,
+            &panel.visible_rows(),
+            &panel.folds,
+            inner.width,
+            1,
+            self.theme,
+        );
         let rows = usize::from(inner.height);
         panel.page = rows;
         panel.last_total = lines.len();
@@ -306,6 +598,7 @@ impl Widget for TodoView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::todo::Removal;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -318,7 +611,7 @@ mod tests {
     }
 
     #[test]
-    fn items_replace_the_list_but_keep_the_goal() {
+    fn an_update_with_the_same_goal_replaces_the_items() {
         let mut panel = TodoPanel::default();
         panel.set(list(
             "ship it",
@@ -359,6 +652,32 @@ mod tests {
                 ..Default::default()
             })
             .collect()
+    }
+
+    fn child(id: usize, parent: Option<usize>) -> TodoItem {
+        TodoItem {
+            id,
+            desc: format!("step {id}"),
+            parent,
+            ..Default::default()
+        }
+    }
+
+    /// 1 holds 2, 2 holds 3; 4 stands alone, removed.
+    fn nested() -> Vec<TodoItem> {
+        vec![
+            child(1, None),
+            child(2, Some(1)),
+            child(3, Some(2)),
+            TodoItem {
+                done: true,
+                removed: Some(Removal {
+                    reason: "not needed".to_string(),
+                    removed_with: None,
+                }),
+                ..child(4, None)
+            },
+        ]
     }
 
     /// The panel drawn into a 24x7 frame: five rows inside the border.
@@ -451,6 +770,56 @@ mod tests {
         assert!(!panel.title_contains(3, 0), "a hidden panel has no title");
     }
 
+    /// Five levels in the narrowest side panel still leave the deepest
+    /// item a column of text.
+    #[test]
+    fn five_levels_fit_a_twenty_column_panel() {
+        let mut panel = TodoPanel::default();
+        panel.toggle();
+        panel.set(list(
+            "",
+            (1..=5)
+                .map(|id| child(id, id.checked_sub(1).filter(|&parent| parent > 0)))
+                .collect(),
+        ));
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        let theme = Theme::fallback(false);
+        terminal
+            .draw(|frame| frame.render_widget(panel.view(&theme), frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y: u16| -> String { (0..20).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert!(row(5).contains("[ ] step 5"), "{buffer:?}");
+    }
+
+    #[test]
+    fn folds_survive_an_update_with_the_same_goal_and_ids() {
+        let mut panel = TodoPanel::default();
+        panel.set(list("goal", nested()));
+        panel.folds.insert(1);
+        panel.set(list("goal", nested()));
+        assert_eq!(panel.folds, HashSet::from([1]));
+        assert_eq!(panel.visible_rows().len(), 2);
+    }
+
+    #[test]
+    fn an_empty_list_clears_the_folds() {
+        let mut panel = TodoPanel::default();
+        panel.set(list("goal", nested()));
+        panel.folds.insert(1);
+        panel.set(list("goal", Vec::new()));
+        assert!(panel.folds.is_empty());
+    }
+
+    #[test]
+    fn a_new_goal_clears_the_folds() {
+        let mut panel = TodoPanel::default();
+        panel.set(list("goal", nested()));
+        panel.folds.insert(1);
+        panel.set(list("another goal", nested()));
+        assert!(panel.folds.is_empty());
+    }
+
     fn texts(lines: &[Line<'_>]) -> Vec<String> {
         lines.iter().map(Line::to_string).collect()
     }
@@ -458,7 +827,7 @@ mod tests {
     /// The pop-up's list keeps every word of an item, wrapped under its
     /// text and clear of the marker, with the goal first.
     #[test]
-    fn popup_lines_wrap_items_under_their_text() {
+    fn the_row_builder_wraps_items_under_their_text() {
         let theme = Theme::fallback(false);
         let items = vec![
             TodoItem {
@@ -473,7 +842,8 @@ mod tests {
                 ..Default::default()
             },
         ];
-        let lines = popup_lines("ship it", &items, 16, &theme);
+        let folds = HashSet::new();
+        let (lines, _) = item_lines("ship it", &tree_order(&items), &folds, 16, 2, &theme);
         assert_eq!(
             texts(&lines),
             [
@@ -488,7 +858,43 @@ mod tests {
         assert_eq!(lines[0].spans[0].style, theme.heading);
         assert_eq!(lines[1].spans[0].style, theme.todo_done);
         assert_eq!(lines[3].spans[0].style, theme.todo_open);
-        assert_eq!(texts(&popup_lines("", &[], 16, &theme)), ["(no todos)"]);
+        let (lines, _) = item_lines("", &[], &folds, 16, 2, &theme);
+        assert_eq!(texts(&lines), ["(no todos)"]);
+    }
+
+    /// A tree indents each level, draws a fold arrow on a parent and
+    /// counts what a folded one hides, and marks a removed item.
+    #[test]
+    fn the_row_builder_indents_a_tree_and_counts_what_a_fold_hides() {
+        let theme = Theme::fallback(false);
+        let items = nested();
+        let rows = tree_order(&items);
+        let (lines, ranges) = item_lines("", &rows, &HashSet::new(), 40, 2, &theme);
+        assert_eq!(
+            texts(&lines),
+            [
+                format!("{EXPANDED_ARROW}[ ] step 1"),
+                format!("  {EXPANDED_ARROW}[ ] step 2"),
+                "      [ ] step 3".to_string(),
+                "  [-] step 4".to_string(),
+            ]
+        );
+        assert_eq!(ranges, [0..1, 1..2, 2..3, 3..4]);
+        assert_eq!(lines[3].spans[1].style, theme.todo_removed);
+        let folds = HashSet::from([1]);
+        let panel = TodoPanel {
+            items,
+            folds,
+            ..TodoPanel::default()
+        };
+        let (lines, _) = item_lines("", &panel.visible_rows(), &panel.folds, 40, 2, &theme);
+        assert_eq!(
+            texts(&lines),
+            [
+                format!("{COLLAPSED_ARROW}[ ] step 1 (+2)"),
+                "  [-] step 4".to_string(),
+            ]
+        );
     }
 
     /// The pop-up drawn into a 30x8 frame: a margin and a border leave
@@ -552,5 +958,147 @@ mod tests {
         assert!(draw_popup(&mut popup, &panel)[1].contains("3-6/10"));
         popup.half_page(-1);
         assert_eq!(popup.top, 0);
+    }
+
+    /// The pop-up over `items` with its first frame drawn.
+    fn opened(items: Vec<TodoItem>) -> (TodoPanel, TodoPopup) {
+        let mut panel = TodoPanel::default();
+        panel.set(list("goal", items));
+        let mut popup = TodoPopup::default();
+        draw_popup(&mut popup, &panel);
+        (panel, popup)
+    }
+
+    #[test]
+    fn the_highlight_starts_on_the_first_row() {
+        let (_, popup) = opened(nested());
+        assert_eq!(popup.selected, Some(1));
+        assert_eq!(popup.selected_row, 0);
+    }
+
+    /// h on an open parent folds it, and again climbs to its parent.
+    #[test]
+    fn h_folds_an_open_parent_then_moves_to_its_parent() {
+        let (mut panel, mut popup) = opened(nested());
+        popup.move_highlight(1, &panel);
+        popup.fold_selected(&mut panel);
+        assert_eq!(popup.selected, Some(2));
+        assert_eq!(panel.folds, HashSet::from([2]));
+        let shown: Vec<usize> = panel.visible_rows().iter().map(|r| r.item.id).collect();
+        assert_eq!(shown, [1, 2, 4]);
+        popup.fold_selected(&mut panel);
+        assert_eq!(popup.selected, Some(1));
+        assert_eq!(panel.folds, HashSet::from([2]));
+    }
+
+    /// l on a folded parent unfolds it, and again moves to its first child.
+    #[test]
+    fn l_unfolds_a_folded_parent_then_moves_to_its_first_child() {
+        let (mut panel, mut popup) = opened(nested());
+        panel.folds.insert(1);
+        popup.unfold_selected(&mut panel);
+        assert!(panel.folds.is_empty());
+        assert_eq!(popup.selected, Some(1));
+        popup.unfold_selected(&mut panel);
+        assert_eq!(popup.selected, Some(2));
+    }
+
+    #[test]
+    fn space_toggles_the_highlighted_fold() {
+        let (mut panel, mut popup) = opened(nested());
+        popup.toggle_selected_fold(&mut panel);
+        assert_eq!(panel.folds, HashSet::from([1]));
+        popup.toggle_selected_fold(&mut panel);
+        assert!(panel.folds.is_empty());
+        assert_eq!(popup.selected, Some(1));
+    }
+
+    /// Moving past the last row on screen scrolls just enough to show
+    /// the highlight.
+    #[test]
+    fn the_highlight_stays_in_view() {
+        let (panel, mut popup) = opened(items(9));
+        for _ in 0..5 {
+            popup.move_highlight(1, &panel);
+        }
+        let rows = draw_popup(&mut popup, &panel);
+        assert_eq!(popup.selected, Some(6));
+        assert!(rows[5].contains("step 6"), "{rows:#?}");
+        assert!(rows[1].contains("4-7/10"), "{rows:#?}");
+    }
+
+    /// When the highlighted item goes, the highlight takes the row now
+    /// at its place, or the last row when the list got shorter.
+    #[test]
+    fn a_vanished_highlight_moves_to_the_row_at_its_place() {
+        let (mut panel, mut popup) = opened(items(5));
+        popup.move_highlight(2, &panel);
+        let mut fewer = items(5);
+        fewer.remove(2);
+        panel.set(list("goal", fewer));
+        draw_popup(&mut popup, &panel);
+        assert_eq!(popup.selected, Some(4));
+        panel.set(list("goal", items(2)));
+        draw_popup(&mut popup, &panel);
+        assert_eq!(popup.selected, Some(2));
+    }
+
+    /// Paging and the wheel move the list, never the highlight.
+    #[test]
+    fn scrolling_leaves_the_highlight_where_it_was() {
+        let (panel, mut popup) = opened(items(9));
+        popup.page(1);
+        popup.scroll(1);
+        draw_popup(&mut popup, &panel);
+        assert!(popup.top > 0);
+        assert_eq!(popup.selected, Some(1));
+    }
+
+    /// Enter opens the reason only on a removed item; any other row
+    /// leaves the box shut.
+    #[test]
+    fn the_reason_box_opens_only_on_a_removed_row() {
+        let (panel, mut popup) = opened(nested());
+        popup.show_reason(&panel);
+        assert!(!popup.reason_open);
+        popup.move_highlight(3, &panel);
+        popup.show_reason(&panel);
+        assert!(popup.reason_open);
+        let rows = draw_popup(&mut popup, &panel);
+        assert!(rows.iter().any(|row| row.contains("Removed")), "{rows:#?}");
+        assert!(
+            rows.iter().any(|row| row.contains("not needed")),
+            "{rows:#?}"
+        );
+        popup.close_reason();
+        assert!(!popup.reason_open);
+    }
+
+    /// The hint offers Enter only while a removed row is highlighted.
+    #[test]
+    fn the_hint_offers_enter_only_on_a_removed_row() {
+        let mut terminal = Terminal::new(TestBackend::new(60, 10)).unwrap();
+        let theme = Theme::fallback(false);
+        let (panel, mut popup) = opened(nested());
+        let mut hint_row = |popup: &mut TodoPopup| -> String {
+            terminal
+                .draw(|frame| frame.render_widget(popup.view(&panel, &theme), frame.area()))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            (0..60).map(|x| buffer[(x, 8)].symbol()).collect()
+        };
+        assert!(!hint_row(&mut popup).contains("Enter"));
+        popup.move_highlight(3, &panel);
+        let hint = hint_row(&mut popup);
+        assert!(hint.contains("Enter why removed"), "{hint}");
+    }
+
+    /// Every hint fits whole on the pop-up at 80 and 40 columns.
+    #[test]
+    fn every_popup_hint_fits_at_both_snapshot_widths() {
+        assert!(popup_hint(78, false).starts_with("j/k move  h/l fold  Space"));
+        assert_eq!(popup_hint(38, false), "j/k move  h/l fold  q/Esc close");
+        assert!(popup_hint(78, true).starts_with("j/k move  h/l fold  Enter"));
+        assert_eq!(popup_hint(38, true), "Enter why removed  q/Esc close");
     }
 }

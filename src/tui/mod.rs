@@ -423,7 +423,9 @@ impl Overlay {
             Overlay::Help(_) => OverlayKind::Help,
             Overlay::Tasks(_) => OverlayKind::Tasks,
             Overlay::Threads(_) => OverlayKind::Threads,
-            Overlay::Todo(_) => OverlayKind::Todo,
+            Overlay::Todo(popup) => OverlayKind::Todo {
+                reason_open: popup.reason_open,
+            },
             Overlay::Notices(center) => center.kind(),
             Overlay::Popup(popup) => OverlayKind::Popup(popup.pane()),
             Overlay::SignIn(popup) => OverlayKind::SignIn(popup.pane()),
@@ -2268,7 +2270,7 @@ impl App {
                         OverlayKind::Help
                         | OverlayKind::Tasks
                         | OverlayKind::Threads
-                        | OverlayKind::Todo
+                        | OverlayKind::Todo { .. }
                         | OverlayKind::Notices
                         | OverlayKind::Notice(_)
                         | OverlayKind::Popup(_)
@@ -2820,9 +2822,39 @@ impl App {
                 }
                 None
             }
-            Action::TodoPopupScroll(delta) => {
+            Action::TodoPopupMove(delta) => {
                 if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
-                    popup.scroll(delta);
+                    popup.move_highlight(delta, &self.todo);
+                }
+                None
+            }
+            Action::TodoPopupFold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.fold_selected(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupUnfold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.unfold_selected(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupToggleFold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.toggle_selected_fold(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupShowReason => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.show_reason(&self.todo);
+                }
+                None
+            }
+            Action::TodoReasonClose => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.close_reason();
                 }
                 None
             }

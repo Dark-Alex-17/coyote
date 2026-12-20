@@ -12,7 +12,7 @@ fn half_page_overlays() -> [HalfPageOverlay; 4] {
             |harness| {
                 harness.app.handle_key(alt(KeyCode::Char('x')));
             },
-            OverlayKind::Todo,
+            OverlayKind::Todo { reason_open: false },
         ),
         (
             "the tasks pop-up",

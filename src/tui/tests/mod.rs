@@ -13,6 +13,7 @@ mod rewind;
 mod rich_blocks;
 mod run_loop;
 mod runs;
+mod todo_tree;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
@@ -6582,7 +6583,7 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
             matches!(harness.app.overlay, Some(Overlay::Todo(_))),
             "{close:?}"
         );
-        assert!(frame.contains("j/k scroll"), "{frame}");
+        assert!(frame.contains("j/k move  h/l fold"), "{frame}");
         assert!(frame.contains("[x] wire the panel"), "{frame}");
         assert!(!harness.app.todo.visible(), "the pop-up showed the panel");
 
@@ -6596,7 +6597,7 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
         let frame = harness.draw();
         assert!(harness.app.overlay.is_none(), "{close:?}");
         assert!(harness.app.overlay_stack.is_empty(), "{close:?}");
-        assert!(!frame.contains("j/k scroll"), "{close:?}: {frame}");
+        assert!(!frame.contains("j/k move  h/l fold"), "{close:?}: {frame}");
         assert_eq!(harness.app.composer_text(), "half a prompt", "{close:?}");
         assert!(!harness.app.todo.visible(), "{close:?}");
         harness.type_text("q");
@@ -6617,7 +6618,7 @@ fn a_click_on_the_todo_panels_title_opens_the_popup() {
     assert!(harness.app.overlay.is_none(), "a click under the title");
     harness.app.handle_input(click(0));
     assert!(matches!(harness.app.overlay, Some(Overlay::Todo(_))));
-    assert!(harness.draw().contains("j/k scroll"));
+    assert!(harness.draw().contains("j/k move  h/l fold"));
     harness.press(KeyCode::Esc);
     assert!(harness.app.overlay.is_none());
     assert!(harness.app.todo.visible());
@@ -6646,7 +6647,8 @@ fn a_long_todo_item_wraps_whole_in_the_popup() {
     assert!(frame.contains("[ ] word01"), "{frame}");
 }
 
-/// j and k, PgDn, Home and End and the wheel scroll the pop-up's list.
+/// j and k move the highlight, scrolling only to keep it in view; PgDn,
+/// Home and End and the wheel scroll the pop-up's list.
 #[test]
 fn the_todo_popup_scrolls_by_keys_and_the_wheel() {
     let mut harness = Harness::standalone(80, 24);
@@ -6660,8 +6662,14 @@ fn the_todo_popup_scrolls_by_keys_and_the_wheel() {
     assert!(frame.contains(first) && !frame.contains(last), "{frame}");
     assert!(frame.contains("/40"), "{frame}");
     harness.press(KeyCode::Char('j'));
+    assert!(harness.draw().contains(first), "j scrolled the list");
+    for _ in 0..30 {
+        harness.press(KeyCode::Char('j'));
+    }
     assert!(!harness.draw().contains(first));
-    harness.press(KeyCode::Char('k'));
+    for _ in 0..31 {
+        harness.press(KeyCode::Char('k'));
+    }
     assert!(harness.draw().contains(first));
     harness.press(KeyCode::PageDown);
     assert!(!harness.draw().contains(first));
