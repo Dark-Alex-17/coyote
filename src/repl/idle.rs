@@ -21,11 +21,11 @@ use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
     SyncSchedule,
 };
-use crate::mesh::notify::{Notification, Source};
-use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
-use crate::supervisor::notification::{
-    MESH_NOTIFICATION_QUEUE_CAPACITY, SystemNotification, mesh_events_dropped,
+use crate::mesh::notify::{
+    MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
 };
+use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
+use crate::supervisor::notification::SystemNotification;
 
 use log::{debug, warn};
 use parking_lot::RwLock;
@@ -561,11 +561,11 @@ mod tests {
     use crate::mesh::idle::{
         IDLE_COALESCE_MAX_PEERS, IDLE_NOTIFY_BURST, IDLE_NOTIFY_REFILL_INTERVAL,
     };
-    use crate::mesh::notify::{NotificationSink, RenderedNotification};
-    use crate::supervisor::Supervisor;
-    use crate::supervisor::notification::{
-        Channel, MESH_EVENTS_DROPPED_EVENT, NotificationQueue, mesh_notification,
+    use crate::mesh::notify::{
+        MESH_EVENTS_DROPPED_EVENT, NotificationSink, RenderedNotification, mesh_notification,
     };
+    use crate::supervisor::Supervisor;
+    use crate::supervisor::notification::{Channel, NotificationQueue};
     use std::sync::mpsc as std_mpsc;
     use std::thread;
     use tokio::time::sleep;

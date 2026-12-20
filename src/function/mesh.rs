@@ -33,6 +33,7 @@ use crate::mesh::{
 };
 use crate::repl::mesh::envoy_memory_text;
 use crate::supervisor::mailbox::EnvelopePayload;
+use crate::supervisor::notification::SystemNotification;
 use crate::utils::untrusted_content::{wrap, wrap_own, wrap_short};
 use crate::utils::wait_user_interrupt;
 
@@ -844,6 +845,20 @@ pub(crate) fn merge_slot_notes(ctx: &RequestContext) {
     for note in ctx.app.mesh.take_model_notes() {
         ctx.notification_queue.push_mesh(note.with_hints_in(prefix));
     }
+}
+
+/// The mesh's share of a tool batch's `system_notifications`: the slot's notes merged
+/// onto the context queue, then every mesh entry that queue holds, appended to `out` as
+/// the model reads them. It runs before the rest of the queue drains, which keeps mesh
+/// entries ahead of the others.
+pub(crate) fn mesh_notification_pass(ctx: &RequestContext, out: &mut Vec<Value>) {
+    merge_slot_notes(ctx);
+    out.extend(
+        ctx.notification_queue
+            .drain_mesh()
+            .iter()
+            .map(SystemNotification::to_value),
+    );
 }
 
 fn required_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -3039,7 +3054,10 @@ mod tests {
         Disposition, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
         to_request_body,
     };
-    use crate::mesh::notify::{NotificationSink, RenderedNotification};
+    use crate::mesh::notify::{
+        MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY, NotificationSink,
+        RenderedNotification,
+    };
     use crate::mesh::pending::{
         INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore,
         PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingStore,
@@ -3049,9 +3067,6 @@ mod tests {
     use crate::mesh::{Rfc3339, hex_lower};
     use crate::source_scan;
     use crate::supervisor::escalation::EscalationRequest;
-    use crate::supervisor::notification::{
-        MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY,
-    };
     use crate::utils::untrusted_content::{begin_line, end_line, short_begin_line, short_end_line};
 
     use parking_lot::RwLock;

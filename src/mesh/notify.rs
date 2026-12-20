@@ -1,10 +1,12 @@
-//! One human-facing line for the terminal. This is the channel peers reach the
-//! person at the keyboard through; it is separate from
-//! `crate::supervisor::notification`, whose `SystemNotification` queue is
-//! merged into tool results for the model to read. Nothing here goes to the model.
+//! The mesh's two outputs. Most of this module builds the human-facing lines for the
+//! terminal, the channel peers reach the person at the keyboard through; none of those
+//! lines is ever sent to the model. The constructors at the end build the mesh entries
+//! of the model-bound `system_notifications` channel; the queue that holds them until a
+//! tool result carries them is `crate::supervisor::notification`.
 
 use crate::config::{CommandPrefix, LivePrefix};
 use crate::mesh::display_chars;
+use crate::supervisor::notification::{Channel, SystemNotification};
 
 use std::borrow::Cow;
 use std::fmt;
@@ -499,6 +501,46 @@ impl NotificationSink for StderrNotifier {
         let lines = rendered.render_notification_lines(self.prefix.load());
         write_lines(&lines, &mut std::io::stderr().lock());
     }
+}
+
+pub(crate) fn mesh_notification(
+    event: &'static str,
+    id: &str,
+    tool_or_agent: &str,
+    success: bool,
+    next_action: String,
+) -> SystemNotification {
+    SystemNotification::task(
+        event,
+        id,
+        tool_or_agent,
+        success,
+        next_action,
+        Channel::Mesh,
+    )
+}
+
+/// Mesh events a queue holds before the oldest are dropped. Supervisor events are not
+/// capped here: each one is backed by a registered handle, which bounds them already.
+pub(crate) const MESH_NOTIFICATION_QUEUE_CAPACITY: usize = 64;
+/// Event name of the one-line summary that stands in for mesh events dropped on the
+/// way to the model, whichever bound dropped them.
+pub(crate) const MESH_EVENTS_DROPPED_EVENT: &str = "mesh_events_dropped";
+
+/// The summary that stands in for `dropped` mesh events. It reports a loss the model
+/// cannot act on, so its status is informational rather than a failure. `reporter` names
+/// the bound that dropped them; `where_lost` completes "N older mesh events were dropped".
+pub(crate) fn mesh_events_dropped(
+    dropped: usize,
+    reporter: &str,
+    where_lost: &str,
+) -> SystemNotification {
+    let text = if dropped == 1 {
+        format!("1 older mesh event was dropped {where_lost}")
+    } else {
+        format!("{dropped} older mesh events were dropped {where_lost}")
+    };
+    mesh_notification(MESH_EVENTS_DROPPED_EVENT, "mesh", reporter, true, text)
 }
 
 #[cfg(test)]

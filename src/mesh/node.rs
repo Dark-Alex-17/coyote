@@ -55,7 +55,9 @@ use crate::mesh::message::{
     SendError, SendOutcome, collect_next_action, from_received_body, is_farewell_as_kept,
     is_wire_id, unix_now,
 };
-use crate::mesh::notify::{NoticeText, Notification, NotificationSink, Source, StderrNotifier};
+use crate::mesh::notify::{
+    NoticeText, Notification, NotificationSink, Source, StderrNotifier, mesh_notification,
+};
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
     PeerChange, PeerRecord, PeerSighting, PeerTable,
@@ -103,7 +105,7 @@ use crate::mesh::{
     mesh_cache_dir,
 };
 use crate::render::{QuotingError, error_notice};
-use crate::supervisor::notification::{SystemNotification, mesh_notification};
+use crate::supervisor::notification::SystemNotification;
 
 use anyhow::{Context, Result, anyhow, bail};
 use arc_swap::{ArcSwap, ArcSwapOption};
@@ -8826,15 +8828,13 @@ mod tests {
             source: Source::Message,
             text: text.into(),
             origin: Origin::Peer("deadbeef".into()),
-            model_note: Some(Box::new(
-                crate::supervisor::notification::mesh_notification(
-                    "mesh_message",
-                    "deadbeef",
-                    "peer",
-                    true,
-                    "read it".into(),
-                ),
-            )),
+            model_note: Some(Box::new(crate::mesh::notify::mesh_notification(
+                "mesh_message",
+                "deadbeef",
+                "peer",
+                true,
+                "read it".into(),
+            ))),
         }
     }
 
