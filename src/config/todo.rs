@@ -573,6 +573,16 @@ mod tests {
     }
 
     #[test]
+    fn an_item_saved_before_sub_todos_loads_as_a_pending_root() {
+        let item: TodoItem =
+            serde_json::from_str(r#"{"id":1,"description":"x","done":false}"#).unwrap();
+
+        assert_eq!(item.parent, None);
+        assert_eq!(item.removed, None);
+        assert_eq!(item.status(), TodoStatus::Pending);
+    }
+
+    #[test]
     fn add_puts_a_child_under_its_parent_with_increasing_ids() {
         let mut list = TodoList::new("Goal");
         assert_eq!(list.add("parent", None), Ok(1));

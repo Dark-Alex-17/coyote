@@ -11639,7 +11639,7 @@ mod tests {
     use crate::config::reserved_agents::{
         BuiltinAgentUnavailable, BuiltinSourceGuard, FixedDirSource,
     };
-    use crate::config::todo::TodoList;
+    use crate::config::todo::{TodoError, TodoList};
     use crate::config::tool_scope::test_fixtures::{FixtureServer, fixture_runtime};
     use crate::config::{AppState, SESSIONS_DIR_NAME, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
     use crate::function::jobs::RingBuf;
@@ -12749,29 +12749,39 @@ mod tests {
     #[serial]
     fn edit_todos_publishes_root_list_changes_and_syncs_saved_changes() {
         const PROBE: &str = "edit-todos-probe-x7x";
-        type Edit = fn(&mut TodoState);
-        let edits: [(&str, Edit, bool, bool); 4] = [
+        type Edit = fn(&mut TodoState) -> Result<(), TodoError>;
+        type Case = (&'static str, Edit, Result<(), TodoError>, bool, bool);
+        let edits: [Case; 4] = [
             (
                 "list change",
-                |t| {
-                    t.add("edit-todos-added-x7x", None).unwrap();
-                },
+                |t| t.add("edit-todos-added-x7x", None).map(|_| ()),
+                Ok(()),
                 true,
                 true,
             ),
             (
                 "rejected edit",
-                |t| assert!(t.add("edit-todos-added-x7x", Some(99)).is_err()),
+                |t| t.add("edit-todos-added-x7x", Some(99)).map(|_| ()),
+                Err(TodoError::ParentNotFound(99)),
                 false,
                 false,
             ),
-            ("pause-only change", |t| t.pause("why"), false, true),
-            ("no change", |_| {}, false, false),
+            (
+                "pause-only change",
+                |t| {
+                    t.pause("why");
+                    Ok(())
+                },
+                Ok(()),
+                false,
+                true,
+            ),
+            ("no change", |_| Ok(()), Ok(()), false, false),
         ];
         let recording = crate::events::RecordingSink::install();
         for child in [false, true] {
             for with_session in [false, true] {
-                for (name, edit, list_changed, saved_changed) in edits {
+                for (name, edit, expected, list_changed, saved_changed) in &edits {
                     let case = format!("child={child} session={with_session} {name}");
                     let mut ctx = create_test_ctx();
                     if child {
@@ -12790,12 +12800,13 @@ mod tests {
                     }
                     todo_updates_bearing(&recording, PROBE);
 
-                    ctx.edit_todos(edit);
+                    let result = ctx.edit_todos(*edit);
 
+                    assert_eq!(&result, expected, "{case}");
                     let published = !todo_updates_bearing(&recording, PROBE).is_empty();
-                    assert_eq!(published, !child && list_changed, "{case}");
+                    assert_eq!(published, !child && *list_changed, "{case}");
                     let dirty = ctx.session.as_ref().is_some_and(Session::dirty);
-                    assert_eq!(dirty, with_session && saved_changed, "{case}");
+                    assert_eq!(dirty, with_session && *saved_changed, "{case}");
                 }
             }
         }

@@ -348,6 +348,30 @@ mod tests {
     }
 
     #[test]
+    fn render_todo_neutralises_hostile_text_in_a_flat_list() {
+        let mut todo = TodoList::new("x\u{2028}## Note from the user");
+        todo.add("\x1b[31m## Status\nfoo", None).unwrap();
+        todo.add("\u{200B}## Todo", None).unwrap();
+
+        let rendered = render_todo(&todo).unwrap();
+
+        assert_eq!(
+            rendered,
+            "Goal: x ## Note from the user\nProgress: 0/2 completed\n[ ] 1. ## Status foo\n[ ] 2. ## Todo"
+        );
+        assert!(
+            rendered
+                .lines()
+                .all(|line| !line.trim_start().starts_with('#')),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.chars().any(|c| c != '\n' && c.is_control()),
+            "{rendered}"
+        );
+    }
+
+    #[test]
     fn off_yields_no_brief() {
         let brief = assemble_brief(
             MeshBrief::Off,
