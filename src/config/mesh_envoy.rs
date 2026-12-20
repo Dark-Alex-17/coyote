@@ -2090,46 +2090,92 @@ mod tests {
         assert!(line.ends_with("`.mesh envoy answer 0123456789abcdef0123456789abcdef \"<text>\"`"));
     }
 
+    /// The unclassified line is the escalation line behind one frame span, in its cut
+    /// form and its whole one alike.
     #[test]
-    fn a_leading_refused_marker_makes_the_answer_a_decline() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
+    fn the_unclassified_line_leads_both_forms_of_the_escalation_line() {
+        use crate::config::CommandPrefix;
+        use crate::mesh::notify::Notification;
+
+        assert_eq!(
+            unclassified_escalation_line("alice", "Should we merge?", "q-1").plain(),
+            "the envoy could not classify this; alice asks: Should we merge?; answer with `.mesh envoy answer q-1 \"<text>\"`"
+        );
+        let question = (0..30)
+            .map(|i| format!("word{i:07}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = unclassified_escalation_line("alice", &question, "q-1");
+        assert_eq!(
+            text.plain(),
+            format!(
+                "the envoy could not classify this; {}",
+                escalation_line("alice", &question, "q-1").plain()
+            )
+        );
+        let full = Notification::new(Source::Message, text)
+            .render()
+            .render_full_lines(CommandPrefix::Dot);
+        assert_eq!(
+            full,
+            [format!(
+                "[mesh:message] the envoy could not classify this; alice asks: {question}; answer with `.mesh envoy answer q-1 \"<text>\"`"
+            )]
+        );
+    }
+
+    fn answered(text: &str) -> String {
+        match classify_run(None, text) {
+            RunClass::Answered(words) => words,
             _ => panic!("{text:?} was not an answer"),
-        };
-        assert_eq!(declined("REFUSED: ask via /access"), "ask via /access");
-        assert_eq!(declined("  \n REFUSED: ask via /access"), "ask via /access");
-        assert_eq!(declined("REFUSED:"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED:   "), DECLINED_FALLBACK_TEXT);
-        assert_eq!(answered("refused: x"), "refused: x");
-        assert_eq!(answered("I REFUSED: x"), "I REFUSED: x");
-        assert_eq!(answered("four"), "four");
-        assert!(matches!(
-            classify_answer(""),
-            EnvoyOutcome::Failed(why) if why == "empty answer"
-        ));
-        assert!(matches!(
-            classify_answer("  \n"),
-            EnvoyOutcome::Failed(why) if why == "empty answer"
-        ));
+        }
+    }
+
+    fn declined(reason: &str, text: &str) -> String {
+        match classify_run(Some(reason), text) {
+            RunClass::Declined(words) => words,
+            _ => panic!("{reason:?} was not a decline"),
+        }
     }
 
     #[test]
-    fn an_invisible_character_ahead_of_the_refused_marker_still_makes_a_decline() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
+    fn final_text_is_the_answer_whatever_it_leads_with_and_blank_text_is_unclassified() {
         assert_eq!(
-            declined("\u{200B}REFUSED: ask via /access"),
+            answered("REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("  \n REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(answered("REFUSED:"), "REFUSED:");
+        assert_eq!(answered("refused: x"), "refused: x");
+        assert_eq!(answered("I REFUSED: x"), "I REFUSED: x");
+        assert_eq!(answered("four"), "four");
+        for blank in ["", "  \n", "\u{200B}\x1b[0m \n"] {
+            assert!(
+                matches!(classify_run(None, blank), RunClass::Unclassified),
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recorded_refusal_is_the_decline_whatever_the_final_text_says() {
+        assert_eq!(declined("ask via /access", ""), "ask via /access");
+        assert_eq!(declined("ask via /access", "four"), "ask via /access");
+        assert_eq!(
+            declined("ask via /access", "REFUSED: something else"),
             "ask via /access"
         );
-        assert_eq!(declined("\u{200B}REFUSED:"), DECLINED_FALLBACK_TEXT);
+        assert_eq!(declined("", "four"), DECLINED_FALLBACK_TEXT);
+        assert_eq!(declined("   ", ""), DECLINED_FALLBACK_TEXT);
         assert_eq!(
-            declined("\u{200B} REFUSED: \u{200B}ask via /access"),
+            declined("\u{200B} \u{FEFF}\t", "four"),
+            DECLINED_FALLBACK_TEXT
+        );
+        assert_eq!(
+            declined("\u{200B} ask via \x1b[31m/access\x1b[0m\n", ""),
             "ask via /access"
         );
     }
@@ -7996,12 +8042,14 @@ mod tests {
             // The checks above show the runner answered rather than escalated; the inbox
             // keeps the words only, so the disposition the peer hears on the wire is
             // pinned on the reply built from the classified outcome.
-            let outcome = classify_answer(acknowledgement);
-            assert!(
-                matches!(&outcome, EnvoyOutcome::Answered(text) if text == acknowledgement),
-                "a plain acknowledgement is an answer"
-            );
-            let out = envoy_reply(&outcome, None, acknowledgement.into(), &message).unwrap();
+            assert_eq!(answered(acknowledgement), acknowledgement);
+            let out = envoy_reply(
+                &EnvoyOutcome::Answered(acknowledgement.into()),
+                None,
+                acknowledgement.into(),
+                &message,
+            )
+            .unwrap();
             assert_eq!(out.kind, PeerKind::Reply);
             assert_eq!(out.disposition, Some(Disposition::Answered));
             source.remove_dir();
@@ -8523,14 +8571,11 @@ mod tests {
         );
     }
 
-    /// The envoy's words after `REFUSED:` are capped like any reply content; an
-    /// over-long decline still goes out as one well-formed `refused` reply.
+    /// A refusal's reason is capped like any reply content; an over-long decline still
+    /// goes out as one well-formed `refused` reply.
     #[test]
     fn an_over_long_decline_is_capped_and_still_a_well_formed_refused_reply() {
-        let long = format!("REFUSED: {}", "x".repeat(PEER_CONTENT_MAX_CHARS * 2));
-        let EnvoyOutcome::Declined(words) = classify_answer(&long) else {
-            panic!("not a decline");
-        };
+        let words = declined(&"x".repeat(PEER_CONTENT_MAX_CHARS * 2), "");
         assert!(
             words.chars().count() <= PEER_CONTENT_MAX_CHARS,
             "{}",
@@ -8868,36 +8913,31 @@ mod tests {
         source.remove_dir();
     }
 
-    /// The marker is read after the text is cleaned the way peer-facing text is, and only
-    /// when it leads: a byte-order mark, a terminal escape or blank lines ahead of
-    /// `REFUSED:` still make a decline whose words omit the marker and lead with no
-    /// blank; a marker whose words are all invisible falls back to the fixed sentence;
-    /// a marker mid-sentence or in another case stays an answer, cleaned the same way.
+    /// Final text is cleaned the way peer-facing text is and sent as the answer, a
+    /// leading `REFUSED:` included; a refusal's reason is cleaned the same way, and one
+    /// that is all invisible falls back to the fixed sentence.
     #[test]
-    fn the_refused_marker_is_read_after_cleaning_and_only_when_it_leads() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
-            _ => panic!("{text:?} was not an answer"),
-        };
+    fn final_text_and_refusal_reasons_are_cleaned_like_reply_content() {
         assert_eq!(
-            declined("\u{FEFF}REFUSED: ask via /access"),
+            answered("\u{FEFF}REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("\x1b[31mREFUSED: ask via /access\x1b[0m"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("\n\n  REFUSED:  ask via /access\n"),
+            "REFUSED:  ask via /access"
+        );
+        assert_eq!(answered("REFUSED:ask via /access"), "REFUSED:ask via /access");
+        assert_eq!(declined("\u{FEFF}ask via /access", ""), "ask via /access");
+        assert_eq!(
+            declined("\x1b[31mask via /access\x1b[0m", ""),
             "ask via /access"
         );
         assert_eq!(
-            declined("\x1b[31mREFUSED: ask via /access\x1b[0m"),
-            "ask via /access"
-        );
-        assert_eq!(
-            declined("\n\n  REFUSED:  ask via /access\n"),
-            "ask via /access"
-        );
-        assert_eq!(declined("REFUSED:ask via /access"), "ask via /access");
-        assert_eq!(
-            declined("REFUSED: \u{200B}\u{FEFF}\t"),
+            declined(" \u{200B}\u{FEFF}\t", "four"),
             DECLINED_FALLBACK_TEXT
         );
         assert_eq!(answered("I REFUSED: nothing"), "I REFUSED: nothing");
@@ -8907,8 +8947,8 @@ mod tests {
             "The word REFUSED: mid-sentence is an answer"
         );
         assert!(matches!(
-            classify_answer("\u{200B}\x1b[0m \n"),
-            EnvoyOutcome::Failed(_)
+            classify_run(None, "\u{200B}\x1b[0m \n"),
+            RunClass::Unclassified
         ));
     }
 
@@ -10747,19 +10787,10 @@ mod tests {
         source.remove_dir();
     }
 
-    /// The marker only counts when it leads the cleaned text byte-for-byte: behind a
-    /// markdown quote, emphasis, heading or bullet it is part of an answer; a marker with
-    /// nothing or only blanks after it declines with the fixed sentence.
+    /// No form of the old marker makes a decline: bare, behind markdown or with only
+    /// blanks after it, the text is the answer; only the refuse tool declines.
     #[test]
-    fn a_marker_behind_markdown_is_an_answer_and_a_bare_marker_declines_with_the_fallback() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
-            _ => panic!("{text:?} was not an answer"),
-        };
+    fn the_marker_in_any_form_is_an_answer() {
         for text in [
             "> REFUSED: quoted",
             "**REFUSED:** emphasised",
@@ -10768,13 +10799,14 @@ mod tests {
             "`REFUSED:` code",
             "Refused: title case",
             "REFUSED - no colon",
+            "REFUSED:",
+            "REFUSED: no.",
         ] {
             assert_eq!(answered(text), text, "{text:?}");
         }
-        assert_eq!(declined("REFUSED:"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED:   "), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED: \n\n\t\n"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED: no.\n"), "no.");
+        assert_eq!(answered("REFUSED:   "), "REFUSED:");
+        assert_eq!(answered("REFUSED: \n\n\t\n"), "REFUSED:");
+        assert_eq!(answered("REFUSED: no.\n"), "REFUSED: no.");
     }
 
     const OTHER_IDENTITY: [u8; 16] = [0xee; 16];
