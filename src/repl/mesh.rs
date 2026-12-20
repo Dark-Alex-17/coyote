@@ -22319,6 +22319,106 @@ mod tests {
                 assert_eq!(stdout_of_capture(), [shown]);
             }
 
+            #[test]
+            #[serial]
+            fn a_mixed_notice_spells_its_frame_in_the_prefix_and_keeps_its_peer_run() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    let _capture = capture::install();
+                    out_path_text(
+                        &NoticeText::default()
+                            .frame("Run `.mesh people list` for ")
+                            .peer(".vault")
+                            .render(live_prefix()),
+                    );
+                    assert_eq!(
+                        capture::lines(),
+                        [(
+                            capture::Stream::Out,
+                            format!("Run `{mesh} people list` for .vault")
+                        )],
+                        "{prefix}"
+                    );
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn plain_text_prints_the_same_as_its_notice() {
+                for (prefix, _, _) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    for text in [MESH_OFF, "Staged `.vault/key`.", ""] {
+                        let printed = {
+                            let _capture = capture::install();
+                            out_text(text);
+                            capture::lines()
+                        };
+                        let noticed = {
+                            let _capture = capture::install();
+                            out_path_text(&NoticeText::from(text).render(live_prefix()));
+                            capture::lines()
+                        };
+                        assert_eq!(printed.len(), 1, "{prefix} {text:?}");
+                        assert_eq!(printed, noticed, "{prefix} {text:?}");
+                    }
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn verb_usage_prints_the_same_as_its_notice() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    for (group, verb) in [("files", "fetch"), ("access", "trust")] {
+                        let printed = {
+                            let _capture = capture::install();
+                            out_text(&render_verb_help(group, verb));
+                            capture::lines()
+                        };
+                        let noticed = {
+                            let _capture = capture::install();
+                            out_path_text(
+                                &NoticeText::from(render_verb_help(group, verb))
+                                    .render(live_prefix()),
+                            );
+                            capture::lines()
+                        };
+                        assert_eq!(printed, noticed, "{prefix} {group} {verb}");
+                        let [(capture::Stream::Out, usage)] = printed.as_slice() else {
+                            panic!("{prefix} {group} {verb}: {printed:?}");
+                        };
+                        assert!(
+                            usage.contains(&format!("{mesh} {group} {verb}")),
+                            "{prefix}: {usage}"
+                        );
+                    }
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn a_warn_notice_lands_on_stderr_in_the_prefix() {
+                for (prefix, _, mesh) in PREFIXES {
+                    let _prefix = installed(prefix);
+                    let _capture = capture::install();
+                    err_path_text(
+                        &NoticeText::default()
+                            .frame("Could not reach ")
+                            .peer(".vault")
+                            .frame("; `.mesh access trust` lets it in.")
+                            .render(live_prefix()),
+                    );
+                    assert_eq!(
+                        capture::lines(),
+                        [(
+                            capture::Stream::Err,
+                            format!("Could not reach .vault; `{mesh} access trust` lets it in.")
+                        )],
+                        "{prefix}"
+                    );
+                }
+            }
+
             fn stdout_of_capture() -> Vec<String> {
                 capture::lines()
                     .into_iter()
