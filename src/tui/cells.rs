@@ -2,6 +2,7 @@
 //! and the rules for how a tool, job or agent row collapses to one line.
 
 use super::child_live::call_summary;
+use super::composer_markdown;
 use super::render::{self, RenderCache, Renderer};
 use super::rich::{CopyRegion, Rendered};
 use super::theme::{SWEEP_HIGHLIGHT, ToolHeaderStyles, notice_style};
@@ -682,11 +683,12 @@ pub(super) const PLAIN_PROMPT_BAR: &str = "> ";
 /// What follows a line the model was handed during a turn.
 const MID_TURN_MARKER: &str = "(sent mid-turn)";
 
-/// A user's line in bold at normal brightness, the placeholders of its
-/// `images` pasted images in their own colour, `marker` after it in its
-/// own style, and every row led by the prompt bar, ahead of any wrap
-/// mark so a copy leaves the bar out. The views tint these rows across
-/// their whole width.
+/// A user's line in bold at normal brightness, its markdown in the
+/// composer's colours with the marks kept, the placeholders of its
+/// `images` pasted images in their own colour over that, `marker` after
+/// it in its own style, and every row led by the prompt bar, ahead of any
+/// wrap mark so a copy leaves the bar out. The views tint these rows
+/// across their whole width.
 pub(super) fn user_prompt_lines(
     text: &str,
     images: usize,
@@ -702,12 +704,20 @@ pub(super) fn user_prompt_lines(
     let body_width = width.saturating_sub(bar.width() as u16).max(1);
     let mut lines =
         render::plain_lines(text, body_width, Style::new().add_modifier(Modifier::BOLD));
-    paint_placeholders(
-        &mut lines,
-        &render::plain_text(text),
-        images,
-        renderer.image_placeholder,
+    let plain = render::plain_text(text);
+    let mut ranges = Vec::new();
+    if let Some(styles) = renderer.composer_markdown {
+        ranges.extend(
+            composer_markdown::text_marks(&plain)
+                .into_iter()
+                .map(|(range, mark)| (range, styles.style(mark))),
+        );
+    }
+    ranges.extend(
+        crate::repl::recorded_placeholder_indices(&plain, images)
+            .map(|(range, _)| (range, renderer.image_placeholder)),
     );
+    patch_ranges(&mut lines, &plain, &ranges);
     if let Some((marker, style)) = marker {
         let room = usize::from(body_width);
         match lines.last_mut() {
@@ -729,15 +739,12 @@ pub(super) fn user_prompt_lines(
     lines
 }
 
-/// Patches `style` over the `[Image #N]` placeholders of `text` that name
-/// one of its `images`, wherever the wrap put them in `lines`. Each row's
-/// text is found in `text` after the row above, since the wrap only drops
-/// the whitespace it breaks at.
-fn paint_placeholders(lines: &mut [Line<'static>], text: &str, images: usize, style: Style) {
-    let placeholders: Vec<Range<usize>> = crate::repl::recorded_placeholder_indices(text, images)
-        .map(|(span, _)| span)
-        .collect();
-    if placeholders.is_empty() {
+/// Patches each style of `ranges`, byte ranges of `text`, over the part of
+/// `lines` the wrap put that range in; where ranges overlap, the later
+/// one wins. Each row's text is found in `text` after the row above,
+/// since the wrap only drops the whitespace it breaks at.
+fn patch_ranges(lines: &mut [Line<'static>], text: &str, ranges: &[(Range<usize>, Style)]) {
+    if ranges.is_empty() {
         return;
     }
     let mut cursor = 0;
@@ -754,23 +761,22 @@ fn paint_placeholders(lines: &mut [Line<'static>], text: &str, images: usize, st
             let start = cursor + offset;
             let end = start + span.content.len();
             cursor = end;
-            let mut at = start;
-            for placeholder in &placeholders {
-                let (from, to) = (placeholder.start.max(start), placeholder.end.min(end));
-                if from >= to {
-                    continue;
-                }
-                if at < from {
-                    spans.push(Span::styled(text[at..from].to_string(), span.style));
-                }
-                spans.push(Span::styled(
-                    text[from..to].to_string(),
-                    span.style.patch(style),
-                ));
-                at = to;
-            }
-            if at < end {
-                spans.push(Span::styled(text[at..end].to_string(), span.style));
+            let mut cuts = vec![start, end];
+            cuts.extend(
+                ranges
+                    .iter()
+                    .flat_map(|(range, _)| [range.start, range.end])
+                    .filter(|at| (start + 1..end).contains(at)),
+            );
+            cuts.sort_unstable();
+            cuts.dedup();
+            for piece in cuts.windows(2) {
+                let (from, to) = (piece[0], piece[1]);
+                let style = ranges
+                    .iter()
+                    .filter(|(range, _)| range.start <= from && to <= range.end)
+                    .fold(span.style, |style, (_, patch)| style.patch(*patch));
+                spans.push(Span::styled(text[from..to].to_string(), style));
             }
         }
         line.spans = spans;
@@ -2704,6 +2710,130 @@ mod tests {
                 vec![span("#2]", bold)],
             ]
         );
+    }
+
+    /// A renderer whose markdown colours differ from each other and from
+    /// the bold a user's line is drawn in, so each construct is told apart.
+    fn markdown_renderer() -> Renderer {
+        use ratatui::style::Color;
+        let mut renderer = renderer();
+        renderer.composer_markdown = Some(super::super::theme::ComposerMarkdown {
+            code: Style::new().fg(Color::Yellow),
+            bold: Style::new().fg(Color::Red),
+            italic: Style::new().fg(Color::Magenta),
+            heading: Style::new().fg(Color::Green),
+            marker: DIM,
+            link: Style::new().fg(Color::Cyan),
+            list: Style::new().fg(Color::Gray),
+        });
+        renderer.image_placeholder = Style::new().fg(Color::Blue);
+        renderer
+    }
+
+    /// The text on row `row` of a user's line drawn in its bold patched
+    /// with `style`.
+    fn in_style(lines: &[Line], row: usize, style: Style) -> String {
+        let wanted = Style::new().add_modifier(Modifier::BOLD).patch(style);
+        lines[row]
+            .spans
+            .iter()
+            .skip(1)
+            .filter(|span| span.style == wanted)
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    const PROMPT_MARKDOWN: &str =
+        "# Title\n- `code`\n**bold** *it*\n[site](x.io)\n```sh\nls **x**\n```";
+
+    #[test]
+    fn a_sent_lines_markdown_takes_each_constructs_colour_over_its_bold() {
+        let renderer = markdown_renderer();
+        let styles = renderer.composer_markdown.unwrap();
+        let lines = user_prompt_lines(PROMPT_MARKDOWN, 0, None, 40, &renderer);
+        assert_eq!(lines.len(), 7);
+        assert_eq!(in_style(&lines, 0, styles.marker), "#");
+        assert_eq!(in_style(&lines, 0, styles.heading), " Title");
+        assert_eq!(in_style(&lines, 1, styles.list), "-");
+        assert_eq!(in_style(&lines, 1, styles.code), "code");
+        assert_eq!(in_style(&lines, 1, styles.marker), "``");
+        assert_eq!(in_style(&lines, 1, Style::new()), " ");
+        assert_eq!(in_style(&lines, 2, styles.bold), "bold");
+        assert_eq!(in_style(&lines, 2, styles.italic), "it");
+        assert_eq!(in_style(&lines, 2, styles.marker), "******");
+        assert_eq!(in_style(&lines, 3, styles.link), "site");
+        assert_eq!(in_style(&lines, 3, styles.marker), "[](x.io)");
+        assert_eq!(in_style(&lines, 4, styles.marker), "```");
+        assert_eq!(in_style(&lines, 4, styles.code), "sh");
+        assert_eq!(in_style(&lines, 5, styles.code), "ls **x**");
+        assert_eq!(in_style(&lines, 6, styles.marker), "```");
+        for span in lines.iter().flat_map(|line| line.spans.iter().skip(1)) {
+            assert!(span.style.add_modifier.contains(Modifier::BOLD), "{span:?}");
+        }
+    }
+
+    #[test]
+    fn a_wrapped_construct_keeps_its_style_on_every_row() {
+        let renderer = markdown_renderer();
+        let styles = renderer.composer_markdown.unwrap();
+        let lines = user_prompt_lines("**aaa bbb ccc**\n# one two", 0, None, 10, &renderer);
+        assert_eq!(in_style(&lines, 0, styles.bold), "aaa");
+        assert_eq!(in_style(&lines, 1, styles.bold), "bbb");
+        assert_eq!(in_style(&lines, 2, styles.bold), "ccc");
+        assert_eq!(in_style(&lines, 2, styles.marker), "**");
+        assert_eq!(in_style(&lines, 3, styles.heading), " one");
+        assert_eq!(in_style(&lines, 4, styles.heading), "two");
+    }
+
+    #[test]
+    fn a_placeholder_inside_bold_keeps_the_image_colour() {
+        let renderer = markdown_renderer();
+        let styles = renderer.composer_markdown.unwrap();
+        let lines = user_prompt_lines("**see [Image #1]**", 1, None, 40, &renderer);
+        assert_eq!(
+            in_style(&lines, 0, renderer.image_placeholder),
+            "[Image #1]"
+        );
+        assert_eq!(in_style(&lines, 0, styles.bold), "see ");
+        assert_eq!(in_style(&lines, 0, styles.marker), "****");
+    }
+
+    #[test]
+    fn multibyte_text_is_marked_by_character_and_an_over_long_line_is_plain() {
+        let renderer = markdown_renderer();
+        let styles = renderer.composer_markdown.unwrap();
+        let lines = user_prompt_lines("\u{e9} **\u{e9}t\u{e9}**", 0, None, 40, &renderer);
+        assert_eq!(in_style(&lines, 0, styles.bold), "\u{e9}t\u{e9}");
+
+        let long = format!("**bold**{}", "\u{e9}".repeat(5000));
+        let lines = user_prompt_lines(&long, 0, None, 200, &renderer);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        for span in lines.iter().flat_map(|line| line.spans.iter().skip(1)) {
+            assert!(span.style == bold || render::is_wrap_mark(span), "{span:?}");
+        }
+    }
+
+    #[test]
+    fn without_colour_a_sent_lines_markdown_is_drawn_in_plain_bold() {
+        let renderer = renderer();
+        assert!(renderer.composer_markdown.is_none());
+        let lines = user_prompt_lines(PROMPT_MARKDOWN, 0, None, 40, &renderer);
+        let bold = Style::new().add_modifier(Modifier::BOLD);
+        let rows: Vec<Vec<(String, Style)>> = lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .skip(1)
+                    .map(|span| (span.content.to_string(), span.style))
+                    .collect()
+            })
+            .collect();
+        let expected: Vec<Vec<(String, Style)>> = PROMPT_MARKDOWN
+            .split('\n')
+            .map(|row| vec![(row.to_string(), bold)])
+            .collect();
+        assert_eq!(rows, expected);
     }
 
     /// Past the cap the oldest bytes go, on a char boundary, and the

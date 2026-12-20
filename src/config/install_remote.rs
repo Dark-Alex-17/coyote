@@ -3,7 +3,11 @@ use super::bundles::{
     hash_file,
 };
 use crate::config::builtin_manifest::is_builtin_manifest_name;
-use crate::config::conflict::{ConflictAction, NonInteractive, StickyMode, resolve_conflict};
+use crate::config::conflict::{
+    ConflictAction, ConflictRun, NoAnswer, NonInteractive, RunKind, keep_or_delete_answer,
+    select_keep_or_delete,
+};
+use crate::config::conflict_choices::{ConflictChoiceStore, ObsoleteChoice};
 use crate::config::{
     AssetCategory, BUNDLE_MANIFEST_FILE, CommandPrefix, InstallFilter, paths, reserved_agent,
     set_executable_bit_if_script,
@@ -89,6 +93,16 @@ fn install_remote_with_io(
     }
 
     let mut store = BundleStore::load()?;
+    let mut run = if force {
+        ConflictRun::forced(ConflictAction::Replace, io.prompter)
+    } else {
+        ConflictRun::remembering(
+            ConflictChoiceStore::load()?,
+            RunKind::Install,
+            NonInteractive::Bail { remedy: io.remedy },
+            io.prompter,
+        )
+    };
     let bundle = register_bundle(
         &mut store,
         &url,
@@ -104,13 +118,9 @@ fn install_remote_with_io(
 
     if !plan.files.is_empty() {
         print_plan_summary(&plan);
-        let sticky = if force {
-            StickyMode::ReplaceAll
-        } else {
-            StickyMode::None
-        };
-        apply_plan(&plan, sticky, &mut store, &bundle, io)?;
+        apply_plan(&plan, &mut run, &mut store, &bundle)?;
     }
+    run.finish()?;
 
     if let Some((remote_mcp, local_mcp)) = &plan.mcp_json {
         let local = local_mcp.exists().then_some(local_mcp.as_path());
@@ -403,6 +413,16 @@ fn update_bundle_with_io(spec: &str, assume_yes: bool, io: InstallIo<'_>) -> Res
     };
     let source = record.source.clone();
     let recorded_ref = record.git_ref.clone();
+    let mut run = if assume_yes {
+        ConflictRun::forced(ConflictAction::Keep, io.prompter)
+    } else {
+        ConflictRun::remembering(
+            ConflictChoiceStore::load()?,
+            RunKind::Update,
+            NonInteractive::Bail { remedy: io.remedy },
+            io.prompter,
+        )
+    };
 
     let has_override = ref_override.is_some();
     let effective_ref = ref_override.or(recorded_ref);
@@ -441,15 +461,11 @@ fn update_bundle_with_io(spec: &str, assume_yes: bool, io: InstallIo<'_>) -> Res
 
     if !plan.files.is_empty() {
         print_plan_summary(&plan);
-        let sticky = if assume_yes {
-            StickyMode::KeepAll
-        } else {
-            StickyMode::None
-        };
-        apply_plan(&plan, sticky, &mut store, &bundle, io)?;
+        apply_plan(&plan, &mut run, &mut store, &bundle)?;
     }
 
-    handle_obsolete_files(&mut store, &bundle, &plan, assume_yes, io.prompter)?;
+    handle_obsolete_files(&mut store, &bundle, &plan, &mut run)?;
+    run.finish()?;
 
     if let Some((remote_mcp, local_mcp)) = &plan.mcp_json {
         let local = local_mcp.exists().then_some(local_mcp.as_path());
@@ -549,12 +565,20 @@ enum ObsoleteAction {
     Backup,
 }
 
+impl From<ObsoleteChoice> for ObsoleteAction {
+    fn from(choice: ObsoleteChoice) -> Self {
+        match choice {
+            ObsoleteChoice::Keep => Self::Keep,
+            ObsoleteChoice::Delete => Self::Delete,
+        }
+    }
+}
+
 fn handle_obsolete_files(
     store: &mut BundleStore,
     bundle: &str,
     plan: &InstallPlan,
-    assume_yes: bool,
-    prompter: &dyn Prompter,
+    run: &mut ConflictRun<'_>,
 ) -> Result<()> {
     let planned: HashSet<String> = plan
         .files
@@ -574,7 +598,6 @@ fn handle_obsolete_files(
         .unwrap_or_default();
 
     let config_dir = paths::config_dir();
-    let mut sticky: Option<ObsoleteAction> = assume_yes.then_some(ObsoleteAction::Keep);
     for (path, recorded_sha) in obsolete {
         if !is_safe_relative_path(&path) {
             eprintln!("skipping suspicious recorded path {path}; keeping its record");
@@ -592,7 +615,7 @@ fn handle_obsolete_files(
         let action = match (modified, agent_definition_conflict(&path, &planned)) {
             (false, _) => ObsoleteAction::Delete,
             (true, true) => ObsoleteAction::Backup,
-            (true, false) => resolve_obsolete(&path, &mut sticky, prompter, &mut print_note)?,
+            (true, false) => resolve_obsolete(&path, &full, run, &mut print_note)?,
         };
         apply_obsolete_action(store, bundle, &path, &full, &config_dir, action, modified)?;
     }
@@ -617,34 +640,14 @@ fn agent_definition_conflict(path: &str, planned: &HashSet<String>) -> bool {
 
 fn resolve_obsolete(
     path: &str,
-    sticky: &mut Option<ObsoleteAction>,
-    prompter: &dyn Prompter,
+    full: &Path,
+    run: &mut ConflictRun<'_>,
     note: &mut dyn FnMut(&str),
 ) -> Result<ObsoleteAction> {
-    if let Some(action) = *sticky {
-        return Ok(action);
-    }
-
-    // No terminal, an Esc or nobody there to answer keeps the file:
-    // apply_plan has already written the update, so refusing here would
-    // leave it half done. A Ctrl-C still stops the update at this point,
-    // because the user asked for that.
-    if !can_ask(prompter) {
-        return Ok(ObsoleteAction::Keep);
-    }
-
     let prompt = format!(
         "Obsolete file {path} is no longer shipped by the bundle and has local modifications"
     );
-    let choice = select_keep_or_delete(prompter, &prompt)
-        .with_context(|| "failed to read obsolete-file choice")?;
-
-    Ok(keep_or_delete_choice(
-        choice,
-        sticky,
-        "Kept the obsolete files",
-        note,
-    ))
+    Ok(run.resolve_obsolete(full, &prompt, note)?.into())
 }
 
 /// The note sink the menu loops hand to [`resolve_obsolete`] and
@@ -653,64 +656,31 @@ fn print_note(note: &str) {
     println!("{note}");
 }
 
-/// Why a conflict menu produced no answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NoAnswer {
-    Cancelled,
-    NobodyToAsk,
-}
-
-impl NoAnswer {
-    fn reason(self) -> &'static str {
-        match self {
-            Self::Cancelled => "the question was cancelled",
-            Self::NobodyToAsk => "nobody could be asked",
-        }
-    }
-}
-
-/// The keep-or-delete menu's answer, or why there is none.
-fn select_keep_or_delete(
-    prompter: &dyn Prompter,
-    prompt: &str,
-) -> Result<Result<String, NoAnswer>> {
-    let options = ["keep", "delete", "keep-all", "delete-all"]
-        .map(str::to_string)
-        .to_vec();
-    match select_closed_or_cancel(prompter, prompt, options) {
-        Ok(Some(answer)) => Ok(Ok(answer)),
-        Ok(None) => Ok(Err(NoAnswer::Cancelled)),
-        Err(err) if NeedsHuman::caused(&err) => Ok(Err(NoAnswer::NobodyToAsk)),
-        Err(err) => Err(err),
-    }
-}
-
 /// The action behind a [`select_keep_or_delete`] answer. No answer is the
 /// keep-everything answer: it sticks for the rest of the loop and
-/// `kept_note`, completed with the reason, goes to `note` once.
+/// the kept note, completed with the reason, goes to `note` once.
 fn keep_or_delete_choice(
     choice: Result<String, NoAnswer>,
     sticky: &mut Option<ObsoleteAction>,
-    kept_note: &str,
     note: &mut dyn FnMut(&str),
 ) -> ObsoleteAction {
-    match choice.as_deref() {
-        Ok("keep") => ObsoleteAction::Keep,
-        Ok("delete") => ObsoleteAction::Delete,
-        Ok("keep-all") => {
-            *sticky = Some(ObsoleteAction::Keep);
-            ObsoleteAction::Keep
-        }
-        Ok("delete-all") => {
-            *sticky = Some(ObsoleteAction::Delete);
-            ObsoleteAction::Delete
+    match choice {
+        Ok(answer) => {
+            let (choice, all) = keep_or_delete_answer(&answer);
+            let action = ObsoleteAction::from(choice);
+            if all {
+                *sticky = Some(action);
+            }
+            action
         }
         Err(why) => {
-            note(&format!("{kept_note}: {}.", why.reason()));
+            note(&format!(
+                "Kept the locally modified items: {}.",
+                why.reason()
+            ));
             *sticky = Some(ObsoleteAction::Keep);
             ObsoleteAction::Keep
         }
-        Ok(_) => unreachable!("select_closed_or_cancel only hands back an offered option"),
     }
 }
 
@@ -1144,12 +1114,7 @@ fn resolve_uninstall_action(
 
     let choice = select_keep_or_delete(prompter, prompt)
         .with_context(|| "failed to read uninstall choice")?;
-    Ok(keep_or_delete_choice(
-        choice,
-        sticky,
-        "Kept the locally modified items",
-        note,
-    ))
+    Ok(keep_or_delete_choice(choice, sticky, note))
 }
 
 /// mcp.json is written before any ownership record is dropped: a failed write
@@ -2094,10 +2059,9 @@ struct ApplyReport {
 
 fn apply_plan(
     plan: &InstallPlan,
-    initial_mode: StickyMode,
+    run: &mut ConflictRun<'_>,
     store: &mut BundleStore,
     bundle: &str,
-    io: InstallIo<'_>,
 ) -> Result<ApplyReport> {
     let mut report = ApplyReport {
         new_count: 0,
@@ -2106,7 +2070,6 @@ fn apply_plan(
         refreshed_count: 0,
         kept_count: 0,
     };
-    let mut sticky = initial_mode;
 
     for planned in &plan.files {
         match planned.kind {
@@ -2123,12 +2086,10 @@ fn apply_plan(
                 record_written_file(store, bundle, planned, FileAction::Replaced)?;
                 report.refreshed_count += 1;
             }
-            PlannedKind::Conflict => match resolve_conflict(
+            PlannedKind::Conflict => match run.resolve(
                 &planned.dst,
                 planned.top_category.label(),
-                &mut sticky,
-                NonInteractive::Bail { remedy: io.remedy },
-                io.prompter,
+                &hash_file(&planned.src)?,
             )? {
                 ConflictAction::Keep => report.kept_count += 1,
                 ConflictAction::Replace => {
@@ -2180,18 +2141,14 @@ fn record_written_file(
 }
 
 fn provenance_path(dst: &Path) -> String {
-    let rel = match dst.strip_prefix(paths::config_dir()) {
-        Ok(rel) => rel,
-        Err(_) => {
-            log::warn!(
-                "bundle file {} lies outside the config dir (an asset dir override?); \
-                 it will not be uninstallable and drift checks may misreport it",
-                dst.display()
-            );
-            dst
-        }
-    };
-    rel.to_string_lossy().replace('\\', "/")
+    if !dst.starts_with(paths::config_dir()) {
+        log::warn!(
+            "bundle file {} lies outside the config dir (an asset dir override?); \
+             it will not be uninstallable and drift checks may misreport it",
+            dst.display()
+        );
+    }
+    paths::config_relative_key(dst)
 }
 
 /// Entries the merge kept local are deliberately absent: an entry another
@@ -2659,6 +2616,8 @@ mod tests {
     use crate::config;
     use crate::config::builtin_manifest::BUILTIN_MANIFEST_FILE;
     use crate::config::conflict;
+    use crate::config::conflict::prompt_script::keep_or_delete_option;
+    use crate::config::conflict_choices::Remembered;
     use crate::prompt::{
         HeadlessPrompter, NeedsHuman, PromptAction, PromptAnswer, ScriptedPrompter,
     };
@@ -4032,28 +3991,49 @@ mod tests {
         assert_eq!(prompter.requests().len(), 2);
     }
 
+    /// The run an update hands the obsolete-file question. It refuses a
+    /// keep/replace conflict nobody can answer, which the obsolete-file
+    /// question must never do.
+    fn update_run(prompter: &dyn Prompter) -> ConflictRun<'_> {
+        ConflictRun::without_memory(
+            NonInteractive::Bail {
+                remedy: CLI_CONFLICT_REMEDY,
+            },
+            prompter,
+        )
+    }
+
+    fn resolve_obsolete_at(
+        path: &str,
+        run: &mut ConflictRun<'_>,
+        note: &mut dyn FnMut(&str),
+    ) -> Result<ObsoleteAction> {
+        resolve_obsolete(path, Path::new(path), run, note)
+    }
+
     /// Under the full-screen UI a modified obsolete file is a closed
-    /// select through the prompter, and the sticky answers still stick.
+    /// select through the prompter, and the -all answers still stick.
     #[test]
     #[serial]
     fn resolve_obsolete_under_the_tui_asks_through_the_prompter() {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-        let mut sticky = None;
         let prompter = ScriptedPrompter::new(vec![
             PromptAnswer::Selected("delete".into()),
             PromptAnswer::Selected("keep-all".into()),
         ]);
+        let mut run = update_run(&prompter);
 
-        let action =
-            resolve_obsolete("macros/old.yaml", &mut sticky, &prompter, &mut |_| {}).unwrap();
-        assert_eq!(action, ObsoleteAction::Delete);
-        assert_eq!(sticky, None);
+        let actions = ["macros/old.yaml", "macros/older.yaml", "macros/oldest.yaml"]
+            .map(|path| resolve_obsolete_at(path, &mut run, &mut |_| {}).unwrap());
 
-        let action =
-            resolve_obsolete("macros/older.yaml", &mut sticky, &prompter, &mut |_| {}).unwrap();
-        assert_eq!(action, ObsoleteAction::Keep);
-        assert_eq!(sticky, Some(ObsoleteAction::Keep));
-
+        assert_eq!(
+            actions,
+            [
+                ObsoleteAction::Delete,
+                ObsoleteAction::Keep,
+                ObsoleteAction::Keep
+            ]
+        );
         let requests = prompter.requests();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].action, PromptAction::Select);
@@ -4062,10 +4042,7 @@ mod tests {
             "Obsolete file macros/old.yaml is no longer shipped by the bundle and has local modifications"
         );
         assert!(requests[0].closed);
-        assert_eq!(
-            requests[0].options,
-            ["keep", "delete", "keep-all", "delete-all"]
-        );
+        assert_eq!(requests[0].options, conflict::keep_or_delete_options());
     }
 
     /// Under the full-screen UI with no human to answer, the obsolete
@@ -4075,19 +4052,15 @@ mod tests {
     #[serial]
     fn resolve_obsolete_with_no_human_keeps_the_file() {
         let _tui_on = crate::tui::OwnerGuard::tui_for_test();
-        let mut sticky = None;
+        let mut run = update_run(&HeadlessPrompter);
         let mut notes = Vec::new();
+        let mut note = |note: &str| notes.push(note.to_string());
 
-        let action = resolve_obsolete(
-            "macros/old.yaml",
-            &mut sticky,
-            &HeadlessPrompter,
-            &mut |note| notes.push(note.to_string()),
-        )
-        .unwrap();
+        let first = resolve_obsolete_at("macros/old.yaml", &mut run, &mut note).unwrap();
+        let second = resolve_obsolete_at("macros/older.yaml", &mut run, &mut note).unwrap();
 
-        assert_eq!(action, ObsoleteAction::Keep);
-        assert_eq!(sticky, Some(ObsoleteAction::Keep));
+        assert_eq!(first, ObsoleteAction::Keep);
+        assert_eq!(second, ObsoleteAction::Keep);
         assert_eq!(notes, ["Kept the obsolete files: nobody could be asked."]);
     }
 
@@ -4099,19 +4072,15 @@ mod tests {
     fn a_headless_obsolete_file_question_keeps_the_file() {
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
         let _script = conflict::prompt_script::install(&[]);
-        let mut sticky = None;
+        let mut run = update_run(&HeadlessPrompter);
         let mut notes = Vec::new();
+        let mut note = |note: &str| notes.push(note.to_string());
 
-        let action = resolve_obsolete(
-            "macros/old.yaml",
-            &mut sticky,
-            &HeadlessPrompter,
-            &mut |note| notes.push(note.to_string()),
-        )
-        .unwrap();
+        let first = resolve_obsolete_at("macros/old.yaml", &mut run, &mut note).unwrap();
+        let second = resolve_obsolete_at("macros/older.yaml", &mut run, &mut note).unwrap();
 
-        assert_eq!(action, ObsoleteAction::Keep);
-        assert_eq!(sticky, Some(ObsoleteAction::Keep));
+        assert_eq!(first, ObsoleteAction::Keep);
+        assert_eq!(second, ObsoleteAction::Keep);
         assert_eq!(notes, ["Kept the obsolete files: nobody could be asked."]);
     }
 
@@ -4120,18 +4089,18 @@ mod tests {
     fn resolve_obsolete_with_a_forced_non_tty_keeps_without_asking() {
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
         let _script = conflict::prompt_script::install_non_interactive();
-        let mut sticky = None;
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = update_run(&prompter);
+        let mut notes = Vec::new();
 
-        let action = resolve_obsolete(
-            "macros/old.yaml",
-            &mut sticky,
-            &ScriptedPrompter::refusing(),
-            &mut |_| {},
-        )
+        let action = resolve_obsolete_at("macros/old.yaml", &mut run, &mut |note| {
+            notes.push(note.to_string())
+        })
         .unwrap();
 
         assert_eq!(action, ObsoleteAction::Keep);
-        assert_eq!(sticky, None);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(prompter.requests().is_empty());
     }
 
     /// Closing the obsolete-file question keeps the file and keeps every
@@ -4141,18 +4110,16 @@ mod tests {
     fn cancelling_the_obsolete_file_question_keeps_the_file() {
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
         let _script = conflict::prompt_script::install(&[]);
-        let mut sticky = None;
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+        let mut run = update_run(&prompter);
         let mut notes = Vec::new();
         let mut note = |note: &str| notes.push(note.to_string());
 
-        let first = resolve_obsolete("macros/old.yaml", &mut sticky, &prompter, &mut note).unwrap();
-        let second =
-            resolve_obsolete("macros/older.yaml", &mut sticky, &prompter, &mut note).unwrap();
+        let first = resolve_obsolete_at("macros/old.yaml", &mut run, &mut note).unwrap();
+        let second = resolve_obsolete_at("macros/older.yaml", &mut run, &mut note).unwrap();
 
         assert_eq!(first, ObsoleteAction::Keep);
         assert_eq!(second, ObsoleteAction::Keep);
-        assert_eq!(sticky, Some(ObsoleteAction::Keep));
         assert_eq!(
             notes,
             ["Kept the obsolete files: the question was cancelled."]
@@ -4161,23 +4128,26 @@ mod tests {
     }
 
     /// Ctrl-C at the obsolete-file question stops the update with an
-    /// error; nothing is kept on its behalf and no note is written.
+    /// error; nothing is kept on its behalf and no note is written, so a
+    /// later file is asked again.
     #[test]
     #[serial]
     fn interrupting_the_obsolete_file_question_aborts_the_update() {
         let _tui_off = crate::tui::OwnerGuard::shell_for_test();
         let _script = conflict::prompt_script::install(&[]);
-        let mut sticky = None;
-        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
+        let prompter = ScriptedPrompter::new(vec![
+            PromptAnswer::Interrupted,
+            PromptAnswer::Selected("delete".into()),
+        ]);
+        let mut run = update_run(&prompter);
         let mut notes = Vec::new();
+        let mut note = |note: &str| notes.push(note.to_string());
 
-        let err = resolve_obsolete("macros/old.yaml", &mut sticky, &prompter, &mut |note| {
-            notes.push(note.to_string())
-        })
-        .unwrap_err();
+        let err = resolve_obsolete_at("macros/old.yaml", &mut run, &mut note).unwrap_err();
+        let later = resolve_obsolete_at("macros/older.yaml", &mut run, &mut note).unwrap();
 
         assert!(PromptCancelled::interrupted(&err), "{err:#}");
-        assert_eq!(sticky, None);
+        assert_eq!(later, ObsoleteAction::Delete);
         assert!(notes.is_empty(), "{notes:?}");
     }
 
@@ -4812,14 +4782,14 @@ mod tests {
             mcp_json: None,
         };
 
-        let err = apply_plan(
-            &plan,
-            StickyMode::None,
-            &mut store,
-            "aborty",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap_err();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::without_memory(
+            NonInteractive::Bail {
+                remedy: CLI_CONFLICT_REMEDY,
+            },
+            &prompter,
+        );
+        let err = apply_plan(&plan, &mut run, &mut store, "aborty").unwrap_err();
 
         assert!(
             err.to_string().contains("Refusing to overwrite"),
@@ -4871,14 +4841,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::KeepAll,
-            &mut store,
-            "beta",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "beta").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "alpha content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5221,14 +5186,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::KeepAll,
-            &mut store,
-            "omc",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Keep, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "omc").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "local edit");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5275,14 +5235,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::ReplaceAll,
-            &mut store,
-            "omc",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Replace, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "omc").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "upstream content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5329,6 +5284,265 @@ mod tests {
         let _ = fs::remove_dir_all(&src_root);
     }
 
+    /// A bundle shipping `macros/user.yaml` over a local copy the user
+    /// wrote, so installing it meets one conflict.
+    fn local_conflict_bundle(label: &str, name: &str) -> (PathBuf, PathBuf) {
+        let src_root = fresh_temp_dir(label);
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, &format!("name: {name}\n"));
+        write_src(&repo, "macros/user.yaml", "upstream v1\n");
+        init_bundle_repo(&repo);
+        fs::create_dir_all(paths::macros_dir()).unwrap();
+        fs::write(paths::macros_dir().join("user.yaml"), "local\n").unwrap();
+        (src_root, repo)
+    }
+
+    fn remembered_conflict(key: &str) -> Option<Remembered<ConflictAction>> {
+        ConflictChoiceStore::load().unwrap().conflict(key).cloned()
+    }
+
+    #[test]
+    #[serial]
+    fn a_kept_conflict_is_remembered_and_applied_by_a_later_unattended_update() {
+        use crate::config::bundles::hash_bytes;
+
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-keep");
+        let (src_root, repo) = local_conflict_bundle("mem-keep-src-", "mem-keep");
+        {
+            let _script = conflict::prompt_script::install(&["keep"]);
+            install_remote(
+                repo.to_str().unwrap(),
+                None,
+                false,
+                &conflict::prompt_script::Scripted,
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Keep,
+                sha256: hash_bytes(b"local\n"),
+            })
+        );
+        commit_file(&repo, "macros/user.yaml", "upstream v2\n");
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        update_bundle("mem-keep", false, &ScriptedPrompter::refusing()).unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "local\n"
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_replaced_conflict_is_remembered_with_the_written_hash() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install(&["replace"]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-replace");
+        let (src_root, repo) = local_conflict_bundle("mem-replace-src-", "mem-replace");
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap();
+
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"upstream v1\n"),
+            })
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn flagged_runs_ignore_and_record_no_conflict_choices() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-flags");
+        let (src_root, repo) = local_conflict_bundle("mem-flags-src-", "mem-flags");
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            true,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        assert!(!paths::conflict_choices_file().exists());
+
+        fs::write(paths::macros_dir().join("user.yaml"), "local again\n").unwrap();
+        let mut store = ConflictChoiceStore::load().unwrap();
+        store.set_conflict(
+            "macros/user.yaml",
+            Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"local again\n"),
+            },
+        );
+        store.save().unwrap();
+        commit_file(&repo, "macros/user.yaml", "upstream v2\n");
+        update_bundle("mem-flags", true, &ScriptedPrompter::refusing()).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "local again\n"
+        );
+        assert_eq!(
+            remembered_conflict("macros/user.yaml"),
+            Some(Remembered {
+                choice: ConflictAction::Replace,
+                sha256: hash_bytes(b"local again\n"),
+            })
+        );
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_forced_install_replaces_over_a_remembered_keep_and_leaves_it_stored() {
+        use crate::config::bundles::hash_bytes;
+
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-force-keep");
+        let (src_root, repo) = local_conflict_bundle("mem-force-keep-src-", "mem-force-keep");
+        let kept = Remembered {
+            choice: ConflictAction::Keep,
+            sha256: hash_bytes(b"local\n"),
+        };
+        let mut store = ConflictChoiceStore::load().unwrap();
+        store.set_conflict("macros/user.yaml", kept.clone());
+        store.save().unwrap();
+
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            true,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("user.yaml")).unwrap(),
+            "upstream v1\n"
+        );
+        assert_eq!(remembered_conflict("macros/user.yaml"), Some(kept));
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn an_aborted_install_saves_none_of_its_answers() {
+        let _script = conflict::prompt_script::install(&["keep", "abort"]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-abort");
+        let (src_root, repo) = local_conflict_bundle("mem-abort-src-", "mem-abort");
+        commit_file(&repo, "macros/other.yaml", "upstream other\n");
+        fs::write(paths::macros_dir().join("other.yaml"), "local other\n").unwrap();
+
+        let err = install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("aborted by user"), "got: {err}");
+        assert_eq!(conflict::prompt_script::prompts_asked(), 2);
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_corrupt_choices_file_fails_an_install_before_any_file_is_written() {
+        let _script = conflict::prompt_script::install(&[]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-corrupt");
+        let src_root = fresh_temp_dir("mem-corrupt-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, "macros/new.yaml", "new\n");
+        init_bundle_repo(&repo);
+        fs::write(
+            paths::conflict_choices_file(),
+            "conflicts:\n  - not a map\n",
+        )
+        .unwrap();
+
+        let err = install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &conflict::prompt_script::Scripted,
+        )
+        .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("removing it forgets your remembered conflict choices"),
+            "got: {err:#}"
+        );
+        assert!(!paths::macros_dir().join("new.yaml").exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_corrupt_choices_file_fails_an_update_before_any_file_is_written() {
+        let _script = conflict::prompt_script::install(&[]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("mem-corrupt-upd");
+        let src_root = fresh_temp_dir("mem-corrupt-upd-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: corrupt-upd\n");
+        write_src(&repo, "macros/old.yaml", "old v1\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        commit_file(&repo, "macros/old.yaml", "old v2\n");
+        commit_file(&repo, "macros/new.yaml", "new\n");
+        fs::write(
+            paths::conflict_choices_file(),
+            "conflicts:\n  - not a map\n",
+        )
+        .unwrap();
+
+        let err = update_bundle("corrupt-upd", false, &ScriptedPrompter::refusing()).unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("removing it forgets your remembered conflict choices"),
+            "got: {err:#}"
+        );
+        assert_eq!(
+            fs::read_to_string(paths::macros_dir().join("old.yaml")).unwrap(),
+            "old v1\n"
+        );
+        assert!(!paths::macros_dir().join("new.yaml").exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
     #[test]
     fn apply_plan_replace_all_transfers_ownership_between_bundles() {
         let dir = fresh_temp_dir("upd-transfer-");
@@ -5365,14 +5579,9 @@ mod tests {
             mcp_json: None,
         };
 
-        apply_plan(
-            &plan,
-            StickyMode::ReplaceAll,
-            &mut store,
-            "beta",
-            dot_io(&ScriptedPrompter::refusing()),
-        )
-        .unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let mut run = ConflictRun::forced(ConflictAction::Replace, &prompter);
+        apply_plan(&plan, &mut run, &mut store, "beta").unwrap();
 
         assert_eq!(fs::read_to_string(&dst).unwrap(), "beta content");
         let reloaded = BundleStore::load_from(dir.join("installed-bundles.yaml")).unwrap();
@@ -5412,6 +5621,91 @@ mod tests {
         let _ = fs::remove_dir_all(&src_root);
     }
 
+    /// Only a human's keep/delete answer is remembered: an update that
+    /// deletes an unmodified obsolete file on its own records nothing.
+    #[test]
+    #[serial]
+    fn an_unmodified_obsolete_delete_is_not_remembered() {
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-del-mem");
+        let src_root = fresh_temp_dir("upd-obsolete-del-mem-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-del-mem\n");
+        write_src(&repo, "macros/keep.yaml", "k\n");
+        write_src(&repo, "macros/gone.yaml", "g\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        fs::remove_file(repo.join("macros/gone.yaml")).unwrap();
+        commit_file(&repo, "macros/keep.yaml", "k2\n");
+
+        update_bundle("obs-del-mem", false, &conflict::prompt_script::Scripted).unwrap();
+
+        assert!(!paths::macros_dir().join("gone.yaml").exists());
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            ConflictChoiceStore::load()
+                .unwrap()
+                .obsolete("macros/gone.yaml"),
+            None
+        );
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    /// A modified agent definition whose counterpart the update ships is
+    /// moved aside without a question, so there is no answer to remember.
+    #[test]
+    #[serial]
+    fn a_backed_up_agent_definition_is_not_remembered() {
+        let _script = conflict::prompt_script::install_non_interactive();
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-bak-mem");
+        let src_root = fresh_temp_dir("upd-obsolete-bak-mem-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-bak-mem\n");
+        write_src(
+            &repo,
+            "agents/foo/config.yaml",
+            "name: foo\ninstructions: hi\n",
+        );
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        let config = paths::agents_data_dir().join("foo").join("config.yaml");
+        fs::write(&config, "name: foo\ninstructions: local\n").unwrap();
+        fs::remove_file(repo.join("agents/foo/config.yaml")).unwrap();
+        commit_file(&repo, "agents/foo/graph.yaml", "name: foo\n");
+
+        update_bundle("obs-bak-mem", false, &conflict::prompt_script::Scripted).unwrap();
+
+        assert!(!config.exists());
+        assert_eq!(
+            fs::read_to_string(config.with_extension("yaml.bak")).unwrap(),
+            "name: foo\ninstructions: local\n"
+        );
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(
+            ConflictChoiceStore::load()
+                .unwrap()
+                .obsolete("agents/foo/config.yaml"),
+            None
+        );
+        assert!(!paths::conflict_choices_file().exists());
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
     #[test]
     #[serial]
     fn update_keeps_modified_obsolete_files_non_interactively() {
@@ -5444,6 +5738,97 @@ mod tests {
         let store = BundleStore::load().unwrap();
         let record = store.get("obs-keep").unwrap();
         assert!(record.files.iter().any(|f| f.path == "macros/gone.yaml"));
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_kept_obsolete_file_is_remembered_and_reused_by_the_next_update() {
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-mem");
+        let src_root = fresh_temp_dir("upd-obsolete-mem-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-mem\n");
+        write_src(&repo, "macros/keep.yaml", "k\n");
+        write_src(&repo, "macros/gone.yaml", "g\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        let gone = paths::macros_dir().join("gone.yaml");
+        fs::write(&gone, "g-local\n").unwrap();
+        fs::remove_file(repo.join("macros/gone.yaml")).unwrap();
+        commit_file(&repo, "macros/keep.yaml", "k2\n");
+
+        {
+            let _script = conflict::prompt_script::install(&["keep"]);
+            update_bundle("obs-mem", false, &conflict::prompt_script::Scripted).unwrap();
+        }
+
+        let choices = ConflictChoiceStore::load().unwrap();
+        assert_eq!(
+            choices.obsolete("macros/gone.yaml"),
+            Some(&Remembered {
+                choice: ObsoleteChoice::Keep,
+                sha256: hash_bytes(b"g-local\n"),
+            })
+        );
+        assert_eq!(choices.conflict("macros/gone.yaml"), None);
+
+        commit_file(&repo, "macros/keep.yaml", "k3\n");
+        let _script = conflict::prompt_script::install(&["use previous choices"]);
+        update_bundle("obs-mem", false, &conflict::prompt_script::Scripted).unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 1);
+        assert_eq!(fs::read_to_string(&gone).unwrap(), "g-local\n");
+        let _ = fs::remove_dir_all(&src_root);
+    }
+
+    #[test]
+    #[serial]
+    fn a_yes_update_keeps_obsolete_files_over_a_remembered_delete() {
+        let _script = conflict::prompt_script::install(&[]);
+        let _tui_off = crate::tui::OwnerGuard::shell_for_test();
+        let _guard = TestVaultConfigGuard::new("upd-obsolete-yes");
+        let src_root = fresh_temp_dir("upd-obsolete-yes-src-");
+        let repo = src_root.join("bundle");
+        write_src(&repo, BUNDLE_MANIFEST_FILE, "name: obs-yes\n");
+        write_src(&repo, "macros/keep.yaml", "k\n");
+        write_src(&repo, "macros/gone.yaml", "g\n");
+        init_bundle_repo(&repo);
+        install_remote(
+            repo.to_str().unwrap(),
+            None,
+            false,
+            &ScriptedPrompter::refusing(),
+        )
+        .unwrap();
+        let gone = paths::macros_dir().join("gone.yaml");
+        fs::write(&gone, "g-local\n").unwrap();
+        let delete = Remembered {
+            choice: ObsoleteChoice::Delete,
+            sha256: hash_bytes(b"g-local\n"),
+        };
+        let mut choices = ConflictChoiceStore::load().unwrap();
+        choices.set_obsolete("macros/gone.yaml", delete.clone());
+        choices.save().unwrap();
+        fs::remove_file(repo.join("macros/gone.yaml")).unwrap();
+        commit_file(&repo, "macros/keep.yaml", "k2\n");
+
+        update_bundle("obs-yes", true, &conflict::prompt_script::Scripted).unwrap();
+
+        assert_eq!(conflict::prompt_script::prompts_asked(), 0);
+        assert_eq!(fs::read_to_string(&gone).unwrap(), "g-local\n");
+        assert_eq!(
+            ConflictChoiceStore::load()
+                .unwrap()
+                .obsolete("macros/gone.yaml"),
+            Some(&delete)
+        );
         let _ = fs::remove_dir_all(&src_root);
     }
 
@@ -5513,8 +5898,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -5551,8 +5935,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -5591,8 +5974,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -5633,8 +6015,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -5679,8 +6060,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -5729,8 +6109,7 @@ mod tests {
             &mut store,
             "omc",
             &plan,
-            false,
-            &ScriptedPrompter::refusing(),
+            &mut update_run(&ScriptedPrompter::refusing()),
         )
         .unwrap();
 
@@ -7050,7 +7429,7 @@ mod tests {
         let mut sticky = None;
         let prompter = ScriptedPrompter::new(vec![
             PromptAnswer::Selected("delete".into()),
-            PromptAnswer::Selected("delete-all".into()),
+            PromptAnswer::Selected(keep_or_delete_option(ObsoleteChoice::Delete, true)),
         ]);
 
         let action = resolve_uninstall_action(
@@ -7083,10 +7462,7 @@ mod tests {
             "File macros/a.yaml was modified locally after install"
         );
         assert!(requests[0].closed);
-        assert_eq!(
-            requests[0].options,
-            ["keep", "delete", "keep-all", "delete-all"]
-        );
+        assert_eq!(requests[0].options, conflict::keep_or_delete_options());
 
         let action = resolve_uninstall_action(
             "File macros/c.yaml was modified locally after install",
@@ -7247,7 +7623,7 @@ mod tests {
         drop(store);
         let prompter = ScriptedPrompter::new(vec![
             PromptAnswer::Confirmed(true),
-            PromptAnswer::Selected("delete-all".into()),
+            PromptAnswer::Selected(keep_or_delete_option(ObsoleteChoice::Delete, true)),
             PromptAnswer::Selected("keep".into()),
         ]);
 

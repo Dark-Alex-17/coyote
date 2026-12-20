@@ -9,9 +9,25 @@ use std::process::{Output, Stdio};
 use common::runs::{RunsSandbox, TestRunsDaemon};
 use serde_json::Value;
 
-const VERBS: [&str; 16] = [
-    "submit", "list", "show", "log", "follow", "wait", "start", "pause", "kill", "rerun", "remove",
-    "stash", "enqueue", "clean", "groups", "group",
+const VERBS: [&str; 18] = [
+    "submit",
+    "list",
+    "show",
+    "log",
+    "follow",
+    "wait",
+    "start",
+    "pause",
+    "kill",
+    "rerun",
+    "remove",
+    "stash",
+    "enqueue",
+    "clean",
+    "groups",
+    "group",
+    "install-daemon",
+    "uninstall-daemon",
 ];
 
 fn coyote(sandbox: &RunsSandbox, args: &[&str]) -> Output {

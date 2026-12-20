@@ -270,17 +270,14 @@ fn runs_lines_read_the_coyote_runs_grammar_and_the_documented_spellings() {
     wait_for(&mut repl, r"\n +3 +stashed +y +reviewer");
     wait_for(&mut repl, PROMPT);
 
-    // Usage names the `list` verb and the short option names.
+    // The help names each verb with what it does; a verb's help is clap's.
     repl.send(".runs help\r").unwrap();
-    wait_for(
-        &mut repl,
-        r"\.runs list \[--group NAME\] \[--all\] +List the runs by group",
-    );
+    wait_for(&mut repl, r"\.runs list +List the runs by group");
     wait_for(&mut repl, PROMPT);
     repl.send(".runs group add --help\r").unwrap();
     wait_for(
         &mut repl,
-        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+        r"Usage: \.runs group add \[OPTIONS\] <NAME>\r?\n",
     );
     wait_for(&mut repl, PROMPT);
 
@@ -320,22 +317,33 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     let listed = wait_for(&mut repl, PROMPT);
     assert!(!listed.to_lowercase().contains("error"), "{listed}");
 
-    // A value clap rejects gives the verb's usage line and adds no group.
+    // A value clap rejects gives clap's reason, then the verb's usage line,
+    // and adds no group.
     repl.send(".runs group add reviews --parallel abc\r")
         .unwrap();
+    wait_for(&mut repl, r"invalid value 'abc' for '--parallel <N>'");
     wait_for(
         &mut repl,
-        r"Usage: \.runs group add NAME \[--parallel N\]\r?\n",
+        r"Usage: \.runs group add \[OPTIONS\] <NAME>\r?\n",
     );
     wait_for(&mut repl, PROMPT);
     assert_eq!(group_parallel(sandbox, "reviews"), None);
 
-    // A missing operand gives the usage line.
+    // A missing operand gives clap's reason, then the usage line.
     repl.send(".runs show\r").unwrap();
+    wait_for(
+        &mut repl,
+        r"the following required arguments were not provided: <ID>",
+    );
     wait_for(&mut repl, r"Usage: \.runs show");
     wait_for(&mut repl, PROMPT);
 
-    // `--help` on submit gives its usage line.
+    repl.send(".runs list --bogus\r").unwrap();
+    wait_for(&mut repl, r"unexpected argument '--bogus'");
+    wait_for(&mut repl, r"Usage: \.runs list");
+    wait_for(&mut repl, PROMPT);
+
+    // `--help` on submit gives its help, usage line included.
     repl.send(".runs submit --help\r").unwrap();
     wait_for(&mut repl, r"Usage: \.runs submit");
     wait_for(&mut repl, PROMPT);
@@ -375,9 +383,71 @@ fn bad_runs_lines_change_nothing_and_short_group_options_act_on_the_group() {
     repl.expect(Eof).expect("the REPL exits after .exit");
 }
 
+/// `.runs install-daemon` and `.runs uninstall-daemon` act as their
+/// `coyote runs` twins: the unit lands in the sandbox's home through the
+/// debug build's recorder, the second uninstall notes there is nothing, and
+/// an unsupported platform is refused without ending the REPL.
+#[test]
+#[cfg(debug_assertions)] // the login seams exist only in debug builds
+fn runs_install_and_uninstall_daemon_in_the_repl_act_like_the_cli() {
+    let autostart = AutostartSandbox::new("cache");
+    let sandbox = autostart.sandbox();
+    write_config(sandbox);
+    let root = sandbox.config_dir().parent().unwrap().to_path_buf();
+    let tools = root.join("tools");
+    fs::create_dir_all(&tools).unwrap();
+    let unit = root.join("home/.config/systemd/user/coyote-runs.service");
+    let spawn = |platform: &str| {
+        let mut command = sandbox.command();
+        command
+            .arg("--repl")
+            .env("TERM", "xterm-256color")
+            .env("COYOTE_RUNS_LOGIN_TOOLS_DIR", &tools)
+            .env("COYOTE_RUNS_LOGIN_PLATFORM", platform);
+        let mut session = Session::spawn(command).expect("spawn coyote in a pty");
+        session
+            .get_process_mut()
+            .set_window_size(160, 50)
+            .expect("set the pty window size");
+        session.set_expect_timeout(Some(EXPECT_TIMEOUT));
+        session
+    };
+
+    let mut repl = spawn("linux");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs install-daemon\r").unwrap();
+    wait_for(&mut repl, r"Installed the systemd user unit");
+    wait_for(&mut repl, r"loginctl enable-linger");
+    wait_for(&mut repl, PROMPT);
+    let content = fs::read_to_string(&unit).unwrap();
+    assert!(content.contains("--runs-daemon"), "{content}");
+    repl.send(".runs uninstall-daemon\r").unwrap();
+    wait_for(&mut repl, r"Removed the systemd user unit");
+    wait_for(&mut repl, PROMPT);
+    assert!(!unit.exists());
+    repl.send(".runs uninstall-daemon\r").unwrap();
+    wait_for(&mut repl, r"No runs daemon login item");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".exit\r").unwrap();
+    repl.expect(Eof).expect("the REPL exits after .exit");
+
+    let mut repl = spawn("freebsd");
+    wait_for(&mut repl, PROMPT);
+    repl.send(".runs install-daemon\r").unwrap();
+    wait_for(
+        &mut repl,
+        r"cannot start the runs daemon at login on freebsd",
+    );
+    wait_for(&mut repl, PROMPT);
+    assert!(!unit.exists());
+    repl.send(".exit\r").unwrap();
+    repl.expect(Eof).expect("the REPL exits after .exit");
+}
+
 /// Tab in the real REPL: a verb's short option and a group name complete
-/// inline from the daemon the REPL started, the completed line acts, and
-/// Tab on a malformed `.runs` line leaves the REPL going.
+/// inline from the daemon the REPL started, the completed line acts, a
+/// submit's attached `--model=` completes from the config's models, and Tab
+/// on a malformed `.runs` line leaves the REPL going.
 #[test]
 fn tab_completes_a_runs_option_and_a_group_name_in_the_repl() {
     let autostart = AutostartSandbox::new("cache");
@@ -401,15 +471,43 @@ fn tab_completes_a_runs_option_and_a_group_name_in_the_repl() {
     wait_for(&mut repl, r"Paused group reviews");
     wait_for(&mut repl, PROMPT);
 
-    // Malformed lines: Tab offers what it can and the REPL stays up.
-    for line in [
-        ".runs kill --bogus -",
-        ".runs submit -- --",
-        ".runs group nope -",
+    // A run flag's value completes from the config's models when spaced, and
+    // the same model completes in the attached spelling, before the prompt
+    // and after it. reedline drops the keys it has read past a Ctrl+C, so
+    // each step here and below waits for the REPL to show it took the line,
+    // then for the Ctrl+C hint and the fresh prompt printed after it, before
+    // typing on.
+    for (line, completed) in [
+        (
+            ".runs submit p --model dry",
+            r"\.runs submit p --model dryrun:dry-model",
+        ),
+        (
+            ".runs submit --model=dry",
+            r"\.runs submit --model=dryrun:dry-model",
+        ),
+        (
+            ".runs submit p --model=dry",
+            r"\.runs submit p --model=dryrun:dry-model",
+        ),
     ] {
         repl.send(format!("{line}\t")).unwrap();
-        std::thread::sleep(Duration::from_millis(300));
+        wait_for(&mut repl, completed);
         repl.send("\x03").unwrap();
+        wait_for(&mut repl, r"To exit, press Ctrl\+D");
+        wait_for(&mut repl, PROMPT);
+    }
+
+    // Malformed lines: Tab offers what it can and the REPL stays up.
+    for (line, echoed) in [
+        (".runs kill --bogus -", r"\.runs kill --bogus -"),
+        (".runs submit -- --", r"\.runs submit -- --"),
+        (".runs group nope -", r"\.runs group nope -"),
+    ] {
+        repl.send(format!("{line}\t")).unwrap();
+        wait_for(&mut repl, echoed);
+        repl.send("\x03").unwrap();
+        wait_for(&mut repl, r"To exit, press Ctrl\+D");
         wait_for(&mut repl, PROMPT);
     }
     repl.send(".runs groups\r").unwrap();

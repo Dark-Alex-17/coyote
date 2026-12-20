@@ -1002,7 +1002,9 @@ capabilities:
 mod shipped_kits {
     use super::tests::{TempRoot, kit_dir};
     use super::*;
-    use crate::sandbox::mcp_credentials::{CredentialSpec, render_mixin_yaml, secret_service_id};
+    use crate::sandbox::mcp_credentials::{
+        CredentialSource, CredentialSpec, render_mixin_yaml, secret_service_id,
+    };
     use crate::sandbox::mixins::DiscoveredKit;
     use crate::sandbox::preflight;
     use std::collections::{BTreeMap, HashSet};
@@ -1322,7 +1324,7 @@ mod shipped_kits {
         assert_eq!(types, [CAP_NETWORK_POLICY]);
 
         let allow = runtime_allow(&kit);
-        assert_eq!(allow.len(), 19);
+        assert_eq!(allow.len(), 18);
         assert!(allow.contains(&"export.arxiv.org:80".to_string()));
         assert!(
             only(&kit, CAP_NETWORK_POLICY)
@@ -1335,7 +1337,7 @@ mod shipped_kits {
             kit.summary(),
             KitSummary {
                 install_hooks: 0,
-                runtime_allow: 19,
+                runtime_allow: 18,
                 install_allow: 0,
             }
         );
@@ -1429,7 +1431,7 @@ mod shipped_kits {
             .collect();
         let secret_name = "my-mcp-token";
         let spec = CredentialSpec {
-            secret_name: secret_name.to_string(),
+            source: CredentialSource::VaultSecret(secret_name.to_string()),
             service_id: secret_service_id(secret_name),
             env_var: "COYOTE_SECRET_MY_MCP_TOKEN".to_string(),
             proxy_managed: true,

@@ -4,6 +4,7 @@
 //! is loaded. Under `NO_COLOR` every style keeps its attributes and loses
 //! its colours.
 
+use super::composer_markdown::Mark;
 use crate::events::NoticeKind;
 use crate::render::MarkdownRender;
 use crate::utils::{tool_dim_color, tool_fn_color, tool_key_color};
@@ -281,6 +282,7 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
 /// How the composer paints the markdown in a draft, in the colours the
 /// transcript shows the same markdown in, or the UI's own where the theme
 /// gives none.
+#[derive(Clone, Copy)]
 pub(super) struct ComposerMarkdown {
     /// Inline code and the text inside a fenced block.
     pub(super) code: Style,
@@ -314,6 +316,19 @@ impl ComposerMarkdown {
             marker: DIM,
             link: themed(markdown.link_color(), Color::Cyan),
             list: DIM.patch(themed(markdown.list_bullet_color(), list_fallback)),
+        }
+    }
+
+    /// The style text marked `mark` is painted in.
+    pub(super) fn style(&self, mark: Mark) -> Style {
+        match mark {
+            Mark::Code => self.code,
+            Mark::Bold => self.bold,
+            Mark::Italic => self.italic,
+            Mark::Heading => self.heading,
+            Mark::Marker => self.marker,
+            Mark::Link => self.link,
+            Mark::List => self.list,
         }
     }
 }

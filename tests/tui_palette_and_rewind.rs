@@ -1809,7 +1809,7 @@ mod hidden_verbs_history_and_barriers {
 
         let at = pty.raw().len();
         pty.send(b".vault\r").unwrap();
-        wait_for_painted_after(&mut pty, "/vault · Alt+O v", at, "`.vault` typed in full");
+        wait_for_painted_after(&mut pty, ".vault · Alt+O v", at, "`.vault` typed in full");
         pty.read_for(HOTKEY_GAP);
         pty.send(b"\x1b").unwrap();
         assert_composer_takes_keys(&mut pty, at, "Esc on the vault pop-up");

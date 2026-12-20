@@ -3075,11 +3075,26 @@ fn wiki_documents_the_collect_tools_user_message_status() {
     }
 }
 
+/// The text that spells a wait tool's statuses: `handle_wait` itself, plus the
+/// file's `wait_interrupted` body when `handle_wait` builds its interrupted
+/// reply through that helper.
+fn wait_status_source(file_src: &str, handle_wait: &str) -> String {
+    if handle_wait.contains("wait_interrupted(") {
+        format!(
+            "{handle_wait}\n{}",
+            fn_body(file_src, "fn wait_interrupted(")
+        )
+    } else {
+        handle_wait.to_string()
+    }
+}
+
 #[test]
 fn wiki_documents_the_wait_tools() {
     let Some(wiki) = wiki_dir() else { return };
     let jobs_rs = src(&["function", "jobs.rs"]);
     let handle_wait = fn_body(&jobs_rs, "async fn handle_wait(");
+    let wait_statuses = wait_status_source(&jobs_rs, &handle_wait);
     let jobs = read(wiki.join("Background-Jobs.md"));
     let tools = section("Background-Jobs.md", &jobs, "## The Six Tools");
     let row = table_row("Background-Jobs.md", &tools, "`job__wait`");
@@ -3115,7 +3130,7 @@ fn wiki_documents_the_wait_tools() {
         "none",
     ] {
         assert!(
-            handle_wait.contains(&format!("\"status\": \"{status}\"")),
+            wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "handle_wait no longer returns status {status:?}"
         );
     }
@@ -3273,7 +3288,9 @@ fn wiki_documents_the_wait_tools() {
     for line in step {
         assert!(line.is_ascii(), "the Agents.md agent__wait step: {line}");
     }
-    let agent_wait = fn_body(&src(&["function", "agents.rs"]), "async fn handle_wait(");
+    let agents_rs = src(&["function", "agents.rs"]);
+    let agent_wait = fn_body(&agents_rs, "async fn handle_wait(");
+    let agent_wait_statuses = wait_status_source(&agents_rs, &agent_wait);
     let agent_lead = "`agent__wait` answers with a `status`";
     let agent_statuses = flat(&paragraph("Agents.md", &agents, agent_lead));
     for needle in [
@@ -3295,7 +3312,7 @@ fn wiki_documents_the_wait_tools() {
         "none",
     ] {
         assert!(
-            agent_wait.contains(&format!("\"status\": \"{status}\"")),
+            agent_wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "agents.rs handle_wait no longer returns status {status:?}"
         );
     }

@@ -950,7 +950,7 @@ mod tests {
             .unwrap();
         runtime.block_on(async {
             app.open_popup(PopupId::Clients, None);
-            let data = popups::load(PopupId::Clients, &ctx).await.unwrap();
+            let data = popups::load(PopupId::Clients, &ctx, None).await.unwrap();
             app.open_popup_mut(PopupId::Clients)
                 .expect("the clients pop-up is open")
                 .set_data(data);
