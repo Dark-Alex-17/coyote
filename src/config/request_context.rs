@@ -20638,6 +20638,26 @@ mod tests {
     }
 
     #[test]
+    fn select_functions_offers_no_todo_tools_while_auto_continue_is_off() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = false);
+        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_user_interaction_functions();
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["all".to_string()]));
+
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"user__select"));
+        assert!(!names.iter().any(|name| name.starts_with("todo__")));
+
+        ctx.update_app_config(|app| app.auto_continue = true);
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"todo__init"));
+    }
+
+    #[test]
     fn select_functions_re_adds_skill_tools_when_role_skills_enabled_unset() {
         let mut ctx = create_test_ctx();
         ctx.tool_scope.functions.append_skill_functions();
