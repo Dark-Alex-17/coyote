@@ -16,12 +16,15 @@ pub(crate) mod kit;
 #[cfg(test)]
 mod live_tests;
 pub(crate) mod mcp_credentials;
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1271 wires this into launch
+mod mesh;
 mod mixins;
 pub(crate) mod preflight;
 
 pub(crate) use mcp_credentials::sandbox_secret_env_var;
 
 use crate::config::AppConfig;
+use crate::config::CONFIG_FILE_NAME;
 use crate::config::Config;
 use crate::config::VAULT_DATA_FILE_NAME;
 use crate::config::paths;
@@ -30,6 +33,7 @@ use crate::mcp::oauth;
 use crate::rag::RagData;
 use crate::sandbox::mcp_credentials::{CredentialSource, MCP_MIXIN_NAME};
 use crate::sandbox::mixins::DiscoveredKit;
+use crate::utils::fs::write_private_atomic;
 use crate::utils::{get_env_name, run_command_with_output};
 use crate::vault::SECRET_RE;
 use crate::vault::Vault;
@@ -182,7 +186,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
         )?;
         persist_mixin_hash(&name, mixin_yaml);
         if !fresh {
-            copy_host_files(&name)?;
+            copy_host_files(&name, None)?;
         }
     } else {
         info!("Re-attaching to existing sandbox '{name}'");
@@ -1444,8 +1448,94 @@ fn build_create_args(
     Ok(args)
 }
 
-fn copy_host_files(name: &str) -> Result<()> {
+/// What `copy_host_files` did with a replacement for the sandbox's config.yaml.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code))] // TASK-1271 wires this into launch
+enum OverrideOutcome {
+    /// No replacement was asked for, or the host has no config.yaml to replace.
+    NotRequested,
+    Applied,
+    /// The replacement could not be staged, so the host's config.yaml went over unchanged.
+    Failed(anyhow::Error),
+}
+
+#[derive(Debug)]
+#[expect(dead_code)] // TASK-1271 wires this into launch
+struct CopyOutcome {
+    config_override: OverrideOutcome,
+}
+
+/// A temp dir removed on drop, so a staged file never outlives its copy, even when the
+/// copy fails.
+struct StagedDir(PathBuf);
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The file `sbx cp` sends for one config-dir entry; a staged replacement lives as long
+/// as this does.
+struct CopySource {
+    path: PathBuf,
+    _staged: Option<StagedDir>,
+}
+
+/// What to send for the config-dir entry `path`: for config.yaml with `config_override`
+/// set, a file holding the override staged under `temp_root`; otherwise `path` itself,
+/// which is also the fallback when staging fails.
+fn copy_source(
+    path: &Path,
+    config_override: Option<&str>,
+    temp_root: &Path,
+) -> (CopySource, OverrideOutcome) {
+    let original = || CopySource {
+        path: path.to_path_buf(),
+        _staged: None,
+    };
+    let Some(content) =
+        config_override.filter(|_| path.file_name().is_some_and(|n| n == CONFIG_FILE_NAME))
+    else {
+        return (original(), OverrideOutcome::NotRequested);
+    };
+    match stage_config(content, temp_root) {
+        Ok(staged) => (
+            CopySource {
+                path: staged.0.join(CONFIG_FILE_NAME),
+                _staged: Some(staged),
+            },
+            OverrideOutcome::Applied,
+        ),
+        Err(err) => (original(), OverrideOutcome::Failed(err)),
+    }
+}
+
+/// Writes `content` as an owner-only config.yaml in a fresh dir under `temp_root`. The
+/// file keeps that name because `sbx cp` copies it into a directory.
+fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
+    let dir = temp_root.join(format!(
+        "coyote-sandbox-config-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    // Not recursive: an existing dir at this path is refused rather than reused.
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder
+        .create(&dir)
+        .with_context(|| format!("Failed to create {}", dir.display()))?;
+    let staged = StagedDir(dir);
+    let file = staged.0.join(CONFIG_FILE_NAME);
+    write_private_atomic(&file, content)
+        .with_context(|| format!("Failed to write {}", file.display()))?;
+    Ok(staged)
+}
+
+fn copy_host_files(name: &str, config_override: Option<&str>) -> Result<CopyOutcome> {
     let config_dir = paths::config_dir();
+    let mut config_override_outcome = OverrideOutcome::NotRequested;
 
     if config_dir.exists() {
         let sandbox_config_dir = "/home/agent/.config/coyote";
@@ -1459,7 +1549,11 @@ fn copy_host_files(name: &str) -> Result<()> {
             if path.file_name().is_some_and(|n| n == VAULT_DATA_FILE_NAME) {
                 continue;
             }
-            sbx_cp(&path.display().to_string(), &dest)?;
+            let (source, outcome) = copy_source(&path, config_override, &env::temp_dir());
+            if !matches!(outcome, OverrideOutcome::NotRequested) {
+                config_override_outcome = outcome;
+            }
+            sbx_cp(&source.path.display().to_string(), &dest)?;
         }
         chown_agent_recursive(name, sandbox_config_dir)?;
     } else {
@@ -1493,7 +1587,9 @@ fn copy_host_files(name: &str) -> Result<()> {
         );
     }
 
-    Ok(())
+    Ok(CopyOutcome {
+        config_override: config_override_outcome,
+    })
 }
 
 /// MCP OAuth files stay on the host: the sandbox gets those tokens only
@@ -1764,7 +1860,8 @@ mod tests {
     use super::*;
     use crate::sandbox::kit::KitSummary;
     use crate::testing::{
-        CacheDirGuard, TempLocalVault, TestConfigDirGuard, install_log_collector, warn_snapshot,
+        CacheDirGuard, ScratchDirGuard, TempLocalVault, TestConfigDirGuard, install_log_collector,
+        warn_snapshot,
     };
     use serial_test::serial;
 
@@ -2435,6 +2532,110 @@ SCOPE      TYPE      NAME                      SECRET
         assert!(!is_copied_oauth_file(
             &dir.join("mcp_notion_registration.json")
         ));
+    }
+
+    fn listing(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// A host config dir holding config.yaml and a second file, plus an empty temp root.
+    fn copy_fixture(label: &str) -> (ScratchDirGuard, PathBuf, PathBuf) {
+        let scratch = ScratchDirGuard::new(label);
+        let host_dir = scratch.path.join("host");
+        let temp_root = scratch.path.join("tmp");
+        fs::create_dir(&host_dir).unwrap();
+        fs::create_dir(&temp_root).unwrap();
+        fs::write(host_dir.join(CONFIG_FILE_NAME), "mesh:\n  enabled: true\n").unwrap();
+        fs::write(host_dir.join("mcp.json"), "{}").unwrap();
+        (scratch, host_dir, temp_root)
+    }
+
+    #[test]
+    fn an_override_sends_a_private_staged_config_yaml() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-override");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        let content = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n";
+
+        let (source, outcome) = copy_source(&host_config, Some(content), &temp_root);
+
+        assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
+        assert_ne!(source.path, host_config);
+        assert!(source.path.starts_with(&temp_root));
+        assert_eq!(source.path.file_name().unwrap(), CONFIG_FILE_NAME);
+        assert_eq!(fs::read_to_string(&source.path).unwrap(), content);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&source.path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let staging_dir = source.path.parent().unwrap();
+            let dir_mode = fs::metadata(staging_dir).unwrap().permissions().mode();
+            assert_eq!(dir_mode & 0o777, 0o700);
+        }
+        drop(source);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_eq!(
+            fs::read_to_string(&host_config).unwrap(),
+            "mesh:\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn an_override_that_cannot_be_staged_sends_the_host_file() {
+        let (scratch, host_dir, _temp_root) = copy_fixture("copy-override-fails");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+        let not_a_dir = scratch.path.join("not-a-dir");
+        fs::write(&not_a_dir, "").unwrap();
+
+        let (source, outcome) = copy_source(&host_config, Some("mesh: {}\n"), &not_a_dir);
+
+        let OverrideOutcome::Failed(err) = outcome else {
+            panic!("expected a staging failure, got {outcome:?}");
+        };
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        assert_eq!(source.path, host_config);
+        drop(source);
+        assert_eq!(fs::read(&not_a_dir).unwrap(), b"");
+        assert_eq!(
+            fs::read_to_string(&host_config).unwrap(),
+            "mesh:\n  enabled: true\n"
+        );
+    }
+
+    #[test]
+    fn without_an_override_the_host_config_is_sent() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-no-override");
+        let host_config = host_dir.join(CONFIG_FILE_NAME);
+
+        let (source, outcome) = copy_source(&host_config, None, &temp_root);
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(source.path, host_config);
+        assert!(listing(&temp_root).is_empty());
+    }
+
+    #[test]
+    fn an_override_leaves_other_entries_alone() {
+        let (_scratch, host_dir, temp_root) = copy_fixture("copy-other-entry");
+        let other = host_dir.join("mcp.json");
+
+        let (source, outcome) = copy_source(&other, Some("mesh: {}\n"), &temp_root);
+
+        assert!(
+            matches!(outcome, OverrideOutcome::NotRequested),
+            "{outcome:?}"
+        );
+        assert_eq!(source.path, other);
+        assert!(listing(&temp_root).is_empty());
+        assert_eq!(fs::read_to_string(&other).unwrap(), "{}");
     }
 
     #[test]

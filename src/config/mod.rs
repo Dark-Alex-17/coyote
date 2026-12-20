@@ -228,7 +228,7 @@ const LIGHT_THEME: &[u8] = include_bytes!("../../assets/monokai-extended-light.t
 /// Fully documented config skeleton the first-run wizard splices dynamic values into.
 const CONFIG_TEMPLATE: &str = include_str!("../../assets/config-template.yaml");
 
-const CONFIG_FILE_NAME: &str = "config.yaml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.yaml";
 const AGENT_GRAPH_FILE_NAME: &str = "graph.yaml";
 const ROLES_DIR_NAME: &str = "roles";
 const SKILLS_DIR_NAME: &str = "skills";
