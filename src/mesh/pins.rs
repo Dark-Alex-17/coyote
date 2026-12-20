@@ -781,6 +781,20 @@ mod tests {
         if line.contains("ILLUSTRATIVE_IDS") {
             return false;
         }
+        // A debt marker names the task that removes it on its own line, as the debris lint
+        // expects; only that task id is spared.
+        let owns_debt = [
+            "#[allow(",
+            "#![allow(",
+            "#[expect(",
+            "#![expect(",
+            "cfg_attr(",
+            "todo!",
+            "unimplemented!",
+            "#[ignore",
+        ]
+        .iter()
+        .any(|marker| line.contains(marker));
         let line = line.to_ascii_lowercase();
         let task = ["task", "-"].concat();
         let lettered = [
@@ -856,7 +870,7 @@ mod tests {
             .map(|text| text.trim_start_matches('/').trim_start());
         let starts_with_digit = |rest: &[u8]| rest.first().is_some_and(u8::is_ascii_digit);
         let unquoted = without_quoted(&line);
-        follows(&unquoted, &task, starts_with_digit)
+        (!owns_debt && follows(&unquoted, &task, starts_with_digit))
             || lettered
                 .iter()
                 .any(|needle| follows_word(&unquoted, needle, after_optional_round))
@@ -910,6 +924,8 @@ mod tests {
     fn plan_label_scanner_trips_each_shape_and_spares_prose() {
         for hit in [
             ["// see TASK", "-118 for why"].concat(),
+            ["let allow = 1; // see TASK", "-118 for why"].concat(),
+            ["#[allow(dead_code)] // criterion", " (b) holds"].concat(),
             ["// see task", "-118 for why"].concat(),
             ["/// Usage probe, criterion", " (b): the root"].concat(),
             ["/// Criterion", " (b): the root"].concat(),
@@ -970,6 +986,9 @@ mod tests {
             "// render_spec(s) builds the table".to_string(),
             ["// the rule quotes `// TASK", "-002` as its example"].concat(),
             ["let id = \"TASK", "-002\";"].concat(),
+            ["#[allow(dead_code)] // TASK", "-12 adds the caller"].concat(),
+            ["#[ignore] // TASK", "-14 fixes the flake"].concat(),
+            ["todo!(); // TASK", "-15 fills it in"].concat(),
             ["const ILLUSTRATIVE_IDS: [&str; 1] = [\"TASK", "-002\"];"].concat(),
             "// the a1b2c3 hash names it".to_string(),
             "// sub-1 is the first child".to_string(),
