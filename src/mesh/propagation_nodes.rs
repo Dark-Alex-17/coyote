@@ -162,7 +162,7 @@ impl fmt::Display for NodeSelectionError {
         match self {
             Self::NoPropagationNode => write!(
                 f,
-                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
             ),
         }
     }
@@ -1345,10 +1345,10 @@ mod tests {
             text.contains("No LXMF propagation node has announced"),
             "{text}"
         );
-        assert!(text.contains("interfaces"), "{text}");
+        assert!(text.contains("local rnsd"), "{text}");
         assert_eq!(
             text,
-            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
         );
     }
 

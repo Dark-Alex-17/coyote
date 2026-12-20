@@ -707,7 +707,7 @@ fn the_template_render_matches_the_entrypoint_awk_program() {
 
 /// A reader whose host already has a hand-written Reticulum config is told to merge the
 /// script's settings by hand, so the printed advice must carry the shared-instance keys
-/// every `type: local` session attaches through, consecutive and in the written order,
+/// every Coyote session attaches through, consecutive and in the written order,
 /// next to the 4242 listener the remote rungs keep; the file itself stays untouched. This
 /// config has no listener on 4242, so the run stops there with exit 2 and says why.
 #[test]
@@ -847,6 +847,20 @@ fn relay_on_the_scripts_own_config_replaces_the_stanza_and_restarts_the_linux_se
         !plain.contains("mesh.propagation_nodes"),
         "a run without --relay does not point at it:\n{plain}"
     );
+
+    // A config written before the relay comment was reworded carries the older comment;
+    // the replacement must drop it too.
+    let current = "  # Your team's relay: an rnsd reachable over the network. A propagation node there is optional.\n";
+    let written = fs::read_to_string(&config).unwrap();
+    assert!(written.contains(current), "{written}");
+    fs::write(
+        &config,
+        written.replace(
+            current,
+            "  # Your team's relay (a propagation node or another rnsd reachable over the network).\n",
+        ),
+    )
+    .unwrap();
 
     fs::write(&log, "").unwrap();
     let (code, out, err) = run(home
@@ -2455,12 +2469,12 @@ fn wiki_section(page: &str, heading: &str) -> String {
 
 /// A first-time reader follows `Mesh-Deployment.md`'s "Setting up rnsd" with the dry
 /// run: the config the plan prints is the page's fenced block line for line (trimmed,
-/// in order), it pins the shared instance Coyote's shipped `type: local` entry attaches
-/// through (`share_instance = Yes`, `shared_instance_port = 37428`,
+/// in order), it pins the shared instance Coyote attaches to by default
+/// (`share_instance = Yes`, `shared_instance_port = 37428`,
 /// `instance_name = default`, consecutive) and keeps the 4242 listener for the remote
 /// rungs, the `[[Coyote Sessions]]` comment says sessions on this host attach over the
-/// shared instance instead, and the matching-config snippet after the diagnostics line
-/// is the bare `type: local` entry with no `private`/`host`/`port` left in it. With
+/// shared instance instead, and the line after the diagnostics line says there is no
+/// coyote config to add, followed by the Next line. With
 /// `--relay HOST:PORT` the only added lines are the page's second fenced block. The
 /// script-side checks run on every run; the page comparison needs `COYOTE_WIKI_DIR`.
 /// Not a row: it compares the plan with the wiki page named by `COYOTE_WIKI_DIR` and
@@ -2528,20 +2542,15 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
         .find("[coyote-mesh] Diagnostics: 'rnstatus' attaches to the shared instance and lists its interfaces\n")
         .unwrap_or_else(|| panic!("the plan lacks the rnstatus diagnostics line:\n{out}"));
     let tail = &out[diagnostics..];
-    let snippet_at = tail
-        .find("\nmesh:\n")
-        .unwrap_or_else(|| panic!("no `mesh:` snippet after the diagnostics line:\n{tail}"));
-    let snippet = &tail[snippet_at + 1..];
+    let after_diagnostics = &tail[tail.find('\n').unwrap() + 1..];
     assert!(
-        snippet.starts_with("mesh:\n  interfaces:\n    - type: local\n\n[coyote-mesh] Next: start coyote and run `.mesh on`\n"),
-        "the matching-config snippet is not the bare `type: local` entry followed by the Next line:\n{snippet}"
+        after_diagnostics.starts_with("[coyote-mesh] Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).\n[coyote-mesh] Next: start coyote and run `.mesh on`\n"),
+        "the diagnostics line is not followed by the nothing-to-add line and the Next line:\n{after_diagnostics}"
     );
-    for stale in ["type: private", "host: 127.0.0.1", "port: 4242"] {
-        assert!(
-            !snippet.contains(stale),
-            "the matching-config snippet still carries {stale:?}:\n{snippet}"
-        );
-    }
+    assert!(
+        !after_diagnostics.contains("\nmesh:\n"),
+        "the plan still prints a coyote config snippet:\n{after_diagnostics}"
+    );
     assert_eq!(
         home.entries(),
         Vec::<String>::new(),
@@ -2570,7 +2579,7 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     assert_eq!(
         relay_stanza,
         [
-            "# Your team's relay (a propagation node or another rnsd reachable over the network).",
+            "# Your team's relay: an rnsd reachable over the network. A propagation node there is optional.",
             "[[Team Relay]]",
             "type = TCPClientInterface",
             "enabled = Yes",
@@ -2613,7 +2622,6 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     );
 
     let two_laptops = wiki_section(&page, "## Two laptops on one network");
-    let snippet_lines: Vec<&str> = snippet.lines().take(3).collect();
     let yaml: Vec<String> = two_laptops
         .lines()
         .skip_while(|line| line.trim() != "```yaml")
@@ -2624,16 +2632,8 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     let yaml_trimmed: Vec<&str> = yaml.iter().map(|line| line.trim()).collect();
     assert_eq!(
         yaml_trimmed,
-        ["mesh:", "enabled: true", "interfaces:", "- type: local"],
-        "Mesh-Deployment.md's `## Two laptops on one network` yaml block is not the local entry under enabled: true"
-    );
-    assert_eq!(
-        snippet_lines
-            .iter()
-            .map(|line| line.trim())
-            .collect::<Vec<_>>(),
-        ["mesh:", "interfaces:", "- type: local"],
-        "the script's matching-config snippet and the page's yaml block disagree on the interfaces entry"
+        ["mesh:", "enabled: true"],
+        "Mesh-Deployment.md's `## Two laptops on one network` yaml block adds more than enabled: true, though the script says there is nothing to add"
     );
 
     // The silent-LAN fix: one host listens on its LAN address, the others run the script
@@ -2720,7 +2720,7 @@ fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
         if listen_ip.starts_with("127.") {
             assert!(
                 comment.starts_with(
-                    "The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on loopback only:"
+                    "The TCP listener other hosts' rnsd dial when this host is their relay. It listens on loopback only:"
                 ),
                 "the [[Coyote Sessions]] comment does not say the listener is loopback-only while listen_ip = {listen_ip}:\n{out}"
             );

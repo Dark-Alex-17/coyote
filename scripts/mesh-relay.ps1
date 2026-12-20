@@ -4,8 +4,8 @@ Local Reticulum daemon (rnsd) for Coyote mesh (Windows, PowerShell 5.1+ and 7)
 Installs rnsd, writes the Reticulum config once, in the directory rnsd reads
 (%USERPROFILE%\.config\reticulum when it holds a config, else %USERPROFILE%\.reticulum),
 and registers a Scheduled Task that starts the daemon at logon; every Coyote
-session on this host then attaches to its shared instance (the shipped
-mesh.interfaces default, type: local). On Linux/macOS use scripts/mesh-relay.sh.
+session on this host then attaches to its shared instance (Coyote's default;
+no mesh.rnsd needed). On Linux/macOS use scripts/mesh-relay.sh.
 
 Examples:
   pwsh -File scripts\mesh-relay.ps1
@@ -42,7 +42,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-# Must track `ARG RNS_VERSION` in deployment/propagation-node/Dockerfile (the interop-verified version).
+# Must track `ARG RNS_VERSION` in the root Dockerfile (the interop-verified version).
 $DefaultRnsSpec = 'rns==1.6.2'
 
 $TaskName = 'Coyote rnsd'
@@ -116,8 +116,8 @@ function Get-InterfaceText {
     type = AutoInterface
     enabled = Yes
 
-  # The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on
-  # loopback only: for other hosts to dial this one as their relay, set listen_ip to an
+  # The TCP listener other hosts' rnsd dial when this host is their relay. It listens on
+  # loopback only: for other hosts to dial it, set listen_ip to an
   # address they can reach and firewall the port. Sessions on this host attach over the
   # shared instance instead.
   [[Coyote Sessions]]
@@ -130,16 +130,11 @@ function Get-InterfaceText {
     # brand-new Coyote identity's first announce. Off here, as on the repo's test relay.
     ingress_control = No
 '@
-  # The team relay is often the propagation node from deployment/propagation-node. Its
-  # lxmd.config announces every 61 minutes, not 60: this rnsd, like every transport node,
-  # rate-limits announces per destination (announce_rate_target 3600 s, grace 5, a strict
-  # compare) and stops forwarding a node that announces hourly or faster, so a session that
-  # joins later would never hear the node through it.
   if ($script:RelayHost) {
     $text += @"
 
 
-  # Your team's relay (a propagation node or another rnsd reachable over the network).
+  # Your team's relay: an rnsd reachable over the network. A propagation node there is optional.
   [[Team Relay]]
     type = TCPClientInterface
     enabled = Yes
@@ -167,7 +162,7 @@ enable_transport = True
 # relays and community nodes keep the default.
 
 # Every Coyote session on this host attaches to this daemon as a shared-instance client
-# (the shipped mesh.interfaces default, type: local), as do rnstatus, rnpath, Sideband and
+# (Coyote's default; no mesh.rnsd needed), as do rnstatus, rnpath, Sideband and
 # NomadNet. The three keys below are Reticulum's own defaults, written out so the contract
 # is visible. On Linux and Android the shared instance is the abstract AF_UNIX socket
 # rns/<instance_name>: instance_name is the key that matters there, and shared_instance_port
@@ -192,7 +187,7 @@ function Get-ConfigText {
   $head = @'
 # Reticulum configuration written by scripts/mesh-relay.ps1 for Coyote mesh.
 # This daemon owns the interfaces; every Coyote session on this host attaches to its
-# shared instance (mesh.interfaces: [{type: local}], the shipped default).
+# shared instance (Coyote's default; mesh.rnsd names another).
 # Interface options: https://markqvist.github.io/Reticulum/manual/interfaces.html
 
 '@
@@ -330,7 +325,7 @@ function Get-ConfigLinesWithoutTeamRelay {
     }
     if ($line -match '^\s*\[') { $skipping = $false }
     if ($skipping) { continue }
-    if ($line -match '^\s*$' -or $line -match "^\s*# Your team's relay ") {
+    if ($line -match '^\s*$' -or $line -match "^\s*# Your team's relay[ :]") {
       $pending.Add($line)
       continue
     }
@@ -454,7 +449,7 @@ function Write-Config {
       Write-Info "$script:RnsConfig is the one this script wrote (already there); not touched"
       if ($stanzas.PublicDials -gt 0) {
         $nodes = if ($stanzas.PublicDials -eq 1) { 'node' } else { 'nodes' }
-        Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them (see mesh.display_name_on_public)."
+        Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
       }
       if (Test-ConfigEnablesAutoInterface -Path $script:RnsConfig) { Write-FirewallWarning }
       return
@@ -466,7 +461,7 @@ function Write-Config {
     Write-Output ''
     if ($stanzas.PublicDials -gt 0) {
       $nodes = if ($stanzas.PublicDials -eq 1) { 'node' } else { 'nodes' }
-      Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them (see mesh.display_name_on_public)."
+      Write-Info "Note: this config also dials $($stanzas.PublicDials) public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
     }
     Assert-ConfigServesCoyote -ServesSessions $stanzas.ServesSessions -Transport $stanzas.Transport
     if (Test-ConfigEnablesAutoInterface -Path $script:RnsConfig) { Write-FirewallWarning }
@@ -987,21 +982,14 @@ function Write-NextStep {
   }
   $rnstatus = if (Test-Path -LiteralPath $script:RnstatusCmd -PathType Leaf) { $script:RnstatusCmd } else { 'rnstatus' }
   Write-Info "Diagnostics: '$rnstatus' attaches to the shared instance and lists its interfaces; run it in Windows Terminal"
-  Write-Info 'Matching coyote config (this is the shipped default; normally nothing to paste):'
-  Write-Output ''
-  Write-Output @"
-mesh:
-  interfaces:
-    - type: local
-"@
-  Write-Output ''
+  Write-Info "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port)."
   if ($script:RelayForHandEdit) {
     Write-Info "Next: add the [[Team Relay]] stanza above to $script:RnsConfig, then $(Get-RestartCommand)"
   } else {
     Write-Info 'Next: start coyote and run `.mesh on`'
   }
   if ($script:RelayHost) {
-    Write-Info 'If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.'
+    Write-Info 'A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.'
   }
 }
 

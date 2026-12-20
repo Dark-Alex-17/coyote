@@ -6178,7 +6178,7 @@ mod tests {
             );
             assert_eq!(
                 err.to_string(),
-                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
             );
             assert_eq!(sink.count(), 0);
 
