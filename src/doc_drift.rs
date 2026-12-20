@@ -11223,13 +11223,13 @@ mod mesh_docs {
                 && prompt_at < notice_at,
             "fn answer refuses an unknown id, judges the attachment, prints the block, prompts, then sends:\n{answer}"
         );
-        let completion = method_body("src/config/request_context.rs", "describe_question");
+        let completion = method_body("src/repl/mesh_completion.rs", "describe_question");
         assert!(
             completion.contains("\"{} . {name} ({}) . {age} . \\\"{question}\\\"\""),
             "describe_question's row literal moved:\n{completion}"
         );
         let cut = const_u64(
-            "src/config/request_context.rs",
+            "src/repl/mesh_completion.rs",
             "ANSWER_COMPLETION_QUESTION_CHARS",
         );
         assert!(
@@ -11665,7 +11665,7 @@ mod mesh_docs {
         );
         assert!(
             method_body(
-                "src/config/request_context.rs",
+                "src/repl/mesh_completion.rs",
                 "mesh_completion_escalated_questions"
             )
             .contains("describe_question("),
@@ -11673,7 +11673,7 @@ mod mesh_docs {
         );
         assert!(
             method_body(
-                "src/config/request_context.rs",
+                "src/repl/mesh_completion.rs",
                 "mesh_completion_asked_questions"
             )
             .contains("describe_question("),
@@ -12376,8 +12376,7 @@ mod mesh_docs {
     /// the row.
     #[test]
     fn the_commands_page_quotes_the_destination_completion_row_as_the_completer_renders_it() {
-        let literals =
-            string_literals(&fn_body("src/config/request_context.rs", "destination_row"));
+        let literals = string_literals(&fn_body("src/repl/mesh_completion.rs", "destination_row"));
         for needle in [" . ", "heard {age}", "heard never"] {
             assert!(
                 literals.iter().any(|literal| literal.contains(needle)),
@@ -12385,7 +12384,7 @@ mod mesh_docs {
             );
         }
         let fetch_literals = string_literals(&method_body(
-            "src/config/request_context.rs",
+            "src/repl/mesh_completion.rs",
             "mesh_completion_fetch",
         ));
         assert!(
