@@ -100,11 +100,11 @@ pub const SERVES_COYOTE: &str = "[reticulum]\nenable_transport = True\n\n[interf
 pub const STALE_CONFIG: &str = "[reticulum]\n  enable_transport = no\n  share_instance = Yes\n\n[logging]\n  loglevel = 4\n\n[interfaces]\n  [[Default Interface]]\n    type = AutoInterface\n    enabled = Yes\n\n  [[RNS Testnet Dublin]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = dublin.connect.reticulum.network\n    target_port = 4965\n\n  [[Routable]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 203.0.113.7\n    target_port = 4242\n\n  [[Past RFC1918]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.32.0.5\n    target_port = 4242\n\n  [[Switched Off]]\n    type = TCPClientInterface\n    enabled = no\n    target_host = 198.51.100.1\n    target_port = 4242\n\n  [[Never Switched On]]\n    type = TCPClientInterface\n    target_host = 198.51.100.2\n    target_port = 4242\n\n  [[Home]]\n    type = TCPClientInterface\n    interface_enabled = True\n    target_host = 192.168.1.20\n    target_port = 4242\n\n  [[Office]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 10.1.2.3\n    target_port = 4242\n\n  [[Docker]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.20.0.5\n    target_port = 4242\n\n  [[Here]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = localhost\n    target_port = 4242\n\n  [[Loopback]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 127.0.0.1\n    target_port = 4243\n\n  [[Carrier NAT]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.64.0.1\n    target_port = 4242\n\n  [[Carrier NAT Top]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.127.255.254\n    target_port = 4242\n\n  [[IPv4 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 169.254.10.20\n    target_port = 4242\n\n  [[IPv6 ULA]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fd00:1234::5\n    target_port = 4242\n\n  [[IPv6 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fe80::1\n    target_port = 4242\n";
 
 /// The note a run prints for the three public hosts `STALE_CONFIG` dials.
-pub const PUBLIC_DIALS_NOTE: &str = "Note: this config also dials 3 public Reticulum nodes; your announces reach them (see mesh.display_name_on_public).";
+pub const PUBLIC_DIALS_NOTE: &str = "Note: this config also dials 3 public Reticulum nodes; your announces reach them, with mesh.display_name when it is set.";
 
-/// The line a `--relay` run ends with, pointing at the config key that pins the relay's
-/// propagation node.
-pub const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.\n";
+/// The line a `--relay` run ends with, pointing at the config key that pins a team's
+/// optional propagation node.
+pub const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.\n";
 
 /// The line a macOS run prints after bootstrapping the agent.
 pub const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
@@ -944,7 +944,7 @@ pub const CASES: &[RelayCase] = &[
             "ingress_control = No",
             "Service: skipped (--no-service)",
             "Firewall:",
-            "mesh:\n  interfaces:\n    - type: local",
+            "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).",
             ".mesh on",
         ],
         stdout_absent: &["[[Team Relay]]"],
@@ -1198,7 +1198,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
         stdout_substrings: &[
-            "Note: this config also dials 1 public Reticulum node; your announces reach them (see mesh.display_name_on_public).",
+            "Note: this config also dials 1 public Reticulum node; your announces reach them, with mesh.display_name when it is set.",
         ],
         ..BLANK
     },

@@ -214,9 +214,9 @@ if-addrs = "0.15"
 # LAN interface lives in rnsd), `AnnounceEvent::emitted` and `AnnounceEvent::random_blob`
 # (the emitter's own clock for one announce, and the blob that identifies it, so a
 # replayed announce is told apart from a fresh one), and
-# `Transport::latest_announce_emitted`. Coyote reads all but the last: it keeps its own
-# record of the emission times and blobs each session heard, since the path table's
-# newest blob does not say which of them this session already heard. The RPC client's
+# `Transport::latest_announce_emitted`. Coyote reads all but `random_blob` and the last: it
+# keeps the newest emission each peer row was heard with itself, to order announces and
+# farewells, since the path table's newest emission says nothing of this session. The RPC client's
 # handshake brings `md-5` and `sha3` (with `keccak`) into the lock, for the HMAC digests
 # Python's `multiprocessing.connection` offers. The 0.18.4 release adds `RpcError::Io` (an
 # io failure after the dial succeeded; `Protocol` now means only wrong bytes) and

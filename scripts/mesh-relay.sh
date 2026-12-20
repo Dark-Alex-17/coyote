@@ -6,8 +6,8 @@ set -euo pipefail
 # Installs rnsd, writes the Reticulum config once, in the directory rnsd reads
 # (/etc/reticulum, ~/.config/reticulum when it holds a config, else ~/.reticulum),
 # and registers a user service that keeps the daemon running; every Coyote
-# session on this host then attaches to its shared instance (the shipped
-# mesh.interfaces default, type: local).
+# session on this host then attaches to its shared instance (Coyote's default;
+# no mesh.rnsd needed).
 #
 # Usage examples:
 #   bash scripts/mesh-relay.sh
@@ -30,7 +30,7 @@ set -euo pipefail
 # it did not come up: 127.0.0.1:4242 stayed closed for 30 s, launchd kept the old agent
 # loaded for 5 s, or the new service failed to start after the old one was stopped.
 
-# Must track `ARG RNS_VERSION` in deployment/propagation-node/Dockerfile (the interop-verified version).
+# Must track `ARG RNS_VERSION` in the root Dockerfile (the interop-verified version).
 DEFAULT_RNS_SPEC="rns==1.6.2"
 
 SERVICE_NAME="coyote-rnsd"
@@ -487,8 +487,8 @@ interfaces_text() {
     type = AutoInterface
     enabled = Yes
 
-  # The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on
-  # loopback only: for other hosts to dial this one as their relay, set listen_ip to an
+  # The TCP listener other hosts' rnsd dial when this host is their relay. It listens on
+  # loopback only: for other hosts to dial it, set listen_ip to an
   # address they can reach and firewall the port. Sessions on this host attach over the
   # shared instance instead.
   [[Coyote Sessions]]
@@ -501,15 +501,10 @@ interfaces_text() {
     # brand-new Coyote identity's first announce. Off here, as on the repo's test relay.
     ingress_control = No
 EOF
-  # The team relay is often the propagation node from deployment/propagation-node. Its
-  # lxmd.config announces every 61 minutes, not 60: this rnsd, like every transport node,
-  # rate-limits announces per destination (announce_rate_target 3600 s, grace 5, a strict
-  # compare) and stops forwarding a node that announces hourly or faster, so a session that
-  # joins later would never hear the node through it.
   if [[ -n "$RELAY_HOST" ]]; then
     cat <<EOF
 
-  # Your team's relay (a propagation node or another rnsd reachable over the network).
+  # Your team's relay: an rnsd reachable over the network. A propagation node there is optional.
   [[Team Relay]]
     type = TCPClientInterface
     enabled = Yes
@@ -536,7 +531,7 @@ enable_transport = True
 # relays and community nodes keep the default.
 
 # Every Coyote session on this host attaches to this daemon as a shared-instance client
-# (the shipped mesh.interfaces default, type: local), as do rnstatus, rnpath, Sideband and
+# (Coyote's default; no mesh.rnsd needed), as do rnstatus, rnpath, Sideband and
 # NomadNet. The three keys below are Reticulum's own defaults, written out so the contract
 # is visible. On Linux and Android the shared instance is the abstract AF_UNIX socket
 # rns/<instance_name>: instance_name is the key that matters there, and shared_instance_port
@@ -561,7 +556,7 @@ config_text() {
   cat <<'EOF'
 # Reticulum configuration written by scripts/mesh-relay.sh for Coyote mesh.
 # This daemon owns the interfaces; every Coyote session on this host attaches to its
-# shared instance (mesh.interfaces: [{type: local}], the shipped default).
+# shared instance (Coyote's default; mesh.rnsd names another).
 # Interface options: https://markqvist.github.io/Reticulum/manual/interfaces.html
 
 EOF
@@ -713,7 +708,7 @@ team_relay_text() {
 # without the comment this script writes above that stanza, and without trailing blank lines.
 config_without_team_relay() {
   local line pending="" skipping=0
-  local stanza='^[[:space:]]*\[\[Team Relay\]\]' comment="^[[:space:]]*# Your team's relay " blank='^[[:space:]]*$'
+  local stanza='^[[:space:]]*\[\[Team Relay\]\]' comment="^[[:space:]]*# Your team's relay[ :]" blank='^[[:space:]]*$'
   while IFS= read -r line || [[ -n "$line" ]]; do
     if [[ "$line" =~ $stanza ]]; then
       skipping=1
@@ -785,7 +780,7 @@ write_config() {
       if [[ "$CONFIG_PUBLIC_DIALS" -gt 0 ]]; then
         local own_nodes="nodes"
         if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then own_nodes="node"; fi
-        log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $own_nodes; your announces reach them (see mesh.display_name_on_public)."
+        log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $own_nodes; your announces reach them, with mesh.display_name when it is set."
       fi
       if config_enables_autointerface; then firewall_warning; fi
       return 0
@@ -798,7 +793,7 @@ write_config() {
     if [[ "$CONFIG_PUBLIC_DIALS" -gt 0 ]]; then
       local nodes="nodes"
       if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then nodes="node"; fi
-      log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $nodes; your announces reach them (see mesh.display_name_on_public)."
+      log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
     fi
     stop_unless_config_serves_coyote
     if config_enables_autointerface; then firewall_warning; fi
@@ -1134,14 +1129,7 @@ print_next_steps() {
     esac
   fi
   log "Diagnostics: 'rnstatus' attaches to the shared instance and lists its interfaces"
-  log "Matching coyote config (this is the shipped default; normally nothing to paste):"
-  echo
-  cat <<EOF
-mesh:
-  interfaces:
-    - type: local
-EOF
-  echo
+  log "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port)."
   if [[ "$RELAY_FOR_HAND_EDIT" -eq 0 ]]; then
     log "Next: start coyote and run \`.mesh on\`"
   elif [[ "$RNS_DIR_SYSTEM" -eq 1 ]]; then
@@ -1150,7 +1138,7 @@ EOF
     log "Next: add the [[Team Relay]] stanza above to $RNS_CONFIG, then $(restart_command)"
   fi
   if [[ -n "$RELAY_HOST" ]]; then
-    log "If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes."
+    log "A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes."
   fi
 }
 

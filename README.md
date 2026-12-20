@@ -404,11 +404,11 @@ Trusted peers can also fetch the files you share and ask for others; see
 Interoperability is exercised against the reference Reticulum/LXMF implementation by the
 [mesh interop harness](https://github.com/Dark-Alex-17/coyote/blob/main/scripts/mesh-interop/README.md),
 run in the informational `Mesh Interop` CI job.
-The [propagation node image](https://github.com/Dark-Alex-17/coyote/blob/main/deployment/propagation-node/README.md)
-guide covers a ready-to-run LXMF propagation node: store-and-forward across devices for a team
-(held messages are fetched automatically every `mesh.propagation_sync_interval_secs` seconds and on demand with
-`.mesh messaging sync`). It is not how sessions on one host reach each other; those dial the local `rnsd` named under
-[Prerequisites](#prerequisites).
+An LXMF propagation node is optional: it gives store-and-forward across devices for a team, and any `lxmd` or public
+store-and-forward node your rnsd reaches works (held messages are fetched automatically every
+`mesh.propagation_sync_interval_secs` seconds and on demand with `.mesh messaging sync`).
+It is not how sessions on one host reach each other; those dial the local `rnsd` named under
+[Prerequisites](#prerequisites), which is also the relay to the rest of your team.
 By default the envoy that answers trusted peers for you keeps the peer's turns and what the node sent back per (sender
 identity, sending destination, thread), so a follow-up in the same thread is answered in context;
 `mesh.envoy_memory.enabled: false` makes every run start with no memory of the peer, answering a follow-up as if it

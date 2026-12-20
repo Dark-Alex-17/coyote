@@ -1609,7 +1609,6 @@ impl MeshRuntime {
             public_key: None,
             display_name: Some(display_name.to_string()),
             protocol_version: 1,
-            hops: 1,
         }
     }
 
@@ -3490,7 +3489,6 @@ fn record_announce(
             public_key,
             display_name: decoded.display_name.clone(),
             protocol_version: decoded.version,
-            hops,
         },
         now,
     );
@@ -3623,17 +3621,17 @@ struct AnnounceFiler<'a> {
 }
 
 impl AnnounceFiler<'_> {
-    /// Files a heard announce by what its stamp says, and notes a fresh stamp against the
-    /// row. A replay, which a relay may send long after the instance left, files route
-    /// facts only and reads `None`: it is no sighting. An announce of either kind made no
-    /// later than the row's farewell, which a relay may forward after it, follows the
-    /// route and leaves the mark in place. Otherwise a plain announce files as `file`, and
-    /// so does a path response for a destination without a row or one emitted after the
-    /// newest announce this run holds for the row. Any other path response for a known
-    /// row is no sighting, since a relay may answer from a copy it stored and a restart
-    /// holds no announce to compare with: it files as `file_path_response` when the
-    /// instance made it about now by the learnt clock offset, and only follows the route
-    /// otherwise.
+    /// Files a heard announce by its emission against the newest one this run holds for
+    /// the row, and notes it. A copy of one already heard follows the route and reads
+    /// `None`, so the callers start nothing they start for a filed announce: one emitted
+    /// before the newest held, as a relay sends a stored copy long after the instance
+    /// left, a path response no newer than it, or, on a row marked left, any announce no
+    /// newer than it once a sighting carried it. Any other announce made no later than the
+    /// row's farewell, which a relay may forward after it, follows the route and keeps the
+    /// mark. Otherwise a plain announce files as `file`, and so does a path response for a
+    /// destination without a row or one newer than the newest held. A path response for a
+    /// known row with no emission held, as after a restart, only follows the route and is
+    /// no presence, since a relay may answer from a copy it stored.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -3644,119 +3642,81 @@ impl AnnounceFiler<'_> {
         now: SystemTime,
     ) -> Option<PeerChange> {
         let destination_hash = announced.destination_hash.clone();
-        if self.peers.is_replay(&destination_hash, &stamp) {
-            self.follow_replay(announced, app_data, hops);
-            return None;
-        }
-        let change = if self.peers.emitted_before_left(&destination_hash, &stamp) {
-            self.follow_path_response(announced, app_data, hops, now)
-        } else if !path_response
-            || self.peers.get(&destination_hash).is_none()
-            || self.peers.emitted_after_latest(&destination_hash, &stamp)
-        {
-            self.file(announced, app_data, hops, now)
-        } else if self
+        let latest = self.peers.latest_emitted(&destination_hash);
+        let left = self
             .peers
-            .emission_is_current(&destination_hash, &stamp, now)
+            .get(&destination_hash)
+            .is_some_and(|row| row.left_at.is_some());
+        let counted = self.peers.counted_emission(&destination_hash);
+        let (change, sighting) = if left && counted.is_some_and(|held| stamp.emitted <= held) {
+            self.follow_stored_copy(&announced, app_data, hops);
+            return None;
+        } else if self.peers.emitted_before_left(&destination_hash, &stamp) {
+            self.follow_or_file(announced, app_data, hops, now)?
+        } else if !path_response {
+            if latest.is_some_and(|latest| stamp.emitted < latest) {
+                self.follow_stored_copy(&announced, app_data, hops);
+                return None;
+            }
+            (self.file(announced, app_data, hops, now)?, true)
+        } else if self.peers.get(&destination_hash).is_none()
+            || latest.is_some_and(|latest| stamp.emitted > latest)
         {
-            self.file_path_response(announced, app_data, hops, now)
+            (self.file(announced, app_data, hops, now)?, true)
+        } else if latest.is_some() {
+            self.follow_stored_copy(&announced, app_data, hops);
+            return None;
         } else {
-            self.follow_path_response(announced, app_data, hops, now)
-        }?;
-        self.peers
-            .note_stamp(&destination_hash, stamp, !path_response, now);
+            self.follow_or_file(announced, app_data, hops, now)?
+        };
+        self.peers.note_emitted(&destination_hash, stamp, sighting);
         Some(change)
     }
 
-    /// `file_path_response` for a known row without the presence: route facts and the
-    /// key-change check only. An announce made before the row's farewell files this way too.
-    fn follow_path_response(
+    /// Route facts and the key-change check only, for an announce that is no sighting of a
+    /// known row. Keyed on the announced destination, never on the identity, so it moves
+    /// no sighting time and fires no discovery, while a rotated key is still a rotated key.
+    /// A destination without a row, swept meanwhile or never filed, files as a first
+    /// sighting through `file`. The flag says whether it filed a sighting.
+    fn follow_or_file(
         &mut self,
         announced: AnnouncedDestination,
         app_data: &[u8],
         hops: u8,
         now: SystemTime,
-    ) -> Option<PeerChange> {
+    ) -> Option<(PeerChange, bool)> {
         let decoded = decode_announce(&announced.destination_hash, app_data, hops)?;
-        let followed = self.peers.follow_route(PeerSighting {
-            destination_hash: announced.destination_hash.clone(),
-            identity_hash: announced.identity_hash.clone(),
-            name_hash: announced.name_hash.clone(),
-            public_key: announced.public_key.clone(),
-            display_name: decoded.display_name,
-            protocol_version: decoded.version,
-            hops,
-        });
-        if !followed {
-            return self.file(announced, app_data, hops, now);
+        if !self.follow_route(&announced, decoded) {
+            return Some((self.file(announced, app_data, hops, now)?, true));
         }
         debug!(
             "Followed the route to session {} from an announce it may not have made now",
             short(&announced.destination_hash)
         );
         self.note_key_change(&announced.identity_hash, &announced.name_hash, now);
-        Some(PeerChange::Refreshed)
+        Some((PeerChange::Refreshed, false))
     }
 
-    fn follow_replay(&self, announced: AnnouncedDestination, app_data: &[u8], hops: u8) {
-        let Some(decoded) = decode_announce(&announced.destination_hash, app_data, hops) else {
-            return;
-        };
-        let followed = self.peers.follow_route(PeerSighting {
-            destination_hash: announced.destination_hash.clone(),
-            identity_hash: announced.identity_hash,
-            name_hash: announced.name_hash,
-            public_key: announced.public_key,
-            display_name: decoded.display_name,
-            protocol_version: decoded.version,
-            hops,
-        });
-        if followed {
+    fn follow_stored_copy(&self, announced: &AnnouncedDestination, app_data: &[u8], hops: u8) {
+        if let Some(decoded) = decode_announce(&announced.destination_hash, app_data, hops)
+            && self.follow_route(announced, decoded)
+        {
             debug!(
-                "Followed the route to session {} from a replayed announce",
+                "Followed the route to session {} from a stored copy of an announce",
                 short(&announced.destination_hash)
             );
         }
     }
 
-    /// Files an announce the peer sent as a path response. Keyed on the announced
-    /// destination, never on the identity: a path response says where the peer is, not
-    /// that it is there, so for a known row it moves no sighting time and fires no
-    /// discovery. A rotated key is still a rotated key. A destination without a row files
-    /// as a first sighting through `file`.
-    fn file_path_response(
-        &mut self,
-        announced: AnnouncedDestination,
-        app_data: &[u8],
-        hops: u8,
-        now: SystemTime,
-    ) -> Option<PeerChange> {
-        if self.peers.get(&announced.destination_hash).is_some() {
-            let decoded = decode_announce(&announced.destination_hash, app_data, hops)?;
-            let refreshed = self.peers.refresh_route(
-                PeerSighting {
-                    destination_hash: announced.destination_hash.clone(),
-                    identity_hash: announced.identity_hash.clone(),
-                    name_hash: announced.name_hash.clone(),
-                    public_key: announced.public_key.clone(),
-                    display_name: decoded.display_name,
-                    protocol_version: decoded.version,
-                    hops,
-                },
-                now,
-            );
-            // A row swept away between the gate above and the refresh files as a first
-            // sighting, like any announce for a destination the table does not hold.
-            if refreshed {
-                debug!(
-                    "Refreshed the route to mesh peer {} from a path response",
-                    short(&announced.destination_hash)
-                );
-                self.note_key_change(&announced.identity_hash, &announced.name_hash, now);
-                return Some(PeerChange::Refreshed);
-            }
-        }
-        self.file(announced, app_data, hops, now)
+    fn follow_route(&self, announced: &AnnouncedDestination, decoded: AnnounceAppData) -> bool {
+        self.peers.follow_route(PeerSighting {
+            destination_hash: announced.destination_hash.clone(),
+            identity_hash: announced.identity_hash.clone(),
+            name_hash: announced.name_hash.clone(),
+            public_key: announced.public_key.clone(),
+            display_name: decoded.display_name,
+            protocol_version: decoded.version,
+        })
     }
 
     fn file(
@@ -3929,7 +3889,6 @@ async fn receive_announces(
         let had_left = known.as_ref().is_some_and(|row| row.left_at.is_some());
         let stamp = AnnounceStamp {
             emitted: event.emitted,
-            blob: event.random_blob,
         };
         let filed = filer
             .file_stamped(
@@ -7981,9 +7940,9 @@ impl PeerSurface for MeshSlot {
     /// `mesh.bulletin.received` with its presence. Its trust, the questions open with it
     /// and the grants it holds are left as they are: the mark is advisory and its next
     /// announce, or any other request from it over a link, lifts it. A farewell no later
-    /// than that instance's latest presence (an announce, a path response or a request
-    /// over a link), timed by its arrival when it came over a link and by its stamp when
-    /// it was held at a propagation node, changes nothing and fires nothing; nor does one
+    /// than that instance's latest presence (an announce or a request over a link),
+    /// timed by its arrival when it came over a link and by its stamp when it was held
+    /// at a propagation node, changes nothing and fires nothing; nor does one
     /// from an instance the table does not hold, or a repeat while the mark stands.
     fn note_farewell(&self, farewell: Farewell) {
         let Some(runtime) = self.get() else {
@@ -14576,11 +14535,9 @@ mod tests {
         );
     }
 
-    /// A path response a relay answers from a copy it stored, with a blob this run never
-    /// heard, as after a restart, refreshes the route but is no presence: a farewell the
-    /// instance sent after that copy was made, fetched later, still marks it left. Once a
-    /// plain announce has taught the clock offset, a path response the instance makes
-    /// about now is presence again.
+    /// A path response a relay answers from a copy it stored, for a row this run holds no
+    /// emission for, as after a restart, follows the route but is no presence: a farewell
+    /// the instance sent after that copy was made, fetched later, still marks it left.
     #[test]
     fn a_path_response_from_a_stored_copy_is_no_presence_for_a_fetched_farewell() {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
@@ -14614,10 +14571,6 @@ mod tests {
                 name_hex.clone(),
             )
         };
-        let stamp_at = |secs: u64, tag: u8| AnnounceStamp {
-            emitted: 1_790_000_000 + secs,
-            blob: [tag; 10],
-        };
 
         assert_eq!(
             filer.file(announced(), &app_data, 2, at(2_000)),
@@ -14630,49 +14583,24 @@ mod tests {
                 &app_data,
                 3,
                 true,
-                stamp_at(1_900, 1),
+                AnnounceStamp {
+                    emitted: 1_790_000_000 + 1_900
+                },
                 at(3_000)
             ),
             Some(PeerChange::Refreshed)
         );
-        assert_eq!(peers.get(&a_destination).unwrap().hops, 3);
         assert_eq!(
             peers.mark_left(&a_destination, FarewellTime::Stamped(at(2_500))),
             LeftMark::Marked,
             "the stored copy, though it arrived later, is no presence"
         );
-
-        assert!(peers.clear_left(&a_destination));
-        filer.file_stamped(
-            announced(),
-            &app_data,
-            2,
-            false,
-            stamp_at(4_000, 2),
-            at(4_000),
-        );
-        assert_eq!(
-            filer.file_stamped(
-                announced(),
-                &app_data,
-                2,
-                true,
-                stamp_at(4_100, 3),
-                at(4_100)
-            ),
-            Some(PeerChange::Refreshed)
-        );
-        assert_eq!(
-            peers.mark_left(&a_destination, FarewellTime::Arrived(at(4_050))),
-            LeftMark::HeardSince,
-            "a path response the instance made now is presence"
-        );
     }
 
     /// The announce receiver's filing of a stamp it has filed before, as a relay replays
     /// its stored copy in answer to a path request, after the instance's farewell marked
-    /// it left: the hops follow it, but the mark, `last_seen`, the trust list's sighting
-    /// and the latest presence stay, and nothing fires. A fresh stamp lifts the mark.
+    /// it left: the route follows it, but the mark, `last_seen`, the trust list's sighting
+    /// and the latest presence stay, and nothing fires. A later stamp lifts the mark.
     #[test]
     fn a_replayed_announce_stamp_files_route_facts_only_and_keeps_the_left_mark() {
         let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(1_790_000_000 + secs);
@@ -14707,9 +14635,8 @@ mod tests {
                 name_hex.clone(),
             )
         };
-        let stamp_at = |secs: u64, tag: u8| AnnounceStamp {
+        let stamp_at = |secs: u64| AnnounceStamp {
             emitted: 1_790_000_000 + secs,
-            blob: [tag; 10],
         };
         let trust_seen = || {
             trust
@@ -14720,7 +14647,7 @@ mod tests {
                 .last_seen_at
         };
 
-        let heard = stamp_at(2_000, 1);
+        let heard = stamp_at(2_000);
         assert_eq!(
             filer.file_stamped(announced(), &app_data, 2, false, heard, at(2_000)),
             Some(PeerChange::Added)
@@ -14742,7 +14669,6 @@ mod tests {
         let row = peers.get(&a_destination).unwrap();
         assert_eq!(row.left_at, Some(left), "a replay does not lift the mark");
         assert_eq!(row.last_seen, at(2_000));
-        assert_eq!(row.hops, 4, "the route facts follow the replay");
         assert_eq!(trust_seen(), at(2_000));
         assert!(sink.drain().is_empty(), "a replay fires nothing");
         assert!(peers.clear_left(&a_destination));
@@ -14753,22 +14679,14 @@ mod tests {
         );
 
         assert_eq!(
-            filer.file_stamped(
-                announced(),
-                &app_data,
-                4,
-                false,
-                stamp_at(2_200, 2),
-                at(2_200)
-            ),
+            filer.file_stamped(announced(), &app_data, 4, false, stamp_at(2_200), at(2_200)),
             Some(PeerChange::Refreshed)
         );
         assert_eq!(peers.get(&a_destination).unwrap().left_at, None);
     }
 
-    /// A trusted row heard from a plain announce emitted and received at `at(2_000)`,
-    /// which teaches a clock offset of nothing, then marked left by a farewell stamped
-    /// `at(LEFT_SECS)`.
+    /// A trusted row heard from a plain announce emitted and received at `at(2_000)`, then
+    /// marked left by a farewell stamped `at(LEFT_SECS)`.
     struct LeftRow {
         peers: PeerTable,
         trust: Arc<TrustStore>,
@@ -14819,7 +14737,7 @@ mod tests {
                 _dirs: (tmp, trust_dir),
             };
             assert_eq!(
-                row.file_stamped(2, false, 2_000, 1, 2_000),
+                row.file_stamped(2, false, 2_000, 2_000),
                 Some(PeerChange::Added)
             );
             row.sink.drain();
@@ -14838,7 +14756,6 @@ mod tests {
             hops: u8,
             path_response: bool,
             emitted_secs: u64,
-            blob_tag: u8,
             received_secs: u64,
         ) -> Option<PeerChange> {
             let mut filer = AnnounceFiler {
@@ -14858,7 +14775,6 @@ mod tests {
                 path_response,
                 AnnounceStamp {
                     emitted: 1_790_000_000 + emitted_secs,
-                    blob: [blob_tag; 10],
                 },
                 Self::at(received_secs),
             )
@@ -14874,16 +14790,16 @@ mod tests {
         }
     }
 
-    /// A fresh plain announce the instance made no later than its farewell, as a relay
-    /// forwards one on its retransmit delay, arrives after the mark: the route follows it,
-    /// while the mark, `last_seen` and the trust list's sighting stay, nothing fires and
-    /// no presence is recorded.
+    /// A plain announce the instance made no later than its farewell, as a relay forwards
+    /// one on its retransmit delay, arrives after the mark: the route follows it, while
+    /// the mark, `last_seen` and the trust list's sighting stay, nothing fires and no
+    /// presence is recorded.
     #[test]
     fn a_plain_announce_made_by_the_farewell_follows_the_route_and_keeps_the_left_mark() {
         let row = LeftRow::new("node-announce-before-farewell");
-        for (emitted, blob_tag, hops) in [(2_008, 2, 4), (LeftRow::LEFT_SECS, 3, 5)] {
+        for emitted in [2_008, LeftRow::LEFT_SECS] {
             assert_eq!(
-                row.file_stamped(hops, false, emitted, blob_tag, 2_011),
+                row.file_stamped(4, false, emitted, 2_011),
                 Some(PeerChange::Refreshed)
             );
             let record = row.peers.get(&row.destination).unwrap();
@@ -14892,7 +14808,6 @@ mod tests {
                 Some(LeftRow::at(LeftRow::LEFT_SECS)),
                 "an announce emitted at {emitted} keeps the mark"
             );
-            assert_eq!(record.hops, hops, "the route facts follow it");
             assert_eq!(record.last_seen, LeftRow::at(2_000));
         }
         assert_eq!(row.trust_seen(), LeftRow::at(2_000));
@@ -14906,18 +14821,17 @@ mod tests {
         );
     }
 
-    /// A fresh path response made before the farewell, though about now by the learnt
-    /// offset, follows the route and is no presence.
+    /// A path response made before the farewell, though it arrives after it, follows the
+    /// route and is no presence.
     #[test]
     fn a_path_response_made_before_the_farewell_follows_the_route_and_is_no_presence() {
         let row = LeftRow::new("node-path-response-before-farewell");
         assert_eq!(
-            row.file_stamped(4, true, 2_008, 2, 2_011),
+            row.file_stamped(4, true, 2_008, 2_011),
             Some(PeerChange::Refreshed)
         );
         let record = row.peers.get(&row.destination).unwrap();
         assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
-        assert_eq!(record.hops, 4, "the route facts follow it");
         assert!(row.peers.clear_left(&row.destination));
         assert_eq!(
             row.peers
@@ -14931,7 +14845,7 @@ mod tests {
     fn an_announce_made_after_the_farewell_lifts_the_left_mark() {
         let row = LeftRow::new("node-announce-after-farewell");
         assert_eq!(
-            row.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            row.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2_011),
             Some(PeerChange::Refreshed)
         );
         let record = row.peers.get(&row.destination).unwrap();
@@ -14940,44 +14854,44 @@ mod tests {
     }
 
     /// A path response emitted after the latest announce this run holds is a sighting at
-    /// its receipt, even when it beats the plain announce it copies: that plain copy, with
-    /// the same blob, then reads as a replay.
+    /// its receipt, even when it beats the plain announce it copies: that plain copy, no
+    /// older than the newest emission held, is a sighting too.
     #[test]
     fn a_path_response_newer_than_the_latest_announce_is_a_sighting_before_its_plain_copy() {
         let row = LeftRow::new("node-path-response-first");
         assert!(row.peers.clear_left(&row.destination));
         assert_eq!(
-            row.file_stamped(4, true, 2_050, 2, 2_051),
+            row.file_stamped(4, true, 2_050, 2_051),
             Some(PeerChange::Refreshed)
         );
         assert_eq!(
-            row.file_stamped(4, false, 2_050, 2, 2_052),
-            None,
-            "the plain copy is a replay"
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_051)
+        );
+        assert_eq!(
+            row.file_stamped(4, false, 2_050, 2_052),
+            Some(PeerChange::Refreshed),
+            "the plain copy is a sighting"
         );
         let record = row.peers.get(&row.destination).unwrap();
-        assert_eq!(record.last_seen, LeftRow::at(2_051));
-        assert_eq!(row.trust_seen(), LeftRow::at(2_051));
+        assert_eq!(record.last_seen, LeftRow::at(2_052));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_052));
     }
 
     /// A path response no newer than the latest announce this run holds, as a hub answers
-    /// from its store, is no sighting: the left mark, `last_seen` and the trust list's
-    /// sighting stay, while the route facts follow it.
+    /// from its store, is no sighting and reads `None`: the left mark, `last_seen` and the
+    /// trust list's sighting stay, while the route follows it.
     #[test]
     fn a_path_response_no_newer_than_the_latest_announce_is_no_sighting() {
         let row = LeftRow::new("node-path-response-hub-replay");
-        assert_eq!(row.file_stamped(4, true, 1_990, 2, 2_100), None);
+        assert_eq!(row.file_stamped(4, true, 1_990, 2_100), None);
         assert_eq!(
             row.peers.get(&row.destination).unwrap().left_at,
             Some(LeftRow::at(LeftRow::LEFT_SECS))
         );
         assert!(row.peers.clear_left(&row.destination));
-        assert_eq!(
-            row.file_stamped(5, true, 2_000, 3, 2_100),
-            Some(PeerChange::Refreshed)
-        );
+        assert_eq!(row.file_stamped(5, true, 2_000, 2_100), None);
         let record = row.peers.get(&row.destination).unwrap();
-        assert_eq!(record.hops, 5, "the route facts follow it");
         assert_eq!(record.last_seen, LeftRow::at(2_000));
         assert_eq!(row.trust_seen(), LeftRow::at(2_000));
     }
@@ -14995,11 +14909,10 @@ mod tests {
             ..row
         };
         assert_eq!(
-            restarted.file_stamped(4, true, 2_100, 2, 2_100),
+            restarted.file_stamped(4, true, 2_100, 2_100),
             Some(PeerChange::Refreshed)
         );
         let record = restarted.peers.get(&restarted.destination).unwrap();
-        assert_eq!(record.hops, 4, "the route facts follow it");
         assert_eq!(record.last_seen, LeftRow::at(2_000));
         assert_eq!(restarted.trust_seen(), LeftRow::at(2_000));
     }
@@ -15011,7 +14924,7 @@ mod tests {
     fn a_newer_path_response_lifts_the_left_mark_only_when_made_after_the_farewell() {
         let row = LeftRow::new("node-path-response-after-farewell");
         assert_eq!(
-            row.file_stamped(4, true, LeftRow::LEFT_SECS, 2, 2_012),
+            row.file_stamped(4, true, LeftRow::LEFT_SECS, 2_012),
             Some(PeerChange::Refreshed)
         );
         let record = row.peers.get(&row.destination).unwrap();
@@ -15019,7 +14932,7 @@ mod tests {
         assert_eq!(record.last_seen, LeftRow::at(2_000));
 
         assert_eq!(
-            row.file_stamped(5, true, LeftRow::LEFT_SECS + 1, 3, 2_013),
+            row.file_stamped(5, true, LeftRow::LEFT_SECS + 1, 2_013),
             Some(PeerChange::Refreshed)
         );
         let record = row.peers.get(&row.destination).unwrap();
@@ -15037,7 +14950,7 @@ mod tests {
         let row = LeftRow::new("node-path-response-ages-out");
         let late = 2_000 + PEER_TTL.as_secs() - 60;
         assert_eq!(
-            row.file_stamped(4, true, 2_005, 2, late),
+            row.file_stamped(4, true, 2_005, late),
             Some(PeerChange::Refreshed)
         );
         let record = row.peers.get(&row.destination).unwrap();
@@ -15050,12 +14963,168 @@ mod tests {
 
         let returned = LeftRow::new("node-plain-announce-returns");
         assert_eq!(
-            returned.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2, 2_011),
+            returned.file_stamped(4, false, LeftRow::LEFT_SECS + 1, 2_011),
             Some(PeerChange::Refreshed)
         );
         let record = returned.peers.get(&returned.destination).unwrap();
         assert_eq!(record.left_at, None);
         assert_eq!(record.last_seen, LeftRow::at(2_011));
+    }
+
+    /// `row` written out and loaded again, as a restart leaves it: the rows and their
+    /// marks are back, nothing this run heard of their announces is.
+    fn restarted(row: LeftRow, now_secs: u64) -> LeftRow {
+        row.peers.persist_if_dirty().unwrap();
+        let path = row._dirs.0.path.join("peers.json");
+        LeftRow {
+            peers: PeerTable::load(path, LeftRow::at(now_secs)).unwrap(),
+            ..row
+        }
+    }
+
+    /// After a restart a path response follows the route only, and the plain copy of the
+    /// same announce that arrives after it is a sighting: it moves `last_seen` and lifts
+    /// the left mark.
+    #[test]
+    fn after_a_restart_the_plain_copy_of_a_followed_path_response_is_a_sighting() {
+        let row = restarted(LeftRow::new("node-restart-plain-copy"), 2_100);
+        assert_eq!(
+            row.file_stamped(4, true, 2_100, 2_100),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
+
+        assert_eq!(
+            row.file_stamped(4, false, 2_100, 2_101),
+            Some(PeerChange::Refreshed),
+            "the plain copy is a sighting"
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, None, "the plain copy lifts the mark");
+        assert_eq!(record.last_seen, LeftRow::at(2_101));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_101));
+    }
+
+    /// A path response no newer than the latest announce is no presence, however close to
+    /// now its emission reads: a farewell that arrives after the row's `last_seen` marks
+    /// the row though the response came later.
+    #[test]
+    fn a_path_response_no_newer_than_the_latest_announce_is_no_presence_however_recent() {
+        let row = LeftRow::new("node-recent-path-response");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(row.file_stamped(4, true, 2_000, 2_005), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_000)
+        );
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Arrived(LeftRow::at(2_003))),
+            LeftMark::Marked
+        );
+    }
+
+    /// A stamped farewell held this run against an announce time is ordered against that
+    /// emission alone: sent after it, it marks the row though a request over a live link
+    /// was heard later.
+    #[test]
+    fn a_stamped_farewell_sent_after_the_latest_emission_marks_the_row_despite_a_later_request() {
+        let row = LeftRow::new("node-stamped-after-latest");
+        assert!(row.peers.clear_left(&row.destination));
+        row.peers
+            .note_presence(&row.destination, LeftRow::at(2_100));
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Stamped(LeftRow::at(2_050))),
+            LeftMark::Marked
+        );
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().left_at,
+            Some(LeftRow::at(2_050))
+        );
+    }
+
+    /// A plain announce emitted before the newest one this run holds is a stored copy:
+    /// it moves neither `last_seen` nor the trust list's sighting, and is no sighting.
+    #[test]
+    fn a_plain_announce_older_than_the_latest_is_no_sighting() {
+        let row = LeftRow::new("node-older-plain");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(row.file_stamped(4, false, 1_990, 2_100), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_000)
+        );
+        assert_eq!(row.trust_seen(), LeftRow::at(2_000));
+    }
+
+    /// A path response emitted no later than the newest emission this run holds is a copy
+    /// of one already heard: it reads `None`, so the callers start nothing they start for a
+    /// filed announce.
+    #[test]
+    fn a_path_response_no_newer_than_the_latest_reads_none() {
+        let row = LeftRow::new("node-older-path");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(row.file_stamped(4, true, 1_990, 2_100), None);
+        assert_eq!(row.file_stamped(4, true, 2_000, 2_100), None);
+        assert_eq!(
+            row.peers.get(&row.destination).unwrap().last_seen,
+            LeftRow::at(2_000)
+        );
+    }
+
+    /// A row marked left by a farewell timed earlier than the newest emission held, as a
+    /// farewell timed by this node's clock reads when the instance's clock runs ahead,
+    /// still takes a repeat of that emission as a copy already heard: either kind reads
+    /// `None`, keeps the mark and `last_seen`, and fires nothing.
+    #[test]
+    fn a_repeat_on_a_row_left_before_its_newest_emission_reads_none_and_keeps_the_mark() {
+        let row = LeftRow::new("node-left-before-latest");
+        assert!(row.peers.clear_left(&row.destination));
+        assert_eq!(
+            row.file_stamped(4, false, 3_000, 2_020),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.peers
+                .mark_left(&row.destination, FarewellTime::Arrived(LeftRow::at(2_030))),
+            LeftMark::Marked
+        );
+        row.sink.drain();
+
+        for path_response in [false, true] {
+            assert_eq!(
+                row.file_stamped(4, path_response, 3_000, 2_040),
+                None,
+                "a repeat of the newest emission is no sighting"
+            );
+        }
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(2_030)));
+        assert_eq!(record.last_seen, LeftRow::at(2_020));
+        assert_eq!(row.trust_seen(), LeftRow::at(2_020));
+        assert!(row.sink.drain().is_empty(), "a repeat fires nothing");
+    }
+
+    /// An announce is weighed against the farewell as both stand: one emitted no later
+    /// than `left_at` keeps the mark, however far behind the instance's clock its earlier
+    /// announces read.
+    #[test]
+    fn an_announce_emitted_by_the_farewell_keeps_the_mark_whatever_the_clocks_differ_by() {
+        let row = restarted(LeftRow::new("node-left-no-offset"), 2_040);
+        assert_eq!(
+            row.file_stamped(4, false, 2_008, 2_040),
+            Some(PeerChange::Refreshed)
+        );
+        assert_eq!(
+            row.file_stamped(5, false, 2_009, 2_041),
+            Some(PeerChange::Refreshed)
+        );
+        let record = row.peers.get(&row.destination).unwrap();
+        assert_eq!(record.left_at, Some(LeftRow::at(LeftRow::LEFT_SECS)));
+        assert_eq!(record.last_seen, LeftRow::at(2_000));
     }
 
     #[cfg(unix)]
@@ -15155,22 +15224,20 @@ mod tests {
             self.peers.get(&self.destination).unwrap()
         }
 
-        /// Sends a fresh announce emitted `secs` past `heard` for each pair, as a path
-        /// response when `is_path_response`, and waits until the last pair's `hops` are
-        /// filed. The receiver handles one announce at a time, so every earlier one has
-        /// then run to its end, `note_return` included.
-        async fn announce(&self, emissions: [(u64, u8); 2], is_path_response: bool) {
-            for (secs, hops) in emissions {
+        /// Sends an announce emitted `secs` past `heard` for each entry, as a path response
+        /// when `is_path_response`, and waits until the last one's emission is noted. The
+        /// receiver handles one announce at a time, so every earlier one has then run to
+        /// its end, `note_return` included.
+        async fn announce(&self, emissions: [u64; 2], is_path_response: bool) {
+            for secs in emissions {
                 let mut event = self.heard.clone();
                 event.emitted = self.heard.emitted + secs;
-                event.random_blob[5..].copy_from_slice(&event.emitted.to_be_bytes()[3..]);
-                event.hops = hops;
                 event.is_path_response = is_path_response;
                 assert!(self.announces.send(event).is_ok());
             }
-            let last_hops = emissions[1].1;
+            let last_emitted = self.heard.emitted + emissions[1];
             wait_until("the receiver to file the last announce", || {
-                self.row().hops == last_hops
+                self.peers.latest_emitted(&self.destination) == Some(last_emitted)
             })
             .await;
         }
@@ -15230,7 +15297,7 @@ mod tests {
         let before =
             LeftReceiver::start("node-return-before", &runtime, &heard, &stub.identity_hex()).await;
         let last_seen = before.row().last_seen;
-        before.announce([(15, 5), (18, 6)], false).await;
+        before.announce([15, 18], false).await;
         let row = before.row();
         assert!(
             row.left_at.is_some(),
@@ -15241,7 +15308,7 @@ mod tests {
 
         let after =
             LeftReceiver::start("node-return-after", &runtime, &heard, &stub.identity_hex()).await;
-        after.announce([(30, 5), (31, 6)], false).await;
+        after.announce([30, 31], false).await;
         assert_eq!(after.row().left_at, None);
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
@@ -15271,7 +15338,7 @@ mod tests {
         )
         .await;
         let last_seen = before.row().last_seen;
-        before.announce([(0, 5), (18, 6)], true).await;
+        before.announce([0, 18], true).await;
         let row = before.row();
         assert!(
             row.left_at.is_some(),
@@ -15287,7 +15354,7 @@ mod tests {
             &stub.identity_hex(),
         )
         .await;
-        after.announce([(30, 5), (31, 6)], true).await;
+        after.announce([30, 31], true).await;
         assert_eq!(after.row().left_at, None);
         assert_eq!(
             counter.0.load(Ordering::SeqCst),
@@ -15299,11 +15366,11 @@ mod tests {
         stub.stop().await;
     }
 
-    /// An announce the peer sent as a path response says where a known peer is, not that
-    /// it is alive: the row's route facts follow it, its `last_seen` and the trust list's
+    /// An announce that only follows the route says where a known peer is, not that it is
+    /// alive: the row's route facts follow it, its `last_seen` and the trust list's
     /// sighting do not, and no discovery fires. A plain announce after it is a sighting
-    /// again, a destination without a row files as a first sighting even from a path
-    /// response, and a rotated key seen in a path response is still noted.
+    /// again, a destination without a row files as a first sighting, and a rotated key
+    /// seen in a followed announce is still noted.
     #[test]
     fn a_path_response_for_a_known_row_refreshes_its_route_but_not_its_liveness() {
         // Past the trust list's own `last_seen_at`, so the sighting overlay is what is read.
@@ -15366,7 +15433,7 @@ mod tests {
         assert_eq!(trust_seen(&a_destination), heard_at);
 
         let responded_at = at(2_100);
-        let change = filer.file_path_response(
+        let change = filer.follow_or_file(
             AnnouncedDestination::without_key(
                 a_destination.clone(),
                 a_hex.clone(),
@@ -15376,9 +15443,8 @@ mod tests {
             4,
             responded_at,
         );
-        assert_eq!(change, Some(PeerChange::Refreshed));
+        assert_eq!(change, Some((PeerChange::Refreshed, false)));
         let row = peers.get(&a_destination).unwrap();
-        assert_eq!(row.hops, 4, "the route facts follow the path response");
         assert_eq!(row.last_seen, heard_at, "a path response is not a sighting");
         assert_eq!(row.first_seen, heard_at);
         assert!(
@@ -15409,7 +15475,7 @@ mod tests {
         assert_eq!(
             env_value(&envs, "COYOTE_MESH_HOPS"),
             Some("4"),
-            "the hop count the path response brought is first announced by the peer itself"
+            "the hook carries the announce's own hop count"
         );
 
         // The same instance under another key, in a row the trust list was never told
@@ -15422,12 +15488,11 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             heard_at,
         );
         let rotated_at = at(2_400);
-        let change = filer.file_path_response(
+        let change = filer.follow_or_file(
             AnnouncedDestination::without_key(
                 b_destination.clone(),
                 b_hex.clone(),
@@ -15437,7 +15502,7 @@ mod tests {
             1,
             rotated_at,
         );
-        assert_eq!(change, Some(PeerChange::Refreshed));
+        assert_eq!(change, Some((PeerChange::Refreshed, false)));
         assert_eq!(peers.get(&b_destination).unwrap().last_seen, heard_at);
         let a_record = trust
             .records()
@@ -15452,7 +15517,7 @@ mod tests {
             })
         );
 
-        let change = filer.file_path_response(
+        let change = filer.follow_or_file(
             AnnouncedDestination::without_key(c_destination.clone(), c_hex, name_hex),
             &app_data("Cy"),
             1,
@@ -15460,7 +15525,7 @@ mod tests {
         );
         assert_eq!(
             change,
-            Some(PeerChange::Added),
+            Some((PeerChange::Added, true)),
             "a destination without a row is a first sighting, path response or not"
         );
         let envs = one_fire(&sink, HookEvent::MeshPeerDiscovered);
@@ -16135,7 +16200,6 @@ mod tests {
                 public_key: Some(keyed.identity.to_hex_string()),
                 display_name: Some("Kay".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -19253,7 +19317,6 @@ mod tests {
                 public_key: None,
                 display_name: row.display_name.clone(),
                 protocol_version: row.protocol_version,
-                hops: row.hops,
             },
             SystemTime::now(),
         );
@@ -19443,8 +19506,8 @@ mod tests {
         }
 
         /// After B's farewell, A drops its path to B and asks again: the relay answers
-        /// from the announce it stored, the same blob A already heard, and B still reads
-        /// left on A.
+        /// from the announce it stored, made before the farewell, and B still reads left
+        /// on A.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_replayed_path_response_after_the_farewell_does_not_clear_left() {
             let pair = Pair::start("node-farewell-replay").await;
@@ -19745,10 +19808,10 @@ mod tests {
 
         /// A farewell fetched from a propagation node is presence: it marks B's row left
         /// at the time B sent it, files nothing, runs no envoy and reports that it came
-        /// store-and-forward. One B sent before A last heard from it over a link is
-        /// discarded and leaves the row live.
+        /// store-and-forward. One B sent no later than the newest announce A holds from it
+        /// is discarded and leaves the row live.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_fetched_farewell_marks_the_row_left_unless_the_peer_was_heard_since() {
+        async fn a_fetched_farewell_marks_the_row_left_unless_the_peer_announced_since() {
             let pair = Pair::start("node-farewell-fetched").await;
             let to_b = pair.to_b();
             let identity_b = pair.b.runtime.fingerprint().to_string();
@@ -19779,24 +19842,20 @@ mod tests {
                     stamp_value: None,
                 }
             };
-            // Just past the newest emission A holds for B: B's request then follows it on
-            // B's clock by any offset A learnt, even one taught only by a late announce.
-            let before_b_asked = pair
+            let at_latest_announce = pair
                 .a
                 .runtime
                 .peers()
                 .latest_emitted(&to_b)
-                .expect("A holds B's announce time") as f64
-                + 0.01;
-            status_round_trip(&pair.slot_b, &pair.slot_a).await;
+                .expect("A holds B's announce time") as f64;
             pair.hooks_a.drain();
 
-            routing.deliver(fetched(before_b_asked, 1));
+            routing.deliver(fetched(at_latest_announce, 1));
 
             assert_eq!(
                 pair.left_at_on_a(),
                 None,
-                "a farewell sent before B's latest request over a link is discarded"
+                "a farewell sent no later than B's latest announce is discarded"
             );
             let fired_a = pair.hooks_a.drain();
             assert!(
@@ -21477,7 +21536,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -21526,7 +21584,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -21874,7 +21931,6 @@ mod tests {
                     public_key: Some(desc.identity.to_hex_string()),
                     display_name: Some("Off".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -21958,7 +22014,6 @@ mod tests {
                     public_key: Some(desc.identity.to_hex_string()),
                     display_name: Some("Away".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -22036,7 +22091,6 @@ mod tests {
                     public_key: Some(desc.identity.to_hex_string()),
                     display_name: None,
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -22605,7 +22659,6 @@ mod tests {
                     public_key: Some(desc.identity.to_hex_string()),
                     display_name: Some("Away".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -22655,7 +22708,6 @@ mod tests {
                         public_key: Some(desc.identity.to_hex_string()),
                         display_name: None,
                         protocol_version: 1,
-                        hops: 2,
                     },
                     now - age,
                 );
@@ -22725,7 +22777,6 @@ mod tests {
                         public_key: Some(desc.identity.to_hex_string()),
                         display_name: None,
                         protocol_version: 1,
-                        hops: 1,
                     },
                     SystemTime::now(),
                 );
@@ -23284,7 +23335,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -23335,7 +23385,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -23421,7 +23470,6 @@ mod tests {
                         public_key: None,
                         display_name: None,
                         protocol_version: MESH_PROTOCOL_VERSION,
-                        hops: 1,
                     },
                     now,
                 );
@@ -23436,7 +23484,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 now,
             );
@@ -23453,7 +23500,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 now - PEER_TTL - Duration::from_secs(60),
             );
@@ -23581,7 +23627,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 };
             let heard = derived(&alice, [1; NAME_HASH_LEN]);
             runtime
@@ -23766,7 +23811,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 };
             let [a_dest, b_dest, c_dest] = [(&a, 1), (&b, 2), (&c, 3)].map(|(identity, byte)| {
                 let destination = derived(identity, [byte; NAME_HASH_LEN]);
@@ -25656,7 +25700,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             now,
         );
@@ -26563,7 +26606,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             now,
         );
@@ -28156,7 +28198,7 @@ mod tests {
                 peers.as_ref(),
                 AnnouncedDestination::without_key(to.clone(), filed.identity_hash, filed.name_hash),
                 &app_data,
-                filed.hops,
+                1,
                 SystemTime::now(),
             )
             .map(|filed| filed.change),
@@ -28212,7 +28254,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
             },
             now,
         );
@@ -29002,7 +29043,6 @@ mod tests {
                 ),
                 display_name: Some("Stub".to_string()),
                 protocol_version: MESH_PROTOCOL_VERSION,
-                hops: 1,
                 public_key: None,
             },
             ten_days_ago,

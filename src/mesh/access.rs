@@ -4201,7 +4201,6 @@ mod tests {
                     public_key: None,
                     display_name: Some(name.to_string()),
                     protocol_version: MESH_PROTOCOL_VERSION,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -5832,7 +5831,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );

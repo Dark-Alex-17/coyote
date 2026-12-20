@@ -1882,7 +1882,7 @@ fn a_listener_advertised_to_other_hosts_is_not_bound_to_loopback_only() {
         if listen_ip.starts_with("127.") {
             assert!(
                 comment.starts_with(
-                    "The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on loopback only:"
+                    "The TCP listener other hosts' rnsd dial when this host is their relay. It listens on loopback only:"
                 ),
                 "the [[Coyote Sessions]] comment does not say the listener is loopback-only while listen_ip = {listen_ip}:\n{out}"
             );

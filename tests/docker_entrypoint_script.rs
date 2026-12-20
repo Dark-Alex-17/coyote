@@ -8,7 +8,7 @@
 //! the CI job.
 //!
 //! The static text checks live in `scripts_pins.rs`; `scripts/image-smoke.sh` proves the
-//! process model, signals and the relay reach against a built image.
+//! process model and signals against a built image.
 //!
 //! Unix only, like the script.
 #![cfg(unix)]

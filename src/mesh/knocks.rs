@@ -58,6 +58,8 @@ pub(crate) struct KnockRecord {
     pub display_name: Option<String>,
     /// The knocker's text, at most `KNOCK_INTRO_MAX_CHARS`.
     pub intro: Option<String>,
+    /// Written as 0, distance unknown; the field stays so the file keeps the shape other
+    /// sessions read.
     pub hops: u8,
 }
 

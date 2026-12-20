@@ -169,11 +169,6 @@ jobs:
     - name: Conformance Including Interop
       run: COYOTE_MESH_INTEROP=1 cargo test --all mesh::conformance -- --include-ignored
 
-    # The propagation-node image tests resolve the README's upstream `file:line`
-    # citations against the same pinned clones; this is the one leg where they exist.
-    - name: Propagation Node Citations
-      run: cargo test --all --test propagation_node_image
-
     - name: Remove The Network Namespaces
       if: always()
       run: sudo scripts/mesh-netns/teardown.sh
@@ -232,7 +227,7 @@ jobs:
       if: runner.os == 'Linux'
       run: |
         shellcheck --version
-        shellcheck -S style scripts/*.sh scripts/*/*.sh deployment/propagation-node/entrypoint.sh
+        shellcheck -S style scripts/*.sh scripts/*/*.sh
 
     - name: PSScriptAnalyzer
       if: runner.os == 'Linux'
@@ -489,7 +484,7 @@ jobs:
         }
         $out | Write-Output
         $joined = $out -join "`n"
-        if (-not $joined.Contains('Note: this config also dials 2 public Reticulum nodes; your announces reach them (see mesh.display_name_on_public).')) { throw 'the public-nodes Note is missing' }
+        if (-not $joined.Contains('Note: this config also dials 2 public Reticulum nodes; your announces reach them, with mesh.display_name when it is set.')) { throw 'the public-nodes Note is missing' }
         if (-not $joined.Contains("Error: Your Reticulum config at $cfg4 has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote.")) { throw 'the exit 2 is not explained' }
         Write-Output '::endgroup::'
 
@@ -634,15 +629,10 @@ jobs:
         echo "build_seconds=$(( $(date +%s) - build_start ))" >> "$GITHUB_ENV"
         docker image ls coyote-smoke:ci
 
-    # Its own step so a propagation-node build failure is attributable in the log; the
-    # smoke script would otherwise build it quietly with `-q`.
-    - name: Build The Propagation Node
-      run: docker build -t coyote-pn:ci deployment/propagation-node
-
     - name: Smoke
       run: |
         smoke_start=$(date +%s)
-        scripts/image-smoke.sh coyote-smoke:ci --pn coyote-pn:ci
+        scripts/image-smoke.sh coyote-smoke:ci
         echo "smoke_seconds=$(( $(date +%s) - smoke_start ))" >> "$GITHUB_ENV"
 
     - name: Record Wall-Clock

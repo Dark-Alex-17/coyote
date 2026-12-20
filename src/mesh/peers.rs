@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use rns_transport::destination::{DestinationDesc, DestinationName};
 use rns_transport::identity::Identity;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,13 +40,6 @@ const PEER_TABLE_STORE: Store = Store {
     version: PEER_TABLE_VERSION,
     remedy: Remedy::Cache,
 };
-
-/// How many of a row's latest announce blobs are remembered to know a replay by.
-const SEEN_ANNOUNCE_BLOBS: usize = 32;
-/// How far behind this node's clock, once moved onto it by the learnt offset, a path
-/// response's emission may be and still be taken as the instance answering for itself
-/// now rather than a relay answering from a copy it stored.
-const CURRENT_EMISSION_MS: i64 = 10_000;
 
 /// `peers.json` whole: the version first, then the peers. Rejects unknown fields, as does
 /// each `PeerRecord`.
@@ -84,7 +77,10 @@ pub(crate) struct PeerRecord {
     /// reconciles it against `protocol_version`.
     #[serde(default)]
     pub compatibility: Compatibility,
-    pub hops: u8,
+    /// An older table's per-row hop count, accepted so that table still loads and dropped:
+    /// never read, never written.
+    #[serde(default, rename = "hops", skip_serializing)]
+    pub retired_hops: Option<u8>,
     pub first_seen: SystemTime,
     pub last_seen: SystemTime,
     /// When this node received the instance's farewell (`fields.presence: leaving`), by
@@ -204,7 +200,6 @@ impl PeerRecord {
         self.display_name = sighting.display_name;
         self.protocol_version = sighting.protocol_version;
         self.compatibility = Compatibility::of(sighting.protocol_version);
-        self.hops = sighting.hops;
     }
 }
 
@@ -217,52 +212,22 @@ pub(crate) struct PeerSighting {
     pub public_key: Option<String>,
     pub display_name: Option<String>,
     pub protocol_version: u16,
-    pub hops: u8,
 }
 
-/// When an announce was made, by the emitter's clock: its Unix seconds and the random
-/// blob that carries them. A relay answering a path request from its stored copy sends
-/// both unchanged; the instance answering for itself, or announcing, makes new ones.
+/// When an announce was made, by the emitter's clock, in Unix seconds. A relay answering
+/// a path request from its stored copy sends it unchanged; the instance answering for
+/// itself, or announcing, makes a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AnnounceStamp {
     pub emitted: u64,
-    pub blob: [u8; 10],
 }
 
-/// What this run learnt of one row's instance from its fresh announces.
-struct AnnounceClock {
-    /// The newest `emitted` of a fresh announce or path response.
-    latest_emitted: u64,
-    /// The blobs of the latest fresh ones, oldest first.
-    blobs: VecDeque<[u8; 10]>,
-    /// The least (receipt here minus `emitted` there) over plain announces, in ms: this
-    /// node's clock less the instance's, plus the quickest transit. A path response is
-    /// left out, since a relay may answer it from a copy it held.
-    offset_ms: Option<i64>,
-}
-
-impl AnnounceClock {
-    /// `offset_ms` as the offset to apply. `emitted` drops the part second, so the
-    /// offset is known only to within the second below it; the value in that window
-    /// nearest zero is taken, so clocks that agree are not read as apart.
-    fn offset(&self) -> Option<i64> {
-        self.offset_ms
-            .map(|measured| 0.clamp(measured.saturating_sub(1000), measured))
-    }
-
-    /// Whether the instance was heard at or after `sent`, its own clock: by an announce
-    /// it made then or later, or by a presence here that, moved onto its clock, is no
-    /// earlier. Until a plain announce has taught the offset, the presence is taken as
-    /// it stands, as it is with no announce time at all.
-    fn heard_since(&self, sent: SystemTime, presence: Option<SystemTime>) -> bool {
-        let sent = unix_millis(sent);
-        if sent <= emitted_millis(self.latest_emitted) {
-            return true;
-        }
-        presence.is_some_and(|heard| {
-            sent <= unix_millis(heard).saturating_sub(self.offset().unwrap_or(0))
-        })
-    }
+/// The newest emission this run noted for a row, and whether any announce carrying it
+/// was filed as a sighting.
+#[derive(Debug, Clone, Copy)]
+struct HeldEmission {
+    emitted: u64,
+    counted: bool,
 }
 
 fn unix_millis(at: SystemTime) -> i64 {
@@ -306,8 +271,8 @@ pub(crate) enum FarewellTime {
     /// When the sender stamped it, never later than this node received it: a farewell
     /// held at a propagation node arrives long after it was sent, so its arrival says
     /// nothing about what came first. Once this run holds an announce's `emitted` for
-    /// the row it is ordered on the sender's clock, since this node's would misorder it
-    /// by however far the two clocks differ.
+    /// the row it is ordered against that emission alone, both on the sender's clock,
+    /// since this node's would misorder it by however far the two clocks differ.
     Stamped(SystemTime),
 }
 
@@ -326,15 +291,15 @@ pub(crate) struct PeerTable {
     inner: Mutex<BTreeMap<String, PeerRecord>>,
     /// Set by every change since the last write, so a burst of announces costs one write.
     dirty: AtomicBool,
-    /// When each row was last heard by a current path response that is not a sighting,
-    /// or by a request over a live link, neither of which moves `last_seen`. Held in
-    /// memory only, so the shared file keeps the shape older sessions read; after a
-    /// restart a row's latest presence is its `last_seen` until it is heard again.
+    /// When each row was last heard by a request over a live link, which does not move
+    /// `last_seen`. Held in memory only, so the shared file keeps the shape older
+    /// sessions read; after a restart a row's latest presence is its `last_seen` until
+    /// it is heard again.
     presence: Mutex<BTreeMap<String, SystemTime>>,
-    /// Each row's announce times and blobs from this run, held in memory only like
-    /// `presence`, so a replay is known and a fetched farewell is ordered on its
-    /// sender's clock.
-    announce_clocks: Mutex<BTreeMap<String, AnnounceClock>>,
+    /// The newest `emitted` this run filed or followed for each row, held in memory only
+    /// like `presence`, so an announce older than it is known for a stored copy and a
+    /// fetched farewell is ordered on its sender's clock.
+    latest_emitted: Mutex<BTreeMap<String, HeldEmission>>,
     /// The node this table marks `served_instances` for, set by `claim_served`; until
     /// then nothing is marked.
     own_instance: Mutex<Option<String>>,
@@ -391,7 +356,7 @@ impl PeerTable {
             inner: Mutex::new(inner),
             dirty: AtomicBool::new(false),
             presence: Mutex::new(BTreeMap::new()),
-            announce_clocks: Mutex::new(BTreeMap::new()),
+            latest_emitted: Mutex::new(BTreeMap::new()),
             own_instance: Mutex::new(None),
             served_previous_run: Mutex::new(BTreeSet::new()),
             removed: Mutex::new(BTreeMap::new()),
@@ -410,16 +375,29 @@ impl PeerTable {
         self.presence.lock().keys().cloned().collect()
     }
 
-    #[cfg(all(test, unix))]
+    /// The newest `emitted` this run filed or followed for `destination_hash`; `None` for
+    /// a row first heard this run before any, and for every row after a restart.
     pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
-        self.announce_clocks
+        self.latest_emitted
             .lock()
             .get(destination_hash)
-            .map(|clock| clock.latest_emitted)
+            .map(|held| held.emitted)
     }
 
-    /// The latest presence held for `destination_hash`, from a path response or a live
-    /// link, if any.
+    /// `latest_emitted` when an announce carrying it was a sighting, and `None` when every
+    /// announce carrying it only followed the route, as a path response after a restart
+    /// does: such an emission cannot say the instance was heard, so the first sighting
+    /// of it still counts.
+    pub(crate) fn counted_emission(&self, destination_hash: &str) -> Option<u64> {
+        self.latest_emitted
+            .lock()
+            .get(destination_hash)
+            .filter(|held| held.counted)
+            .map(|held| held.emitted)
+    }
+
+    /// The latest presence held for `destination_hash`, from a request over a live link,
+    /// if any.
     #[cfg(all(test, unix))]
     pub(crate) fn presence_at(&self, destination_hash: &str) -> Option<SystemTime> {
         self.presence.lock().get(destination_hash).copied()
@@ -461,7 +439,7 @@ impl PeerTable {
                         display_name: sighting.display_name,
                         protocol_version: sighting.protocol_version,
                         compatibility: Compatibility::of(sighting.protocol_version),
-                        hops: sighting.hops,
+                        retired_hops: None,
                         first_seen: now,
                         last_seen: now,
                         left_at: None,
@@ -479,31 +457,17 @@ impl PeerTable {
                 .expect("a table over its cap is not empty");
             peers.remove(&oldest);
             self.presence.lock().remove(&oldest);
-            self.announce_clocks.lock().remove(&oldest);
+            self.latest_emitted.lock().remove(&oldest);
             self.removed.lock().insert(oldest, now);
         }
         self.dirty.store(true, Ordering::Release);
         change
     }
 
-    /// Route facts from an announce the peer sent as a path response: everything `observe`
-    /// would set except `last_seen`, which this path never moves. A destination without a
-    /// row is not refreshed; its first announce files normally. The response counts as
-    /// presence at `now`.
-    pub(crate) fn refresh_route(&self, sighting: PeerSighting, now: SystemTime) -> bool {
-        let mut peers = self.inner.lock();
-        let Some(record) = peers.get_mut(&sighting.destination_hash) else {
-            return false;
-        };
-        self.hear(&sighting.destination_hash, now);
-        record.follow(sighting);
-        self.dirty.store(true, Ordering::Release);
-        true
-    }
-
-    /// Route facts from a replayed announce: what `refresh_route` sets, with nothing
-    /// that says the instance is there, since a relay may replay it long after the
-    /// instance left. A destination without a row is not followed.
+    /// Route facts from an announce that is no sighting: everything `observe` would set
+    /// except `last_seen` and the left mark, and nothing that says the instance is there,
+    /// since a relay may send a stored copy long after the instance left. A destination
+    /// without a row is not followed.
     pub(crate) fn follow_route(&self, sighting: PeerSighting) -> bool {
         let mut peers = self.inner.lock();
         let Some(record) = peers.get_mut(&sighting.destination_hash) else {
@@ -514,65 +478,11 @@ impl PeerTable {
         true
     }
 
-    /// Whether `stamp` repeats what the row's instance already said this run: a blob
-    /// heard before, or an emission older than the newest held, as a stored copy is. A
-    /// destination with nothing held, such as one heard for the first time, never is.
-    pub(crate) fn is_replay(&self, destination_hash: &str, stamp: &AnnounceStamp) -> bool {
-        self.announce_clocks
-            .lock()
-            .get(destination_hash)
-            .is_some_and(|clock| {
-                stamp.emitted < clock.latest_emitted || clock.blobs.contains(&stamp.blob)
-            })
-    }
-
-    /// Whether `stamp` was emitted after the newest emission held for the row this run.
-    /// A destination with nothing held, as after a restart, never is.
-    pub(crate) fn emitted_after_latest(
-        &self,
-        destination_hash: &str,
-        stamp: &AnnounceStamp,
-    ) -> bool {
-        self.announce_clocks
-            .lock()
-            .get(destination_hash)
-            .is_some_and(|clock| stamp.emitted > clock.latest_emitted)
-    }
-
-    /// Whether a fresh path response stamped `stamp` was made by the instance about now:
-    /// its emission, moved onto this node's clock by the offset plain announces taught,
-    /// is within `CURRENT_EMISSION_MS` of `now` on either side. Of the path responses no
-    /// newer than the row's latest announce, only such a response says the instance is
-    /// there; one a relay answers from a copy it stored, perhaps from
-    /// before the instance left, says only where it was. Without a learnt offset, as
-    /// after a restart, nothing can tell the two apart, so none is. An emission is cut to
-    /// whole seconds, which only makes it read older, so the bound ahead needs no
-    /// allowance for it. A false "not current" costs only presence: the route is still
-    /// followed.
-    pub(crate) fn emission_is_current(
-        &self,
-        destination_hash: &str,
-        stamp: &AnnounceStamp,
-        now: SystemTime,
-    ) -> bool {
-        self.announce_clocks
-            .lock()
-            .get(destination_hash)
-            .and_then(AnnounceClock::offset)
-            .is_some_and(|offset| {
-                let age = unix_millis(now)
-                    .saturating_sub(emitted_millis(stamp.emitted))
-                    .saturating_sub(offset);
-                (-CURRENT_EMISSION_MS..=CURRENT_EMISSION_MS).contains(&age)
-            })
-    }
-
-    /// Whether `stamp` was emitted no later than the row's farewell, its `left_at` moved
-    /// onto the instance's clock by the learnt offset, or taken as it stands without one.
-    /// Such an announce was made before the instance left, however late a relay forwards
-    /// it, so it says only where the instance was. A row not marked left never is. An
-    /// emission is cut to whole seconds, so a return within the farewell's second reads
-    /// as made before it and stays left until the next announce.
+    /// Whether `stamp` was emitted no later than the row's farewell, both times taken as
+    /// they stand. Such an announce was made before the instance left, however late a
+    /// relay forwards it, so it says only where the instance was. A row not marked left
+    /// never is. An emission is cut to whole seconds, so a return within the farewell's
+    /// second reads as made before it and stays left until the next announce.
     pub(crate) fn emitted_before_left(
         &self,
         destination_hash: &str,
@@ -586,46 +496,27 @@ impl PeerTable {
         else {
             return false;
         };
-        let offset = self
-            .announce_clocks
-            .lock()
-            .get(destination_hash)
-            .and_then(AnnounceClock::offset)
-            .unwrap_or(0);
-        emitted_millis(stamp.emitted) <= unix_millis(left_at).saturating_sub(offset)
+        emitted_millis(stamp.emitted) <= unix_millis(left_at)
     }
 
-    /// Notes a fresh announce (`plain`) or path response for `destination_hash` received
-    /// at `now`. A destination the table does not know is left unknown.
-    pub(crate) fn note_stamp(
-        &self,
-        destination_hash: &str,
-        stamp: AnnounceStamp,
-        plain: bool,
-        now: SystemTime,
-    ) {
+    /// Notes that an announce stamped `stamp` was filed as a sighting (`counted`) or only
+    /// followed for `destination_hash`; the newest emission is kept, counted once any
+    /// announce carrying it was. A destination the table does not know is left unknown.
+    pub(crate) fn note_emitted(&self, destination_hash: &str, stamp: AnnounceStamp, counted: bool) {
         let peers = self.inner.lock();
         if !peers.contains_key(destination_hash) {
             return;
         }
-        let mut clocks = self.announce_clocks.lock();
-        let clock = clocks
-            .entry(destination_hash.to_string())
-            .or_insert_with(|| AnnounceClock {
-                latest_emitted: stamp.emitted,
-                blobs: VecDeque::new(),
-                offset_ms: None,
-            });
-        clock.latest_emitted = clock.latest_emitted.max(stamp.emitted);
-        if !clock.blobs.contains(&stamp.blob) {
-            clock.blobs.push_back(stamp.blob);
-            if clock.blobs.len() > SEEN_ANNOUNCE_BLOBS {
-                clock.blobs.pop_front();
-            }
-        }
-        if plain {
-            let offset = unix_millis(now).saturating_sub(emitted_millis(stamp.emitted));
-            clock.offset_ms = Some(clock.offset_ms.map_or(offset, |held| held.min(offset)));
+        let mut latest = self.latest_emitted.lock();
+        let noted = HeldEmission {
+            emitted: stamp.emitted,
+            counted,
+        };
+        let held = latest.entry(destination_hash.to_string()).or_insert(noted);
+        if stamp.emitted > held.emitted {
+            *held = noted;
+        } else if stamp.emitted == held.emitted {
+            held.counted |= counted;
         }
     }
 
@@ -690,12 +581,12 @@ impl PeerTable {
     /// Marks the row of `destination_hash` as having said it is leaving the mesh, at the
     /// farewell's time: its arrival for one over a live link, its stamp for one held at a
     /// propagation node. A farewell whose time is no later than the row's latest presence
-    /// (its last announce, path response or request over a live link) is refused, since
-    /// the instance has been heard since, and so is one for a destination the table does
-    /// not know, and a repeat for a row already marked, which keeps the time of the first.
-    /// A stamped farewell for a row with an announce time held this run is weighed on the
-    /// sender's clock: against that announce's `emitted`, and against the latest presence
-    /// here less the learnt clock offset; `last_seen`, this node's clock, plays no part.
+    /// (its last announce or request over a live link) is refused, since the instance has
+    /// been heard since, and so is one for a destination the table does not know, and a
+    /// repeat for a row already marked, which keeps the time of the first. A stamped
+    /// farewell for a row with an emission held this run is weighed against that
+    /// emission alone, both on the sender's clock; neither `last_seen` nor a
+    /// request over a live link, both on this node's clock, plays a part.
     pub(crate) fn mark_left(&self, destination_hash: &str, time: FarewellTime) -> LeftMark {
         let mut peers = self.inner.lock();
         let Some(record) = peers.get_mut(destination_hash) else {
@@ -706,8 +597,15 @@ impl PeerTable {
         }
         let presence = self.presence.lock().get(destination_hash).copied();
         let at = time.at();
-        let heard_since = match (time, self.announce_clocks.lock().get(destination_hash)) {
-            (FarewellTime::Stamped(sent), Some(clock)) => clock.heard_since(sent, presence),
+        let latest = self
+            .latest_emitted
+            .lock()
+            .get(destination_hash)
+            .map(|held| held.emitted);
+        let heard_since = match (time, latest) {
+            (FarewellTime::Stamped(sent), Some(latest)) => {
+                unix_millis(sent) <= emitted_millis(latest)
+            }
             _ => at <= presence.map_or(record.last_seen, |heard| heard.max(record.last_seen)),
         };
         if heard_since {
@@ -741,12 +639,12 @@ impl PeerTable {
             .map(|record| record.destination_hash.clone())
             .collect();
         let mut presence = self.presence.lock();
-        let mut announce_clocks = self.announce_clocks.lock();
+        let mut latest_emitted = self.latest_emitted.lock();
         let mut removed = self.removed.lock();
         for hash in &expired {
             peers.remove(hash);
             presence.remove(hash);
-            announce_clocks.remove(hash);
+            latest_emitted.remove(hash);
             removed.insert(hash.clone(), now);
         }
         removed.retain(|_, at| now.duration_since(*at).unwrap_or_default() < PEER_TTL);
@@ -966,7 +864,6 @@ mod public_key_tests {
             public_key: Some(key.clone()),
             display_name: Some("Ada".to_string()),
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         };
         (sighting, key)
     }
@@ -1013,7 +910,7 @@ mod public_key_tests {
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: SystemTime::UNIX_EPOCH,
             last_seen: SystemTime::UNIX_EPOCH,
             left_at: None,
@@ -1078,11 +975,10 @@ mod public_key_tests {
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 2,
         };
         table.observe(sighting, t0);
 
-        assert!(table.refresh_route(keyless, t0));
+        assert!(table.follow_route(keyless));
 
         assert_eq!(
             table.get(&destination).unwrap().public_key.as_deref(),
@@ -1106,7 +1002,6 @@ mod tests {
             public_key: None,
             display_name: name.map(str::to_string),
             protocol_version: 1,
-            hops: 2,
         }
     }
 
@@ -1134,7 +1029,7 @@ mod tests {
             display_name: None,
             protocol_version,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: at,
             last_seen: at,
             left_at: None,
@@ -1312,8 +1207,9 @@ mod tests {
     }
 
     /// A farewell sent after the row's latest presence marks it at the time it was sent;
-    /// one sent at or before a later announce, path response or request over a live link
-    /// is refused and leaves the row live. A repeat keeps the first time.
+    /// one sent at or before a later announce or request over a live link is refused and
+    /// leaves the row live, while a followed route is no presence. A repeat keeps the
+    /// first time.
     #[test]
     fn a_farewell_counts_only_when_sent_after_the_latest_presence() {
         let (table, _tmp) = table("peers-left-presence");
@@ -1347,12 +1243,12 @@ mod tests {
             LeftMark::HeardSince
         );
 
-        assert!(table.refresh_route(sighting("aa", None), at(20)));
+        assert!(table.follow_route(sighting("aa", None)));
         assert_eq!(table.get("aa").unwrap().last_seen, at(10));
         assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(at(15))),
-            LeftMark::HeardSince,
-            "a farewell sent before a later path response is refused"
+            table.presence_keys(),
+            Vec::<String>::new(),
+            "a followed route is no presence"
         );
 
         table.note_presence("aa", at(30));
@@ -1398,60 +1294,30 @@ mod tests {
         assert_eq!(table.get("aa").unwrap().left_at, Some(at(12)));
     }
 
-    fn stamp(emitted: SystemTime, tag: u8) -> AnnounceStamp {
+    fn stamp(emitted: SystemTime) -> AnnounceStamp {
         let emitted = emitted
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        AnnounceStamp {
-            emitted,
-            blob: [tag; 10],
-        }
+        AnnounceStamp { emitted }
     }
 
     /// An announce from an instance whose clock runs an hour behind, heard here at `heard`:
-    /// filed, then its stamp noted, as the announce receiver does.
-    fn hear_behind(table: &PeerTable, heard: SystemTime, tag: u8) -> AnnounceStamp {
-        let stamp = stamp(heard - Duration::from_secs(3600), tag);
-        assert!(!table.is_replay("aa", &stamp));
+    /// filed, then its emission noted, as the announce receiver does.
+    fn hear_behind(table: &PeerTable, heard: SystemTime) -> AnnounceStamp {
+        let stamp = stamp(heard - Duration::from_secs(3600));
         table.observe(sighting("aa", None), heard);
-        table.note_stamp("aa", stamp, true, heard);
+        table.note_emitted("aa", stamp, true);
         stamp
     }
 
-    /// With an offset of about an hour learnt, a path response emitted ten seconds
-    /// before now on this node's clock is current, eleven seconds before is not, and one
-    /// eleven seconds ahead is not either: the bound holds on both sides.
-    #[test]
-    fn a_current_emission_is_bounded_on_both_sides() {
-        let (table, _tmp) = table("peers-current-bounds");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        hear_behind(&table, t0, 1);
-        let now = t0 + Duration::from_secs(100);
-        // The learnt offset is the hour less the second an emission may have lost.
-        let on_their_clock = |at: SystemTime| at - Duration::from_secs(3599);
-        let current = |ahead: i64, tag| {
-            let at = if ahead >= 0 {
-                now + Duration::from_secs(ahead.unsigned_abs())
-            } else {
-                now - Duration::from_secs(ahead.unsigned_abs())
-            };
-            table.emission_is_current("aa", &stamp(on_their_clock(at), tag), now)
-        };
-        assert!(current(0, 2));
-        assert!(current(-10, 3), "10 s behind");
-        assert!(!current(-11, 4), "11 s behind");
-        assert!(current(10, 5), "10 s ahead");
-        assert!(!current(11, 6), "11 s ahead");
-    }
-
-    /// A path response that is not current only follows the route: a row already marked
-    /// left keeps its mark and its `last_seen`.
+    /// An announce that is no sighting only follows the route: a row already marked left
+    /// keeps its mark and its `last_seen`.
     #[test]
     fn following_a_route_keeps_the_left_mark_and_last_seen() {
         let (table, _tmp) = table("peers-follow-left");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         let left = t0 + Duration::from_secs(60);
         assert_eq!(
             table.mark_left("aa", FarewellTime::Arrived(left)),
@@ -1464,17 +1330,16 @@ mod tests {
         assert_eq!(after.last_seen, before.last_seen);
     }
 
-    /// After a restart no offset is learnt, so a path response is not current; its
-    /// emission still counts against a fetched farewell sent before it.
+    /// A noted emission counts against a fetched farewell sent before it, whether its
+    /// announce was a sighting or only followed the route, as a path response after a
+    /// restart does.
     #[test]
-    fn a_farewell_stamped_before_a_not_current_path_response_was_heard_since() {
-        let (table, _tmp) = table("peers-restart-path-response");
+    fn a_farewell_stamped_before_a_noted_emission_was_heard_since() {
+        let (table, _tmp) = table("peers-noted-emission");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
         let emitted = t0 + Duration::from_secs(30);
-        let response = stamp(emitted, 7);
-        assert!(!table.emission_is_current("aa", &response, emitted));
-        table.note_stamp("aa", response, false, emitted);
+        table.note_emitted("aa", stamp(emitted), false);
         assert_eq!(
             table.mark_left(
                 "aa",
@@ -1491,7 +1356,7 @@ mod tests {
     fn a_row_followed_by_path_responses_ages_out_by_last_seen_and_still_takes_a_farewell() {
         let (table, _tmp) = table("peers-route-followed");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let emitted = hear_behind(&table, t0, 1).emitted;
+        let emitted = hear_behind(&table, t0).emitted;
         assert!(table.follow_route(sighting("aa", Some("Renamed"))));
         assert_eq!(
             table.mark_left(
@@ -1517,7 +1382,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-arrived-clock");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let at = |secs| t0 + Duration::from_secs(secs);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         table.note_presence("aa", at(10));
 
         assert_eq!(
@@ -1545,7 +1410,7 @@ mod tests {
     fn a_fetched_farewell_is_ordered_against_the_senders_own_announce_time() {
         let (table, _tmp) = table("peers-left-emitted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let emitted = hear_behind(&table, t0, 1).emitted;
+        let emitted = hear_behind(&table, t0).emitted;
         let sender = |secs: i64| {
             SystemTime::UNIX_EPOCH + Duration::from_secs(emitted.checked_add_signed(secs).unwrap())
         };
@@ -1567,14 +1432,15 @@ mod tests {
         assert_eq!(table.get("aa").unwrap().left_at, Some(sender(10)));
     }
 
-    /// A request over a live link is moved onto the sender's clock by the offset its
-    /// announces taught, so a fetched farewell sent before that request is refused.
+    /// A fetched farewell with an announce time held is weighed against that emission
+    /// alone: a request over a live link heard later on this node's clock does not
+    /// refuse it.
     #[test]
-    fn a_fetched_farewell_sent_before_a_link_request_is_refused_by_the_learnt_offset() {
-        let (table, _tmp) = table("peers-left-offset");
+    fn a_fetched_farewell_after_the_latest_emission_is_marked_whatever_a_link_request_says() {
+        let (table, _tmp) = table("peers-left-past-request");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let behind = |at: SystemTime| at - Duration::from_secs(3600);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         table.note_presence("aa", t0 + Duration::from_secs(100));
 
         assert_eq!(
@@ -1582,41 +1448,30 @@ mod tests {
                 "aa",
                 FarewellTime::Stamped(behind(t0 + Duration::from_secs(50)))
             ),
-            LeftMark::HeardSince,
-            "the request came after this farewell on the sender's clock"
+            LeftMark::Marked
         );
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(behind(t0 + Duration::from_secs(110)))
-            ),
-            LeftMark::Marked
+            table.get("aa").unwrap().left_at,
+            Some(behind(t0 + Duration::from_secs(50)))
         );
     }
 
-    /// An announce's time drops its part second, so an offset that small reads as clocks
-    /// that agree: a farewell sent just before a request over a live link is refused.
+    /// The farewell's stamp is weighed to the millisecond against the emission's whole
+    /// second: one sent in that very instant was heard since, one a millisecond later
+    /// was not.
     #[test]
-    fn a_sub_second_offset_reads_as_clocks_that_agree() {
-        let (table, _tmp) = table("peers-left-agreeing");
+    fn a_fetched_farewell_is_ordered_to_the_millisecond_against_the_latest_emission() {
+        let (table, _tmp) = table("peers-left-millisecond");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let heard = t0 + Duration::from_millis(300);
-        table.observe(sighting("aa", None), heard);
-        table.note_stamp("aa", stamp(t0, 1), true, heard);
-        table.note_presence("aa", t0 + Duration::from_secs(10));
+        table.observe(sighting("aa", None), t0 + Duration::from_secs(60));
+        table.note_emitted("aa", stamp(t0), true);
 
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(t0 + Duration::from_millis(9_950))
-            ),
+            table.mark_left("aa", FarewellTime::Stamped(t0)),
             LeftMark::HeardSince
         );
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(t0 + Duration::from_millis(10_050))
-            ),
+            table.mark_left("aa", FarewellTime::Stamped(t0 + Duration::from_millis(1))),
             LeftMark::Marked
         );
     }
@@ -1628,7 +1483,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-no-emitted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
-        table.note_stamp("unknown", stamp(t0, 1), true, t0);
+        table.note_emitted("unknown", stamp(t0), true);
         assert_eq!(
             table.mark_left("aa", FarewellTime::Stamped(t0 - Duration::from_secs(3590))),
             LeftMark::HeardSince
@@ -1639,65 +1494,42 @@ mod tests {
         );
     }
 
-    /// A replay, the same blob again or an older emission under a new one, is not
-    /// presence: it leaves the mark, `last_seen` and the latest presence alone. A fresh
-    /// stamp lifts the mark. A destination first heard is never a replay.
+    /// The newest emission goes with the row: a swept row's next sighting starts with
+    /// none held, and an older one keeps only the newest. A destination the table does
+    /// not know holds none.
     #[test]
-    fn a_replayed_announce_neither_lifts_the_mark_nor_counts_as_presence() {
-        let (table, _tmp) = table("peers-left-replay");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let first = stamp(t0, 1);
-        assert!(!table.is_replay("aa", &first), "a first sighting is fresh");
-        table.observe(sighting("aa", None), t0);
-        table.note_stamp("aa", first, true, t0);
-        let newer = stamp(t0 + Duration::from_secs(20), 2);
-        table.observe(sighting("aa", None), t0 + Duration::from_secs(20));
-        table.note_stamp("aa", newer, true, t0 + Duration::from_secs(20));
-        let left = t0 + Duration::from_secs(30);
-        assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(left)),
-            LeftMark::Marked
-        );
-
-        assert!(table.is_replay("aa", &newer), "the same blob is a replay");
-        let older_copy = stamp(t0 + Duration::from_secs(10), 3);
-        assert!(
-            table.is_replay("aa", &older_copy),
-            "an emission older than the newest held is a replay"
-        );
-        let mut moved = sighting("aa", None);
-        moved.hops = 5;
-        assert!(table.follow_route(moved));
-        let row = table.get("aa").unwrap();
-        assert_eq!(row.left_at, Some(left), "a replay does not lift the mark");
-        assert_eq!(row.last_seen, t0 + Duration::from_secs(20));
-        assert_eq!(row.hops, 5, "a replay still says where the instance was");
-        assert!(table.clear_left("aa"));
-        assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(t0 + Duration::from_secs(25))),
-            LeftMark::Marked,
-            "a replay records no presence"
-        );
-
-        let fresh = stamp(t0 + Duration::from_secs(40), 4);
-        assert!(!table.is_replay("aa", &fresh));
-        table.observe(sighting("aa", None), t0 + Duration::from_secs(40));
-        table.note_stamp("aa", fresh, true, t0 + Duration::from_secs(40));
-        assert_eq!(table.get("aa").unwrap().left_at, None, "a fresh one does");
-    }
-
-    /// The announce times go with the row: a swept or evicted row's next sighting is
-    /// a first one, never a replay.
-    #[test]
-    fn announce_times_are_swept_with_their_rows() {
+    fn newest_emission_is_swept_with_its_row() {
         let (table, _tmp) = table("peers-emitted-swept");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let heard = stamp(t0, 1);
+        table.note_emitted("aa", stamp(t0), true);
+        assert_eq!(table.latest_emitted("aa"), None);
         table.observe(sighting("aa", None), t0);
-        table.note_stamp("aa", heard, true, t0);
-        assert!(table.is_replay("aa", &heard));
+        table.note_emitted("aa", stamp(t0), true);
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), true);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
         table.sweep(t0 + PEER_TTL);
-        assert!(!table.is_replay("aa", &heard));
+        assert_eq!(table.latest_emitted("aa"), None);
+    }
+
+    /// The newest emission is counted once a sighting carried it: one only followed
+    /// stays uncounted until a sighting of the same emission, and a newer one only
+    /// followed replaces it uncounted. An older one changes nothing.
+    #[test]
+    fn the_newest_emission_is_counted_once_a_sighting_carried_it() {
+        let (table, _tmp) = table("peers-emitted-counted");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+        table.note_emitted("aa", stamp(t0), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
+        table.note_emitted("aa", stamp(t0), true);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), false);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        let later = t0 + Duration::from_secs(10);
+        table.note_emitted("aa", stamp(later), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(later).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
     }
 
     /// Presence is kept for rows only, and a swept row takes its presence with it, so a
@@ -1764,7 +1596,6 @@ mod tests {
         assert_eq!(peers[0].last_seen, t1);
         assert_eq!(peers[0].identity_hash, "id-aa");
         assert_eq!(peers[0].name_hash, "name-aa");
-        assert_eq!(peers[0].hops, 2);
     }
 
     #[test]
@@ -1875,17 +1706,16 @@ mod tests {
                 t0 + Duration::from_secs(i as u64),
             );
         }
-        let heard = stamp(t0, 1);
         table.note_presence("0000", t0 + Duration::from_secs(5));
-        table.note_stamp("0000", heard, true, t0);
+        table.note_emitted("0000", stamp(t0), true);
         assert!(table.presence_keys().contains(&"0000".to_string()));
-        assert!(table.is_replay("0000", &heard));
+        assert!(table.latest_emitted("0000").is_some());
 
         table.observe(sighting("newcomer", None), t0 + Duration::from_secs(10_000));
 
         assert!(table.get("0000").is_none(), "the oldest row is evicted");
         assert!(!table.presence_keys().contains(&"0000".to_string()));
-        assert!(!table.is_replay("0000", &heard));
+        assert_eq!(table.latest_emitted("0000"), None);
     }
 
     #[test]
@@ -1960,7 +1790,6 @@ mod tests {
       "display_name": "Ada",
       "protocol_version": 1,
       "compatibility": "compatible",
-      "hops": 2,
       "first_seen": {
         "secs_since_epoch": 1000,
         "nanos_since_epoch": 0
@@ -1981,7 +1810,6 @@ mod tests {
       "display_name": null,
       "protocol_version": 1,
       "compatibility": "compatible",
-      "hops": 2,
       "first_seen": {
         "secs_since_epoch": 1010,
         "nanos_since_epoch": 0
@@ -2007,7 +1835,6 @@ mod tests {
           "found": 2
         }
       },
-      "hops": 2,
       "first_seen": {
         "secs_since_epoch": 1020,
         "nanos_since_epoch": 0
@@ -2036,6 +1863,29 @@ mod tests {
         let peers = table.snapshot();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].name_hash, "");
+    }
+
+    /// A table an older build wrote still carries each row's hop count: it loads, and the
+    /// next write leaves the count out.
+    #[test]
+    fn a_table_written_with_hop_counts_loads_and_is_written_back_without_them() {
+        let tmp = TempDir::new("peers-retired-hops");
+        let path = tmp.path.join("peers.json");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut old = file_of(vec![record("aa", 1, t0)]);
+        old["peers"][0]["hops"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let table = PeerTable::load(path.clone(), t0).unwrap();
+        assert_eq!(hashes(&table), ["aa"]);
+        assert!(!tmp.path.join("peers.json.corrupt").exists());
+        table.persist().unwrap();
+
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            written["peers"][0].get("hops").is_none(),
+            "the hop count is not written back: {written}"
+        );
     }
 
     #[test]
@@ -2101,12 +1951,13 @@ mod tests {
         );
     }
 
-    /// A path response refreshes the route facts of a row that exists and leaves both
-    /// sighting times alone; a destination without a row is reported back as not
-    /// refreshed and nothing is filed for it, so the caller files it as a first sighting.
+    /// An announce that is no sighting follows the route facts of a row that exists and
+    /// leaves both sighting times alone; a destination without a row is reported back as
+    /// not followed and nothing is filed for it, so the caller files it as a first
+    /// sighting.
     #[test]
-    fn refresh_route_follows_an_existing_row_and_files_nothing_for_a_missing_one() {
-        let tmp = TempDir::new("peers-refresh-route");
+    fn follow_route_follows_an_existing_row_and_files_nothing_for_a_missing_one() {
+        let tmp = TempDir::new("peers-follow-route");
         let path = tmp.path.join("mesh").join("peers.json");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let table = PeerTable::load(path.clone(), t0).unwrap();
@@ -2114,35 +1965,34 @@ mod tests {
         table.persist_if_dirty().unwrap();
         fs::remove_file(&path).unwrap();
 
-        let mut swept = sighting("gone", Some("Gus"));
-        swept.hops = 7;
         assert!(
-            !table.refresh_route(swept, t0),
-            "a destination without a row is not refreshed"
+            !table.follow_route(sighting("gone", Some("Gus"))),
+            "a destination without a row is not followed"
         );
         assert!(table.get("gone").is_none(), "nothing is filed for it");
         table.persist_if_dirty().unwrap();
         assert!(
             !path.exists(),
-            "a refresh that touched no row must not dirty the table"
+            "a follow that touched no row must not dirty the table"
         );
         assert_eq!(hashes(&table), vec!["aa".to_string()]);
 
         let mut answer = sighting("aa", Some("Ada again"));
         answer.identity_hash = "id-aa-rotated".to_string();
-        answer.hops = 5;
-        assert!(table.refresh_route(answer, t0));
+        assert!(table.follow_route(answer));
         let row = table.get("aa").unwrap();
-        assert_eq!(row.hops, 5, "the hop count follows the path response");
         assert_eq!(row.identity_hash, "id-aa-rotated");
         assert_eq!(row.display_name.as_deref(), Some("Ada again"));
         assert_eq!(row.first_seen, t0);
-        assert_eq!(row.last_seen, t0, "a path response is not a sighting");
+        assert_eq!(row.last_seen, t0, "a followed route is not a sighting");
         table.persist_if_dirty().unwrap();
-        assert!(path.exists(), "a refreshed row is written");
+        assert!(path.exists(), "a followed row is written");
         let reloaded = PeerTable::load(path, t0).unwrap();
         let row = reloaded.get("aa").unwrap();
-        assert_eq!((row.hops, row.last_seen), (5, t0));
+        assert_eq!(
+            (row.identity_hash.as_str(), row.last_seen),
+            ("id-aa-rotated", t0)
+        );
     }
 
     #[test]
@@ -2656,7 +2506,7 @@ mod tests {
                     "{unversioned}: invalid type: map, expected u64 at line 1 column 1"
                 )),
                 set_aside_text(
-                    "is not a version-2 table of heard sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 318"
+                    "is not a version-2 table of heard sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 309"
                 ),
                 set_aside_text(
                     "is not a version-2 table of heard sessions: unknown field `later`, expected `found` at line 1 column 202"
@@ -2878,7 +2728,6 @@ mod tests {
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         };
         let row = |destination: &str, identity: &str, first_seen: SystemTime| PresenceRow {
             destination_hash: destination.to_string(),

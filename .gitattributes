@@ -19,7 +19,6 @@ scripts/*.tmpl text eol=lf
 Dockerfile text eol=lf
 scripts/**/*.ps1 text eol=lf
 tests/**/*.ps1 text eol=lf
-deployment/propagation-node/** text eol=lf
 .github/workflows/*.yaml text eol=lf
 src/mesh/fuzz/corpus/**/*.bin binary
 scripts/record-demos/** text eol=lf
@@ -36,7 +35,6 @@ src/tui/tests/snapshots/*.snap text eol=lf
 # Some patterns name paths that may not exist yet; TRANSITIONAL in
 # src/hygiene_pins.rs lists them.
 src/mesh/** comment-hygiene
-deployment/propagation-node/** comment-hygiene
 scripts/mesh-*/** comment-hygiene
 .github/workflows/ci.yaml comment-hygiene
 /LICENSE-BSD-3-Clause comment-hygiene
@@ -73,7 +71,6 @@ tests/mesh_envoy_prune_repl.rs comment-hygiene
 tests/mesh_relay_script.rs comment-hygiene
 tests/mesh_relay_task.rs comment-hygiene
 tests/mesh_relay_windows_probe.rs comment-hygiene
-tests/propagation_node_image.rs comment-hygiene
 tests/scripts_pins.rs comment-hygiene
 tests/support/** comment-hygiene
 tests/ci_workflow_invariants.rs comment-hygiene

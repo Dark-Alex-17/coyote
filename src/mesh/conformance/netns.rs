@@ -1044,7 +1044,6 @@ async fn wait_peer(runtime: &MeshRuntime, destination: &str) -> Result<Value, St
                 "identity_hash": peer.identity_hash,
                 "display_name": peer.display_name,
                 "protocol_version": peer.protocol_version,
-                "hops": peer.hops,
             }));
         }
         if Instant::now() >= deadline {

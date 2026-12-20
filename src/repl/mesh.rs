@@ -1105,6 +1105,7 @@ async fn peers(ctx: &RequestContext) -> Result<()> {
                 no_route: !facts.reachable,
                 own_gone: facts.own_gone,
                 claimed_only: facts.claimed_only,
+                hops: facts.hops,
             };
             PeerRow::Heard(peer.clone(), facts.trust_label, mark, heard)
         })
@@ -1544,6 +1545,10 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
     let successor = peer
         .as_ref()
         .and_then(|peer| peer.successor_in(&table, now));
+    let hops = match peer.as_ref().and_then(listed_destination) {
+        Some(hash) => runtime.routed(&[hash]).await.get(&hash).copied(),
+        None => None,
+    };
     let store = runtime.trust();
     let trust = trust_label(
         store.authorize(&identity, &destination),
@@ -1559,6 +1564,7 @@ async fn info(ctx: &RequestContext, abort_signal: &AbortSignal, rest: Option<&st
             .then(render_peer_detail(
                 &destination,
                 peer.as_ref(),
+                hops,
                 successor,
                 &knock,
                 trust,
@@ -13448,16 +13454,23 @@ enum PeerRow {
 
 /// What you know about a heard row beyond its record: whether it has no route, as a row
 /// the transport holds no path to (from the cached path table alone), one that said it
-/// left (rendered as left instead) or one of your sessions that has ended reads; and
-/// whether it is one of your own sessions that the instance registry keeps as ended. Its
-/// user and session names come from the `Namer` the table is rendered with, under the
-/// row's identity only when the destination re-derives from it: `claimed_only` marks a
-/// row whose identity column is the peer's word alone, which then names no user.
+/// left (rendered as left instead) or one of your sessions that has ended reads; whether
+/// it is one of your own sessions that the instance registry keeps as ended; and the hop
+/// count of the path held to it, `None` when none is. Its user and session names come
+/// from the `Namer` the table is rendered with, under the row's identity only when the
+/// destination re-derives from it: `claimed_only` marks a row whose identity column is
+/// the peer's word alone, which then names no user.
 #[derive(Debug, Default, Clone)]
 struct HeardFacts {
     no_route: bool,
     own_gone: bool,
     claimed_only: bool,
+    hops: Option<u8>,
+}
+
+/// A hop count as the listings show it: `-` when no path is held.
+fn hops_cell(hops: Option<u8>) -> String {
+    hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
 }
 
 /// How the pending lists name one of your own sessions.
@@ -13599,7 +13612,7 @@ fn render_peers(
                     &peer.destination_hash,
                     [
                         trust.to_string(),
-                        peer.hops.to_string(),
+                        hops_cell(facts.hops),
                         age_text(now, peer.last_seen),
                         state.join("\n"),
                         String::new(),
@@ -13749,6 +13762,7 @@ mod peers_route_tests {
         no_route: true,
         own_gone: false,
         claimed_only: false,
+        hops: None,
     };
 
     fn heard(peer: PeerRecord, facts: HeardFacts) -> PeerRow {
@@ -13857,6 +13871,7 @@ mod peers_route_tests {
                     no_route: true,
                     own_gone: true,
                     claimed_only: false,
+                    hops: None,
                 },
             ),
         ];
@@ -13931,6 +13946,7 @@ mod peers_route_tests {
                 no_route: true,
                 own_gone: true,
                 claimed_only: false,
+                hops: None,
             },
         )];
         let text = render_peers(&own_gone, now).plain();
@@ -14031,6 +14047,7 @@ mod peers_you_tests {
                     no_route: true,
                     own_gone: true,
                     claimed_only: false,
+                    hops: None,
                 },
             ),
             PeerRow::Heard(
@@ -14685,6 +14702,7 @@ fn peer_line(text: Option<&str>, max_chars: usize) -> Option<String> {
 fn render_peer_detail(
     destination: &str,
     peer: Option<&PeerRecord>,
+    hops: Option<u8>,
     successor: Option<&PeerRecord>,
     knock: &KnockLookup,
     trust: &str,
@@ -14700,7 +14718,7 @@ fn render_peer_detail(
         if let Some(line) = peer.compatibility_line() {
             lines.push(line.into());
         }
-        lines.push(format!("hops: {}", peer.hops).into());
+        lines.push(format!("hops: {}", hops_cell(hops)).into());
         let mut line = format!("last seen: {}", age_text(now, peer.last_seen));
         // A farewell outranks `stale` here as in `.mesh people list`; `superseded` outranks both.
         let state = match (successor, peer.left_at) {
@@ -15930,7 +15948,7 @@ mod tests {
             display_name: name.map(str::to_string),
             protocol_version: 1,
             compatibility: Compatibility::Compatible,
-            hops: 2,
+            retired_hops: None,
             first_seen: now - Duration::from_secs(3600),
             last_seen: now - Duration::from_secs(seen_secs_ago),
             left_at: None,
@@ -17610,6 +17628,7 @@ mod tests {
             &"ab".repeat(16),
             Some(&peer(Some("Old"), PEER_STALE_AFTER.as_secs(), now)),
             None,
+            None,
             &KnockLookup::NotKnocked,
             "trusted",
             now,
@@ -17634,33 +17653,34 @@ mod tests {
     #[test]
     fn peers_table_snapshot() {
         let now = fixed_now();
-        let row = |name: Option<&str>, dest: &str, identity: &str, hops: u8, seen_secs_ago: u64| {
-            PeerRecord {
-                destination_hash: dest.repeat(4),
-                identity_hash: identity.repeat(4),
-                hops,
-                ..peer(name, seen_secs_ago, now)
-            }
+        let row = |name: Option<&str>, dest: &str, identity: &str, seen_secs_ago: u64| PeerRecord {
+            destination_hash: dest.repeat(4),
+            identity_hash: identity.repeat(4),
+            ..peer(name, seen_secs_ago, now)
+        };
+        let held = |hops: u8| HeardFacts {
+            hops: Some(hops),
+            ..HeardFacts::default()
         };
         let rows = vec![
             PeerRow::Heard(
-                row(Some("laptop"), "2c3d4e5f", "8b9c0d1e", 1, 3),
+                row(Some("laptop"), "2c3d4e5f", "8b9c0d1e", 3),
                 "trusted",
                 None,
-                HeardFacts::default(),
+                held(1),
             ),
             PeerRow::Heard(
-                row(Some("laptop"), "6a7b8c9d", "8b9c0d1e", 1, 300),
+                row(Some("laptop"), "6a7b8c9d", "8b9c0d1e", 300),
                 "trusted",
                 None,
                 HeardFacts {
                     no_route: true,
                     own_gone: true,
-                    claimed_only: false,
+                    ..held(1)
                 },
             ),
             PeerRow::Heard(
-                row(Some("alice"), "1a2b3c4d", "9f8e7d6c", 1, 12),
+                row(Some("alice"), "1a2b3c4d", "9f8e7d6c", 12),
                 "trusted",
                 Some(KeyChangeMark {
                     change: KeyChange {
@@ -17671,16 +17691,15 @@ mod tests {
                     denied: false,
                     identity_grants_all: false,
                 }),
-                HeardFacts::default(),
+                held(1),
             ),
             PeerRow::Heard(
-                row(Some("bob"), "7c8d9e0f", "4a5b6c7d", 1, 40),
+                row(Some("bob"), "7c8d9e0f", "4a5b6c7d", 40),
                 "trusted",
                 None,
                 HeardFacts {
                     no_route: true,
-                    own_gone: false,
-                    claimed_only: false,
+                    ..HeardFacts::default()
                 },
             ),
             PeerRow::Heard(
@@ -17688,18 +17707,17 @@ mod tests {
                     Some("bob"),
                     "3b4c5d6e",
                     "4a5b6c7d",
-                    1,
                     PEER_STALE_AFTER.as_secs(),
                 ),
                 "trusted",
                 None,
-                HeardFacts::default(),
+                held(1),
             ),
             PeerRow::Heard(
-                row(None, "5e6f7a8b", "0c1d2e3f", 2, PEER_STALE_AFTER.as_secs()),
+                row(None, "5e6f7a8b", "0c1d2e3f", PEER_STALE_AFTER.as_secs()),
                 "untrusted",
                 None,
-                HeardFacts::default(),
+                held(2),
             ),
         ];
         assert_eq!(
@@ -17761,7 +17779,7 @@ mod tests {
 {row separator}
 │ you        ┆ temp (ended)   ┆ trusted   ┆    1 ┆ 5m ago    ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 8b9c0d1e / 6a7b8c9d │
 {row separator}
-│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    1 ┆ 40s ago   ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 4a5b6c7d / 7c8d9e0f │
+│ Bob        ┆ 7c8d9e0f       ┆ trusted   ┆    - ┆ 40s ago   ┆ (no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce) ┆ 4a5b6c7d / 7c8d9e0f │
 {row separator}
 │ Bob        ┆ 3b4c5d6e       ┆ trusted   ┆    1 ┆ 2h ago    ┆ (superseded by 7c8d9e0f: same user announced a new session)                                                                                                       ┆ 4a5b6c7d / 3b4c5d6e │
 {row separator}
@@ -18316,6 +18334,7 @@ mod tests {
         let detail = render_peer_detail(
             &old.destination_hash,
             Some(&old),
+            None,
             Some(&new),
             &KnockLookup::NotKnocked,
             "trusted",
@@ -18330,6 +18349,7 @@ mod tests {
         let detail = render_peer_detail(
             &live.destination_hash,
             Some(&live),
+            None,
             None,
             &KnockLookup::NotKnocked,
             "trusted",
@@ -18347,6 +18367,7 @@ mod tests {
         let detail = render_peer_detail(
             &left.destination_hash,
             Some(&left),
+            None,
             None,
             &KnockLookup::NotKnocked,
             "trusted",
@@ -18367,6 +18388,7 @@ mod tests {
         let detail = render_peer_detail(
             &left.destination_hash,
             Some(&left),
+            None,
             Some(&new),
             &KnockLookup::NotKnocked,
             "trusted",
@@ -18975,6 +18997,7 @@ mod tests {
             &"12".repeat(16),
             None,
             None,
+            None,
             &KnockLookup::Knocked(knocker),
             "untrusted",
             now,
@@ -19064,6 +19087,7 @@ mod tests {
             &destination,
             Some(&known),
             None,
+            None,
             &KnockLookup::NotKnocked,
             "trusted",
             now,
@@ -19079,6 +19103,7 @@ mod tests {
         let text = render_peer_detail(
             &destination,
             Some(&known),
+            None,
             None,
             &KnockLookup::Unreadable,
             "trusted",
@@ -19105,6 +19130,7 @@ mod tests {
                 &destination,
                 None,
                 None,
+                None,
                 &KnockLookup::Knocked(knocker.clone()),
                 label,
                 now,
@@ -19126,6 +19152,7 @@ mod tests {
         let text = render_peer_detail(
             &destination,
             Some(&known),
+            None,
             None,
             &KnockLookup::Knocked(knocker),
             "untrusted",
@@ -19192,6 +19219,7 @@ mod tests {
                 &destination,
                 None,
                 None,
+                None,
                 &KnockLookup::Knocked(knocker),
                 "untrusted",
                 now,
@@ -19210,6 +19238,7 @@ mod tests {
             let named = render_peer_detail(
                 &"ab".repeat(16),
                 Some(&peer(Some(".vault"), 5, now)),
+                None,
                 None,
                 &KnockLookup::NotKnocked,
                 "trusted",
@@ -25459,7 +25488,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     },
                     at,
                 );
@@ -25793,7 +25821,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some("Tia".to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             at,
                         );
@@ -26042,6 +26069,58 @@ mod tests {
                     });
                 }
 
+                /// `.mesh people list` and `.mesh people info` read the hop count off
+                /// rnsd's path table, whatever the row last announced, and show `-` for a
+                /// row rnsd holds no path to.
+                #[test]
+                #[serial]
+                fn people_list_and_info_read_hops_from_rnsds_path_table() {
+                    use crate::mesh::test_support::RnsdHeldListing;
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-peers-rnsd-hops");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let listing = RnsdHeldListing::start("repl-mesh-peers-rnsd-hops").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        let runtime = listing.node.runtime.clone();
+                        ctx.app.mesh.install(runtime.clone()).unwrap();
+                        let held = runtime.peers().get(&listing.held).unwrap();
+                        runtime.peers().observe(
+                            PeerSighting {
+                                destination_hash: held.destination_hash,
+                                identity_hash: held.identity_hash,
+                                name_hash: held.name_hash,
+                                public_key: None,
+                                display_name: None,
+                                protocol_version: held.protocol_version,
+                            },
+                            SystemTime::now(),
+                        );
+
+                        let out = out_of(&mut ctx, ".mesh people list").await.unwrap();
+                        let rows = table_rows(&out);
+                        let hops = |destination: &str| {
+                            rows.iter()
+                                .find(|row| row[6].ends_with(&format!(" / {}", short(destination))))
+                                .unwrap_or_else(|| panic!("no row for {destination} in {out}"))[3]
+                                .clone()
+                        };
+                        assert_eq!(hops(&listing.held), "1", "{out}");
+                        assert_eq!(hops(&listing.unheld), "-", "{out}");
+
+                        for (destination, line) in
+                            [(&listing.held, "hops: 1"), (&listing.unheld, "hops: -")]
+                        {
+                            let out = out_of(&mut ctx, &format!(".mesh people info {destination}"))
+                                .await
+                                .unwrap();
+                            assert!(out.lines().any(|row| row == line), "{out}");
+                        }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                    });
+                }
+
                 /// A peer that said it was leaving reads `left <age>`, not `no route`,
                 /// whether rnsd still holds a path to it or holds none.
                 #[test]
@@ -26118,7 +26197,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some("Tia".to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             now,
                         );
@@ -26185,7 +26263,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Laptop".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         SystemTime::now(),
                     );
@@ -26826,7 +26903,6 @@ mod tests {
                                     public_key: None,
                                     display_name: Some("Forged".to_string()),
                                     protocol_version: 1,
-                                    hops: 1,
                                 },
                                 SystemTime::now(),
                             );
@@ -26925,7 +27001,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some("Tia".to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             now,
                         );
@@ -27003,7 +27078,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     };
                     let live = hex_lower(&[0x11; 16]);
                     let nearly = hex_lower(&[0x22; 16]);
@@ -27141,7 +27215,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         SystemTime::now(),
                     );
@@ -29412,7 +29485,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     },
                     at,
                 );
@@ -30788,7 +30860,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -30939,7 +31010,6 @@ mod tests {
                             name_hash: hex_lower(name.as_name_hash_slice()),
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                             public_key: None,
                         },
                         now,
@@ -31016,7 +31086,6 @@ mod tests {
                             name_hash: hex_lower(name.as_name_hash_slice()),
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                             public_key: Some(announced.desc.identity.to_hex_string()),
                         },
                         now,
@@ -31089,7 +31158,6 @@ mod tests {
                             name_hash: hex_lower(name.as_name_hash_slice()),
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                             public_key: Some(announced.desc.identity.to_hex_string()),
                         },
                         now,
@@ -31232,7 +31300,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -31348,7 +31415,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     };
                     let untrusted = hex_lower(&[0xa1; 16]);
                     let denied = hex_lower(&[0xb2; 16]);
@@ -31461,7 +31527,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Kay".to_string()),
                             protocol_version: 1,
-                            hops: 2,
                         },
                         now,
                     );
@@ -31698,7 +31763,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some(name.to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             now,
                         );
@@ -31931,7 +31995,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     };
                     // Trusting a destination verifies identity + name hash -> destination,
                     // so the trusted peer is derived for real.
@@ -31953,7 +32016,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -32114,7 +32176,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Uma".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -32357,7 +32418,6 @@ mod tests {
                         public_key: None,
                         display_name: Some(name.to_string()),
                         protocol_version: 1,
-                        hops: 1,
                     };
                     let unheard = hex_lower(&[0x51; 16]);
                     let unheard_denied = hex_lower(&[0x52; 16]);
@@ -32706,7 +32766,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some("Tia".to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             now,
                         );
@@ -34801,7 +34860,6 @@ mod tests {
                             public_key: None,
                             display_name: None,
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -37842,7 +37900,7 @@ mod tests {
                     assert!(
                         offered_as(&offers(&ctx, "block"), &dest).is_some_and(|text| text
                             .starts_with(&format!(
-                                "Tia / Tia's desk . {} . trusted . 1 hops . heard ",
+                                "Tia / Tia's desk . {} . trusted . heard ",
                                 short(&dest)
                             ))),
                         "{:?}",
@@ -37902,7 +37960,7 @@ mod tests {
                     assert!(
                         offered_as(&offers(&ctx, "block"), &dest).is_some_and(|text| text
                             .starts_with(&format!(
-                                "Tia / Tia's desk . {} . trusted . 1 hops . heard ",
+                                "Tia / Tia's desk . {} . trusted . heard ",
                                 short(&dest)
                             ))),
                         "the session's name outlived the block, so it leads the lifted record again: {:?}",
@@ -37960,7 +38018,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Tia".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         now,
                     );
@@ -38144,8 +38201,7 @@ mod tests {
                             panic!("block <TAB> offers the lifted record: {rows:?}")
                         });
                     assert!(
-                        description
-                            .contains(&format!("{} . trusted . 1 hops . heard ", short(&dest))),
+                        description.contains(&format!("{} . trusted . heard ", short(&dest))),
                         "{description}"
                     );
                     assert_eq!(prompt_script::prompts_asked(), 0);
@@ -38689,7 +38745,6 @@ mod tests {
                             public_key: None,
                             display_name: Some("Mallory".to_string()),
                             protocol_version: 1,
-                            hops: 1,
                         },
                         SystemTime::now(),
                     );
@@ -40881,7 +40936,6 @@ mod tests {
                                 public_key: None,
                                 display_name: Some("Tia".to_string()),
                                 protocol_version: 1,
-                                hops: 1,
                             },
                             SystemTime::now(),
                         );
@@ -41042,7 +41096,6 @@ mod tests {
                                     name_hash: hex_lower(name.as_name_hash_slice()),
                                     display_name: Some("Tia".to_string()),
                                     protocol_version: 1,
-                                    hops: 1,
                                     public_key: None,
                                 },
                                 now,
@@ -59987,7 +60040,6 @@ mod tests {
                                 public_key: None,
                                 display_name: row.display_name.clone(),
                                 protocol_version: row.protocol_version,
-                                hops: row.hops,
                             },
                             SystemTime::now(),
                         );
