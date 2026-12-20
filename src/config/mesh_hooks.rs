@@ -6,6 +6,7 @@
 //! carries.
 
 use super::AppState;
+use crate::events::Origin;
 use crate::hooks::{self, HookEvent};
 use crate::mesh::events::MeshHookSink;
 
@@ -34,17 +35,19 @@ impl MeshHookBridge {
 impl MeshHookSink for MeshHookBridge {
     fn fire(&self, event: HookEvent, extras: Vec<(&'static str, String)>, payload: Option<String>) {
         let app = self.app.load();
+        let base_envs = hooks::base_envs_parts(event, None, None);
+        hooks::publish_hook_event(
+            event,
+            &base_envs,
+            &extras,
+            payload.clone(),
+            Origin::detached(),
+        );
         let resolved = hooks::resolve_global_hooks(event, &app.config.hooks);
         if resolved.is_empty() {
             return;
         }
-        hooks::fire_resolved(
-            event,
-            resolved,
-            hooks::base_envs_parts(event, None, None),
-            &extras,
-            payload,
-        );
+        hooks::fire_resolved(event, resolved, base_envs, &extras, payload);
     }
 }
 
@@ -121,6 +124,36 @@ mod tests {
                 .iter()
                 .all(|capture| capture.hook_name != "t_mesh_hooks_only_started")
         );
+    }
+
+    #[test]
+    #[serial]
+    fn an_event_with_no_hooks_configured_still_reaches_the_bus() {
+        let _guard = TestConfigDirGuard::new("mesh-hooks-bus");
+        let bus = crate::events::RecordingSink::install();
+        let bridge = MeshHookBridge::new(app_with_hooks(HooksMap::new()));
+
+        bridge.fire(
+            HookEvent::MeshStopped,
+            vec![("COYOTE_MESH_INSTANCE_ID", "inst-bus-7k3".to_string())],
+            Some(r#"{"reason":"off"}"#.to_string()),
+        );
+
+        let published = bus.drain_hooks_with_env("COYOTE_MESH_INSTANCE_ID", "inst-bus-7k3");
+        assert_eq!(published.len(), 1, "{published:?}");
+        let crate::events::Event::Hook {
+            event,
+            envs,
+            payload,
+            origin,
+        } = &published[0]
+        else {
+            unreachable!("drain_hooks_with_env keeps only hook events");
+        };
+        assert_eq!(*event, HookEvent::MeshStopped);
+        assert!(envs.contains(&("COYOTE_EVENT".to_string(), "mesh.stopped".to_string())));
+        assert_eq!(payload.as_deref(), Some(r#"{"reason":"off"}"#));
+        assert_eq!(*origin, Origin::detached());
     }
 
     #[test]

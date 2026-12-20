@@ -96,6 +96,8 @@ pub use self::request_context::{
     effective_max_concurrent_jobs, jobs_enabled, mesh_tools_available,
     should_inject_skill_instructions,
 };
+#[cfg(test)]
+pub(crate) use self::request_context::{HelperConfigDirGuard, create_test_ctx};
 pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
 pub(crate) use self::request_context::{ToolRow, ToolSource};
 pub use self::reserved_agents::{
@@ -1593,7 +1595,7 @@ pub(super) fn complete_option_bool(value: Option<bool>) -> Vec<String> {
     }
 }
 
-pub(super) fn map_completion_values<T: ToString>(value: Vec<T>) -> Vec<(String, Option<String>)> {
+pub(crate) fn map_completion_values<T: ToString>(value: Vec<T>) -> Vec<(String, Option<String>)> {
     value.into_iter().map(|v| (v.to_string(), None)).collect()
 }
 

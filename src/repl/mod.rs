@@ -2,6 +2,7 @@ mod completer;
 mod highlighter;
 pub(crate) mod idle;
 pub(crate) mod mesh;
+mod mesh_completion;
 #[cfg(test)]
 pub(crate) mod mesh_share_vectors;
 mod placeholder_edit;

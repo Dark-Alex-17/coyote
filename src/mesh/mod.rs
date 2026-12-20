@@ -1291,11 +1291,10 @@ mod tests {
 
     /// Files the scan reads selectively: a file listed here is scanned only at the log
     /// invocations whose string literal mentions one of its markers, so a shared file's
-    /// unrelated sinks are not swept in. The REPL completion file under config hosts the
-    /// `.mesh` completion helpers among sinks the redaction rule does not govern; its name
-    /// comes from `source_scan::needles` because the mesh module must not spell it out.
+    /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl hosts
+    /// the completion helpers among sinks the redaction rule does not govern.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
-        let completion_file = Path::new("config").join(needles::REQUEST_CTX_FILE);
+        let completion_file = Path::new("repl").join("mesh_completion.rs");
         vec![(completion_file, &[".mesh", "mesh_completion"])]
     }
 

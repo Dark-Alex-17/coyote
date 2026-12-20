@@ -3,11 +3,12 @@
 //! `crate::supervisor::notification`, whose `SystemNotification` queue is
 //! merged into tool results for the model to read. Nothing here goes to the model.
 
-use crate::config::CommandPrefix;
+use crate::config::{CommandPrefix, LivePrefix};
 use crate::mesh::display_chars;
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io::Write;
 
 /// Peer-supplied text reaches the terminal through this path, so both dimensions of a
 /// notification are bounded: characters per line and lines per notification.
@@ -460,6 +461,14 @@ fn spelled(lines: &[Vec<NoticeSpan>], prefix: CommandPrefix) -> Vec<String> {
         .collect()
 }
 
+/// Each line ended by `\n`. A write error loses the line rather than failing the caller:
+/// the writer is a stderr whose reader may have gone away.
+pub(crate) fn write_lines(lines: &[String], out: &mut impl Write) {
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
 /// Where rendered lines go. Implementations must not block: `notify` is called from the
 /// node's async tasks and from request handlers. Peer text is untrusted, so
 /// `MeshSlot::notify` renders it before a sink is involved; a sink never sees the raw
@@ -468,9 +477,94 @@ pub(crate) trait NotificationSink: Send + Sync {
     fn notify(&self, rendered: RenderedNotification);
 }
 
+/// The sink a slot holds while no front end has installed one, so headless modes still
+/// see the lines. It reads the prefix at every write, so a clone of the session's
+/// `LivePrefix` keeps its hints in step with a prefix changed later.
+pub(crate) struct StderrNotifier {
+    prefix: LivePrefix,
+}
+
+impl StderrNotifier {
+    pub(crate) fn new(prefix: LivePrefix) -> Self {
+        Self { prefix }
+    }
+
+    pub(crate) fn prefix(&self) -> &LivePrefix {
+        &self.prefix
+    }
+}
+
+impl NotificationSink for StderrNotifier {
+    fn notify(&self, rendered: RenderedNotification) {
+        let lines = rendered.render_notification_lines(self.prefix.load());
+        write_lines(&lines, &mut std::io::stderr().lock());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn written(note: Notification, prefix: CommandPrefix) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_lines(&note.render().render_notification_lines(prefix), &mut out);
+        out
+    }
+
+    #[test]
+    fn write_lines_writes_a_single_line_notification_as_one_line() {
+        assert_eq!(
+            written(
+                Notification::new(Source::Mesh, "mesh is on"),
+                CommandPrefix::Dot
+            ),
+            b"[mesh] mesh is on\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_writes_each_line_of_a_multi_line_notification() {
+        assert_eq!(
+            written(
+                Notification::new(Source::Message, "first\nsecond"),
+                CommandPrefix::Dot
+            ),
+            b"[mesh:message] first\n[mesh:message] second\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_writes_the_bare_prefix_for_an_empty_notification() {
+        assert_eq!(
+            written(Notification::new(Source::Mesh, ""), CommandPrefix::Dot),
+            b"[mesh]\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_spells_command_hints_in_the_given_prefix() {
+        assert_eq!(
+            written(
+                Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234"),
+                CommandPrefix::Slash
+            ),
+            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+        );
+    }
+
+    #[test]
+    fn stderr_notifier_spells_hints_in_a_prefix_stored_after_it_was_built() {
+        let live = LivePrefix::default();
+        let notifier = StderrNotifier::new(live.clone());
+        live.store(CommandPrefix::Slash);
+        assert_eq!(
+            written(
+                Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234"),
+                notifier.prefix().load()
+            ),
+            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+        );
+    }
 
     #[test]
     fn every_source_prefix_starts_with_mesh() {

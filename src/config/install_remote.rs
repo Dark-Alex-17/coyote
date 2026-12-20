@@ -3174,6 +3174,38 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn plan_dir_into_words_the_reserved_agent_warning() {
+        crate::testing::install_log_collector();
+        let root = fresh_temp_dir("plan-reserved-agent-warning-");
+        let src_dir = root.join("agents");
+        touch(&src_dir.join("envoy/config.yaml"));
+        let dst_dir = root.join("dst");
+        let reserved_warnings = || {
+            crate::testing::warn_snapshot()
+                .into_iter()
+                .filter(|m| m.starts_with("Ignoring bundle file") && m.contains("'envoy'"))
+                .collect::<Vec<_>>()
+        };
+        let before = reserved_warnings().len();
+
+        let mut files = Vec::new();
+        plan_dir_into(&src_dir, &dst_dir, TopCategory::Agents, &mut files).unwrap();
+
+        let warns = reserved_warnings();
+        assert_eq!(warns.len(), before + 1, "{warns:?}");
+        assert_eq!(
+            warns[before],
+            format!(
+                "Ignoring bundle file {} (agents): the agent name 'envoy' is reserved for the \
+                 built-in agent 'envoy'",
+                Path::new("envoy").join("config.yaml").display()
+            )
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn hook_script_lines_cover_every_hooks_dir_and_nothing_else() {
         let file = |rel: &str, cat: TopCategory| PlannedFile {
             src: PathBuf::from("src").join(rel),

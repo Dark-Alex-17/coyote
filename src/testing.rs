@@ -28,13 +28,13 @@ static INFO_MESSAGES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 
 /// Debug and info capture are restricted to the modules whose tests assert
 /// on that output so the buffers are not flooded by the rest of the crate.
-/// `config::request_context` is in for the completer's knock-cache read pin.
+/// `repl::mesh_completion` is in for the completer's knock-cache read pin.
 /// Matching is module-boundary-aware: only these exact modules or their `::`
 /// submodules qualify, so a sibling like `hooks_registry` would not.
 const DEBUG_TARGET_PREFIXES: [&str; 6] = [
     concat!(env!("CARGO_CRATE_NAME"), "::hooks"),
     concat!(env!("CARGO_CRATE_NAME"), "::config::agent"),
-    concat!(env!("CARGO_CRATE_NAME"), "::config::request_context"),
+    concat!(env!("CARGO_CRATE_NAME"), "::repl::mesh_completion"),
     concat!(env!("CARGO_CRATE_NAME"), "::config::child_sessions"),
     concat!(env!("CARGO_CRATE_NAME"), "::function"),
     concat!(env!("CARGO_CRATE_NAME"), "::mesh"),
@@ -382,7 +382,7 @@ pub(crate) struct ConfigDirUnset<'a> {
 /// be signalled or queried counts as alive.
 ///
 /// The unix arm asks the kernel directly through `libc::kill(pid, 0)` rather than
-/// reusing `config::envoy::pid_alive`: that one shells out to `ps` where `/proc` is
+/// reusing `utils::process::pid_maybe_alive`: that one shells out to `ps` where `/proc` is
 /// absent, and a test asserting that a timeout kill reached its interpreter must not
 /// depend on an external tool being installed.
 #[cfg(unix)]

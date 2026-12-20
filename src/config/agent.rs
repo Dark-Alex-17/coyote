@@ -4266,6 +4266,11 @@ nodes: {}
             before + 1,
             "one warning per reserved agent, not per file: {warns:?}"
         );
+        assert_eq!(
+            warns[before],
+            "Ignoring bundled agent file envoy/config.yaml: the agent name 'envoy' is reserved \
+             for the built-in agent 'envoy'"
+        );
     }
 
     #[test]
