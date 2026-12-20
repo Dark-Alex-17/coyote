@@ -283,10 +283,18 @@ fn no_access_is_named_at_exactly_one_site_outside_the_error_module() {
     let mut sites = Vec::new();
     for path in crate::mesh::test_support::rust_sources() {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
-        if name == "error.rs" || source_scan::is_test_file(&path) {
+        let in_message_module = path
+            .parent()
+            .is_some_and(|dir| dir.ends_with("mesh/message"));
+        if name == "error.rs" || in_message_module || source_scan::is_test_file(&path) {
             continue;
         }
-        let production = &source_scan::production_code(&path).join("\n");
+        let production = &if name == "message.rs" {
+            let mesh = path.parent().unwrap();
+            source_scan::module_text(mesh, "message")
+        } else {
+            source_scan::production_code(&path).join("\n")
+        };
         if name == "handler.rs" {
             assert!(production.contains("code.to_wire()"));
         }
