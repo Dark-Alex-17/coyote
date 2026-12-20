@@ -13086,7 +13086,7 @@ mod mesh_docs {
     }
 
     /// `mesh.propagation_nodes` is described where an owner looks for it: the propagation-node
-    /// section of the deployment page names the key and the wait of up to an hour it avoids,
+    /// section of the deployment page names the key and the announce wait it avoids,
     /// and the configuration page carries its yaml line, its table row and a section on what
     /// `.mesh config show` prints for it. The doc_drift page checks outside this module hold
     /// the page to the refusal `validate` gives a bad entry.
@@ -13101,7 +13101,7 @@ mod mesh_docs {
             "## Propagation nodes",
         ));
         for needle in [
-            "To skip that wait of up to an hour, list the node's destination hash under [`mesh.propagation_nodes`](Mesh-Configuration#propagation_nodes)",
+            "To skip that wait, list the node's destination hash under [`mesh.propagation_nodes`](Mesh-Configuration#propagation_nodes)",
             "the path response carries the node's announce, which files the node as if it had been heard, and the join-time sync then runs",
             "is logged once per run and not filed",
             "`(configured, not resolved yet; asking again every 30 s)`",
@@ -13424,7 +13424,7 @@ mod mesh_docs {
             "A relay that is configured but not connected does not count.",
             "one whose local rnsd runs no AutoInterface, on relays alone",
             "A session with an empty peer table on a LAN-only rnsd, with no relay up, still gets the sentence when it asks.",
-            "files the node from a path request at join, instead of waiting up to an hour for the node's next hourly announce",
+            "files the node from a path request at join, instead of waiting for the node's next announce (up to its `announce_interval`)",
         ] {
             assert!(
                 silent.contains(needle),
