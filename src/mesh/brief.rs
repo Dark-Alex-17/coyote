@@ -169,25 +169,25 @@ pub(crate) fn render_todo(todo: &TodoList) -> Option<String> {
     let rows = todo.model_rows();
     let mut lines = Vec::new();
     if let Some(goal) = display_text(&todo.goal, TODO_GOAL_MAX_CHARS) {
-        lines.push(format!("Goal: {goal}"));
+        lines.extend(sanitize_line(&format!("Goal: {goal}")));
     }
-    lines.push(format!(
+    lines.extend(sanitize_line(&format!(
         "Progress: {}/{} completed",
         todo.completed_count(),
         todo.total_count()
-    ));
+    )));
     for row in rows.iter().take(BRIEF_TODO_MAX_ITEMS) {
         let mark = if row.item.is_open() { "[ ]" } else { "[x]" };
         let desc = display_text(&row.item.desc, BRIEF_TODO_ITEM_MAX_CHARS).unwrap_or_default();
-        let line = format!("{mark} {}. {desc}", row.item.id);
-        lines.push(format!("{}{}", "  ".repeat(row.depth), line.trim_end()));
+        // The indent goes on after sanitize_line, whose trim would drop it.
+        if let Some(line) = sanitize_line(&format!("{mark} {}. {desc}", row.item.id)) {
+            lines.push(format!("{}{line}", "  ".repeat(row.depth)));
+        }
     }
     let hidden = rows.len().saturating_sub(BRIEF_TODO_MAX_ITEMS);
     if hidden > 0 {
-        lines.push(format!("({hidden} more items not shown)"));
+        lines.extend(sanitize_line(&format!("({hidden} more items not shown)")));
     }
-    // Not sanitize_block: it trims every line, which would drop the sub-todo
-    // indent. The goal and every description already went through display_text.
     Some(lines.join("\n"))
 }
 
@@ -247,9 +247,7 @@ pub(crate) fn digest_objective(digest_text: &str) -> Option<String> {
 pub(crate) fn sanitize_block(text: &str, max_chars: usize) -> Option<String> {
     let lines: Vec<String> = normalise_line_breaks(text)
         .lines()
-        .filter_map(|line| display_text(line, usize::MAX))
-        .map(|line| line.trim_start_matches('#').trim_start().to_string())
-        .filter(|line| !line.is_empty())
+        .filter_map(sanitize_line)
         .collect();
     if lines.is_empty() {
         return None;
@@ -257,6 +255,12 @@ pub(crate) fn sanitize_block(text: &str, max_chars: usize) -> Option<String> {
     let joined = lines.join("\n");
     let capped = cap_chars(&joined, max_chars);
     (!capped.is_empty()).then(|| capped.to_string())
+}
+
+fn sanitize_line(line: &str) -> Option<String> {
+    let line = display_text(line, usize::MAX)?;
+    let line = line.trim_start_matches('#').trim_start();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> &str {

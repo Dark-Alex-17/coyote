@@ -327,43 +327,36 @@ impl TodoPopup {
     /// Folds the highlighted todo; one folded already, or with no
     /// sub-todos, hands the highlight to its parent.
     pub(super) fn fold_selected(&mut self, panel: &mut TodoPanel) {
-        self.resolve(panel);
-        let Some(id) = self.selected else {
-            return;
-        };
-        let nav = TodoNav(tree_order(&panel.items));
-        if let Some(at) = nav.position(id)
-            && let Some(parent) = fold::fold(&nav, &mut panel.folds, at)
-        {
-            self.selected = Some(nav.fold_key(parent));
-        }
-        self.pin = true;
+        self.fold_step(panel, fold::fold);
     }
 
     /// Unfolds the highlighted todo; one already open hands the highlight
     /// to its first sub-todo.
     pub(super) fn unfold_selected(&mut self, panel: &mut TodoPanel) {
+        self.fold_step(panel, fold::unfold);
+    }
+
+    pub(super) fn toggle_selected_fold(&mut self, panel: &mut TodoPanel) {
+        self.fold_step(panel, |nav, folds, at| {
+            fold::toggle(nav, folds, at);
+            None
+        });
+    }
+
+    fn fold_step<'p>(
+        &mut self,
+        panel: &'p mut TodoPanel,
+        step: impl FnOnce(&TodoNav<'p>, &mut HashSet<usize>, usize) -> Option<usize>,
+    ) {
         self.resolve(panel);
         let Some(id) = self.selected else {
             return;
         };
         let nav = TodoNav(tree_order(&panel.items));
         if let Some(at) = nav.position(id)
-            && let Some(child) = fold::unfold(&nav, &mut panel.folds, at)
+            && let Some(row) = step(&nav, &mut panel.folds, at)
         {
-            self.selected = Some(nav.fold_key(child));
-        }
-        self.pin = true;
-    }
-
-    pub(super) fn toggle_selected_fold(&mut self, panel: &mut TodoPanel) {
-        self.resolve(panel);
-        let Some(id) = self.selected else {
-            return;
-        };
-        let nav = TodoNav(tree_order(&panel.items));
-        if let Some(at) = nav.position(id) {
-            fold::toggle(&nav, &mut panel.folds, at);
+            self.selected = Some(nav.fold_key(row));
         }
         self.pin = true;
     }
