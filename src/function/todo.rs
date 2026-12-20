@@ -576,6 +576,17 @@ mod tests {
         assert_eq!(last.len(), 1);
         assert!(last[0].done);
 
+        handle_todo_tool(&mut ctx, "todo__add", &json!({"task": "open parent"})).unwrap();
+        handle_todo_tool(
+            &mut ctx,
+            "todo__add",
+            &json!({"task": "open child", "parent": 2}),
+        )
+        .unwrap();
+        todo_updates(&recording);
+
+        let open_parent = handle_todo_tool(&mut ctx, "todo__done", &json!({"id": 2})).unwrap();
+        assert!(open_parent.get("error").is_some(), "{open_parent}");
         handle_todo_tool(&mut ctx, "todo__done", &json!({"id": 99})).unwrap();
         handle_todo_tool(&mut ctx, "todo__add", &json!({"task": ""})).unwrap();
         handle_todo_tool(&mut ctx, "todo__add", &json!({"task": "x", "parent": 99})).unwrap();
@@ -666,6 +677,16 @@ mod tests {
             ctx.todo().list().todos.iter().map(|t| t.parent).collect();
         assert_eq!(parents, vec![None, Some(1), Some(2)]);
 
+        assert_eq!(
+            call(
+                &mut ctx,
+                "todo__add",
+                json!({"task": "top", "parent": null})
+            )["id"],
+            4
+        );
+        assert_eq!(ctx.todo().list().todos[3].parent, None);
+
         let recording = crate::events::RecordingSink::install();
         let missing = call(&mut ctx, "todo__add", json!({"task": "x", "parent": 99}));
         assert_eq!(missing["error"], "Parent todo 99 not found");
@@ -676,7 +697,7 @@ mod tests {
         );
 
         assert!(bearing(&todo_updates(&recording), PROBE).is_empty());
-        assert_eq!(ctx.todo().list().todos.len(), 3);
+        assert_eq!(ctx.todo().list().todos.len(), 4);
     }
 
     #[test]
@@ -849,6 +870,25 @@ mod tests {
         assert_eq!(
             tool_warnings(&recording, "probe-remove-x7x"),
             vec!["Removed todo 1 (+1 sub-todos): probe-remove-x7x".to_string()]
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn removing_a_leaf_names_no_sub_todos_in_the_warning() {
+        let mut ctx = auto_continue_ctx();
+        call(&mut ctx, "todo__add", json!({"task": "a"}));
+        let recording = crate::events::RecordingSink::install();
+
+        call(
+            &mut ctx,
+            "todo__remove",
+            json!({"id": 1, "reason": "probe-leaf-x7x"}),
+        );
+
+        assert_eq!(
+            tool_warnings(&recording, "probe-leaf-x7x"),
+            vec!["Removed todo 1: probe-leaf-x7x".to_string()]
         );
     }
 
