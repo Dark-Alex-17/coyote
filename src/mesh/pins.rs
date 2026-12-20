@@ -1159,16 +1159,16 @@ mod tests {
 
         /// The functions that put mesh text on the terminal or render it for one, by
         /// module: the free sinks of the REPL's mesh module, the prompt printer, the stderr
-        /// fallback of `MeshSlot::notify`, the span renderer every line those two print
-        /// goes through, and the REPL's two error printers. Each must call a renderer
-        /// unless it is an unrendered sink.
+        /// notifier, the span renderer every line those two print goes through, and the
+        /// REPL's two error printers. Each must call a renderer unless it is an unrendered
+        /// sink.
         const SINKS: [(Module, &str); 9] = [
             (Module::ReplMesh, "out_text"),
             (Module::ReplMesh, "err_text"),
             (Module::ReplMesh, "out_path_text"),
             (Module::ReplMesh, "err_path_text"),
             (Module::ReplPrinter, "notify"),
-            (Module::MeshNode, "notify"),
+            (Module::MeshNotify, "notify"),
             (Module::MeshNotify, "render_span"),
             (Module::Render, "render_error"),
             (Module::Render, "render_command_error"),
@@ -1323,7 +1323,7 @@ mod tests {
         #[test]
         fn sink_scanner_trips_each_shape_and_spares_the_sinks() {
             const REPL: Option<Module> = Some(Module::ReplMesh);
-            const NODE: Option<Module> = Some(Module::MeshNode);
+            const NOTIFY: Option<Module> = Some(Module::MeshNotify);
             const RENDER: Option<Module> = Some(Module::Render);
             let scan = |module: Option<Module>, source: &str| {
                 let sinks: Vec<(Module, &str)> = SINKS
@@ -1399,8 +1399,8 @@ mod tests {
                     2,
                 ),
                 (
-                    NODE,
-                    "impl MeshSlot {\n    pub(crate) fn notify(&self, rendered: RenderedNotification) {\n        for line in rendered.lines() {\n            let _ = writeln!(stderr, \"{line}\");\n        }\n    }\n}\n",
+                    NOTIFY,
+                    "impl NotificationSink for StderrNotifier {\n    fn notify(&self, rendered: RenderedNotification) {\n        write_lines(&rendered.lines(), &mut std::io::stderr().lock());\n    }\n}\n",
                     1,
                 ),
                 (
@@ -1430,8 +1430,12 @@ mod tests {
                     "pub(crate) fn err_path_text(text: &str) {\n    eprintln!(\"{text}\");\n}\n",
                 ),
                 (
-                    NODE,
-                    "impl MeshSlot {\n    pub(crate) fn notify(&self, rendered: RenderedNotification) {\n        for line in rendered.render_notification_lines(prefix) {\n            let _ = writeln!(stderr, \"{line}\");\n        }\n    }\n}\n",
+                    NOTIFY,
+                    "impl NotificationSink for StderrNotifier {\n    fn notify(&self, rendered: RenderedNotification) {\n        let lines = rendered.render_notification_lines(self.prefix.load());\n        write_lines(&lines, &mut std::io::stderr().lock());\n    }\n}\n",
+                ),
+                (
+                    NOTIFY,
+                    "pub(crate) trait NotificationSink: Send + Sync {\n    fn notify(&self, rendered: RenderedNotification);\n}\n",
                 ),
                 (REPL, "/// `println!` is not called here\nfn quiet() {}\n"),
                 (
